@@ -1,5 +1,6 @@
 import numpy as np
 from sedpy.observate import FilterSet
+from skimage.transform import rescale
 
 from ..likelihood.noise_model import NoiseModel
 
@@ -35,11 +36,22 @@ class ImageObservation:
         Name of the photometric filter (sedpy filter name).
 
     psf : ndarray of shape ``(k_y, k_x)``
-        PSF kernel for this filter, sampled on the **model** pixel grid
-        (not the observation pixel grid). Must be normalized to sum to 1.
+        PSF kernel for this filter, sampled on the observation pixel grid
+        (or optionally supersampled by ``psf_supersampling``). Will be
+        automatically rescaled to the model pixel grid. Must be normalized
+        to sum to 1 (or will be auto-normalized).
 
     pixel_scale : float
-        Pixel scale of this observation in arcseconds per pixel.
+        Pixel scale of the observation in arcseconds per pixel.
+
+    model_pixel_scale : float
+        Pixel scale of the model grid in arcseconds per pixel.
+
+    psf_supersampling : float, optional
+        Factor by which the PSF is supersampled relative to the observation
+        grid. For example, psf_supersampling=2 means each PSF pixel is
+        0.5x the size of an observation pixel. Default is 1 (PSF is on
+        the same scale as the observation).
 
     noise : NoiseModel, optional
         Noise model instance for likelihood evaluation.
@@ -51,17 +63,30 @@ class ImageObservation:
     _kind = "image"
 
     def __init__(self, flux, uncertainty, mask, filter_name,
-                 psf, pixel_scale, noise=None, name=None):
+                 psf, pixel_scale, model_pixel_scale, psf_supersampling=1.0,
+                 noise=None, name=None):
 
         self.flux = np.asarray(flux, dtype=float)
         self.uncertainty = np.asarray(uncertainty, dtype=float)
         self.mask = np.asarray(mask, dtype=bool)
         self.filter_name = filter_name
         self.filterset = FilterSet([filter_name])
-        self.psf = np.asarray(psf, dtype=float)
         self.pixel_scale = float(pixel_scale)
+        self.model_pixel_scale = float(model_pixel_scale)
+        self.psf_supersampling = float(psf_supersampling)
         self.noise = noise if noise is not None else NoiseModel()
         self.name = name or f"image-{filter_name}"
+
+        # Rescale PSF from observation grid to model grid
+        psf = np.asarray(psf, dtype=float)
+        psf_pixel_scale = pixel_scale / psf_supersampling
+        scale_factor = psf_pixel_scale / model_pixel_scale
+        self.psf = rescale(psf, scale_factor, order=3, mode='constant', anti_aliasing=True)
+
+        # Normalize PSF to sum to 1
+        psf_sum = self.psf.sum()
+        if psf_sum > 0:
+            self.psf = self.psf / psf_sum
 
     def __repr__(self):
         return (f"ImageObservation({self.name}, "
@@ -121,5 +146,4 @@ class ImageObservation:
         # Validate PSF
         assert self.psf.ndim == 2, "PSF must be 2D"
         psf_sum = self.psf.sum()
-        if abs(psf_sum - 1.0) > 0.01:
-            self.psf = self.psf / psf_sum
+        assert abs(psf_sum - 1.0) < 0.01, f"PSF must be normalized to sum ~1, got {psf_sum}"
