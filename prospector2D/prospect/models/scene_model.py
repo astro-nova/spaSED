@@ -1,6 +1,7 @@
 import numpy as np
 from copy import deepcopy
 from scipy.signal import fftconvolve
+from skimage.transform import rescale
 
 from .parameters import ProspectorParams
 from ..sources.constants import to_cgs_at_10pc as to_cgs
@@ -304,7 +305,8 @@ class SceneModel(ProspectorParams):
     def _rebin(self, model_image, obs_pixel_scale):
         """Integer-factor rebinning from model grid to observation grid.
 
-        Sums pixel values (conserving total flux) when binning by factor f.
+        Uses skimage's rescale function with bilinear interpolation (order=1).
+        Multiplies by f^2 to conserve flux when changing pixel area.
 
         Parameters
         ----------
@@ -318,12 +320,12 @@ class SceneModel(ProspectorParams):
         f = self.pixel_grid.rebin_factor(obs_pixel_scale)
         if f == 1:
             return model_image
-        ny, nx = model_image.shape
-        # Trim to exact multiple of f if needed
-        ny_trim = (ny // f) * f
-        nx_trim = (nx // f) * f
-        trimmed = model_image[:ny_trim, :nx_trim]
-        return trimmed.reshape(ny_trim // f, f, nx_trim // f, f).sum(axis=(1, 3))
+
+        # Rescale by 1/f (downsampling from model grid to observation grid)
+        rebinned = rescale(model_image, 1.0 / f, order=1)
+
+        # Multiply by f^2 to conserve flux when pixel area increases
+        return rebinned * (f ** 2)
 
     def get_pixel_map(self, param_name):
         """Extract a 2D map of a spatial parameter's current values.
