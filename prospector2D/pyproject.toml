@@ -41,6 +41,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest", "pytest-xdist"]
+speculator = ["tensorflow>=2.3.0", "speculator"]
 
 [project.urls]
 "Homepage" = "https://prospect.readthedocs.io/en/latest/"

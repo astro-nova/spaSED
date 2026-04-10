@@ -2,7 +2,7 @@ channels:
   - conda-forge
   - astropy
 dependencies:
-  - python>=3.9
+  - python>=3.10
   # Core Compiled Libraries
   # We list these here to force conda to use its optimized versions
   # We match the versions used in pyproject.toml to prevent conflicts
@@ -12,6 +12,9 @@ dependencies:
   - h5py>=3.11
   - matplotlib>=3.8.4
 
+  # TensorFlow for speculator neural emulator
+  - tensorflow>=2.3.0
+
   # Utility / Environment tools
   - pip
   - ipython
@@ -19,6 +22,8 @@ dependencies:
 
   # Pure Python / pip installations
   - pip:
-    # This installs Prospector in editable mode and installs everything
+    # Install speculator from the sibling directory
+    - -e ../speculator
+    # This installs Prospector 2D in editable mode and installs everything
     # listed in pyproject.toml that wasn't already installed by conda above.
     - -e .

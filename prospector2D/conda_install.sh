@@ -1,18 +1,32 @@
 #!/usr/bin/bash
 
-# change this if you want to install elsewhere;
-# or, copy and run this script in the desired location
+# Install Prospector 2D and its dependencies into a conda environment.
+#
+# Run this script from the prospector2D/ directory (the one containing
+# this script and pyproject.toml).  The speculator package is expected
+# to live at ../speculator/ relative to this directory.
+
 CODEDIR=$PWD
-cd $CODEDIR
+cd "$CODEDIR"
 
-# Install FSPS from source (to get data files)
-git clone https://github.com/cconroy20/fsps.git
-export SPS_HOME="$PWD/fsps"
+# ---------- 1. Install FSPS from source (to get data files) ----------
+if [ ! -d "$CODEDIR/fsps" ]; then
+    git clone https://github.com/cconroy20/fsps.git
+fi
+export SPS_HOME="$CODEDIR/fsps"
 
-git clone https://github.com/bd-j/prospector.git
-cd prospector
-conda env create -f environment.yml -n prospector
-conda activate prospector
-python -m pip install .
+# ---------- 2. Create conda environment and install everything --------
+# environment.yml installs:
+#   - core compiled libraries (numpy, scipy, astropy, h5py, matplotlib)
+#   - tensorflow (for speculator)
+#   - speculator (editable, from ../speculator)
+#   - prospector 2D (editable, from .)
+conda env create -f environment.yml -n prospector2d
+conda activate prospector2d
 
-echo "Add 'export SPS_HOME=$SPS_HOME' to your .bashrc"
+echo ""
+echo "Done. Activate the environment with:"
+echo "  conda activate prospector2d"
+echo ""
+echo "Add this to your shell profile:"
+echo "  export SPS_HOME=$SPS_HOME"
