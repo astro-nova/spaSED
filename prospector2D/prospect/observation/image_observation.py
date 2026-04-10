@@ -1,5 +1,5 @@
 import numpy as np
-from sedpy.observate import FilterSet
+from sedpy.observate import Filter, FilterSet
 from skimage.transform import rescale
 
 from ..likelihood.noise_model import NoiseModel
@@ -32,8 +32,10 @@ class ImageObservation:
     mask : ndarray of shape ``(n_y, n_x)``
         Boolean mask. ``True`` = use pixel, ``False`` = mask pixel.
 
-    filter_name : str
-        Name of the photometric filter (sedpy filter name).
+    filter_name : str or ``sedpy.observate.Filter``
+        Either a sedpy filter name string (e.g. ``'wfc3_ir_f160w'``) or a
+        ``sedpy.observate.Filter`` object built from a custom transmission
+        curve.
 
     psf : ndarray of shape ``(k_y, k_x)``
         PSF kernel for this filter, sampled on the observation pixel grid
@@ -83,8 +85,12 @@ class ImageObservation:
         self.flux = flux
         self.uncertainty = uncertainty
         self.mask = np.asarray(mask, dtype=bool)
-        self.filter_name = filter_name
-        self.filterset = FilterSet([filter_name])
+        if isinstance(filter_name, Filter):
+            self._filter = filter_name
+            self.filter_name = filter_name.name
+        else:
+            self._filter = FilterSet([filter_name]).filters[0]
+            self.filter_name = filter_name
         self.pixel_scale = float(pixel_scale)
         self.model_pixel_scale = float(model_pixel_scale)
         self.psf_supersampling = float(psf_supersampling)
@@ -137,7 +143,7 @@ class ImageObservation:
     @property
     def wavelength(self):
         """Effective wavelength of the filter, for noise model compatibility."""
-        return np.array([self.filterset.filters[0].wave_effective])
+        return np.array([self._filter.wave_effective])
 
     @property
     def filternames(self):
