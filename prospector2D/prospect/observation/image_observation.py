@@ -53,6 +53,12 @@ class ImageObservation:
         0.5x the size of an observation pixel. Default is 1 (PSF is on
         the same scale as the observation).
 
+    zeropoint : float, optional
+        AB magnitude zeropoint. If provided, flux and uncertainty are
+        assumed to be in counts and will be converted to maggies via
+        ``flux_maggies = flux_counts * 10^(-0.4 * zeropoint)``.
+        If None (default), flux must already be in maggies.
+
     noise : NoiseModel, optional
         Noise model instance for likelihood evaluation.
 
@@ -64,10 +70,18 @@ class ImageObservation:
 
     def __init__(self, flux, uncertainty, mask, filter_name,
                  psf, pixel_scale, model_pixel_scale, psf_supersampling=1.0,
-                 noise=None, name=None):
+                 zeropoint=None, noise=None, name=None):
 
-        self.flux = np.asarray(flux, dtype=float)
-        self.uncertainty = np.asarray(uncertainty, dtype=float)
+        flux = np.asarray(flux, dtype=float)
+        uncertainty = np.asarray(uncertainty, dtype=float)
+
+        if zeropoint is not None:
+            counts_to_maggies = 10 ** (-0.4 * zeropoint)
+            flux = flux * counts_to_maggies
+            uncertainty = uncertainty * counts_to_maggies
+
+        self.flux = flux
+        self.uncertainty = uncertainty
         self.mask = np.asarray(mask, dtype=bool)
         self.filter_name = filter_name
         self.filterset = FilterSet([filter_name])
