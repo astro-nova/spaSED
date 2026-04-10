@@ -99,20 +99,23 @@ model = SceneModel(shared_params, spatial_params, grid)
 # 4. Load observations (one ImageObservation per filter)
 obs_list = [
     ImageObservation(
-        flux=hst_f160w_image,         # (ny, nx) array in maggies
-        uncertainty=hst_f160w_unc,     # (ny, nx) array in maggies
+        flux=hst_f160w_image,         # (ny, nx) array in counts
+        uncertainty=hst_f160w_unc,     # (ny, nx) array in counts
         mask=hst_f160w_mask,           # (ny, nx) boolean
         filter_name='wfc3_ir_f160w',
-        psf=hst_psf_on_model_grid,    # PSF sampled at model pixel scale
+        psf=hst_psf,                   # PSF on the observation pixel scale
         pixel_scale=0.13,              # HST WFC3/IR pixel scale
+        model_pixel_scale=0.05,        # model grid pixel scale
+        zeropoint=25.0,                # AB magnitude zeropoint (converts counts -> maggies)
     ),
     ImageObservation(
-        flux=irac_ch1_image,
+        flux=irac_ch1_image,           # (ny, nx) array in maggies (no zeropoint needed)
         uncertainty=irac_ch1_unc,
         mask=irac_ch1_mask,
         filter_name='spitzer_irac_ch1',
-        psf=irac_psf_on_model_grid,
+        psf=irac_psf,                  # PSF on the observation pixel scale
         pixel_scale=0.6,
+        model_pixel_scale=0.05,
     ),
 ]
 [obs.rectify() for obs in obs_list]
@@ -162,7 +165,7 @@ HST F814W:      rebin 2x  -> 0.10"/pix  (10x10)
 Spitzer IRAC:   rebin 12x -> 0.60"/pix  (1x1 or 2x2)
 ```
 
-For each filter, the model image is first convolved with that filter's PSF (provided on the model pixel grid), then rebinned by summing pixels.
+For each filter, the model image is first convolved with that filter's PSF, then rebinned by summing pixels. The PSF is provided on the observation pixel scale (optionally supersampled by a factor N via `psf_supersampling`) and is automatically rescaled to the model grid internally.
 
 ## Parameter Space
 
