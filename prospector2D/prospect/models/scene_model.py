@@ -253,7 +253,7 @@ class SceneModel(ProspectorParams):
         phot : ndarray of shape ``(n_pix,)``
             Per-pixel photometry in maggies.
         """
-        filt = obs.filterset.filters[0]
+        filt = obs._filter
 
         # Check cache for precomputed weights
         cache_key = (obs.filter_name, id(obs_wave))
