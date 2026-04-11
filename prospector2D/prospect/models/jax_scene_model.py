@@ -8,7 +8,46 @@ from jax.scipy.signal import fftconvolve
 
 from .parameters import ProspectorParams
 from ..sources.constants import to_cgs_at_10pc as to_cgs
-from ..sources.constants import cosmo, lightspeed, jansky_cgs
+from ..sources.constants import lightspeed, jansky_cgs
+
+
+# WMAP9 cosmology parameters for JAX-compatible luminosity distance
+_H0 = 69.32  # km/s/Mpc
+_Om0 = 0.2865
+_c_km_s = 299792.458  # speed of light in km/s
+
+
+def _luminosity_distance_mpc(z):
+    """JAX-compatible luminosity distance for flat LCDM (WMAP9 parameters).
+
+    Uses Simpson's rule integration for the comoving distance.
+
+    Parameters
+    ----------
+    z : float or jnp.ndarray
+        Redshift.
+
+    Returns
+    -------
+    d_L : same type as z
+        Luminosity distance in Mpc.
+    """
+    # Comoving distance via numerical integration of 1/E(z)
+    # d_c = (c/H0) * integral_0^z dz' / sqrt(Om0*(1+z')^3 + (1-Om0))
+    n_steps = 100
+    z_grid = jnp.linspace(0.0, z, n_steps)
+    dz = z / (n_steps - 1)
+
+    def e_inv(zp):
+        return 1.0 / jnp.sqrt(_Om0 * (1 + zp)**3 + (1 - _Om0))
+
+    # Simpson's rule
+    y = e_inv(z_grid)
+    integral = (dz / 3.0) * (y[0] + y[-1] + 4 * jnp.sum(y[1:-1:2]) + 2 * jnp.sum(y[2:-2:2]))
+
+    d_c = (_c_km_s / _H0) * integral  # comoving distance in Mpc
+    d_L = (1 + z) * d_c
+    return d_L
 
 
 __all__ = ["JaxSceneModel"]
@@ -176,9 +215,9 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
 
     # Flux normalization
     zred_val = params.get("zred", jnp.array([0.0]))
-    zred = zred_val[0] if zred_val.size > 0 else 0.0
+    zred = jnp.where(zred_val.size > 0, zred_val[0], 0.0)
 
-    lumdist = cosmo.luminosity_distance(float(zred)).to("Mpc").value
+    lumdist = _luminosity_distance_mpc(zred)
     dfactor = (lumdist * 1e5) ** 2
     unit_conversion = to_cgs / (3631 * jansky_cgs) * (1 + zred)
     mass = params["mass"]
