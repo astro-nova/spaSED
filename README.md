@@ -336,6 +336,120 @@ Spatial priors regularize the high-dimensional parameter space by encoding physi
 
 The No-U-Turn Sampler (NUTS) from BlackJAX efficiently explores the high-dimensional posterior using gradients computed via JAX autodiff. Window adaptation tunes the step size and diagonal mass matrix during warmup. See the [Quick Start (JAX backend)](#jax-backend-hmc--nuts-with-spatial-priors) for a complete worked example.
 
+### Diagnostics
+
+Two diagnostic tools help identify performance bottlenecks and problematic posteriors. Call these **after building the model and observations, but before (or instead of) launching the full fit**.
+
+#### 1. Profile the forward model
+
+Use `profile_forward_model` to find out which part of a single model evaluation is slowest (speculator neural net, PSF convolution, rebinning, etc.):
+
+```python
+from prospect.fitting import profile_forward_model
+
+timings = profile_forward_model(model, obs_list, sps)
+```
+
+Output:
+```
+=== Forward Model Profile ===
+  Grid: 20x20 = 400 pixels, 3 observations
+  Averaged over 3 calls (after 1 warmup call)
+
+  speculator_build_theta              0.42 ms
+  speculator_nn_forward               3.81 ms
+  flux_normalization                  0.15 ms
+  obs0_filter_project                 1.22 ms
+  obs0_psf_convolve                  12.50 ms   <-- bottleneck
+  obs0_rebin                          0.08 ms
+  ...
+  full_forward_model                 45.30 ms
+```
+
+Each NUTS sample requires many gradient evaluations of the full forward model, so even small per-call costs add up.
+
+#### 2. Diagnose step size and posterior issues
+
+Use `diagnose_posterior` to inspect the log posterior and its gradient at the initial point. This is the single most useful thing to run when warmup produces a tiny step size:
+
+```python
+from prospect.fitting import diagnose_posterior
+
+info = diagnose_posterior(model, obs_list, sps, spatial_priors=spatial_priors)
+```
+
+Output:
+```
+=== Posterior Diagnostics ===
+  theta shape: (901,)
+  ndim: 901
+
+  Log posterior components:
+    prior:          +0.0000e+00
+    likelihood:     -3.4521e+05
+    spatial prior:  -1.2300e+02
+    TOTAL:          -3.4533e+05
+
+  Gradient summary:
+    total |grad|:   4.2310e+08
+    non-finite:     0 / 901
+    max |grad|:     2.1000e+06
+    min |grad|>0:   3.5000e-02
+    condition ~ratio: 6.0e+07  (large values -> poorly scaled)
+
+  Per-parameter group:
+    name                      n       |grad|   |grad_like|   |grad_spat|                theta range
+    mass                    400    4.231e+08    4.231e+08    1.200e+01 [+1.000e+05, +1.000e+08]
+    logzsol                 400    3.200e+02    2.100e+02    1.100e+02 [-5.000e-01, -5.000e-01]
+    ...
+
+  *** WARNING: gradient condition ratio > 1e6. ***
+    Parameter scales differ enormously. Consider reparameterizing.
+
+  Per-observation chi2:
+    obs 0: chi2=2.34e+05, n_pix=100, reduced_chi2=2340.00
+    obs 1: chi2=1.11e+05, n_pix=4, reduced_chi2=27750.00
+```
+
+**Common problems this identifies:**
+
+| Symptom | Diagnosis | Fix |
+|---------|-----------|-----|
+| `prior: -inf` | Theta out of bounds | Check `init` values vs prior bounds |
+| `non-finite > 0` | NaN/Inf in gradients | Check for zero uncertainties or extreme parameter values |
+| `condition ~ratio > 1e6` | Poorly scaled parameters | Reparameterize (e.g., fit `log10(mass)` instead of `mass`) |
+| `reduced_chi2 >> 1` at init | Model far from data | Improve initial values or check flux units |
+| One parameter dominates `|grad|` | That parameter controls step size | Tighten its prior, rescale, or fix it |
+
+#### Recommended workflow
+
+```python
+from prospect.fitting import run_jax_nuts, profile_forward_model, diagnose_posterior
+
+# Step 1: Check how long one forward model call takes
+timings = profile_forward_model(model, obs_list, sps)
+
+# Step 2: Check posterior health at the starting point
+info = diagnose_posterior(model, obs_list, sps, spatial_priors=spatial_priors)
+
+# Step 3: Run warmup only, inspect adapted step size
+warmup, t_warm = run_jax_nuts(
+    obs_list, model, sps,
+    spatial_priors=spatial_priors,
+    num_warmup=500,
+    warmup_only=True,
+)
+print(f"Tuned step size: {float(warmup['step_size']):.3e}")
+
+# Step 4: If step size looks reasonable, run production
+result, t_prod = run_jax_nuts(
+    obs_list, model, sps,
+    spatial_priors=spatial_priors,
+    num_samples=2000,
+    warmup_result=warmup,
+)
+```
+
 ## Dependencies
 
 All Prospector dependencies, plus:

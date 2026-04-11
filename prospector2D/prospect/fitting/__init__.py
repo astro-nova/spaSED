@@ -8,8 +8,14 @@ try:
 except ImportError:
     pass
 
+try:
+    from .diagnostics import profile_forward_model, diagnose_posterior
+except ImportError:
+    pass
+
 __all__ = ["fit_model", "lnprobfn",
            "run_jax_nuts",
+           "profile_forward_model", "diagnose_posterior",
            # below should all be removed/deprecated
            "run_emcee_sampler", "restart_emcee_sampler",
            "run_nested_sampler",
