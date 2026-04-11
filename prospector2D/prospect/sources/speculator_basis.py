@@ -24,8 +24,8 @@ DEFAULT_PARAM_MAP = [
     ("dust2",          7,           lambda x: np.sqrt(x)),        # tau -> sqrt(tau)
     ("dust_index",     8,           None),                        # direct
     ("dust1_fraction", 9,           None),                        # direct
-    ("fagn",           10,          lambda x: np.log(np.maximum(x, 1e-10))),  # -> ln
-    ("agn_tau",        11,          lambda x: np.log(np.maximum(x, 1e-10))),  # -> ln
+    ("fagn",           10,          lambda x: np.log(np.maximum(x, 1e-5))),   # -> ln (floor at training min)
+    ("agn_tau",        11,          lambda x: np.log(np.maximum(x, 5.0))),    # -> ln (floor at training min)
     ("gas_logz",       12,          lambda x: x * _LN10),         # log10 -> ln
     ("zred",           13,          None),                        # direct
 ]
