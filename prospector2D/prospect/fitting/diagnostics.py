@@ -120,29 +120,31 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
                         lambda: sps._build_theta_batch())
 
     # 2. Speculator: evaluate neural net
-    spec_batch = _time("speculator_nn_forward",
-                       lambda: jnp.exp(sps.log_spectrum_batch(theta_batch)))
+    log_spec_batch = _time("speculator_nn_forward",
+                           lambda: sps.log_spectrum_batch(theta_batch))
 
-    # 3. Flux normalization
+    # 3. Flux normalization (log-space)
     zred_val = params.get("zred", jnp.array([0.0]))
     zred = jnp.where(zred_val.size > 0, zred_val[0], 0.0)
 
     def _normalize():
         lumdist = _luminosity_distance_mpc(zred)
-        dfactor = (lumdist * 1e5) ** 2
-        unit_conversion = to_cgs / (3631 * jansky_cgs) * (1 + zred)
+        lumdist_safe = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
         mass = params["mass"]
-        norms = mass * unit_conversion / dfactor
-        return spec_batch * norms[:, None]
+        log_norms = (jnp.log(mass)
+                     + jnp.log(to_cgs / (3631 * jansky_cgs))
+                     + jnp.log1p(zred)
+                     - 2.0 * jnp.log(lumdist_safe * 1e5))
+        return log_spec_batch + log_norms[:, None]
 
-    normed_spec = _time("flux_normalization", _normalize)
+    log_normed_spec = _time("flux_normalization", _normalize)
 
     obs_wave = jnp.array(sps.wavelengths) * (1 + zred)
 
     # 4. Batched filter projection (all filters in one matmul)
     combined_filter_matrix = model._combined_filter_matrix
     all_phot = _time("filter_project_all",
-                     lambda: _filter_project_all(normed_spec, obs_wave,
+                     lambda: _filter_project_all(log_normed_spec, obs_wave,
                                                   combined_filter_matrix))
 
     # 5-6. Per-observation: PSF convolution, rebinning
