@@ -326,22 +326,35 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
     area_ratio = (pixel_grid.pixel_scale / observation.pixel_scale) ** 2
     sersic_profile = np.maximum(sersic_profile * area_ratio, 0.0)
 
-    # Compute total magnitude of the observed image
+    # Compute total magnitude of the observed image (apparent magnitude)
     total_flux = np.sum(observation.flux[observation.mask])
-    total_mag = -2.5 * np.log10(np.maximum(total_flux, 1e-30))
+    total_mag_app = -2.5 * np.log10(np.maximum(total_flux, 1e-30))
 
-    # Convert total magnitude to total luminosity using the AB system
-    # m = m_sun - 2.5 * log10(L / L_sun), where m_sun,AB ~ 4.83
-    # So: L / L_sun = 10^(-0.4 * (m - m_sun))
+    # Convert apparent magnitude to absolute magnitude using luminosity distance
+    # distance modulus: m - M = 5 * log10(d_L / 10 pc)
+    from ..sources.constants import cosmo
+    if zred > 0:
+        d_L_mpc = cosmo.luminosity_distance(zred).to("Mpc").value
+        distance_modulus = 5.0 * np.log10(d_L_mpc * 1e5)  # convert Mpc to 10 pc
+    else:
+        distance_modulus = 0.0
+
+    total_mag_abs = total_mag_app - distance_modulus
+
+    # Convert absolute magnitude to luminosity using the AB system
+    # M_abs = M_sun - 2.5 * log10(L / L_sun)
+    # So: L / L_sun = 10^(-0.4 * (M_abs - M_sun))
     M_sun_AB = 4.83
-    total_lum_lsun = 10.0 ** (-0.4 * (total_mag - M_sun_AB))
+    total_lum_lsun = 10.0 ** (-0.4 * (total_mag_abs - M_sun_AB))
 
     # Convert total luminosity to total mass
     total_mass = total_lum_lsun * ml_ratio
 
     print(f"Image statistics:")
     print(f"  Total flux (sum of masked pixels): {total_flux:.6e} maggies")
-    print(f"  Total magnitude: {total_mag:.3f}")
+    print(f"  Apparent magnitude: {total_mag_app:.3f}")
+    print(f"  Distance modulus (z={zred}): {distance_modulus:.3f}")
+    print(f"  Absolute magnitude: {total_mag_abs:.3f}")
     print(f"  Total luminosity: {total_lum_lsun:.6e} L_sun")
     print(f"  Total mass: {total_mass:.6e} M_sun")
 
