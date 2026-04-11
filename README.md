@@ -59,6 +59,10 @@ Prospector 2D is built as a layer on top of the existing Prospector infrastructu
 
 ## Quick Start
 
+### Numpy backend (emcee / dynesty)
+
+Best for small grids (< 10x10 pixels) where the parameter count is manageable for ensemble or nested samplers.
+
 ```python
 import numpy as np
 from prospect.models import SceneModel, PixelGrid
@@ -134,9 +138,111 @@ output = fit_model(obs_list, model, sps, optimize=True, emcee=True,
                    nwalkers=256, niter=500)
 ```
 
+### JAX backend (HMC / NUTS) with spatial priors
+
+Recommended for larger grids (>= 10x10) where gradient-based sampling is needed. Uses automatic differentiation through the full forward model for efficient exploration of high-dimensional parameter spaces.
+
+```python
+import numpy as np
+from prospect.models import JaxSceneModel, PixelGrid
+from prospect.models import priors
+from prospect.models.spatial_priors import GMRFPrior, RadialAGNPrior, SpatialPriorSet
+from prospect.observation import ImageObservation
+from prospect.sources import JaxSpeculatorBasis
+from prospect.fitting import fit_model
+
+# 1. Define model pixel grid
+grid = PixelGrid(n_x=20, n_y=20, pixel_scale=0.05)
+
+# 2. Configure parameters (same format as numpy backend)
+shared_params = {
+    'zred': {
+        'N': 1, 'isfree': True, 'init': 0.5,
+        'prior': priors.Uniform(mini=0.0, maxi=2.0),
+    },
+}
+
+spatial_params = {
+    'mass': {
+        'N': 1, 'isfree': True, 'init': 1e8,
+        'prior': priors.LogUniform(mini=1e5, maxi=1e12),
+    },
+    'logzsol': {
+        'N': 1, 'isfree': True, 'init': -0.5,
+        'prior': priors.Uniform(mini=-2.0, maxi=0.2),
+    },
+    'logsfr_ratios': {
+        'N': 6, 'isfree': True, 'init': 0.0,
+        'prior': priors.Normal(mean=0.0, sigma=0.3),
+    },
+    'dust2': {
+        'N': 1, 'isfree': True, 'init': 0.3,
+        'prior': priors.Uniform(mini=0.0, maxi=4.0),
+    },
+}
+
+# 3. Build the JAX model (drop-in replacement for SceneModel)
+model = JaxSceneModel(shared_params, spatial_params, grid)
+
+# 4. Load observations (identical to numpy backend)
+obs_list = [
+    ImageObservation(
+        flux=hst_f160w_image,
+        uncertainty=hst_f160w_unc,
+        mask=hst_f160w_mask,
+        filter_name='wfc3_ir_f160w',
+        psf=hst_psf,
+        pixel_scale=0.13,
+        model_pixel_scale=0.05,
+        zeropoint=25.0,
+    ),
+    ImageObservation(
+        flux=irac_ch1_image,
+        uncertainty=irac_ch1_unc,
+        mask=irac_ch1_mask,
+        filter_name='spitzer_irac_ch1',
+        psf=irac_psf,
+        pixel_scale=0.6,
+        model_pixel_scale=0.05,
+    ),
+]
+[obs.rectify() for obs in obs_list]
+
+# 5. Initialize the JAX spectral source
+sps = JaxSpeculatorBasis(
+    model_dir='path/to/speculator/trained_models/prospector_alpha'
+)
+
+# 6. Configure spatial priors
+#    - GMRF smoothing on mass, metallicity, SFH (not dust -- dust is patchy)
+#    - Radial AGN prior to confine AGN emission to the center (optional)
+gmrf = GMRFPrior(smoothing={
+    'mass': 1.0,           # moderate smoothing
+    'logzsol': 2.0,        # stronger smoothing for metallicity
+    'logsfr_ratios': 0.5,  # light smoothing for SFH
+    # dust2 omitted: no spatial smoothing (dust is irregular)
+})
+agn_prior = RadialAGNPrior(r_scale=2.0)  # penalize AGN away from center
+spatial_priors = SpatialPriorSet([gmrf, agn_prior])
+
+# 7. Fit with NUTS (gradient-based HMC via BlackJAX)
+output = fit_model(obs_list, model, sps, jax_hmc=True,
+                   spatial_priors=spatial_priors,
+                   num_warmup=500,      # adaptation steps
+                   num_samples=2000,    # production samples
+                   target_acceptance=0.80)
+
+# 8. Access results
+result = output['sampling'][0]
+samples = result['samples']           # (2000, ndim) array
+log_post = result['log_posterior']    # (2000,) array
+print(f"Divergences: {result['divergences'].sum()}")
+print(f"Mean acceptance: {result['acceptance_rate'].mean():.3f}")
+```
+
 ### Extracting Parameter Maps
 
-After fitting, extract 2D maps of any spatial parameter:
+After fitting, extract 2D maps of any spatial parameter (works with both backends):
 
 ```python
 mass_map = model.get_pixel_map('mass')       # (20, 20) array
@@ -219,40 +325,7 @@ Spatial priors regularize the high-dimensional parameter space by encoding physi
 
 ### BlackJAX NUTS Sampling
 
-The No-U-Turn Sampler (NUTS) from BlackJAX efficiently explores the high-dimensional posterior using gradients computed via JAX autodiff. Window adaptation tunes the step size and diagonal mass matrix during warmup.
-
-```python
-from prospect.models import JaxSceneModel, PixelGrid
-from prospect.models.spatial_priors import GMRFPrior, RadialAGNPrior, SpatialPriorSet
-from prospect.sources import JaxSpeculatorBasis
-from prospect.fitting import fit_model
-
-# 1. Build model (same interface as SceneModel)
-model = JaxSceneModel(shared_params, spatial_params, grid)
-
-# 2. Initialize JAX spectral source
-sps = JaxSpeculatorBasis(
-    model_dir='path/to/speculator/trained_models/prospector_alpha'
-)
-
-# 3. Configure spatial priors
-gmrf = GMRFPrior(smoothing={
-    'mass': 1.0,
-    'logzsol': 2.0,
-    'logsfr_ratios': 0.5,
-    # dust2 intentionally omitted (no smoothing)
-})
-agn_prior = RadialAGNPrior(r_scale=2.0)  # optional
-spatial_priors = SpatialPriorSet([gmrf, agn_prior])
-
-# 4. Fit with NUTS
-output = fit_model(obs_list, model, sps, jax_hmc=True,
-                   spatial_priors=spatial_priors,
-                   num_warmup=500, num_samples=2000)
-
-samples = output['sampling'][0]['samples']   # (2000, ndim)
-mass_map = model.get_pixel_map('mass')       # (ny, nx)
-```
+The No-U-Turn Sampler (NUTS) from BlackJAX efficiently explores the high-dimensional posterior using gradients computed via JAX autodiff. Window adaptation tunes the step size and diagonal mass matrix during warmup. See the [Quick Start (JAX backend)](#jax-backend-hmc--nuts-with-spatial-priors) for a complete worked example.
 
 ## Dependencies
 
