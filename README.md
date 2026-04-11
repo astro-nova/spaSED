@@ -42,6 +42,7 @@ Prospector 2D is built as a layer on top of the existing Prospector infrastructu
 | `prospect.observation.image_observation` | `ImageObservation` | 2D image data container (one per filter) |
 | `prospect.models.scene_model` | `SceneModel` | Forward model: parameters -> model images (numpy) |
 | `prospect.models.jax_scene_model` | `JaxSceneModel` | Forward model: parameters -> model images (JAX, differentiable) |
+| `prospect.models.initialization` | `initialize_logmass_from_image`, `fit_sersic_2d` | Sersic-based mass initialization from a reference image |
 | `prospect.models.spatial_priors` | `GMRFPrior`, `RadialAGNPrior`, `SpatialPriorSet` | Spatial priors for regularization |
 | `prospect.sources.speculator_basis` | `SpeculatorBasis` | Neural emulator for fast SED evaluation (numpy) |
 | `prospect.sources.jax_speculator_basis` | `JaxSpeculatorBasis` | Neural emulator for fast SED evaluation (JAX, differentiable) |
@@ -56,6 +57,8 @@ Prospector 2D is built as a layer on top of the existing Prospector infrastructu
 - **Batched speculator evaluation**: all pixels are evaluated in a single matrix multiplication through the neural network. For a 20x20 grid, this takes ~1ms.
 
 - **Parameters are split into shared (global) and spatial (per-pixel)**: e.g., redshift is shared across the galaxy, while stellar mass varies per pixel.
+
+- **Mass is sampled in log space (`logmass`)**: The forward model accepts `logmass` (log10 Msun) directly, avoiding the exp-then-log round-trip and producing well-scaled gradients for HMC. This also equalizes gradient magnitudes across parameters, reducing the condition number by orders of magnitude. A Sersic-based initialization utility (`initialize_logmass_from_image`) provides spatially varying starting values from a reference-band image.
 
 ## Quick Start
 
@@ -83,9 +86,9 @@ shared_params = {
 }
 
 spatial_params = {
-    'mass': {
-        'N': 1, 'isfree': True, 'init': 1e8,
-        'prior': priors.LogUniform(mini=1e5, maxi=1e12),
+    'logmass': {
+        'N': 1, 'isfree': True, 'init': 8.0,
+        'prior': priors.Uniform(mini=5.0, maxi=12.0),
     },
     'logzsol': {
         'N': 1, 'isfree': True, 'init': -0.5,
@@ -163,9 +166,9 @@ shared_params = {
 }
 
 spatial_params = {
-    'mass': {
-        'N': 1, 'isfree': True, 'init': 1e8,
-        'prior': priors.LogUniform(mini=1e5, maxi=1e12),
+    'logmass': {
+        'N': 1, 'isfree': True, 'init': 8.0,
+        'prior': priors.Uniform(mini=5.0, maxi=12.0),
     },
     'logzsol': {
         'N': 1, 'isfree': True, 'init': -0.5,
@@ -217,7 +220,7 @@ sps = JaxSpeculatorBasis(
 #    - GMRF smoothing on mass, metallicity, SFH (not dust -- dust is patchy)
 #    - Radial AGN prior to confine AGN emission to the center (optional)
 gmrf = GMRFPrior(smoothing={
-    'mass': 1.0,           # moderate smoothing
+    'logmass': 1.0,        # moderate smoothing
     'logzsol': 2.0,        # stronger smoothing for metallicity
     'logsfr_ratios': 0.5,  # light smoothing for SFH
     # dust2 omitted: no spatial smoothing (dust is irregular)
@@ -249,14 +252,34 @@ print(f"Divergences: {result['divergences'].sum()}")
 print(f"Mean acceptance: {result['acceptance_rate'].mean():.3f}")
 ```
 
+### Initializing Mass from a Reference Image
+
+Instead of starting every pixel at the same mass, you can initialize the `logmass` map from a rest-frame NIR image (which traces stellar mass). This fits a 2D Sersic profile and distributes the total mass accordingly:
+
+```python
+from prospect.models import initialize_logmass_from_image
+
+# Pick a rest-frame NIR observation that traces stellar mass
+ref_obs = obs_list[0]  # e.g., WFC3/IR F160W
+
+logmass_map, logmass_flat, sersic_params = initialize_logmass_from_image(
+    ref_obs, grid,
+    total_logmass=10.5,  # log10(M_total / Msun)
+    logmass_floor=5.0,   # floor for empty pixels
+)
+
+# Use as initial values in the spatial config
+spatial_params['logmass']['init'] = logmass_flat
+```
+
 ### Extracting Parameter Maps
 
 After fitting, extract 2D maps of any spatial parameter (works with both backends):
 
 ```python
-mass_map = model.get_pixel_map('mass')       # (20, 20) array
-dust_map = model.get_pixel_map('dust2')      # (20, 20) array
-sfr_map  = model.get_pixel_map('logsfr_ratios')  # (20, 20, 6) array
+logmass_map = model.get_pixel_map('logmass')      # (20, 20) array
+dust_map    = model.get_pixel_map('dust2')         # (20, 20) array
+sfr_map     = model.get_pixel_map('logsfr_ratios') # (20, 20, 6) array
 ```
 
 ## Speculator: Fast SED Emulation
@@ -293,7 +316,7 @@ For a 10x10 grid with a typical parameter set:
 | Parameter | Type | Count |
 |-----------|------|-------|
 | `zred` | shared | 1 |
-| `mass` | spatial | 100 |
+| `logmass` | spatial | 100 |
 | `logzsol` | spatial | 100 |
 | `logsfr_ratios` | spatial | 600 |
 | `dust2` | spatial | 100 |
@@ -326,7 +349,7 @@ Spatial priors regularize the high-dimensional parameter space by encoding physi
 
 | Parameter | Smoothing | Rationale |
 |-----------|-----------|-----------|
-| `mass` (stellar mass) | Moderate | Smooth mass distributions, but allow structure |
+| `logmass` (stellar mass) | Moderate | Smooth mass distributions, but allow structure |
 | `logzsol` (metallicity) | Moderate--strong | Metallicity gradients are generally smooth |
 | `logsfr_ratios` (SFH) | Moderate | Spatially coherent, but localized enhancements possible |
 | `dust2` (dust) | Weak or none | Dust is patchy and irregular |
@@ -399,12 +422,9 @@ Output:
 
   Per-parameter group:
     name                      n       |grad|   |grad_like|   |grad_spat|                theta range
-    mass                    400    4.231e+08    4.231e+08    1.200e+01 [+1.000e+05, +1.000e+08]
+    logmass                 400    3.200e+02    3.100e+02    1.200e+01 [+5.000e+00, +8.000e+00]
     logzsol                 400    3.200e+02    2.100e+02    1.100e+02 [-5.000e-01, -5.000e-01]
     ...
-
-  *** WARNING: gradient condition ratio > 1e6. ***
-    Parameter scales differ enormously. Consider reparameterizing.
 
   Per-observation chi2:
     obs 0: chi2=2.34e+05, n_pix=100, reduced_chi2=2340.00
@@ -417,7 +437,7 @@ Output:
 |---------|-----------|-----|
 | `prior: -inf` | Theta out of bounds | Check `init` values vs prior bounds |
 | `non-finite > 0` | NaN/Inf in gradients | Check for zero uncertainties or extreme parameter values |
-| `condition ~ratio > 1e6` | Poorly scaled parameters | Reparameterize (e.g., fit `log10(mass)` instead of `mass`) |
+| `condition ~ratio > 1e6` | Poorly scaled parameters | Reparameterize (use `logmass` instead of `mass`) |
 | `reduced_chi2 >> 1` at init | Model far from data | Improve initial values or check flux units |
 | One parameter dominates `|grad|` | That parameter controls step size | Tighten its prior, rescale, or fix it |
 
@@ -474,6 +494,7 @@ prospector2D/
       jax_scene_model.py    # JaxSceneModel - 2D forward model (JAX)
       spatial_priors.py     # GMRFPrior, RadialAGNPrior, SpatialPriorSet
       pixel_grid.py         # PixelGrid - model spatial grid
+      initialization.py     # Sersic fitting and logmass initialization
       sedmodel.py           # SpecModel - existing 1D model
       parameters.py         # ProspectorParams base class
       priors.py             # Prior distributions
