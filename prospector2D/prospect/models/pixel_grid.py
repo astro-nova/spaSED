@@ -60,11 +60,6 @@ class PixelGrid:
                 f"Observation pixel scale ({obs_pixel_scale}\") is finer than "
                 f"model grid ({self.pixel_scale}\"). Model grid must be the "
                 f"finest scale.")
-        if abs(ratio - int_ratio) > 0.01:
-            raise ValueError(
-                f"Pixel scale ratio {ratio:.4f} is not close to an integer. "
-                f"Observation pixel scale ({obs_pixel_scale}\") must be an "
-                f"integer multiple of model pixel scale ({self.pixel_scale}\").")
         return int_ratio
 
     def rebinned_shape(self, obs_pixel_scale):

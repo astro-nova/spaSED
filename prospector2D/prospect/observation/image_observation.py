@@ -30,7 +30,9 @@ class ImageObservation:
         Per-pixel uncertainty in maggies.
 
     mask : ndarray of shape ``(n_y, n_x)``
-        Boolean mask. ``True`` = use pixel, ``False`` = mask pixel.
+        Boolean mask. ``True`` = bad/masked pixel, ``False`` = good pixel.
+        Stored internally as the inverse (``True`` = good) for consistency
+        with the rest of prospector.
 
     filter_name : str or ``sedpy.observate.Filter``
         Either a sedpy filter name string (e.g. ``'wfc3_ir_f160w'``) or a
@@ -84,7 +86,7 @@ class ImageObservation:
 
         self.flux = flux
         self.uncertainty = uncertainty
-        self.mask = np.asarray(mask, dtype=bool)
+        self.mask = ~np.asarray(mask, dtype=bool)
         if isinstance(filter_name, Filter):
             self._filter = filter_name
             self.filter_name = filter_name.name
