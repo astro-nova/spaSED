@@ -39,7 +39,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest", "pytest-xdist"]
-jax = ["jax==0.4.30", "jaxlib==0.4.30", "blackjax==1.1.1"]
+jax = ["jax==0.4.30", "jaxlib==0.4.30", "blackjax==1.2"]
 
 [project.urls]
 "Homepage" = "https://prospect.readthedocs.io/en/latest/"
