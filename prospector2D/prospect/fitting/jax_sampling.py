@@ -112,14 +112,13 @@ def run_jax_nuts(observations, model, sps,
     warmup = blackjax.window_adaptation(
         blackjax.nuts,
         log_posterior_fn,
-        num_steps=num_warmup,
         initial_step_size=initial_step_size,
         target_acceptance_rate=target_acceptance,
     )
 
     rng_key, warmup_key = jax.random.split(rng_key)
     (last_state, tuned_params), warmup_info = warmup.run(
-        warmup_key, initial_position)
+        warmup_key, initial_position, num_steps=num_warmup)
 
     adapted_step_size = tuned_params["step_size"]
     inverse_mass_matrix = tuned_params["inverse_mass_matrix"]
