@@ -5,7 +5,7 @@ from skimage.transform import resize
 
 from .parameters import ProspectorParams
 from ..sources.constants import to_cgs_at_10pc as to_cgs
-from ..sources.constants import cosmo, lightspeed, jansky_cgs
+from ..sources.constants import cosmo, jansky_cgs
 
 
 __all__ = ["SceneModel"]
@@ -139,8 +139,9 @@ class SceneModel(ProspectorParams):
         sps.update(**pixel_params)
 
         # Batched speculator evaluation: (n_pix, n_wave)
+        # log_spectrum_batch returns log10(Lsun/Hz/Msun)
         theta_batch = sps._build_theta_batch()
-        spec_batch = np.exp(sps.log_spectrum_batch(theta_batch))
+        spec_batch = 10.0 ** sps.log_spectrum_batch(theta_batch)
 
         # Per-pixel flux normalization
         norms = self._compute_flux_norms()
@@ -237,8 +238,10 @@ class SceneModel(ProspectorParams):
     def _filter_project_batch(self, obs, normed_spec, obs_wave):
         """Project all pixel spectra through a filter simultaneously.
 
-        Uses precomputed integration weights for efficiency. The computation
-        replicates sedpy's ``getSED`` with ``linear_flux=True``.
+        Computes the bandpass-averaged Fnu in maggies directly:
+            maggies_band = sum(Fnu_maggie * T/lambda * dw) / sum(T/lambda * dw)
+
+        This avoids an unnecessary round-trip through CGS Flambda units.
 
         Parameters
         ----------
@@ -256,19 +259,14 @@ class SceneModel(ProspectorParams):
         filt = obs._filter
 
         # Check cache for precomputed weights
-        cache_key = (obs.filter_name, id(obs_wave))
+        cache_key = obs.filter_name
         if cache_key not in self._filter_cache:
             self._filter_cache[cache_key] = self._compute_filter_weights(
                 filt, obs_wave)
-        weights = self._filter_cache[cache_key]
+        weights, norm = self._filter_cache[cache_key]
 
-        # Convert Fnu (maggies) to Flambda (erg/s/cm^2/AA)
-        # flambda = Fnu_maggies * c / lambda^2 * 3631 Jy
-        fnu_to_flambda = lightspeed / obs_wave**2 * (3631 * jansky_cgs)
-        flambda_batch = normed_spec * fnu_to_flambda[None, :]
-
-        # Integrate: maggies = (flambda_batch @ weights) / ab_zero_counts
-        phot = flambda_batch @ weights / filt.ab_zero_counts
+        # Bandpass-averaged Fnu in maggies
+        phot = (normed_spec @ weights) / norm
 
         return phot
 
@@ -276,9 +274,9 @@ class SceneModel(ProspectorParams):
     def _compute_filter_weights(filt, obs_wave):
         """Precompute trapezoidal integration weights for a filter.
 
-        The weights encode ``T(lambda) * lambda * dw`` for the
-        trapezoidal rule, where ``T`` is the filter transmission
-        interpolated onto the model wavelength grid.
+        Weights encode ``T(lambda) / lambda * dw`` for the trapezoidal
+        rule, which gives the bandpass-averaged Fnu when dotted with a
+        spectrum in Fnu units (maggies).
 
         Parameters
         ----------
@@ -288,6 +286,9 @@ class SceneModel(ProspectorParams):
         Returns
         -------
         weights : ndarray of shape ``(n_wave,)``
+            Integration weights: T/lambda * dw.
+        norm : float
+            Normalization: sum(T/lambda * dw).
         """
         # Interpolate filter transmission onto model wavelength grid
         trans = np.interp(obs_wave, filt.wavelength, filt.transmission,
@@ -299,8 +300,11 @@ class SceneModel(ProspectorParams):
         dw[:-1] += dx / 2
         dw[1:] += dx / 2
 
-        # Integration weights: T(lambda) * lambda * dw
-        return trans * obs_wave * dw
+        # Integration weights: T(lambda) / lambda * dw
+        weights = trans / obs_wave * dw
+        norm = weights.sum()
+
+        return weights, norm
 
     def _rebin(self, model_image, output_shape):
         """Resample model image to the observation pixel grid.

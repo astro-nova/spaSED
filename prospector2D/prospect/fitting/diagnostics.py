@@ -15,12 +15,12 @@ import jax.numpy as jnp
 from jax.scipy.signal import fftconvolve
 
 from ..models.jax_scene_model import (
-    jax_predict, _filter_project_batch, _filter_project_all,
-    _rebin, _luminosity_distance_mpc,
+    jax_predict, _filter_project_all,
+    _rebin, _luminosity_distance_mpc, _LN10,
 )
 from ..models.spatial_priors import SpatialPriorSet
 from ..sources.constants import to_cgs_at_10pc as to_cgs
-from ..sources.constants import lightspeed, jansky_cgs
+from ..sources.constants import jansky_cgs
 
 
 __all__ = ["profile_forward_model", "diagnose_posterior"]
@@ -131,21 +131,20 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
         lumdist = _luminosity_distance_mpc(zred)
         lumdist_safe = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
         mass = params["mass"]
-        log_norms = (jnp.log(mass)
-                     + jnp.log(to_cgs / (3631 * jansky_cgs))
-                     + jnp.log1p(zred)
-                     - 2.0 * jnp.log(lumdist_safe * 1e5))
-        return log_spec_batch + log_norms[:, None]
+        ln_norms = (jnp.log(mass)
+                    + jnp.log(to_cgs / (3631 * jansky_cgs))
+                    + jnp.log1p(zred)
+                    - 2.0 * jnp.log(lumdist_safe * 1e5))
+        # Speculator output is log10; convert to ln before adding ln norms
+        return log_spec_batch * _LN10 + ln_norms[:, None]
 
-    log_normed_spec = _time("flux_normalization", _normalize)
-
-    obs_wave = jnp.array(sps.wavelengths) * (1 + zred)
+    ln_normed_spec = _time("flux_normalization", _normalize)
 
     # 4. Batched filter projection (all filters in one matmul)
     combined_filter_matrix = model._combined_filter_matrix
     all_phot = _time("filter_project_all",
-                     lambda: _filter_project_all(log_normed_spec, obs_wave,
-                                                  combined_filter_matrix))
+                     lambda: _filter_project_all(ln_normed_spec,
+                                                 combined_filter_matrix))
 
     # 5-6. Per-observation: PSF convolution, rebinning
     for i, obs_d in enumerate(obs_data_list):

@@ -8,13 +8,9 @@ from jax.scipy.signal import fftconvolve
 
 from .parameters import ProspectorParams
 from ..sources.constants import to_cgs_at_10pc as to_cgs
-from ..sources.constants import lightspeed, jansky_cgs
+from ..sources.constants import jansky_cgs
 
-
-# Precomputed log-constant: log(to_cgs * lightspeed).
-# The 3631*jansky_cgs factor in unit_conversion and fnu_to_flambda cancels,
-# leaving:  flambda = spec * mass * to_cgs * c * (1+z) / d^2 / wave^2
-_LOG_TOCGS_C = float(np.log(to_cgs * lightspeed))
+_LN10 = float(np.log(10.0))
 
 
 # WMAP9 cosmology parameters for JAX-compatible luminosity distance
@@ -87,6 +83,10 @@ def _rebin(model_image, output_shape):
 def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
     """Precompute trapezoidal integration weights for a filter.
 
+    Weights encode ``T(lambda) / lambda * dw`` for the trapezoidal rule,
+    which gives the bandpass-averaged Fnu when dotted with a spectrum
+    in Fnu units (maggies).
+
     Parameters
     ----------
     filt_wavelength : array
@@ -99,6 +99,9 @@ def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
     Returns
     -------
     weights : jnp.ndarray of shape ``(n_wave,)``
+        Integration weights: T/lambda * dw.
+    norm : float
+        Normalization: sum(T/lambda * dw).
     """
     trans = jnp.interp(obs_wave, jnp.array(filt_wavelength),
                        jnp.array(filt_transmission),
@@ -107,74 +110,50 @@ def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
     dx = jnp.diff(obs_wave)
     dw = dw.at[:-1].add(dx / 2)
     dw = dw.at[1:].add(dx / 2)
-    return trans * obs_wave * dw
+    weights = trans / obs_wave * dw
+    norm = float(jnp.sum(weights))
+    return weights, norm
 
 
-def _filter_project_batch(normed_spec, obs_wave, filter_weights,
-                          ab_zero_counts):
-    """Project all pixel spectra through a filter.
-
-    Parameters
-    ----------
-    normed_spec : jnp.ndarray of shape ``(n_pix, n_wave)``
-        Flux-normalized spectra in maggies (Fnu).
-    obs_wave : jnp.ndarray of shape ``(n_wave,)``
-    filter_weights : jnp.ndarray of shape ``(n_wave,)``
-    ab_zero_counts : float
-        AB zero-point normalization for the filter.
-
-    Returns
-    -------
-    phot : jnp.ndarray of shape ``(n_pix,)``
-    """
-    fnu_to_flambda = lightspeed / obs_wave**2 * (3631 * jansky_cgs)
-    flambda_batch = normed_spec * fnu_to_flambda[None, :]
-    return flambda_batch @ filter_weights / ab_zero_counts
-
-
-def _filter_project_all(log_normed_spec, obs_wave, combined_filter_matrix):
+def _filter_project_all(log_normed_spec, combined_filter_matrix):
     """Project all pixel spectra through ALL filters in one matmul.
 
-    Works in log-space to avoid float32 overflow of the intermediate
-    spectrum.  The ``fnu_to_flambda`` conversion is absorbed into the
-    log-domain before exponentiation, and a clip prevents overflow at
-    out-of-band wavelengths (where filter weights are zero).
+    Works in log-space to avoid float32 overflow: exponentiates the
+    Fnu(maggies) spectrum once, then dots with pre-normalized filter
+    weights.
 
     Parameters
     ----------
     log_normed_spec : jnp.ndarray of shape ``(n_pix, n_wave)``
-        **Log** flux-density spectra (log Fnu in maggies).
-    obs_wave : jnp.ndarray of shape ``(n_wave,)``
-        Observed-frame wavelengths in Angstroms.
+        ln(Fnu) in maggies (natural log).
     combined_filter_matrix : jnp.ndarray of shape ``(n_wave, n_filters)``
-        Stacked filter weights with ``ab_zero_counts`` pre-divided out.
+        Stacked filter weights (T/lambda * dw), pre-divided by their
+        per-filter normalization sums.
 
     Returns
     -------
     all_phot : jnp.ndarray of shape ``(n_pix, n_filters)``
-        Photometric flux for every pixel in every filter.
+        Photometric flux for every pixel in every filter, in maggies.
     """
-    log_fnu_to_flambda = (jnp.log(lightspeed)
-                          - 2.0 * jnp.log(obs_wave)
-                          + jnp.log(3631 * jansky_cgs))
-    log_flambda = log_normed_spec + log_fnu_to_flambda[None, :]
     # Clip to float32-safe range; only affects out-of-band wavelengths
     # where combined_filter_matrix is zero.
-    flambda_batch = jnp.exp(jnp.clip(log_flambda, -87.0, 87.0))
-    return flambda_batch @ combined_filter_matrix
+    fnu_batch = jnp.exp(jnp.clip(log_normed_spec, -87.0, 87.0))
+    return fnu_batch @ combined_filter_matrix
 
 
-def _predict_image(normed_spec, obs_wave, psf, filter_weights,
-                   ab_zero_counts, output_shape, n_y, n_x):
+def _predict_image(normed_spec, psf, filter_weights, filter_norm,
+                   output_shape, n_y, n_x):
     """Generate a model image for one observation.
 
     Parameters
     ----------
     normed_spec : jnp.ndarray of shape ``(n_pix, n_wave)``
-    obs_wave : jnp.ndarray of shape ``(n_wave,)``
+        Flux-normalized spectra in maggies (Fnu).
     psf : jnp.ndarray of shape ``(ky, kx)``
     filter_weights : jnp.ndarray of shape ``(n_wave,)``
-    ab_zero_counts : float
+        Integration weights: T/lambda * dw.
+    filter_norm : float
+        Normalization: sum(T/lambda * dw).
     output_shape : tuple of (int, int)
         Target observation shape ``(n_y_obs, n_x_obs)``.
     n_y, n_x : int
@@ -185,10 +164,8 @@ def _predict_image(normed_spec, obs_wave, psf, filter_weights,
     model_image : jnp.ndarray
         Predicted image resampled to observation pixel scale.
     """
-    phot = _filter_project_batch(normed_spec, obs_wave, filter_weights,
-                                 ab_zero_counts)
+    phot = (normed_spec @ filter_weights) / filter_norm
     model_image = phot.reshape(n_y, n_x)
-    # Convolve with PSF on the fine model grid before any resampling
     model_image = fftconvolve(model_image, psf, mode='same')
     if (n_y, n_x) != output_shape:
         model_image = _rebin(model_image, output_shape)
@@ -214,7 +191,7 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
 
     obs_data_list : list of dict
         Precomputed observation metadata. Each dict contains JAX arrays for
-        ``psf``, ``filter_weights``, ``ab_zero_counts``, ``output_shape``.
+        ``psf``, ``filter_weights``, ``filter_norm``, ``output_shape``.
 
     shared_param_names : list of str
     spatial_param_names : list of str
@@ -250,11 +227,14 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
 
     sps.update(**pixel_params)
     theta_batch = sps._build_theta_batch()
-    log_spec_batch = sps.log_spectrum_batch(theta_batch)
+    # Speculator returns log10(Lsun/Hz/Msun); convert to natural log
+    log10_spec_batch = sps.log_spectrum_batch(theta_batch)
+    ln_spec_batch = log10_spec_batch * _LN10
 
-    # Flux normalization — all in log-space to avoid float32 overflow.
-    # The 3631*jansky_cgs factor in unit_conversion cancels with the one
-    # in fnu_to_flambda, so: norms = mass * to_cgs/(3631*j) * (1+z) / d^2
+    # Flux normalization in log-space (natural log throughout).
+    # Fnu(maggies) = Lnu(Lsun/Hz/Msun) * mass * Lsun * (1+z) / (4pi dL^2)
+    #                / (3631 * jansky_cgs)
+    # where to_cgs = Lsun / (4pi (10pc)^2), dfactor = (dL/10pc)^2
     zred_val = params.get("zred", jnp.array([0.0]))
     zred = jnp.where(zred_val.size > 0, zred_val[0], 0.0)
 
@@ -263,18 +243,17 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
     # avoid division by zero when zred is 0 or very small.
     lumdist = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
     mass = params["mass"]
-    log_norms = (jnp.log(mass)
-                 + jnp.log(to_cgs / (3631 * jansky_cgs))
-                 + jnp.log1p(zred)
-                 - 2.0 * jnp.log(lumdist * 1e5))
-    log_normed_spec = log_spec_batch + log_norms[:, None]
+    ln_norms = (jnp.log(mass)
+                + jnp.log(to_cgs / (3631 * jansky_cgs))
+                + jnp.log1p(zred)
+                - 2.0 * jnp.log(lumdist * 1e5))
+    ln_normed_spec = ln_spec_batch + ln_norms[:, None]
 
     # Observed-frame wavelengths
     obs_wave = jnp.array(sps.wavelengths) * (1 + zred)
 
     # Batched filter projection: one matmul for all filters
-    all_phot = _filter_project_all(log_normed_spec, obs_wave,
-                                   combined_filter_matrix)
+    all_phot = _filter_project_all(ln_normed_spec, combined_filter_matrix)
 
     # Per-observation PSF convolution and rebinning
     predictions = []
@@ -389,20 +368,17 @@ class JaxSceneModel(ProspectorParams):
         combined_cols = []
         for obs in observations:
             filt = obs._filter
-            weights = _compute_filter_weights(
+            weights, norm = _compute_filter_weights(
                 filt.wavelength, filt.transmission, ref_wave)
-            abc = float(filt.ab_zero_counts)
             obs_data_list.append({
                 "psf": jnp.array(obs.psf, dtype=jnp.float32),
                 "filter_weights": weights,
-                "ab_zero_counts": abc,
+                "filter_norm": norm,
                 "output_shape": tuple(obs.flux.shape),
-                "filter_wavelength": jnp.array(filt.wavelength),
-                "filter_transmission": jnp.array(filt.transmission),
             })
-            # Pre-divide by ab_zero_counts so the batched matmul needs
+            # Pre-divide by norm so the batched matmul needs
             # no per-filter normalization at runtime.
-            combined_cols.append(weights / abc)
+            combined_cols.append(weights / norm)
 
         # (n_wave, n_filters) — one matmul replaces N per-filter projections
         self._combined_filter_matrix = jnp.stack(combined_cols, axis=1)

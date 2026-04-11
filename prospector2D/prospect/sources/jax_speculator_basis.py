@@ -284,7 +284,8 @@ class JaxSpeculatorBasis:
         Returns
         -------
         log_spec : jnp.ndarray of shape ``(n_pix, n_wave)``
-            Log-spectrum at the stitched wavelength grid.
+            Log10-spectrum (log10 of Lsun/Hz per Msun formed) at the
+            stitched wavelength grid.
         """
         log_specs = [self._forward_sub_model(w, theta_batch)
                      for w in self._sub_models]
@@ -315,7 +316,8 @@ class JaxSpeculatorBasis:
         theta_batch = theta[None, :]  # (1, n_params)
 
         log_spec = self.log_spectrum_batch(theta_batch)[0]
-        spec = jnp.exp(log_spec)
+        # Speculator outputs log10(Lsun/Hz/Msun)
+        spec = 10.0 ** log_spec
 
         return self._wavelengths.copy(), spec, 1.0
 
