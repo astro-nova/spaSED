@@ -284,7 +284,7 @@ class JaxSpeculatorBasis:
         Returns
         -------
         log_spec : jnp.ndarray of shape ``(n_pix, n_wave)``
-            Log10-spectrum (log10 of Lsun/Hz per Msun formed) at the
+            Log-spectrum (ln of Lsun/AA per Msun formed) at the
             stitched wavelength grid.
         """
         log_specs = [self._forward_sub_model(w, theta_batch)
@@ -306,7 +306,7 @@ class JaxSpeculatorBasis:
             Rest-frame wavelength in Angstroms.
 
         spectrum : jnp.ndarray of shape ``(nwave,)``
-            Spectral flux density in Lsun/Hz per solar mass formed.
+            Spectral luminosity density in Lsun/AA per solar mass formed.
 
         mass_fraction : float
             Always 1.0 (speculator does not track mass loss).
@@ -316,8 +316,8 @@ class JaxSpeculatorBasis:
         theta_batch = theta[None, :]  # (1, n_params)
 
         log_spec = self.log_spectrum_batch(theta_batch)[0]
-        # Speculator outputs log10(Lsun/Hz/Msun)
-        spec = 10.0 ** log_spec
+        # Speculator outputs ln(Lsun/AA/Msun)
+        spec = jnp.exp(log_spec)
 
         return self._wavelengths.copy(), spec, 1.0
 

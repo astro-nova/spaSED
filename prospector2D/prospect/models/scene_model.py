@@ -5,7 +5,7 @@ from skimage.transform import resize
 
 from .parameters import ProspectorParams
 from ..sources.constants import to_cgs_at_10pc as to_cgs
-from ..sources.constants import cosmo, jansky_cgs
+from ..sources.constants import cosmo
 
 
 __all__ = ["SceneModel"]
@@ -139,13 +139,13 @@ class SceneModel(ProspectorParams):
         sps.update(**pixel_params)
 
         # Batched speculator evaluation: (n_pix, n_wave)
-        # log_spectrum_batch returns log10(Lsun/Hz/Msun)
+        # log_spectrum_batch returns ln(Lsun/AA/Msun)
         theta_batch = sps._build_theta_batch()
-        spec_batch = 10.0 ** sps.log_spectrum_batch(theta_batch)
+        spec_batch = np.exp(sps.log_spectrum_batch(theta_batch))
 
-        # Per-pixel flux normalization
+        # Per-pixel flux normalization: Lsun/AA/Msun -> Flambda [erg/s/cm^2/AA]
         norms = self._compute_flux_norms()
-        normed_spec = spec_batch * norms[:, None]
+        flambda_batch = spec_batch * norms[:, None]
 
         # Observed-frame wavelength (shared redshift)
         zred = self._get_shared_param('zred', default=0.0)
@@ -154,7 +154,7 @@ class SceneModel(ProspectorParams):
         # Generate prediction for each image observation
         predictions = []
         for obs in observations:
-            pred = self._predict_image(obs, normed_spec, obs_wave)
+            pred = self._predict_image(obs, flambda_batch, obs_wave)
             predictions.append(pred)
 
         return predictions, 1.0
@@ -181,7 +181,16 @@ class SceneModel(ProspectorParams):
         return float(np.atleast_1d(val)[0])
 
     def _compute_flux_norms(self):
-        """Compute per-pixel flux normalization (Lsun/Hz/Msun -> maggies).
+        """Compute per-pixel flux normalization (Lsun/AA/Msun -> erg/s/cm^2/AA).
+
+        Converts the speculator rest-frame luminosity density to observed-frame
+        flux density at the observer:
+
+            Flambda = Llambda * mass * (Lsun / 4pi d^2) * (1+z)
+
+        where the (1+z) accounts for cosmological bandwidth compression.
+        ``to_cgs = Lsun / (4pi (10pc)^2)`` is the reference normalization,
+        and ``dfactor = (d_L / 10pc)^2`` rescales to the actual distance.
 
         Returns
         -------
@@ -195,14 +204,13 @@ class SceneModel(ProspectorParams):
             lumdist = cosmo.luminosity_distance(zred).to('Mpc').value
 
         dfactor = (lumdist * 1e5)**2
-        unit_conversion = to_cgs / (3631 * jansky_cgs) * (1 + zred)
 
         # Mass is spatial: shape (n_pix,) or (n_pix * 1,)
         mass = self.params['mass']
 
-        return mass * unit_conversion / dfactor
+        return mass * to_cgs * (1 + zred) / dfactor
 
-    def _predict_image(self, obs, normed_spec, obs_wave):
+    def _predict_image(self, obs, flambda_batch, obs_wave):
         """Generate model image for one ImageObservation.
 
         Parameters
@@ -210,8 +218,8 @@ class SceneModel(ProspectorParams):
         obs : ImageObservation
             The observation to predict.
 
-        normed_spec : ndarray of shape ``(n_pix, n_wave)``
-            Flux-normalized spectra in maggies for all model pixels.
+        flambda_batch : ndarray of shape ``(n_pix, n_wave)``
+            Flux-density spectra in erg/s/cm^2/AA for all model pixels.
 
         obs_wave : ndarray of shape ``(n_wave,)``
             Observed-frame wavelengths in Angstroms.
@@ -222,7 +230,7 @@ class SceneModel(ProspectorParams):
             Predicted image in maggies, same shape as ``obs.flux``.
         """
         # Project spectra through filter for all pixels
-        phot = self._filter_project_batch(obs, normed_spec, obs_wave)
+        phot = self._filter_project_batch(obs, flambda_batch, obs_wave)
 
         # Reshape to model image grid
         model_image = phot.reshape(self.pixel_grid.n_y, self.pixel_grid.n_x)
@@ -235,19 +243,20 @@ class SceneModel(ProspectorParams):
 
         return model_image
 
-    def _filter_project_batch(self, obs, normed_spec, obs_wave):
-        """Project all pixel spectra through a filter simultaneously.
+    def _filter_project_batch(self, obs, flambda_batch, obs_wave):
+        """Project all pixel Flambda spectra through a filter to get maggies.
 
-        Computes the bandpass-averaged Fnu in maggies directly:
-            maggies_band = sum(Fnu_maggie * T/lambda * dw) / sum(T/lambda * dw)
+        Computes:  maggies = sum(Flambda * T * lambda * dw) / ab_zero_counts
 
-        This avoids an unnecessary round-trip through CGS Flambda units.
+        where ab_zero_counts = sum(Flambda_AB * T * lambda * dw) for the
+        AB reference spectrum. The weights are pre-divided by ab_zero_counts
+        so a single dot product gives maggies directly.
 
         Parameters
         ----------
         obs : ImageObservation
-        normed_spec : ndarray of shape ``(n_pix, n_wave)``
-            Spectra in maggies (Fnu units).
+        flambda_batch : ndarray of shape ``(n_pix, n_wave)``
+            Spectra in erg/s/cm^2/AA.
         obs_wave : ndarray of shape ``(n_wave,)``
             Observed-frame wavelengths in Angstroms.
 
@@ -263,20 +272,16 @@ class SceneModel(ProspectorParams):
         if cache_key not in self._filter_cache:
             self._filter_cache[cache_key] = self._compute_filter_weights(
                 filt, obs_wave)
-        weights, norm = self._filter_cache[cache_key]
+        weights = self._filter_cache[cache_key]
 
-        # Bandpass-averaged Fnu in maggies
-        phot = (normed_spec @ weights) / norm
-
-        return phot
+        return flambda_batch @ weights
 
     @staticmethod
     def _compute_filter_weights(filt, obs_wave):
-        """Precompute trapezoidal integration weights for a filter.
+        """Precompute normalized filter integration weights.
 
-        Weights encode ``T(lambda) / lambda * dw`` for the trapezoidal
-        rule, which gives the bandpass-averaged Fnu when dotted with a
-        spectrum in Fnu units (maggies).
+        Returns weights = T(lambda) * lambda * dw / ab_zero_counts,
+        so that ``Flambda @ weights`` gives maggies directly.
 
         Parameters
         ----------
@@ -286,9 +291,6 @@ class SceneModel(ProspectorParams):
         Returns
         -------
         weights : ndarray of shape ``(n_wave,)``
-            Integration weights: T/lambda * dw.
-        norm : float
-            Normalization: sum(T/lambda * dw).
         """
         # Interpolate filter transmission onto model wavelength grid
         trans = np.interp(obs_wave, filt.wavelength, filt.transmission,
@@ -300,11 +302,8 @@ class SceneModel(ProspectorParams):
         dw[:-1] += dx / 2
         dw[1:] += dx / 2
 
-        # Integration weights: T(lambda) / lambda * dw
-        weights = trans / obs_wave * dw
-        norm = weights.sum()
-
-        return weights, norm
+        # Integration weights: T * lambda * dw / ab_zero_counts -> maggies
+        return trans * obs_wave * dw / filt.ab_zero_counts
 
     def _rebin(self, model_image, output_shape):
         """Resample model image to the observation pixel grid.

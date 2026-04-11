@@ -181,7 +181,7 @@ class SpeculatorBasis(object):
             Rest-frame wavelength in Angstroms.
 
         spectrum : ndarray of shape ``(nwave,)``
-            Spectral flux density in Lsun/Hz per solar mass formed.
+            Spectral luminosity density in Lsun/AA per solar mass formed.
 
         mass_fraction : float
             Fraction of formed stellar mass still surviving. Returns 1.0
@@ -195,8 +195,8 @@ class SpeculatorBasis(object):
         log_spec_full = np.concatenate(log_specs)
 
         # Select unique wavelength entries (handles any overlap at boundaries)
-        # Speculator outputs log10(Lsun/Hz/Msun)
-        spec = 10.0 ** log_spec_full[self._wave_idx]
+        # Speculator outputs ln(Lsun/AA/Msun)
+        spec = np.exp(log_spec_full[self._wave_idx])
 
         return self._wavelengths.copy(), spec, 1.0
 
@@ -346,7 +346,7 @@ class SpeculatorBasis(object):
         Returns
         -------
         log_spec : ndarray of shape ``(n_pix, n_wave)``
-            Log10-spectrum (log10 of Lsun/Hz per Msun formed) at the
+            Log-spectrum (ln of Lsun/AA per Msun formed) at the
             stitched wavelength grid.
         """
         log_specs = [m.log_spectrum_(theta_batch) for m in self._models]
