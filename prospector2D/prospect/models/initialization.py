@@ -158,29 +158,48 @@ def fit_sersic_2d(image, mask=None, x0_init=None, y0_init=None):
     return best, model
 
 
-def _flux_to_luminosity(flux_maggies, zred, pixel_scale_arcsec):
-    """Convert per-pixel flux in maggies to rest-frame luminosity in Lsun.
+def _flux_to_luminosity(flux_density_maggies, zred, pixel_scale_arcsec):
+    """Convert per-pixel flux density to rest-frame luminosity in Lsun.
+
+    The input is **flux density per pixel** (maggies), which is what the
+    Sersic fitting produces. To convert to luminosity:
+
+    1. Each pixel subtends a solid angle Omega = (pixel_scale)^2 in steradians
+    2. Per-pixel flux (maggies) -> flux density (Jy/sr) via Omega
+    3. Flux density -> observed-frame F_nu (erg/s/cm^2/Hz)
+    4. Apply luminosity distance and (1+z) redshift factor
+    5. Divide by solar flux density to get Lsun
 
     Parameters
     ----------
-    flux_maggies : float or ndarray
-        Flux in maggies (per pixel).
+    flux_density_maggies : float or ndarray
+        Flux density per pixel in maggies. The pixel scale is needed
+        to convert to physical flux.
     zred : float
         Redshift of the galaxy.
     pixel_scale_arcsec : float
-        Pixel scale in arcsec/pixel (used only for documentation;
-        the flux is already per-pixel).
+        Pixel scale in arcsec/pixel. Used to compute the solid angle
+        subtended by each pixel.
 
     Returns
     -------
-    luminosity : same shape as flux_maggies
+    luminosity : same shape as flux_density_maggies
         Luminosity in solar luminosities (Lsun).
     """
     from ..sources.constants import cosmo
 
-    # maggies -> erg/s/cm^2/Hz
-    # 1 maggie = 3631 Jy = 3.631e-20 erg/s/cm^2/Hz
-    fnu_cgs = flux_maggies * 3.631e-20
+    # Pixel solid angle in steradians
+    # 1 arcsec = 1/3600 degree = (1/3600) * pi/180 radians
+    arcsec_to_rad = np.pi / (180.0 * 3600.0)
+    pixel_sr = (pixel_scale_arcsec * arcsec_to_rad) ** 2
+
+    # Per-pixel flux (maggies) is the integral of flux density over the pixel.
+    # To get flux density (Jy/sr), divide by solid angle.
+    # 1 maggie = 3631 Jy
+    flux_density_jy_sr = (flux_density_maggies * 3631.0) / pixel_sr
+
+    # Flux density in CGS: Jy = 1e-23 erg/s/cm^2/Hz
+    fnu_cgs = flux_density_jy_sr * 1e-23
 
     # Luminosity distance
     if zred > 0:
@@ -188,19 +207,22 @@ def _flux_to_luminosity(flux_maggies, zred, pixel_scale_arcsec):
     else:
         d_L_cm = 10.0 * 3.0857e18  # 10 pc in cm
 
-    # Lnu = 4 pi dL^2 * fnu * (1+z)  [erg/s/Hz, rest frame]
+    # Rest-frame luminosity density:
+    # L_nu = 4 pi d_L^2 * f_nu * (1+z)  [erg/s/Hz]
     L_nu = 4.0 * np.pi * d_L_cm**2 * fnu_cgs * (1.0 + zred)
 
-    # Convert to Lsun:  Lsun = 3.828e33 erg/s, but we need per-Hz.
-    # Solar luminosity in AB: M_sun_AB ~ 4.64 (r-band), varies by band.
-    # Instead, use the AB absolute magnitude of the Sun to get Lsun_nu.
-    # Lsun_nu(AB) = 3631 Jy * 10^(-0.4 * Msun_AB) at 10 pc
-    # For simplicity, express L in units of Lsun_nu where
-    # Lsun_nu = 4pi*(10pc)^2 * 3631 Jy = known constant.
-    d_10pc_cm = 10.0 * 3.0857e18
-    L_sun_nu = 4.0 * np.pi * d_10pc_cm**2 * 3.631e-20  # erg/s/Hz for 1 maggie at 10pc
+    # Convert to Lsun via the solar AB flux density.
+    # The AB magnitude system is defined such that an object with
+    # flux 3631 Jy has m_AB = 0. The Sun's AB magnitude is M_sun,AB ~ 4.83
+    # (this varies slightly with band, but is a good average).
+    # L_sun / F_sun = 4 pi d_sun^2, where d_sun = 10 pc and
+    # F_sun(3631 Jy zero point) = 3631 Jy * 10^(-0.4 * 4.83) Jy
+    M_sun_AB = 4.83
+    F_sun_jy = 3631.0 * 10.0 ** (-0.4 * M_sun_AB)
+    d_sun_cm = 10.0 * 3.0857e18
+    L_sun_erg_s_hz = 4.0 * np.pi * d_sun_cm**2 * F_sun_jy * 1e-23
 
-    return L_nu / L_sun_nu
+    return L_nu / L_sun_erg_s_hz
 
 
 def initialize_logmass_from_image(observation, pixel_grid, band, zred,
@@ -224,8 +246,13 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
     observation : ImageObservation
         The reference-band observation.  Should be a band that traces
         stellar mass in the rest frame (e.g., rest-frame r, i, H).
-        The image must be in maggies (or counts with a ``zeropoint``
-        applied at construction).
+
+        **IMPORTANT**: The observation's ``flux`` array must be in maggies.
+        If your raw data is in counts, pass a ``zeropoint`` to the
+        ``ImageObservation`` constructor so that it converts counts ->
+        maggies automatically. If your data is already in maggies (or
+        another flux unit), the conversion to luminosity and mass will
+        be incorrect.
 
     pixel_grid : PixelGrid
         The model pixel grid onto which masses will be distributed.
@@ -268,6 +295,21 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
                 f"Available bands: {list(DEFAULT_ML_RATIOS.keys())}. "
                 f"Supply ml_ratio explicitly for other bands.")
         ml_ratio = DEFAULT_ML_RATIOS[band]
+
+    # Sanity check: observation flux should be in maggies (typically 1e-6 to 1.0)
+    # If values are huge (counts) or tiny (Jy), warn the user
+    good_flux = observation.flux[observation.mask]
+    if len(good_flux) > 0:
+        median_flux = np.median(good_flux[good_flux > 0])
+        if median_flux > 1000:
+            raise ValueError(
+                f"Median flux is {median_flux:.1e}, which looks like counts, "
+                f"not maggies. Did you forget to pass a zeropoint to "
+                f"ImageObservation?")
+        elif median_flux < 1e-10:
+            raise ValueError(
+                f"Median flux is {median_flux:.1e}, which is suspiciously small. "
+                f"Make sure your flux is in maggies, not Jy or some other unit.")
 
     # Fit Sersic on the observation grid
     # observation.mask uses internal convention (True=good)
