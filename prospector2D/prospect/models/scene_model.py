@@ -1,7 +1,7 @@
 import numpy as np
 from copy import deepcopy
 from scipy.signal import fftconvolve
-from skimage.transform import rescale
+from skimage.transform import resize
 
 from .parameters import ProspectorParams
 from ..sources.constants import to_cgs_at_10pc as to_cgs
@@ -226,11 +226,11 @@ class SceneModel(ProspectorParams):
         # Reshape to model image grid
         model_image = phot.reshape(self.pixel_grid.n_y, self.pixel_grid.n_x)
 
-        # Convolve with PSF
+        # Convolve with PSF on the fine model grid
         model_image = fftconvolve(model_image, obs.psf, mode='same')
 
-        # Rebin to observation pixel scale
-        model_image = self._rebin(model_image, obs.pixel_scale)
+        # Resample to observation pixel grid
+        model_image = self._rebin(model_image, obs.flux.shape)
 
         return model_image
 
@@ -302,30 +302,34 @@ class SceneModel(ProspectorParams):
         # Integration weights: T(lambda) * lambda * dw
         return trans * obs_wave * dw
 
-    def _rebin(self, model_image, obs_pixel_scale):
-        """Integer-factor rebinning from model grid to observation grid.
+    def _rebin(self, model_image, output_shape):
+        """Resample model image to the observation pixel grid.
 
-        Uses skimage's rescale function with bilinear interpolation (order=1).
-        Multiplies by f^2 to conserve flux when changing pixel area.
+        Uses skimage's ``resize`` with bilinear interpolation, which supports
+        non-integer scale factors. Total flux is conserved by multiplying by the
+        ratio of input to output pixel counts.
 
         Parameters
         ----------
         model_image : ndarray of shape ``(n_y_model, n_x_model)``
-        obs_pixel_scale : float
+        output_shape : tuple of (int, int)
+            Target ``(n_y_obs, n_x_obs)`` shape from the observation.
 
         Returns
         -------
         rebinned : ndarray of shape ``(n_y_obs, n_x_obs)``
         """
-        f = self.pixel_grid.rebin_factor(obs_pixel_scale)
-        if f == 1:
+        if model_image.shape == output_shape:
             return model_image
 
-        # Rescale by 1/f (downsampling from model grid to observation grid)
-        rebinned = rescale(model_image, 1.0 / f, order=1)
+        n_in = model_image.shape[0] * model_image.shape[1]
+        n_out = output_shape[0] * output_shape[1]
 
-        # Multiply by f^2 to conserve flux when pixel area increases
-        return rebinned * (f ** 2)
+        # resize interpolates (conserves surface brightness), so scale by the
+        # pixel-count ratio to conserve total flux
+        rebinned = resize(model_image, output_shape, order=1,
+                          anti_aliasing=True, preserve_range=True)
+        return rebinned * (n_in / n_out)
 
     def get_pixel_map(self, param_name):
         """Extract a 2D map of a spatial parameter's current values.

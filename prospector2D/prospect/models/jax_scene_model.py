@@ -16,26 +16,27 @@ __all__ = ["JaxSceneModel"]
 
 # --- Pure JAX functions for the forward model ---
 
-def _rebin_block_sum(model_image, factor):
-    """Flux-conserving integer-factor downsampling via block summation.
+def _rebin(model_image, output_shape):
+    """Flux-conserving resampling to an arbitrary output shape.
+
+    Uses ``jax.image.resize`` with bilinear interpolation, which supports
+    non-integer scale factors. Total flux is conserved by multiplying by the
+    ratio of input to output pixel counts.
 
     Parameters
     ----------
     model_image : jnp.ndarray of shape ``(ny, nx)``
-    factor : int
-        Integer rebinning factor.
+    output_shape : tuple of (int, int)
+        Target ``(ny_out, nx_out)`` shape.
 
     Returns
     -------
-    rebinned : jnp.ndarray of shape ``(ny // factor, nx // factor)``
+    rebinned : jnp.ndarray of shape ``(ny_out, nx_out)``
     """
-    ny, nx = model_image.shape
-    ny_out = ny // factor
-    nx_out = nx // factor
-    # Trim to exact multiple if needed
-    trimmed = model_image[:ny_out * factor, :nx_out * factor]
-    # Reshape and sum over block pixels
-    return trimmed.reshape(ny_out, factor, nx_out, factor).sum(axis=(1, 3))
+    n_in = model_image.shape[0] * model_image.shape[1]
+    n_out = output_shape[0] * output_shape[1]
+    rebinned = jax.image.resize(model_image, output_shape, method="bilinear")
+    return rebinned * (n_in / n_out)
 
 
 def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
@@ -87,7 +88,7 @@ def _filter_project_batch(normed_spec, obs_wave, filter_weights,
 
 
 def _predict_image(normed_spec, obs_wave, psf, filter_weights,
-                   ab_zero_counts, rebin_factor, n_y, n_x):
+                   ab_zero_counts, output_shape, n_y, n_x):
     """Generate a model image for one observation.
 
     Parameters
@@ -97,21 +98,23 @@ def _predict_image(normed_spec, obs_wave, psf, filter_weights,
     psf : jnp.ndarray of shape ``(ky, kx)``
     filter_weights : jnp.ndarray of shape ``(n_wave,)``
     ab_zero_counts : float
-    rebin_factor : int
+    output_shape : tuple of (int, int)
+        Target observation shape ``(n_y_obs, n_x_obs)``.
     n_y, n_x : int
         Model grid dimensions.
 
     Returns
     -------
     model_image : jnp.ndarray
-        Predicted image rebinned to observation pixel scale.
+        Predicted image resampled to observation pixel scale.
     """
     phot = _filter_project_batch(normed_spec, obs_wave, filter_weights,
                                  ab_zero_counts)
     model_image = phot.reshape(n_y, n_x)
+    # Convolve with PSF on the fine model grid before any resampling
     model_image = fftconvolve(model_image, psf, mode='same')
-    if rebin_factor > 1:
-        model_image = _rebin_block_sum(model_image, rebin_factor)
+    if (n_y, n_x) != output_shape:
+        model_image = _rebin(model_image, output_shape)
     return model_image
 
 
@@ -133,7 +136,7 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
 
     obs_data_list : list of dict
         Precomputed observation metadata. Each dict contains JAX arrays for
-        ``psf``, ``filter_weights``, ``ab_zero_counts``, ``rebin_factor``.
+        ``psf``, ``filter_weights``, ``ab_zero_counts``, ``output_shape``.
 
     shared_param_names : list of str
     spatial_param_names : list of str
@@ -191,7 +194,7 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
         pred = _predict_image(
             normed_spec, obs_wave,
             obs_d["psf"], obs_d["filter_weights"],
-            obs_d["ab_zero_counts"], obs_d["rebin_factor"],
+            obs_d["ab_zero_counts"], obs_d["output_shape"],
             n_y, n_x,
         )
         predictions.append(pred)
@@ -300,13 +303,11 @@ class JaxSceneModel(ProspectorParams):
             filt = obs._filter
             weights = _compute_filter_weights(
                 filt.wavelength, filt.transmission, ref_wave)
-            rebin_factor = self.pixel_grid.rebin_factor(obs.pixel_scale)
-
             obs_data_list.append({
                 "psf": jnp.array(obs.psf, dtype=jnp.float32),
                 "filter_weights": weights,
                 "ab_zero_counts": float(filt.ab_zero_counts),
-                "rebin_factor": rebin_factor,
+                "output_shape": tuple(obs.flux.shape),
                 "filter_wavelength": jnp.array(filt.wavelength),
                 "filter_transmission": jnp.array(filt.transmission),
             })
