@@ -129,7 +129,7 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
     def _normalize():
         lumdist = _luminosity_distance_mpc(zred)
         lumdist_safe = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
-        mass = params["mass"]
+        mass = params["logmass"]
         log_norms = (jnp.log(mass)
                      + jnp.log(to_cgs)
                      + jnp.log1p(zred)
