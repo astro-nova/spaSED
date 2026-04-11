@@ -167,7 +167,8 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
               theta_jax, sps, obs_data_list,
               shared_names, spatial_names, spatial_npp,
               theta_index, config_dict, n_pix, n_y, n_x,
-              model.pixel_grid.pixel_scale))
+              model.pixel_grid.pixel_scale,
+              combined_filter_matrix))
 
     # Print results
     print("\n=== Forward Model Profile ===")
@@ -278,6 +279,7 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
             theta, sps, obs_data_list,
             shared_names, spatial_names, spatial_npp,
             theta_index, config_dict, n_pix, n_y, n_x, pix_scale,
+            model._combined_filter_matrix,
         )
         lnp = 0.0
         for pred, flux, unc, mask in zip(predictions, obs_flux_list,
@@ -434,6 +436,7 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
         theta_jax, sps, obs_data_list,
         shared_names, spatial_names, spatial_npp,
         theta_index, config_dict, n_pix, n_y, n_x, pix_scale,
+        model._combined_filter_matrix,
     )
     print("  Per-observation chi2:")
     for i, (pred, flux, unc, mask) in enumerate(

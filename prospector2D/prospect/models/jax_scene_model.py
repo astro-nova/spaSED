@@ -246,6 +246,9 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
     zred = jnp.where(zred_val.size > 0, zred_val[0], 0.0)
 
     lumdist = _luminosity_distance_mpc(zred)
+    # Floor at 1e-5 Mpc (= 10 pc, matching to_cgs_at_10pc reference) to
+    # avoid division by zero when zred is 0 or very small.
+    lumdist = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
     dfactor = (lumdist * 1e5) ** 2
     unit_conversion = to_cgs / (3631 * jansky_cgs) * (1 + zred)
     mass = params["mass"]
