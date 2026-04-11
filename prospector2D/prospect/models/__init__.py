@@ -11,6 +11,11 @@ from .sedmodel import SpecModel, HyperSpecModel, AGNSpecModel, AGNPolySpecModel
 from .pixel_grid import PixelGrid
 from .scene_model import SceneModel
 
+try:
+    from .jax_scene_model import JaxSceneModel
+except ImportError:
+    pass
+
 
 __all__ = ["ProspectorParams",
            "SpecModel",
@@ -19,5 +24,6 @@ __all__ = ["ProspectorParams",
            "AGNPolySpecModel",
            "PixelGrid",
            "SceneModel",
+           "JaxSceneModel",
            ]
 

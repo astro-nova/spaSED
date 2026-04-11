@@ -124,7 +124,7 @@ def wrap_lnp(lnpfn, observations, model, sps, **lnp_kwargs):
 
 def fit_model(observations, model, sps, lnprobfn=lnprobfn,
               optimize=False, emcee=False, nested_sampler="",
-              **kwargs):
+              jax_hmc=False, **kwargs):
     """Fit a model to observations using a number of different methods
 
     Parameters
@@ -170,6 +170,19 @@ def fit_model(observations, model, sps, lnprobfn=lnprobfn,
         Many additional emcee parameters can be provided here, see
         :py:func:`run_ensemble` for details.
 
+    jax_hmc : bool (optional, default: False)
+        If ``True``, sample from the posterior using BlackJAX NUTS (a
+        gradient-based sampler via JAX autodiff). Requires a
+        ``JaxSceneModel`` and ``JaxSpeculatorBasis``. Additional parameters
+        controlling the sampler can be passed via ``**kwargs``, including:
+
+        + ``spatial_priors``: a ``SpatialPriorSet`` or list of spatial priors
+        + ``num_warmup``: number of adaptation steps (default 500)
+        + ``num_samples``: number of production samples (default 1000)
+        + ``target_acceptance``: target acceptance rate (default 0.80)
+
+        See :py:func:`prospect.fitting.jax_sampling.run_jax_nuts` for details.
+
     dynesty : bool (optional, default: True)
         If ``True``, sample from the posterior using dynesty.  Additonal
         parameters controlling dynesty can be passed via ``**kwargs``. See
@@ -190,7 +203,7 @@ def fit_model(observations, model, sps, lnprobfn=lnprobfn,
                "in a single call to fit_model")
         raise(ValueError, msg)
 
-    if (not bool(emcee)) & (not bool(nested_sampler)) & (not optimize):
+    if (not bool(emcee)) & (not bool(nested_sampler)) & (not optimize) & (not jax_hmc):
         msg = ("No sampling or optimization routine "
                "specified by user; returning empty results")
         warnings.warn(msg)
@@ -204,6 +217,11 @@ def fit_model(observations, model, sps, lnprobfn=lnprobfn,
         # set to the best
         model.set_parameters(optres[best].x)
         output["optimization"] = (optres, topt)
+
+    if jax_hmc:
+        from .jax_sampling import run_jax_nuts
+        output["sampling"] = run_jax_nuts(observations, model, sps, **kwargs)
+        return output
 
     if emcee:
         run_sampler = run_ensemble

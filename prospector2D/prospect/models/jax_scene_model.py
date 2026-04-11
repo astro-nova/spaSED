@@ -1,0 +1,459 @@
+import numpy as np
+from copy import deepcopy
+from functools import partial
+
+import jax
+import jax.numpy as jnp
+from jax.scipy.signal import fftconvolve
+
+from .parameters import ProspectorParams
+from ..sources.constants import to_cgs_at_10pc as to_cgs
+from ..sources.constants import cosmo, lightspeed, jansky_cgs
+
+
+__all__ = ["JaxSceneModel"]
+
+
+# --- Pure JAX functions for the forward model ---
+
+def _rebin_block_sum(model_image, factor):
+    """Flux-conserving integer-factor downsampling via block summation.
+
+    Parameters
+    ----------
+    model_image : jnp.ndarray of shape ``(ny, nx)``
+    factor : int
+        Integer rebinning factor.
+
+    Returns
+    -------
+    rebinned : jnp.ndarray of shape ``(ny // factor, nx // factor)``
+    """
+    ny, nx = model_image.shape
+    ny_out = ny // factor
+    nx_out = nx // factor
+    # Trim to exact multiple if needed
+    trimmed = model_image[:ny_out * factor, :nx_out * factor]
+    # Reshape and sum over block pixels
+    return trimmed.reshape(ny_out, factor, nx_out, factor).sum(axis=(1, 3))
+
+
+def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
+    """Precompute trapezoidal integration weights for a filter.
+
+    Parameters
+    ----------
+    filt_wavelength : array
+        Filter transmission curve wavelengths.
+    filt_transmission : array
+        Filter transmission values.
+    obs_wave : jnp.ndarray of shape ``(n_wave,)``
+        Observed-frame wavelengths.
+
+    Returns
+    -------
+    weights : jnp.ndarray of shape ``(n_wave,)``
+    """
+    trans = jnp.interp(obs_wave, jnp.array(filt_wavelength),
+                       jnp.array(filt_transmission),
+                       left=0.0, right=0.0)
+    dw = jnp.zeros_like(obs_wave)
+    dx = jnp.diff(obs_wave)
+    dw = dw.at[:-1].add(dx / 2)
+    dw = dw.at[1:].add(dx / 2)
+    return trans * obs_wave * dw
+
+
+def _filter_project_batch(normed_spec, obs_wave, filter_weights,
+                          ab_zero_counts):
+    """Project all pixel spectra through a filter.
+
+    Parameters
+    ----------
+    normed_spec : jnp.ndarray of shape ``(n_pix, n_wave)``
+        Flux-normalized spectra in maggies (Fnu).
+    obs_wave : jnp.ndarray of shape ``(n_wave,)``
+    filter_weights : jnp.ndarray of shape ``(n_wave,)``
+    ab_zero_counts : float
+        AB zero-point normalization for the filter.
+
+    Returns
+    -------
+    phot : jnp.ndarray of shape ``(n_pix,)``
+    """
+    fnu_to_flambda = lightspeed / obs_wave**2 * (3631 * jansky_cgs)
+    flambda_batch = normed_spec * fnu_to_flambda[None, :]
+    return flambda_batch @ filter_weights / ab_zero_counts
+
+
+def _predict_image(normed_spec, obs_wave, psf, filter_weights,
+                   ab_zero_counts, rebin_factor, n_y, n_x):
+    """Generate a model image for one observation.
+
+    Parameters
+    ----------
+    normed_spec : jnp.ndarray of shape ``(n_pix, n_wave)``
+    obs_wave : jnp.ndarray of shape ``(n_wave,)``
+    psf : jnp.ndarray of shape ``(ky, kx)``
+    filter_weights : jnp.ndarray of shape ``(n_wave,)``
+    ab_zero_counts : float
+    rebin_factor : int
+    n_y, n_x : int
+        Model grid dimensions.
+
+    Returns
+    -------
+    model_image : jnp.ndarray
+        Predicted image rebinned to observation pixel scale.
+    """
+    phot = _filter_project_batch(normed_spec, obs_wave, filter_weights,
+                                 ab_zero_counts)
+    model_image = phot.reshape(n_y, n_x)
+    model_image = fftconvolve(model_image, psf, mode='same')
+    if rebin_factor > 1:
+        model_image = _rebin_block_sum(model_image, rebin_factor)
+    return model_image
+
+
+def jax_predict(theta, sps, obs_data_list, shared_param_names,
+                spatial_param_names, spatial_n_per_pixel, theta_index,
+                config_dict, n_pix, n_y, n_x, pixel_scale):
+    """Pure-JAX forward model: theta -> list of predicted images.
+
+    This function is designed to be wrapped with ``jax.jit`` and
+    differentiated with ``jax.grad`` for use in HMC sampling.
+
+    Parameters
+    ----------
+    theta : jnp.ndarray of shape ``(ndim,)``
+        Free parameter vector.
+
+    sps : JaxSpeculatorBasis
+        JAX spectral source (weights are accessed but not modified).
+
+    obs_data_list : list of dict
+        Precomputed observation metadata. Each dict contains JAX arrays for
+        ``psf``, ``filter_weights``, ``ab_zero_counts``, ``rebin_factor``.
+
+    shared_param_names : list of str
+    spatial_param_names : list of str
+    spatial_n_per_pixel : dict
+    theta_index : dict of str -> slice
+    config_dict : dict
+    n_pix, n_y, n_x : int
+    pixel_scale : float
+
+    Returns
+    -------
+    predictions : list of jnp.ndarray
+        One predicted image per observation.
+    """
+    # Unpack theta into parameter dict
+    params = {}
+    for k, inds in theta_index.items():
+        params[k] = theta[inds]
+
+    # Propagate fixed (non-free) parameters
+    for k, info in config_dict.items():
+        if k not in theta_index:
+            params[k] = jnp.atleast_1d(jnp.array(info["init"],
+                                                   dtype=jnp.float32))
+
+    # Build per-pixel parameter dict for speculator
+    pixel_params = {}
+    for name in shared_param_names:
+        val = params[name]
+        pixel_params[name] = val[0] if val.size == 1 else val
+    for name in spatial_param_names:
+        pixel_params[name] = params[name]
+
+    sps.update(**pixel_params)
+    theta_batch = sps._build_theta_batch()
+    spec_batch = jnp.exp(sps.log_spectrum_batch(theta_batch))
+
+    # Flux normalization
+    zred_val = params.get("zred", jnp.array([0.0]))
+    zred = zred_val[0] if zred_val.size > 0 else 0.0
+
+    lumdist = cosmo.luminosity_distance(float(zred)).to("Mpc").value
+    dfactor = (lumdist * 1e5) ** 2
+    unit_conversion = to_cgs / (3631 * jansky_cgs) * (1 + zred)
+    mass = params["mass"]
+    norms = mass * unit_conversion / dfactor
+    normed_spec = spec_batch * norms[:, None]
+
+    # Observed-frame wavelengths
+    obs_wave = jnp.array(sps.wavelengths) * (1 + zred)
+
+    # Predict each image
+    predictions = []
+    for obs_d in obs_data_list:
+        pred = _predict_image(
+            normed_spec, obs_wave,
+            obs_d["psf"], obs_d["filter_weights"],
+            obs_d["ab_zero_counts"], obs_d["rebin_factor"],
+            n_y, n_x,
+        )
+        predictions.append(pred)
+
+    return predictions
+
+
+class JaxSceneModel(ProspectorParams):
+    """JAX-differentiable 2D spatially-resolved SED model.
+
+    This is the JAX equivalent of ``SceneModel``. It inherits from
+    ``ProspectorParams`` for compatibility with the existing fitting
+    infrastructure, but its ``predict`` method uses pure JAX operations
+    that support ``jax.jit`` and ``jax.grad``.
+
+    Parameters
+    ----------
+    shared_config : dict
+        Shared (global) parameter specifications.
+
+    spatial_config : dict
+        Per-pixel parameter specifications.
+
+    pixel_grid : PixelGrid
+        Model pixel grid.
+    """
+
+    def __init__(self, shared_config, spatial_config, pixel_grid,
+                 verbose=True, **kwargs):
+        self.pixel_grid = pixel_grid
+        self._shared_param_names = list(shared_config.keys())
+        self._spatial_param_names = list(spatial_config.keys())
+        self._n_pix = pixel_grid.n_pix
+
+        self._spatial_n_per_pixel = {}
+        for name, spec in spatial_config.items():
+            self._spatial_n_per_pixel[name] = spec.get("N", 1)
+
+        # Build combined config (same as SceneModel)
+        combined_config = {}
+        for name, spec in shared_config.items():
+            combined_config[name] = deepcopy(spec)
+
+        for name, spec in spatial_config.items():
+            expanded = deepcopy(spec)
+            n_per_pixel = spec.get("N", 1)
+            n_total = self._n_pix * n_per_pixel
+            expanded["N"] = n_total
+
+            init = np.atleast_1d(spec.get("init", 0.0))
+            if init.size < n_total:
+                expanded["init"] = np.tile(init,
+                                           n_total // init.size)[:n_total]
+            else:
+                expanded["init"] = init[:n_total]
+
+            prior = spec.get("prior", None)
+            if prior is not None:
+                expanded["prior"] = self._expand_prior(prior, n_total)
+
+            if "init_disp" in spec:
+                d = np.atleast_1d(spec["init_disp"])
+                if d.size < n_total:
+                    expanded["init_disp"] = np.tile(
+                        d, n_total // max(d.size, 1))[:n_total]
+
+            combined_config[name] = expanded
+
+        param_order = self._shared_param_names + self._spatial_param_names
+        super().__init__(combined_config, verbose=verbose,
+                         param_order=param_order, **kwargs)
+
+        # Cache for precomputed observation data (populated by prepare_obs)
+        self._obs_data_cache = None
+
+    @staticmethod
+    def _expand_prior(prior, n_total):
+        """Expand a scalar prior to vector length n_total."""
+        new_prior = deepcopy(prior)
+        for k in new_prior.prior_params:
+            val = np.atleast_1d(new_prior.params.get(k, 0.0))
+            if val.size < n_total:
+                new_prior.params[k] = np.tile(
+                    val, n_total // max(val.size, 1))[:n_total]
+        return new_prior
+
+    def prepare_obs(self, observations, sps):
+        """Precompute observation metadata for the JAX forward model.
+
+        This must be called once before fitting. It converts PSFs, filter
+        weights, and other per-observation constants into JAX arrays and
+        caches them for use in the jitted forward model.
+
+        Parameters
+        ----------
+        observations : list of ImageObservation
+        sps : JaxSpeculatorBasis
+        """
+        # Use a reference wavelength grid for filter weight computation
+        zred_init = float(np.atleast_1d(
+            self.config_dict.get("zred", {}).get("init", 0.0))[0])
+        ref_wave = jnp.array(sps.wavelengths) * (1 + zred_init)
+
+        obs_data_list = []
+        for obs in observations:
+            filt = obs._filter
+            weights = _compute_filter_weights(
+                filt.wavelength, filt.transmission, ref_wave)
+            rebin_factor = self.pixel_grid.rebin_factor(obs.pixel_scale)
+
+            obs_data_list.append({
+                "psf": jnp.array(obs.psf, dtype=jnp.float32),
+                "filter_weights": weights,
+                "ab_zero_counts": float(filt.ab_zero_counts),
+                "rebin_factor": rebin_factor,
+                "filter_wavelength": jnp.array(filt.wavelength),
+                "filter_transmission": jnp.array(filt.transmission),
+            })
+
+        self._obs_data_cache = obs_data_list
+        self._sps_ref = sps
+
+    def predict(self, theta, observations, sps=None, **extras):
+        """Generate 2D model image predictions using JAX.
+
+        Parameters
+        ----------
+        theta : ndarray or jnp.ndarray of shape ``(ndim,)``
+        observations : list of ImageObservation
+        sps : JaxSpeculatorBasis
+
+        Returns
+        -------
+        predictions : list of jnp.ndarray
+        mfrac : float
+        """
+        if sps is None:
+            sps = self._sps_ref
+
+        if self._obs_data_cache is None:
+            self.prepare_obs(observations, sps)
+
+        self.set_parameters(np.asarray(theta))
+
+        theta_jax = jnp.array(theta, dtype=jnp.float32)
+
+        predictions = jax_predict(
+            theta_jax, sps, self._obs_data_cache,
+            self._shared_param_names, self._spatial_param_names,
+            self._spatial_n_per_pixel, self.theta_index,
+            self.config_dict, self._n_pix,
+            self.pixel_grid.n_y, self.pixel_grid.n_x,
+            self.pixel_grid.pixel_scale,
+        )
+
+        return predictions, 1.0
+
+    def build_log_posterior_fn(self, observations, sps, spatial_priors=None):
+        """Build a pure JAX log-posterior function for HMC sampling.
+
+        Returns a function ``log_posterior(theta) -> scalar`` that is
+        compatible with ``jax.jit`` and ``jax.grad``.
+
+        Parameters
+        ----------
+        observations : list of ImageObservation
+        sps : JaxSpeculatorBasis
+        spatial_priors : SpatialPriorSet, optional
+            Spatial priors (GMRF, radial AGN, etc.)
+
+        Returns
+        -------
+        log_posterior_fn : callable
+            ``f(theta) -> float``
+        """
+        self.prepare_obs(observations, sps)
+
+        # Precompute observed data as JAX arrays
+        obs_flux_list = []
+        obs_unc_list = []
+        obs_mask_list = []
+        for obs in observations:
+            obs_flux_list.append(jnp.array(obs.flux, dtype=jnp.float32))
+            obs_unc_list.append(jnp.array(obs.uncertainty, dtype=jnp.float32))
+            obs_mask_list.append(jnp.array(obs.mask, dtype=bool))
+
+        # Precompute prior bounds for uniform priors
+        bounds = []
+        for k, inds in self.theta_index.items():
+            prior = self.config_dict[k]["prior"]
+            try:
+                lo, hi = prior.bounds()
+                lo = np.atleast_1d(lo)
+                hi = np.atleast_1d(hi)
+            except (NotImplementedError, AttributeError):
+                n = inds.stop - inds.start
+                lo = np.full(n, -np.inf)
+                hi = np.full(n, np.inf)
+            bounds.append((inds, jnp.array(lo), jnp.array(hi)))
+
+        # Capture references for the closure
+        obs_data_list = self._obs_data_cache
+        shared_names = self._shared_param_names
+        spatial_names = self._spatial_param_names
+        spatial_npp = self._spatial_n_per_pixel
+        theta_index = self.theta_index
+        config_dict = self.config_dict
+        n_pix = self._n_pix
+        n_y = self.pixel_grid.n_y
+        n_x = self.pixel_grid.n_x
+        pix_scale = self.pixel_grid.pixel_scale
+
+        def log_posterior(theta):
+            # --- Prior: bounds check ---
+            lnp_prior = 0.0
+            for inds, lo, hi in bounds:
+                vals = theta[inds]
+                in_bounds = jnp.all((vals >= lo) & (vals <= hi))
+                lnp_prior = jnp.where(in_bounds, lnp_prior, -jnp.inf)
+
+            # --- Forward model ---
+            predictions = jax_predict(
+                theta, sps, obs_data_list,
+                shared_names, spatial_names, spatial_npp,
+                theta_index, config_dict, n_pix, n_y, n_x, pix_scale,
+            )
+
+            # --- Chi-squared likelihood ---
+            lnp_data = 0.0
+            for pred, flux, unc, mask in zip(predictions, obs_flux_list,
+                                             obs_unc_list, obs_mask_list):
+                residual = (pred - flux) * mask
+                var = unc**2
+                # Avoid division by zero in masked pixels
+                safe_var = jnp.where(mask, var, 1.0)
+                chi2 = jnp.sum(residual**2 / safe_var)
+                n_data = jnp.sum(mask)
+                lnp_data = lnp_data - 0.5 * (chi2 + n_data * jnp.log(2 * jnp.pi)
+                                              + jnp.sum(jnp.where(mask, jnp.log(safe_var), 0.0)))
+
+            # --- Spatial priors ---
+            lnp_spatial = 0.0
+            if spatial_priors is not None:
+                lnp_spatial = spatial_priors.log_prior(theta, theta_index,
+                                                       spatial_names,
+                                                       spatial_npp,
+                                                       n_y, n_x)
+
+            return lnp_prior + lnp_data + lnp_spatial
+
+        return log_posterior
+
+    def get_pixel_map(self, param_name):
+        """Extract a 2D map of a spatial parameter's current values."""
+        if param_name not in self._spatial_param_names:
+            raise ValueError(f"{param_name} is not a spatial parameter")
+
+        vals = self.params[param_name]
+        n_per_pixel = self._spatial_n_per_pixel[param_name]
+
+        if n_per_pixel == 1:
+            return vals.reshape(self.pixel_grid.n_y, self.pixel_grid.n_x)
+        else:
+            return vals.reshape(self.pixel_grid.n_y, self.pixel_grid.n_x,
+                                n_per_pixel)

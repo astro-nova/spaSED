@@ -37,6 +37,7 @@ dependencies = [
 [project.optional-dependencies]
 test = ["pytest", "pytest-xdist"]
 speculator = ["tensorflow>=2.3.0", "speculator"]
+jax = ["jax>=0.4.20", "jaxlib>=0.4.20", "blackjax>=1.0"]
 
 [project.urls]
 "Homepage" = "https://prospect.readthedocs.io/en/latest/"

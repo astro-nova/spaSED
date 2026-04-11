@@ -40,8 +40,12 @@ Prospector 2D is built as a layer on top of the existing Prospector infrastructu
 |--------|-------|---------|
 | `prospect.models.pixel_grid` | `PixelGrid` | Defines the model spatial grid (size, pixel scale) |
 | `prospect.observation.image_observation` | `ImageObservation` | 2D image data container (one per filter) |
-| `prospect.models.scene_model` | `SceneModel` | Forward model: parameters -> model images |
-| `prospect.sources.speculator_basis` | `SpeculatorBasis` | Neural emulator for fast SED evaluation |
+| `prospect.models.scene_model` | `SceneModel` | Forward model: parameters -> model images (numpy) |
+| `prospect.models.jax_scene_model` | `JaxSceneModel` | Forward model: parameters -> model images (JAX, differentiable) |
+| `prospect.models.spatial_priors` | `GMRFPrior`, `RadialAGNPrior`, `SpatialPriorSet` | Spatial priors for regularization |
+| `prospect.sources.speculator_basis` | `SpeculatorBasis` | Neural emulator for fast SED evaluation (numpy) |
+| `prospect.sources.jax_speculator_basis` | `JaxSpeculatorBasis` | Neural emulator for fast SED evaluation (JAX, differentiable) |
+| `prospect.fitting.jax_sampling` | `run_jax_nuts` | BlackJAX NUTS sampler for gradient-based posterior sampling |
 
 ### Key Design Decisions
 
@@ -180,7 +184,75 @@ For a 10x10 grid with a typical parameter set:
 | `dust2` | spatial | 100 |
 | **Total** | | **~901** |
 
-This is a high-dimensional problem. For small grids (< 10x10), emcee and dynesty work well. For larger grids, optimization-based approaches (MAP estimation) or future gradient-based samplers (HMC via JAX) may be needed.
+This is a high-dimensional problem. For small grids (< 10x10), emcee and dynesty work well. For larger grids, the JAX backend with BlackJAX NUTS (see below) enables efficient gradient-based sampling via automatic differentiation.
+
+## JAX Backend and Gradient-Based Sampling
+
+For grids larger than ~5x5, the number of free parameters (hundreds to thousands) makes ensemble and nested samplers inefficient. Prospector 2D provides a JAX backend that enables Hamiltonian Monte Carlo (HMC) sampling with automatic differentiation.
+
+### JAX Speculator
+
+`JaxSpeculatorBasis` is a drop-in replacement for `SpeculatorBasis` that reimplements the speculator neural network forward pass in pure JAX. It loads the same pre-trained pickle files and produces identical output, but supports `jax.jit` and `jax.grad`. All three wavelength sub-models (UV 100--400 nm, optical 400--1100 nm, IR 1.1--30 um) are loaded and stitched.
+
+### JAX Scene Model
+
+`JaxSceneModel` mirrors `SceneModel` but uses JAX operations throughout: `jax.scipy.signal.fftconvolve` for PSF convolution, flux-conserving block-sum rebinning, and `jnp.dot` for filter projection. It provides `build_log_posterior_fn()` which returns a pure JAX function suitable for differentiation.
+
+### Spatial Priors
+
+Spatial priors regularize the high-dimensional parameter space by encoding physical expectations about how parameters vary across the galaxy:
+
+| Prior | Class | Description |
+|-------|-------|-------------|
+| GMRF | `GMRFPrior` | Penalizes differences between adjacent pixels (4-connected). Configurable smoothing strength per parameter. |
+| Radial AGN | `RadialAGNPrior` | Penalizes AGN parameters away from the grid center. Optional. |
+
+**Recommended smoothing configuration:**
+
+| Parameter | Smoothing | Rationale |
+|-----------|-----------|-----------|
+| `mass` (stellar mass) | Moderate | Smooth mass distributions, but allow structure |
+| `logzsol` (metallicity) | Moderate--strong | Metallicity gradients are generally smooth |
+| `logsfr_ratios` (SFH) | Moderate | Spatially coherent, but localized enhancements possible |
+| `dust2` (dust) | Weak or none | Dust is patchy and irregular |
+| `fagn`, `agn_tau` | Radial decay | AGN is a nuclear point source |
+
+### BlackJAX NUTS Sampling
+
+The No-U-Turn Sampler (NUTS) from BlackJAX efficiently explores the high-dimensional posterior using gradients computed via JAX autodiff. Window adaptation tunes the step size and diagonal mass matrix during warmup.
+
+```python
+from prospect.models import JaxSceneModel, PixelGrid
+from prospect.models.spatial_priors import GMRFPrior, RadialAGNPrior, SpatialPriorSet
+from prospect.sources import JaxSpeculatorBasis
+from prospect.fitting import fit_model
+
+# 1. Build model (same interface as SceneModel)
+model = JaxSceneModel(shared_params, spatial_params, grid)
+
+# 2. Initialize JAX spectral source
+sps = JaxSpeculatorBasis(
+    model_dir='path/to/speculator/trained_models/prospector_alpha'
+)
+
+# 3. Configure spatial priors
+gmrf = GMRFPrior(smoothing={
+    'mass': 1.0,
+    'logzsol': 2.0,
+    'logsfr_ratios': 0.5,
+    # dust2 intentionally omitted (no smoothing)
+})
+agn_prior = RadialAGNPrior(r_scale=2.0)  # optional
+spatial_priors = SpatialPriorSet([gmrf, agn_prior])
+
+# 4. Fit with NUTS
+output = fit_model(obs_list, model, sps, jax_hmc=True,
+                   spatial_priors=spatial_priors,
+                   num_warmup=500, num_samples=2000)
+
+samples = output['sampling'][0]['samples']   # (2000, ndim)
+mass_map = model.get_pixel_map('mass')       # (ny, nx)
+```
 
 ## Dependencies
 
@@ -189,13 +261,22 @@ All Prospector dependencies, plus:
 - `scipy` (for `fftconvolve`)
 - `sedpy` (for filter transmission curves)
 
+For the JAX backend (optional):
+- `jax` >= 0.4.20
+- `jaxlib` >= 0.4.20
+- `blackjax` >= 1.0
+
+Install with: `pip install -e ".[jax]"`
+
 ## Repository Structure
 
 ```
 prospector2D/
   prospect/
     models/
-      scene_model.py        # SceneModel - 2D forward model
+      scene_model.py        # SceneModel - 2D forward model (numpy)
+      jax_scene_model.py    # JaxSceneModel - 2D forward model (JAX)
+      spatial_priors.py     # GMRFPrior, RadialAGNPrior, SpatialPriorSet
       pixel_grid.py         # PixelGrid - model spatial grid
       sedmodel.py           # SpecModel - existing 1D model
       parameters.py         # ProspectorParams base class
@@ -204,9 +285,12 @@ prospector2D/
       image_observation.py  # ImageObservation - 2D image data
       observation.py        # Existing 1D observation classes
     sources/
-      speculator_basis.py   # SpeculatorBasis - neural emulator
+      speculator_basis.py   # SpeculatorBasis - neural emulator (numpy)
+      jax_speculator_basis.py # JaxSpeculatorBasis - neural emulator (JAX)
       galaxy_basis.py       # FSPS-based sources
-    fitting/                # Unchanged - lnprobfn, dynesty, emcee
+    fitting/
+      fitting.py            # lnprobfn, fit_model (emcee, dynesty, JAX HMC)
+      jax_sampling.py       # run_jax_nuts - BlackJAX NUTS sampler
     likelihood/             # Unchanged - NoiseModel, chi-squared
 
 speculator/                 # Neural network emulator package
@@ -218,8 +302,8 @@ speculator/                 # Neural network emulator package
 
 ## Future Work
 
-- **Spatial priors**: adjacency penalties or Gaussian processes to enforce smooth parameter maps
-- **Gradient-based sampling**: JAX backend for HMC, enabling efficient exploration of high-dimensional parameter spaces
+- **Hierarchical smoothing**: sample GMRF smoothing strengths as hyperparameters, letting the data determine optimal regularization per parameter
+- **Gaussian process spatial priors**: GP-based priors as an alternative to GMRF for non-stationary smoothing
 - **IFU support**: extend to spectroscopic data cubes (e.g., MaNGA, SAMI, GIRMOS)
 - **Parametric morphology**: Sersic or multi-component spatial models to reduce the number of free parameters
 
