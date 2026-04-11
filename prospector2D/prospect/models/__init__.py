@@ -10,7 +10,8 @@ from .parameters import ProspectorParams
 from .sedmodel import SpecModel, HyperSpecModel, AGNSpecModel, AGNPolySpecModel
 from .pixel_grid import PixelGrid
 from .scene_model import SceneModel
-from .initialization import initialize_logmass_from_image, fit_sersic_2d
+from .initialization import (initialize_logmass_from_image, fit_sersic_2d,
+                             DEFAULT_ML_RATIOS)
 
 try:
     from .jax_scene_model import JaxSceneModel
@@ -28,5 +29,6 @@ __all__ = ["ProspectorParams",
            "JaxSceneModel",
            "initialize_logmass_from_image",
            "fit_sersic_2d",
+           "DEFAULT_ML_RATIOS",
            ]
 

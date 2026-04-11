@@ -254,23 +254,26 @@ print(f"Mean acceptance: {result['acceptance_rate'].mean():.3f}")
 
 ### Initializing Mass from a Reference Image
 
-Instead of starting every pixel at the same mass, you can initialize the `logmass` map from a rest-frame NIR image (which traces stellar mass). This fits a 2D Sersic profile and distributes the total mass accordingly:
+Instead of starting every pixel at the same mass, you can initialize the `logmass` map from a reference-band image. This fits a 2D Sersic profile and converts flux to mass using a mass-to-light ratio:
 
 ```python
 from prospect.models import initialize_logmass_from_image
 
-# Pick a rest-frame NIR observation that traces stellar mass
-ref_obs = obs_list[0]  # e.g., WFC3/IR F160W
+# Pick a rest-frame band that traces stellar mass
+ref_obs = obs_list[0]  # e.g., observed r-band for a low-z galaxy
 
 logmass_map, logmass_flat, sersic_params = initialize_logmass_from_image(
     ref_obs, grid,
-    total_logmass=10.5,  # log10(M_total / Msun)
-    logmass_floor=5.0,   # floor for empty pixels
+    band='r',        # rest-frame band -> selects M/L ~ 1.5 Msun/Lsun
+    zred=0.05,       # galaxy redshift (for flux -> luminosity conversion)
+    # ml_ratio=1.5,  # or supply your own M/L directly
 )
 
 # Use as initial values in the spatial config
 spatial_params['logmass']['init'] = logmass_flat
 ```
+
+Default M/L ratios (Chabrier IMF, from Bell et al. 2003) are provided for common rest-frame bands: `u` (2.0), `g` (1.8), `r` (1.5), `i` (1.2), `z` (1.0), `J` (0.8), `H` (0.6), `K` (0.5). Supply `ml_ratio` directly for other bands or if you have a better estimate from rest-frame colors.
 
 ### Extracting Parameter Maps
 

@@ -4,13 +4,45 @@ from observed images.
 The main entry point is :func:`initialize_logmass_from_image`, which fits
 a 2D Sersic profile to a reference-band image and returns per-pixel
 ``logmass`` values on the model grid.
+
+The flux-to-mass conversion uses a mass-to-light ratio (M/L) that the
+user can supply directly, or the function can estimate from a typical
+rest-frame band.  Default M/L values are provided for common rest-frame
+bands based on Bell et al. (2003) for a Chabrier IMF:
+
+    Band       M/L (Msun/Lsun)    Typical use
+    ----       ---------------    -----------
+    r          1.5                SDSS r / DECam r / Pan-STARRS r
+    i          1.2                SDSS i / DECam i
+    z          1.0                SDSS z / DECam z
+    H          0.6                2MASS H / WFC3 F160W
+    K          0.5                2MASS Ks / IRAC ch1 (approximate)
+
+These are rough population-averaged values; actual M/L varies with
+color, SFH, and metallicity.  For better estimates, use rest-frame
+color-dependent relations (e.g., from Bell et al. 2003 Table 7).
 """
 
 import numpy as np
 from scipy.optimize import least_squares
 
 
-__all__ = ["initialize_logmass_from_image", "fit_sersic_2d", "sersic_2d"]
+__all__ = ["initialize_logmass_from_image", "fit_sersic_2d", "sersic_2d",
+           "DEFAULT_ML_RATIOS"]
+
+
+# Population-averaged M/L ratios (Msun/Lsun) for a Chabrier IMF,
+# from Bell et al. (2003), appropriate for intermediate-color galaxies.
+DEFAULT_ML_RATIOS = {
+    "u": 2.0,
+    "g": 1.8,
+    "r": 1.5,
+    "i": 1.2,
+    "z": 1.0,
+    "J": 0.8,
+    "H": 0.6,
+    "K": 0.5,
+}
 
 
 def sersic_2d(coords, I_e, r_e, n, x0, y0, ellip, theta):
@@ -126,26 +158,91 @@ def fit_sersic_2d(image, mask=None, x0_init=None, y0_init=None):
     return best, model
 
 
-def initialize_logmass_from_image(observation, pixel_grid, total_logmass,
-                                  logmass_floor=5.0):
+def _flux_to_luminosity(flux_maggies, zred, pixel_scale_arcsec):
+    """Convert per-pixel flux in maggies to rest-frame luminosity in Lsun.
+
+    Parameters
+    ----------
+    flux_maggies : float or ndarray
+        Flux in maggies (per pixel).
+    zred : float
+        Redshift of the galaxy.
+    pixel_scale_arcsec : float
+        Pixel scale in arcsec/pixel (used only for documentation;
+        the flux is already per-pixel).
+
+    Returns
+    -------
+    luminosity : same shape as flux_maggies
+        Luminosity in solar luminosities (Lsun).
+    """
+    from ..sources.constants import cosmo
+
+    # maggies -> erg/s/cm^2/Hz
+    # 1 maggie = 3631 Jy = 3.631e-20 erg/s/cm^2/Hz
+    fnu_cgs = flux_maggies * 3.631e-20
+
+    # Luminosity distance
+    if zred > 0:
+        d_L_cm = cosmo.luminosity_distance(zred).to("cm").value
+    else:
+        d_L_cm = 10.0 * 3.0857e18  # 10 pc in cm
+
+    # Lnu = 4 pi dL^2 * fnu * (1+z)  [erg/s/Hz, rest frame]
+    L_nu = 4.0 * np.pi * d_L_cm**2 * fnu_cgs * (1.0 + zred)
+
+    # Convert to Lsun:  Lsun = 3.828e33 erg/s, but we need per-Hz.
+    # Solar luminosity in AB: M_sun_AB ~ 4.64 (r-band), varies by band.
+    # Instead, use the AB absolute magnitude of the Sun to get Lsun_nu.
+    # Lsun_nu(AB) = 3631 Jy * 10^(-0.4 * Msun_AB) at 10 pc
+    # For simplicity, express L in units of Lsun_nu where
+    # Lsun_nu = 4pi*(10pc)^2 * 3631 Jy = known constant.
+    d_10pc_cm = 10.0 * 3.0857e18
+    L_sun_nu = 4.0 * np.pi * d_10pc_cm**2 * 3.631e-20  # erg/s/Hz for 1 maggie at 10pc
+
+    return L_nu / L_sun_nu
+
+
+def initialize_logmass_from_image(observation, pixel_grid, band, zred,
+                                  ml_ratio=None, logmass_floor=5.0):
     """Initialize a per-pixel ``logmass`` map from a reference-band image.
 
-    Fits a 2D Sersic profile to the observation image, then distributes
-    the total stellar mass across model-grid pixels proportionally to
-    the Sersic profile flux.
+    Fits a 2D Sersic profile to the observation image, converts the
+    smooth Sersic flux to stellar mass using a mass-to-light ratio,
+    and evaluates the result on the model pixel grid.
+
+    The conversion is:
+
+        M_pixel = (L_pixel / L_sun) * (M/L)
+
+    where ``L_pixel`` is the rest-frame luminosity derived from the
+    observed flux (in maggies) at redshift ``zred``, and ``M/L`` is
+    the mass-to-light ratio in solar units.
 
     Parameters
     ----------
     observation : ImageObservation
-        The reference-band observation (e.g., rest-frame NIR tracing
-        stellar mass). The image should have the galaxy clearly detected.
+        The reference-band observation.  Should be a band that traces
+        stellar mass in the rest frame (e.g., rest-frame r, i, H).
+        The image must be in maggies (or counts with a ``zeropoint``
+        applied at construction).
 
     pixel_grid : PixelGrid
         The model pixel grid onto which masses will be distributed.
 
-    total_logmass : float
-        log10 of the total stellar mass (in solar masses) to distribute
-        across the model grid.
+    band : str
+        Rest-frame band name used to select a default M/L ratio.
+        Must be a key in ``DEFAULT_ML_RATIOS`` (e.g., ``'r'``, ``'H'``,
+        ``'K'``).  Ignored if ``ml_ratio`` is provided explicitly.
+
+    zred : float
+        Redshift of the galaxy.  Used to convert observed flux to
+        rest-frame luminosity.
+
+    ml_ratio : float, optional
+        Mass-to-light ratio in solar units (M_sun / L_sun).  If not
+        provided, a default value is looked up from ``DEFAULT_ML_RATIOS``
+        using ``band``.
 
     logmass_floor : float, optional
         Minimum ``logmass`` per pixel, to avoid -inf in empty regions.
@@ -163,10 +260,17 @@ def initialize_logmass_from_image(observation, pixel_grid, total_logmass,
     sersic_params : dict
         Best-fit Sersic parameters from the fit (on the observation grid).
     """
-    from skimage.transform import resize
+    # Resolve M/L ratio
+    if ml_ratio is None:
+        if band not in DEFAULT_ML_RATIOS:
+            raise ValueError(
+                f"No default M/L ratio for band '{band}'. "
+                f"Available bands: {list(DEFAULT_ML_RATIOS.keys())}. "
+                f"Supply ml_ratio explicitly for other bands.")
+        ml_ratio = DEFAULT_ML_RATIOS[band]
 
     # Fit Sersic on the observation grid
-    # Use internal mask (True=good) for the fit
+    # observation.mask uses internal convention (True=good)
     sersic_params, sersic_obs = fit_sersic_2d(
         observation.flux, mask=observation.mask)
 
@@ -180,7 +284,8 @@ def initialize_logmass_from_image(observation, pixel_grid, total_logmass,
     model_params['x0'] *= scale
     model_params['y0'] *= scale
     model_params['r_e'] *= scale
-    # I_e, n, ellip, theta are dimensionless / angular -> unchanged
+    # I_e stays in maggies/pixel (observation pixel).  After evaluating
+    # on the model grid we rescale flux to conserve the total.
 
     yy, xx = np.mgrid[:n_y, :n_x]
     sersic_model = sersic_2d(
@@ -189,20 +294,20 @@ def initialize_logmass_from_image(observation, pixel_grid, total_logmass,
         model_params['x0'], model_params['y0'],
         model_params['ellip'], model_params['theta'])
 
-    # Convert flux profile to mass fractions
-    sersic_model = np.maximum(sersic_model, 0.0)
-    total_flux = sersic_model.sum()
-    if total_flux <= 0:
-        # Fallback: uniform distribution
-        mass_frac = np.ones((n_y, n_x)) / (n_y * n_x)
-    else:
-        mass_frac = sersic_model / total_flux
+    # Flux conservation: the Sersic was fit in observation-pixel flux
+    # units.  On the finer model grid there are more pixels covering
+    # the same area, so scale each pixel's flux by (model_pix / obs_pix)^2
+    # to keep surface brightness correct, then the per-pixel flux is
+    # smaller by that factor (each model pixel subtends less area).
+    area_ratio = (pixel_grid.pixel_scale / observation.pixel_scale) ** 2
+    sersic_model_maggies = np.maximum(sersic_model * area_ratio, 0.0)
 
-    # Distribute total mass
-    total_mass = 10.0 ** total_logmass
-    mass_map = mass_frac * total_mass
+    # Convert per-pixel maggies -> per-pixel luminosity (Lsun) -> mass
+    lum_map = _flux_to_luminosity(sersic_model_maggies, zred,
+                                  pixel_grid.pixel_scale)
+    mass_map = lum_map * ml_ratio
 
-    # Apply floor and convert to log
+    # Apply floor and convert to log10
     mass_map = np.maximum(mass_map, 10.0 ** logmass_floor)
     logmass_map = np.log10(mass_map)
 

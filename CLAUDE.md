@@ -31,6 +31,7 @@ prospect/
     jax_scene_model.py      # JaxSceneModel (JAX forward model, jit/grad compatible)
     pixel_grid.py           # PixelGrid (model spatial grid definition)
     spatial_priors.py       # GMRFPrior, RadialAGNPrior, SpatialPriorSet (JAX)
+    initialization.py       # Sersic fitting and logmass initialization from images
     parameters.py           # ProspectorParams base class (theta <-> params, priors)
     sedmodel.py             # SpecModel (original 1D model)
     priors.py               # Prior distributions
@@ -51,7 +52,9 @@ prospect/
 
 ### Parameter System
 
-Parameters split into **shared** (global, e.g., redshift) and **spatial** (per-pixel, e.g., mass, dust). `SceneModel.__init__` expands spatial params to `n_pix * N` and replicates priors. The theta vector is: `[shared_params..., spatial_params...]`.
+Parameters split into **shared** (global, e.g., redshift) and **spatial** (per-pixel, e.g., logmass, dust). `SceneModel.__init__` expands spatial params to `n_pix * N` and replicates priors. The theta vector is: `[shared_params..., spatial_params...]`.
+
+**`logmass` vs `mass`**: Both backends accept `logmass` (log10 Msun) as a spatial parameter. When present, the forward model uses it directly — the JAX backend avoids the exp→log round-trip (`logmass * ln10` instead of `log(10**logmass)`), producing exact gradients and equalizing parameter scales. Use `initialize_logmass_from_image()` to set spatially varying initial values from a reference-band Sersic fit.
 
 For a 10x10 grid, typical ndim ~900. JAX+NUTS is recommended for grids >= 10x10.
 
