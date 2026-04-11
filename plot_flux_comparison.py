@@ -8,7 +8,7 @@ from matplotlib.colors import LogNorm, SymLogNorm
 import matplotlib.patches as mpatches
 
 
-def plot_predicted_vs_observed(model, observations, theta, output_file=None):
+def plot_predicted_vs_observed(model, observations, theta, sps=None, output_file=None):
     """
     Create a comprehensive flux comparison plot across all observations.
 
@@ -19,7 +19,7 @@ def plot_predicted_vs_observed(model, observations, theta, output_file=None):
     - Chi2 map
     """
     # Get predictions
-    predictions = model.predict(theta, observations)
+    predictions = model.predict(theta, observations, sps=sps)
 
     # Sum fluxes across observations
     total_observed = np.zeros_like(observations[0].flux)
@@ -153,11 +153,11 @@ def plot_predicted_vs_observed(model, observations, theta, output_file=None):
     }
 
 
-def plot_flux_by_observation(model, observations, theta, output_file=None):
+def plot_flux_by_observation(model, observations, theta, sps=None, output_file=None):
     """
     Create comparison plots for each observation separately.
     """
-    predictions = model.predict(theta, observations)
+    predictions = model.predict(theta, observations, sps=sps)
     n_obs = len(observations)
 
     ncols = min(3, n_obs)
@@ -196,12 +196,12 @@ def plot_flux_by_observation(model, observations, theta, output_file=None):
 
 if __name__ == '__main__':
     # Example usage:
-    # from your_model_module import model, observations, theta
+    # from your_model_module import model, observations, theta, sps
     #
-    # fig, stats = plot_predicted_vs_observed(model, observations, theta,
-    #                                          'flux_comparison_summed.png')
+    # fig, stats = plot_predicted_vs_observed(model, observations, theta, sps=sps,
+    #                                          output_file='flux_comparison_summed.png')
     # print(f"Reduced chi2: {stats['reduced_chi2']:.2f}")
     #
-    # fig2 = plot_flux_by_observation(model, observations, theta,
-    #                                  'flux_comparison_per_obs.png')
+    # fig2 = plot_flux_by_observation(model, observations, theta, sps=sps,
+    #                                  output_file='flux_comparison_per_obs.png')
     pass

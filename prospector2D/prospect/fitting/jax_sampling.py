@@ -13,14 +13,35 @@ import jax
 import jax.numpy as jnp
 import blackjax
 
-from blackjax.progress_bar import progress_bar_scan
-from fastprogress.fastprogress import progress_bar as _fastprogress_bar  # noqa: F401
-HAS_BLACKJAX_PROGRESS = True
+try:
+    from tqdm.auto import tqdm as _tqdm
+    HAS_TQDM = True
+except ImportError:
+    HAS_TQDM = False
 
 from ..models.spatial_priors import SpatialPriorSet
 
 
 __all__ = ["run_jax_nuts"]
+
+
+def _tqdm_progress_bar_scan(num_samples):
+    """Wrap a scan function with a tqdm progress bar via jax.debug.callback."""
+    bar = _tqdm(total=num_samples, desc="NUTS sampling")
+
+    def _update(step, **kwargs):
+        bar.update(int(step) - bar.n)
+        if int(step) >= num_samples:
+            bar.close()
+
+    def wrapper(scan_fn):
+        def wrapped(state, xs):
+            result = scan_fn(state, xs)
+            step = xs[0] + 1
+            jax.debug.callback(_update, step)
+            return result
+        return wrapped
+    return wrapper
 
 
 def run_jax_nuts(observations, model, sps,
@@ -132,7 +153,7 @@ def run_jax_nuts(observations, model, sps,
         )
         sig = inspect.signature(blackjax.window_adaptation)
         if "progress_bar" in sig.parameters:
-            warmup_kwargs["progress_bar"] = verbose and HAS_BLACKJAX_PROGRESS
+            warmup_kwargs["progress_bar"] = verbose
 
         warmup = blackjax.window_adaptation(
             blackjax.nuts,
@@ -192,8 +213,8 @@ def run_jax_nuts(observations, model, sps,
                        info.is_divergent, info.acceptance_rate)
 
     sample_xs = (jnp.arange(num_samples), keys)
-    if verbose and HAS_BLACKJAX_PROGRESS:
-        wrapped_scan_fn = progress_bar_scan(num_samples)(scan_fn)
+    if verbose and HAS_TQDM:
+        wrapped_scan_fn = _tqdm_progress_bar_scan(num_samples)(scan_fn)
         final_state, (positions, log_densities, num_steps,
                       divergences, acceptance_rates) = jax.lax.scan(
             wrapped_scan_fn, last_state, sample_xs)

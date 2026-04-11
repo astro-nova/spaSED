@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt
 from scipy.integrate import trapz
 
 
-def diagnose_flux_prediction(model, observations, theta, return_components=False):
+def diagnose_flux_prediction(model, observations, theta, sps=None, return_components=False):
     """
     Detailed flux prediction inspection.
 
@@ -16,6 +16,8 @@ def diagnose_flux_prediction(model, observations, theta, return_components=False
     model : SceneModel or JaxSceneModel
     observations : list of ImageObservation
     theta : ndarray, shape (ndim,)
+    sps : SpeculatorBasis or JaxSpeculatorBasis, optional
+        Speculator basis. Required for JaxSceneModel.
     return_components : bool
         If True, return intermediate forward model components for debugging.
 
@@ -32,7 +34,7 @@ def diagnose_flux_prediction(model, observations, theta, return_components=False
     """
 
     # Forward model call
-    output = model.predict(theta, observations, return_components=return_components)
+    output = model.predict(theta, observations, sps=sps, return_components=return_components)
     predictions = output[0] if return_components else output
 
     results = {}
@@ -72,12 +74,14 @@ def diagnose_flux_prediction(model, observations, theta, return_components=False
     return results
 
 
-def inspect_pixel_level_flux(model, observations, theta, obs_idx=0, grid_size=(10, 10)):
+def inspect_pixel_level_flux(model, observations, theta, sps=None, obs_idx=0, grid_size=(10, 10)):
     """
     Inspect flux predictions at individual pixels.
 
     Parameters
     ----------
+    sps : SpeculatorBasis or JaxSpeculatorBasis, optional
+        Speculator basis. Required for JaxSceneModel.
     obs_idx : int
         Which observation to inspect
     grid_size : tuple
@@ -87,7 +91,7 @@ def inspect_pixel_level_flux(model, observations, theta, obs_idx=0, grid_size=(1
     -------
     dict with 'observed', 'predicted', 'ratio', 'pixel_coords'
     """
-    output = model.predict(theta, observations, return_components=True)
+    output = model.predict(theta, observations, sps=sps, return_components=True)
     predictions, components = output
 
     obs = observations[obs_idx]
@@ -99,8 +103,8 @@ def inspect_pixel_level_flux(model, observations, theta, obs_idx=0, grid_size=(1
     sample_x = np.linspace(0, nx-1, grid_size[1], dtype=int)
 
     results = {
-        'observed': np.zeros((*grid_size, 1)),
-        'predicted': np.zeros((*grid_size, 1)),
+        'observed': np.zeros(grid_size),
+        'predicted': np.zeros(grid_size),
         'pixel_coords': [],
     }
 
@@ -117,12 +121,14 @@ def inspect_pixel_level_flux(model, observations, theta, obs_idx=0, grid_size=(1
     return results
 
 
-def check_model_sensitivity(model, observations, theta, param_name, delta=0.01):
+def check_model_sensitivity(model, observations, theta, sps=None, param_name='logmass', delta=0.01):
     """
     Check how sensitive the likelihood is to changes in a parameter.
 
     Parameters
     ----------
+    sps : SpeculatorBasis or JaxSpeculatorBasis, optional
+        Speculator basis. Required for JaxSceneModel.
     param_name : str
         Name of the parameter to perturb (e.g., 'logmass', 'dust2')
     delta : float
@@ -133,7 +139,7 @@ def check_model_sensitivity(model, observations, theta, param_name, delta=0.01):
     dict with 'nominal_chi2', 'perturbed_chi2', 'sensitivity'
     """
     # Get nominal prediction
-    nominal = model.predict(theta, observations)
+    nominal = model.predict(theta, observations, sps=sps)
     nominal_chi2_total = 0
 
     for i, obs in enumerate(observations):
@@ -161,7 +167,7 @@ def check_model_sensitivity(model, observations, theta, param_name, delta=0.01):
         else:
             theta_pert[idx] += delta
 
-    perturbed = model.predict(theta_pert, observations)
+    perturbed = model.predict(theta_pert, observations, sps=sps)
     perturbed_chi2_total = 0
 
     for i, obs in enumerate(observations):
@@ -179,13 +185,13 @@ def check_model_sensitivity(model, observations, theta, param_name, delta=0.01):
     }
 
 
-def plot_total_magnitude_comparison(model, observations, theta, output_file=None):
+def plot_total_magnitude_comparison(model, observations, theta, sps=None, output_file=None):
     """
     Plot observed vs predicted total magnitude for each observation.
 
     Also shows pixel-by-pixel comparison if feasible.
     """
-    diag = diagnose_flux_prediction(model, observations, theta)
+    diag = diagnose_flux_prediction(model, observations, theta, sps=sps)
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
 
@@ -241,11 +247,11 @@ def plot_total_magnitude_comparison(model, observations, theta, output_file=None
     return fig, axes, diag
 
 
-def print_flux_diagnostics(model, observations, theta):
+def print_flux_diagnostics(model, observations, theta, sps=None):
     """
     Pretty-print flux diagnostics.
     """
-    diag = diagnose_flux_prediction(model, observations, theta)
+    diag = diagnose_flux_prediction(model, observations, theta, sps=sps)
 
     print("\n=== Flux Diagnostics ===")
     for i in range(len(observations)):
@@ -272,13 +278,14 @@ def print_flux_diagnostics(model, observations, theta):
 
 
 if __name__ == '__main__':
-    # Example usage (you'll need to import your model and observations)
-    # model = SceneModel(...)
+    # Example usage (you'll need to import your model, observations, and sps)
+    # model = JaxSceneModel(...)
     # observations = [ImageObservation(...), ...]
+    # sps = JaxSpeculatorBasis(...)
     # theta = initial_theta
 
-    # print_flux_diagnostics(model, observations, theta)
-    # plot_total_magnitude_comparison(model, observations, theta, 'flux_comparison.png')
-    # sens = check_model_sensitivity(model, observations, theta, 'logmass')
+    # print_flux_diagnostics(model, observations, theta, sps=sps)
+    # fig, axes, diag = plot_total_magnitude_comparison(model, observations, theta, sps=sps, output_file='flux_comparison.png')
+    # sens = check_model_sensitivity(model, observations, theta, sps=sps, param_name='logmass')
     # print(sens)
     pass
