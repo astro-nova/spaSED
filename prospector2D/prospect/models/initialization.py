@@ -294,6 +294,15 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
     sersic_params, sersic_obs = fit_sersic_2d(
         observation.flux, mask=observation.mask)
 
+    # Print fitted Sersic parameters
+    print("Fitted Sersic parameters:")
+    print(f"  n (Sersic index): {sersic_params['n']:.3f}")
+    print(f"  r_e (effective radius, pix): {sersic_params['r_e']:.3f}")
+    print(f"  I_e (intensity at r_e, maggies/pix): {sersic_params['I_e']:.6e}")
+    print(f"  x0, y0 (center, pix): ({sersic_params['x0']:.2f}, {sersic_params['y0']:.2f})")
+    print(f"  ellip (ellipticity): {sersic_params['ellip']:.3f}")
+    print(f"  theta (position angle, rad): {sersic_params['theta']:.3f}")
+
     # Evaluate the normalized Sersic (I_e = 1) on the model grid
     n_y = pixel_grid.n_y
     n_x = pixel_grid.n_x
