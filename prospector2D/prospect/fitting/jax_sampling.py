@@ -32,6 +32,8 @@ def run_jax_nuts(observations, model, sps,
                  target_acceptance=0.80,
                  rng_seed=0,
                  verbose=True,
+                 warmup_only=False,
+                 warmup_result=None,
                  **kwargs):
     """Run BlackJAX NUTS sampling on the JAX scene model.
 
@@ -74,6 +76,14 @@ def run_jax_nuts(observations, model, sps,
     verbose : bool, optional
         Print progress. Default: True.
 
+    warmup_only : bool, optional
+        If True, run only window adaptation and return tuned sampler
+        parameters and final warmup state. Default: False.
+
+    warmup_result : dict, optional
+        Output from a previous warmup-only run. If provided, warmup is
+        skipped and production starts from this tuned state.
+
     Returns
     -------
     result : dict
@@ -108,37 +118,58 @@ def run_jax_nuts(observations, model, sps,
 
     rng_key = jax.random.PRNGKey(rng_seed)
 
-    # --- Warmup with window adaptation ---
     t_start = time.time()
 
+    if warmup_result is None:
+        # --- Warmup with window adaptation ---
+        if verbose:
+            print("Running window adaptation...")
+
+        # Check if BlackJAX supports progress_bar in window_adaptation
+        warmup_kwargs = dict(
+            initial_step_size=initial_step_size,
+            target_acceptance_rate=target_acceptance,
+        )
+        sig = inspect.signature(blackjax.window_adaptation)
+        if "progress_bar" in sig.parameters:
+            warmup_kwargs["progress_bar"] = verbose and HAS_BLACKJAX_PROGRESS
+
+        warmup = blackjax.window_adaptation(
+            blackjax.nuts,
+            log_posterior_fn,
+            **warmup_kwargs,
+        )
+
+        rng_key, warmup_key = jax.random.split(rng_key)
+        (last_state, tuned_params), warmup_info = warmup.run(
+            warmup_key, initial_position, num_steps=num_warmup)
+
+        adapted_step_size = tuned_params["step_size"]
+        inverse_mass_matrix = tuned_params["inverse_mass_matrix"]
+    else:
+        # Reuse tuned warmup state/parameters from a previous run
+        last_state = warmup_result["last_state"]
+        adapted_step_size = warmup_result["step_size"]
+        inverse_mass_matrix = warmup_result["inverse_mass_matrix"]
+        warmup_info = warmup_result.get("warmup_info", None)
+        rng_key = warmup_result.get("rng_key", rng_key)
+
     if verbose:
-        print("Running window adaptation...")
-
-    # Check if BlackJAX supports progress_bar in window_adaptation
-    warmup_kwargs = dict(
-        initial_step_size=initial_step_size,
-        target_acceptance_rate=target_acceptance,
-    )
-    sig = inspect.signature(blackjax.window_adaptation)
-    if "progress_bar" in sig.parameters:
-        warmup_kwargs["progress_bar"] = verbose and HAS_BLACKJAX_PROGRESS
-
-    warmup = blackjax.window_adaptation(
-        blackjax.nuts,
-        log_posterior_fn,
-        **warmup_kwargs,
-    )
-
-    rng_key, warmup_key = jax.random.split(rng_key)
-    (last_state, tuned_params), warmup_info = warmup.run(
-        warmup_key, initial_position, num_steps=num_warmup)
-
-    adapted_step_size = tuned_params["step_size"]
-    inverse_mass_matrix = tuned_params["inverse_mass_matrix"]
-
-    if verbose:
-        print(f"  Adapted step size: {float(adapted_step_size):.6f}")
+        print(f"  Adapted step size: {float(adapted_step_size):.3e}")
         print(f"  Inverse mass matrix shape: {inverse_mass_matrix.shape}")
+
+    if warmup_only:
+        warmup_duration = time.time() - t_start
+        if verbose:
+            print(f"  Warmup wall time: {warmup_duration:.1f}s")
+        result = {
+            "step_size": adapted_step_size,
+            "inverse_mass_matrix": inverse_mass_matrix,
+            "last_state": last_state,
+            "warmup_info": warmup_info,
+            "rng_key": rng_key,
+        }
+        return result, warmup_duration
 
     # --- Production sampling ---
     if verbose:

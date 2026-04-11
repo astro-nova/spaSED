@@ -149,7 +149,7 @@ from prospect.models import priors
 from prospect.models.spatial_priors import GMRFPrior, RadialAGNPrior, SpatialPriorSet
 from prospect.observation import ImageObservation
 from prospect.sources import JaxSpeculatorBasis
-from prospect.fitting import fit_model
+from prospect.fitting import run_jax_nuts
 
 # 1. Define model pixel grid
 grid = PixelGrid(n_x=20, n_y=20, pixel_scale=0.05)
@@ -225,15 +225,24 @@ gmrf = GMRFPrior(smoothing={
 agn_prior = RadialAGNPrior(r_scale=2.0)  # penalize AGN away from center
 spatial_priors = SpatialPriorSet([gmrf, agn_prior])
 
-# 7. Fit with NUTS (gradient-based HMC via BlackJAX)
-output = fit_model(obs_list, model, sps, jax_hmc=True,
-                   spatial_priors=spatial_priors,
-                   num_warmup=500,      # adaptation steps
-                   num_samples=2000,    # production samples
-                   target_acceptance=0.80)
+# 7. Stage 1: warmup-only (adapt step size + mass matrix)
+warmup, t_warm = run_jax_nuts(
+    obs_list, model, sps,
+    spatial_priors=spatial_priors,
+    num_warmup=500,
+    warmup_only=True,
+    target_acceptance=0.80,
+)
+print(f"Tuned step size: {float(warmup['step_size']):.3e}")
+print(f"Mass matrix shape: {warmup['inverse_mass_matrix'].shape}")
 
-# 8. Access results
-result = output['sampling'][0]
+# 8. Stage 2: production sampling (reuse tuned warmup state)
+result, t_prod = run_jax_nuts(
+    obs_list, model, sps,
+    spatial_priors=spatial_priors,
+    num_samples=2000,
+    warmup_result=warmup,
+)
 samples = result['samples']           # (2000, ndim) array
 log_post = result['log_posterior']    # (2000,) array
 print(f"Divergences: {result['divergences'].sum()}")
