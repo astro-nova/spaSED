@@ -229,17 +229,10 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
                                   ml_ratio=None, logmass_floor=5.0):
     """Initialize a per-pixel ``logmass`` map from a reference-band image.
 
-    Fits a 2D Sersic profile to the observation image, converts the
-    smooth Sersic flux to stellar mass using a mass-to-light ratio,
-    and evaluates the result on the model pixel grid.
-
-    The conversion is:
-
-        M_pixel = (L_pixel / L_sun) * (M/L)
-
-    where ``L_pixel`` is the rest-frame luminosity derived from the
-    observed flux (in maggies) at redshift ``zred``, and ``M/L`` is
-    the mass-to-light ratio in solar units.
+    Fits a 2D Sersic profile to the observation image to determine its
+    morphology, then computes the total magnitude of the actual image and
+    converts it to total mass. The per-pixel mass is then derived by
+    scaling the normalized Sersic profile by the total mass.
 
     Parameters
     ----------
@@ -296,27 +289,12 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
                 f"Supply ml_ratio explicitly for other bands.")
         ml_ratio = DEFAULT_ML_RATIOS[band]
 
-    # Sanity check: observation flux should be in maggies (typically 1e-6 to 1.0)
-    # If values are huge (counts) or tiny (Jy), warn the user
-    good_flux = observation.flux[observation.mask]
-    if len(good_flux) > 0:
-        median_flux = np.median(good_flux[good_flux > 0])
-        # if median_flux > 1000:
-        #     raise ValueError(
-        #         f"Median flux is {median_flux:.1e}, which looks like counts, "
-        #         f"not maggies. Did you forget to pass a zeropoint to "
-        #         f"ImageObservation?")
-        # elif median_flux < 1e-10:
-        #     raise ValueError(
-        #         f"Median flux is {median_flux:.1e}, which is suspiciously small. "
-        #         f"Make sure your flux is in maggies, not Jy or some other unit.")
-
-    # Fit Sersic on the observation grid
+    # Fit Sersic on the observation grid to get morphology
     # observation.mask uses internal convention (True=good)
     sersic_params, sersic_obs = fit_sersic_2d(
         observation.flux, mask=observation.mask)
 
-    # Evaluate the Sersic on the model grid
+    # Evaluate the normalized Sersic (I_e = 1) on the model grid
     n_y = pixel_grid.n_y
     n_x = pixel_grid.n_x
 
@@ -326,28 +304,38 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
     model_params['x0'] *= scale
     model_params['y0'] *= scale
     model_params['r_e'] *= scale
-    # I_e stays in maggies/pixel (observation pixel).  After evaluating
-    # on the model grid we rescale flux to conserve the total.
+    model_params['I_e'] = 1.0  # Normalize to I_e = 1
 
     yy, xx = np.mgrid[:n_y, :n_x]
-    sersic_model = sersic_2d(
+    sersic_profile = sersic_2d(
         (yy, xx),
         model_params['I_e'], model_params['r_e'], model_params['n'],
         model_params['x0'], model_params['y0'],
         model_params['ellip'], model_params['theta'])
 
-    # Flux conservation: the Sersic was fit in observation-pixel flux
-    # units.  On the finer model grid there are more pixels covering
-    # the same area, so scale each pixel's flux by (model_pix / obs_pix)^2
-    # to keep surface brightness correct, then the per-pixel flux is
-    # smaller by that factor (each model pixel subtends less area).
+    # Flux conservation when scaling from observation to model grid
     area_ratio = (pixel_grid.pixel_scale / observation.pixel_scale) ** 2
-    sersic_model_maggies = np.maximum(sersic_model * area_ratio, 0.0)
+    sersic_profile = np.maximum(sersic_profile * area_ratio, 0.0)
 
-    # Convert per-pixel maggies -> per-pixel luminosity (Lsun) -> mass
-    lum_map = _flux_to_luminosity(sersic_model_maggies, zred,
-                                  pixel_grid.pixel_scale)
-    mass_map = lum_map * ml_ratio
+    # Compute total magnitude of the observed image
+    total_flux = np.sum(observation.flux[observation.mask])
+    total_mag = -2.5 * np.log10(np.maximum(total_flux, 1e-30))
+
+    # Convert total magnitude to total luminosity using the AB system
+    # m = m_sun - 2.5 * log10(L / L_sun), where m_sun,AB ~ 4.83
+    # So: L / L_sun = 10^(-0.4 * (m - m_sun))
+    M_sun_AB = 4.83
+    total_lum_lsun = 10.0 ** (-0.4 * (total_mag - M_sun_AB))
+
+    # Convert total luminosity to total mass
+    total_mass = total_lum_lsun * ml_ratio
+
+    # Normalize the Sersic profile to sum to 1, then scale by total mass
+    profile_sum = np.sum(sersic_profile)
+    if profile_sum > 0:
+        mass_map = (sersic_profile / profile_sum) * total_mass
+    else:
+        mass_map = np.maximum(sersic_profile, 0.0)
 
     # Apply floor and convert to log10
     mass_map = np.maximum(mass_map, 10.0 ** logmass_floor)
