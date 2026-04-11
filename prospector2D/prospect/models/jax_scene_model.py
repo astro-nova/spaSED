@@ -230,8 +230,18 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
     # Floor at 1e-5 Mpc (= 10 pc, matching to_cgs_at_10pc reference) to
     # avoid division by zero when zred is 0 or very small.
     lumdist = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
-    mass = params["mass"]
-    log_norms = (jnp.log(mass)
+
+    # Prefer logmass (log10 Msun) to avoid exp->log round-trip.
+    # logmass gives exact gradients; linear mass loses precision at
+    # high mass and produces poorly-scaled gradients.
+    _LN10 = jnp.log(10.0)
+    if "logmass" in params:
+        log_mass = params["logmass"] * _LN10   # log10 -> ln
+    else:
+        mass = params["mass"]
+        log_mass = jnp.log(mass)
+
+    log_norms = (log_mass
                  + jnp.log(to_cgs)
                  + jnp.log1p(zred)
                  - 2.0 * jnp.log(lumdist * 1e5))

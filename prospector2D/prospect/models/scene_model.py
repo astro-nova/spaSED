@@ -192,6 +192,10 @@ class SceneModel(ProspectorParams):
         ``to_cgs = Lsun / (4pi (10pc)^2)`` is the reference normalization,
         and ``dfactor = (d_L / 10pc)^2`` rescales to the actual distance.
 
+        If ``logmass`` is a model parameter, it is used directly (via
+        ``10**logmass``) instead of ``mass``.  This avoids numerical issues
+        when sampling in linear mass space.
+
         Returns
         -------
         norms : ndarray of shape ``(n_pix,)``
@@ -205,8 +209,11 @@ class SceneModel(ProspectorParams):
 
         dfactor = (lumdist * 1e5)**2
 
-        # Mass is spatial: shape (n_pix,) or (n_pix * 1,)
-        mass = self.params['mass']
+        # Prefer logmass (log10 Msun) if available; fall back to linear mass
+        if 'logmass' in self.params:
+            mass = 10.0 ** self.params['logmass']
+        else:
+            mass = self.params['mass']
 
         return mass * to_cgs * (1 + zred) / dfactor
 
