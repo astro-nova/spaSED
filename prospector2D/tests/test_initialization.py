@@ -97,8 +97,7 @@ class TestFitSersic2D:
 class TestInitializeLogmass:
     """Tests for the full logmass initialization pipeline."""
 
-    def _make_mock_observation(self, image, pixel_scale=0.1,
-                               model_pixel_scale=0.05):
+    def _make_mock_observation(self, image, pixel_scale=0.1):
         """Create a minimal mock ImageObservation-like object."""
 
         class MockObs:
@@ -111,37 +110,17 @@ class TestInitializeLogmass:
         obs.pixel_scale = pixel_scale
         return obs
 
-    def test_total_mass_conserved(self):
-        """Total mass should match the requested total_logmass."""
-        yy, xx = np.mgrid[:54, :54]
-        image = sersic_2d((yy, xx), I_e=10.0, r_e=10.0, n=1.0,
-                          x0=27.0, y0=27.0, ellip=0.0, theta=0.0)
-
-        obs = self._make_mock_observation(image, pixel_scale=0.1)
-        grid = PixelGrid(n_x=100, n_y=100, pixel_scale=0.05)
-
-        total_logmass = 10.5
-        logmass_map, logmass_flat, sparams = initialize_logmass_from_image(
-            obs, grid, total_logmass, logmass_floor=3.0)
-
-        # Total mass in the map should be close to requested
-        # (slightly higher due to floor)
-        total_recovered = np.log10(np.sum(10.0**logmass_map))
-        assert total_recovered >= total_logmass
-        # But not wildly more (floor shouldn't dominate)
-        assert total_recovered < total_logmass + 0.5
-
     def test_output_shapes(self):
         """Output should have correct shapes."""
         yy, xx = np.mgrid[:54, :54]
-        image = sersic_2d((yy, xx), I_e=10.0, r_e=10.0, n=1.0,
+        image = sersic_2d((yy, xx), I_e=1e-6, r_e=10.0, n=1.0,
                           x0=27.0, y0=27.0, ellip=0.0, theta=0.0)
 
         obs = self._make_mock_observation(image, pixel_scale=0.1)
         grid = PixelGrid(n_x=100, n_y=100, pixel_scale=0.05)
 
         logmass_map, logmass_flat, _ = initialize_logmass_from_image(
-            obs, grid, 10.0)
+            obs, grid, band='r', zred=0.05)
 
         assert logmass_map.shape == (100, 100)
         assert logmass_flat.shape == (10000,)
@@ -149,21 +128,21 @@ class TestInitializeLogmass:
     def test_center_has_more_mass(self):
         """Central pixels should have more mass than edges."""
         yy, xx = np.mgrid[:54, :54]
-        image = sersic_2d((yy, xx), I_e=10.0, r_e=10.0, n=2.0,
+        image = sersic_2d((yy, xx), I_e=1e-6, r_e=10.0, n=2.0,
                           x0=27.0, y0=27.0, ellip=0.0, theta=0.0)
 
         obs = self._make_mock_observation(image, pixel_scale=0.1)
         grid = PixelGrid(n_x=100, n_y=100, pixel_scale=0.05)
 
         logmass_map, _, _ = initialize_logmass_from_image(
-            obs, grid, 10.0, logmass_floor=3.0)
+            obs, grid, band='r', zred=0.05, logmass_floor=1.0)
 
         assert logmass_map[50, 50] > logmass_map[0, 0]
 
     def test_floor_applied(self):
         """No pixel should be below the logmass floor."""
         yy, xx = np.mgrid[:54, :54]
-        image = sersic_2d((yy, xx), I_e=10.0, r_e=5.0, n=4.0,
+        image = sersic_2d((yy, xx), I_e=1e-6, r_e=5.0, n=4.0,
                           x0=27.0, y0=27.0, ellip=0.0, theta=0.0)
 
         obs = self._make_mock_observation(image, pixel_scale=0.1)
@@ -171,6 +150,35 @@ class TestInitializeLogmass:
 
         floor = 6.0
         logmass_map, _, _ = initialize_logmass_from_image(
-            obs, grid, 10.0, logmass_floor=floor)
+            obs, grid, band='r', zred=0.05, logmass_floor=floor)
 
         assert np.all(logmass_map >= floor)
+
+    def test_custom_ml_ratio(self):
+        """Supplying a custom M/L ratio should work and override the default."""
+        yy, xx = np.mgrid[:54, :54]
+        image = sersic_2d((yy, xx), I_e=1e-6, r_e=10.0, n=1.0,
+                          x0=27.0, y0=27.0, ellip=0.0, theta=0.0)
+
+        obs = self._make_mock_observation(image, pixel_scale=0.1)
+        grid = PixelGrid(n_x=100, n_y=100, pixel_scale=0.05)
+
+        map_low, _, _ = initialize_logmass_from_image(
+            obs, grid, band='r', zred=0.05, ml_ratio=0.5, logmass_floor=1.0)
+        map_high, _, _ = initialize_logmass_from_image(
+            obs, grid, band='r', zred=0.05, ml_ratio=5.0, logmass_floor=1.0)
+
+        # Higher M/L should give more mass at center
+        assert map_high[27*2, 27*2] > map_low[27*2, 27*2]
+
+    def test_unknown_band_raises(self):
+        """Requesting an unknown band without ml_ratio should raise."""
+        yy, xx = np.mgrid[:54, :54]
+        image = sersic_2d((yy, xx), I_e=1e-6, r_e=10.0, n=1.0,
+                          x0=27.0, y0=27.0, ellip=0.0, theta=0.0)
+
+        obs = self._make_mock_observation(image, pixel_scale=0.1)
+        grid = PixelGrid(n_x=100, n_y=100, pixel_scale=0.05)
+
+        with pytest.raises(ValueError, match="No default M/L"):
+            initialize_logmass_from_image(obs, grid, band='FUV', zred=0.05)
