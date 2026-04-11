@@ -15,7 +15,8 @@ import jax.numpy as jnp
 from jax.scipy.signal import fftconvolve
 
 from ..models.jax_scene_model import (
-    jax_predict, _filter_project_batch, _rebin, _luminosity_distance_mpc,
+    jax_predict, _filter_project_batch, _filter_project_all,
+    _rebin, _luminosity_distance_mpc,
 )
 from ..models.spatial_priors import SpatialPriorSet
 from ..sources.constants import to_cgs_at_10pc as to_cgs
@@ -138,18 +139,18 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
 
     obs_wave = jnp.array(sps.wavelengths) * (1 + zred)
 
-    # 4-6. Per-observation: filter projection, PSF convolution, rebinning
+    # 4. Batched filter projection (all filters in one matmul)
+    combined_filter_matrix = model._combined_filter_matrix
+    all_phot = _time("filter_project_all",
+                     lambda: _filter_project_all(normed_spec, obs_wave,
+                                                  combined_filter_matrix))
+
+    # 5-6. Per-observation: PSF convolution, rebinning
     for i, obs_d in enumerate(obs_data_list):
-        fw = obs_d["filter_weights"]
-        abc = obs_d["ab_zero_counts"]
         psf = obs_d["psf"]
         out_shape = obs_d["output_shape"]
 
-        phot = _time(f"obs{i}_filter_project",
-                     lambda: _filter_project_batch(normed_spec, obs_wave,
-                                                    fw, abc))
-
-        model_image = phot.reshape(n_y, n_x)
+        model_image = all_phot[:, i].reshape(n_y, n_x)
 
         _time(f"obs{i}_psf_convolve",
               lambda: fftconvolve(model_image, psf, mode='same'))

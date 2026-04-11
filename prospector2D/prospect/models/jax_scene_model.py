@@ -126,6 +126,33 @@ def _filter_project_batch(normed_spec, obs_wave, filter_weights,
     return flambda_batch @ filter_weights / ab_zero_counts
 
 
+def _filter_project_all(normed_spec, obs_wave, combined_filter_matrix):
+    """Project all pixel spectra through ALL filters in one matmul.
+
+    This is faster than calling :func:`_filter_project_batch` per filter
+    because the ``fnu_to_flambda`` conversion is computed once and a single
+    ``(n_pix, n_wave) @ (n_wave, n_filters)`` matmul replaces N separate
+    matrix-vector products.
+
+    Parameters
+    ----------
+    normed_spec : jnp.ndarray of shape ``(n_pix, n_wave)``
+        Flux-normalized spectra in maggies (Fnu).
+    obs_wave : jnp.ndarray of shape ``(n_wave,)``
+        Observed-frame wavelengths.
+    combined_filter_matrix : jnp.ndarray of shape ``(n_wave, n_filters)``
+        Stacked filter weights with ``ab_zero_counts`` pre-divided out.
+
+    Returns
+    -------
+    all_phot : jnp.ndarray of shape ``(n_pix, n_filters)``
+        Photometric flux for every pixel in every filter.
+    """
+    fnu_to_flambda = lightspeed / obs_wave**2 * (3631 * jansky_cgs)
+    flambda_batch = normed_spec * fnu_to_flambda[None, :]
+    return flambda_batch @ combined_filter_matrix
+
+
 def _predict_image(normed_spec, obs_wave, psf, filter_weights,
                    ab_zero_counts, output_shape, n_y, n_x):
     """Generate a model image for one observation.
@@ -159,7 +186,8 @@ def _predict_image(normed_spec, obs_wave, psf, filter_weights,
 
 def jax_predict(theta, sps, obs_data_list, shared_param_names,
                 spatial_param_names, spatial_n_per_pixel, theta_index,
-                config_dict, n_pix, n_y, n_x, pixel_scale):
+                config_dict, n_pix, n_y, n_x, pixel_scale,
+                combined_filter_matrix=None):
     """Pure-JAX forward model: theta -> list of predicted images.
 
     This function is designed to be wrapped with ``jax.jit`` and
@@ -227,16 +255,18 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
     # Observed-frame wavelengths
     obs_wave = jnp.array(sps.wavelengths) * (1 + zred)
 
-    # Predict each image
+    # Batched filter projection: one matmul for all filters
+    all_phot = _filter_project_all(normed_spec, obs_wave,
+                                   combined_filter_matrix)
+
+    # Per-observation PSF convolution and rebinning
     predictions = []
-    for obs_d in obs_data_list:
-        pred = _predict_image(
-            normed_spec, obs_wave,
-            obs_d["psf"], obs_d["filter_weights"],
-            obs_d["ab_zero_counts"], obs_d["output_shape"],
-            n_y, n_x,
-        )
-        predictions.append(pred)
+    for i, obs_d in enumerate(obs_data_list):
+        model_image = all_phot[:, i].reshape(n_y, n_x)
+        model_image = fftconvolve(model_image, obs_d["psf"], mode='same')
+        if (n_y, n_x) != obs_d["output_shape"]:
+            model_image = _rebin(model_image, obs_d["output_shape"])
+        predictions.append(model_image)
 
     return predictions
 
@@ -308,6 +338,7 @@ class JaxSceneModel(ProspectorParams):
 
         # Cache for precomputed observation data (populated by prepare_obs)
         self._obs_data_cache = None
+        self._combined_filter_matrix = None
 
     @staticmethod
     def _expand_prior(prior, n_total):
@@ -338,19 +369,26 @@ class JaxSceneModel(ProspectorParams):
         ref_wave = jnp.array(sps.wavelengths) * (1 + zred_init)
 
         obs_data_list = []
+        combined_cols = []
         for obs in observations:
             filt = obs._filter
             weights = _compute_filter_weights(
                 filt.wavelength, filt.transmission, ref_wave)
+            abc = float(filt.ab_zero_counts)
             obs_data_list.append({
                 "psf": jnp.array(obs.psf, dtype=jnp.float32),
                 "filter_weights": weights,
-                "ab_zero_counts": float(filt.ab_zero_counts),
+                "ab_zero_counts": abc,
                 "output_shape": tuple(obs.flux.shape),
                 "filter_wavelength": jnp.array(filt.wavelength),
                 "filter_transmission": jnp.array(filt.transmission),
             })
+            # Pre-divide by ab_zero_counts so the batched matmul needs
+            # no per-filter normalization at runtime.
+            combined_cols.append(weights / abc)
 
+        # (n_wave, n_filters) — one matmul replaces N per-filter projections
+        self._combined_filter_matrix = jnp.stack(combined_cols, axis=1)
         self._obs_data_cache = obs_data_list
         self._sps_ref = sps
 
@@ -385,6 +423,7 @@ class JaxSceneModel(ProspectorParams):
             self.config_dict, self._n_pix,
             self.pixel_grid.n_y, self.pixel_grid.n_x,
             self.pixel_grid.pixel_scale,
+            self._combined_filter_matrix,
         )
 
         return predictions, 1.0
@@ -434,6 +473,7 @@ class JaxSceneModel(ProspectorParams):
 
         # Capture references for the closure
         obs_data_list = self._obs_data_cache
+        combined_filter_matrix = self._combined_filter_matrix
         shared_names = self._shared_param_names
         spatial_names = self._spatial_param_names
         spatial_npp = self._spatial_n_per_pixel
@@ -457,6 +497,7 @@ class JaxSceneModel(ProspectorParams):
                 theta, sps, obs_data_list,
                 shared_names, spatial_names, spatial_npp,
                 theta_index, config_dict, n_pix, n_y, n_x, pix_scale,
+                combined_filter_matrix,
             )
 
             # --- Chi-squared likelihood ---
