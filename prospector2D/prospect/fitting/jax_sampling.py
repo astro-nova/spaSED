@@ -175,6 +175,14 @@ def run_jax_nuts(observations, model, sps,
     if verbose:
         print("Running production sampling...")
 
+    # Re-initialize NUTS state to ensure it has the gradient (logdensity_grad)
+    # which the NUTS kernel requires. The warmup state may not include it.
+    try:
+        position = last_state.position
+    except AttributeError:
+        position = last_state[0]
+    last_state = blackjax.nuts.init(position, log_posterior_fn)
+
     kernel = blackjax.nuts(
         log_posterior_fn,
         step_size=adapted_step_size,
