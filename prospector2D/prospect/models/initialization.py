@@ -294,14 +294,14 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
     sersic_params, sersic_obs = fit_sersic_2d(
         observation.flux, mask=observation.mask)
 
-    # Print fitted Sersic parameters
-    print("Fitted Sersic parameters:")
+    # Print fitted Sersic parameters (morphology only; I_e will be normalized)
+    print("Fitted Sersic morphology:")
     print(f"  n (Sersic index): {sersic_params['n']:.3f}")
     print(f"  r_e (effective radius, pix): {sersic_params['r_e']:.3f}")
-    print(f"  I_e (intensity at r_e, maggies/pix): {sersic_params['I_e']:.6e}")
     print(f"  x0, y0 (center, pix): ({sersic_params['x0']:.2f}, {sersic_params['y0']:.2f})")
     print(f"  ellip (ellipticity): {sersic_params['ellip']:.3f}")
     print(f"  theta (position angle, rad): {sersic_params['theta']:.3f}")
+    print("  (I_e will be normalized to 1.0 for the spatial profile)")
 
     # Evaluate the normalized Sersic (I_e = 1) on the model grid
     n_y = pixel_grid.n_y
@@ -339,12 +339,26 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
     # Convert total luminosity to total mass
     total_mass = total_lum_lsun * ml_ratio
 
+    print(f"Image statistics:")
+    print(f"  Total flux (sum of masked pixels): {total_flux:.6e} maggies")
+    print(f"  Total magnitude: {total_mag:.3f}")
+    print(f"  Total luminosity: {total_lum_lsun:.6e} L_sun")
+    print(f"  Total mass: {total_mass:.6e} M_sun")
+
     # Normalize the Sersic profile to sum to 1, then scale by total mass
     profile_sum = np.sum(sersic_profile)
+    print(f"Profile statistics:")
+    print(f"  Profile min, max, mean: {np.min(sersic_profile):.6e}, {np.max(sersic_profile):.6e}, {np.mean(sersic_profile):.6e}")
+    print(f"  Profile sum: {profile_sum:.6e}")
+
     if profile_sum > 0:
-        mass_map = (sersic_profile / profile_sum) * total_mass
+        normalized_profile = sersic_profile / profile_sum
+        print(f"  Normalized profile min, max, mean: {np.min(normalized_profile):.6e}, {np.max(normalized_profile):.6e}, {np.mean(normalized_profile):.6e}")
+        mass_map = normalized_profile * total_mass
     else:
         mass_map = np.maximum(sersic_profile, 0.0)
+
+    print(f"  Mass map min, max, mean: {np.min(mass_map):.6e}, {np.max(mass_map):.6e}, {np.mean(mass_map):.6e}")
 
     # Apply floor and convert to log10
     mass_map = np.maximum(mass_map, 10.0 ** logmass_floor)
