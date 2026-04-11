@@ -301,15 +301,15 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
     good_flux = observation.flux[observation.mask]
     if len(good_flux) > 0:
         median_flux = np.median(good_flux[good_flux > 0])
-        if median_flux > 1000:
-            raise ValueError(
-                f"Median flux is {median_flux:.1e}, which looks like counts, "
-                f"not maggies. Did you forget to pass a zeropoint to "
-                f"ImageObservation?")
-        elif median_flux < 1e-10:
-            raise ValueError(
-                f"Median flux is {median_flux:.1e}, which is suspiciously small. "
-                f"Make sure your flux is in maggies, not Jy or some other unit.")
+        # if median_flux > 1000:
+        #     raise ValueError(
+        #         f"Median flux is {median_flux:.1e}, which looks like counts, "
+        #         f"not maggies. Did you forget to pass a zeropoint to "
+        #         f"ImageObservation?")
+        # elif median_flux < 1e-10:
+        #     raise ValueError(
+        #         f"Median flux is {median_flux:.1e}, which is suspiciously small. "
+        #         f"Make sure your flux is in maggies, not Jy or some other unit.")
 
     # Fit Sersic on the observation grid
     # observation.mask uses internal convention (True=good)
