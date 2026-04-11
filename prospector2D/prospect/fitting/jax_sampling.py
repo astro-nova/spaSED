@@ -13,11 +13,9 @@ import jax
 import jax.numpy as jnp
 import blackjax
 
-try:
-    from tqdm.auto import tqdm
-    HAS_TQDM = True
-except ImportError:
-    HAS_TQDM = False
+from blackjax.progress_bar import progress_bar_scan
+from fastprogress.fastprogress import progress_bar as _fastprogress_bar  # noqa: F401
+HAS_BLACKJAX_PROGRESS = True
 
 from ..models.spatial_priors import SpatialPriorSet
 
@@ -123,7 +121,7 @@ def run_jax_nuts(observations, model, sps,
     )
     sig = inspect.signature(blackjax.window_adaptation)
     if "progress_bar" in sig.parameters:
-        warmup_kwargs["progress_bar"] = verbose and HAS_TQDM
+        warmup_kwargs["progress_bar"] = verbose and HAS_BLACKJAX_PROGRESS
 
     warmup = blackjax.window_adaptation(
         blackjax.nuts,
@@ -156,79 +154,42 @@ def run_jax_nuts(observations, model, sps,
     rng_key, sample_key = jax.random.split(rng_key)
     keys = jax.random.split(sample_key, num_samples)
 
-    state = last_state
-
-    # Use jax.lax.scan for efficient sampling
-    def scan_fn(state, key):
+    def scan_fn(state, xs):
+        _, key = xs
         state, info = kernel.step(key, state)
         return state, (state.position, state.logdensity, info.num_integration_steps,
                        info.is_divergent, info.acceptance_rate)
 
-    # Sample in batches to allow progress updates
-    batch_size = min(50, num_samples)
-    n_batches = (num_samples + batch_size - 1) // batch_size
-
-    all_positions = []
-    all_log_densities = []
-    all_num_steps = []
-    all_divergences = []
-    all_acceptance = []
-
-    if verbose and HAS_TQDM:
-        pbar = tqdm(total=num_samples, desc="Sampling", unit="samples")
+    sample_xs = (jnp.arange(num_samples), keys)
+    if verbose and HAS_BLACKJAX_PROGRESS:
+        wrapped_scan_fn = progress_bar_scan(num_samples)(scan_fn)
+        scan_init = (last_state, -1)
+        (final_state, _), (positions, log_densities, num_steps,
+                           divergences, acceptance_rates) = jax.lax.scan(
+            wrapped_scan_fn, scan_init, sample_xs)
     else:
-        pbar = None
-
-    state = last_state
-    for batch_idx in range(n_batches):
-        batch_start = batch_idx * batch_size
-        batch_end = min(batch_start + batch_size, num_samples)
-        batch_keys = keys[batch_start:batch_end]
-
-        state, (positions, log_densities, num_steps,
-                divergences, acceptance_rates) = jax.lax.scan(
-            scan_fn, state, batch_keys)
-
-        all_positions.append(np.array(positions))
-        all_log_densities.append(np.array(log_densities))
-        all_num_steps.append(np.array(num_steps))
-        all_divergences.append(np.array(divergences))
-        all_acceptance.append(np.array(acceptance_rates))
-
-        if pbar is not None:
-            pbar.update(batch_end - batch_start)
-            # Show running stats in postfix
-            n_div = sum(d.sum() for d in all_divergences)
-            mean_acc = np.mean(np.concatenate(all_acceptance))
-            pbar.set_postfix({"div": int(n_div), "acc": f"{mean_acc:.2f}"})
-
-    if pbar is not None:
-        pbar.close()
-
-    positions = np.concatenate(all_positions, axis=0)
-    log_densities = np.concatenate(all_log_densities, axis=0)
-    num_steps = np.concatenate(all_num_steps, axis=0)
-    divergences = np.concatenate(all_divergences, axis=0)
-    acceptance_rates = np.concatenate(all_acceptance, axis=0)
+        final_state, (positions, log_densities, num_steps,
+                      divergences, acceptance_rates) = jax.lax.scan(
+            scan_fn, last_state, sample_xs)
 
     t_end = time.time()
     duration = t_end - t_start
 
     if verbose:
-        mean_accept = float(np.mean(acceptance_rates))
-        n_divergent = int(np.sum(divergences))
+        mean_accept = float(jnp.mean(acceptance_rates))
+        n_divergent = int(jnp.sum(divergences))
         print(f"  Mean acceptance rate: {mean_accept:.3f}")
         print(f"  Divergences: {n_divergent} / {num_samples}")
         print(f"  Wall time: {duration:.1f}s")
 
     result = {
-        "samples": positions,
-        "log_posterior": log_densities,
+        "samples": np.array(positions),
+        "log_posterior": np.array(log_densities),
         "step_size": float(adapted_step_size),
         "inverse_mass_matrix": np.array(inverse_mass_matrix),
-        "acceptance_rate": acceptance_rates,
-        "num_steps": num_steps,
-        "divergences": divergences,
+        "acceptance_rate": np.array(acceptance_rates),
+        "num_steps": np.array(num_steps),
+        "divergences": np.array(divergences),
     }
 
     return result, duration
