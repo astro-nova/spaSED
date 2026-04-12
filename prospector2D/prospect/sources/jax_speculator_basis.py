@@ -210,11 +210,11 @@ class JaxSpeculatorBasis:
         for name, idx, transform in self._param_map:
             val = self.params.get(name, 0.0)
             val = jnp.array(val, dtype=jnp.float32)
-            # For scalar indices, keep as scalar; for slices, use atleast_1d
+            # For scalar indices, squeeze to scalar; for slices, ensure at least 1d
             if isinstance(idx, slice):
                 val = jnp.atleast_1d(val)
             else:
-                val = jnp.atleast_0d(val)
+                val = jnp.squeeze(val)
             if transform is not None:
                 val = transform(val)
             theta = theta.at[idx].set(val)
