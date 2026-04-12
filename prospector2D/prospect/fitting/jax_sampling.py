@@ -51,6 +51,7 @@ def run_jax_nuts(observations, model, sps,
                  initial_step_size=0.01,
                  max_tree_depth=10,
                  target_acceptance=0.80,
+                 barrier_k=200.0,
                  rng_seed=0,
                  verbose=True,
                  warmup_only=False,
@@ -90,6 +91,9 @@ def run_jax_nuts(observations, model, sps,
 
     target_acceptance : float, optional
         Target acceptance probability for dual averaging. Default: 0.80.
+
+    barrier_k : float, optional
+        Steepness of the log-barrier soft bounds. Default: 200.0.
 
     rng_seed : int, optional
         Random seed. Default: 0.
