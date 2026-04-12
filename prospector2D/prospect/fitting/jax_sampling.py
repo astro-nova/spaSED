@@ -125,8 +125,8 @@ def run_jax_nuts(observations, model, sps,
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
-    # Build the log-posterior function
-    log_posterior_fn = model.build_log_posterior_fn(
+    # Build the log-posterior function (operates in unconstrained space)
+    log_posterior_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
         observations, sps, spatial_priors=spatial_priors)
 
     ndim = model.ndim
@@ -134,8 +134,9 @@ def run_jax_nuts(observations, model, sps,
         print(f"JAX NUTS: {ndim} free parameters, "
               f"{num_warmup} warmup + {num_samples} samples")
 
-    # Initialize from current model state
-    initial_position = jnp.array(model.theta, dtype=jnp.float32)
+    # Initialize from current model state, mapped to unconstrained space
+    initial_position = unconstrain_fn(
+        jnp.array(model.theta, dtype=jnp.float32))
 
     rng_key = jax.random.PRNGKey(rng_seed)
 
@@ -251,8 +252,11 @@ def run_jax_nuts(observations, model, sps,
         print(f"  Divergences: {n_divergent} / {num_samples}")
         print(f"  Wall time: {duration:.1f}s")
 
+    # Map samples back to constrained (physical) parameter space
+    constrained_positions = jax.vmap(constrain_fn)(positions)
+
     result = {
-        "samples": np.array(positions),
+        "samples": np.array(constrained_positions),
         "log_posterior": np.array(log_densities),
         "step_size": float(adapted_step_size),
         "inverse_mass_matrix": np.array(inverse_mass_matrix),

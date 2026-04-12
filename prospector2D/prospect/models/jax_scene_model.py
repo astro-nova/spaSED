@@ -424,8 +424,11 @@ class JaxSceneModel(ProspectorParams):
     def build_log_posterior_fn(self, observations, sps, spatial_priors=None):
         """Build a pure JAX log-posterior function for HMC sampling.
 
-        Returns a function ``log_posterior(theta) -> scalar`` that is
-        compatible with ``jax.jit`` and ``jax.grad``.
+        The returned log-posterior operates in **unconstrained space**.
+        Bounded parameters are reparameterized via smooth bijections
+        (sigmoid for doubly-bounded, exp for one-sided) so that NUTS
+        samples in (-inf, inf) and never encounters hard boundaries.
+        The log-Jacobian of the transform is included automatically.
 
         Parameters
         ----------
@@ -437,7 +440,11 @@ class JaxSceneModel(ProspectorParams):
         Returns
         -------
         log_posterior_fn : callable
-            ``f(theta) -> float``
+            ``f(u) -> float`` where ``u`` is the unconstrained vector.
+        constrain_fn : callable
+            ``f(u) -> theta`` maps unconstrained to constrained space.
+        unconstrain_fn : callable
+            ``f(theta) -> u`` maps constrained to unconstrained space.
         """
         self.prepare_obs(observations, sps)
 
@@ -462,11 +469,56 @@ class JaxSceneModel(ProspectorParams):
                 all_hi[inds] = np.atleast_1d(hi)
             except (NotImplementedError, AttributeError):
                 pass
-        # Pre-build boolean masks for which dimensions have finite bounds
-        has_lo_mask = jnp.array(np.isfinite(all_lo))
-        has_hi_mask = jnp.array(np.isfinite(all_hi))
-        all_lo = jnp.array(all_lo, dtype=jnp.float32)
-        all_hi = jnp.array(all_hi, dtype=jnp.float32)
+
+        # Classify each dimension by its bound type
+        fin_lo = np.isfinite(all_lo)
+        fin_hi = np.isfinite(all_hi)
+        both_bounded = fin_lo & fin_hi       # sigmoid bijection
+        lo_only = fin_lo & ~fin_hi           # exp bijection (shift)
+        hi_only = ~fin_lo & fin_hi           # neg-exp bijection
+        # unbounded dims: identity (no transform needed)
+
+        both_mask = jnp.array(both_bounded)
+        lo_only_mask = jnp.array(lo_only)
+        hi_only_mask = jnp.array(hi_only)
+        all_lo_j = jnp.array(all_lo, dtype=jnp.float32)
+        all_hi_j = jnp.array(all_hi, dtype=jnp.float32)
+        width = jnp.array(np.where(both_bounded, all_hi - all_lo, 1.0),
+                          dtype=jnp.float32)
+
+        def constrain(u):
+            """Map unconstrained u -> constrained theta."""
+            sig = jax.nn.sigmoid(u)
+            theta = jnp.where(both_mask, all_lo_j + width * sig,
+                    jnp.where(lo_only_mask, all_lo_j + jnp.exp(u),
+                    jnp.where(hi_only_mask, all_hi_j - jnp.exp(-u),
+                              u)))
+            return theta
+
+        def unconstrain(theta):
+            """Map constrained theta -> unconstrained u."""
+            # sigmoid inverse (logit): log(t/(1-t))
+            t = jnp.where(both_bounded, (theta - all_lo_j) / width, 0.5)
+            # Clamp to avoid log(0)
+            t = jnp.clip(t, 1e-6, 1.0 - 1e-6)
+            u = jnp.where(both_mask, jnp.log(t / (1.0 - t)),
+                jnp.where(lo_only_mask, jnp.log(jnp.maximum(theta - all_lo_j, 1e-30)),
+                jnp.where(hi_only_mask, -jnp.log(jnp.maximum(all_hi_j - theta, 1e-30)),
+                          theta)))
+            return u
+
+        def log_jacobian(u):
+            """Log |det J| of the constrain transform."""
+            # Doubly-bounded: log(width) + log(sig) + log(1-sig)
+            #               = log(width) - softplus(-u) - softplus(u)
+            lj_both = jnp.where(both_mask,
+                                jnp.log(width) - jax.nn.softplus(-u) - jax.nn.softplus(u),
+                                0.0)
+            # Lower-only: d/du [lo + exp(u)] = exp(u), log|J| = u
+            lj_lo = jnp.where(lo_only_mask, u, 0.0)
+            # Upper-only: d/du [hi - exp(-u)] = exp(-u), log|J| = -u
+            lj_hi = jnp.where(hi_only_mask, -u, 0.0)
+            return jnp.sum(lj_both) + jnp.sum(lj_lo) + jnp.sum(lj_hi)
 
         # Capture references for the closure
         obs_data_list = self._obs_data_cache
@@ -481,19 +533,10 @@ class JaxSceneModel(ProspectorParams):
         n_x = self.pixel_grid.n_x
         pix_scale = self.pixel_grid.pixel_scale
 
-        def log_posterior(theta):
-            # --- Prior: smooth log-barrier bounds (vectorized) ---
-            # log(sigmoid(k*x)) = -softplus(-k*x), avoids exp overflow.
-            # Evaluates to ~0 well inside bounds, ramps to large negative
-            # values near boundaries, with finite gradients everywhere.
-            _barrier_k = 10.0
-            lo_pen = jnp.where(has_lo_mask,
-                               -jax.nn.softplus(-_barrier_k * (theta - all_lo)),
-                               0.0)
-            hi_pen = jnp.where(has_hi_mask,
-                               -jax.nn.softplus(-_barrier_k * (all_hi - theta)),
-                               0.0)
-            lnp_prior = jnp.sum(lo_pen) + jnp.sum(hi_pen)
+        def log_posterior(u):
+            # --- Transform to constrained space ---
+            theta = constrain(u)
+            lnp_jacobian = log_jacobian(u)
 
             # --- Forward model ---
             predictions = jax_predict(
@@ -524,9 +567,9 @@ class JaxSceneModel(ProspectorParams):
                                                        spatial_npp,
                                                        n_y, n_x)
 
-            return lnp_prior + lnp_data + lnp_spatial
+            return lnp_jacobian + lnp_data + lnp_spatial
 
-        return log_posterior
+        return log_posterior, constrain, unconstrain
 
     def get_pixel_map(self, param_name):
         """Extract a 2D map of a spatial parameter's current values."""
