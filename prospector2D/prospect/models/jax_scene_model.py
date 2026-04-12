@@ -478,12 +478,24 @@ class JaxSceneModel(ProspectorParams):
         pix_scale = self.pixel_grid.pixel_scale
 
         def log_posterior(theta):
-            # --- Prior: bounds check ---
+            # --- Prior: smooth log-barrier bounds ---
+            # Use a steep sigmoid barrier instead of hard -inf so that
+            # NUTS tree exploration always sees finite logdensity and
+            # gradients.  The barrier is effectively zero in the interior
+            # and ramps to large negative values near boundaries.
+            _barrier_k = 100.0
             lnp_prior = 0.0
             for inds, lo, hi in bounds:
                 vals = theta[inds]
-                in_bounds = jnp.all((vals >= lo) & (vals <= hi))
-                lnp_prior = jnp.where(in_bounds, lnp_prior, -jnp.inf)
+                has_lo = jnp.isfinite(lo)
+                has_hi = jnp.isfinite(hi)
+                lo_pen = jnp.where(has_lo,
+                                   jnp.log(jax.nn.sigmoid(_barrier_k * (vals - lo))),
+                                   0.0)
+                hi_pen = jnp.where(has_hi,
+                                   jnp.log(jax.nn.sigmoid(_barrier_k * (hi - vals))),
+                                   0.0)
+                lnp_prior = lnp_prior + jnp.sum(lo_pen) + jnp.sum(hi_pen)
 
             # --- Forward model ---
             predictions = jax_predict(

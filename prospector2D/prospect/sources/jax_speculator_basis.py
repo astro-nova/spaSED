@@ -21,7 +21,7 @@ _LN10 = np.log(10.0)
 DEFAULT_PARAM_MAP = [
     ("logzsol",        0,           lambda x: x * _LN10),         # log10 -> ln
     ("logsfr_ratios",  slice(1, 7), None),                        # already ln
-    ("dust2",          7,           lambda x: jnp.sqrt(x)),       # tau -> sqrt(tau)
+    ("dust2",          7,           lambda x: jnp.sqrt(jnp.maximum(x, 0.0))),  # tau -> sqrt(tau), clamp for NUTS safety
     ("dust_index",     8,           None),                        # direct
     ("dust1_fraction", 9,           None),                        # direct
     ("fagn",           10,          lambda x: jnp.log(jnp.maximum(x, 1e-5))),   # -> ln (floor at training min)
