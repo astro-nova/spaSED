@@ -461,10 +461,12 @@ class JaxSceneModel(ProspectorParams):
         """Map unconstrained vector to constrained (model) space.
 
         Bounded elements use sigmoid: ``theta = lo + (hi - lo) * sigmoid(u)``.
-        Unbounded elements pass through unchanged.
+        Unbounded elements pass through unchanged.  The result is clamped
+        slightly inside (lo, hi) to avoid hitting the exact boundary.
         """
         sigmoid_u = jax.nn.sigmoid(u)
-        constrained = lo + (hi - lo) * sigmoid_u
+        eps = 1e-6
+        constrained = lo + (hi - lo) * jnp.clip(sigmoid_u, eps, 1.0 - eps)
         return jnp.where(bounded, constrained, u)
 
     @staticmethod
@@ -485,9 +487,14 @@ class JaxSceneModel(ProspectorParams):
 
         For the sigmoid transform: ``log |d theta/d u| = log(hi - lo) +
         log sigmoid(u) + log(1 - sigmoid(u))``. Summed over bounded elements.
+
+        Uses ``jax.nn.log_sigmoid`` for numerical stability when ``|u|`` is
+        large (avoids ``log(0)`` from saturated sigmoid).
         """
-        sigmoid_u = jax.nn.sigmoid(u)
-        log_det = jnp.log(hi - lo) + jnp.log(sigmoid_u) + jnp.log(1.0 - sigmoid_u)
+        # log(sigmoid(u)) + log(1 - sigmoid(u)) = log_sigmoid(u) + log_sigmoid(-u)
+        log_det = (jnp.log(hi - lo)
+                   + jax.nn.log_sigmoid(u)
+                   + jax.nn.log_sigmoid(-u))
         return jnp.sum(jnp.where(bounded, log_det, 0.0))
 
     def build_log_posterior_fn(self, observations, sps, spatial_priors=None):
