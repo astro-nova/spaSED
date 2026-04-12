@@ -217,6 +217,7 @@ def run_jax_nuts(observations, model, sps,
         log_posterior_fn,
         step_size=adapted_step_size,
         inverse_mass_matrix=inverse_mass_matrix,
+        max_num_doublings=max_tree_depth,
     )
 
     # Run the chain
