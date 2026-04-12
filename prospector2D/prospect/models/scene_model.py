@@ -186,9 +186,10 @@ class SceneModel(ProspectorParams):
         Converts the speculator rest-frame luminosity density to observed-frame
         flux density at the observer:
 
-            Flambda = Llambda * mass * (Lsun / 4pi d^2) * (1+z)
+            Flambda = Llambda * mass * (Lsun / 4pi d^2) / (1+z)
 
-        where the (1+z) accounts for cosmological bandwidth compression.
+        The 1/(1+z) converts from per-rest-frame-Angstrom to
+        per-observed-frame-Angstrom (the inverse of the F_nu convention).
         ``to_cgs = Lsun / (4pi (10pc)^2)`` is the reference normalization,
         and ``dfactor = (d_L / 10pc)^2`` rescales to the actual distance.
 
@@ -215,7 +216,7 @@ class SceneModel(ProspectorParams):
         else:
             mass = self.params['mass']
 
-        return mass * to_cgs * (1 + zred) / dfactor
+        return mass * to_cgs / (dfactor * (1 + zred))
 
     def _predict_image(self, obs, flambda_batch, obs_wave):
         """Generate model image for one ImageObservation.

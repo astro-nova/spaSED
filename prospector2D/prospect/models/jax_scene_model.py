@@ -221,7 +221,8 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
     log_spec_batch = sps.log_spectrum_batch(theta_batch)
 
     # Flux normalization in log-space (natural log throughout).
-    # Flambda = Llambda(Lsun/AA/Msun) * mass * Lsun * (1+z) / (4pi dL^2)
+    # Flambda = Llambda(Lsun/AA/Msun) * mass * Lsun / ((1+z) * 4pi dL^2)
+    # The 1/(1+z) converts from per-rest-AA to per-observed-AA.
     # where to_cgs = Lsun / (4pi (10pc)^2), dfactor = (dL/10pc)^2
     zred_val = params.get("zred", jnp.array([0.0]))
     zred = jnp.where(zred_val.size > 0, zred_val[0], 0.0)
@@ -243,7 +244,7 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
 
     log_norms = (log_mass
                  + jnp.log(to_cgs)
-                 + jnp.log1p(zred)
+                 - jnp.log1p(zred)
                  - 2.0 * jnp.log(lumdist * 1e5))
     log_flambda = log_spec_batch + log_norms[:, None]
 
