@@ -146,6 +146,26 @@ def run_jax_nuts(observations, model, sps,
         if verbose:
             print("Running window adaptation...")
 
+        # Pre-compute a gradient-based initial mass matrix so that
+        # warmup starts with reasonable per-parameter scaling.
+        # Without this, the first warmup windows diverge (because
+        # the identity mass matrix ignores the ~1e6 condition ratio
+        # across parameters), and the variance estimates never recover.
+        grad_fn = jax.grad(log_posterior_fn)
+        g0 = grad_fn(initial_position)
+        g_abs = jnp.abs(g0)
+        # Inverse mass ~ 1/grad^2: dimensions with large gradients
+        # get small steps.  Clip to avoid zero/inf.
+        g_clipped = jnp.clip(g_abs, 1e-6, 1e8)
+        init_inv_mass = 1.0 / g_clipped**2
+        # Normalize so median is 1 (avoids shifting the effective step size)
+        init_inv_mass = init_inv_mass / jnp.median(init_inv_mass)
+
+        if verbose:
+            print(f"  Initial inv mass matrix range: "
+                  f"[{float(init_inv_mass.min()):.3e}, "
+                  f"{float(init_inv_mass.max()):.3e}]")
+
         # Check if BlackJAX supports progress_bar in window_adaptation
         warmup_kwargs = dict(
             initial_step_size=initial_step_size,
@@ -154,6 +174,8 @@ def run_jax_nuts(observations, model, sps,
         sig = inspect.signature(blackjax.window_adaptation)
         if "progress_bar" in sig.parameters:
             warmup_kwargs["progress_bar"] = verbose
+        if "initial_inverse_mass_matrix" in sig.parameters:
+            warmup_kwargs["initial_inverse_mass_matrix"] = init_inv_mass
 
         warmup = blackjax.window_adaptation(
             blackjax.nuts,
