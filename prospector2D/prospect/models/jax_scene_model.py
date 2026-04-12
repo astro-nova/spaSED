@@ -538,7 +538,7 @@ class JaxSceneModel(ProspectorParams):
             # log(sigmoid(k*x)) = -softplus(-k*x), avoids exp overflow.
             # Evaluates to ~0 well inside bounds, ramps to large negative
             # values near boundaries, with finite gradients everywhere.
-            _barrier_k = 1000.0
+            _barrier_k = 200.0
             lo_pen = jnp.where(has_lo_mask,
                                -jax.nn.softplus(-_barrier_k * (theta - all_lo)),
                                0.0)
