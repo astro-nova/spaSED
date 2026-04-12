@@ -421,11 +421,83 @@ class JaxSceneModel(ProspectorParams):
 
         return predictions, 1.0
 
+    def _build_bijector(self):
+        """Build per-element transform arrays for unconstrained reparameterization.
+
+        For each element of theta, determines whether it is bounded (finite lo
+        and hi) or unbounded. Bounded parameters are mapped to unconstrained
+        space via logit/sigmoid transforms.
+
+        Returns
+        -------
+        lo : jnp.ndarray of shape ``(ndim,)``
+            Lower bounds (``-inf`` for unbounded params).
+        hi : jnp.ndarray of shape ``(ndim,)``
+            Upper bounds (``+inf`` for unbounded params).
+        bounded : jnp.ndarray of shape ``(ndim,)``
+            Boolean mask, True where both bounds are finite.
+        """
+        lo_arr = np.full(self.ndim, -np.inf)
+        hi_arr = np.full(self.ndim, np.inf)
+        for k, inds in self.theta_index.items():
+            prior = self.config_dict[k]["prior"]
+            try:
+                lo, hi = prior.bounds()
+                lo = np.atleast_1d(lo)
+                hi = np.atleast_1d(hi)
+            except (NotImplementedError, AttributeError):
+                n = inds.stop - inds.start
+                lo = np.full(n, -np.inf)
+                hi = np.full(n, np.inf)
+            lo_arr[inds] = lo
+            hi_arr[inds] = hi
+        lo_arr = jnp.array(lo_arr, dtype=jnp.float32)
+        hi_arr = jnp.array(hi_arr, dtype=jnp.float32)
+        bounded = jnp.isfinite(lo_arr) & jnp.isfinite(hi_arr)
+        return lo_arr, hi_arr, bounded
+
+    @staticmethod
+    def constrain(u, lo, hi, bounded):
+        """Map unconstrained vector to constrained (model) space.
+
+        Bounded elements use sigmoid: ``theta = lo + (hi - lo) * sigmoid(u)``.
+        Unbounded elements pass through unchanged.
+        """
+        sigmoid_u = jax.nn.sigmoid(u)
+        constrained = lo + (hi - lo) * sigmoid_u
+        return jnp.where(bounded, constrained, u)
+
+    @staticmethod
+    def unconstrain(theta, lo, hi, bounded):
+        """Map constrained (model) vector to unconstrained space.
+
+        Bounded elements use logit: ``u = logit((theta - lo) / (hi - lo))``.
+        Unbounded elements pass through unchanged.
+        """
+        frac = (theta - lo) / (hi - lo)
+        frac = jnp.clip(frac, 1e-6, 1.0 - 1e-6)
+        logit_val = jnp.log(frac / (1.0 - frac))
+        return jnp.where(bounded, logit_val, theta)
+
+    @staticmethod
+    def log_det_jacobian(u, lo, hi, bounded):
+        """Log absolute determinant of the Jacobian d(theta)/d(u).
+
+        For the sigmoid transform: ``log |d theta/d u| = log(hi - lo) +
+        log sigmoid(u) + log(1 - sigmoid(u))``. Summed over bounded elements.
+        """
+        sigmoid_u = jax.nn.sigmoid(u)
+        log_det = jnp.log(hi - lo) + jnp.log(sigmoid_u) + jnp.log(1.0 - sigmoid_u)
+        return jnp.sum(jnp.where(bounded, log_det, 0.0))
+
     def build_log_posterior_fn(self, observations, sps, spatial_priors=None):
         """Build a pure JAX log-posterior function for HMC sampling.
 
-        Returns a function ``log_posterior(theta) -> scalar`` that is
-        compatible with ``jax.jit`` and ``jax.grad``.
+        Returns a function ``log_posterior(u) -> scalar`` that accepts an
+        **unconstrained** parameter vector. Bounded parameters are internally
+        mapped to constrained space via a sigmoid (logit) bijection, and the
+        log-Jacobian correction is included so that NUTS samples the correct
+        posterior. Unbounded parameters pass through unchanged.
 
         Parameters
         ----------
@@ -437,7 +509,7 @@ class JaxSceneModel(ProspectorParams):
         Returns
         -------
         log_posterior_fn : callable
-            ``f(theta) -> float``
+            ``f(u) -> float`` where ``u`` is in unconstrained space.
         """
         self.prepare_obs(observations, sps)
 
@@ -450,19 +522,8 @@ class JaxSceneModel(ProspectorParams):
             obs_unc_list.append(jnp.array(obs.uncertainty, dtype=jnp.float32))
             obs_mask_list.append(jnp.array(obs.mask, dtype=bool))
 
-        # Precompute prior bounds for uniform priors
-        bounds = []
-        for k, inds in self.theta_index.items():
-            prior = self.config_dict[k]["prior"]
-            try:
-                lo, hi = prior.bounds()
-                lo = np.atleast_1d(lo)
-                hi = np.atleast_1d(hi)
-            except (NotImplementedError, AttributeError):
-                n = inds.stop - inds.start
-                lo = np.full(n, -np.inf)
-                hi = np.full(n, np.inf)
-            bounds.append((inds, jnp.array(lo), jnp.array(hi)))
+        # Build bijector arrays for unconstrained reparameterization
+        lo, hi, bounded = self._build_bijector()
 
         # Capture references for the closure
         obs_data_list = self._obs_data_cache
@@ -477,13 +538,13 @@ class JaxSceneModel(ProspectorParams):
         n_x = self.pixel_grid.n_x
         pix_scale = self.pixel_grid.pixel_scale
 
-        def log_posterior(theta):
-            # --- Prior: bounds check ---
-            lnp_prior = 0.0
-            for inds, lo, hi in bounds:
-                vals = theta[inds]
-                in_bounds = jnp.all((vals >= lo) & (vals <= hi))
-                lnp_prior = jnp.where(in_bounds, lnp_prior, -jnp.inf)
+        constrain = self.constrain
+        log_det_jacobian = self.log_det_jacobian
+
+        def log_posterior(u):
+            # --- Transform to constrained space ---
+            theta = constrain(u, lo, hi, bounded)
+            lnp_jac = log_det_jacobian(u, lo, hi, bounded)
 
             # --- Forward model ---
             predictions = jax_predict(
@@ -514,7 +575,7 @@ class JaxSceneModel(ProspectorParams):
                                                        spatial_npp,
                                                        n_y, n_x)
 
-            return lnp_prior + lnp_data + lnp_spatial
+            return lnp_data + lnp_spatial + lnp_jac
 
         return log_posterior
 
