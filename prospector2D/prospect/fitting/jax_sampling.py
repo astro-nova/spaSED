@@ -178,6 +178,18 @@ def run_jax_nuts(observations, model, sps,
     if verbose:
         print(f"  Adapted step size: {float(adapted_step_size):.3e}")
         print(f"  Inverse mass matrix shape: {inverse_mass_matrix.shape}")
+        imm = np.array(inverse_mass_matrix)
+        print(f"  Inverse mass matrix range: [{imm.min():.3e}, {imm.max():.3e}]")
+        print(f"  Inverse mass matrix median: {np.median(imm):.3e}")
+        if warmup_info is not None:
+            try:
+                w_div = np.array(warmup_info.is_divergent)
+                w_acc = np.array(warmup_info.acceptance_rate)
+                print(f"  Warmup divergences: {int(w_div.sum())} / {len(w_div)}")
+                print(f"  Warmup acceptance rate (last 100): "
+                      f"{float(w_acc[-100:].mean()):.3f}")
+            except (AttributeError, TypeError):
+                print(f"  Warmup info type: {type(warmup_info)}")
 
     if warmup_only:
         warmup_duration = time.time() - t_start
