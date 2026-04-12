@@ -450,19 +450,23 @@ class JaxSceneModel(ProspectorParams):
             obs_unc_list.append(jnp.array(obs.uncertainty, dtype=jnp.float32))
             obs_mask_list.append(jnp.array(obs.mask, dtype=bool))
 
-        # Precompute prior bounds for uniform priors
-        bounds = []
+        # Precompute prior bounds as single vectors over all of theta.
+        # Infinite entries mark dimensions with no bound on that side.
+        all_lo = np.full(ndim, -np.inf)
+        all_hi = np.full(ndim, np.inf)
         for k, inds in self.theta_index.items():
             prior = self.config_dict[k]["prior"]
             try:
                 lo, hi = prior.bounds()
-                lo = np.atleast_1d(lo)
-                hi = np.atleast_1d(hi)
+                all_lo[inds] = np.atleast_1d(lo)
+                all_hi[inds] = np.atleast_1d(hi)
             except (NotImplementedError, AttributeError):
-                n = inds.stop - inds.start
-                lo = np.full(n, -np.inf)
-                hi = np.full(n, np.inf)
-            bounds.append((inds, jnp.array(lo), jnp.array(hi)))
+                pass
+        # Pre-build boolean masks for which dimensions have finite bounds
+        has_lo_mask = jnp.array(np.isfinite(all_lo))
+        has_hi_mask = jnp.array(np.isfinite(all_hi))
+        all_lo = jnp.array(all_lo, dtype=jnp.float32)
+        all_hi = jnp.array(all_hi, dtype=jnp.float32)
 
         # Capture references for the closure
         obs_data_list = self._obs_data_cache
@@ -478,24 +482,18 @@ class JaxSceneModel(ProspectorParams):
         pix_scale = self.pixel_grid.pixel_scale
 
         def log_posterior(theta):
-            # --- Prior: smooth log-barrier bounds ---
-            # Use a steep sigmoid barrier instead of hard -inf so that
-            # NUTS tree exploration always sees finite logdensity and
-            # gradients.  The barrier is effectively zero in the interior
-            # and ramps to large negative values near boundaries.
-            _barrier_k = 100.0
-            lnp_prior = 0.0
-            for inds, lo, hi in bounds:
-                vals = theta[inds]
-                has_lo = jnp.isfinite(lo)
-                has_hi = jnp.isfinite(hi)
-                lo_pen = jnp.where(has_lo,
-                                   jnp.log(jax.nn.sigmoid(_barrier_k * (vals - lo))),
-                                   0.0)
-                hi_pen = jnp.where(has_hi,
-                                   jnp.log(jax.nn.sigmoid(_barrier_k * (hi - vals))),
-                                   0.0)
-                lnp_prior = lnp_prior + jnp.sum(lo_pen) + jnp.sum(hi_pen)
+            # --- Prior: smooth log-barrier bounds (vectorized) ---
+            # log(sigmoid(k*x)) = -softplus(-k*x), avoids exp overflow.
+            # Evaluates to ~0 well inside bounds, ramps to large negative
+            # values near boundaries, with finite gradients everywhere.
+            _barrier_k = 1000.0
+            lo_pen = jnp.where(has_lo_mask,
+                               -jax.nn.softplus(-_barrier_k * (theta - all_lo)),
+                               0.0)
+            hi_pen = jnp.where(has_hi_mask,
+                               -jax.nn.softplus(-_barrier_k * (all_hi - theta)),
+                               0.0)
+            lnp_prior = jnp.sum(lo_pen) + jnp.sum(hi_pen)
 
             # --- Forward model ---
             predictions = jax_predict(

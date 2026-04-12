@@ -183,13 +183,18 @@ def run_jax_nuts(observations, model, sps,
         print(f"  Inverse mass matrix median: {np.median(imm):.3e}")
         if warmup_info is not None:
             try:
-                w_div = np.array(warmup_info.is_divergent)
-                w_acc = np.array(warmup_info.acceptance_rate)
+                # BlackJAX AdaptationInfo stores inner NUTSInfo
+                inner = warmup_info.info if hasattr(warmup_info, 'info') else warmup_info
+                w_div = np.array(inner.is_divergent)
+                w_acc = np.array(inner.acceptance_rate)
                 print(f"  Warmup divergences: {int(w_div.sum())} / {len(w_div)}")
                 print(f"  Warmup acceptance rate (last 100): "
                       f"{float(w_acc[-100:].mean()):.3f}")
-            except (AttributeError, TypeError):
-                print(f"  Warmup info type: {type(warmup_info)}")
+            except (AttributeError, TypeError) as e:
+                print(f"  Warmup info: could not parse ({e})")
+                # Print available fields for debugging
+                fields = [f for f in dir(warmup_info) if not f.startswith('_')]
+                print(f"  Warmup info fields: {fields}")
 
     if warmup_only:
         warmup_duration = time.time() - t_start
