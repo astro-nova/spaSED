@@ -451,26 +451,22 @@ class JaxSceneModel(ProspectorParams):
                 hi = np.full(n, np.inf)
             lo_arr[inds] = lo
             hi_arr[inds] = hi
-        bounded = np.isfinite(lo_arr) & np.isfinite(hi_arr)
-        # Replace inf bounds with dummy finite values (0, 1) so that
-        # computations in the "dead" branch of jnp.where never produce
-        # NaN/inf.  JAX evaluates both branches and NaN gradients leak
-        # through jnp.where even for unselected elements.
-        safe_lo = np.where(bounded, lo_arr, 0.0)
-        safe_hi = np.where(bounded, hi_arr, 1.0)
-        safe_lo = jnp.array(safe_lo, dtype=jnp.float32)
-        safe_hi = jnp.array(safe_hi, dtype=jnp.float32)
-        bounded = jnp.array(bounded)
-        return safe_lo, safe_hi, bounded
+        lo_arr = jnp.array(lo_arr, dtype=jnp.float32)
+        hi_arr = jnp.array(hi_arr, dtype=jnp.float32)
+        bounded = jnp.isfinite(lo_arr) & jnp.isfinite(hi_arr)
+        return lo_arr, hi_arr, bounded
 
     @staticmethod
     def constrain(u, lo, hi, bounded):
         """Map unconstrained vector to constrained (model) space.
 
         Bounded elements use sigmoid: ``theta = lo + (hi - lo) * sigmoid(u)``.
-        Unbounded elements pass through unchanged.
+        Unbounded elements pass through unchanged.  The result is clamped
+        slightly inside (lo, hi) to avoid hitting the exact boundary.
         """
-        constrained = lo + (hi - lo) * jax.nn.sigmoid(u)
+        sigmoid_u = jax.nn.sigmoid(u)
+        eps = 1e-6
+        constrained = lo + (hi - lo) * jnp.clip(sigmoid_u, eps, 1.0 - eps)
         return jnp.where(bounded, constrained, u)
 
     @staticmethod
