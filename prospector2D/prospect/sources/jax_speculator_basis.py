@@ -260,7 +260,7 @@ class JaxSpeculatorBasis:
                         val.reshape(n_pix, n_sub))
             else:
                 # Scalar parameter: broadcast to all n_pix
-                val = jnp.squeeze(val)
+                val = jnp.atleast_0d(val)
                 if val.size == 1:
                     theta_batch = theta_batch.at[:, idx].set(val)
                 else:
