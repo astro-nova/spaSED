@@ -209,7 +209,12 @@ class JaxSpeculatorBasis:
         theta = jnp.zeros(self._n_params)
         for name, idx, transform in self._param_map:
             val = self.params.get(name, 0.0)
-            val = jnp.atleast_1d(jnp.array(val, dtype=jnp.float32))
+            val = jnp.array(val, dtype=jnp.float32)
+            # For scalar indices, keep as scalar; for slices, use atleast_1d
+            if isinstance(idx, slice):
+                val = jnp.atleast_1d(val)
+            else:
+                val = jnp.atleast_0d(val)
             if transform is not None:
                 val = transform(val)
             theta = theta.at[idx].set(val)
@@ -240,12 +245,13 @@ class JaxSpeculatorBasis:
 
         theta_batch = jnp.zeros((n_pix, self._n_params))
         for name, idx, transform in self._param_map:
-            val = jnp.atleast_1d(jnp.array(self.params.get(name, 0.0),
-                                            dtype=jnp.float32))
+            val = jnp.array(self.params.get(name, 0.0), dtype=jnp.float32)
             if transform is not None:
                 val = transform(val)
 
             if isinstance(idx, slice):
+                # Spatial parameter: expand to (n_pix, n_sub)
+                val = jnp.atleast_1d(val)
                 n_sub = idx.stop - idx.start
                 if val.size == n_sub:
                     theta_batch = theta_batch.at[:, idx].set(val[None, :])
@@ -253,9 +259,12 @@ class JaxSpeculatorBasis:
                     theta_batch = theta_batch.at[:, idx].set(
                         val.reshape(n_pix, n_sub))
             else:
+                # Scalar parameter: broadcast to all n_pix
+                val = jnp.atleast_0d(val)
                 if val.size == 1:
                     theta_batch = theta_batch.at[:, idx].set(val)
                 else:
+                    # Spatial parameter at scalar index (shouldn't happen)
                     theta_batch = theta_batch.at[:, idx].set(val)
 
         return theta_batch
