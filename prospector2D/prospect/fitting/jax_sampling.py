@@ -125,22 +125,17 @@ def run_jax_nuts(observations, model, sps,
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
-    # Build the log-posterior function (operates in unconstrained space)
+    # Build the log-posterior function
     log_posterior_fn = model.build_log_posterior_fn(
         observations, sps, spatial_priors=spatial_priors)
 
-    # Build bijector for transforming between constrained <-> unconstrained
-    lo, hi, bounded = model._build_bijector()
-    n_bounded = int(jnp.sum(bounded))
-
     ndim = model.ndim
     if verbose:
-        print(f"JAX NUTS: {ndim} free parameters ({n_bounded} bounded via logit), "
+        print(f"JAX NUTS: {ndim} free parameters, "
               f"{num_warmup} warmup + {num_samples} samples")
 
-    # Initialize in unconstrained space
-    theta0 = jnp.array(model.theta, dtype=jnp.float32)
-    initial_position = model.unconstrain(theta0, lo, hi, bounded)
+    # Initialize from current model state
+    initial_position = jnp.array(model.theta, dtype=jnp.float32)
 
     rng_key = jax.random.PRNGKey(rng_seed)
 
@@ -231,11 +226,6 @@ def run_jax_nuts(observations, model, sps,
     t_end = time.time()
     duration = t_end - t_start
 
-    # Transform samples back to constrained (physical) space
-    constrained_positions = jax.vmap(
-        lambda u: model.constrain(u, lo, hi, bounded)
-    )(positions)
-
     if verbose:
         mean_accept = float(jnp.mean(acceptance_rates))
         n_divergent = int(jnp.sum(divergences))
@@ -244,8 +234,7 @@ def run_jax_nuts(observations, model, sps,
         print(f"  Wall time: {duration:.1f}s")
 
     result = {
-        "samples": np.array(constrained_positions),
-        "samples_unconstrained": np.array(positions),
+        "samples": np.array(positions),
         "log_posterior": np.array(log_densities),
         "step_size": float(adapted_step_size),
         "inverse_mass_matrix": np.array(inverse_mass_matrix),

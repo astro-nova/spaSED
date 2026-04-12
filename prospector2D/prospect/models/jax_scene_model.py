@@ -421,6 +421,7 @@ class JaxSceneModel(ProspectorParams):
 
         return predictions, 1.0
 
+<<<<<<< HEAD
     def _build_bijector(self):
         """Build per-element transform arrays for unconstrained reparameterization.
 
@@ -497,14 +498,13 @@ class JaxSceneModel(ProspectorParams):
                    + jax.nn.log_sigmoid(-u))
         return jnp.sum(jnp.where(bounded, log_det, 0.0))
 
+=======
+>>>>>>> parent of fde0e50 (logit parameter constraints)
     def build_log_posterior_fn(self, observations, sps, spatial_priors=None):
         """Build a pure JAX log-posterior function for HMC sampling.
 
-        Returns a function ``log_posterior(u) -> scalar`` that accepts an
-        **unconstrained** parameter vector. Bounded parameters are internally
-        mapped to constrained space via a sigmoid (logit) bijection, and the
-        log-Jacobian correction is included so that NUTS samples the correct
-        posterior. Unbounded parameters pass through unchanged.
+        Returns a function ``log_posterior(theta) -> scalar`` that is
+        compatible with ``jax.jit`` and ``jax.grad``.
 
         Parameters
         ----------
@@ -516,7 +516,7 @@ class JaxSceneModel(ProspectorParams):
         Returns
         -------
         log_posterior_fn : callable
-            ``f(u) -> float`` where ``u`` is in unconstrained space.
+            ``f(theta) -> float``
         """
         self.prepare_obs(observations, sps)
 
@@ -529,8 +529,19 @@ class JaxSceneModel(ProspectorParams):
             obs_unc_list.append(jnp.array(obs.uncertainty, dtype=jnp.float32))
             obs_mask_list.append(jnp.array(obs.mask, dtype=bool))
 
-        # Build bijector arrays for unconstrained reparameterization
-        lo, hi, bounded = self._build_bijector()
+        # Precompute prior bounds for uniform priors
+        bounds = []
+        for k, inds in self.theta_index.items():
+            prior = self.config_dict[k]["prior"]
+            try:
+                lo, hi = prior.bounds()
+                lo = np.atleast_1d(lo)
+                hi = np.atleast_1d(hi)
+            except (NotImplementedError, AttributeError):
+                n = inds.stop - inds.start
+                lo = np.full(n, -np.inf)
+                hi = np.full(n, np.inf)
+            bounds.append((inds, jnp.array(lo), jnp.array(hi)))
 
         # Capture references for the closure
         obs_data_list = self._obs_data_cache
@@ -545,13 +556,13 @@ class JaxSceneModel(ProspectorParams):
         n_x = self.pixel_grid.n_x
         pix_scale = self.pixel_grid.pixel_scale
 
-        constrain = self.constrain
-        log_det_jacobian = self.log_det_jacobian
-
-        def log_posterior(u):
-            # --- Transform to constrained space ---
-            theta = constrain(u, lo, hi, bounded)
-            lnp_jac = log_det_jacobian(u, lo, hi, bounded)
+        def log_posterior(theta):
+            # --- Prior: bounds check ---
+            lnp_prior = 0.0
+            for inds, lo, hi in bounds:
+                vals = theta[inds]
+                in_bounds = jnp.all((vals >= lo) & (vals <= hi))
+                lnp_prior = jnp.where(in_bounds, lnp_prior, -jnp.inf)
 
             # --- Forward model ---
             predictions = jax_predict(
@@ -582,7 +593,7 @@ class JaxSceneModel(ProspectorParams):
                                                        spatial_npp,
                                                        n_y, n_x)
 
-            return lnp_data + lnp_spatial + lnp_jac
+            return lnp_prior + lnp_data + lnp_spatial
 
         return log_posterior
 
