@@ -452,8 +452,8 @@ class JaxSceneModel(ProspectorParams):
 
         # Precompute prior bounds as single vectors over all of theta.
         # Infinite entries mark dimensions with no bound on that side.
-        all_lo = np.full(ndim, -np.inf)
-        all_hi = np.full(ndim, np.inf)
+        all_lo = np.full(self.ndim, -np.inf)
+        all_hi = np.full(self.ndim, np.inf)
         for k, inds in self.theta_index.items():
             prior = self.config_dict[k]["prior"]
             try:
