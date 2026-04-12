@@ -533,10 +533,19 @@ class JaxSceneModel(ProspectorParams):
         n_x = self.pixel_grid.n_x
         pix_scale = self.pixel_grid.pixel_scale
 
-        def log_posterior(u):
-            # --- Transform to constrained space ---
-            theta = constrain(u)
-            lnp_jacobian = log_jacobian(u)
+        def log_posterior(theta):
+            # --- Prior: smooth log-barrier bounds (vectorized) ---
+            # log(sigmoid(k*x)) = -softplus(-k*x), avoids exp overflow.
+            # Evaluates to ~0 well inside bounds, ramps to large negative
+            # values near boundaries, with finite gradients everywhere.
+            _barrier_k = 1000.0
+            lo_pen = jnp.where(has_lo_mask,
+                               -jax.nn.softplus(-_barrier_k * (theta - all_lo)),
+                               0.0)
+            hi_pen = jnp.where(has_hi_mask,
+                               -jax.nn.softplus(-_barrier_k * (all_hi - theta)),
+                               0.0)
+            lnp_prior = jnp.sum(lo_pen) + jnp.sum(hi_pen)
 
             # --- Forward model ---
             predictions = jax_predict(
