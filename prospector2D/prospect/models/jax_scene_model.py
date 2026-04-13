@@ -162,39 +162,28 @@ def _predict_image(flambda_batch, psf, filter_weights, output_shape, n_y, n_x):
     return model_image
 
 
-def jax_predict(theta, sps, obs_data_list, shared_param_names,
-                spatial_param_names, spatial_n_per_pixel, theta_index,
-                config_dict, n_pix, n_y, n_x, pixel_scale,
-                combined_filter_matrix=None):
-    """Pure-JAX forward model: theta -> list of predicted images.
+def _compute_filter_fluxes(theta, sps, shared_param_names,
+                           spatial_param_names, theta_index,
+                           config_dict, combined_filter_matrix):
+    """Evaluate SEDs and project through filters for all pixels.
 
-    This function is designed to be wrapped with ``jax.jit`` and
-    differentiated with ``jax.grad`` for use in HMC sampling.
+    This is the shared first half of the forward model: theta unpacking,
+    speculator evaluation, flux normalization, and filter projection.
 
     Parameters
     ----------
     theta : jnp.ndarray of shape ``(ndim,)``
-        Free parameter vector.
-
     sps : JaxSpeculatorBasis
-        JAX spectral source (weights are accessed but not modified).
-
-    obs_data_list : list of dict
-        Precomputed observation metadata. Each dict contains JAX arrays for
-        ``psf``, ``filter_weights``, ``output_shape``.
-
     shared_param_names : list of str
     spatial_param_names : list of str
-    spatial_n_per_pixel : dict
     theta_index : dict of str -> slice
     config_dict : dict
-    n_pix, n_y, n_x : int
-    pixel_scale : float
+    combined_filter_matrix : jnp.ndarray of shape ``(n_wave, n_filters)``
 
     Returns
     -------
-    predictions : list of jnp.ndarray
-        One predicted image per observation.
+    all_phot : jnp.ndarray of shape ``(n_pix, n_filters)``
+        Photometric flux for every pixel in every filter, in maggies.
     """
     # Unpack theta into parameter dict
     params = {}
@@ -248,12 +237,51 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
                  - 2.0 * jnp.log(lumdist * 1e5))
     log_flambda = log_spec_batch + log_norms[:, None]
 
-    # Observed-frame wavelengths
-    obs_wave = jnp.array(sps.wavelengths) * (1 + zred)
-
     # Batched filter projection: one matmul for all filters
     # combined_filter_matrix has weights T*lambda*dw/ab_zero_counts
     all_phot = _filter_project_all(log_flambda, combined_filter_matrix)
+
+    return all_phot
+
+
+def jax_predict(theta, sps, obs_data_list, shared_param_names,
+                spatial_param_names, spatial_n_per_pixel, theta_index,
+                config_dict, n_pix, n_y, n_x, pixel_scale,
+                combined_filter_matrix=None):
+    """Pure-JAX forward model: theta -> list of predicted images.
+
+    This function is designed to be wrapped with ``jax.jit`` and
+    differentiated with ``jax.grad`` for use in HMC sampling.
+
+    Parameters
+    ----------
+    theta : jnp.ndarray of shape ``(ndim,)``
+        Free parameter vector.
+
+    sps : JaxSpeculatorBasis
+        JAX spectral source (weights are accessed but not modified).
+
+    obs_data_list : list of dict
+        Precomputed observation metadata. Each dict contains JAX arrays for
+        ``psf``, ``filter_weights``, ``output_shape``.
+
+    shared_param_names : list of str
+    spatial_param_names : list of str
+    spatial_n_per_pixel : dict
+    theta_index : dict of str -> slice
+    config_dict : dict
+    n_pix, n_y, n_x : int
+    pixel_scale : float
+
+    Returns
+    -------
+    predictions : list of jnp.ndarray
+        One predicted image per observation.
+    """
+    all_phot = _compute_filter_fluxes(
+        theta, sps, shared_param_names, spatial_param_names,
+        theta_index, config_dict, combined_filter_matrix,
+    )
 
     # Per-observation PSF convolution and rebinning
     predictions = []
@@ -265,6 +293,42 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
         predictions.append(model_image)
 
     return predictions
+
+
+def jax_predict_on_grid(theta, sps, n_filters, shared_param_names,
+                        spatial_param_names, theta_index,
+                        config_dict, n_y, n_x,
+                        combined_filter_matrix):
+    """Pure-JAX forward model on the fine model grid (no PSF or rebinning).
+
+    Same as ``jax_predict`` but skips PSF convolution and resampling,
+    returning flux images at the native model pixel scale.
+
+    Parameters
+    ----------
+    theta : jnp.ndarray of shape ``(ndim,)``
+    sps : JaxSpeculatorBasis
+    n_filters : int
+        Number of filters/observations.
+    shared_param_names : list of str
+    spatial_param_names : list of str
+    theta_index : dict of str -> slice
+    config_dict : dict
+    n_y, n_x : int
+        Model grid dimensions.
+    combined_filter_matrix : jnp.ndarray of shape ``(n_wave, n_filters)``
+
+    Returns
+    -------
+    predictions : list of jnp.ndarray
+        One ``(n_y, n_x)`` image per filter, in maggies on the model grid.
+    """
+    all_phot = _compute_filter_fluxes(
+        theta, sps, shared_param_names, spatial_param_names,
+        theta_index, config_dict, combined_filter_matrix,
+    )
+
+    return [all_phot[:, i].reshape(n_y, n_x) for i in range(n_filters)]
 
 
 class JaxSceneModel(ProspectorParams):
@@ -416,6 +480,41 @@ class JaxSceneModel(ProspectorParams):
             self.config_dict, self._n_pix,
             self.pixel_grid.n_y, self.pixel_grid.n_x,
             self.pixel_grid.pixel_scale,
+            self._combined_filter_matrix,
+        )
+
+        return predictions, 1.0
+
+    def predict_model_grid(self, theta, observations, sps=None, **extras):
+        """Predict flux images on the fine model grid (no PSF or rebinning).
+
+        Parameters
+        ----------
+        theta : ndarray or jnp.ndarray of shape ``(ndim,)``
+        observations : list of ImageObservation
+        sps : JaxSpeculatorBasis
+
+        Returns
+        -------
+        predictions : list of jnp.ndarray
+            One ``(n_y, n_x)`` image per observation, in maggies.
+        mfrac : float
+        """
+        if sps is None:
+            sps = self._sps_ref
+
+        if self._obs_data_cache is None:
+            self.prepare_obs(observations, sps)
+
+        self.set_parameters(np.asarray(theta))
+
+        theta_jax = jnp.array(theta, dtype=jnp.float32)
+
+        predictions = jax_predict_on_grid(
+            theta_jax, sps, len(observations),
+            self._shared_param_names, self._spatial_param_names,
+            self.theta_index, self.config_dict,
+            self.pixel_grid.n_y, self.pixel_grid.n_x,
             self._combined_filter_matrix,
         )
 
