@@ -51,7 +51,10 @@ JAX Path: Inline Gaussian
 
 For NUTS, the likelihood is inlined inside
 :py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`
-because that whole function must be JAX-traceable:
+because that whole function must be JAX-traceable. The chi-squared
+block below is *one of three additive terms* in the scalar returned
+to BlackJAX — see :ref:`jax-bayesian-framework` for how it combines
+with the constraint Jacobian and the spatial priors.
 
 .. code-block:: python
 
@@ -81,6 +84,125 @@ Three implementation details matter:
   only at unmasked pixels via the same trick
   (``jnp.where(mask, jnp.log(safe_var), 0.0)``) so that the
   normalisation constant is consistent with the data term.
+
+.. _jax-bayesian-framework:
+
+Full Bayesian Framework (JAX)
+-----------------------------
+
+NUTS samples in an **unconstrained** parameter vector
+:math:`\mathbf{u} \in \mathbb{R}^n`, while the forward model and
+priors operate on physical :math:`\theta` (redshifts, log-masses,
+mass fractions, etc.). The scalar assembled by
+:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`
+is therefore the log-posterior in :math:`\mathbf{u}`-space:
+
+.. math::
+   :label: jax_logpost
+
+   \ln p(\mathbf{u} \mid \mathbf{d}) \;=\;
+     \underbrace{\ln p(\mathbf{d} \mid \theta(\mathbf{u}))}_{\text{data (eq.~\ref{loglike})}}
+     \;+\;
+     \underbrace{\ln p_{\mathrm{spatial}}\bigl(\theta(\mathbf{u})\bigr)}_{\text{spatial prior}}
+     \;+\;
+     \underbrace{\ln\Bigl|\det \tfrac{\partial \theta}{\partial \mathbf{u}}\Bigr|}_{\text{change-of-variables}}
+     \;+\;\mathrm{const}.
+
+The three terms correspond directly to three lines in ``log_posterior(u)``:
+
+.. code-block:: python
+
+   theta          = constrain(u)
+   lnp_jacobian   = log_det_jacobian(u)
+   # predictions  = jax_predict(theta, ...)
+   # lnp_data     = -0.5 * sum_b chi2_b + normalisation   (see above)
+   lnp_spatial    = spatial_priors.log_prior(theta, ...)  # if provided
+   return lnp_jacobian + lnp_data + lnp_spatial
+
+Parameter Constraints
+~~~~~~~~~~~~~~~~~~~~~
+
+For each dimension of :math:`\theta`, bounds are read once from the
+prior via ``prior.bounds()`` and a per-element smooth bijection
+:math:`\theta_i = g_i(u_i)` is selected. Four cases are handled
+inside ``constrain`` / ``unconstrain`` / ``log_det_jacobian``:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 38 40
+
+   * - Bounds on :math:`\theta_i`
+     - Bijection :math:`g_i(u)`
+     - :math:`\ln |g_i'(u)|`
+   * - unbounded
+     - :math:`\theta = u`
+     - :math:`0`
+   * - :math:`[\ell, h]` (both)
+     - :math:`\theta = \ell + (h-\ell)\,\sigma(u)`
+     - :math:`\ln(h-\ell) - \mathrm{softplus}(-u) - \mathrm{softplus}(u)`
+   * - :math:`\theta \geq \ell` (lower only)
+     - :math:`\theta = \ell + e^{u}`
+     - :math:`u`
+   * - :math:`\theta \leq h` (upper only)
+     - :math:`\theta = h - e^{-u}`
+     - :math:`-u`
+
+Smooth bijections (rather than hard rejection at the boundary) are
+essential for HMC: gradients stay finite everywhere and finite-stepsize
+leapfrog trajectories can never escape the physical support. The
+per-dimension :math:`\ln|g_i'|` is summed into ``lnp_jacobian`` so
+that samples drawn uniformly in :math:`\mathbf{u}` correspond to
+samples drawn from the intended density in :math:`\theta`.
+
+Base Prior Convention
+~~~~~~~~~~~~~~~~~~~~~
+
+Only the **bounds** of each Prospector prior are consumed by
+``build_log_posterior_fn`` — the prior density itself is not
+evaluated. Combined with the change-of-variables Jacobian, this is
+equivalent to placing a *uniform prior on each parameter's bounded
+interval*, regardless of whether the underlying
+:py:class:`~prospect.models.priors.Prior` was declared ``TopHat``,
+``Normal``, ``LogUniform``, etc.
+
+Practical consequences:
+
+* To impose a log-uniform prior on mass, declare a ``TopHat`` prior
+  on ``logmass`` rather than a ``LogUniform`` prior on ``mass``. The
+  Jacobian of the sigmoid bijection on ``logmass`` then yields
+  exactly the intended log-uniform density on ``mass``.
+* Informative per-parameter priors (e.g. a Gaussian on redshift)
+  must be added explicitly as an extra term in the spatial-prior
+  set, or by pre-transforming the parameter so that a uniform
+  density on the transformed variable matches the desired density.
+
+Spatial Priors
+~~~~~~~~~~~~~~
+
+The ``lnp_spatial`` term is delegated to an optional
+:py:class:`~prospect.models.spatial_priors.SpatialPriorSet`, evaluated
+on the **physical** :math:`\theta` (post-transform, so smoothing
+scales and radii have direct physical meaning). Two priors ship
+with the package:
+
+* :py:class:`~prospect.models.spatial_priors.GMRFPrior` — a Gaussian
+  Markov Random Field penalising squared differences between
+  4-connected neighbouring pixels of a given parameter map, with
+  user-supplied strength :math:`\lambda` per parameter.
+* :py:class:`~prospect.models.spatial_priors.RadialAGNPrior` — a
+  radial Gaussian penalty on AGN-related maps that pulls AGN
+  contributions towards the grid centre with scale
+  :math:`r_{\mathrm{scale}}`.
+
+Multiple spatial priors combine additively through
+:py:class:`~prospect.models.spatial_priors.SpatialPriorSet`. See
+:doc:`priors` for the explicit functional forms.
+
+Spatial priors are **JAX-only**: the NumPy path does not apply them.
+In practice this is fine because emcee/dynesty are used on small
+grids where per-pixel priors alone are tractable, while large grids
+(where GMRF smoothing actually matters for identifiability) are run
+through NUTS.
 
 Mask Convention
 ---------------
