@@ -4,7 +4,6 @@ from scipy.signal import fftconvolve
 from skimage.transform import resize
 
 from .parameters import ProspectorParams
-from ..sources.constants import to_cgs_at_10pc as to_cgs
 from ..sources.constants import cosmo
 
 
@@ -139,13 +138,15 @@ class SceneModel(ProspectorParams):
         sps.update(**pixel_params)
 
         # Batched speculator evaluation: (n_pix, n_wave)
-        # log_spectrum_batch returns ln(Lsun/AA/Msun)
+        # Speculator returns ln of (rest-frame maggies at 10pc per Msun) at
+        # each rest-frame wavelength.
         theta_batch = sps._build_theta_batch()
         spec_batch = np.exp(sps.log_spectrum_batch(theta_batch))
 
-        # Per-pixel flux normalization: Lsun/AA/Msun -> Flambda [erg/s/cm^2/AA]
+        # Per-pixel normalization: maggies-at-10pc -> observed maggies
+        # = mass * (1+z) / (d_L/10pc)^2
         norms = self._compute_flux_norms()
-        flambda_batch = spec_batch * norms[:, None]
+        spec_normed = spec_batch * norms[:, None]
 
         # Observed-frame wavelength (shared redshift)
         zred = self._get_shared_param('zred', default=0.0)
@@ -154,7 +155,7 @@ class SceneModel(ProspectorParams):
         # Generate prediction for each image observation
         predictions = []
         for obs in observations:
-            pred = self._predict_image(obs, flambda_batch, obs_wave)
+            pred = self._predict_image(obs, spec_normed, obs_wave)
             predictions.append(pred)
 
         return predictions, 1.0
@@ -181,21 +182,22 @@ class SceneModel(ProspectorParams):
         return float(np.atleast_1d(val)[0])
 
     def _compute_flux_norms(self):
-        """Compute per-pixel flux normalization (Lsun/AA/Msun -> erg/s/cm^2/AA).
+        """Per-pixel normalization to convert rest-frame maggies-at-10pc
+        per Msun (the speculator's output) to observed-frame maggies.
 
-        Converts the speculator rest-frame luminosity density to observed-frame
-        flux density at the observer:
+        The speculator output (after exp) is in maggies-at-10pc per Msun:
+        speculator_value = L_nu * Lsun / (4pi (10pc)^2 * 3631 Jy)
 
-            Flambda = Llambda * mass * (Lsun / 4pi d^2) / (1+z)
+        For an observer at luminosity distance d_L, the L_nu -> F_nu
+        redshift relation gives:
 
-        The 1/(1+z) converts from per-rest-frame-Angstrom to
-        per-observed-frame-Angstrom (the inverse of the F_nu convention).
-        ``to_cgs = Lsun / (4pi (10pc)^2)`` is the reference normalization,
-        and ``dfactor = (d_L / 10pc)^2`` rescales to the actual distance.
+            maggies_obs = speculator * mass * (10pc/d_L)^2 * (1+z)
+                        = speculator * mass * (1+z) / dfactor
 
-        If ``logmass`` is a model parameter, it is used directly (via
-        ``10**logmass``) instead of ``mass``.  This avoids numerical issues
-        when sampling in linear mass space.
+        with dfactor = (d_L / 10pc)^2. The (1+z) is the L_nu -> F_nu factor.
+
+        If ``logmass`` is set, it is used directly (10**logmass) instead of
+        the linear ``mass`` parameter.
 
         Returns
         -------
@@ -208,17 +210,16 @@ class SceneModel(ProspectorParams):
         else:
             lumdist = cosmo.luminosity_distance(zred).to('Mpc').value
 
-        dfactor = (lumdist * 1e5)**2
+        dfactor = (lumdist * 1e5)**2  # (d_L / 10pc)^2
 
-        # Prefer logmass (log10 Msun) if available; fall back to linear mass
         if 'logmass' in self.params:
             mass = 10.0 ** self.params['logmass']
         else:
             mass = self.params['mass']
 
-        return mass * to_cgs / (dfactor * (1 + zred))
+        return mass * (1.0 + zred) / dfactor
 
-    def _predict_image(self, obs, flambda_batch, obs_wave):
+    def _predict_image(self, obs, spec_normed, obs_wave):
         """Generate model image for one ImageObservation.
 
         Parameters
@@ -226,8 +227,10 @@ class SceneModel(ProspectorParams):
         obs : ImageObservation
             The observation to predict.
 
-        flambda_batch : ndarray of shape ``(n_pix, n_wave)``
-            Flux-density spectra in erg/s/cm^2/AA for all model pixels.
+        spec_normed : ndarray of shape ``(n_pix, n_wave)``
+            Per-pixel observed maggies (per rest-frame Angstrom in the
+            photon-counting convention) for all model pixels. Already
+            normalized by mass, distance and (1+z).
 
         obs_wave : ndarray of shape ``(n_wave,)``
             Observed-frame wavelengths in Angstroms.
@@ -238,7 +241,7 @@ class SceneModel(ProspectorParams):
             Predicted image in maggies, same shape as ``obs.flux``.
         """
         # Project spectra through filter for all pixels
-        phot = self._filter_project_batch(obs, flambda_batch, obs_wave)
+        phot = self._filter_project_batch(obs, spec_normed, obs_wave)
 
         # Reshape to model image grid
         model_image = phot.reshape(self.pixel_grid.n_y, self.pixel_grid.n_x)
@@ -251,20 +254,20 @@ class SceneModel(ProspectorParams):
 
         return model_image
 
-    def _filter_project_batch(self, obs, flambda_batch, obs_wave):
-        """Project all pixel Flambda spectra through a filter to get maggies.
+    def _filter_project_batch(self, obs, spec_normed, obs_wave):
+        """Photon-counting filter average for spectra in maggies-per-Msun.
 
-        Computes:  maggies = sum(Flambda * T * lambda * dw) / ab_zero_counts
+        Computes:  maggies = sum(spec * T * dw / lambda) / sum(T * dw / lambda)
 
-        where ab_zero_counts = sum(Flambda_AB * T * lambda * dw) for the
-        AB reference spectrum. The weights are pre-divided by ab_zero_counts
-        so a single dot product gives maggies directly.
+        which is the AB photon-counting filter average (in dlambda/lambda,
+        equivalent to dnu/nu) appropriate for spectra already in maggies.
 
         Parameters
         ----------
         obs : ImageObservation
-        flambda_batch : ndarray of shape ``(n_pix, n_wave)``
-            Spectra in erg/s/cm^2/AA.
+        spec_normed : ndarray of shape ``(n_pix, n_wave)``
+            Per-pixel observed-frame maggies (rest-frame sampled, already
+            scaled by mass, distance, and (1+z)).
         obs_wave : ndarray of shape ``(n_wave,)``
             Observed-frame wavelengths in Angstroms.
 
@@ -275,21 +278,21 @@ class SceneModel(ProspectorParams):
         """
         filt = obs._filter
 
-        # Check cache for precomputed weights
         cache_key = obs.filter_name
         if cache_key not in self._filter_cache:
             self._filter_cache[cache_key] = self._compute_filter_weights(
                 filt, obs_wave)
         weights = self._filter_cache[cache_key]
 
-        return flambda_batch @ weights
+        return spec_normed @ weights
 
     @staticmethod
     def _compute_filter_weights(filt, obs_wave):
-        """Precompute normalized filter integration weights.
+        """Photon-counting (dlambda/lambda) filter weights, normalized.
 
-        Returns weights = T(lambda) * lambda * dw / ab_zero_counts,
-        so that ``Flambda @ weights`` gives maggies directly.
+        Returns weights = T(lambda) * dw / lambda / sum(T * dw / lambda),
+        so that ``spec_in_maggies @ weights`` gives the filter-averaged
+        maggies (AB photon-counting convention).
 
         Parameters
         ----------
@@ -300,18 +303,21 @@ class SceneModel(ProspectorParams):
         -------
         weights : ndarray of shape ``(n_wave,)``
         """
-        # Interpolate filter transmission onto model wavelength grid
         trans = np.interp(obs_wave, filt.wavelength, filt.transmission,
                           left=0.0, right=0.0)
 
-        # Trapezoidal rule weights: average of adjacent intervals
+        # Trapezoidal rule weights in observed-frame Angstroms
         dw = np.zeros_like(obs_wave)
         dx = np.diff(obs_wave)
         dw[:-1] += dx / 2
         dw[1:] += dx / 2
 
-        # Integration weights: T * lambda * dw / ab_zero_counts -> maggies
-        return trans * obs_wave * dw / filt.ab_zero_counts
+        # T * dlambda/lambda, normalized to integrate to 1 over the filter
+        weights = trans * dw / obs_wave
+        norm = weights.sum()
+        if norm <= 0:
+            return weights
+        return weights / norm
 
     def _rebin(self, model_image, output_shape):
         """Resample model image to the observation pixel grid.

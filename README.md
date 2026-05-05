@@ -47,6 +47,8 @@ Prospector 2D is built as a layer on top of the existing Prospector infrastructu
 | `prospect.sources.speculator_basis` | `SpeculatorBasis` | Neural emulator for fast SED evaluation (numpy) |
 | `prospect.sources.jax_speculator_basis` | `JaxSpeculatorBasis` | Neural emulator for fast SED evaluation (JAX, differentiable) |
 | `prospect.fitting.jax_sampling` | `run_jax_nuts` | BlackJAX NUTS sampler for gradient-based posterior sampling |
+| `prospect.fitting.jax_pathfinder` | `run_pathfinder` | BlackJAX Pathfinder VI for warm-starting NUTS (init + mass matrix) |
+| `prospect.fitting.jax_chees` | `run_jax_chees` | Multi-chain ChEES adaptive HMC (no treedepth, on-the-fly trajectory tuning) |
 
 ### Key Design Decisions
 
@@ -362,6 +364,86 @@ Spatial priors regularize the high-dimensional parameter space by encoding physi
 
 The No-U-Turn Sampler (NUTS) from BlackJAX efficiently explores the high-dimensional posterior using gradients computed via JAX autodiff. Window adaptation tunes the step size and diagonal mass matrix during warmup. See the [Quick Start (JAX backend)](#jax-backend-hmc--nuts-with-spatial-priors) for a complete worked example.
 
+### Pathfinder warm-start (recommended for correlated posteriors)
+
+When neighboring pixels are strongly correlated (typical with GMRF priors and/or PSF cross-talk), NUTS window adaptation with `is_mass_matrix_diagonal=False` can take many hours and still produce a poorly conditioned mass matrix — the chain hits `max_tree_depth` every step. Pathfinder ([Zhang+ 2021](https://arxiv.org/abs/2108.03782)) sidesteps this: it runs L-BFGS optimization and uses the inverse Hessian estimate at the best iteration as a Gaussian approximation of the posterior. The L-BFGS factorization picks up dominant correlation modes in tens of optimizer steps — far cheaper than empirical estimation from samples.
+
+The recipe: run Pathfinder, then hand its mean and covariance to `run_jax_nuts` with `pathfinder_result=...`. Window adaptation is skipped; only step size is dual-averaged for `num_warmup` steps.
+
+```python
+from prospect.fitting import run_pathfinder, run_jax_nuts
+
+# Stage 1: Pathfinder VI (multi-path, picks the path with best ELBO)
+pf, t_pf = run_pathfinder(
+    obs_list, model, sps,
+    spatial_priors=spatial_priors,
+    num_paths=4,
+    num_samples_per_path=200,
+    pathfinder_maxiter=200,
+    maxcor=10,
+    maxls=20,
+)
+print(f"ELBO: {pf['elbos'][pf['best_path']]:.3e}")
+print(f"log p at Pathfinder mean: {pf['log_posterior_at_mean']:.3e}")
+
+# Optional sanity check: top eigenvalues of the covariance.
+# A few large eigenvalues + many small ones => low-rank correlation
+# structure => Pathfinder will work great.
+import numpy as np
+eigs = np.linalg.eigvalsh(pf['cov'])[::-1]
+print("Top 10 eigenvalues:", eigs[:10])
+
+# Stage 2: NUTS production, no window adaptation.
+# `num_warmup=100` is plenty when only step size is being adapted.
+result, t_nuts = run_jax_nuts(
+    obs_list, model, sps,
+    spatial_priors=spatial_priors,
+    pathfinder_result=pf,
+    num_warmup=100,
+    num_samples=2000,
+    target_acceptance=0.80,
+)
+samples = result['samples']
+print(f"Pathfinder: {t_pf:.1f}s   NUTS: {t_nuts:.1f}s")
+print(f"Mean acceptance: {result['acceptance_rate'].mean():.3f}")
+print(f"Divergences: {result['divergences'].sum()}")
+```
+
+**When this helps most:**
+
+- High pixel-to-pixel correlations (e.g., Pearson R ~ 0.8 from GMRF smoothing or PSF blending) — these create off-diagonal posterior structure that diagonal mass matrices ignore.
+- Symptoms of bad initial geometry: warmup hitting max tree depth, slow `dense_mass=True` adaptation, large gradient ratios, high reduced chi² at init.
+
+**When it does not help:**
+
+- The Pathfinder approximation is a single Gaussian (per path), so multimodal posteriors with widely separated modes won't be captured well by a single mean+covariance. Multi-path Pathfinder (`num_paths > 1`) handles mild multimodality but not strongly disjoint modes.
+- If `eigs[0] / eigs[-1]` (condition number of the covariance) is enormous, the posterior may have a near-degeneracy ridge that L-BFGS finds the same way every time. In that case, reparameterize before throwing more samplers at it.
+
+### ChEES adaptive HMC (use only if Pathfinder + NUTS still hits max tree depth)
+
+[ChEES-HMC](https://proceedings.mlr.press/v130/hoffman21a.html) adapts dynamic-HMC step size and trajectory length on the fly across a population of parallel chains, without NUTS's tree-doubling ceiling. **Pathfinder is the recommended first move** — ChEES does not learn correlation structure on its own and won't fix the same problem twice. The natural pairing is Pathfinder for the mass matrix + ChEES for trajectory length:
+
+```python
+from prospect.fitting import run_pathfinder, run_jax_chees
+
+pf, _ = run_pathfinder(obs_list, model, sps, spatial_priors=spatial_priors)
+
+result, t = run_jax_chees(
+    obs_list, model, sps,
+    spatial_priors=spatial_priors,
+    pathfinder_result=pf,
+    num_chains=8,
+    num_warmup=500,
+    num_samples=1000,
+    target_acceptance=0.65,
+)
+samples = result['samples']            # (num_chains, num_samples, ndim)
+print(f"Adapted step size: {result['step_size']:.3e}")
+print(f"Adapted trajectory length: {result['trajectory_length']:.3e}")
+```
+
+ChEES holds `num_chains` states in parallel — memory cost scales linearly with chain count. Drop `num_chains` to 4 if you're memory-pressured; ChEES needs at least 4 chains to estimate its adaptation criterion.
+
 ### Diagnostics
 
 Two diagnostic tools help identify performance bottlenecks and problematic posteriors. Call these **after building the model and observations, but before (or instead of) launching the full fit**.
@@ -447,7 +529,8 @@ Output:
 #### Recommended workflow
 
 ```python
-from prospect.fitting import run_jax_nuts, profile_forward_model, diagnose_posterior
+from prospect.fitting import (run_jax_nuts, run_pathfinder,
+                              profile_forward_model, diagnose_posterior)
 
 # Step 1: Check how long one forward model call takes
 timings = profile_forward_model(model, obs_list, sps)
@@ -455,23 +538,28 @@ timings = profile_forward_model(model, obs_list, sps)
 # Step 2: Check posterior health at the starting point
 info = diagnose_posterior(model, obs_list, sps, spatial_priors=spatial_priors)
 
-# Step 3: Run warmup only, inspect adapted step size
-warmup, t_warm = run_jax_nuts(
+# Step 3: Pathfinder warm-start (cheap, gives mass matrix + good init)
+pf, t_pf = run_pathfinder(
     obs_list, model, sps,
     spatial_priors=spatial_priors,
-    num_warmup=500,
-    warmup_only=True,
+    num_paths=4,
+    pathfinder_maxiter=200,
 )
-print(f"Tuned step size: {float(warmup['step_size']):.3e}")
+print(f"Pathfinder ELBO: {pf['elbos'][pf['best_path']]:.3e}")
 
-# Step 4: If step size looks reasonable, run production
+# Step 4: Production NUTS with Pathfinder mass matrix (no window adaptation)
 result, t_prod = run_jax_nuts(
     obs_list, model, sps,
     spatial_priors=spatial_priors,
+    pathfinder_result=pf,
+    num_warmup=100,         # step-size-only adaptation
     num_samples=2000,
-    warmup_result=warmup,
 )
+# If divergences / max-treedepth still dominate after this, fall back to
+# `run_jax_chees(..., pathfinder_result=pf, ...)` or reparameterize.
 ```
+
+The legacy two-stage workflow (`warmup_only=True` then `warmup_result=...`) still works for problems where `dense_mass=False` is good enough — see the [Quick Start example](#jax-backend-hmc--nuts-with-spatial-priors).
 
 ## Dependencies
 
@@ -511,6 +599,8 @@ prospector2D/
     fitting/
       fitting.py            # lnprobfn, fit_model (emcee, dynesty, JAX HMC)
       jax_sampling.py       # run_jax_nuts - BlackJAX NUTS sampler
+      jax_pathfinder.py     # run_pathfinder - VI warm-start for NUTS
+      jax_chees.py          # run_jax_chees - adaptive HMC (multi-chain)
     likelihood/             # Unchanged - NoiseModel, chi-squared
 
 speculator/                 # Neural network emulator package

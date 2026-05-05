@@ -7,7 +7,6 @@ import jax.numpy as jnp
 from jax.scipy.signal import fftconvolve
 
 from .parameters import ProspectorParams
-from ..sources.constants import to_cgs_at_10pc as to_cgs
 
 
 # WMAP9 cosmology parameters for JAX-compatible luminosity distance
@@ -78,11 +77,11 @@ def _rebin(model_image, output_shape):
 
 
 def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
-    """Precompute trapezoidal integration weights for a filter.
+    """Photon-counting (dlambda/lambda) filter weights, NOT yet normalized.
 
-    Weights encode ``T(lambda) * lambda * dw`` for the trapezoidal rule,
-    appropriate for integrating an Flambda spectrum through a filter
-    in the photon-counting convention.
+    Weights encode ``T(lambda) * dw / lambda`` for the trapezoidal rule,
+    appropriate for AB photon-counting filter averaging of a spectrum
+    already in maggies (per Msun, at 10 pc, rest-frame).
 
     Parameters
     ----------
@@ -96,7 +95,8 @@ def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
     Returns
     -------
     weights : jnp.ndarray of shape ``(n_wave,)``
-        Integration weights: T * lambda * dw.
+        Integration weights: T * dw / lambda. Caller should normalize by
+        the sum to get a true filter average.
     """
     trans = jnp.interp(obs_wave, jnp.array(filt_wavelength),
                        jnp.array(filt_transmission),
@@ -105,45 +105,46 @@ def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
     dx = jnp.diff(obs_wave)
     dw = dw.at[:-1].add(dx / 2)
     dw = dw.at[1:].add(dx / 2)
-    return trans * obs_wave * dw
+    return trans * dw / obs_wave
 
 
-def _filter_project_all(log_flambda, combined_filter_matrix):
+def _filter_project_all(log_spec_normed, combined_filter_matrix):
     """Project all pixel spectra through ALL filters in one matmul.
 
     Works in log-space to avoid float32 overflow: exponentiates the
-    log Flambda spectrum once, then dots with pre-normalized filter
-    weights to get maggies.
+    log spectrum once, then dots with normalized photon-counting filter
+    weights to get observed maggies.
 
     Parameters
     ----------
-    log_flambda : jnp.ndarray of shape ``(n_pix, n_wave)``
-        ln(Flambda) in erg/s/cm^2/AA (natural log).
+    log_spec_normed : jnp.ndarray of shape ``(n_pix, n_wave)``
+        ln of per-pixel observed-frame maggies (rest-frame sampled),
+        already scaled by mass * (1+z) / (d_L/10pc)^2.
     combined_filter_matrix : jnp.ndarray of shape ``(n_wave, n_filters)``
-        Stacked filter weights (T * lambda * dw / ab_zero_counts),
-        pre-divided by ab_zero_counts so the matmul gives maggies.
+        Stacked photon-counting filter weights T*dw/lambda, normalized
+        per filter so the matmul gives filter-averaged maggies.
 
     Returns
     -------
     all_phot : jnp.ndarray of shape ``(n_pix, n_filters)``
         Photometric flux for every pixel in every filter, in maggies.
     """
-    # Clip to float32-safe range; only affects out-of-band wavelengths
-    # where combined_filter_matrix is zero.
-    flambda_batch = jnp.exp(jnp.clip(log_flambda, -87.0, 87.0))
-    return flambda_batch @ combined_filter_matrix
+    spec_batch = jnp.exp(jnp.clip(log_spec_normed, -87.0, 87.0))
+    return spec_batch @ combined_filter_matrix
 
 
-def _predict_image(flambda_batch, psf, filter_weights, output_shape, n_y, n_x):
+def _predict_image(spec_normed, psf, filter_weights, output_shape, n_y, n_x):
     """Generate a model image for one observation.
 
     Parameters
     ----------
-    flambda_batch : jnp.ndarray of shape ``(n_pix, n_wave)``
-        Flux-density spectra in erg/s/cm^2/AA.
+    spec_normed : jnp.ndarray of shape ``(n_pix, n_wave)``
+        Per-pixel observed-frame maggies (rest-frame sampled), already
+        scaled by mass * (1+z) / (d_L/10pc)^2.
     psf : jnp.ndarray of shape ``(ky, kx)``
     filter_weights : jnp.ndarray of shape ``(n_wave,)``
-        Integration weights: T * lambda * dw / ab_zero_counts.
+        Photon-counting filter weights T*dw/lambda, normalized to integrate
+        to 1 over the filter.
     output_shape : tuple of (int, int)
         Target observation shape ``(n_y_obs, n_x_obs)``.
     n_y, n_x : int
@@ -154,7 +155,7 @@ def _predict_image(flambda_batch, psf, filter_weights, output_shape, n_y, n_x):
     model_image : jnp.ndarray
         Predicted image in maggies, resampled to observation pixel scale.
     """
-    phot = flambda_batch @ filter_weights
+    phot = spec_normed @ filter_weights
     model_image = phot.reshape(n_y, n_x)
     model_image = fftconvolve(model_image, psf, mode='same')
     if (n_y, n_x) != output_shape:
@@ -206,24 +207,22 @@ def _compute_filter_fluxes(theta, sps, shared_param_names,
 
     sps.update(**pixel_params)
     theta_batch = sps._build_theta_batch()
-    # Speculator returns ln(Lsun/AA/Msun)
+    # Speculator returns ln of (rest-frame maggies at 10pc per Msun) at each
+    # rest-frame wavelength.
     log_spec_batch = sps.log_spectrum_batch(theta_batch)
 
-    # Flux normalization in log-space (natural log throughout).
-    # Flambda = Llambda(Lsun/AA/Msun) * mass * Lsun / ((1+z) * 4pi dL^2)
-    # The 1/(1+z) converts from per-rest-AA to per-observed-AA.
-    # where to_cgs = Lsun / (4pi (10pc)^2), dfactor = (dL/10pc)^2
+    # Per-pixel normalization to convert rest-frame maggies-at-10pc per Msun
+    # to observed-frame maggies:
+    #   maggies_obs = spec * mass * (1+z) / (d_L/10pc)^2
+    # The (1+z) is the L_nu -> F_nu redshift factor.
     zred_val = params.get("zred", jnp.array([0.0]))
     zred = jnp.where(zred_val.size > 0, zred_val[0], 0.0)
 
     lumdist = _luminosity_distance_mpc(zred)
-    # Floor at 1e-5 Mpc (= 10 pc, matching to_cgs_at_10pc reference) to
-    # avoid division by zero when zred is 0 or very small.
+    # Floor at 1e-5 Mpc (= 10 pc) to avoid div by zero at z=0.
     lumdist = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
 
     # Prefer logmass (log10 Msun) to avoid exp->log round-trip.
-    # logmass gives exact gradients; linear mass loses precision at
-    # high mass and produces poorly-scaled gradients.
     _LN10 = jnp.log(10.0)
     if "logmass" in params:
         log_mass = params["logmass"] * _LN10   # log10 -> ln
@@ -232,14 +231,14 @@ def _compute_filter_fluxes(theta, sps, shared_param_names,
         log_mass = jnp.log(mass)
 
     log_norms = (log_mass
-                 + jnp.log(to_cgs)
-                 - jnp.log1p(zred)
+                 + jnp.log1p(zred)
                  - 2.0 * jnp.log(lumdist * 1e5))
-    log_flambda = log_spec_batch + log_norms[:, None]
+    log_spec_normed = log_spec_batch + log_norms[:, None]
 
-    # Batched filter projection: one matmul for all filters
-    # combined_filter_matrix has weights T*lambda*dw/ab_zero_counts
-    all_phot = _filter_project_all(log_flambda, combined_filter_matrix)
+    # Batched filter projection: one matmul for all filters.
+    # combined_filter_matrix has photon-counting weights T*dw/lambda,
+    # normalized so the matmul gives filter-averaged maggies directly.
+    all_phot = _filter_project_all(log_spec_normed, combined_filter_matrix)
 
     return all_phot
 
@@ -434,15 +433,16 @@ class JaxSceneModel(ProspectorParams):
             filt = obs._filter
             weights = _compute_filter_weights(
                 filt.wavelength, filt.transmission, ref_wave)
-            abc = float(filt.ab_zero_counts)
+            # Normalize so the matmul gives photon-counting filter average
+            # of a spectrum already in maggies units.
+            wsum = float(jnp.sum(weights))
+            norm_weights = weights / wsum if wsum > 0 else weights
             obs_data_list.append({
                 "psf": jnp.array(obs.psf, dtype=jnp.float32),
-                "filter_weights": weights / abc,
+                "filter_weights": norm_weights,
                 "output_shape": tuple(obs.flux.shape),
             })
-            # Pre-divide by ab_zero_counts so the batched matmul
-            # converts Flambda directly to maggies.
-            combined_cols.append(weights / abc)
+            combined_cols.append(norm_weights)
 
         # (n_wave, n_filters) — one matmul replaces N per-filter projections
         self._combined_filter_matrix = jnp.stack(combined_cols, axis=1)
