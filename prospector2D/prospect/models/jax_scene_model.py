@@ -466,8 +466,8 @@ class JaxSceneModel(ProspectorParams):
         if sps is None:
             sps = self._sps_ref
 
-        if self._obs_data_cache is None:
-            self.prepare_obs(observations, sps)
+        # if self._obs_data_cache is None:
+        self.prepare_obs(observations, sps)
 
         self.set_parameters(np.asarray(theta))
 

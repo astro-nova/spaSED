@@ -15,7 +15,7 @@ except ImportError:
     pass
 
 __all__ = ["fit_model", "lnprobfn",
-           "run_jax_nuts", "run_jax_chees",
+           "run_jax_nuts", "run_jax_chees", 
            "profile_forward_model", "diagnose_posterior",
            # below should all be removed/deprecated
            "run_emcee_sampler", "restart_emcee_sampler",
