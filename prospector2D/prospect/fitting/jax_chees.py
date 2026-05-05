@@ -113,6 +113,12 @@ def run_jax_chees(observations, model, sps,
     if verbose:
         print("Running ChEES adaptation...")
 
+    try:
+        import optax
+        optim = optax.adam(1e-3)
+    except ImportError:
+        optim = None
+
     warmup = blackjax.chees_adaptation(
         log_posterior_fn,
         num_chains=num_chains,
@@ -120,11 +126,15 @@ def run_jax_chees(observations, model, sps,
     )
 
     rng_key, warmup_key = jax.random.split(rng_key)
-    (last_states, tuned_params), warmup_info = warmup.run(
-        warmup_key, initial_positions,
+    run_kwargs = dict(
         step_size=initial_step_size,
         num_steps=num_warmup,
     )
+    if optim is not None:
+        run_kwargs["optim"] = optim
+
+    (last_states, tuned_params), warmup_info = warmup.run(
+        warmup_key, initial_positions, **run_kwargs)
 
     adapted_step_size = float(np.asarray(tuned_params["step_size"]).mean())
     trajectory_length = float(np.asarray(tuned_params["trajectory_length"]).mean())
