@@ -44,6 +44,42 @@ def _tqdm_progress_bar_scan(num_samples):
     return wrapper
 
 
+def _step_size_only_warmup(rng_key, log_posterior_fn, initial_position,
+                           inverse_mass_matrix, num_steps,
+                           initial_step_size, target_accept,
+                           max_tree_depth):
+    """Run NUTS with a fixed mass matrix, adapting only step size via
+    dual averaging.
+
+    Used after Pathfinder has supplied a good inverse mass matrix:
+    skipping mass-matrix windows turns hours of warmup into seconds.
+    """
+    from blackjax.adaptation.step_size import dual_averaging_adaptation
+
+    da_init, da_update, da_final = dual_averaging_adaptation(target=target_accept)
+    da_state = da_init(initial_step_size)
+
+    nuts_state = blackjax.mcmc.nuts.init(initial_position, log_posterior_fn)
+    nuts_kernel = blackjax.mcmc.nuts.build_kernel()
+
+    def warmup_step(carry, key):
+        nuts_state, da_state = carry
+        step_size = jnp.exp(da_state.log_step_size)
+        new_state, info = nuts_kernel(
+            key, nuts_state, log_posterior_fn,
+            step_size, inverse_mass_matrix,
+            max_tree_depth)
+        new_da = da_update(da_state, info.acceptance_rate)
+        return (new_state, new_da), info
+
+    keys = jax.random.split(rng_key, num_steps)
+    (final_nuts, final_da), info = jax.lax.scan(
+        warmup_step, (nuts_state, da_state), keys)
+
+    final_step_size = da_final(final_da)
+    return final_nuts, float(final_step_size), info
+
+
 def run_jax_nuts(observations, model, sps,
                  spatial_priors=None,
                  num_warmup=500,
@@ -56,6 +92,7 @@ def run_jax_nuts(observations, model, sps,
                  verbose=True,
                  warmup_only=False,
                  warmup_result=None,
+                 pathfinder_result=None,
                  **kwargs):
     """Run BlackJAX NUTS sampling on the JAX scene model.
 
@@ -114,6 +151,14 @@ def run_jax_nuts(observations, model, sps,
         Output from a previous warmup-only run. If provided, warmup is
         skipped and production starts from this tuned state.
 
+    pathfinder_result : dict, optional
+        Output from :py:func:`run_pathfinder`. If provided, window
+        adaptation is skipped — Pathfinder's mean is used as the initial
+        position and Pathfinder's covariance as the inverse mass matrix.
+        Only ``num_warmup`` steps of step-size-only dual-averaging
+        adaptation are run on top. Use ``num_warmup=0`` to skip
+        adaptation entirely. Mutually exclusive with ``warmup_result``.
+
     Returns
     -------
     result : dict
@@ -152,7 +197,39 @@ def run_jax_nuts(observations, model, sps,
 
     t_start = time.time()
 
-    if warmup_result is None:
+    if pathfinder_result is not None and warmup_result is not None:
+        raise ValueError(
+            "Pass either pathfinder_result or warmup_result, not both.")
+
+    if pathfinder_result is not None:
+        # --- Pathfinder warm-start: skip window adaptation, only adapt
+        #     step size with the Pathfinder covariance held fixed. ---
+        if verbose:
+            print("Using Pathfinder warm-start "
+                  f"(skipping window adaptation, {num_warmup} step-size steps)")
+
+        initial_position = jnp.array(pathfinder_result["mean"],
+                                      dtype=jnp.float32)
+        inverse_mass_matrix = jnp.array(pathfinder_result["cov"],
+                                         dtype=jnp.float32)
+
+        rng_key, sa_key = jax.random.split(rng_key)
+        if num_warmup > 0:
+            last_state, adapted_step_size, w_info = _step_size_only_warmup(
+                sa_key, log_posterior_fn, initial_position,
+                inverse_mass_matrix,
+                num_steps=num_warmup,
+                initial_step_size=initial_step_size,
+                target_accept=target_acceptance,
+                max_tree_depth=max_tree_depth,
+            )
+            warmup_info = w_info
+        else:
+            adapted_step_size = float(initial_step_size)
+            last_state = blackjax.mcmc.nuts.init(
+                initial_position, log_posterior_fn)
+            warmup_info = None
+    elif warmup_result is None:
         # --- Warmup with window adaptation ---
         if verbose:
             print("Running window adaptation...")
