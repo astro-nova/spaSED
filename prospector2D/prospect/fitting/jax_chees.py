@@ -17,6 +17,12 @@ import jax
 import jax.numpy as jnp
 import blackjax
 
+try:
+    from tqdm.auto import tqdm as _tqdm
+    HAS_TQDM = True
+except ImportError:
+    HAS_TQDM = False
+
 from ..models.spatial_priors import SpatialPriorSet
 
 
@@ -162,16 +168,43 @@ def run_jax_chees(observations, model, sps,
         integration_steps_fn=tuned_params["integration_steps_fn"],
     )
 
-    def one_step(states, key):
-        keys = jax.random.split(key, num_chains)
-        new_states, infos = jax.vmap(kernel.step)(keys, states)
-        return new_states, (new_states.position, new_states.logdensity,
-                             infos.acceptance_rate, infos.is_divergent)
+    if verbose and HAS_TQDM:
+        pbar = _tqdm(total=num_samples, desc="ChEES production sampling")
+
+        def pbar_callback(step):
+            pbar.update(1)
+
+        def one_step_pbar(states, xs):
+            step_idx, key = xs
+            keys = jax.random.split(key, num_chains)
+            new_states, infos = jax.vmap(kernel.step)(keys, states)
+            jax.debug.callback(pbar_callback, step_idx)
+            return new_states, (new_states.position, new_states.logdensity,
+                                 infos.acceptance_rate, infos.is_divergent)
+
+        scan_fn = one_step_pbar
+    else:
+        def one_step(states, key):
+            keys = jax.random.split(key, num_chains)
+            new_states, infos = jax.vmap(kernel.step)(keys, states)
+            return new_states, (new_states.position, new_states.logdensity,
+                                 infos.acceptance_rate, infos.is_divergent)
+
+        scan_fn = one_step
 
     rng_key, sample_key = jax.random.split(rng_key)
     keys = jax.random.split(sample_key, num_samples)
     final_states, (positions, log_densities, accept, div) = jax.lax.scan(
-        one_step, last_states, keys)
+        scan_fn, last_states, keys)
+
+    if verbose and HAS_TQDM:
+        pbar.close()
+
+    # Move results to CPU to free GPU memory
+    positions = np.asarray(positions)
+    log_densities = np.asarray(log_densities)
+    accept = np.asarray(accept)
+    div = np.asarray(div)
 
     # positions has shape (num_samples, num_chains, ndim).
     # Transpose to (num_chains, num_samples, ndim) for chain-major output.
