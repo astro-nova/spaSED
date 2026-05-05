@@ -142,6 +142,11 @@ def run_pathfinder(observations, model, sps,
     elbos = []
     for path_idx in range(num_paths):
         rng_key, jitter_key, run_key = jax.random.split(rng_key, 3)
+        if verbose:
+            t_path = time.time()
+            print(f"  Path {path_idx}: starting "
+                  f"(JIT compile may take several minutes on CPU)...",
+                  flush=True)
         if path_idx == 0:
             init_pos = base_init
         else:
@@ -176,7 +181,8 @@ def run_pathfinder(observations, model, sps,
         elbos.append(elbo_val)
         states.append(state)
         if verbose:
-            print(f"  Path {path_idx}: ELBO = {elbo_val:.3e}")
+            print(f"  Path {path_idx}: ELBO = {elbo_val:.3e} "
+                  f"({time.time() - t_path:.1f}s)", flush=True)
 
     if not states:
         raise RuntimeError("Pathfinder failed on all paths (no finite ELBOs).")
