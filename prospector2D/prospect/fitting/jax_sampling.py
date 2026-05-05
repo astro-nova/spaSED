@@ -51,6 +51,7 @@ def run_jax_nuts(observations, model, sps,
                  initial_step_size=0.01,
                  max_tree_depth=10,
                  target_acceptance=0.80,
+                 is_mass_matrix_diagonal=True,
                  rng_seed=0,
                  verbose=True,
                  warmup_only=False,
@@ -92,6 +93,12 @@ def run_jax_nuts(observations, model, sps,
 
     target_acceptance : float, optional
         Target acceptance probability for dual averaging. Default: 0.80.
+
+    is_mass_matrix_diagonal : bool, optional
+        If True (default), adapt a diagonal mass matrix. If False, adapt a
+        dense mass matrix — useful when posterior dimensions are strongly
+        correlated, but requires substantially more warmup steps to
+        estimate well (rule of thumb: ``num_warmup >~ 3 * ndim``).
 
     rng_seed : int, optional
         Random seed. Default: 0.
@@ -154,6 +161,7 @@ def run_jax_nuts(observations, model, sps,
         warmup_kwargs = dict(
             initial_step_size=initial_step_size,
             target_acceptance_rate=target_acceptance,
+            is_mass_matrix_diagonal=is_mass_matrix_diagonal,
         )
         sig = inspect.signature(blackjax.window_adaptation)
         if "progress_bar" in sig.parameters:
