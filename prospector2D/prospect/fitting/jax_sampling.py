@@ -301,6 +301,7 @@ def run_jax_nuts(observations, model, sps,
             initial_step_size=initial_step_size,
             target_acceptance_rate=target_acceptance,
             is_mass_matrix_diagonal=is_mass_matrix_diagonal,
+            max_num_doublings=max_tree_depth,
         )
         sig = inspect.signature(blackjax.window_adaptation)
         if "progress_bar" in sig.parameters:
