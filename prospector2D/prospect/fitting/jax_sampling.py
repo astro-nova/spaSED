@@ -23,7 +23,8 @@ except ImportError:
 from ..models.spatial_priors import SpatialPriorSet
 
 
-__all__ = ["run_jax_nuts", "run_jax_optimize"]
+__all__ = ["run_jax_nuts", "run_jax_optimize",
+           "estimate_diag_inverse_mass_matrix"]
 
 
 def _tqdm_progress_bar_scan(num_samples):
@@ -183,6 +184,131 @@ def run_jax_optimize(observations, model, sps,
     return result, duration
 
 
+def estimate_diag_inverse_mass_matrix(observations, model, sps,
+                                      u_map=None,
+                                      spatial_priors=None,
+                                      n_samples=64,
+                                      floor_factor=1e-3,
+                                      rng_seed=0,
+                                      verbose=True):
+    """Estimate a diagonal inverse mass matrix from the Hessian at MAP.
+
+    Uses the Hutchinson trace estimator: for Rademacher random vectors v,
+    ``E[v ⊙ Hv] = diag(H)``. Each sample requires one Hessian-vector
+    product (≈ 2× the cost of a gradient eval), so cost is
+    ``O(n_samples × forward_grad_time)`` — typically a minute or two
+    for n_samples=64 at this problem size.
+
+    The optimal diagonal mass matrix for HMC is ``diag(H_neg_log_post)``,
+    so the inverse mass matrix is ``1 / diag(H)``. Negative entries
+    (sampling noise / non-PSD directions) and tiny entries (unconstrained
+    parameters) are clipped to a floor before inversion.
+
+    Parameters
+    ----------
+    observations, model, sps, spatial_priors :
+        Same as ``run_jax_nuts``.
+
+    u_map : ndarray, optional
+        MAP estimate in unconstrained space (from ``run_jax_optimize``).
+        If None, uses ``model.theta`` mapped to unconstrained space.
+
+    n_samples : int, optional
+        Number of Hutchinson samples. Default 64. Increase for less noise,
+        decrease for speed.
+
+    floor_factor : float, optional
+        Hessian-diagonal entries below ``floor_factor * median(positives)``
+        are clipped to that floor before inversion. Default 1e-3 caps the
+        IMM dynamic range at 1e3.
+
+    rng_seed : int, optional
+        Random seed for Rademacher samples. Default 0.
+
+    verbose : bool, optional
+        Print diagnostics. Default True.
+
+    Returns
+    -------
+    inverse_mass_matrix : ndarray of shape ``(ndim,)``
+        Estimate suitable for passing to ``run_jax_nuts`` as
+        ``initial_inverse_mass_matrix``.
+
+    info : dict
+        Diagnostics:
+        - ``"hessian_diag"``: raw Hessian diagonal estimate (pre-clip)
+        - ``"floor"``: floor value used
+        - ``"n_negatives"``: count of negative entries (clipped)
+    """
+    if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
+        spatial_priors = SpatialPriorSet(spatial_priors)
+
+    log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
+        observations, sps, spatial_priors=spatial_priors)
+
+    if u_map is None:
+        u_map = unconstrain_fn(jnp.array(model.theta, dtype=jnp.float32))
+    else:
+        u_map = jnp.asarray(u_map, dtype=jnp.float32)
+
+    neg_grad = jax.grad(lambda u: -log_posterior_fn(u))
+
+    @jax.jit
+    def hvp(v):
+        return jax.jvp(neg_grad, (u_map,), (v,))[1]
+
+    if verbose:
+        print(f"Estimating diagonal Hessian via Hutchinson "
+              f"({n_samples} samples, ndim={u_map.shape[0]})...")
+
+    # JIT compile + first eval (separates compile from sampling time)
+    t_compile = time.time()
+    _ = hvp(jnp.ones_like(u_map)).block_until_ready()
+    t_compile = time.time() - t_compile
+    if verbose:
+        print(f"  HVP compile + first eval: {t_compile:.1f}s")
+
+    rng = jax.random.PRNGKey(rng_seed)
+    keys = jax.random.split(rng, n_samples)
+
+    t_start = time.time()
+    diag_acc = jnp.zeros_like(u_map)
+    for i in range(n_samples):
+        # Rademacher: ±1 with equal probability
+        v = 2.0 * jax.random.bernoulli(keys[i], 0.5,
+                                       shape=u_map.shape).astype(u_map.dtype) - 1.0
+        diag_acc = diag_acc + v * hvp(v)
+    diag_acc.block_until_ready()
+    diag_h = diag_acc / n_samples
+    t_sample = time.time() - t_start
+
+    # Clip: at the MAP, H should be PSD. Negatives and very small values are
+    # unreliable — use the median of positive entries to set a floor.
+    pos = diag_h[diag_h > 0]
+    floor = float(jnp.median(pos)) * floor_factor
+    n_neg = int(jnp.sum(diag_h <= 0))
+    diag_h_safe = jnp.maximum(diag_h, floor)
+    inverse_mass = 1.0 / diag_h_safe
+
+    if verbose:
+        print(f"  Sampling time: {t_sample:.1f}s")
+        print(f"  Hessian diag: min={float(diag_h.min()):.3e}, "
+              f"max={float(diag_h.max()):.3e}, "
+              f"median={float(jnp.median(diag_h)):.3e}")
+        print(f"  Negatives clipped: {n_neg}/{len(diag_h)}")
+        print(f"  Floor: {floor:.3e}")
+        print(f"  IMM: min={float(inverse_mass.min()):.3e}, "
+              f"max={float(inverse_mass.max()):.3e}, "
+              f"max/min ratio={float(inverse_mass.max()/inverse_mass.min()):.3e}")
+
+    info = {
+        "hessian_diag": np.asarray(diag_h),
+        "floor": floor,
+        "n_negatives": n_neg,
+    }
+    return np.asarray(inverse_mass), info
+
+
 def run_jax_nuts(observations, model, sps,
                  spatial_priors=None,
                  num_warmup=500,
@@ -191,6 +317,7 @@ def run_jax_nuts(observations, model, sps,
                  max_tree_depth=10,
                  target_acceptance=0.80,
                  is_mass_matrix_diagonal=True,
+                 initial_inverse_mass_matrix=None,
                  rng_seed=0,
                  verbose=True,
                  warmup_only=False,
@@ -238,6 +365,14 @@ def run_jax_nuts(observations, model, sps,
         dense mass matrix — useful when posterior dimensions are strongly
         correlated, but requires substantially more warmup steps to
         estimate well (rule of thumb: ``num_warmup >~ 3 * ndim``).
+
+    initial_inverse_mass_matrix : ndarray of shape ``(ndim,)``, optional
+        If provided, skips BlackJAX window adaptation entirely and uses this
+        IMM as fixed. Step size is still adapted via Robbins-Monro updates
+        on the log step size during ``num_warmup`` steps. Typical use:
+        precompute via :py:func:`estimate_diag_inverse_mass_matrix` from a
+        MAP estimate, then pass here to skip the slow mass-matrix learning
+        phase of warmup.
 
     rng_seed : int, optional
         Random seed. Default: 0.
@@ -291,12 +426,75 @@ def run_jax_nuts(observations, model, sps,
 
     t_start = time.time()
 
-    if warmup_result is None:
-        # --- Warmup with window adaptation ---
+    if warmup_result is not None:
+        # Reuse tuned warmup state/parameters from a previous run
+        last_state = warmup_result["last_state"]
+        adapted_step_size = warmup_result["step_size"]
+        inverse_mass_matrix = warmup_result["inverse_mass_matrix"]
+        warmup_info = warmup_result.get("warmup_info", None)
+        rng_key = warmup_result.get("rng_key", rng_key)
+
+    elif initial_inverse_mass_matrix is not None:
+        # --- Step-size-only adaptation with user-supplied IMM ---
+        if verbose:
+            print(f"Using provided inverse mass matrix; "
+                  f"running step-size-only adaptation ({num_warmup} steps)...")
+
+        imm_j = jnp.asarray(initial_inverse_mass_matrix, dtype=jnp.float32)
+
+        @jax.jit
+        def warmup_step(state, key, step_size):
+            sampler = blackjax.nuts(log_posterior_fn, step_size, imm_j,
+                                    max_num_doublings=max_tree_depth)
+            return sampler.step(key, state)
+
+        # Initialize NUTS state at initial_step_size
+        init_sampler = blackjax.nuts(log_posterior_fn,
+                                     jnp.float32(initial_step_size), imm_j,
+                                     max_num_doublings=max_tree_depth)
+        state = init_sampler.init(initial_position)
+
+        log_step = float(np.log(initial_step_size))
+        accept_hist, div_hist, nstep_hist = [], [], []
+
+        rng_key, warmup_rng = jax.random.split(rng_key)
+        warmup_keys = jax.random.split(warmup_rng, num_warmup)
+
+        report_every = max(1, num_warmup // 20)
+        for i in range(num_warmup):
+            step_size_j = jnp.float32(np.exp(log_step))
+            state, info = warmup_step(state, warmup_keys[i], step_size_j)
+            accept = float(info.acceptance_rate)
+            n_leap = int(info.num_integration_steps)
+            is_div = int(info.is_divergent)
+            accept_hist.append(accept)
+            div_hist.append(is_div)
+            nstep_hist.append(n_leap)
+            # Robbins-Monro update on log step size, decaying learning rate
+            eta = 0.05 / (1.0 + i / 50.0)
+            log_step = log_step + eta * (accept - target_acceptance)
+
+            if verbose and (i + 1) % report_every == 0:
+                print(f"    warmup {i+1:4d}/{num_warmup}: "
+                      f"accept={accept:.3f}, step={np.exp(log_step):.3e}, "
+                      f"n_leap={n_leap}, div={is_div}")
+
+        adapted_step_size = jnp.float32(np.exp(log_step))
+        inverse_mass_matrix = imm_j
+        last_state = state
+
+        from types import SimpleNamespace
+        warmup_info = SimpleNamespace(
+            is_divergent=np.asarray(div_hist),
+            acceptance_rate=np.asarray(accept_hist),
+            num_integration_steps=np.asarray(nstep_hist),
+        )
+
+    else:
+        # --- Warmup with window adaptation (BlackJAX default) ---
         if verbose:
             print("Running window adaptation...")
 
-        # Check if BlackJAX supports progress_bar in window_adaptation
         warmup_kwargs = dict(
             initial_step_size=initial_step_size,
             target_acceptance_rate=target_acceptance,
@@ -319,13 +517,6 @@ def run_jax_nuts(observations, model, sps,
 
         adapted_step_size = tuned_params["step_size"]
         inverse_mass_matrix = tuned_params["inverse_mass_matrix"]
-    else:
-        # Reuse tuned warmup state/parameters from a previous run
-        last_state = warmup_result["last_state"]
-        adapted_step_size = warmup_result["step_size"]
-        inverse_mass_matrix = warmup_result["inverse_mass_matrix"]
-        warmup_info = warmup_result.get("warmup_info", None)
-        rng_key = warmup_result.get("rng_key", rng_key)
 
     if verbose:
         print(f"  Adapted step size: {float(adapted_step_size):.3e}")
