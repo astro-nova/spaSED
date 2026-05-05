@@ -35,6 +35,7 @@ def run_pathfinder(observations, model, sps,
                    num_cov_samples=None,
                    pathfinder_maxiter=200,
                    maxcor=10,
+                   maxls=20,
                    ftol=1e-5,
                    gtol=1e-8,
                    init_jitter=0.5,
@@ -77,8 +78,13 @@ def run_pathfinder(observations, model, sps,
         L-BFGS history rank — also caps the rank of the off-diagonal
         correction in the Gaussian approximation. Default 10.
 
-    ftol, gtol : float, optional
-        L-BFGS convergence tolerances.
+    maxls : int, optional
+        Maximum line search iterations per L-BFGS step. **This is the
+        dominant memory lever**: the inner line search is a
+        ``lax.scan`` of length ``maxls`` holding the forward model's
+        activation buffers, so memory scales linearly with ``maxls``.
+        BlackJAX's default of 1000 will OOM on most realistic forward
+        models. Default 20 (standard L-BFGS practice).
 
     init_jitter : float, optional
         Std of Gaussian noise added to ``model.theta`` (in unconstrained
@@ -148,6 +154,7 @@ def run_pathfinder(observations, model, sps,
                 num_samples=num_samples_per_path,
                 maxiter=pathfinder_maxiter,
                 maxcor=maxcor,
+                maxls=maxls,
                 ftol=ftol,
                 gtol=gtol,
             )
@@ -158,6 +165,7 @@ def run_pathfinder(observations, model, sps,
                 num_samples=num_samples_per_path,
                 maxiter=pathfinder_maxiter,
                 maxcor=maxcor,
+                maxls=maxls,
             )
 
         elbo_val = float(np.asarray(state.elbo))
