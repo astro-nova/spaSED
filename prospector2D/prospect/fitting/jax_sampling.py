@@ -588,24 +588,47 @@ def run_jax_nuts(observations, model, sps,
     t_end = time.time()
     duration = t_end - t_start
 
+    # Pull arrays from device to host before further processing to free GPU memory.
+    positions = np.asarray(positions)
+    log_densities = np.asarray(log_densities)
+    num_steps = np.asarray(num_steps)
+    divergences = np.asarray(divergences)
+    acceptance_rates = np.asarray(acceptance_rates)
+
     if verbose:
-        mean_accept = float(jnp.mean(acceptance_rates))
-        n_divergent = int(jnp.sum(divergences))
+        mean_accept = float(np.mean(acceptance_rates))
+        n_divergent = int(np.sum(divergences))
         print(f"  Mean acceptance rate: {mean_accept:.3f}")
         print(f"  Divergences: {n_divergent} / {num_samples}")
         print(f"  Wall time: {duration:.1f}s")
 
-    # Map samples from unconstrained back to physical parameter space
-    constrained_samples = jax.vmap(constrain_fn)(positions)
+    # Map samples from unconstrained back to physical parameter space.
+    # Apply per-sample to avoid a single large GPU allocation that can OOM
+    # when num_samples * ndim is large.
+    if verbose:
+        print("Constraining samples to physical space...")
+
+    constrained = np.zeros_like(positions)
+    if verbose and HAS_TQDM:
+        pbar = _tqdm(total=num_samples, desc="Constraining")
+        for i in range(num_samples):
+            constrained[i] = np.asarray(
+                constrain_fn(jnp.array(positions[i], dtype=jnp.float32)))
+            pbar.update(1)
+        pbar.close()
+    else:
+        for i in range(num_samples):
+            constrained[i] = np.asarray(
+                constrain_fn(jnp.array(positions[i], dtype=jnp.float32)))
 
     result = {
-        "samples": np.array(constrained_samples),
-        "log_posterior": np.array(log_densities),
+        "samples": constrained,
+        "log_posterior": log_densities,
         "step_size": float(adapted_step_size),
-        "inverse_mass_matrix": np.array(inverse_mass_matrix),
-        "acceptance_rate": np.array(acceptance_rates),
-        "num_steps": np.array(num_steps),
-        "divergences": np.array(divergences),
+        "inverse_mass_matrix": np.asarray(inverse_mass_matrix),
+        "acceptance_rate": acceptance_rates,
+        "num_steps": num_steps,
+        "divergences": divergences,
     }
 
     return result, duration
