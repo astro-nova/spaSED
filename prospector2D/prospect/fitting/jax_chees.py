@@ -219,7 +219,22 @@ def run_jax_chees(observations, model, sps,
     duration = time.time() - t_start
 
     # Map every sample (in unconstrained space) back to physical params.
-    constrained = jax.vmap(jax.vmap(constrain_fn))(positions)
+    # Apply on CPU to avoid GPU OOM; positions is already (num_chains, num_samples, ndim) on CPU
+    if verbose:
+        print("Constraining samples to physical space...")
+
+    constrained = np.zeros_like(positions)
+    if verbose and HAS_TQDM:
+        pbar = _tqdm(total=num_chains * num_samples, desc="Constraining")
+        for i in range(num_chains):
+            for j in range(num_samples):
+                constrained[i, j] = np.array(constrain_fn(jnp.array(positions[i, j], dtype=jnp.float32)))
+                pbar.update(1)
+        pbar.close()
+    else:
+        for i in range(num_chains):
+            for j in range(num_samples):
+                constrained[i, j] = np.array(constrain_fn(jnp.array(positions[i, j], dtype=jnp.float32)))
 
     if verbose:
         print(f"  Mean acceptance rate: {float(jnp.mean(accept)):.3f}")
