@@ -8,6 +8,7 @@ Provides gradient-based posterior sampling using the No-U-Turn Sampler
 import time
 import inspect
 import numpy as np
+from scipy.optimize import minimize
 
 import jax
 import jax.numpy as jnp
@@ -22,7 +23,7 @@ except ImportError:
 from ..models.spatial_priors import SpatialPriorSet
 
 
-__all__ = ["run_jax_nuts"]
+__all__ = ["run_jax_nuts", "run_jax_optimize"]
 
 
 def _tqdm_progress_bar_scan(num_samples):
@@ -44,6 +45,142 @@ def _tqdm_progress_bar_scan(num_samples):
     return wrapper
 
 
+
+
+def run_jax_optimize(observations, model, sps,
+                     spatial_priors=None,
+                     method="L-BFGS-B",
+                     maxiter=500,
+                     tol=1e-4,
+                     verbose=True,
+                     **min_opts):
+    """Find the MAP estimate via gradient-based optimization.
+
+    Uses JAX autodiff for exact gradients and ``scipy.optimize.minimize``
+    for the optimizer (no extra dependencies). Optimization is performed
+    in the same unconstrained space used by NUTS, so the returned ``u_map``
+    can be handed directly to ``run_jax_nuts`` as an initial position.
+
+    Parameters
+    ----------
+    observations, model, sps, spatial_priors :
+        Same as ``run_jax_nuts``.
+
+    method : str, optional
+        scipy.optimize method. Default ``"L-BFGS-B"`` (quasi-Newton, well
+        suited to high-dim correlated posteriors). ``"trust-ncg"`` or
+        ``"Newton-CG"`` also work but require more memory.
+
+    maxiter : int, optional
+        Maximum optimizer iterations. Default 500.
+
+    tol : float, optional
+        Convergence tolerance on log-posterior. Default 1e-4.
+
+    verbose : bool, optional
+        Print progress every 10 iterations. Default True.
+
+    **min_opts :
+        Extra options forwarded to ``scipy.optimize.minimize`` ``options``.
+
+    Returns
+    -------
+    result : dict
+        Dictionary with keys:
+
+        - ``"theta_map"`` : ndarray, MAP estimate in physical parameter space
+        - ``"u_map"`` : ndarray, MAP in unconstrained space (pass as
+          ``initial_position`` to NUTS via ``model.theta = theta_map``)
+        - ``"log_posterior"`` : float, log-posterior at MAP
+        - ``"n_iter"`` : int, number of optimizer iterations used
+        - ``"n_fev"`` : int, number of function evaluations
+        - ``"success"`` : bool, scipy convergence flag
+        - ``"message"`` : str, scipy termination message
+        - ``"scipy_result"`` : full ``OptimizeResult`` for inspection
+        - ``"history"`` : list of (iter, log_posterior) tuples
+        - ``"constrain_fn"`` : the bijection (useful for post-hoc analysis)
+
+    duration : float
+        Wall time in seconds.
+    """
+    if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
+        spatial_priors = SpatialPriorSet(spatial_priors)
+
+    log_posterior_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
+        observations, sps, spatial_priors=spatial_priors)
+
+    ndim = model.ndim
+    if verbose:
+        print(f"JAX MAP optimization: {ndim} free parameters, "
+              f"method={method}, maxiter={maxiter}")
+
+    # JIT a combined value+grad of -log_posterior (we minimize)
+    @jax.jit
+    def neg_value_and_grad(u):
+        val, grad = jax.value_and_grad(log_posterior_fn)(u)
+        return -val, -grad
+
+    # Initial position in unconstrained space
+    u0 = unconstrain_fn(jnp.array(model.theta, dtype=jnp.float32))
+    u0_np = np.asarray(u0, dtype=np.float64)
+
+    # Trigger compilation on init (separates compile time from optimize time)
+    t_compile = time.time()
+    val0, _ = neg_value_and_grad(u0)
+    val0.block_until_ready()
+    t_compile = time.time() - t_compile
+    if verbose:
+        print(f"  JIT compile + first eval: {t_compile:.1f}s, "
+              f"initial -lnP = {float(val0):.4e}")
+
+    history = []
+
+    def scipy_objective(u_np):
+        u_j = jnp.asarray(u_np, dtype=jnp.float32)
+        val, grad = neg_value_and_grad(u_j)
+        return float(np.asarray(val, dtype=np.float64)), \
+               np.asarray(grad, dtype=np.float64)
+
+    def callback(u_np, *args):
+        # Some scipy methods pass (xk, OptimizeResult); accept either signature.
+        val, _ = scipy_objective(u_np)
+        history.append((len(history), val))
+        if verbose and len(history) % 10 == 0:
+            print(f"    iter {len(history):4d}: -lnP = {val:.6e}")
+
+    options = dict(maxiter=maxiter, disp=False)
+    options.update(min_opts)
+
+    t_start = time.time()
+    res = minimize(
+        scipy_objective, u0_np,
+        jac=True, method=method, tol=tol,
+        callback=callback, options=options,
+    )
+    duration = time.time() - t_start
+
+    u_map = jnp.asarray(res.x, dtype=jnp.float32)
+    theta_map = np.asarray(constrain_fn(u_map))
+    final_lnp = float(-res.fun)
+
+    if verbose:
+        print(f"  Converged: {res.success} ({res.message})")
+        print(f"  Final lnP = {final_lnp:.6e}, iters = {res.nit}, fevals = {res.nfev}")
+        print(f"  Wall time: {duration:.1f}s")
+
+    result = {
+        "theta_map": theta_map,
+        "u_map": np.asarray(u_map),
+        "log_posterior": final_lnp,
+        "n_iter": int(res.nit),
+        "n_fev": int(res.nfev),
+        "success": bool(res.success),
+        "message": str(res.message),
+        "scipy_result": res,
+        "history": history,
+        "constrain_fn": constrain_fn,
+    }
+    return result, duration
 
 
 def run_jax_nuts(observations, model, sps,
