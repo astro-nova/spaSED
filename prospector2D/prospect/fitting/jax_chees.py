@@ -174,28 +174,31 @@ def run_jax_chees(observations, model, sps,
         def pbar_callback(step):
             pbar.update(1)
 
-        def one_step_pbar(states, xs):
+        def scan_fn(states, xs):
             step_idx, key = xs
             keys = jax.random.split(key, num_chains)
             new_states, infos = jax.vmap(kernel.step)(keys, states)
             jax.debug.callback(pbar_callback, step_idx)
             return new_states, (new_states.position, new_states.logdensity,
                                  infos.acceptance_rate, infos.is_divergent)
-
-        scan_fn = one_step_pbar
     else:
-        def one_step(states, key):
+        def scan_fn(states, key):
             keys = jax.random.split(key, num_chains)
             new_states, infos = jax.vmap(kernel.step)(keys, states)
             return new_states, (new_states.position, new_states.logdensity,
                                  infos.acceptance_rate, infos.is_divergent)
 
-        scan_fn = one_step
-
     rng_key, sample_key = jax.random.split(rng_key)
     keys = jax.random.split(sample_key, num_samples)
+
+    # For verbose mode, scan expects (step_idx, key) tuples
+    if verbose and HAS_TQDM:
+        sample_xs = (jnp.arange(num_samples), keys)
+    else:
+        sample_xs = keys
+
     final_states, (positions, log_densities, accept, div) = jax.lax.scan(
-        scan_fn, last_states, keys)
+        scan_fn, last_states, sample_xs)
 
     if verbose and HAS_TQDM:
         pbar.close()
