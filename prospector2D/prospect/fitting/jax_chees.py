@@ -158,9 +158,8 @@ def run_jax_chees(observations, model, sps,
         log_posterior_fn,
         step_size=tuned_params["step_size"],
         inverse_mass_matrix=inverse_mass_matrix,
-        integration_steps_fn=lambda key: jnp.asarray(
-            traj_len / tuned_params["step_size"],
-            dtype=jnp.int32),
+        next_random_arg_fn=tuned_params["next_random_arg_fn"],
+        integration_steps_fn=tuned_params["integration_steps_fn"],
     )
 
     def one_step(states, key):
