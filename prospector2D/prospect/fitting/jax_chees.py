@@ -136,8 +136,12 @@ def run_jax_chees(observations, model, sps,
     (last_states, tuned_params), warmup_info = warmup.run(
         warmup_key, initial_positions, **run_kwargs)
 
+    if verbose:
+        print(f"  ChEES tuned_params keys: {list(tuned_params.keys())}")
+
     adapted_step_size = float(np.asarray(tuned_params["step_size"]).mean())
-    trajectory_length = float(np.asarray(tuned_params["trajectory_length"]).mean())
+    trajectory_length = float(np.asarray(tuned_params.get("trajectory_length",
+                                                          tuned_params.get("integration_steps", 1.0))).mean())
     if verbose:
         print(f"  Adapted step size: {adapted_step_size:.3e}")
         print(f"  Adapted trajectory length: {trajectory_length:.3e}")
@@ -146,12 +150,16 @@ def run_jax_chees(observations, model, sps,
     if verbose:
         print("Running production sampling...")
 
+    # Handle different trajectory_length key names across BlackJAX versions
+    traj_len = tuned_params.get("trajectory_length",
+                                tuned_params.get("integration_steps", 1.0))
+
     kernel = blackjax.dynamic_hmc(
         log_posterior_fn,
         step_size=tuned_params["step_size"],
         inverse_mass_matrix=inverse_mass_matrix,
         integration_steps_fn=lambda key: jnp.asarray(
-            tuned_params["trajectory_length"] / tuned_params["step_size"],
+            traj_len / tuned_params["step_size"],
             dtype=jnp.int32),
     )
 
