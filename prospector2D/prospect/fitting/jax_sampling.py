@@ -603,23 +603,15 @@ def run_jax_nuts(observations, model, sps,
         print(f"  Wall time: {duration:.1f}s")
 
     # Map samples from unconstrained back to physical parameter space.
-    # Apply per-sample to avoid a single large GPU allocation that can OOM
-    # when num_samples * ndim is large.
+    # Run on CPU: a vmapped (num_samples, ndim) allocation can OOM the GPU,
+    # and the constrain bijection is cheap element-wise math.
     if verbose:
-        print("Constraining samples to physical space...")
+        print("Constraining samples to physical space (on CPU)...")
 
-    constrained = np.zeros_like(positions)
-    if verbose and HAS_TQDM:
-        pbar = _tqdm(total=num_samples, desc="Constraining")
-        for i in range(num_samples):
-            constrained[i] = np.asarray(
-                constrain_fn(jnp.array(positions[i], dtype=jnp.float32)))
-            pbar.update(1)
-        pbar.close()
-    else:
-        for i in range(num_samples):
-            constrained[i] = np.asarray(
-                constrain_fn(jnp.array(positions[i], dtype=jnp.float32)))
+    cpu = jax.devices("cpu")[0]
+    constrain_vmap_cpu = jax.jit(jax.vmap(constrain_fn), backend="cpu")
+    positions_cpu = jax.device_put(positions.astype(np.float32), cpu)
+    constrained = np.asarray(constrain_vmap_cpu(positions_cpu))
 
     result = {
         "samples": constrained,
