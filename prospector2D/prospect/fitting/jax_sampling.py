@@ -188,6 +188,7 @@ def run_jax_optimize(observations, model, sps,
 def estimate_diag_inverse_mass_matrix(observations, model, sps,
                                       u_map=None,
                                       spatial_priors=None,
+                                      whiten_gmrf=None,
                                       n_samples=64,
                                       floor_factor=1e-3,
                                       rng_seed=0,
@@ -245,7 +246,9 @@ def estimate_diag_inverse_mass_matrix(observations, model, sps,
         spatial_priors = SpatialPriorSet(spatial_priors)
 
     log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
-        observations, sps, spatial_priors=spatial_priors)
+        observations, sps, spatial_priors=spatial_priors,
+        whiten_gmrf=whiten_gmrf
+    )
 
     if u_map is None:
         u_map = unconstrain_fn(jnp.array(model.theta, dtype=jnp.float32))
