@@ -24,7 +24,8 @@ from ..models.spatial_priors import SpatialPriorSet
 
 
 __all__ = ["run_jax_nuts", "run_jax_optimize",
-           "estimate_diag_inverse_mass_matrix"]
+           "estimate_diag_inverse_mass_matrix",
+           "estimate_block_diag_inverse_mass_matrix"]
 
 
 def _tqdm_progress_bar_scan(num_samples):
@@ -309,6 +310,175 @@ def estimate_diag_inverse_mass_matrix(observations, model, sps,
     return np.asarray(inverse_mass), info
 
 
+def estimate_block_diag_inverse_mass_matrix(observations, model, sps,
+                                            u_map=None,
+                                            spatial_priors=None,
+                                            n_samples=64,
+                                            jitter=1e-3,
+                                            rng_seed=0,
+                                            verbose=True):
+    """Estimate per-pixel block-diagonal inverse mass matrix from the Hessian.
+
+    Captures intra-pixel parameter correlations (e.g. mass↔dust↔age at the
+    same pixel) that a diagonal IMM cannot. For each pixel ``i``, the
+    ``(n_block, n_block)`` block ``H_ii`` of the negative-log-posterior
+    Hessian is estimated via Hutchinson with structured Rademacher samples:
+
+    .. math::
+
+        \\mathbb{E}\\big[(Hv)_i\\, v_i^\\top\\big] = H_{ii}.
+
+    The estimator returns the block IMM ``(H_ii)^{-1}`` and the lower-
+    triangular Cholesky of ``H_ii`` (i.e. of the *mass* matrix). The
+    Cholesky can be passed directly to
+    :func:`JaxSceneModel.build_log_posterior_fn` as ``mass_chol`` to apply
+    the corresponding linear-transform reparameterization.
+
+    Only spatial parameters with ``n_per_pixel == 1`` participate; the block
+    ordering matches the order they appear in the model's
+    ``_spatial_param_names``.
+
+    Parameters
+    ----------
+    observations, model, sps, spatial_priors :
+        Same as :func:`run_jax_nuts`.
+    u_map : ndarray, optional
+        MAP estimate in the model's existing unconstrained space. If None,
+        uses ``model.theta`` mapped through the bare bijection.
+    n_samples : int, optional
+        Number of Hutchinson HVP samples. Default 64.
+    jitter : float, optional
+        Added to each block's diagonal before Cholesky to ensure
+        positive-definiteness. Default 1e-3 (relative scale).
+    rng_seed : int, optional
+        Random seed for Rademacher draws. Default 0.
+
+    Returns
+    -------
+    mass_chol : ndarray of shape ``(n_pix, n_block, n_block)``
+        Lower-triangular Cholesky factors ``L_i`` with ``L_i L_i^T = H_ii``.
+    inverse_mass_blocks : ndarray of shape ``(n_pix, n_block, n_block)``
+        The estimated block-diagonal IMM ``H_ii^{-1}``.
+    info : dict
+        Diagnostics. Keys: ``"hessian_blocks"``, ``"block_param_names"``,
+        ``"n_jittered"``.
+    """
+    if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
+        spatial_priors = SpatialPriorSet(spatial_priors)
+
+    # Build a *bare* log_posterior (no reparam) so we estimate the Hessian
+    # in the existing unconstrained space.
+    log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
+        observations, sps, spatial_priors=spatial_priors)
+
+    # Identify single-component spatial parameters and their slices in u.
+    spatial_names = model._spatial_param_names
+    npp = model._spatial_n_per_pixel
+    block_param_names = [n for n in spatial_names if npp[n] == 1]
+    if len(block_param_names) == 0:
+        raise ValueError("No n_per_pixel==1 spatial parameters; nothing to "
+                         "build a block IMM for.")
+    n_block = len(block_param_names)
+    n_pix = model._n_pix
+
+    # Each block_slices[k] is the start index of param k's pixel array in u.
+    block_starts = np.array(
+        [model.theta_index[n].start for n in block_param_names], dtype=np.int32)
+
+    if u_map is None:
+        u_map = unconstrain_fn(jnp.array(model.theta, dtype=jnp.float32))
+    else:
+        u_map = jnp.asarray(u_map, dtype=jnp.float32)
+
+    neg_grad = jax.grad(lambda u: -log_posterior_fn(u))
+
+    @jax.jit
+    def hvp(v):
+        return jax.jvp(neg_grad, (u_map,), (v,))[1]
+
+    if verbose:
+        print(f"Estimating per-pixel block-diagonal Hessian "
+              f"({n_block}x{n_block} blocks, {n_pix} pixels, "
+              f"{n_samples} HVPs)...")
+
+    t_compile = time.time()
+    _ = hvp(jnp.ones_like(u_map)).block_until_ready()
+    t_compile = time.time() - t_compile
+    if verbose:
+        print(f"  HVP compile + first eval: {t_compile:.1f}s")
+
+    rng = jax.random.PRNGKey(rng_seed)
+    keys = jax.random.split(rng, n_samples)
+
+    starts_j = jnp.asarray(block_starts)
+
+    @jax.jit
+    def to_pixel_blocks(u):
+        cols = jax.vmap(lambda s: jax.lax.dynamic_slice(u, (s,), (n_pix,)))(
+            starts_j)
+        return cols.T  # (n_pix, n_block)
+
+    t_start = time.time()
+    block_acc = jnp.zeros((n_pix, n_block, n_block), dtype=jnp.float32)
+    for i in range(n_samples):
+        v = 2.0 * jax.random.bernoulli(keys[i], 0.5,
+                                       shape=u_map.shape).astype(u_map.dtype) - 1.0
+        Hv = hvp(v)
+        v_pix = to_pixel_blocks(v)        # (n_pix, n_block)
+        Hv_pix = to_pixel_blocks(Hv)      # (n_pix, n_block)
+        outer = jnp.einsum("ip,iq->ipq", Hv_pix, v_pix)
+        block_acc = block_acc + 0.5 * (outer + jnp.swapaxes(outer, -1, -2))
+    block_acc.block_until_ready()
+    H_blocks = block_acc / n_samples
+    t_sample = time.time() - t_start
+
+    H_blocks_np = np.asarray(H_blocks, dtype=np.float64)
+
+    # Symmetrize, jitter, factor.
+    chol = np.zeros_like(H_blocks_np)
+    inv_blocks = np.zeros_like(H_blocks_np)
+    n_jittered = 0
+    eye = np.eye(n_block)
+    for i in range(n_pix):
+        H_i = 0.5 * (H_blocks_np[i] + H_blocks_np[i].T)
+        # Diagonal scale for jitter
+        diag_scale = max(np.abs(np.diag(H_i)).max(), 1.0)
+        eps = jitter * diag_scale
+        success = False
+        for attempt in range(6):
+            try:
+                L_i = np.linalg.cholesky(H_i + eps * eye)
+                success = True
+                if attempt > 0:
+                    n_jittered += 1
+                break
+            except np.linalg.LinAlgError:
+                eps *= 10.0
+        if not success:
+            # Fall back to a diagonal block scaled by the absolute diagonal
+            L_i = np.diag(np.sqrt(np.maximum(np.abs(np.diag(H_i)),
+                                              jitter * diag_scale)))
+            n_jittered += 1
+        chol[i] = L_i
+        # M_i^{-1} via cho_solve(L_i, I)
+        inv_blocks[i] = np.linalg.solve(L_i.T, np.linalg.solve(L_i, eye))
+
+    if verbose:
+        print(f"  Sampling time: {t_sample:.1f}s")
+        print(f"  Jittered/fallback blocks: {n_jittered}/{n_pix}")
+        diag_imm = np.einsum("ipp->ip", inv_blocks).reshape(-1)
+        print(f"  Block-diag IMM (per-pixel diagonals): "
+              f"min={diag_imm.min():.3e}, max={diag_imm.max():.3e}, "
+              f"median={np.median(diag_imm):.3e}")
+
+    info = {
+        "hessian_blocks": H_blocks_np.astype(np.float32),
+        "block_param_names": block_param_names,
+        "n_jittered": n_jittered,
+    }
+    return chol.astype(np.float32), inv_blocks.astype(np.float32), info
+
+
 def run_jax_nuts(observations, model, sps,
                  spatial_priors=None,
                  num_warmup=500,
@@ -318,6 +488,8 @@ def run_jax_nuts(observations, model, sps,
                  target_acceptance=0.80,
                  is_mass_matrix_diagonal=True,
                  initial_inverse_mass_matrix=None,
+                 whiten_gmrf=None,
+                 mass_chol=None,
                  rng_seed=0,
                  verbose=True,
                  warmup_only=False,
@@ -409,9 +581,25 @@ def run_jax_nuts(observations, model, sps,
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
-    # Build the log-posterior (in unconstrained space) and bijections
+    # Build the log-posterior (in sampling space, possibly with whitening
+    # and per-pixel block-IMM reparameterization) and bijections.
     log_posterior_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
-        observations, sps, spatial_priors=spatial_priors)
+        observations, sps, spatial_priors=spatial_priors,
+        whiten_gmrf=whiten_gmrf, mass_chol=mass_chol)
+    has_reparam = bool(whiten_gmrf) or (mass_chol is not None)
+    if has_reparam and verbose:
+        bits = []
+        if whiten_gmrf:
+            bits.append(f"GMRF whitening on {list(whiten_gmrf)}")
+        if mass_chol is not None:
+            bits.append(f"per-pixel block-IMM transform "
+                        f"({mass_chol.shape[0]} blocks of "
+                        f"{mass_chol.shape[1]}x{mass_chol.shape[2]})")
+        print("Reparameterization: " + "; ".join(bits))
+        if mass_chol is not None and initial_inverse_mass_matrix is None and (
+                not is_mass_matrix_diagonal or num_warmup > 0):
+            print("  (mass_chol absorbs the block IMM; sampler IMM stays "
+                  "identity unless overridden)")
 
     ndim = model.ndim
     if verbose:
@@ -425,6 +613,15 @@ def run_jax_nuts(observations, model, sps,
     rng_key = jax.random.PRNGKey(rng_seed)
 
     t_start = time.time()
+
+    # When mass_chol absorbs the block IMM, the optimal IMM in sampling space
+    # is ~identity. Default to identity + step-size-only adaptation rather
+    # than re-learning what mass_chol already encodes.
+    if (mass_chol is not None and initial_inverse_mass_matrix is None
+            and warmup_result is None):
+        initial_inverse_mass_matrix = np.ones(ndim, dtype=np.float32)
+        if verbose:
+            print("  Defaulting sampler IMM to identity (mass_chol active).")
 
     if warmup_result is not None:
         # Reuse tuned warmup state/parameters from a previous run

@@ -7,6 +7,8 @@ import jax.numpy as jnp
 from jax.scipy.signal import fftconvolve
 
 from .parameters import ProspectorParams
+from .spatial_priors import (gmrf_dct_eigenvalues,
+                             gmrf_whiten_inverse, gmrf_whiten_forward)
 
 
 # WMAP9 cosmology parameters for JAX-compatible luminosity distance
@@ -521,13 +523,33 @@ class JaxSceneModel(ProspectorParams):
         return predictions, 1.0
 
     def build_log_posterior_fn(self, observations, sps, spatial_priors=None,
-                               barrier_k=None):
+                               barrier_k=None,
+                               whiten_gmrf=None,
+                               mass_chol=None):
         """Build a pure JAX log-posterior function for HMC sampling.
 
         The returned log-posterior operates in **unconstrained space** via
         smooth bijections (sigmoid for doubly-bounded, exp/neg-exp for
         one-sided bounds). NUTS samples over all of R^n; the transform
         and its log-Jacobian are applied internally.
+
+        Two optional reparameterizations can be layered on top of the
+        bijection to improve HMC geometry on correlated posteriors:
+
+        - ``whiten_gmrf`` applies a 2D-DCT-based non-centered
+          reparameterization for spatial parameters with a GMRF prior.
+          The sampling-space coordinate is whitened to ``z ~ N(0, I)``;
+          the inverse-whitening transform absorbs the GMRF prior's spatial
+          correlation structure. Only valid for spatial parameters with
+          ``n_per_pixel == 1`` and an *unbounded* (identity) bijection
+          (e.g. ``logmass``); for bounded params the transform would be
+          inexact because the bijection is non-linear.
+
+        - ``mass_chol`` applies a per-pixel block-diagonal linear transform
+          ``u = L^{-T} w`` to the spatial parameter axis. With ``L`` chosen
+          as the Cholesky of an estimated per-pixel mass matrix, this makes
+          NUTS effectively use a block-diagonal IMM while it still sees
+          identity. Only valid for spatial parameters with ``n_per_pixel == 1``.
 
         Parameters
         ----------
@@ -536,6 +558,14 @@ class JaxSceneModel(ProspectorParams):
         spatial_priors : SpatialPriorSet, optional
             Spatial priors (GMRF, radial AGN, etc.)
         barrier_k : ignored, kept for backward compatibility
+        whiten_gmrf : dict {param_name: lam}, optional
+            Smoothing strengths for DCT-whitened spatial parameters.
+        mass_chol : ndarray of shape ``(n_pix, n_block, n_block)``, optional
+            Lower-triangular Cholesky factors of per-pixel mass matrix
+            blocks. The block axis ordering matches ``mass_chol_param_names``
+            (next argument). If supplied, the spatial axes of the sampling
+            variable are interpreted in ``w`` coordinates and converted via
+            ``u = L^{-T} w`` before the bijection.
 
         Returns
         -------
@@ -639,10 +669,110 @@ class JaxSceneModel(ProspectorParams):
         n_x = self.pixel_grid.n_x
         pix_scale = self.pixel_grid.pixel_scale
 
+        # ---- Whitening reparameterization for GMRF-coupled spatial params ----
+        whiten_gmrf = whiten_gmrf or {}
+        for name in whiten_gmrf:
+            if name not in spatial_names:
+                raise ValueError(
+                    f"whiten_gmrf: '{name}' is not a spatial parameter")
+            if spatial_npp[name] != 1:
+                raise ValueError(
+                    f"whiten_gmrf: '{name}' has n_per_pixel="
+                    f"{spatial_npp[name]} > 1; whitening currently only "
+                    "supports single-component spatial parameters")
+            if ttype[theta_index[name]].max() != 0:
+                raise ValueError(
+                    f"whiten_gmrf: '{name}' uses a non-identity bijection "
+                    "(bounded prior); GMRF whitening requires unbounded "
+                    "(identity) bijection so that the prior on theta and on "
+                    "u coincide.")
+
+        whiten_items = [(name, float(lam)) for name, lam in whiten_gmrf.items()]
+        mu_dct = gmrf_dct_eigenvalues(n_y, n_x) if whiten_items else None
+        whiten_slices = {name: theta_index[name] for name, _ in whiten_items}
+
+        # ---- Block-diagonal mass-matrix transform (per-pixel) ----
+        # Layout: spatial params with n_per_pixel=1 are arranged in theta as
+        # [param0_pix0..pixN, param1_pix0..pixN, ...]. Reshape to (n_param, n_pix)
+        # and transpose to (n_pix, n_param) for per-pixel ops.
+        if mass_chol is not None:
+            block_param_names = [n for n in spatial_names if spatial_npp[n] == 1]
+            if len(block_param_names) == 0:
+                raise ValueError(
+                    "mass_chol provided but no n_per_pixel==1 spatial params "
+                    "exist; nothing to transform")
+            n_block = len(block_param_names)
+            mass_chol = jnp.asarray(mass_chol, dtype=jnp.float32)
+            if mass_chol.shape != (n_pix, n_block, n_block):
+                raise ValueError(
+                    f"mass_chol shape {tuple(mass_chol.shape)} does not match "
+                    f"expected ({n_pix}, {n_block}, {n_block}). Block ordering "
+                    f"must match spatial param order: {block_param_names}")
+            block_slices = [int(theta_index[n].start) for n in block_param_names]
+        else:
+            block_param_names = None
+            n_block = 0
+            block_slices = None
+
+        def apply_whitening(u):
+            """Replace whitened-z slices in u with their inverse-whitened values."""
+            for name, lam in whiten_items:
+                idx = whiten_slices[name]
+                z = u[idx]
+                x = gmrf_whiten_inverse(z, lam, n_y, n_x, mu=mu_dct)
+                u = u.at[idx].set(x)
+            return u
+
+        def apply_mass_transform(u):
+            """Apply per-pixel u_spatial = L^{-T} w_spatial (sampling -> existing u)."""
+            if mass_chol is None:
+                return u
+            # Stack the block-eligible spatial params into a (n_pix, n_block) matrix.
+            # Each block_slices[k]: indices [start_k : start_k + n_pix]
+            cols = [jax.lax.dynamic_slice(u, (block_slices[k],), (n_pix,))
+                    for k in range(n_block)]
+            w_pix = jnp.stack(cols, axis=1)  # (n_pix, n_block)
+            # u_pix = L^{-T} w_pix  per pixel; vmap over pixels
+            u_pix = jax.vmap(
+                lambda L, w: jax.scipy.linalg.solve_triangular(
+                    L, w, lower=True, trans="T"))(mass_chol, w_pix)
+            for k in range(n_block):
+                u = jax.lax.dynamic_update_slice(
+                    u, u_pix[:, k], (block_slices[k],))
+            return u
+
+        def apply_inverse_mass_transform(u):
+            """Apply per-pixel w_spatial = L^T u_spatial (existing u -> sampling)."""
+            if mass_chol is None:
+                return u
+            cols = [jax.lax.dynamic_slice(u, (block_slices[k],), (n_pix,))
+                    for k in range(n_block)]
+            u_pix = jnp.stack(cols, axis=1)
+            w_pix = jax.vmap(lambda L, x: L.T @ x)(mass_chol, u_pix)
+            for k in range(n_block):
+                u = jax.lax.dynamic_update_slice(
+                    u, w_pix[:, k], (block_slices[k],))
+            return u
+
+        def apply_inverse_whitening(u):
+            """Map existing-u -> whitened-z for the configured params."""
+            for name, lam in whiten_items:
+                idx = whiten_slices[name]
+                x = u[idx]
+                z = gmrf_whiten_forward(x, lam, n_y, n_x, mu=mu_dct)
+                u = u.at[idx].set(z)
+            return u
+
         def log_posterior(u):
+            # Sampling space -> existing unconstrained space.
+            # Mass transform first (acts on parameter axis), then whitening
+            # (acts on spatial axis); they commute for n_per_pixel=1 params.
+            u_eff = apply_mass_transform(u)
+            u_eff = apply_whitening(u_eff)
+
             # --- Transform to constrained (physical) space ---
-            theta = constrain(u)
-            lnp_jacobian = log_det_jacobian(u)
+            theta = constrain(u_eff)
+            lnp_jacobian = log_det_jacobian(u_eff)
 
             # --- Forward model (operates on physical theta) ---
             predictions = jax_predict(
@@ -674,6 +804,25 @@ class JaxSceneModel(ProspectorParams):
                                                        n_y, n_x)
 
             return lnp_jacobian + lnp_data + lnp_spatial
+
+        # Wrap the elementwise bijection so callers convert in/out of the
+        # sampling space (whitened-z + per-pixel-w) rather than the
+        # bare-bijection u.
+        has_reparam = bool(whiten_items) or (mass_chol is not None)
+
+        if has_reparam:
+            def constrain_with_reparam(u):
+                u_eff = apply_mass_transform(u)
+                u_eff = apply_whitening(u_eff)
+                return constrain(u_eff)
+
+            def unconstrain_with_reparam(theta):
+                u_eff = unconstrain(theta)
+                u_eff = apply_inverse_whitening(u_eff)
+                u_eff = apply_inverse_mass_transform(u_eff)
+                return u_eff
+
+            return log_posterior, constrain_with_reparam, unconstrain_with_reparam
 
         return log_posterior, constrain, unconstrain
 

@@ -12,12 +12,102 @@ Provides differentiable (JAX-based) spatial priors for pixel grids:
 
 - **SpatialPriorSet**: Container that combines multiple spatial priors
   and evaluates them jointly.
+
+Also provides helpers for **GMRF whitening** (non-centered reparameterization)
+via 2D DCT, used by the JAX sampler to remove spatial correlations from the
+posterior geometry.
 """
 
 import jax.numpy as jnp
+from jax.scipy.fft import dct, idct
 
 
-__all__ = ["GMRFPrior", "RadialAGNPrior", "SpatialPriorSet"]
+__all__ = ["GMRFPrior", "RadialAGNPrior", "SpatialPriorSet",
+           "gmrf_dct_eigenvalues", "gmrf_whiten_inverse",
+           "gmrf_whiten_forward"]
+
+
+def gmrf_dct_eigenvalues(n_y, n_x):
+    """Eigenvalues of the 2D 4-connected GMRF Laplacian with Neumann BCs.
+
+    The Neumann Laplacian L is diagonalized by the orthonormal 2D DCT-II
+    basis. For an n_y × n_x grid, the eigenvalues are
+
+    .. math::
+
+        \\mu_{k_y, k_x} = 4\\sin^2\\!\\big(\\tfrac{\\pi k_y}{2 n_y}\\big)
+                       + 4\\sin^2\\!\\big(\\tfrac{\\pi k_x}{2 n_x}\\big).
+
+    The (0, 0) mode has eigenvalue 0 (improper / constant offset).
+    """
+    ky = jnp.arange(n_y)
+    kx = jnp.arange(n_x)
+    mu_y = 4.0 * jnp.sin(jnp.pi * ky / (2.0 * n_y))**2
+    mu_x = 4.0 * jnp.sin(jnp.pi * kx / (2.0 * n_x))**2
+    return (mu_y[:, None] + mu_x[None, :]).astype(jnp.float32)
+
+
+def _dct2(x2d):
+    return dct(dct(x2d, type=2, norm="ortho", axis=0),
+               type=2, norm="ortho", axis=1)
+
+
+def _idct2(x2d):
+    return idct(idct(x2d, type=2, norm="ortho", axis=1),
+                type=2, norm="ortho", axis=0)
+
+
+def gmrf_whiten_inverse(z, lam, n_y, n_x, mu=None, zero_mode_var=1.0):
+    """Map whitened ``z ~ N(0, I)`` to ``x ~ N(0, Q^{-1})`` with ``Q = lam * L``.
+
+    ``L`` is the 2D Neumann Laplacian; the constant mode (μ=0) is given
+    a finite variance ``zero_mode_var`` to make the prior proper.
+
+    Parameters
+    ----------
+    z : jnp.ndarray of shape ``(n_y * n_x,)``
+        Whitened sampling-space variable.
+    lam : float
+        GMRF smoothing strength.
+    n_y, n_x : int
+        Grid dimensions.
+    mu : jnp.ndarray, optional
+        Precomputed eigenvalue grid from :func:`gmrf_dct_eigenvalues`.
+    zero_mode_var : float, optional
+        Prior variance assigned to the constant offset mode (μ=0).
+        Default 1.0 — wide enough to defer to the bijection's bounds
+        without inflating the constant mode.
+
+    Returns
+    -------
+    x : jnp.ndarray of shape ``(n_y * n_x,)``
+    """
+    if mu is None:
+        mu = gmrf_dct_eigenvalues(n_y, n_x)
+    z2d = z.reshape(n_y, n_x).astype(jnp.float32)
+    z_dct = _dct2(z2d)
+    inv_sqrt = jnp.where(mu > 0.0,
+                         1.0 / jnp.sqrt(lam * mu + 1e-30),
+                         jnp.sqrt(zero_mode_var))
+    x2d = _idct2(z_dct * inv_sqrt)
+    return x2d.reshape(-1)
+
+
+def gmrf_whiten_forward(x, lam, n_y, n_x, mu=None, zero_mode_var=1.0):
+    """Inverse of :func:`gmrf_whiten_inverse`: map ``x`` back to whitened ``z``.
+
+    Used to convert a MAP estimate from physical/unconstrained space into
+    the sampler's whitened initial position.
+    """
+    if mu is None:
+        mu = gmrf_dct_eigenvalues(n_y, n_x)
+    x2d = x.reshape(n_y, n_x).astype(jnp.float32)
+    x_dct = _dct2(x2d)
+    sqrt_factor = jnp.where(mu > 0.0,
+                            jnp.sqrt(lam * mu),
+                            1.0 / jnp.sqrt(zero_mode_var))
+    z2d = _idct2(x_dct * sqrt_factor)
+    return z2d.reshape(-1)
 
 
 class GMRFPrior:

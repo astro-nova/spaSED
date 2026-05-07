@@ -36,6 +36,7 @@ def run_jax_chees(observations, model, sps,
                   num_samples=1000,
                   initial_step_size=0.01,
                   target_acceptance=0.65,
+                  initial_inverse_mass_matrix=None,
                   rng_seed=0,
                   init_jitter=0.1,
                   verbose=True,
@@ -69,6 +70,13 @@ def run_jax_chees(observations, model, sps,
     target_acceptance : float, optional
         Target acceptance rate. ChEES typically targets ~0.65 (lower
         than NUTS's 0.80). Default 0.65.
+
+    initial_inverse_mass_matrix : array-like, optional
+        Pre-computed inverse mass matrix (e.g., from a NUTS warmup or
+        the diagonal Hessian at the MAP). Shape ``(ndim,)`` for diagonal
+        or ``(ndim, ndim)`` for dense. ChEES does not adapt the mass
+        matrix, so this is held fixed for warmup and production.
+        If None, defaults to ``jnp.ones(ndim)``.
 
     init_jitter : float, optional
         Std of Gaussian jitter on per-chain inits. Default 0.1.
@@ -109,9 +117,16 @@ def run_jax_chees(observations, model, sps,
     jitter = jax.random.normal(init_key, (num_chains, ndim),
                                 dtype=jnp.float32) * init_jitter
     initial_positions = base[None, :] + jitter
-    inverse_mass_matrix = jnp.ones(ndim, dtype=jnp.float32)
+    if initial_inverse_mass_matrix is None:
+        inverse_mass_matrix = jnp.ones(ndim, dtype=jnp.float32)
+        imm_source = "ones"
+    else:
+        inverse_mass_matrix = jnp.asarray(initial_inverse_mass_matrix,
+                                          dtype=jnp.float32)
+        imm_source = f"user-supplied {tuple(inverse_mass_matrix.shape)}"
     if verbose:
         print(f"  Initialized from model.theta + jitter (std={init_jitter})")
+        print(f"  Inverse mass matrix: {imm_source}")
 
     t_start = time.time()
 
@@ -203,50 +218,39 @@ def run_jax_chees(observations, model, sps,
     if verbose and HAS_TQDM:
         pbar.close()
 
-    # Move results to CPU to free GPU memory
-    positions = np.asarray(positions)
-    log_densities = np.asarray(log_densities)
-    accept = np.asarray(accept)
-    div = np.asarray(div)
-
-    # positions has shape (num_samples, num_chains, ndim).
-    # Transpose to (num_chains, num_samples, ndim) for chain-major output.
-    positions = jnp.transpose(positions, (1, 0, 2))
-    log_densities = jnp.transpose(log_densities, (1, 0))
-    accept = jnp.transpose(accept, (1, 0))
-    div = jnp.transpose(div, (1, 0))
+    # Move results to CPU to free GPU memory, then reorder to chain-major.
+    # Original layout from scan is (num_samples, num_chains, ...); use numpy
+    # transpose to keep arrays on host (jnp.transpose would push back to GPU).
+    positions = np.transpose(np.asarray(positions), (1, 0, 2))
+    log_densities = np.transpose(np.asarray(log_densities), (1, 0))
+    accept = np.transpose(np.asarray(accept), (1, 0))
+    div = np.transpose(np.asarray(div), (1, 0))
 
     duration = time.time() - t_start
 
     # Map every sample (in unconstrained space) back to physical params.
-    # Apply on CPU to avoid GPU OOM; positions is already (num_chains, num_samples, ndim) on CPU
+    # Run on CPU: a vmapped (num_chains*num_samples, ndim) allocation can
+    # OOM the GPU, and constrain is cheap element-wise math.
     if verbose:
-        print("Constraining samples to physical space...")
+        print("Constraining samples to physical space (on CPU)...")
 
-    constrained = np.zeros_like(positions)
-    if verbose and HAS_TQDM:
-        pbar = _tqdm(total=num_chains * num_samples, desc="Constraining")
-        for i in range(num_chains):
-            for j in range(num_samples):
-                constrained[i, j] = np.array(constrain_fn(jnp.array(positions[i, j], dtype=jnp.float32)))
-                pbar.update(1)
-        pbar.close()
-    else:
-        for i in range(num_chains):
-            for j in range(num_samples):
-                constrained[i, j] = np.array(constrain_fn(jnp.array(positions[i, j], dtype=jnp.float32)))
+    cpu = jax.devices("cpu")[0]
+    constrain_vmap_cpu = jax.jit(jax.vmap(constrain_fn), backend="cpu")
+    flat = positions.reshape(num_chains * num_samples, ndim).astype(np.float32)
+    constrained_flat = np.asarray(constrain_vmap_cpu(jax.device_put(flat, cpu)))
+    constrained = constrained_flat.reshape(num_chains, num_samples, ndim)
 
     if verbose:
-        print(f"  Mean acceptance rate: {float(jnp.mean(accept)):.3f}")
-        print(f"  Total divergences: {int(jnp.sum(div))}")
+        print(f"  Mean acceptance rate: {float(np.mean(accept)):.3f}")
+        print(f"  Total divergences: {int(np.sum(div))}")
         print(f"  Wall time: {duration:.1f}s")
 
     return {
-        "samples": np.array(constrained),
-        "log_posterior": np.array(log_densities),
+        "samples": constrained,
+        "log_posterior": log_densities,
         "step_size": adapted_step_size,
         "trajectory_length": trajectory_length,
-        "inverse_mass_matrix": np.array(inverse_mass_matrix),
-        "acceptance_rate": np.array(accept),
-        "divergences": np.array(div),
+        "inverse_mass_matrix": np.asarray(inverse_mass_matrix),
+        "acceptance_rate": accept,
+        "divergences": div,
     }, duration
