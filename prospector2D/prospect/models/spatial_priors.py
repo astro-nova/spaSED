@@ -47,30 +47,40 @@ def gmrf_dct_eigenvalues(n_y, n_x):
     return (mu_y[:, None] + mu_x[None, :]).astype(jnp.float32)
 
 
-def _dct2(x2d):
-    return dct(dct(x2d, type=2, norm="ortho", axis=0),
+def _dct2_spatial(x3d):
+    """2D DCT-II along the first two (spatial) axes of a 3D array."""
+    return dct(dct(x3d, type=2, norm="ortho", axis=0),
                type=2, norm="ortho", axis=1)
 
 
-def _idct2(x2d):
-    return idct(idct(x2d, type=2, norm="ortho", axis=1),
+def _idct2_spatial(x3d):
+    return idct(idct(x3d, type=2, norm="ortho", axis=1),
                 type=2, norm="ortho", axis=0)
 
 
-def gmrf_whiten_inverse(z, lam, n_y, n_x, mu=None, zero_mode_var=1.0):
+def gmrf_whiten_inverse(z, lam, n_y, n_x, n_per_pixel=1, mu=None,
+                        zero_mode_var=1.0):
     """Map whitened ``z ~ N(0, I)`` to ``x ~ N(0, Q^{-1})`` with ``Q = lam * L``.
 
     ``L`` is the 2D Neumann Laplacian; the constant mode (μ=0) is given
     a finite variance ``zero_mode_var`` to make the prior proper.
 
+    For multi-component parameters (``n_per_pixel > 1``) each component
+    is whitened independently along the spatial axes — the DCT broadcasts
+    over the component axis. This matches the per-component independent
+    smoothing applied by :class:`GMRFPrior`.
+
     Parameters
     ----------
-    z : jnp.ndarray of shape ``(n_y * n_x,)``
-        Whitened sampling-space variable.
+    z : jnp.ndarray of shape ``(n_y * n_x * n_per_pixel,)``
+        Whitened sampling-space variable. Layout matches the
+        ``ProspectorParams`` flattening: ``z.reshape(n_y, n_x, n_per_pixel)``.
     lam : float
         GMRF smoothing strength.
     n_y, n_x : int
         Grid dimensions.
+    n_per_pixel : int, optional
+        Sub-components per pixel (default 1).
     mu : jnp.ndarray, optional
         Precomputed eigenvalue grid from :func:`gmrf_dct_eigenvalues`.
     zero_mode_var : float, optional
@@ -80,20 +90,21 @@ def gmrf_whiten_inverse(z, lam, n_y, n_x, mu=None, zero_mode_var=1.0):
 
     Returns
     -------
-    x : jnp.ndarray of shape ``(n_y * n_x,)``
+    x : jnp.ndarray of shape ``(n_y * n_x * n_per_pixel,)``
     """
     if mu is None:
         mu = gmrf_dct_eigenvalues(n_y, n_x)
-    z2d = z.reshape(n_y, n_x).astype(jnp.float32)
-    z_dct = _dct2(z2d)
+    z3d = z.reshape(n_y, n_x, n_per_pixel).astype(jnp.float32)
+    z_dct = _dct2_spatial(z3d)
     inv_sqrt = jnp.where(mu > 0.0,
                          1.0 / jnp.sqrt(lam * mu + 1e-30),
-                         jnp.sqrt(zero_mode_var))
-    x2d = _idct2(z_dct * inv_sqrt)
-    return x2d.reshape(-1)
+                         jnp.sqrt(zero_mode_var))[..., None]  # (n_y, n_x, 1)
+    x3d = _idct2_spatial(z_dct * inv_sqrt)
+    return x3d.reshape(-1)
 
 
-def gmrf_whiten_forward(x, lam, n_y, n_x, mu=None, zero_mode_var=1.0):
+def gmrf_whiten_forward(x, lam, n_y, n_x, n_per_pixel=1, mu=None,
+                        zero_mode_var=1.0):
     """Inverse of :func:`gmrf_whiten_inverse`: map ``x`` back to whitened ``z``.
 
     Used to convert a MAP estimate from physical/unconstrained space into
@@ -101,13 +112,13 @@ def gmrf_whiten_forward(x, lam, n_y, n_x, mu=None, zero_mode_var=1.0):
     """
     if mu is None:
         mu = gmrf_dct_eigenvalues(n_y, n_x)
-    x2d = x.reshape(n_y, n_x).astype(jnp.float32)
-    x_dct = _dct2(x2d)
+    x3d = x.reshape(n_y, n_x, n_per_pixel).astype(jnp.float32)
+    x_dct = _dct2_spatial(x3d)
     sqrt_factor = jnp.where(mu > 0.0,
                             jnp.sqrt(lam * mu),
-                            1.0 / jnp.sqrt(zero_mode_var))
-    z2d = _idct2(x_dct * sqrt_factor)
-    return z2d.reshape(-1)
+                            1.0 / jnp.sqrt(zero_mode_var))[..., None]
+    z3d = _idct2_spatial(x_dct * sqrt_factor)
+    return z3d.reshape(-1)
 
 
 class GMRFPrior:

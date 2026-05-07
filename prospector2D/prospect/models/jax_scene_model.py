@@ -541,8 +541,11 @@ class JaxSceneModel(ProspectorParams):
           reparameterization for spatial parameters with a GMRF prior.
           The sampling-space coordinate is whitened to ``z ~ N(0, I)``;
           the inverse-whitening transform absorbs the GMRF prior's spatial
-          correlation structure. Only valid for spatial parameters with
-          ``n_per_pixel == 1``. For unbounded (identity) bijections the
+          correlation structure. Multi-component spatial parameters
+          (``n_per_pixel > 1``, e.g. ``logsfr_ratios``) are supported —
+          each component is whitened independently along the spatial
+          axes, matching the per-component independent smoothing of
+          :class:`GMRFPrior`. For unbounded (identity) bijections the
           decorrelation in z-space is exact; for bounded (sigmoid)
           bijections it is approximate (the change of variables is still
           exact and unbiased, but z-space geometry is less than perfectly
@@ -678,11 +681,6 @@ class JaxSceneModel(ProspectorParams):
             if name not in spatial_names:
                 raise ValueError(
                     f"whiten_gmrf: '{name}' is not a spatial parameter")
-            if spatial_npp[name] != 1:
-                raise ValueError(
-                    f"whiten_gmrf: '{name}' has n_per_pixel="
-                    f"{spatial_npp[name]} > 1; whitening currently only "
-                    "supports single-component spatial parameters")
             if ttype[theta_index[name]].max() != 0:
                 warnings.warn(
                     f"whiten_gmrf: '{name}' uses a non-identity bijection "
@@ -695,9 +693,11 @@ class JaxSceneModel(ProspectorParams):
                     "you want the full benefit of whitening.",
                     stacklevel=2)
 
-        whiten_items = [(name, float(lam)) for name, lam in whiten_gmrf.items()]
+        # Items: (name, lam, n_per_pixel)
+        whiten_items = [(name, float(lam), int(spatial_npp[name]))
+                        for name, lam in whiten_gmrf.items()]
         mu_dct = gmrf_dct_eigenvalues(n_y, n_x) if whiten_items else None
-        whiten_slices = {name: theta_index[name] for name, _ in whiten_items}
+        whiten_slices = {name: theta_index[name] for name, _, _ in whiten_items}
 
         # ---- Block-diagonal mass-matrix transform (per-pixel) ----
         # Layout: spatial params with n_per_pixel=1 are arranged in theta as
@@ -724,10 +724,11 @@ class JaxSceneModel(ProspectorParams):
 
         def apply_whitening(u):
             """Replace whitened-z slices in u with their inverse-whitened values."""
-            for name, lam in whiten_items:
+            for name, lam, npp in whiten_items:
                 idx = whiten_slices[name]
                 z = u[idx]
-                x = gmrf_whiten_inverse(z, lam, n_y, n_x, mu=mu_dct)
+                x = gmrf_whiten_inverse(z, lam, n_y, n_x,
+                                        n_per_pixel=npp, mu=mu_dct)
                 u = u.at[idx].set(x)
             return u
 
@@ -764,10 +765,11 @@ class JaxSceneModel(ProspectorParams):
 
         def apply_inverse_whitening(u):
             """Map existing-u -> whitened-z for the configured params."""
-            for name, lam in whiten_items:
+            for name, lam, npp in whiten_items:
                 idx = whiten_slices[name]
                 x = u[idx]
-                z = gmrf_whiten_forward(x, lam, n_y, n_x, mu=mu_dct)
+                z = gmrf_whiten_forward(x, lam, n_y, n_x,
+                                        n_per_pixel=npp, mu=mu_dct)
                 u = u.at[idx].set(z)
             return u
 

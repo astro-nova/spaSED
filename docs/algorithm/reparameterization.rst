@@ -243,10 +243,12 @@ as before — the wrapper composes the inverse transforms automatically.
 Restrictions
 ^^^^^^^^^^^^
 
-* ``whiten_gmrf`` only operates on **single-component spatial
-  parameters** (``N == 1``), so ``logmass``, ``logzsol``, ``dust2``
-  qualify but ``logsfr_ratios`` (which has 6 SFH bins per pixel) does
-  not.
+* ``whiten_gmrf`` supports **both single-component (`N == 1`) and
+  multi-component spatial parameters** (e.g. ``logsfr_ratios`` with
+  6 SFH bins per pixel). Multi-component parameters are whitened
+  independently per component along the two spatial axes — matching
+  :class:`GMRFPrior`'s per-component independent smoothing — so the
+  same DCT machinery applies, broadcast over the component axis.
 
 * ``whiten_gmrf`` works **best with an unbounded (identity) bijection**
   — typical for ``Normal`` or ``StudentT`` priors with no finite
