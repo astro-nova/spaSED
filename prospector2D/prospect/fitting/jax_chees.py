@@ -37,6 +37,8 @@ def run_jax_chees(observations, model, sps,
                   initial_step_size=0.01,
                   target_acceptance=0.65,
                   initial_inverse_mass_matrix=None,
+                  whiten_gmrf=None,
+                  mass_chol=None,
                   rng_seed=0,
                   init_jitter=0.1,
                   verbose=True,
@@ -78,6 +80,16 @@ def run_jax_chees(observations, model, sps,
         matrix, so this is held fixed for warmup and production.
         If None, defaults to ``jnp.ones(ndim)``.
 
+    whiten_gmrf : dict, optional
+        Forwarded to :func:`JaxSceneModel.build_log_posterior_fn` to
+        enable 2D-DCT GMRF whitening of named spatial parameters.
+
+    mass_chol : ndarray, optional
+        Forwarded to :func:`JaxSceneModel.build_log_posterior_fn` to
+        enable per-pixel block-IMM reparameterization. When supplied
+        without ``initial_inverse_mass_matrix``, the sampler IMM
+        defaults to identity (the block IMM is already absorbed).
+
     init_jitter : float, optional
         Std of Gaussian jitter on per-chain inits. Default 0.1.
 
@@ -97,8 +109,19 @@ def run_jax_chees(observations, model, sps,
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
-    log_posterior_fn, constrain_fn, _ = model.build_log_posterior_fn(
-        observations, sps, spatial_priors=spatial_priors)
+    log_posterior_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
+        observations, sps, spatial_priors=spatial_priors,
+        whiten_gmrf=whiten_gmrf, mass_chol=mass_chol)
+    has_reparam = bool(whiten_gmrf) or (mass_chol is not None)
+    if has_reparam and verbose:
+        bits = []
+        if whiten_gmrf:
+            bits.append(f"GMRF whitening on {list(whiten_gmrf)}")
+        if mass_chol is not None:
+            bits.append(f"per-pixel block-IMM transform "
+                        f"({mass_chol.shape[0]} blocks of "
+                        f"{mass_chol.shape[1]}x{mass_chol.shape[2]})")
+        print("Reparameterization: " + "; ".join(bits))
 
     ndim = model.ndim
     if verbose:
@@ -109,17 +132,17 @@ def run_jax_chees(observations, model, sps,
 
     # ---- Initial positions for parallel chains ----
     rng_key, init_key = jax.random.split(rng_key)
-    # Build inits from current model.theta in unconstrained space
-    # (caller has already set sensible parameters).
-    _, _, unconstrain_fn = model.build_log_posterior_fn(
-        observations, sps, spatial_priors=spatial_priors)
+    # Build inits from current model.theta in (possibly reparameterized)
+    # unconstrained space (caller has already set sensible parameters).
     base = unconstrain_fn(jnp.array(model.theta, dtype=jnp.float32))
     jitter = jax.random.normal(init_key, (num_chains, ndim),
                                 dtype=jnp.float32) * init_jitter
     initial_positions = base[None, :] + jitter
     if initial_inverse_mass_matrix is None:
+        # mass_chol absorbs the block IMM; identity is the right default.
         inverse_mass_matrix = jnp.ones(ndim, dtype=jnp.float32)
-        imm_source = "ones"
+        imm_source = ("identity (mass_chol active)" if mass_chol is not None
+                      else "ones")
     else:
         inverse_mass_matrix = jnp.asarray(initial_inverse_mass_matrix,
                                           dtype=jnp.float32)
