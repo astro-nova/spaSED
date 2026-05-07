@@ -45,9 +45,12 @@ brief summaries:
 
 * ``whiten_gmrf : dict {param_name: lambda, ...}`` applies a 2-D-DCT-
   based non-centred reparameterization on each named spatial parameter,
-  absorbing the GMRF prior's spatial correlation structure. Only valid
-  for single-component (``N == 1``) spatial parameters with an
-  unbounded (identity) bijection.
+  absorbing the GMRF prior's spatial correlation structure. Only
+  valid for single-component (``N == 1``) spatial parameters. The
+  decorrelation in z-space is exact for unbounded (identity)
+  bijections and approximate for sigmoid-bounded bijections (a warning
+  is issued in the latter case; the change of variables remains exact
+  and the posterior is unbiased).
 * ``mass_chol : ndarray (n_pix, n_block, n_block)`` applies a per-pixel
   block-diagonal stretch :math:`u = L^{-T} w` to the spatial parameter
   axis. Block ordering matches the order of single-component spatial

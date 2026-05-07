@@ -248,13 +248,18 @@ Restrictions
   qualify but ``logsfr_ratios`` (which has 6 SFH bins per pixel) does
   not.
 
-* ``whiten_gmrf`` further requires the **unbounded (identity)
-  bijection**. This is automatic for parameters whose prior has no
-  finite bounds (e.g. an unbounded ``logmass``); for sigmoid-bounded
-  parameters the math of whitening would be inexact and the function
-  raises an error. The clean fix when you want whitening on a bounded
-  parameter is to use an unbounded prior (``Normal``, ``StudentT``)
-  instead of a flat ``[lo, hi]`` ``Uniform``.
+* ``whiten_gmrf`` works **best with an unbounded (identity) bijection**
+  — typical for ``Normal`` or ``StudentT`` priors with no finite
+  bounds. For these the GMRF prior contribution in z-space is exactly
+  isotropic. With a sigmoid-bounded prior (e.g. a flat
+  ``Uniform(lo, hi)``) the change of variables is still exact and the
+  inferred posterior is unbiased, but the prior contribution in z-space
+  is only *approximately* isotropic because of the nonlinear sigmoid
+  between :math:`u` and :math:`\theta`. A warning is emitted in this
+  case. The sampler is still better off than without whitening; it
+  just doesn't get the full benefit. Switching to an unbounded
+  ``Normal`` or ``StudentT`` prior recovers exact decorrelation if you
+  want it.
 
 * The block-IMM transform is also restricted to ``N == 1`` spatial
   parameters; multi-component spatial parameters are passed through

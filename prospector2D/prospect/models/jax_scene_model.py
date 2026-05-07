@@ -1,3 +1,4 @@
+import warnings
 import numpy as np
 from copy import deepcopy
 from functools import partial
@@ -541,9 +542,11 @@ class JaxSceneModel(ProspectorParams):
           The sampling-space coordinate is whitened to ``z ~ N(0, I)``;
           the inverse-whitening transform absorbs the GMRF prior's spatial
           correlation structure. Only valid for spatial parameters with
-          ``n_per_pixel == 1`` and an *unbounded* (identity) bijection
-          (e.g. ``logmass``); for bounded params the transform would be
-          inexact because the bijection is non-linear.
+          ``n_per_pixel == 1``. For unbounded (identity) bijections the
+          decorrelation in z-space is exact; for bounded (sigmoid)
+          bijections it is approximate (the change of variables is still
+          exact and unbiased, but z-space geometry is less than perfectly
+          isotropic) — a warning is emitted in that case.
 
         - ``mass_chol`` applies a per-pixel block-diagonal linear transform
           ``u = L^{-T} w`` to the spatial parameter axis. With ``L`` chosen
@@ -681,11 +684,16 @@ class JaxSceneModel(ProspectorParams):
                     f"{spatial_npp[name]} > 1; whitening currently only "
                     "supports single-component spatial parameters")
             if ttype[theta_index[name]].max() != 0:
-                raise ValueError(
+                warnings.warn(
                     f"whiten_gmrf: '{name}' uses a non-identity bijection "
-                    "(bounded prior); GMRF whitening requires unbounded "
-                    "(identity) bijection so that the prior on theta and on "
-                    "u coincide.")
+                    "(bounded prior). The change of variables is still "
+                    "exact and the inferred theta posterior is unbiased, "
+                    "but the prior contribution in z-space won't be "
+                    "perfectly isotropic — the sampler may be less "
+                    "efficient than for an unbounded prior. Consider "
+                    "switching to a Normal/StudentT (unbounded) prior if "
+                    "you want the full benefit of whitening.",
+                    stacklevel=2)
 
         whiten_items = [(name, float(lam)) for name, lam in whiten_gmrf.items()]
         mu_dct = gmrf_dct_eigenvalues(n_y, n_x) if whiten_items else None
