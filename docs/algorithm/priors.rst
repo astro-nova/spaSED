@@ -113,6 +113,16 @@ of "neighbouring pixels are correlated". For typical survey PSFs,
 first-order is sufficient because the PSF itself already couples
 nearby pixels; the spatial prior is a gentle additional regularizer.
 
+**Sampling efficiency.** A strong GMRF prior couples all pixels of a
+parameter through a slanted, high-dimensional Gaussian — geometry
+that NUTS with a diagonal mass matrix struggles to follow. The JAX
+sampler offers an opt-in **whitening reparameterization** that uses
+the 2-D DCT to absorb the GMRF correlation structure into a change
+of variables, leaving an isotropic prior in the sampler's working
+coordinates. See :doc:`reparameterization` for details. The posterior
+itself is unchanged; whitening only affects how efficiently the
+sampler explores it.
+
 Radial AGN Prior
 ----------------
 

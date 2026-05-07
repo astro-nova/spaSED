@@ -27,11 +27,36 @@ run_jax_nuts
        initial_step_size=0.01,
        max_tree_depth=10,
        target_acceptance=0.80,
+       is_mass_matrix_diagonal=True,
+       initial_inverse_mass_matrix=None,
+       whiten_gmrf=None,
+       mass_chol=None,
        rng_seed=0,
        verbose=True,
        warmup_only=False,
        warmup_result=None,
    )
+
+The ``whiten_gmrf`` and ``mass_chol`` keywords activate optional
+reparameterizations that reshape the posterior geometry without
+changing the posterior itself. See
+:doc:`../algorithm/reparameterization` for the algorithmic background;
+brief summaries:
+
+* ``whiten_gmrf : dict {param_name: lambda, ...}`` applies a 2-D-DCT-
+  based non-centred reparameterization on each named spatial parameter,
+  absorbing the GMRF prior's spatial correlation structure. Only valid
+  for single-component (``N == 1``) spatial parameters with an
+  unbounded (identity) bijection.
+* ``mass_chol : ndarray (n_pix, n_block, n_block)`` applies a per-pixel
+  block-diagonal stretch :math:`u = L^{-T} w` to the spatial parameter
+  axis. Block ordering matches the order of single-component spatial
+  parameters in ``model._spatial_param_names``. Typically obtained
+  from :py:func:`estimate_block_diag_inverse_mass_matrix`. When
+  ``mass_chol`` is supplied without an explicit
+  ``initial_inverse_mass_matrix``, the sampler defaults to identity
+  IMM with step-size-only adaptation, since the block structure is
+  already absorbed into the reparameterization.
 
 **What it does.** Three stages:
 
@@ -96,6 +121,38 @@ holds:
 * *No emcee-style ensemble.* BlackJAX NUTS runs a *single* chain, not
   an ensemble. For high-dimensional problems this is the right
   trade-off: one well-tuned chain beats many poorly-adapted walkers.
+
+estimate_diag_inverse_mass_matrix
+---------------------------------
+
+.. autofunction:: estimate_diag_inverse_mass_matrix
+
+Estimates the diagonal of the negative-log-posterior Hessian at the
+MAP using Hutchinson's trace estimator, then inverts (with a floor
+on tiny / negative entries) to produce a diagonal inverse-mass
+matrix suitable for use as ``initial_inverse_mass_matrix``.
+
+estimate_block_diag_inverse_mass_matrix
+---------------------------------------
+
+.. autofunction:: estimate_block_diag_inverse_mass_matrix
+
+Estimates the per-pixel intra-block of the negative-log-posterior
+Hessian at the MAP via Hutchinson's identity
+:math:`\mathbb{E}[(Hv)_i\, v_i^\top] = H_{ii}` with structured
+±1 vectors, factors each block by Cholesky, and returns both the
+mass-matrix Cholesky and the inverse-mass blocks.
+
+The Cholesky array (shape ``(n_pix, n_block, n_block)``) is
+designed to be passed directly to
+:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`
+(or :py:func:`run_jax_nuts`) as ``mass_chol``, which applies the
+corresponding linear-transform reparameterization
+:math:`u = L^{-T} w` on the spatial parameter axis.
+
+Block ordering matches the model's ``_spatial_param_names`` filtered
+to single-component (``N == 1``) parameters; the function will raise
+if no such parameters exist.
 
 Helper: ``_tqdm_progress_bar_scan``
 -----------------------------------

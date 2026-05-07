@@ -137,6 +137,34 @@ of divergent transitions; a run with ``divergences > 0.01 *
 num_samples`` should be re-run with a smaller ``initial_step_size`` or
 a longer warmup.
 
+Beyond the Diagonal Mass Matrix
+-------------------------------
+
+A diagonal mass matrix handles per-parameter scaling but cannot
+represent slanted (correlated) directions in the posterior. For
+problems with strong spatial priors (a stiff GMRF) or strong intra-
+pixel parameter degeneracies (mass-age, dust-metallicity), the
+optimal mass matrix is not diagonal and a full one is too large to
+store at :math:`\mathcal{O}(10^4)` pixels.
+
+Two optional **reparameterizations** are available to reshape the
+posterior geometry instead:
+
+* ``whiten_gmrf={param: lambda, ...}`` applies a 2-D-DCT-based
+  non-centred reparameterization for spatial parameters with a GMRF
+  prior, absorbing the prior's spatial correlation structure.
+
+* ``mass_chol`` (from
+  :py:func:`~prospect.fitting.jax_sampling.estimate_block_diag_inverse_mass_matrix`)
+  applies a per-pixel block-diagonal stretch derived from the Hessian
+  at the MAP, absorbing intra-pixel parameter correlations.
+
+Both pass through ``run_jax_nuts`` as keyword arguments. They are
+independent and may be combined; the two stretches act on perpendicular
+axes of the parameter array and do not interfere. See
+:doc:`reparameterization` for the algorithmic discussion and a
+plain-language explanation of why these stretches help.
+
 Progress Bars and Scans
 -----------------------
 
@@ -154,9 +182,14 @@ with
 
 * ``samples`` — :math:`(N_{\text{samples}}, n_{\text{dim}})` in
   **physical (constrained)** space, after mapping back through
-  ``constrain_fn``.
+  ``constrain_fn``. When the optional reparameterizations from
+  :doc:`reparameterization` are active, ``constrain_fn`` is the wrapped
+  version that composes the inverse stretches; the output is still in
+  physical units regardless.
 * ``log_posterior`` — the posterior value at each sample, in
-  :math:`u`-space (i.e. with the log-Jacobian included).
+  the *sampling* (post-reparameterization) space; differs from the
+  physical-space log-posterior by a constant Jacobian determinant when
+  reparameterizations are active.
 * ``acceptance_rate``, ``num_steps``, ``divergences`` — per-iteration
   NUTS diagnostics.
 * ``step_size``, ``inverse_mass_matrix`` — the tuned warmup values.

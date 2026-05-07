@@ -254,6 +254,42 @@ print(f"Divergences: {result['divergences'].sum()}")
 print(f"Mean acceptance: {result['acceptance_rate'].mean():.3f}")
 ```
 
+#### Reparameterizations for high-dimensional fits
+
+For problems where a strong GMRF prior couples many pixels, or where intra-pixel parameter degeneracies (mass-age, dust-metallicity) dominate the posterior shape, `run_jax_nuts` accepts two optional **reparameterizations** that reshape the geometry without changing the posterior:
+
+- `whiten_gmrf={param: lambda, ...}` absorbs the GMRF prior's spatial correlation structure into a 2D-DCT-based change of variables, leaving an isotropic prior in the sampler's working coordinates. Valid only for single-component spatial parameters with unbounded priors (e.g. `logmass`).
+- `mass_chol` applies a per-pixel block-diagonal Cholesky stretch to capture intra-pixel parameter correlations. Estimated cheaply at the MAP via `estimate_block_diag_inverse_mass_matrix`.
+
+```python
+from prospect.fitting import run_jax_optimize, run_jax_nuts
+from prospect.fitting.jax_sampling import estimate_block_diag_inverse_mass_matrix
+
+# 1. Find the MAP first.
+map_result, _ = run_jax_optimize(obs_list, model, sps, spatial_priors=spatial_priors)
+model.theta = map_result['theta_map']
+
+# 2. Estimate per-pixel block-diagonal mass matrix at the MAP.
+mass_chol, inv_blocks, info = estimate_block_diag_inverse_mass_matrix(
+    obs_list, model, sps,
+    u_map=map_result['u_map'],
+    spatial_priors=spatial_priors,
+    n_samples=64,
+)
+
+# 3. Sample with both reparameterizations on. whiten_gmrf strengths must
+#    match those configured in your GMRFPrior.
+result, t = run_jax_nuts(
+    obs_list, model, sps,
+    spatial_priors=spatial_priors,
+    whiten_gmrf={'logmass': 1.0, 'logzsol': 2.0},
+    mass_chol=mass_chol,
+    num_warmup=300, num_samples=2000,
+)
+```
+
+These transforms are coordinate changes only — `result['samples']` is still in physical units. They affect how efficiently the sampler explores, not what it explores. See [docs/algorithm/reparameterization.rst](docs/algorithm/reparameterization.rst) for an undergrad-level explanation of *why* this helps and when it can hurt.
+
 ### Initializing Mass from a Reference Image
 
 Instead of starting every pixel at the same mass, you can initialize the `logmass` map from a reference-band image. This fits a 2D Sersic profile and converts flux to mass using a mass-to-light ratio:

@@ -93,6 +93,41 @@ to the grid centre once and reuses it for every configured parameter.
 For multi-component parameters, the radial weight is broadcast along
 the component axis.
 
+GMRF Whitening Helpers
+----------------------
+
+These functions implement the 2-D-DCT-based non-centred
+reparameterization used by
+:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`
+when ``whiten_gmrf`` is supplied. See :doc:`../algorithm/reparameterization`
+for the algorithmic background.
+
+.. autofunction:: gmrf_dct_eigenvalues
+
+   Returns the :math:`(n_y, n_x)` array of Neumann-Laplacian
+   eigenvalues used by the whitening transforms,
+
+   .. math::
+
+      \mu_{k_y, k_x} = 4\sin^2\!\bigl(\tfrac{\pi k_y}{2 n_y}\bigr)
+                     + 4\sin^2\!\bigl(\tfrac{\pi k_x}{2 n_x}\bigr) .
+
+.. autofunction:: gmrf_whiten_inverse
+
+   Map a whitened sampling-space variable :math:`z \sim \mathcal{N}(0, I)`
+   to a field :math:`x \sim \mathcal{N}(0, Q^{-1})` with
+   :math:`Q = \lambda L` (where :math:`L` is the 4-connected
+   Neumann Laplacian). Used inside ``log_posterior(u)`` to substitute
+   the whitened slice of ``u`` back to the GMRF-distributed slice the
+   prior expects. The constant offset (eigenvalue 0) is given finite
+   variance ``zero_mode_var`` to make the prior proper.
+
+.. autofunction:: gmrf_whiten_forward
+
+   Inverse of :func:`gmrf_whiten_inverse`. Used by ``unconstrain_fn``
+   so that a MAP estimate (or any physical-space :math:`\theta`) maps
+   correctly into the sampler's whitened coordinates.
+
 SpatialPriorSet
 ---------------
 

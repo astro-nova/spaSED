@@ -25,6 +25,7 @@ others together.
    priors
    likelihood
    sampling
+   reparameterization
    initialization
 
 Notation
