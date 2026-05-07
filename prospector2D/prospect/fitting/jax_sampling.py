@@ -25,7 +25,8 @@ from ..models.spatial_priors import SpatialPriorSet
 
 __all__ = ["run_jax_nuts", "run_jax_optimize",
            "estimate_diag_inverse_mass_matrix",
-           "estimate_block_diag_inverse_mass_matrix"]
+           "estimate_block_diag_inverse_mass_matrix",
+           "estimate_gn_block_diag_imm"]
 
 
 def _tqdm_progress_bar_scan(num_samples):
@@ -477,6 +478,332 @@ def estimate_block_diag_inverse_mass_matrix(observations, model, sps,
     info = {
         "hessian_blocks": H_blocks_np.astype(np.float32),
         "block_param_names": block_param_names,
+        "n_jittered": n_jittered,
+    }
+    return chol.astype(np.float32), inv_blocks.astype(np.float32), info
+
+
+def _build_pixel_block_indices(spatial_names, spatial_npp, theta_index, n_pix):
+    """Build the (n_pix, n_block) index table for the per-pixel mass-matrix
+    transform with multi-component spatial parameters included.
+
+    Layout: spatial params in declaration order; each multi-component param
+    contributes its components in order. For pixel ``i`` and block column ``k``
+    corresponding to ``(name, c)``, the index into flat ``theta`` is
+
+    - ``theta_index[name].start + i``               if ``n_per_pixel == 1``
+    - ``theta_index[name].start + i * npp + c``     if ``n_per_pixel > 1``
+
+    Returns
+    -------
+    indices : ndarray of shape ``(n_pix, n_block)`` and dtype int32
+    layout : list of (name, component_index) of length n_block
+    """
+    cols = []
+    layout = []
+    for name in spatial_names:
+        npp = spatial_npp[name]
+        start = int(theta_index[name].start)
+        if npp == 1:
+            cols.append(start + np.arange(n_pix, dtype=np.int32))
+            layout.append((name, 0))
+        else:
+            for c in range(npp):
+                cols.append(start + np.arange(n_pix, dtype=np.int32) * npp + c)
+                layout.append((name, c))
+    return np.stack(cols, axis=1), layout
+
+
+def _gn_prior_diag_contributions(model, u_map, spatial_priors,
+                                  theta_index, n_y, n_x,
+                                  pixel_block_indices, layout):
+    """Analytical GMRF + bijection log-Jacobian additions to block diagonals.
+
+    Returns
+    -------
+    diag_add : ndarray of shape ``(n_pix, n_block)``
+        Per-(pixel, block-column) diagonal contribution to add to ``H_blocks``.
+    """
+    from ..models.spatial_priors import GMRFPrior  # local import to avoid cycle
+
+    n_pix = pixel_block_indices.shape[0]
+    n_block = pixel_block_indices.shape[1]
+    u_np = np.asarray(u_map, dtype=np.float64)
+    ndim = u_np.shape[0]
+
+    # ---- Bijection types per dim (must mirror build_log_posterior_fn) ----
+    all_lo = np.full(ndim, -np.inf)
+    all_hi = np.full(ndim, np.inf)
+    for k, inds in theta_index.items():
+        prior = model.config_dict[k]["prior"]
+        try:
+            lo, hi = prior.bounds()
+            all_lo[inds] = np.atleast_1d(lo)
+            all_hi[inds] = np.atleast_1d(hi)
+        except (NotImplementedError, AttributeError):
+            pass
+    fin_lo = np.isfinite(all_lo)
+    fin_hi = np.isfinite(all_hi)
+    ttype = np.zeros(ndim, dtype=np.int32)
+    ttype[fin_lo & fin_hi] = 1   # sigmoid
+    ttype[fin_lo & ~fin_hi] = 2  # exp shift (lower bound only)
+    ttype[~fin_lo & fin_hi] = 3  # neg-exp shift (upper bound only)
+
+    # f'(u) = dtheta/du, and Hessian of -log|J| (negative log Jacobian).
+    fprime = np.ones(ndim, dtype=np.float64)
+    neg_logjac_diag = np.zeros(ndim, dtype=np.float64)
+
+    # Sigmoid
+    mask1 = ttype == 1
+    if mask1.any():
+        u_clip = np.clip(u_np[mask1], -50.0, 50.0)
+        sig_u = 1.0 / (1.0 + np.exp(-u_clip))
+        width = (all_hi - all_lo)[mask1]
+        fprime[mask1] = width * sig_u * (1.0 - sig_u)
+        neg_logjac_diag[mask1] = 2.0 * sig_u * (1.0 - sig_u)
+    # exp shift: theta = lo + exp(u); f' = exp(u); -log|J| = -u, Hessian = 0
+    mask2 = ttype == 2
+    if mask2.any():
+        fprime[mask2] = np.exp(np.minimum(u_np[mask2], 50.0))
+    # neg-exp shift: theta = hi - exp(-u); f' = exp(-u); -log|J| = u, Hessian = 0
+    mask3 = ttype == 3
+    if mask3.any():
+        fprime[mask3] = np.exp(np.minimum(-u_np[mask3], 50.0))
+    # Identity (ttype == 0): fprime = 1, neg_logjac_diag = 0 — already set.
+
+    # 4-connected neighbor counts on the pixel grid.
+    nbr = np.zeros((n_y, n_x), dtype=np.float64)
+    nbr[1:, :] += 1
+    nbr[:-1, :] += 1
+    nbr[:, 1:] += 1
+    nbr[:, :-1] += 1
+    nbr_flat = nbr.reshape(-1)
+
+    # GMRF smoothing strengths (combine across multiple GMRFPriors if any).
+    gmrf_lam = {}
+    if spatial_priors is not None:
+        for prior in spatial_priors.priors:
+            if isinstance(prior, GMRFPrior):
+                for name, lam in prior.smoothing.items():
+                    gmrf_lam[name] = gmrf_lam.get(name, 0.0) + float(lam)
+
+    diag_add = np.zeros((n_pix, n_block), dtype=np.float64)
+    for k, (name, _c) in enumerate(layout):
+        idx = pixel_block_indices[:, k]              # (n_pix,)
+        fp2 = fprime[idx] ** 2
+        # GMRF: chain-ruled per-pixel diagonal contribution.
+        lam = gmrf_lam.get(name, 0.0)
+        if lam > 0.0:
+            diag_add[:, k] += lam * nbr_flat * fp2
+        # Bijection log-Jacobian: per-dim diagonal Hessian (no chain rule needed
+        # since it's already in u-space).
+        diag_add[:, k] += neg_logjac_diag[idx]
+    return diag_add.astype(np.float32)
+
+
+def estimate_gn_block_diag_imm(observations, model, sps,
+                                u_map=None,
+                                spatial_priors=None,
+                                batch_size=8,
+                                jitter_factor=1e-6,
+                                add_prior_diag=True,
+                                verbose=True):
+    """Deterministic Gauss-Newton per-pixel block IMM via batched JVPs.
+
+    For Gaussian likelihood, the data Hessian is exactly
+    :math:`J^\\top \\mathrm{diag}(1/\\sigma^2) J`, where ``J`` is the Jacobian
+    of the predictions wrt parameters. Per-pixel blocks are extracted by
+    computing JVPs only along the parameter directions belonging to a given
+    pixel and forming :math:`J_i J_i^\\top` at each pixel.
+
+    Includes both single-component and multi-component spatial parameters in
+    the per-pixel block (block size = ``sum(n_per_pixel)`` over all spatial
+    params). Operates in unconstrained space ``u`` (the bijection is composed
+    automatically via ``constrain_fn``), so the returned ``mass_chol`` is in
+    the same coordinate system as :func:`run_jax_nuts` expects.
+
+    Parameters
+    ----------
+    observations, model, sps, spatial_priors :
+        Same as :func:`run_jax_nuts`.
+    u_map : ndarray, optional
+        MAP estimate in unconstrained space. If None, uses ``model.theta``
+        mapped through the bare bijection.
+    batch_size : int, optional
+        Number of pixels processed per JIT-compiled batch. Default 8.
+    jitter_factor : float, optional
+        Relative jitter added to each block before Cholesky. Default 1e-6
+        (much smaller than the Hutchinson estimator since GN blocks are PSD by
+        construction; jitter only handles numerical edge cases).
+    add_prior_diag : bool, optional
+        If True (default), add analytical GMRF + bijection log-Jacobian
+        contributions to block diagonals. Helps faint-data pixels by giving
+        them a real prior-derived curvature floor.
+
+    Returns
+    -------
+    mass_chol : ndarray of shape ``(n_pix, n_block, n_block)``
+        Lower-triangular Cholesky factors with ``L_i L_i^T = H_block_i``.
+    inverse_mass_blocks : ndarray of shape ``(n_pix, n_block, n_block)``
+        ``H_block_i^{-1}``.
+    info : dict
+        Diagnostics: ``hessian_blocks``, ``pixel_block_indices``,
+        ``block_param_layout``, ``n_jittered``.
+    """
+    if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
+        spatial_priors = SpatialPriorSet(spatial_priors)
+
+    _, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
+        observations, sps, spatial_priors=spatial_priors)
+
+    spatial_names = model._spatial_param_names
+    spatial_npp = model._spatial_n_per_pixel
+    theta_index = model.theta_index
+    n_pix = model._n_pix
+    n_y = model.pixel_grid.n_y
+    n_x = model.pixel_grid.n_x
+
+    pixel_block_indices, layout = _build_pixel_block_indices(
+        spatial_names, spatial_npp, theta_index, n_pix)
+    n_block = pixel_block_indices.shape[1]
+
+    if u_map is None:
+        u_map = unconstrain_fn(jnp.array(model.theta, dtype=jnp.float32))
+    else:
+        u_map = jnp.asarray(u_map, dtype=jnp.float32)
+    ndim = int(u_map.shape[0])
+
+    # Pre-compute observation cache and noise weights.
+    model.prepare_obs(observations, sps)
+    obs_data_list = model._obs_data_cache
+    combined_filter_matrix = model._combined_filter_matrix
+
+    obs_unc_flat = []
+    obs_mask_flat = []
+    for obs in observations:
+        obs_unc_flat.append(np.asarray(obs.uncertainty).reshape(-1))
+        obs_mask_flat.append(np.asarray(obs.mask).reshape(-1))
+    obs_unc_concat = jnp.array(np.concatenate(obs_unc_flat), dtype=jnp.float32)
+    obs_mask_concat = jnp.array(np.concatenate(obs_mask_flat), dtype=bool)
+    sig_safe = jnp.where(obs_mask_concat, obs_unc_concat, 1.0)
+
+    # Build a flat sigma-weighted predict in u-space.
+    from ..models.jax_scene_model import jax_predict
+    shared_names = model._shared_param_names
+    config_dict = model.config_dict
+    pix_scale = model.pixel_grid.pixel_scale
+
+    def predict_flat_u(u):
+        theta = constrain_fn(u)
+        preds = jax_predict(
+            theta, sps, obs_data_list,
+            shared_names, spatial_names, spatial_npp,
+            theta_index, config_dict, n_pix, n_y, n_x,
+            pix_scale, combined_filter_matrix)
+        flat = jnp.concatenate([p.reshape(-1) for p in preds])
+        return jnp.where(obs_mask_concat, flat / sig_safe, 0.0)
+
+    # Pad pixels to a multiple of batch_size so JIT compiles once.
+    n_padded = ((n_pix + batch_size - 1) // batch_size) * batch_size
+    if n_padded != n_pix:
+        pad_rows = np.repeat(pixel_block_indices[-1:, :], n_padded - n_pix, axis=0)
+        indices_padded = np.concatenate([pixel_block_indices, pad_rows], axis=0)
+    else:
+        indices_padded = pixel_block_indices
+    indices_padded_j = jnp.asarray(indices_padded)
+
+    if verbose:
+        print(f"GN block-diagonal IMM: {n_pix} pixels, {n_block}x{n_block} "
+              f"blocks, ndim={ndim}, ~{n_pix * n_block} JVPs total")
+
+    @jax.jit
+    def block_for_batch(u, idx_batch):
+        # idx_batch: (batch_size, n_block)
+        def one_pixel(idx_i):  # (n_block,)
+            def jvp_for_one(idx_scalar):
+                e = jnp.zeros(ndim, dtype=jnp.float32).at[idx_scalar].set(1.0)
+                _, J = jax.jvp(predict_flat_u, (u,), (e,))
+                return J  # (n_obs_flat,)
+            J_i = jax.vmap(jvp_for_one)(idx_i)  # (n_block, n_obs_flat)
+            return J_i @ J_i.T                  # (n_block, n_block)
+        return jax.vmap(one_pixel)(idx_batch)   # (batch_size, n_block, n_block)
+
+    # Compile + first eval (separate from sampling time).
+    t_compile = time.time()
+    _ = block_for_batch(u_map,
+                         indices_padded_j[:batch_size]).block_until_ready()
+    t_compile = time.time() - t_compile
+    if verbose:
+        print(f"  Compile + first eval: {t_compile:.1f}s")
+
+    H_blocks = np.zeros((n_padded, n_block, n_block), dtype=np.float32)
+    t_start = time.time()
+    n_batches = n_padded // batch_size
+    report_every = max(1, n_batches // 20)
+    for b in range(n_batches):
+        s = b * batch_size
+        chunk = block_for_batch(u_map, indices_padded_j[s:s + batch_size])
+        chunk.block_until_ready()
+        H_blocks[s:s + batch_size] = np.asarray(chunk)
+        if verbose and (b + 1) % report_every == 0:
+            print(f"    batch {b+1}/{n_batches} "
+                  f"({(b+1) * batch_size}/{n_padded} pixels)")
+    t_data = time.time() - t_start
+    H_blocks = H_blocks[:n_pix]  # discard padding
+    if verbose:
+        print(f"  Data Hessian time: {t_data:.1f}s")
+
+    # Add analytical prior + log-Jacobian diagonal contributions.
+    if add_prior_diag:
+        diag_add = _gn_prior_diag_contributions(
+            model, u_map, spatial_priors,
+            theta_index, n_y, n_x,
+            pixel_block_indices, layout)
+        # Add diag_add to the diagonal of each block.
+        diag_idx = np.arange(n_block)
+        H_blocks[:, diag_idx, diag_idx] += diag_add
+        if verbose:
+            n_helped = int((diag_add > 0).sum())
+            print(f"  Prior diagonal added to {n_helped}/{n_pix * n_block} "
+                  f"block-diag entries (median contribution: "
+                  f"{float(np.median(diag_add[diag_add > 0])) if n_helped else 0:.3e})")
+
+    # Cholesky each block.
+    chol = np.zeros_like(H_blocks)
+    inv_blocks = np.zeros_like(H_blocks)
+    n_jittered = 0
+    eye = np.eye(n_block)
+    for i in range(n_pix):
+        H_i = 0.5 * (H_blocks[i] + H_blocks[i].T)
+        diag_scale = max(np.abs(np.diag(H_i)).max(), 1.0)
+        eps = jitter_factor * diag_scale
+        success = False
+        for attempt in range(6):
+            try:
+                L_i = np.linalg.cholesky(H_i + eps * eye)
+                success = True
+                if attempt > 0:
+                    n_jittered += 1
+                break
+            except np.linalg.LinAlgError:
+                eps *= 10.0
+        if not success:
+            L_i = np.diag(np.sqrt(np.maximum(np.abs(np.diag(H_i)), eps)))
+            n_jittered += 1
+        chol[i] = L_i
+        inv_blocks[i] = np.linalg.solve(L_i.T, np.linalg.solve(L_i, eye))
+
+    if verbose:
+        print(f"  Jittered/fallback blocks: {n_jittered}/{n_pix}")
+        diag_imm = np.einsum("ipp->ip", inv_blocks).reshape(-1)
+        print(f"  Block-diag IMM (per-pixel diagonals): "
+              f"min={diag_imm.min():.3e}, max={diag_imm.max():.3e}, "
+              f"median={np.median(diag_imm):.3e}")
+
+    info = {
+        "hessian_blocks": H_blocks.astype(np.float32),
+        "pixel_block_indices": pixel_block_indices,
+        "block_param_layout": layout,
         "n_jittered": n_jittered,
     }
     return chol.astype(np.float32), inv_blocks.astype(np.float32), info

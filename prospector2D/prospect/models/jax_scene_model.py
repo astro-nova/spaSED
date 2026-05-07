@@ -700,27 +700,68 @@ class JaxSceneModel(ProspectorParams):
         whiten_slices = {name: theta_index[name] for name, _, _ in whiten_items}
 
         # ---- Block-diagonal mass-matrix transform (per-pixel) ----
-        # Layout: spatial params with n_per_pixel=1 are arranged in theta as
-        # [param0_pix0..pixN, param1_pix0..pixN, ...]. Reshape to (n_param, n_pix)
-        # and transpose to (n_pix, n_param) for per-pixel ops.
+        # Two layouts supported, auto-detected from mass_chol.shape[1]:
+        #   - "single": only n_per_pixel==1 spatial params (original layout)
+        #   - "full":   all spatial params, with each multi-component param
+        #               contributing its components in order. The per-pixel
+        #               block size is sum(n_per_pixel) over all spatial params.
+        # The per-pixel-(name, c) slot maps to theta index:
+        #   single-component (npp=1): theta_index[name].start + i
+        #   multi-component (npp>1):  theta_index[name].start + i*npp + c
         if mass_chol is not None:
-            block_param_names = [n for n in spatial_names if spatial_npp[n] == 1]
-            if len(block_param_names) == 0:
-                raise ValueError(
-                    "mass_chol provided but no n_per_pixel==1 spatial params "
-                    "exist; nothing to transform")
-            n_block = len(block_param_names)
             mass_chol = jnp.asarray(mass_chol, dtype=jnp.float32)
+            n_block_received = int(mass_chol.shape[1])
+            n_block_single = sum(1 for n in spatial_names if spatial_npp[n] == 1)
+            n_block_full = sum(spatial_npp[n] for n in spatial_names)
+
+            def _idx_full():
+                cols = []
+                for name in spatial_names:
+                    npp_n = spatial_npp[name]
+                    start_n = int(theta_index[name].start)
+                    if npp_n == 1:
+                        cols.append(start_n + np.arange(n_pix, dtype=np.int32))
+                    else:
+                        for c in range(npp_n):
+                            cols.append(start_n
+                                        + np.arange(n_pix, dtype=np.int32) * npp_n
+                                        + c)
+                return np.stack(cols, axis=1)  # (n_pix, n_block_full)
+
+            def _idx_single():
+                cols = []
+                for name in spatial_names:
+                    if spatial_npp[name] == 1:
+                        start_n = int(theta_index[name].start)
+                        cols.append(start_n + np.arange(n_pix, dtype=np.int32))
+                if not cols:
+                    raise ValueError(
+                        "mass_chol provided but no n_per_pixel==1 spatial "
+                        "params exist; nothing to transform")
+                return np.stack(cols, axis=1)  # (n_pix, n_block_single)
+
+            if n_block_received == n_block_full:
+                pixel_block_indices = _idx_full()
+                n_block = n_block_full
+            elif n_block_received == n_block_single:
+                pixel_block_indices = _idx_single()
+                n_block = n_block_single
+            else:
+                raise ValueError(
+                    f"mass_chol shape {tuple(mass_chol.shape)}: second axis "
+                    f"({n_block_received}) does not match number of "
+                    f"single-component spatial params ({n_block_single}) or "
+                    f"the full per-pixel block size including multi-component "
+                    f"params ({n_block_full}).")
+
             if mass_chol.shape != (n_pix, n_block, n_block):
                 raise ValueError(
                     f"mass_chol shape {tuple(mass_chol.shape)} does not match "
-                    f"expected ({n_pix}, {n_block}, {n_block}). Block ordering "
-                    f"must match spatial param order: {block_param_names}")
-            block_slices = [int(theta_index[n].start) for n in block_param_names]
+                    f"expected ({n_pix}, {n_block}, {n_block}).")
+            pixel_block_indices_j = jnp.asarray(pixel_block_indices)
         else:
-            block_param_names = None
+            pixel_block_indices_j = None
             n_block = 0
-            block_slices = None
 
         def apply_whitening(u):
             """Replace whitened-z slices in u with their inverse-whitened values."""
@@ -736,32 +777,21 @@ class JaxSceneModel(ProspectorParams):
             """Apply per-pixel u_spatial = L^{-T} w_spatial (sampling -> existing u)."""
             if mass_chol is None:
                 return u
-            # Stack the block-eligible spatial params into a (n_pix, n_block) matrix.
-            # Each block_slices[k]: indices [start_k : start_k + n_pix]
-            cols = [jax.lax.dynamic_slice(u, (block_slices[k],), (n_pix,))
-                    for k in range(n_block)]
-            w_pix = jnp.stack(cols, axis=1)  # (n_pix, n_block)
-            # u_pix = L^{-T} w_pix  per pixel; vmap over pixels
+            # Gather the block-eligible spatial entries into (n_pix, n_block).
+            w_pix = u[pixel_block_indices_j]
+            # u_pix = L^{-T} w_pix  per pixel; vmap over pixels.
             u_pix = jax.vmap(
                 lambda L, w: jax.scipy.linalg.solve_triangular(
                     L, w, lower=True, trans="T"))(mass_chol, w_pix)
-            for k in range(n_block):
-                u = jax.lax.dynamic_update_slice(
-                    u, u_pix[:, k], (block_slices[k],))
-            return u
+            return u.at[pixel_block_indices_j].set(u_pix)
 
         def apply_inverse_mass_transform(u):
             """Apply per-pixel w_spatial = L^T u_spatial (existing u -> sampling)."""
             if mass_chol is None:
                 return u
-            cols = [jax.lax.dynamic_slice(u, (block_slices[k],), (n_pix,))
-                    for k in range(n_block)]
-            u_pix = jnp.stack(cols, axis=1)
+            u_pix = u[pixel_block_indices_j]
             w_pix = jax.vmap(lambda L, x: L.T @ x)(mass_chol, u_pix)
-            for k in range(n_block):
-                u = jax.lax.dynamic_update_slice(
-                    u, w_pix[:, k], (block_slices[k],))
-            return u
+            return u.at[pixel_block_indices_j].set(w_pix)
 
         def apply_inverse_whitening(u):
             """Map existing-u -> whitened-z for the configured params."""
