@@ -383,6 +383,12 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
         if gmin_nz > 0:
             print(f"    condition ~ratio: {gmax/gmin_nz:.1e}  "
                   f"(large values -> poorly scaled)")
+            print("      NOTE: gradient ratio is a PRE-preconditioning proxy; "
+                  "near a mode it is\n"
+                  "      dominated by noise in flat directions. For the "
+                  "geometry NUTS actually\n"
+                  "      sees, use assess_inverse_mass_matrix(...) on your "
+                  "estimated IMM.")
     print()
 
     print("  Per-parameter group:")

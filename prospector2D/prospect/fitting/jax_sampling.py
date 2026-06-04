@@ -41,7 +41,8 @@ def _resolve_estimation_dtype(estimation_dtype):
 __all__ = ["run_jax_nuts", "run_jax_optimize",
            "estimate_diag_inverse_mass_matrix",
            "estimate_block_diag_inverse_mass_matrix",
-           "estimate_gn_block_diag_imm"]
+           "estimate_gn_block_diag_imm",
+           "assess_inverse_mass_matrix"]
 
 
 def _tqdm_progress_bar_scan(num_samples):
@@ -341,6 +342,192 @@ def estimate_diag_inverse_mass_matrix(observations, model, sps,
         "n_negatives": n_neg,
     }
     return np.asarray(inverse_mass), info
+
+
+def assess_inverse_mass_matrix(observations, model, sps,
+                               inverse_mass_matrix,
+                               u_map=None,
+                               spatial_priors=None,
+                               whiten_gmrf=None,
+                               mass_chol=None,
+                               n_power_iter=24,
+                               n_diag_samples=64,
+                               rng_seed=0,
+                               estimation_dtype="float32",
+                               verbose=True):
+    """Curvature-based quality check for a diagonal inverse mass matrix.
+
+    The "condition ~ratio" printed by :func:`diagnose_posterior` is computed
+    from raw gradients at a near-mode, where flat directions carry only
+    numerical noise — it is a *pre-preconditioning* red flag, not the geometry
+    NUTS sees. This function measures the geometry **after** your
+    ``inverse_mass_matrix`` is applied, in the same unconstrained (and
+    optionally whitened / ``mass_chol``-transformed) coordinates the IMM was
+    estimated in.
+
+    With mass matrix ``M = diag(1/imm)``, HMC effectively works in the metric
+
+        ``A = M^{-1/2} H M^{-1/2} = sqrt(imm) ⊙ H ⊙ sqrt(imm)``
+
+    where ``H`` is the Hessian of the negative log posterior at ``u_map``. A
+    perfect diagonal preconditioner gives ``diag(A) = 1``; the *remaining*
+    condition number of ``A`` is what sets NUTS trajectory length and whether
+    it saturates ``max_tree_depth``. Both quantities are estimated with the
+    forward model's exact Hessian-vector product (no finite differences):
+    ``diag(A)`` by Hutchinson, ``lambda_max``/``lambda_min`` by power
+    iteration (the latter via a shifted operator).
+
+    Interpretation:
+
+    - ``diag(A)`` mean ≈ 1 and tight spread, **and** ``cond(A)`` small (≲ ~30):
+      the IMM is good; NUTS should mix.
+    - ``diag(A)`` mean ≈ 1 but ``cond(A) >> 1``: the leftover ill-conditioning
+      is **off-diagonal** (intra-pixel mass–dust–age correlation). A better
+      *diagonal* cannot fix this — add ``mass_chol`` (per-pixel block, via
+      :func:`estimate_gn_block_diag_imm`) and/or more ``whiten_gmrf``.
+    - ``diag(A)`` far from 1 / wide spread: the diagonal estimate itself is
+      off — increase ``n_samples`` in the estimator, or re-estimate at a
+      better-converged ``u_map``.
+
+    Parameters
+    ----------
+    observations, model, sps, spatial_priors, whiten_gmrf, mass_chol :
+        Must match what you pass to :func:`run_jax_nuts` (the IMM lives in
+        those coordinates). ``mass_chol`` defaults to None to match a
+        diagonal-only setup.
+    inverse_mass_matrix : ndarray of shape ``(ndim,)``
+        The diagonal IMM to assess (e.g. from
+        :func:`estimate_diag_inverse_mass_matrix`).
+    u_map : ndarray, optional
+        Point to evaluate curvature at (unconstrained space). Use the same
+        ``u_map`` you estimated the IMM at. Defaults to ``model.theta``.
+    n_power_iter : int, optional
+        Power-iteration steps for each extreme eigenvalue. Default 24.
+    n_diag_samples : int, optional
+        Hutchinson samples for ``diag(A)``. Default 64.
+    estimation_dtype : {"float32", "float64", None}, optional
+        Precision of the HVPs. Default ``"float32"`` (low memory; plenty for
+        a diagnostic).
+
+    Returns
+    -------
+    info : dict
+        ``diag_A_mean``, ``diag_A_std``, ``diag_A``, ``lambda_max``,
+        ``lambda_min``, ``cond``, ``implied_max_tree_depth``.
+    """
+    if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
+        spatial_priors = SpatialPriorSet(spatial_priors)
+
+    est_dtype = _resolve_estimation_dtype(estimation_dtype)
+
+    with use_float_dtype(est_dtype):
+        log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
+            observations, sps, spatial_priors=spatial_priors,
+            whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
+        )
+
+        if u_map is None:
+            u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
+        else:
+            u_map = jnp.asarray(u_map, dtype=_float_dtype())
+
+        s = jnp.sqrt(jnp.asarray(inverse_mass_matrix, dtype=_float_dtype()))
+        neg_grad = jax.grad(lambda u: -log_posterior_fn(u))
+
+        @jax.jit
+        def amul(v):
+            # A v = sqrt(imm) ⊙ H (sqrt(imm) ⊙ v), H = Hessian of -log post.
+            sv = s * v
+            hsv = jax.jvp(neg_grad, (u_map,), (sv,))[1]
+            return s * hsv
+
+        if verbose:
+            print(f"Assessing IMM via preconditioned curvature "
+                  f"(ndim={u_map.shape[0]}, dtype={u_map.dtype})...")
+
+        _ = amul(jnp.ones_like(u_map)).block_until_ready()
+
+        # diag(A) via Hutchinson: E[v ⊙ Av] = diag(A).
+        rng = jax.random.PRNGKey(rng_seed)
+        keys = jax.random.split(rng, n_diag_samples)
+        diag_acc = jnp.zeros_like(u_map)
+        for i in range(n_diag_samples):
+            v = 2.0 * jax.random.bernoulli(
+                keys[i], 0.5, shape=u_map.shape).astype(u_map.dtype) - 1.0
+            diag_acc = diag_acc + v * amul(v)
+        diag_A = diag_acc / n_diag_samples
+        diag_A.block_until_ready()
+
+        # lambda_max(A) via power iteration.
+        key_v = jax.random.split(rng, 1)[0]
+        v = jax.random.normal(key_v, shape=u_map.shape, dtype=u_map.dtype)
+        v = v / jnp.linalg.norm(v)
+        lam_max = jnp.array(0.0, dtype=u_map.dtype)
+        for _ in range(n_power_iter):
+            w = amul(v)
+            lam_max = jnp.dot(v, w)
+            nrm = jnp.linalg.norm(w)
+            v = w / jnp.where(nrm > 0, nrm, 1.0)
+
+        # lambda_min(A) via power iteration on the shifted PSD operator
+        # B = shift*I - A  (top eigenvalue of B = shift - lambda_min(A)).
+        shift = 1.05 * lam_max
+        v = jax.random.normal(jax.random.split(key_v, 1)[0],
+                              shape=u_map.shape, dtype=u_map.dtype)
+        v = v / jnp.linalg.norm(v)
+        mu_max = jnp.array(0.0, dtype=u_map.dtype)
+        for _ in range(n_power_iter):
+            w = shift * v - amul(v)
+            mu_max = jnp.dot(v, w)
+            nrm = jnp.linalg.norm(w)
+            v = w / jnp.where(nrm > 0, nrm, 1.0)
+        lam_min = shift - mu_max
+
+    lam_max = float(lam_max)
+    lam_min = float(lam_min)
+    diag_A_np = np.asarray(diag_A)
+    diag_mean = float(np.mean(diag_A_np))
+    diag_std = float(np.std(diag_A_np))
+    cond = lam_max / lam_min if lam_min > 0 else np.inf
+    # NUTS trajectory ~ pi/2 * sqrt(cond) leapfrog steps; tree depth ~ log2.
+    implied_depth = (int(np.ceil(np.log2(max(1.0, 0.5 * np.pi * np.sqrt(cond)))))
+                     if np.isfinite(cond) else None)
+
+    if verbose:
+        print(f"  diag(A): mean={diag_mean:.3f} (target 1.0), "
+              f"std={diag_std:.3f}, "
+              f"range=[{float(diag_A_np.min()):.3f}, {float(diag_A_np.max()):.3f}]")
+        print(f"  lambda_max(A)={lam_max:.3e}, lambda_min(A)={lam_min:.3e}")
+        print(f"  effective condition cond(A)={cond:.3e}")
+        if implied_depth is not None:
+            print(f"  implied NUTS tree depth ~ {implied_depth} "
+                  f"(saturation likely if this exceeds max_tree_depth)")
+        # Actionable diagnosis
+        if not np.isfinite(cond) or lam_min <= 0:
+            print("  *** lambda_min <= 0: H is not PSD at u_map "
+                  "(not a mode, or float32 noise) — optimize further / "
+                  "increase n_power_iter. ***")
+        elif abs(diag_mean - 1.0) > 0.5 or diag_std > 0.75:
+            print("  -> diag(A) is far from 1: the diagonal estimate is off. "
+                  "Increase n_samples in the estimator or re-estimate at a "
+                  "better-converged u_map.")
+        elif cond > 30.0:
+            print("  -> diag(A)~1 but cond>>1: leftover ill-conditioning is "
+                  "OFF-DIAGONAL (intra-pixel correlation). A better diagonal "
+                  "won't help — add mass_chol (estimate_gn_block_diag_imm) "
+                  "and/or whiten_gmrf.")
+        else:
+            print("  -> IMM looks good: well-scaled and well-conditioned.")
+
+    return {
+        "diag_A_mean": diag_mean,
+        "diag_A_std": diag_std,
+        "diag_A": diag_A_np,
+        "lambda_max": lam_max,
+        "lambda_min": lam_min,
+        "cond": cond,
+        "implied_max_tree_depth": implied_depth,
+    }
 
 
 def estimate_block_diag_inverse_mass_matrix(observations, model, sps,
