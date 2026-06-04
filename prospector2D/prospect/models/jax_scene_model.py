@@ -36,7 +36,12 @@ def _luminosity_distance_mpc(z):
     # Comoving distance via numerical integration of 1/E(z)
     # d_c = (c/H0) * integral_0^z dz' / sqrt(Om0*(1+z')^3 + (1-Om0))
     n_steps = 100
-    z_grid = jnp.linspace(0.0, z, n_steps)
+    # Force the working dtype: jnp.linspace always returns the default float
+    # (float64 under jax_enable_x64) regardless of `z`'s dtype, which would
+    # make d_L a strong float64 scalar and promote the whole spectrum array to
+    # float64 downstream (doubling memory). _float_dtype() keeps it float32
+    # when sampling/estimating in single precision.
+    z_grid = jnp.linspace(0.0, z, n_steps, dtype=_float_dtype())
     dz = z / (n_steps - 1)
 
     def e_inv(zp):
@@ -101,8 +106,9 @@ def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
         Integration weights: T * dw / lambda. Caller should normalize by
         the sum to get a true filter average.
     """
-    trans = jnp.interp(obs_wave, jnp.array(filt_wavelength),
-                       jnp.array(filt_transmission),
+    trans = jnp.interp(obs_wave,
+                       jnp.array(filt_wavelength, dtype=_float_dtype()),
+                       jnp.array(filt_transmission, dtype=_float_dtype()),
                        left=0.0, right=0.0)
     dw = jnp.zeros_like(obs_wave)
     dx = jnp.diff(obs_wave)
@@ -188,7 +194,7 @@ def _compute_filter_fluxes(theta, sps, shared_param_names,
     # to observed-frame maggies:
     #   maggies_obs = spec * mass * (1+z) / (d_L/10pc)^2
     # The (1+z) is the L_nu -> F_nu redshift factor.
-    zred_val = params.get("zred", jnp.array([0.0]))
+    zred_val = params.get("zred", jnp.array([0.0], dtype=_float_dtype()))
     zred = jnp.where(zred_val.size > 0, zred_val[0], 0.0)
 
     lumdist = _luminosity_distance_mpc(zred)
@@ -398,7 +404,7 @@ class JaxSceneModel(ProspectorParams):
         # Use a reference wavelength grid for filter weight computation
         zred_init = float(np.atleast_1d(
             self.config_dict.get("zred", {}).get("init", 0.0))[0])
-        ref_wave = jnp.array(sps.wavelengths) * (1 + zred_init)
+        ref_wave = jnp.array(sps.wavelengths, dtype=_float_dtype()) * (1 + zred_init)
 
         obs_data_list = []
         combined_cols = []
@@ -417,8 +423,11 @@ class JaxSceneModel(ProspectorParams):
             })
             combined_cols.append(norm_weights)
 
-        # (n_wave, n_filters) — one matmul replaces N per-filter projections
-        self._combined_filter_matrix = jnp.stack(combined_cols, axis=1)
+        # (n_wave, n_filters) — one matmul replaces N per-filter projections.
+        # Cast to the working dtype so the projection matmul keeps the big
+        # (n_pix, n_wave) spectrum array in float32 (no float64 promotion).
+        self._combined_filter_matrix = jnp.stack(combined_cols, axis=1).astype(
+            _float_dtype())
         self._obs_data_cache = obs_data_list
         self._sps_ref = sps
 
