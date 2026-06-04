@@ -12,9 +12,7 @@ design decisions.
 
    pixel_grid
    image_observation
-   scene_model
    jax_scene_model
-   speculator_basis
    jax_speculator_basis
    spatial_priors
    initialization

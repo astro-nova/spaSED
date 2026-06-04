@@ -18,13 +18,37 @@ via 2D DCT, used by the JAX sampler to remove spatial correlations from the
 posterior geometry.
 """
 
+import jax
 import jax.numpy as jnp
 from jax.scipy.fft import dct, idct
 
 
 __all__ = ["GMRFPrior", "RadialAGNPrior", "SpatialPriorSet",
            "gmrf_dct_eigenvalues", "gmrf_whiten_inverse",
-           "gmrf_whiten_forward"]
+           "gmrf_whiten_forward", "lambda_from_pixel_sigma"]
+
+
+def _float_dtype():
+    """Real floating dtype, honoring ``jax_enable_x64`` (see jax_scene_model)."""
+    return jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+
+
+def lambda_from_pixel_sigma(sigma):
+    """GMRF smoothing strength ``lambda`` for a target neighbour-difference scale.
+
+    The GMRF prior penalizes adjacent-pixel differences with precision
+    ``lambda``: ``ln p = -0.5 * lambda * sum (x_i - x_j)^2``. A single
+    neighbour difference therefore has characteristic scale
+    ``sigma ~ 1/sqrt(lambda)`` *in the parameter's own units*. Invert that
+    to pick ``lambda`` from the pixel-to-pixel smoothness you want:
+
+    .. math:: \\lambda = 1 / \\sigma^2
+
+    For ``logmass`` (units of dex), a smooth map with ~0.1 dex steps between
+    neighbours wants ``sigma = 0.1`` → ``lambda = 100``. This is why useful
+    values are often in the tens-to-hundreds, **not** ~1.
+    """
+    return 1.0 / float(sigma) ** 2
 
 
 def gmrf_dct_eigenvalues(n_y, n_x):
@@ -44,7 +68,7 @@ def gmrf_dct_eigenvalues(n_y, n_x):
     kx = jnp.arange(n_x)
     mu_y = 4.0 * jnp.sin(jnp.pi * ky / (2.0 * n_y))**2
     mu_x = 4.0 * jnp.sin(jnp.pi * kx / (2.0 * n_x))**2
-    return (mu_y[:, None] + mu_x[None, :]).astype(jnp.float32)
+    return (mu_y[:, None] + mu_x[None, :]).astype(_float_dtype())
 
 
 def _dct2_spatial(x3d):
@@ -94,7 +118,7 @@ def gmrf_whiten_inverse(z, lam, n_y, n_x, n_per_pixel=1, mu=None,
     """
     if mu is None:
         mu = gmrf_dct_eigenvalues(n_y, n_x)
-    z3d = z.reshape(n_y, n_x, n_per_pixel).astype(jnp.float32)
+    z3d = z.reshape(n_y, n_x, n_per_pixel).astype(_float_dtype())
     z_dct = _dct2_spatial(z3d)
     inv_sqrt = jnp.where(mu > 0.0,
                          1.0 / jnp.sqrt(lam * mu + 1e-30),
@@ -112,7 +136,7 @@ def gmrf_whiten_forward(x, lam, n_y, n_x, n_per_pixel=1, mu=None,
     """
     if mu is None:
         mu = gmrf_dct_eigenvalues(n_y, n_x)
-    x3d = x.reshape(n_y, n_x, n_per_pixel).astype(jnp.float32)
+    x3d = x.reshape(n_y, n_x, n_per_pixel).astype(_float_dtype())
     x_dct = _dct2_spatial(x3d)
     sqrt_factor = jnp.where(mu > 0.0,
                             jnp.sqrt(lam * mu),
@@ -139,7 +163,18 @@ class GMRFPrior:
     smoothing : dict
         Mapping from spatial parameter name to smoothing strength (lambda).
         Parameters not listed here receive no spatial smoothing.
-        Example: ``{"mass": 1.0, "logzsol": 2.0, "logsfr_ratios": 0.5}``
+
+        ``lambda`` is a *precision* on neighbour differences: a single
+        adjacent-pixel difference has characteristic scale
+        ``1/sqrt(lambda)`` in the parameter's own units. Choose it from the
+        pixel-to-pixel smoothness you want (see
+        :func:`lambda_from_pixel_sigma`). For parameters measured in dex
+        (``logmass``, ``logzsol``, ``logsfr_ratios``) a smooth map with
+        ~0.05-0.1 dex steps wants ``lambda ~ 100-400`` — values of order 1
+        impose essentially no smoothing.
+
+        Example: ``{"logmass": 100.0, "logzsol": 200.0,
+        "logsfr_ratios": 50.0}``
     """
 
     def __init__(self, smoothing):
@@ -279,8 +314,8 @@ class SpatialPriorSet:
 
     Examples
     --------
-    >>> gmrf = GMRFPrior(smoothing={"mass": 1.0, "logzsol": 2.0,
-    ...                              "logsfr_ratios": 0.5})
+    >>> gmrf = GMRFPrior(smoothing={"logmass": 100.0, "logzsol": 200.0,
+    ...                              "logsfr_ratios": 50.0})
     >>> agn = RadialAGNPrior(r_scale=2.0)
     >>> spatial_priors = SpatialPriorSet([gmrf, agn])
     """

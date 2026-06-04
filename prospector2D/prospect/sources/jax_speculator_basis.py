@@ -12,6 +12,11 @@ from astropy.cosmology import WMAP9 as cosmo
 __all__ = ["JaxSpeculatorBasis"]
 
 
+def _float_dtype():
+    """Real floating dtype, honoring ``jax_enable_x64`` (see jax_scene_model)."""
+    return jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+
+
 # Default parameter mapping for the Prospector-alpha model.
 # Each entry: (prospector_param_name, theta_index_or_slice, transform_func)
 # The transform converts from standard prospector conventions to speculator's
@@ -206,10 +211,10 @@ class JaxSpeculatorBasis:
         -------
         theta : jnp.ndarray of shape ``(n_params,)``
         """
-        theta = jnp.zeros(self._n_params)
+        theta = jnp.zeros(self._n_params, dtype=_float_dtype())
         for name, idx, transform in self._param_map:
             val = self.params.get(name, 0.0)
-            val = jnp.array(val, dtype=jnp.float32)
+            val = jnp.array(val, dtype=_float_dtype())
             # For scalar indices, squeeze to scalar; for slices, ensure at least 1d
             if isinstance(idx, slice):
                 val = jnp.atleast_1d(val)
@@ -243,9 +248,9 @@ class JaxSpeculatorBasis:
         if n_pix == 1:
             return self._build_theta()[None, :]
 
-        theta_batch = jnp.zeros((n_pix, self._n_params))
+        theta_batch = jnp.zeros((n_pix, self._n_params), dtype=_float_dtype())
         for name, idx, transform in self._param_map:
-            val = jnp.array(self.params.get(name, 0.0), dtype=jnp.float32)
+            val = jnp.array(self.params.get(name, 0.0), dtype=_float_dtype())
             if transform is not None:
                 val = transform(val)
 

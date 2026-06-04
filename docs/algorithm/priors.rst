@@ -6,7 +6,7 @@ Prospector 2D uses two *kinds* of priors:
 1. **Per-element priors** — the familiar ``Uniform``, ``Normal``,
    ``TopHat``, etc. attached to each parameter. In the 2-D setting,
    these are expanded element-wise over every pixel's slot by
-   :py:meth:`~prospect.models.scene_model.SceneModel._expand_prior` and
+   :py:meth:`~prospect.models.jax_scene_model.JaxSceneModel._expand_prior` and
    evaluated by the standard Prospector machinery
    (:py:meth:`~prospect.models.parameters.ProspectorParams.prior_product`).
 
@@ -23,10 +23,8 @@ Spatial priors are implemented in JAX (so they add a differentiable
 term to the log-posterior) and plug into
 :py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`
 through a
-:py:class:`~prospect.models.spatial_priors.SpatialPriorSet`. The
-NumPy back-end does not apply spatial priors — emcee/dynesty either
-don't need the regularisation (small grids) or can approximate it via
-independent per-pixel priors.
+:py:class:`~prospect.models.spatial_priors.SpatialPriorSet`. (The 2-D
+model is JAX-only; the old numpy/emcee back-end has been removed.)
 
 Per-Element Priors
 ------------------
@@ -83,26 +81,43 @@ Pan-STARRS-style fit:
 .. code-block:: python
 
    GMRFPrior(smoothing={
-       "logmass":        1.0,   # moderate smoothing
-       "logzsol":        2.0,   # stronger: metallicity varies slowly
-       "logsfr_ratios":  0.5,   # light: SFH can change across features
+       "logmass":        100.0,  # ~0.1 dex neighbour steps
+       "logzsol":        400.0,  # ~0.05 dex: metallicity varies slowly
+       "logsfr_ratios":   50.0,  # ~0.14 dex: SFH can change across features
        # dust2: no smoothing — ISM is genuinely patchy
    })
 
-**How to choose λ.** :math:`\lambda` is an *inverse squared variance
-between neighbours*. If neighbouring pixels are expected to differ by
-:math:`\sigma_{\text{neigh}}` in the parameter of interest, then
+**How to choose λ.** :math:`\lambda` is a *precision* (inverse squared
+variance) on neighbour differences. A single adjacent-pixel difference
+therefore has characteristic scale
 
 .. math::
 
-   \lambda \;\sim\; 1 / \sigma_{\text{neigh}}^2 .
+   \sigma_{\text{neigh}} \;\sim\; 1 / \sqrt{\lambda}
+   \qquad\Longleftrightarrow\qquad
+   \lambda \;\sim\; 1 / \sigma_{\text{neigh}}^2 ,
 
-For ``logmass``, :math:`\sigma_{\text{neigh}} \sim 0.5` dex is
-reasonable in the outskirts of a galaxy, giving
-:math:`\lambda \sim 4`. Lower values allow more high-frequency
-structure; much higher values will iron out real gradients. It is
-worth sanity-checking the recovered maps against a range of
-:math:`\lambda` values; mild Bayesian insensitivity is expected.
+**in the parameter's own units**. Choose :math:`\lambda` from the
+pixel-to-pixel smoothness you actually want. For dex-valued parameters
+(``logmass``, ``logzsol``, ``logsfr_ratios``) a *smooth* map means
+neighbour steps of only ~0.05–0.1 dex, i.e.
+:math:`\lambda \sim 100\text{–}400`.
+
+.. warning::
+
+   :math:`\lambda \sim 1` corresponds to ~1 dex neighbour steps — i.e.
+   **essentially no smoothing**. This is why visibly smooth maps need
+   :math:`\lambda` of order 100, not order 1. An earlier version of this
+   page suggested :math:`\lambda \sim 4` from
+   :math:`\sigma_{\text{neigh}} \sim 0.5` dex; that allows half-dex jumps
+   between adjacent pixels and is *not* smooth.
+
+Use :py:func:`~prospect.models.spatial_priors.lambda_from_pixel_sigma`
+to convert a target :math:`\sigma_{\text{neigh}}` to :math:`\lambda`.
+Lower values allow more high-frequency structure; much higher values
+will iron out real gradients. When you also turn on whitening, the
+``whiten_gmrf`` strength for a parameter **must equal** its
+``GMRFPrior`` smoothing.
 
 **Why first-order GMRF and not a Gaussian Process?** A full GP prior
 has a dense covariance matrix, :math:`\mathcal{O}(n_{\text{pix}}^3)`
@@ -155,7 +170,7 @@ Multiple spatial priors are summed by
 
 .. code-block:: python
 
-   gmrf = GMRFPrior(smoothing={"logmass": 1.0, "logzsol": 2.0})
+   gmrf = GMRFPrior(smoothing={"logmass": 100.0, "logzsol": 400.0})
    agn  = RadialAGNPrior(r_scale=2.0)
    spatial_priors = SpatialPriorSet([gmrf, agn])
 

@@ -9,10 +9,12 @@ specifications.
 from .parameters import ProspectorParams
 from .sedmodel import SpecModel, HyperSpecModel, AGNSpecModel, AGNPolySpecModel
 from .pixel_grid import PixelGrid
-from .scene_model import SceneModel
 from .initialization import (initialize_logmass_from_image, fit_sersic_2d,
                              DEFAULT_ML_RATIOS)
 
+# The 2D scene model is JAX-only (the numpy/emcee backend was removed). The
+# import is guarded so the rest of the models package still imports when JAX
+# is unavailable.
 try:
     from .jax_scene_model import JaxSceneModel
 except ImportError:
@@ -25,7 +27,6 @@ __all__ = ["ProspectorParams",
            "AGNSpecModel",
            "AGNPolySpecModel",
            "PixelGrid",
-           "SceneModel",
            "JaxSceneModel",
            "initialize_logmass_from_image",
            "fit_sersic_2d",

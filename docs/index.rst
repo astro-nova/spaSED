@@ -63,9 +63,7 @@ Two back-ends are provided:
    modules/index
    modules/pixel_grid
    modules/image_observation
-   modules/scene_model
    modules/jax_scene_model
-   modules/speculator_basis
    modules/jax_speculator_basis
    modules/spatial_priors
    modules/initialization

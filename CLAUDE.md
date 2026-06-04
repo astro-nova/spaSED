@@ -8,10 +8,21 @@ Extends the [Prospector](https://github.com/bd-j/prospector) framework to 2D. In
 
 ## Architecture
 
-Built as a layer on top of existing Prospector. The fitting loop, likelihood, samplers, and prior system are unchanged. Two parallel backends:
+Built as a layer on top of existing Prospector, reusing its prior system, parameter handling (`ProspectorParams`), noise model, and the 1D `SpecModel`. The 2D forward model and fitting are **JAX-only**:
 
-- **Numpy** (`SceneModel` + `SpeculatorBasis`): for emcee/dynesty, small grids
-- **JAX** (`JaxSceneModel` + `JaxSpeculatorBasis`): for BlackJAX NUTS, large grids with autodiff
+- **JAX** (`JaxSceneModel` + `JaxSpeculatorBasis`): forward model is `jit`/`grad` compatible; sampling is BlackJAX NUTS via `run_jax_nuts`.
+
+The old numpy 2D backend (`SceneModel` + numpy `SpeculatorBasis`, for emcee/dynesty) was **removed** — it duplicated the forward model, only worked on small grids, and was never used in practice. emcee/dynesty remain available for upstream 1D Prospector models, just not for the 2D scene model.
+
+### Precision (important for NUTS)
+
+The JAX path runs in **float32 by default** (fast on GPU). float32 starves the NUTS leapfrog and U-turn checks of precision: trajectories saturate `max_tree_depth` (the "never U-turns" symptom) and chains crawl instead of mixing. For real fits, enable double precision at the top of your script **before importing the model**:
+
+```python
+import jax; jax.config.update("jax_enable_x64", True)
+```
+
+All dtype-sensitive arrays go through `_float_dtype()` (in `jax_scene_model.py`, `jax_speculator_basis.py`, `spatial_priors.py`, `jax_sampling.py`), which returns float64 when x64 is enabled and float32 otherwise. `run_jax_nuts` reports tree-depth saturation; if it's high, enable x64 and add whitening + `mass_chol`.
 
 ### Forward Model Pipeline (per likelihood call)
 
@@ -24,13 +35,14 @@ Built as a layer on top of existing Prospector. The fitting loop, likelihood, sa
 
 ### Key Modules
 
+The package root is `prospector2D/prospect/` (note the doubled name).
+
 ```
-prospect/
+prospector2D/prospect/
   models/
-    scene_model.py          # SceneModel (numpy forward model, inherits ProspectorParams)
-    jax_scene_model.py      # JaxSceneModel (JAX forward model, jit/grad compatible)
+    jax_scene_model.py      # JaxSceneModel (JAX forward model, jit/grad; build_log_posterior_fn)
     pixel_grid.py           # PixelGrid (model spatial grid definition)
-    spatial_priors.py       # GMRFPrior, RadialAGNPrior, SpatialPriorSet (JAX)
+    spatial_priors.py       # GMRFPrior, RadialAGNPrior, SpatialPriorSet, whitening helpers (JAX)
     initialization.py       # Sersic fitting and logmass initialization from images
     parameters.py           # ProspectorParams base class (theta <-> params, priors)
     sedmodel.py             # SpecModel (original 1D model)
@@ -39,22 +51,22 @@ prospect/
     image_observation.py    # ImageObservation (2D image data, one per filter)
     observation.py          # Base Observation, Photometry, Spectrum, Lines (1D)
   sources/
-    speculator_basis.py     # SpeculatorBasis (neural SED emulator, numpy)
     jax_speculator_basis.py # JaxSpeculatorBasis (neural SED emulator, JAX)
-    galaxy_basis.py         # FSPS-based sources (original)
+    galaxy_basis.py         # FSPS-based sources (original 1D)
   likelihood/
     likelihood.py           # compute_lnlike, compute_chi (thin wrappers on noise model)
     noise_model.py          # NoiseModel, NoiseModelCov, NoiseModelKDE
   fitting/
-    fitting.py              # lnprobfn, fit_model (dispatches to emcee/dynesty/NUTS)
-    jax_sampling.py         # run_jax_nuts (BlackJAX NUTS with window adaptation)
+    fitting.py              # lnprobfn, fit_model (dispatch; jax_hmc -> run_jax_nuts)
+    jax_sampling.py         # run_jax_nuts, MAP optimize, IMM estimators (diag/block/GN)
+    jax_chees.py            # ChEES adaptive HMC (alternative to NUTS window adaptation)
 ```
 
 ### Parameter System
 
-Parameters split into **shared** (global, e.g., redshift) and **spatial** (per-pixel, e.g., logmass, dust). `SceneModel.__init__` expands spatial params to `n_pix * N` and replicates priors. The theta vector is: `[shared_params..., spatial_params...]`.
+Parameters split into **shared** (global, e.g., redshift) and **spatial** (per-pixel, e.g., logmass, dust). `JaxSceneModel.__init__` expands spatial params to `n_pix * N` and replicates priors. The theta vector is: `[shared_params..., spatial_params...]`.
 
-**`logmass` vs `mass`**: Both backends accept `logmass` (log10 Msun) as a spatial parameter. When present, the forward model uses it directly — the JAX backend avoids the exp→log round-trip (`logmass * ln10` instead of `log(10**logmass)`), producing exact gradients and equalizing parameter scales. Use `initialize_logmass_from_image()` to set spatially varying initial values from a reference-band Sersic fit.
+**`logmass` vs `mass`**: The model accepts `logmass` (log10 Msun) as a spatial parameter. When present, the forward model uses it directly (`logmass * ln10` instead of `log(10**logmass)`), producing exact gradients and equalizing parameter scales. Use `initialize_logmass_from_image()` to set spatially varying initial values from a reference-band Sersic fit.
 
 For a 10x10 grid, typical ndim ~900. JAX+NUTS is recommended for grids >= 10x10.
 
@@ -67,13 +79,23 @@ For a 10x10 grid, typical ndim ~900. JAX+NUTS is recommended for grids >= 10x10.
 
 Both transforms commute (act on perpendicular axes of the spatial-param array: spatial vs parameter) and may be combined. See `docs/algorithm/reparameterization.rst` for the algorithmic discussion.
 
+### GMRF smoothing strength (`lambda`)
+
+`GMRFPrior` penalizes neighbour differences with **precision** `lambda`: `ln p = -0.5 * lambda * Σ (x_i − x_j)²`. A single adjacent-pixel difference therefore has scale `≈ 1/sqrt(lambda)` *in the parameter's own units*. Pick `lambda` from the pixel-to-pixel smoothness you want, **not** from a "default ~1":
+
+- `lambda = 1 / σ_smooth²` where `σ_smooth` is the acceptable RMS step between neighbours.
+- For dex-valued params (`logmass`, `logzsol`, `logsfr_ratios`) wanting ~0.05–0.1 dex steps → `lambda ≈ 100–400`.
+- `lambda ≈ 1` means neighbours may differ by ~1 dex — essentially **no** smoothing. This is why values of ~100 are needed for visibly smooth maps; the old "~1" guidance was wrong.
+
+Use `spatial_priors.lambda_from_pixel_sigma(sigma)` to convert. When `whiten_gmrf` is used, its `lam` per parameter **must match** the `GMRFPrior` smoothing for that parameter.
+
 ## Conventions
 
 - **Mask convention in `ImageObservation`**: User passes `True` = bad pixel. Stored internally as inverted (`True` = good) for consistency with the rest of Prospector (noise model indexes with `obs.mask`).
 - **Flux units**: maggies throughout. `ImageObservation` accepts an optional `zeropoint` to convert from counts.
 - **PSF**: Provided on observation pixel scale (optionally supersampled). Rescaled to model grid internally by `ImageObservation.__init__`.
-- **Resampling**: Both backends use bilinear `resize` (not integer block-sum) with flux conservation via `n_in / n_out` scaling.
-- **Speculator input**: Parameters are transformed from Prospector conventions to speculator's native space (see `DEFAULT_PARAM_MAP` in `speculator_basis.py`).
+- **Resampling**: `jax.image.resize` (bilinear, not integer block-sum) with flux conservation via `n_in / n_out` scaling.
+- **Speculator input**: Parameters are transformed from Prospector conventions to speculator's native space (see `DEFAULT_PARAM_MAP` in `jax_speculator_basis.py`).
 
 ## Testing
 
@@ -81,9 +103,9 @@ Both transforms commute (act on perpendicular axes of the spatial-param array: s
 cd prospector2D && python -m pytest tests/
 ```
 
-Tests don't require JAX. JAX-specific tests are in `tests/` but may be skipped if JAX is not installed.
+Many tests don't require JAX (they exercise upstream 1D Prospector). 2D/JAX-specific tests `pytest.importorskip` JAX/blackjax/speculator and are skipped if those are unavailable.
 
 ## Dependencies
 
-Core: numpy, scipy, sedpy, speculator (bundled), scikit-image
-JAX backend: jax, jaxlib, blackjax >= 1.0
+Core: numpy, scipy, sedpy, speculator (bundled), scikit-image (used by `ImageObservation` PSF rescaling and `initialization`)
+JAX backend (required for 2D fitting): jax, jaxlib, blackjax >= 1.0

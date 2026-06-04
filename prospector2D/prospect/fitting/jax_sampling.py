@@ -23,6 +23,16 @@ except ImportError:
 from ..models.spatial_priors import SpatialPriorSet
 
 
+def _float_dtype():
+    """Real floating dtype, honoring ``jax_enable_x64`` (see jax_scene_model).
+
+    NUTS leapfrog/U-turn precision follows the dtype of the initial position,
+    step size and mass matrix, so these must match the model dtype for an
+    ``jax_enable_x64`` opt-in to actually take effect.
+    """
+    return jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+
+
 __all__ = ["run_jax_nuts", "run_jax_optimize",
            "estimate_diag_inverse_mass_matrix",
            "estimate_block_diag_inverse_mass_matrix",
@@ -124,7 +134,7 @@ def run_jax_optimize(observations, model, sps,
         return -val, -grad
 
     # Initial position in unconstrained space
-    u0 = unconstrain_fn(jnp.array(model.theta, dtype=jnp.float32))
+    u0 = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
     u0_np = np.asarray(u0, dtype=np.float64)
 
     # Trigger compilation on init (separates compile time from optimize time)
@@ -139,7 +149,7 @@ def run_jax_optimize(observations, model, sps,
     history = []
 
     def scipy_objective(u_np):
-        u_j = jnp.asarray(u_np, dtype=jnp.float32)
+        u_j = jnp.asarray(u_np, dtype=_float_dtype())
         val, grad = neg_value_and_grad(u_j)
         return float(np.asarray(val, dtype=np.float64)), \
                np.asarray(grad, dtype=np.float64)
@@ -252,9 +262,9 @@ def estimate_diag_inverse_mass_matrix(observations, model, sps,
     )
 
     if u_map is None:
-        u_map = unconstrain_fn(jnp.array(model.theta, dtype=jnp.float32))
+        u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
     else:
-        u_map = jnp.asarray(u_map, dtype=jnp.float32)
+        u_map = jnp.asarray(u_map, dtype=_float_dtype())
 
     neg_grad = jax.grad(lambda u: -log_posterior_fn(u))
 
@@ -390,9 +400,9 @@ def estimate_block_diag_inverse_mass_matrix(observations, model, sps,
         [model.theta_index[n].start for n in block_param_names], dtype=np.int32)
 
     if u_map is None:
-        u_map = unconstrain_fn(jnp.array(model.theta, dtype=jnp.float32))
+        u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
     else:
-        u_map = jnp.asarray(u_map, dtype=jnp.float32)
+        u_map = jnp.asarray(u_map, dtype=_float_dtype())
 
     neg_grad = jax.grad(lambda u: -log_posterior_fn(u))
 
@@ -423,7 +433,7 @@ def estimate_block_diag_inverse_mass_matrix(observations, model, sps,
         return cols.T  # (n_pix, n_block)
 
     t_start = time.time()
-    block_acc = jnp.zeros((n_pix, n_block, n_block), dtype=jnp.float32)
+    block_acc = jnp.zeros((n_pix, n_block, n_block), dtype=_float_dtype())
     for i in range(n_samples):
         v = 2.0 * jax.random.bernoulli(keys[i], 0.5,
                                        shape=u_map.shape).astype(u_map.dtype) - 1.0
@@ -668,9 +678,9 @@ def estimate_gn_block_diag_imm(observations, model, sps,
     n_block = pixel_block_indices.shape[1]
 
     if u_map is None:
-        u_map = unconstrain_fn(jnp.array(model.theta, dtype=jnp.float32))
+        u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
     else:
-        u_map = jnp.asarray(u_map, dtype=jnp.float32)
+        u_map = jnp.asarray(u_map, dtype=_float_dtype())
     ndim = int(u_map.shape[0])
 
     # Pre-compute observation cache and noise weights.
@@ -683,7 +693,7 @@ def estimate_gn_block_diag_imm(observations, model, sps,
     for obs in observations:
         obs_unc_flat.append(np.asarray(obs.uncertainty).reshape(-1))
         obs_mask_flat.append(np.asarray(obs.mask).reshape(-1))
-    obs_unc_concat = jnp.array(np.concatenate(obs_unc_flat), dtype=jnp.float32)
+    obs_unc_concat = jnp.array(np.concatenate(obs_unc_flat), dtype=_float_dtype())
     obs_mask_concat = jnp.array(np.concatenate(obs_mask_flat), dtype=bool)
     sig_safe = jnp.where(obs_mask_concat, obs_unc_concat, 1.0)
 
@@ -721,7 +731,7 @@ def estimate_gn_block_diag_imm(observations, model, sps,
         # idx_batch: (batch_size, n_block)
         def one_pixel(idx_i):  # (n_block,)
             def jvp_for_one(idx_scalar):
-                e = jnp.zeros(ndim, dtype=jnp.float32).at[idx_scalar].set(1.0)
+                e = jnp.zeros(ndim, dtype=_float_dtype()).at[idx_scalar].set(1.0)
                 _, J = jax.jvp(predict_flat_u, (u,), (e,))
                 return J  # (n_obs_flat,)
             J_i = jax.vmap(jvp_for_one)(idx_i)  # (n_block, n_obs_flat)
@@ -938,7 +948,7 @@ def run_jax_nuts(observations, model, sps,
 
     # Initialize: map current physical parameters to unconstrained space
     initial_position = unconstrain_fn(
-        jnp.array(model.theta, dtype=jnp.float32))
+        jnp.array(model.theta, dtype=_float_dtype()))
 
     rng_key = jax.random.PRNGKey(rng_seed)
 
@@ -967,7 +977,7 @@ def run_jax_nuts(observations, model, sps,
             print(f"Using provided inverse mass matrix; "
                   f"running step-size-only adaptation ({num_warmup} steps)...")
 
-        imm_j = jnp.asarray(initial_inverse_mass_matrix, dtype=jnp.float32)
+        imm_j = jnp.asarray(initial_inverse_mass_matrix, dtype=_float_dtype())
 
         @jax.jit
         def warmup_step(state, key, step_size):
@@ -977,7 +987,7 @@ def run_jax_nuts(observations, model, sps,
 
         # Initialize NUTS state at initial_step_size
         init_sampler = blackjax.nuts(log_posterior_fn,
-                                     jnp.float32(initial_step_size), imm_j,
+                                     jnp.asarray(initial_step_size, dtype=_float_dtype()), imm_j,
                                      max_num_doublings=max_tree_depth)
         state = init_sampler.init(initial_position)
 
@@ -989,7 +999,7 @@ def run_jax_nuts(observations, model, sps,
 
         report_every = max(1, num_warmup // 20)
         for i in range(num_warmup):
-            step_size_j = jnp.float32(np.exp(log_step))
+            step_size_j = jnp.asarray(np.exp(log_step), dtype=_float_dtype())
             state, info = warmup_step(state, warmup_keys[i], step_size_j)
             accept = float(info.acceptance_rate)
             n_leap = int(info.num_integration_steps)
@@ -1006,7 +1016,7 @@ def run_jax_nuts(observations, model, sps,
                       f"accept={accept:.3f}, step={np.exp(log_step):.3e}, "
                       f"n_leap={n_leap}, div={is_div}")
 
-        adapted_step_size = jnp.float32(np.exp(log_step))
+        adapted_step_size = jnp.asarray(np.exp(log_step), dtype=_float_dtype())
         inverse_mass_matrix = imm_j
         last_state = state
 
@@ -1122,11 +1132,30 @@ def run_jax_nuts(observations, model, sps,
     divergences = np.asarray(divergences)
     acceptance_rates = np.asarray(acceptance_rates)
 
+    # Fraction of trajectories that hit the tree-depth ceiling. A NUTS
+    # trajectory terminates either at a U-turn or after 2^max_tree_depth - 1
+    # leapfrog steps. A high saturation fraction means chains "never U-turn":
+    # the sampler is crawling (step size too small for the geometry/precision)
+    # rather than mixing, and ESS/convergence will be poor no matter how long
+    # you run. Typical fixes, in order of impact: enable float64
+    # (jax.config.update("jax_enable_x64", True)), whiten GMRF params + use a
+    # block IMM (mass_chol), and start from a MAP. See docs/algorithm/sampling.
+    max_steps = 2 ** max_tree_depth - 1
+    frac_maxed = float(np.mean(num_steps >= max_steps))
+
     if verbose:
         mean_accept = float(np.mean(acceptance_rates))
         n_divergent = int(np.sum(divergences))
         print(f"  Mean acceptance rate: {mean_accept:.3f}")
         print(f"  Divergences: {n_divergent} / {num_samples}")
+        print(f"  Mean leapfrog steps/sample: {float(np.mean(num_steps)):.1f} "
+              f"(max {max_steps})")
+        print(f"  Tree-depth saturation: {100 * frac_maxed:.1f}% of samples "
+              f"hit max_tree_depth={max_tree_depth}")
+        if frac_maxed > 0.2:
+            print("  WARNING: >20% of trajectories never U-turned. The chain "
+                  "is crawling, not mixing. Try jax_enable_x64=True, GMRF "
+                  "whitening + mass_chol, and a MAP start (see docs).")
         print(f"  Wall time: {duration:.1f}s")
 
     # Map samples from unconstrained back to physical parameter space.
@@ -1148,6 +1177,7 @@ def run_jax_nuts(observations, model, sps,
         "acceptance_rate": acceptance_rates,
         "num_steps": num_steps,
         "divergences": divergences,
+        "tree_depth_saturation": frac_maxed,
     }
 
     return result, duration

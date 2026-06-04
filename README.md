@@ -25,7 +25,7 @@ For each likelihood evaluation:
    b. Convolve the resulting model image with the filter's PSF
    c. Rebin to the observation's pixel scale
 4. Compare to observed images via chi-squared likelihood
-5. Sample the posterior with dynesty or emcee
+5. Sample the posterior with BlackJAX NUTS (gradient-based, via JAX autodiff)
 ```
 
 This means a single fit naturally handles multi-resolution data (e.g., HST at 0.1"/pix alongside Spitzer at 0.6"/pix) without degrading any image.
@@ -40,19 +40,16 @@ Prospector 2D is built as a layer on top of the existing Prospector infrastructu
 |--------|-------|---------|
 | `prospect.models.pixel_grid` | `PixelGrid` | Defines the model spatial grid (size, pixel scale) |
 | `prospect.observation.image_observation` | `ImageObservation` | 2D image data container (one per filter) |
-| `prospect.models.scene_model` | `SceneModel` | Forward model: parameters -> model images (numpy) |
 | `prospect.models.jax_scene_model` | `JaxSceneModel` | Forward model: parameters -> model images (JAX, differentiable) |
 | `prospect.models.initialization` | `initialize_logmass_from_image`, `fit_sersic_2d` | Sersic-based mass initialization from a reference image |
-| `prospect.models.spatial_priors` | `GMRFPrior`, `RadialAGNPrior`, `SpatialPriorSet` | Spatial priors for regularization |
-| `prospect.sources.speculator_basis` | `SpeculatorBasis` | Neural emulator for fast SED evaluation (numpy) |
+| `prospect.models.spatial_priors` | `GMRFPrior`, `RadialAGNPrior`, `SpatialPriorSet`, `lambda_from_pixel_sigma` | Spatial priors + smoothing-strength helper |
 | `prospect.sources.jax_speculator_basis` | `JaxSpeculatorBasis` | Neural emulator for fast SED evaluation (JAX, differentiable) |
-| `prospect.fitting.jax_sampling` | `run_jax_nuts` | BlackJAX NUTS sampler for gradient-based posterior sampling |
-| `prospect.fitting.jax_pathfinder` | `run_pathfinder` | BlackJAX Pathfinder VI for warm-starting NUTS (init + mass matrix) |
+| `prospect.fitting.jax_sampling` | `run_jax_nuts`, `run_jax_optimize`, `estimate_*_inverse_mass_matrix` | NUTS sampler, MAP optimizer, mass-matrix estimators |
 | `prospect.fitting.jax_chees` | `run_jax_chees` | Multi-chain ChEES adaptive HMC (no treedepth, on-the-fly trajectory tuning) |
 
 ### Key Design Decisions
 
-- **SceneModel inherits ProspectorParams**, so it plugs directly into `lnprobfn`, dynesty, and emcee with zero modifications to the fitting code.
+- **JaxSceneModel inherits ProspectorParams**, so it reuses Prospector's parameter handling, prior system, and bookkeeping unchanged — only the forward model and sampler are new.
 
 - **2D arrays + 2D boolean masks** naturally flatten to 1D via numpy advanced indexing, so the existing `NoiseModel.lnlike` works without modification.
 
@@ -64,20 +61,37 @@ Prospector 2D is built as a layer on top of the existing Prospector infrastructu
 
 ## Quick Start
 
-### Numpy backend (emcee / dynesty)
+The 2D scene model is **JAX-only**. (The old numpy `SceneModel` + `SpeculatorBasis`
+emcee/dynesty backend was removed — it duplicated the forward model and was never
+used in practice. emcee/dynesty remain available for upstream 1D Prospector models.)
 
-Best for small grids (< 10x10 pixels) where the parameter count is manageable for ensemble or nested samplers.
+Gradient-based sampling (BlackJAX NUTS) differentiates through the full forward
+model, so it scales to the high-dimensional posteriors of large grids (ndim ~900
+for 10×10).
+
+> **Enable double precision for real fits.** Put this at the very top of your
+> script, before importing the model. float32 (the GPU-friendly default) makes
+> NUTS trajectories saturate `max_tree_depth` ("never U-turns") and chains crawl:
+>
+> ```python
+> import jax
+> jax.config.update("jax_enable_x64", True)
+> ```
 
 ```python
 import numpy as np
-from prospect.models import SceneModel, PixelGrid
+import jax
+jax.config.update("jax_enable_x64", True)   # do this first — see note above
+
+from prospect.models import JaxSceneModel, PixelGrid
 from prospect.models import priors
+from prospect.models.spatial_priors import GMRFPrior, RadialAGNPrior, SpatialPriorSet
 from prospect.observation import ImageObservation
-from prospect.sources import SpeculatorBasis
-from prospect.fitting import fit_model
+from prospect.sources import JaxSpeculatorBasis
+from prospect.fitting import run_jax_nuts
 
 # 1. Define model pixel grid
-grid = PixelGrid(n_x=20, n_y=20, pixel_scale=0.05)  # 0.05"/pix
+grid = PixelGrid(n_x=20, n_y=20, pixel_scale=0.05)
 
 # 2. Configure parameters
 shared_params = {
@@ -106,90 +120,10 @@ spatial_params = {
     },
 }
 
-# 3. Build the model
-model = SceneModel(shared_params, spatial_params, grid)
-
-# 4. Load observations (one ImageObservation per filter)
-obs_list = [
-    ImageObservation(
-        flux=hst_f160w_image,         # (ny, nx) array in counts
-        uncertainty=hst_f160w_unc,     # (ny, nx) array in counts
-        mask=hst_f160w_mask,           # (ny, nx) boolean
-        filter_name='wfc3_ir_f160w',
-        psf=hst_psf,                   # PSF on the observation pixel scale
-        pixel_scale=0.13,              # HST WFC3/IR pixel scale
-        model_pixel_scale=0.05,        # model grid pixel scale
-        zeropoint=25.0,                # AB magnitude zeropoint (converts counts -> maggies)
-    ),
-    ImageObservation(
-        flux=irac_ch1_image,           # (ny, nx) array in maggies (no zeropoint needed)
-        uncertainty=irac_ch1_unc,
-        mask=irac_ch1_mask,
-        filter_name='spitzer_irac_ch1',
-        psf=irac_psf,                  # PSF on the observation pixel scale
-        pixel_scale=0.6,
-        model_pixel_scale=0.05,
-    ),
-]
-[obs.rectify() for obs in obs_list]
-
-# 5. Initialize the spectral source (neural emulator)
-sps = SpeculatorBasis(
-    model_dir='path/to/speculator/trained_models/prospector_alpha'
-)
-
-# 6. Fit
-output = fit_model(obs_list, model, sps, optimize=True, emcee=True,
-                   nwalkers=256, niter=500)
-```
-
-### JAX backend (HMC / NUTS) with spatial priors
-
-Recommended for larger grids (>= 10x10) where gradient-based sampling is needed. Uses automatic differentiation through the full forward model for efficient exploration of high-dimensional parameter spaces.
-
-```python
-import numpy as np
-from prospect.models import JaxSceneModel, PixelGrid
-from prospect.models import priors
-from prospect.models.spatial_priors import GMRFPrior, RadialAGNPrior, SpatialPriorSet
-from prospect.observation import ImageObservation
-from prospect.sources import JaxSpeculatorBasis
-from prospect.fitting import run_jax_nuts
-
-# 1. Define model pixel grid
-grid = PixelGrid(n_x=20, n_y=20, pixel_scale=0.05)
-
-# 2. Configure parameters (same format as numpy backend)
-shared_params = {
-    'zred': {
-        'N': 1, 'isfree': True, 'init': 0.5,
-        'prior': priors.Uniform(mini=0.0, maxi=2.0),
-    },
-}
-
-spatial_params = {
-    'logmass': {
-        'N': 1, 'isfree': True, 'init': 8.0,
-        'prior': priors.Uniform(mini=5.0, maxi=12.0),
-    },
-    'logzsol': {
-        'N': 1, 'isfree': True, 'init': -0.5,
-        'prior': priors.Uniform(mini=-2.0, maxi=0.2),
-    },
-    'logsfr_ratios': {
-        'N': 6, 'isfree': True, 'init': 0.0,
-        'prior': priors.Normal(mean=0.0, sigma=0.3),
-    },
-    'dust2': {
-        'N': 1, 'isfree': True, 'init': 0.3,
-        'prior': priors.Uniform(mini=0.0, maxi=4.0),
-    },
-}
-
-# 3. Build the JAX model (drop-in replacement for SceneModel)
+# 3. Build the JAX model
 model = JaxSceneModel(shared_params, spatial_params, grid)
 
-# 4. Load observations (identical to numpy backend)
+# 4. Load observations (one ImageObservation per filter)
 obs_list = [
     ImageObservation(
         flux=hst_f160w_image,
@@ -221,10 +155,15 @@ sps = JaxSpeculatorBasis(
 # 6. Configure spatial priors
 #    - GMRF smoothing on mass, metallicity, SFH (not dust -- dust is patchy)
 #    - Radial AGN prior to confine AGN emission to the center (optional)
+#
+#    lambda is a *precision* on neighbour differences: a single adjacent-pixel
+#    step has scale ~1/sqrt(lambda) in the parameter's own units. For dex-valued
+#    params, smooth maps (~0.05-0.1 dex steps) need lambda ~ 100-400 -- NOT ~1.
+#    Use spatial_priors.lambda_from_pixel_sigma(sigma) to convert.
 gmrf = GMRFPrior(smoothing={
-    'logmass': 1.0,        # moderate smoothing
-    'logzsol': 2.0,        # stronger smoothing for metallicity
-    'logsfr_ratios': 0.5,  # light smoothing for SFH
+    'logmass': 100.0,        # ~0.1 dex steps between neighbours
+    'logzsol': 400.0,        # ~0.05 dex -- metallicity maps are smoother
+    'logsfr_ratios': 50.0,   # ~0.14 dex -- lighter smoothing for SFH
     # dust2 omitted: no spatial smoothing (dust is irregular)
 })
 agn_prior = RadialAGNPrior(r_scale=2.0)  # penalize AGN away from center
@@ -333,7 +272,7 @@ Prospector 2D uses [speculator](https://arxiv.org/abs/1911.11778) (Alsing et al.
 
 The emulated spectrum includes dust attenuation, nebular emission, and AGN emission. Pre-trained models are included in the `speculator/trained_models/` directory.
 
-The `SpeculatorBasis` class also supports **Photulator** -- a direct photometry emulator that predicts magnitudes without generating a full spectrum. This requires user-trained models for specific filter sets.
+The bundled `speculator` package also provides **Photulator** -- a direct photometry emulator that predicts magnitudes without generating a full spectrum. This requires user-trained models for specific filter sets and is not wired into the 2D forward model, which works from full emulated spectra.
 
 ## Multi-Resolution Image Handling
 
@@ -363,19 +302,19 @@ For a 10x10 grid with a typical parameter set:
 | `dust2` | spatial | 100 |
 | **Total** | | **~901** |
 
-This is a high-dimensional problem. For small grids (< 10x10), emcee and dynesty work well. For larger grids, the JAX backend with BlackJAX NUTS (see below) enables efficient gradient-based sampling via automatic differentiation.
+This is a high-dimensional problem, so the 2D scene model is fit exclusively with the JAX backend and BlackJAX NUTS (see below), which uses automatic differentiation through the full forward model to sample efficiently. (emcee/dynesty remain available for upstream 1D Prospector models, but not for the 2D scene model.)
 
 ## JAX Backend and Gradient-Based Sampling
 
-For grids larger than ~5x5, the number of free parameters (hundreds to thousands) makes ensemble and nested samplers inefficient. Prospector 2D provides a JAX backend that enables Hamiltonian Monte Carlo (HMC) sampling with automatic differentiation.
+The 2D scene model is JAX-only: the number of free parameters (hundreds to thousands) makes ensemble and nested samplers impractical, so it uses Hamiltonian Monte Carlo (HMC/NUTS) with automatic differentiation. Run in float64 (`jax.config.update("jax_enable_x64", True)`) — see the precision note in the Quick Start.
 
 ### JAX Speculator
 
-`JaxSpeculatorBasis` is a drop-in replacement for `SpeculatorBasis` that reimplements the speculator neural network forward pass in pure JAX. It loads the same pre-trained pickle files and produces identical output, but supports `jax.jit` and `jax.grad`. All three wavelength sub-models (UV 100--400 nm, optical 400--1100 nm, IR 1.1--30 um) are loaded and stitched.
+`JaxSpeculatorBasis` implements the speculator neural network forward pass in pure JAX, loading the same pre-trained pickle files but supporting `jax.jit` and `jax.grad`. All three wavelength sub-models (UV 100--400 nm, optical 400--1100 nm, IR 1.1--30 um) are loaded and stitched.
 
 ### JAX Scene Model
 
-`JaxSceneModel` mirrors `SceneModel` but uses JAX operations throughout: `jax.scipy.signal.fftconvolve` for PSF convolution, flux-conserving block-sum rebinning, and `jnp.dot` for filter projection. It provides `build_log_posterior_fn()` which returns a pure JAX function suitable for differentiation.
+`JaxSceneModel` uses JAX operations throughout: `jax.scipy.signal.fftconvolve` for PSF convolution, flux-conserving bilinear `jax.image.resize` for rebinning, and a single matmul for filter projection across all bands. It provides `build_log_posterior_fn()`, which returns a pure JAX log-posterior (in unconstrained space, with optional whitening/`mass_chol` reparameterizations) suitable for differentiation.
 
 ### Spatial Priors
 
@@ -386,99 +325,96 @@ Spatial priors regularize the high-dimensional parameter space by encoding physi
 | GMRF | `GMRFPrior` | Penalizes differences between adjacent pixels (4-connected). Configurable smoothing strength per parameter. |
 | Radial AGN | `RadialAGNPrior` | Penalizes AGN parameters away from the grid center. Optional. |
 
-**Recommended smoothing configuration:**
+**Recommended smoothing configuration.** `lambda` is a precision on neighbour
+differences; a single adjacent-pixel step has scale `~1/sqrt(lambda)` in the
+parameter's own units. The values below assume dex-valued parameters — use
+`spatial_priors.lambda_from_pixel_sigma(sigma)` to convert a target step size.
 
-| Parameter | Smoothing | Rationale |
-|-----------|-----------|-----------|
-| `logmass` (stellar mass) | Moderate | Smooth mass distributions, but allow structure |
-| `logzsol` (metallicity) | Moderate--strong | Metallicity gradients are generally smooth |
-| `logsfr_ratios` (SFH) | Moderate | Spatially coherent, but localized enhancements possible |
-| `dust2` (dust) | Weak or none | Dust is patchy and irregular |
-| `fagn`, `agn_tau` | Radial decay | AGN is a nuclear point source |
+| Parameter | `lambda` | ~neighbour step | Rationale |
+|-----------|----------|-----------------|-----------|
+| `logmass` (stellar mass) | ~100 | 0.1 dex | Smooth mass distributions, but allow structure |
+| `logzsol` (metallicity) | ~400 | 0.05 dex | Metallicity gradients are generally smooth |
+| `logsfr_ratios` (SFH) | ~50 | 0.14 dex | Spatially coherent, but localized enhancements possible |
+| `dust2` (dust) | 0 (none) | — | Dust is patchy and irregular |
+| `fagn`, `agn_tau` | radial decay | — | AGN is a nuclear point source (`RadialAGNPrior`) |
+
+> Note: `lambda ~ 1` (a previously circulated "default") corresponds to ~1 dex
+> neighbour steps — i.e. essentially no smoothing. Values of order 100 are what
+> produce visibly smooth maps.
 
 ### BlackJAX NUTS Sampling
 
-The No-U-Turn Sampler (NUTS) from BlackJAX efficiently explores the high-dimensional posterior using gradients computed via JAX autodiff. Window adaptation tunes the step size and diagonal mass matrix during warmup. See the [Quick Start (JAX backend)](#jax-backend-hmc--nuts-with-spatial-priors) for a complete worked example.
+The No-U-Turn Sampler (NUTS) from BlackJAX efficiently explores the high-dimensional posterior using gradients computed via JAX autodiff. Window adaptation tunes the step size and diagonal mass matrix during warmup. See the [Quick Start](#quick-start) for a complete worked example, and the recipe below for correlated posteriors.
 
-### Pathfinder warm-start (recommended for correlated posteriors)
+### Recommended recipe for correlated posteriors: MAP + block IMM + whitening
 
-When neighboring pixels are strongly correlated (typical with GMRF priors and/or PSF cross-talk), NUTS window adaptation with `is_mass_matrix_diagonal=False` can take many hours and still produce a poorly conditioned mass matrix — the chain hits `max_tree_depth` every step. Pathfinder ([Zhang+ 2021](https://arxiv.org/abs/2108.03782)) sidesteps this: it runs L-BFGS optimization and uses the inverse Hessian estimate at the best iteration as a Gaussian approximation of the posterior. The L-BFGS factorization picks up dominant correlation modes in tens of optimizer steps — far cheaper than empirical estimation from samples.
+When neighboring pixels are strongly correlated (typical with GMRF priors and/or PSF cross-talk), plain NUTS window adaptation with a diagonal mass matrix produces a poorly conditioned metric — the chain hits `max_tree_depth` every step and never mixes. The fix has three parts, all using functions that exist in `prospect.fitting.jax_sampling`:
 
-The recipe: run Pathfinder, then hand its mean and covariance to `run_jax_nuts` with `pathfinder_result=...`. Window adaptation is skipped; only step size is dual-averaged for `num_warmup` steps.
+1. **float64.** `jax.config.update("jax_enable_x64", True)` at the top of the script. This is the single biggest lever for chains that never U-turn (float32 leapfrog/U-turn roundoff forces tiny steps → max tree depth).
+2. **Start at the MAP** via `run_jax_optimize` (L-BFGS on exact JAX gradients).
+3. **Reparameterize**: `whiten_gmrf` decorrelates the GMRF-coupled spatial axes, and `mass_chol` (a per-pixel block-diagonal Cholesky, estimated at the MAP) absorbs intra-pixel degeneracies (mass↔age↔dust). The two act on perpendicular axes and combine.
 
 ```python
-from prospect.fitting import run_pathfinder, run_jax_nuts
+import jax
+jax.config.update("jax_enable_x64", True)   # before importing the model
 
-# Stage 1: Pathfinder VI (multi-path, picks the path with best ELBO)
-pf, t_pf = run_pathfinder(
-    obs_list, model, sps,
-    spatial_priors=spatial_priors,
-    num_paths=4,
-    num_samples_per_path=200,
-    pathfinder_maxiter=200,
-    maxcor=10,
-    maxls=20,
-)
-print(f"ELBO: {pf['elbos'][pf['best_path']]:.3e}")
-print(f"log p at Pathfinder mean: {pf['log_posterior_at_mean']:.3e}")
+from prospect.fitting import run_jax_optimize, run_jax_nuts
+from prospect.fitting.jax_sampling import estimate_gn_block_diag_imm
 
-# Optional sanity check: top eigenvalues of the covariance.
-# A few large eigenvalues + many small ones => low-rank correlation
-# structure => Pathfinder will work great.
-import numpy as np
-eigs = np.linalg.eigvalsh(pf['cov'])[::-1]
-print("Top 10 eigenvalues:", eigs[:10])
+# whiten_gmrf strengths MUST match the GMRFPrior smoothing you configured.
+whiten = {'logmass': 100.0, 'logzsol': 400.0, 'logsfr_ratios': 50.0}
 
-# Stage 2: NUTS production, no window adaptation.
-# `num_warmup=100` is plenty when only step size is being adapted.
+# Stage 1: MAP (good init + the point we linearize the metric around)
+map_result, _ = run_jax_optimize(obs_list, model, sps,
+                                  spatial_priors=spatial_priors)
+model.theta = map_result['theta_map']
+
+# Stage 2: deterministic Gauss-Newton per-pixel block IMM at the MAP.
+# (estimate_block_diag_inverse_mass_matrix is a stochastic Hutchinson
+#  alternative if you don't want the GN Jacobian cost.)
+mass_chol, inv_blocks, info = estimate_gn_block_diag_imm(
+    obs_list, model, sps, u_map=map_result['u_map'],
+    spatial_priors=spatial_priors)
+
+# Stage 3: NUTS with both reparameterizations. With mass_chol active the
+# sampler IMM defaults to identity + step-size-only adaptation.
 result, t_nuts = run_jax_nuts(
     obs_list, model, sps,
     spatial_priors=spatial_priors,
-    pathfinder_result=pf,
-    num_warmup=100,
+    whiten_gmrf=whiten,
+    mass_chol=mass_chol,
+    num_warmup=500,
     num_samples=2000,
     target_acceptance=0.80,
 )
-samples = result['samples']
-print(f"Pathfinder: {t_pf:.1f}s   NUTS: {t_nuts:.1f}s")
-print(f"Mean acceptance: {result['acceptance_rate'].mean():.3f}")
+print(f"Tree-depth saturation: {100 * result['tree_depth_saturation']:.1f}%")
 print(f"Divergences: {result['divergences'].sum()}")
+print(f"Mean acceptance: {result['acceptance_rate'].mean():.3f}")
 ```
 
-**When this helps most:**
+`run_jax_nuts` prints (and returns in `result['tree_depth_saturation']`) the fraction of samples that hit `max_tree_depth`. If it stays high (>~20%) after the above, the posterior still has an un-decorrelated near-degenerate direction — whiten/condition the offending parameter rather than running longer.
 
-- High pixel-to-pixel correlations (e.g., Pearson R ~ 0.8 from GMRF smoothing or PSF blending) — these create off-diagonal posterior structure that diagonal mass matrices ignore.
-- Symptoms of bad initial geometry: warmup hitting max tree depth, slow `dense_mass=True` adaptation, large gradient ratios, high reduced chi² at init.
+### ChEES adaptive HMC (alternative to NUTS)
 
-**When it does not help:**
-
-- The Pathfinder approximation is a single Gaussian (per path), so multimodal posteriors with widely separated modes won't be captured well by a single mean+covariance. Multi-path Pathfinder (`num_paths > 1`) handles mild multimodality but not strongly disjoint modes.
-- If `eigs[0] / eigs[-1]` (condition number of the covariance) is enormous, the posterior may have a near-degeneracy ridge that L-BFGS finds the same way every time. In that case, reparameterize before throwing more samplers at it.
-
-### ChEES adaptive HMC (use only if Pathfinder + NUTS still hits max tree depth)
-
-[ChEES-HMC](https://proceedings.mlr.press/v130/hoffman21a.html) adapts dynamic-HMC step size and trajectory length on the fly across a population of parallel chains, without NUTS's tree-doubling ceiling. **Pathfinder is the recommended first move** — ChEES does not learn correlation structure on its own and won't fix the same problem twice. The natural pairing is Pathfinder for the mass matrix + ChEES for trajectory length:
+[ChEES-HMC](https://proceedings.mlr.press/v130/hoffman21a.html) adapts dynamic-HMC step size and trajectory length across a population of parallel chains, without NUTS's tree-doubling ceiling — useful when even a well-conditioned NUTS still wants very long trajectories. It does **not** learn the mass matrix, so pass a precomputed one (`mass_chol` or `initial_inverse_mass_matrix`) and the same `whiten_gmrf`:
 
 ```python
-from prospect.fitting import run_pathfinder, run_jax_chees
-
-pf, _ = run_pathfinder(obs_list, model, sps, spatial_priors=spatial_priors)
+from prospect.fitting import run_jax_chees
 
 result, t = run_jax_chees(
     obs_list, model, sps,
     spatial_priors=spatial_priors,
-    pathfinder_result=pf,
+    whiten_gmrf=whiten,
+    mass_chol=mass_chol,
     num_chains=8,
     num_warmup=500,
     num_samples=1000,
     target_acceptance=0.65,
 )
 samples = result['samples']            # (num_chains, num_samples, ndim)
-print(f"Adapted step size: {result['step_size']:.3e}")
-print(f"Adapted trajectory length: {result['trajectory_length']:.3e}")
 ```
 
-ChEES holds `num_chains` states in parallel — memory cost scales linearly with chain count. Drop `num_chains` to 4 if you're memory-pressured; ChEES needs at least 4 chains to estimate its adaptation criterion.
+ChEES holds `num_chains` states in parallel — memory scales linearly with chain count. Drop to 4 if memory-pressured (ChEES needs >= 4 chains to estimate its criterion).
 
 ### Diagnostics
 
@@ -565,8 +501,12 @@ Output:
 #### Recommended workflow
 
 ```python
-from prospect.fitting import (run_jax_nuts, run_pathfinder,
+import jax
+jax.config.update("jax_enable_x64", True)   # before importing the model
+
+from prospect.fitting import (run_jax_nuts, run_jax_optimize,
                               profile_forward_model, diagnose_posterior)
+from prospect.fitting.jax_sampling import estimate_gn_block_diag_imm
 
 # Step 1: Check how long one forward model call takes
 timings = profile_forward_model(model, obs_list, sps)
@@ -574,40 +514,42 @@ timings = profile_forward_model(model, obs_list, sps)
 # Step 2: Check posterior health at the starting point
 info = diagnose_posterior(model, obs_list, sps, spatial_priors=spatial_priors)
 
-# Step 3: Pathfinder warm-start (cheap, gives mass matrix + good init)
-pf, t_pf = run_pathfinder(
-    obs_list, model, sps,
-    spatial_priors=spatial_priors,
-    num_paths=4,
-    pathfinder_maxiter=200,
-)
-print(f"Pathfinder ELBO: {pf['elbos'][pf['best_path']]:.3e}")
+# Step 3: MAP, then a per-pixel block IMM at the MAP
+map_result, _ = run_jax_optimize(obs_list, model, sps,
+                                 spatial_priors=spatial_priors)
+model.theta = map_result['theta_map']
+mass_chol, _, _ = estimate_gn_block_diag_imm(
+    obs_list, model, sps, u_map=map_result['u_map'],
+    spatial_priors=spatial_priors)
 
-# Step 4: Production NUTS with Pathfinder mass matrix (no window adaptation)
+# Step 4: NUTS with whitening + block IMM (see the recipe section above)
 result, t_prod = run_jax_nuts(
     obs_list, model, sps,
     spatial_priors=spatial_priors,
-    pathfinder_result=pf,
-    num_warmup=100,         # step-size-only adaptation
+    whiten_gmrf={'logmass': 100.0, 'logzsol': 400.0, 'logsfr_ratios': 50.0},
+    mass_chol=mass_chol,
+    num_warmup=500,
     num_samples=2000,
 )
-# If divergences / max-treedepth still dominate after this, fall back to
-# `run_jax_chees(..., pathfinder_result=pf, ...)` or reparameterize.
+# Watch result['tree_depth_saturation']; if it stays high, an un-decorrelated
+# near-degenerate direction remains — reparameterize rather than run longer.
 ```
 
-The legacy two-stage workflow (`warmup_only=True` then `warmup_result=...`) still works for problems where `dense_mass=False` is good enough — see the [Quick Start example](#jax-backend-hmc--nuts-with-spatial-priors).
+The two-stage warmup workflow (`warmup_only=True` then `warmup_result=...`) is also available — see the [Quick Start example](#quick-start).
 
 ## Dependencies
 
 All Prospector dependencies, plus:
-- `speculator` (included in this repository) -- requires TensorFlow >= 2.3.0
-- `scipy` (for `fftconvolve`)
+- `speculator` (included in this repository) -- pre-trained emulator weights
+- `scikit-image` (PSF rescaling in `ImageObservation`, Sersic init)
 - `sedpy` (for filter transmission curves)
 
-For the JAX backend (optional):
+The JAX backend is **required** for 2D fitting (the numpy backend was removed):
 - `jax` >= 0.4.20
 - `jaxlib` >= 0.4.20
 - `blackjax` >= 1.0
+
+Run in double precision for sampling: `jax.config.update("jax_enable_x64", True)`.
 
 Install with: `pip install -e ".[jax]"`
 
@@ -617,9 +559,8 @@ Install with: `pip install -e ".[jax]"`
 prospector2D/
   prospect/
     models/
-      scene_model.py        # SceneModel - 2D forward model (numpy)
       jax_scene_model.py    # JaxSceneModel - 2D forward model (JAX)
-      spatial_priors.py     # GMRFPrior, RadialAGNPrior, SpatialPriorSet
+      spatial_priors.py     # GMRFPrior, RadialAGNPrior, SpatialPriorSet, whitening
       pixel_grid.py         # PixelGrid - model spatial grid
       initialization.py     # Sersic fitting and logmass initialization
       sedmodel.py           # SpecModel - existing 1D model
@@ -629,13 +570,11 @@ prospector2D/
       image_observation.py  # ImageObservation - 2D image data
       observation.py        # Existing 1D observation classes
     sources/
-      speculator_basis.py   # SpeculatorBasis - neural emulator (numpy)
       jax_speculator_basis.py # JaxSpeculatorBasis - neural emulator (JAX)
-      galaxy_basis.py       # FSPS-based sources
+      galaxy_basis.py       # FSPS-based sources (1D)
     fitting/
-      fitting.py            # lnprobfn, fit_model (emcee, dynesty, JAX HMC)
-      jax_sampling.py       # run_jax_nuts - BlackJAX NUTS sampler
-      jax_pathfinder.py     # run_pathfinder - VI warm-start for NUTS
+      fitting.py            # lnprobfn, fit_model (jax_hmc -> run_jax_nuts; emcee/dynesty for 1D)
+      jax_sampling.py       # run_jax_nuts, run_jax_optimize, IMM estimators
       jax_chees.py          # run_jax_chees - adaptive HMC (multi-chain)
     likelihood/             # Unchanged - NoiseModel, chi-squared
 

@@ -1,7 +1,6 @@
 import warnings
 import numpy as np
 from copy import deepcopy
-from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -10,6 +9,20 @@ from jax.scipy.signal import fftconvolve
 from .parameters import ProspectorParams
 from .spatial_priors import (gmrf_dct_eigenvalues,
                              gmrf_whiten_inverse, gmrf_whiten_forward)
+
+
+def _float_dtype():
+    """Real floating dtype for the JAX path.
+
+    Returns ``float64`` when the user has enabled JAX double precision
+    (``jax.config.update("jax_enable_x64", True)``) and ``float32`` otherwise.
+    Default (single precision) is fast on GPU but can starve the NUTS
+    leapfrog/U-turn checks of the precision they need to terminate
+    trajectories; enabling x64 is the recommended fix for chains that
+    saturate ``max_tree_depth`` and never converge. See
+    ``docs/algorithm/sampling.rst``.
+    """
+    return jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
 
 
 # WMAP9 cosmology parameters for JAX-compatible luminosity distance
@@ -136,36 +149,6 @@ def _filter_project_all(log_spec_normed, combined_filter_matrix):
     return spec_batch @ combined_filter_matrix
 
 
-def _predict_image(spec_normed, psf, filter_weights, output_shape, n_y, n_x):
-    """Generate a model image for one observation.
-
-    Parameters
-    ----------
-    spec_normed : jnp.ndarray of shape ``(n_pix, n_wave)``
-        Per-pixel observed-frame maggies (rest-frame sampled), already
-        scaled by mass * (1+z) / (d_L/10pc)^2.
-    psf : jnp.ndarray of shape ``(ky, kx)``
-    filter_weights : jnp.ndarray of shape ``(n_wave,)``
-        Photon-counting filter weights T*dw/lambda, normalized to integrate
-        to 1 over the filter.
-    output_shape : tuple of (int, int)
-        Target observation shape ``(n_y_obs, n_x_obs)``.
-    n_y, n_x : int
-        Model grid dimensions.
-
-    Returns
-    -------
-    model_image : jnp.ndarray
-        Predicted image in maggies, resampled to observation pixel scale.
-    """
-    phot = spec_normed @ filter_weights
-    model_image = phot.reshape(n_y, n_x)
-    model_image = fftconvolve(model_image, psf, mode='same')
-    if (n_y, n_x) != output_shape:
-        model_image = _rebin(model_image, output_shape)
-    return model_image
-
-
 def _compute_filter_fluxes(theta, sps, shared_param_names,
                            spatial_param_names, theta_index,
                            config_dict, combined_filter_matrix):
@@ -198,7 +181,7 @@ def _compute_filter_fluxes(theta, sps, shared_param_names,
     for k, info in config_dict.items():
         if k not in theta_index:
             params[k] = jnp.atleast_1d(jnp.array(info["init"],
-                                                   dtype=jnp.float32))
+                                                   dtype=_float_dtype()))
 
     # Build per-pixel parameter dict for speculator
     pixel_params = {}
@@ -441,7 +424,7 @@ class JaxSceneModel(ProspectorParams):
             wsum = float(jnp.sum(weights))
             norm_weights = weights / wsum if wsum > 0 else weights
             obs_data_list.append({
-                "psf": jnp.array(obs.psf, dtype=jnp.float32),
+                "psf": jnp.array(obs.psf, dtype=_float_dtype()),
                 "filter_weights": norm_weights,
                 "output_shape": tuple(obs.flux.shape),
             })
@@ -469,12 +452,12 @@ class JaxSceneModel(ProspectorParams):
         if sps is None:
             sps = self._sps_ref
 
-        # if self._obs_data_cache is None:
-        self.prepare_obs(observations, sps)
+        if self._obs_data_cache is None:
+            self.prepare_obs(observations, sps)
 
         self.set_parameters(np.asarray(theta))
 
-        theta_jax = jnp.array(theta, dtype=jnp.float32)
+        theta_jax = jnp.array(theta, dtype=_float_dtype())
 
         predictions = jax_predict(
             theta_jax, sps, self._obs_data_cache,
@@ -511,7 +494,7 @@ class JaxSceneModel(ProspectorParams):
 
         self.set_parameters(np.asarray(theta))
 
-        theta_jax = jnp.array(theta, dtype=jnp.float32)
+        theta_jax = jnp.array(theta, dtype=_float_dtype())
 
         predictions = jax_predict_on_grid(
             theta_jax, sps, len(observations),
@@ -589,8 +572,8 @@ class JaxSceneModel(ProspectorParams):
         obs_unc_list = []
         obs_mask_list = []
         for obs in observations:
-            obs_flux_list.append(jnp.array(obs.flux, dtype=jnp.float32))
-            obs_unc_list.append(jnp.array(obs.uncertainty, dtype=jnp.float32))
+            obs_flux_list.append(jnp.array(obs.flux, dtype=_float_dtype()))
+            obs_unc_list.append(jnp.array(obs.uncertainty, dtype=_float_dtype()))
             obs_mask_list.append(jnp.array(obs.mask, dtype=bool))
 
         # Precompute prior bounds as single vectors over all of theta.
@@ -618,9 +601,9 @@ class JaxSceneModel(ProspectorParams):
 
         # Precompute widths for doubly-bounded dims (safe default 1 elsewhere)
         widths = np.where(ttype == 1, all_hi - all_lo, 1.0)
-        lo_j = jnp.array(all_lo, dtype=jnp.float32)
-        hi_j = jnp.array(all_hi, dtype=jnp.float32)
-        w_j = jnp.array(widths, dtype=jnp.float32)
+        lo_j = jnp.array(all_lo, dtype=_float_dtype())
+        hi_j = jnp.array(all_hi, dtype=_float_dtype())
+        w_j = jnp.array(widths, dtype=_float_dtype())
         log_w_j = jnp.log(w_j)  # precompute for Jacobian
 
         # ---- Bijection: unconstrained u <-> constrained theta ----
@@ -709,7 +692,7 @@ class JaxSceneModel(ProspectorParams):
         #   single-component (npp=1): theta_index[name].start + i
         #   multi-component (npp>1):  theta_index[name].start + i*npp + c
         if mass_chol is not None:
-            mass_chol = jnp.asarray(mass_chol, dtype=jnp.float32)
+            mass_chol = jnp.asarray(mass_chol, dtype=_float_dtype())
             n_block_received = int(mass_chol.shape[1])
             n_block_single = sum(1 for n in spatial_names if spatial_npp[n] == 1)
             n_block_full = sum(spatial_npp[n] for n in spatial_names)

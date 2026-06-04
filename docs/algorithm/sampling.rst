@@ -1,20 +1,47 @@
 Sampling
 ========
 
-Prospector 2D supports three samplers. The choice depends on the
-dimensionality of the problem:
-
-* **emcee** (affine-invariant ensemble) — small grids
-  (:math:`\lesssim 5 \times 5`). Good for prototyping and debugging.
-* **dynesty** (nested sampling) — also small grids, when an evidence
-  estimate is desired.
-* **BlackJAX NUTS** (gradient-based HMC) — the default above
-  :math:`\sim 10 \times 10`. This is the only sampler that scales to
-  :math:`\mathcal{O}(10^3)` dimensions, because it uses the gradient
-  of :math:`\ln p(\theta \mid d)` produced by JAX autodiff.
+The 2-D scene model is fit with **BlackJAX NUTS** (gradient-based HMC),
+the only sampler that scales to the :math:`\mathcal{O}(10^3)`
+dimensions of a resolved fit, because it uses the gradient of
+:math:`\ln p(\theta \mid d)` produced by JAX autodiff. (The old
+numpy/emcee/dynesty back-end for the scene model has been removed;
+those samplers remain available for upstream 1-D Prospector models.)
 
 This page focuses on the NUTS path, which is where the interesting
 algorithmic choices live.
+
+.. _sampling-precision:
+
+Numerical precision (enable float64)
+------------------------------------
+
+The JAX path runs in **float32 by default** — fast on GPU, but a common
+cause of NUTS failing to converge on this problem. In float32 the
+leapfrog integrator and the no-U-turn termination check accumulate
+round-off; dual averaging then shrinks the step size to keep the
+acceptance rate up, and trajectories grow until they hit
+``max_tree_depth`` on essentially every iteration. The symptom is a
+chain that *never U-turns*: point estimates look fine, but
+:math:`\hat R` / ESS never converge no matter how long you warm up or
+sample.
+
+The fix is to run in double precision. Set this **before importing the
+model** (it must be set before any array is created):
+
+.. code-block:: python
+
+   import jax
+   jax.config.update("jax_enable_x64", True)
+
+All dtype-sensitive arrays in the JAX path go through a ``_float_dtype()``
+helper that returns float64 when x64 is enabled and float32 otherwise,
+so a single config flag flips the whole forward model, prior, and
+sampler. ``run_jax_nuts`` reports the **tree-depth saturation** — the
+fraction of samples that hit ``max_tree_depth`` — and warns when it
+exceeds 20%. If enabling x64 does not bring it down, the next suspects
+are an un-decorrelated near-degenerate direction (whiten it + use a
+block ``mass_chol``) rather than longer runs.
 
 NUTS in Unconstrained Space
 ---------------------------
@@ -132,10 +159,12 @@ Two design choices dramatically improve conditioning:
 
 Even so, strongly-curved posteriors (e.g. a steeply declining
 :math:`\log p` in the tails of ``logzsol``) can require a longer warmup
-than the default 500 steps. The diagnostic to watch is the fraction
-of divergent transitions; a run with ``divergences > 0.01 *
-num_samples`` should be re-run with a smaller ``initial_step_size`` or
-a longer warmup.
+than the default 500 steps. Two diagnostics to watch: the fraction of
+divergent transitions (a run with ``divergences > 0.01 * num_samples``
+wants a smaller ``initial_step_size`` or longer warmup), and the
+tree-depth saturation (see :ref:`sampling-precision`) — if the latter is
+high, the issue is conditioning/precision, not warmup length, and
+running longer will not help.
 
 Beyond the Diagonal Mass Matrix
 -------------------------------
@@ -192,18 +221,11 @@ with
   reparameterizations are active.
 * ``acceptance_rate``, ``num_steps``, ``divergences`` — per-iteration
   NUTS diagnostics.
+* ``tree_depth_saturation`` — fraction of samples that hit
+  ``max_tree_depth`` (see :ref:`sampling-precision`). A high value means
+  the chain is crawling, not mixing.
 * ``step_size``, ``inverse_mass_matrix`` — the tuned warmup values.
 
 The diagnostics are essential — any posterior analysis should first
-check the fraction of divergences and the mean acceptance rate before
-trusting the samples.
-
-A Note on emcee / dynesty
--------------------------
-
-For completeness, both gradient-free samplers are wrapped in
-:py:func:`~prospect.fitting.fitting.fit_model` and receive
-``lnprobfn(theta, ...)`` directly. They see ``SceneModel.predict``
-through the NumPy path. Their practical ceiling is around
-:math:`\sim 100` free parameters (so a 5×5 grid is fine, 10×10 is
-marginal).
+check the divergence fraction, the mean acceptance rate, and the
+tree-depth saturation before trusting the samples.
