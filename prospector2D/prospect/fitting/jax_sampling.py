@@ -855,16 +855,19 @@ def estimate_gn_block_diag_imm(observations, model, sps,
         MAP estimate in unconstrained space. If None, uses ``model.theta``
         mapped through the bare bijection.
     batch_size : int, optional
-        Number of pixels processed per JIT-compiled batch. Default 8.
-        Peak memory scales with ``batch_size`` (and, when
-        ``low_memory=False``, with the block size). Lower it first if you OOM.
+        Number of pixels evaluated **in parallel** per JIT-compiled call
+        (vmap over pixels). Default 8. This is the main VRAM-vs-speed dial:
+        peak memory ~ ``batch_size`` JVPs when ``low_memory=True``, or
+        ``batch_size * n_block`` JVPs when ``low_memory=False``. Raise it to
+        use spare VRAM (faster); lower it if you OOM.
     low_memory : bool, optional
-        If True, evaluate the per-basis-vector JVPs **sequentially**
-        (``jax.lax.map``) instead of in parallel (``jax.vmap``). This caps
-        peak GPU memory at a single forward-model JVP regardless of
-        ``batch_size`` and block size — at the cost of speed (the JVPs no
-        longer run concurrently). Use this when the default (or even
-        ``batch_size=1``) runs out of memory. Default False.
+        Controls the **inner** map over a pixel's ``n_block`` parameters.
+        If True, those JVPs run sequentially (``jax.lax.map``), so each of the
+        ``batch_size`` parallel pixel-lanes costs only one forward-model JVP
+        of memory — making ``batch_size`` a fine-grained dial (each unit ≈ one
+        JVP). If False, the block JVPs run in parallel (``jax.vmap``), which
+        is faster but multiplies memory by ``n_block``. Use ``low_memory=True``
+        with a moderate ``batch_size`` to fill VRAM without OOM. Default False.
     jitter_factor : float, optional
         Relative jitter added to each block before Cholesky. Default 1e-6
         (much smaller than the Hutchinson estimator since GN blocks are PSD by
@@ -958,12 +961,14 @@ def estimate_gn_block_diag_imm(observations, model, sps,
                   f"~{n_pix * n_block} JVPs total"
                   f"{', low_memory (sequential JVPs)' if low_memory else ''}")
 
-        # Sequential (lax.map) vs parallel (vmap) JVP evaluation. Sequential
-        # caps peak memory at one forward-model JVP; parallel is faster but
-        # multiplies memory by batch_size * n_block.
-        def _map(f, xs):
-            return jax.lax.map(f, xs) if low_memory else jax.vmap(f)(xs)
-
+        # Two levels of mapping over the per-basis-vector JVPs:
+        #   inner  -> the n_block parameters of one pixel
+        #   outer  -> the batch_size pixels of one jitted call
+        # Peak memory ~ (parallel JVPs) * (one forward-model JVP). With
+        # low_memory the inner level is sequential (jax.lax.map), so each
+        # parallel pixel-lane costs only ONE JVP and `batch_size` is a direct
+        # VRAM dial (each unit ~= one JVP). Without low_memory both levels are
+        # parallel, so memory ~ batch_size * n_block JVPs.
         @jax.jit
         def block_for_batch(u, idx_batch):
             # idx_batch: (batch_size, n_block)
@@ -972,9 +977,13 @@ def estimate_gn_block_diag_imm(observations, model, sps,
                     e = jnp.zeros(ndim, dtype=_float_dtype()).at[idx_scalar].set(1.0)
                     _, J = jax.jvp(predict_flat_u, (u,), (e,))
                     return J  # (n_obs_flat,)
-                J_i = _map(jvp_for_one, idx_i)      # (n_block, n_obs_flat)
+                if low_memory:
+                    J_i = jax.lax.map(jvp_for_one, idx_i)   # sequential blocks
+                else:
+                    J_i = jax.vmap(jvp_for_one)(idx_i)      # parallel blocks
                 return J_i @ J_i.T                  # (n_block, n_block)
-            return _map(one_pixel, idx_batch)       # (batch_size, n_block, n_block)
+            # Outer pixel batch is always parallel -> tune `batch_size` to fill VRAM.
+            return jax.vmap(one_pixel)(idx_batch)   # (batch_size, n_block, n_block)
 
         # Compile + first eval (separate from sampling time).
         t_compile = time.time()
