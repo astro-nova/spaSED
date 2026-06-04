@@ -9,20 +9,7 @@ from jax.scipy.signal import fftconvolve
 from .parameters import ProspectorParams
 from .spatial_priors import (gmrf_dct_eigenvalues,
                              gmrf_whiten_inverse, gmrf_whiten_forward)
-
-
-def _float_dtype():
-    """Real floating dtype for the JAX path.
-
-    Returns ``float64`` when the user has enabled JAX double precision
-    (``jax.config.update("jax_enable_x64", True)``) and ``float32`` otherwise.
-    Default (single precision) is fast on GPU but can starve the NUTS
-    leapfrog/U-turn checks of the precision they need to terminate
-    trajectories; enabling x64 is the recommended fix for chains that
-    saturate ``max_tree_depth`` and never converge. See
-    ``docs/algorithm/sampling.rst``.
-    """
-    return jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+from ..utils.jax_dtype import float_dtype as _float_dtype
 
 
 # WMAP9 cosmology parameters for JAX-compatible luminosity distance

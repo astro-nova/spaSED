@@ -9,12 +9,9 @@ from functools import partial
 from astropy.cosmology import WMAP9 as cosmo
 
 
+from ..utils.jax_dtype import float_dtype as _float_dtype
+
 __all__ = ["JaxSpeculatorBasis"]
-
-
-def _float_dtype():
-    """Real floating dtype, honoring ``jax_enable_x64`` (see jax_scene_model)."""
-    return jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
 
 
 # Default parameter mapping for the Prospector-alpha model.

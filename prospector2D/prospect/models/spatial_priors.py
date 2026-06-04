@@ -18,19 +18,15 @@ via 2D DCT, used by the JAX sampler to remove spatial correlations from the
 posterior geometry.
 """
 
-import jax
 import jax.numpy as jnp
 from jax.scipy.fft import dct, idct
+
+from ..utils.jax_dtype import float_dtype as _float_dtype
 
 
 __all__ = ["GMRFPrior", "RadialAGNPrior", "SpatialPriorSet",
            "gmrf_dct_eigenvalues", "gmrf_whiten_inverse",
            "gmrf_whiten_forward", "lambda_from_pixel_sigma"]
-
-
-def _float_dtype():
-    """Real floating dtype, honoring ``jax_enable_x64`` (see jax_scene_model)."""
-    return jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
 
 
 def lambda_from_pixel_sigma(sigma):

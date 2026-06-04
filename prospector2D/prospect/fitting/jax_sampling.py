@@ -21,16 +21,21 @@ except ImportError:
     HAS_TQDM = False
 
 from ..models.spatial_priors import SpatialPriorSet
+from ..utils.jax_dtype import float_dtype as _float_dtype, use_float_dtype
 
 
-def _float_dtype():
-    """Real floating dtype, honoring ``jax_enable_x64`` (see jax_scene_model).
+def _resolve_estimation_dtype(estimation_dtype):
+    """Resolve the ``estimation_dtype`` argument to a concrete dtype (or None).
 
-    NUTS leapfrog/U-turn precision follows the dtype of the initial position,
-    step size and mass matrix, so these must match the model dtype for an
-    ``jax_enable_x64`` opt-in to actually take effect.
+    The mass-matrix estimators build their Hessian-vector products at this
+    dtype. ``"float32"`` (default) keeps peak GPU memory low and is plenty
+    precise for a preconditioner, even when sampling itself runs in float64.
+    ``None`` defers to the global precision (``jax_enable_x64``).
     """
-    return jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+    if estimation_dtype is None:
+        return None
+    return {"float32": jnp.float32, "float64": jnp.float64}.get(
+        estimation_dtype, estimation_dtype)
 
 
 __all__ = ["run_jax_nuts", "run_jax_optimize",
@@ -203,6 +208,7 @@ def estimate_diag_inverse_mass_matrix(observations, model, sps,
                                       n_samples=64,
                                       floor_factor=1e-3,
                                       rng_seed=0,
+                                      estimation_dtype="float32",
                                       verbose=True):
     """Estimate a diagonal inverse mass matrix from the Hessian at MAP.
 
@@ -238,6 +244,12 @@ def estimate_diag_inverse_mass_matrix(observations, model, sps,
     rng_seed : int, optional
         Random seed for Rademacher samples. Default 0.
 
+    estimation_dtype : {"float32", "float64", None}, optional
+        Precision for the Hessian-vector products. Default ``"float32"``
+        keeps peak GPU memory low (avoids OOM under ``jax_enable_x64``) and
+        is plenty for a preconditioner; the returned IMM is upcast for
+        sampling. ``None`` uses the global precision.
+
     verbose : bool, optional
         Print diagnostics. Default True.
 
@@ -256,44 +268,51 @@ def estimate_diag_inverse_mass_matrix(observations, model, sps,
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
-    log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
-        observations, sps, spatial_priors=spatial_priors,
-        whiten_gmrf=whiten_gmrf
-    )
+    est_dtype = _resolve_estimation_dtype(estimation_dtype)
 
-    if u_map is None:
-        u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
-    else:
-        u_map = jnp.asarray(u_map, dtype=_float_dtype())
+    # Build + run the HVPs under the estimation dtype. float32 (default) halves
+    # peak GPU memory vs float64 and is plenty for a preconditioner; the
+    # resulting IMM is upcast for sampling if x64 is on.
+    with use_float_dtype(est_dtype):
+        log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
+            observations, sps, spatial_priors=spatial_priors,
+            whiten_gmrf=whiten_gmrf
+        )
 
-    neg_grad = jax.grad(lambda u: -log_posterior_fn(u))
+        if u_map is None:
+            u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
+        else:
+            u_map = jnp.asarray(u_map, dtype=_float_dtype())
 
-    @jax.jit
-    def hvp(v):
-        return jax.jvp(neg_grad, (u_map,), (v,))[1]
+        neg_grad = jax.grad(lambda u: -log_posterior_fn(u))
 
-    if verbose:
-        print(f"Estimating diagonal Hessian via Hutchinson "
-              f"({n_samples} samples, ndim={u_map.shape[0]})...")
+        @jax.jit
+        def hvp(v):
+            return jax.jvp(neg_grad, (u_map,), (v,))[1]
 
-    # JIT compile + first eval (separates compile from sampling time)
-    t_compile = time.time()
-    _ = hvp(jnp.ones_like(u_map)).block_until_ready()
-    t_compile = time.time() - t_compile
-    if verbose:
-        print(f"  HVP compile + first eval: {t_compile:.1f}s")
+        if verbose:
+            print(f"Estimating diagonal Hessian via Hutchinson "
+                  f"({n_samples} samples, ndim={u_map.shape[0]}, "
+                  f"dtype={u_map.dtype})...")
 
-    rng = jax.random.PRNGKey(rng_seed)
-    keys = jax.random.split(rng, n_samples)
+        # JIT compile + first eval (separates compile from sampling time)
+        t_compile = time.time()
+        _ = hvp(jnp.ones_like(u_map)).block_until_ready()
+        t_compile = time.time() - t_compile
+        if verbose:
+            print(f"  HVP compile + first eval: {t_compile:.1f}s")
 
-    t_start = time.time()
-    diag_acc = jnp.zeros_like(u_map)
-    for i in range(n_samples):
-        # Rademacher: ±1 with equal probability
-        v = 2.0 * jax.random.bernoulli(keys[i], 0.5,
-                                       shape=u_map.shape).astype(u_map.dtype) - 1.0
-        diag_acc = diag_acc + v * hvp(v)
-    diag_acc.block_until_ready()
+        rng = jax.random.PRNGKey(rng_seed)
+        keys = jax.random.split(rng, n_samples)
+
+        t_start = time.time()
+        diag_acc = jnp.zeros_like(u_map)
+        for i in range(n_samples):
+            # Rademacher: ±1 with equal probability
+            v = 2.0 * jax.random.bernoulli(keys[i], 0.5,
+                                           shape=u_map.shape).astype(u_map.dtype) - 1.0
+            diag_acc = diag_acc + v * hvp(v)
+        diag_acc.block_until_ready()
     diag_h = diag_acc / n_samples
     t_sample = time.time() - t_start
 
@@ -330,6 +349,7 @@ def estimate_block_diag_inverse_mass_matrix(observations, model, sps,
                                             n_samples=64,
                                             jitter=1e-3,
                                             rng_seed=0,
+                                            estimation_dtype="float32",
                                             verbose=True):
     """Estimate per-pixel block-diagonal inverse mass matrix from the Hessian.
 
@@ -380,69 +400,75 @@ def estimate_block_diag_inverse_mass_matrix(observations, model, sps,
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
-    # Build a *bare* log_posterior (no reparam) so we estimate the Hessian
-    # in the existing unconstrained space.
-    log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
-        observations, sps, spatial_priors=spatial_priors)
+    est_dtype = _resolve_estimation_dtype(estimation_dtype)
 
-    # Identify single-component spatial parameters and their slices in u.
-    spatial_names = model._spatial_param_names
-    npp = model._spatial_n_per_pixel
-    block_param_names = [n for n in spatial_names if npp[n] == 1]
-    if len(block_param_names) == 0:
-        raise ValueError("No n_per_pixel==1 spatial parameters; nothing to "
-                         "build a block IMM for.")
-    n_block = len(block_param_names)
-    n_pix = model._n_pix
+    # float32 estimation (default) halves peak GPU memory vs float64 and is
+    # plenty for a preconditioner; the returned mass_chol/IMM are upcast for
+    # sampling if x64 is on.
+    with use_float_dtype(est_dtype):
+        # Build a *bare* log_posterior (no reparam) so we estimate the Hessian
+        # in the existing unconstrained space.
+        log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
+            observations, sps, spatial_priors=spatial_priors)
 
-    # Each block_slices[k] is the start index of param k's pixel array in u.
-    block_starts = np.array(
-        [model.theta_index[n].start for n in block_param_names], dtype=np.int32)
+        # Identify single-component spatial parameters and their slices in u.
+        spatial_names = model._spatial_param_names
+        npp = model._spatial_n_per_pixel
+        block_param_names = [n for n in spatial_names if npp[n] == 1]
+        if len(block_param_names) == 0:
+            raise ValueError("No n_per_pixel==1 spatial parameters; nothing to "
+                             "build a block IMM for.")
+        n_block = len(block_param_names)
+        n_pix = model._n_pix
 
-    if u_map is None:
-        u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
-    else:
-        u_map = jnp.asarray(u_map, dtype=_float_dtype())
+        # Each block_slices[k] is the start index of param k's pixel array in u.
+        block_starts = np.array(
+            [model.theta_index[n].start for n in block_param_names], dtype=np.int32)
 
-    neg_grad = jax.grad(lambda u: -log_posterior_fn(u))
+        if u_map is None:
+            u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
+        else:
+            u_map = jnp.asarray(u_map, dtype=_float_dtype())
 
-    @jax.jit
-    def hvp(v):
-        return jax.jvp(neg_grad, (u_map,), (v,))[1]
+        neg_grad = jax.grad(lambda u: -log_posterior_fn(u))
 
-    if verbose:
-        print(f"Estimating per-pixel block-diagonal Hessian "
-              f"({n_block}x{n_block} blocks, {n_pix} pixels, "
-              f"{n_samples} HVPs)...")
+        @jax.jit
+        def hvp(v):
+            return jax.jvp(neg_grad, (u_map,), (v,))[1]
 
-    t_compile = time.time()
-    _ = hvp(jnp.ones_like(u_map)).block_until_ready()
-    t_compile = time.time() - t_compile
-    if verbose:
-        print(f"  HVP compile + first eval: {t_compile:.1f}s")
+        if verbose:
+            print(f"Estimating per-pixel block-diagonal Hessian "
+                  f"({n_block}x{n_block} blocks, {n_pix} pixels, "
+                  f"{n_samples} HVPs, dtype={u_map.dtype})...")
 
-    rng = jax.random.PRNGKey(rng_seed)
-    keys = jax.random.split(rng, n_samples)
+        t_compile = time.time()
+        _ = hvp(jnp.ones_like(u_map)).block_until_ready()
+        t_compile = time.time() - t_compile
+        if verbose:
+            print(f"  HVP compile + first eval: {t_compile:.1f}s")
 
-    starts_j = jnp.asarray(block_starts)
+        rng = jax.random.PRNGKey(rng_seed)
+        keys = jax.random.split(rng, n_samples)
 
-    @jax.jit
-    def to_pixel_blocks(u):
-        cols = jax.vmap(lambda s: jax.lax.dynamic_slice(u, (s,), (n_pix,)))(
-            starts_j)
-        return cols.T  # (n_pix, n_block)
+        starts_j = jnp.asarray(block_starts)
 
-    t_start = time.time()
-    block_acc = jnp.zeros((n_pix, n_block, n_block), dtype=_float_dtype())
-    for i in range(n_samples):
-        v = 2.0 * jax.random.bernoulli(keys[i], 0.5,
-                                       shape=u_map.shape).astype(u_map.dtype) - 1.0
-        Hv = hvp(v)
-        v_pix = to_pixel_blocks(v)        # (n_pix, n_block)
-        Hv_pix = to_pixel_blocks(Hv)      # (n_pix, n_block)
-        outer = jnp.einsum("ip,iq->ipq", Hv_pix, v_pix)
-        block_acc = block_acc + 0.5 * (outer + jnp.swapaxes(outer, -1, -2))
-    block_acc.block_until_ready()
+        @jax.jit
+        def to_pixel_blocks(u):
+            cols = jax.vmap(lambda s: jax.lax.dynamic_slice(u, (s,), (n_pix,)))(
+                starts_j)
+            return cols.T  # (n_pix, n_block)
+
+        t_start = time.time()
+        block_acc = jnp.zeros((n_pix, n_block, n_block), dtype=_float_dtype())
+        for i in range(n_samples):
+            v = 2.0 * jax.random.bernoulli(keys[i], 0.5,
+                                           shape=u_map.shape).astype(u_map.dtype) - 1.0
+            Hv = hvp(v)
+            v_pix = to_pixel_blocks(v)        # (n_pix, n_block)
+            Hv_pix = to_pixel_blocks(Hv)      # (n_pix, n_block)
+            outer = jnp.einsum("ip,iq->ipq", Hv_pix, v_pix)
+            block_acc = block_acc + 0.5 * (outer + jnp.swapaxes(outer, -1, -2))
+        block_acc.block_until_ready()
     H_blocks = block_acc / n_samples
     t_sample = time.time() - t_start
 
@@ -617,6 +643,7 @@ def estimate_gn_block_diag_imm(observations, model, sps,
                                 batch_size=8,
                                 jitter_factor=1e-6,
                                 add_prior_diag=True,
+                                estimation_dtype="float32",
                                 verbose=True):
     """Deterministic Gauss-Newton per-pixel block IMM via batched JVPs.
 
@@ -663,101 +690,108 @@ def estimate_gn_block_diag_imm(observations, model, sps,
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
-    _, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
-        observations, sps, spatial_priors=spatial_priors)
+    est_dtype = _resolve_estimation_dtype(estimation_dtype)
 
-    spatial_names = model._spatial_param_names
-    spatial_npp = model._spatial_n_per_pixel
-    theta_index = model.theta_index
-    n_pix = model._n_pix
-    n_y = model.pixel_grid.n_y
-    n_x = model.pixel_grid.n_x
+    # float32 estimation (default) bounds peak GPU memory; the GN blocks are a
+    # preconditioner, so single precision is plenty. The returned mass_chol/IMM
+    # are upcast for sampling if x64 is on.
+    with use_float_dtype(est_dtype):
+        _, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
+            observations, sps, spatial_priors=spatial_priors)
 
-    pixel_block_indices, layout = _build_pixel_block_indices(
-        spatial_names, spatial_npp, theta_index, n_pix)
-    n_block = pixel_block_indices.shape[1]
+        spatial_names = model._spatial_param_names
+        spatial_npp = model._spatial_n_per_pixel
+        theta_index = model.theta_index
+        n_pix = model._n_pix
+        n_y = model.pixel_grid.n_y
+        n_x = model.pixel_grid.n_x
 
-    if u_map is None:
-        u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
-    else:
-        u_map = jnp.asarray(u_map, dtype=_float_dtype())
-    ndim = int(u_map.shape[0])
+        pixel_block_indices, layout = _build_pixel_block_indices(
+            spatial_names, spatial_npp, theta_index, n_pix)
+        n_block = pixel_block_indices.shape[1]
 
-    # Pre-compute observation cache and noise weights.
-    model.prepare_obs(observations, sps)
-    obs_data_list = model._obs_data_cache
-    combined_filter_matrix = model._combined_filter_matrix
+        if u_map is None:
+            u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
+        else:
+            u_map = jnp.asarray(u_map, dtype=_float_dtype())
+        ndim = int(u_map.shape[0])
 
-    obs_unc_flat = []
-    obs_mask_flat = []
-    for obs in observations:
-        obs_unc_flat.append(np.asarray(obs.uncertainty).reshape(-1))
-        obs_mask_flat.append(np.asarray(obs.mask).reshape(-1))
-    obs_unc_concat = jnp.array(np.concatenate(obs_unc_flat), dtype=_float_dtype())
-    obs_mask_concat = jnp.array(np.concatenate(obs_mask_flat), dtype=bool)
-    sig_safe = jnp.where(obs_mask_concat, obs_unc_concat, 1.0)
+        # Pre-compute observation cache and noise weights.
+        model.prepare_obs(observations, sps)
+        obs_data_list = model._obs_data_cache
+        combined_filter_matrix = model._combined_filter_matrix
 
-    # Build a flat sigma-weighted predict in u-space.
-    from ..models.jax_scene_model import jax_predict
-    shared_names = model._shared_param_names
-    config_dict = model.config_dict
-    pix_scale = model.pixel_grid.pixel_scale
+        obs_unc_flat = []
+        obs_mask_flat = []
+        for obs in observations:
+            obs_unc_flat.append(np.asarray(obs.uncertainty).reshape(-1))
+            obs_mask_flat.append(np.asarray(obs.mask).reshape(-1))
+        obs_unc_concat = jnp.array(np.concatenate(obs_unc_flat), dtype=_float_dtype())
+        obs_mask_concat = jnp.array(np.concatenate(obs_mask_flat), dtype=bool)
+        sig_safe = jnp.where(obs_mask_concat, obs_unc_concat, 1.0)
 
-    def predict_flat_u(u):
-        theta = constrain_fn(u)
-        preds = jax_predict(
-            theta, sps, obs_data_list,
-            shared_names, spatial_names, spatial_npp,
-            theta_index, config_dict, n_pix, n_y, n_x,
-            pix_scale, combined_filter_matrix)
-        flat = jnp.concatenate([p.reshape(-1) for p in preds])
-        return jnp.where(obs_mask_concat, flat / sig_safe, 0.0)
+        # Build a flat sigma-weighted predict in u-space.
+        from ..models.jax_scene_model import jax_predict
+        shared_names = model._shared_param_names
+        config_dict = model.config_dict
+        pix_scale = model.pixel_grid.pixel_scale
 
-    # Pad pixels to a multiple of batch_size so JIT compiles once.
-    n_padded = ((n_pix + batch_size - 1) // batch_size) * batch_size
-    if n_padded != n_pix:
-        pad_rows = np.repeat(pixel_block_indices[-1:, :], n_padded - n_pix, axis=0)
-        indices_padded = np.concatenate([pixel_block_indices, pad_rows], axis=0)
-    else:
-        indices_padded = pixel_block_indices
-    indices_padded_j = jnp.asarray(indices_padded)
+        def predict_flat_u(u):
+            theta = constrain_fn(u)
+            preds = jax_predict(
+                theta, sps, obs_data_list,
+                shared_names, spatial_names, spatial_npp,
+                theta_index, config_dict, n_pix, n_y, n_x,
+                pix_scale, combined_filter_matrix)
+            flat = jnp.concatenate([p.reshape(-1) for p in preds])
+            return jnp.where(obs_mask_concat, flat / sig_safe, 0.0)
 
-    if verbose:
-        print(f"GN block-diagonal IMM: {n_pix} pixels, {n_block}x{n_block} "
-              f"blocks, ndim={ndim}, ~{n_pix * n_block} JVPs total")
+        # Pad pixels to a multiple of batch_size so JIT compiles once.
+        n_padded = ((n_pix + batch_size - 1) // batch_size) * batch_size
+        if n_padded != n_pix:
+            pad_rows = np.repeat(pixel_block_indices[-1:, :], n_padded - n_pix, axis=0)
+            indices_padded = np.concatenate([pixel_block_indices, pad_rows], axis=0)
+        else:
+            indices_padded = pixel_block_indices
+        indices_padded_j = jnp.asarray(indices_padded)
 
-    @jax.jit
-    def block_for_batch(u, idx_batch):
-        # idx_batch: (batch_size, n_block)
-        def one_pixel(idx_i):  # (n_block,)
-            def jvp_for_one(idx_scalar):
-                e = jnp.zeros(ndim, dtype=_float_dtype()).at[idx_scalar].set(1.0)
-                _, J = jax.jvp(predict_flat_u, (u,), (e,))
-                return J  # (n_obs_flat,)
-            J_i = jax.vmap(jvp_for_one)(idx_i)  # (n_block, n_obs_flat)
-            return J_i @ J_i.T                  # (n_block, n_block)
-        return jax.vmap(one_pixel)(idx_batch)   # (batch_size, n_block, n_block)
+        if verbose:
+            print(f"GN block-diagonal IMM: {n_pix} pixels, {n_block}x{n_block} "
+                  f"blocks, ndim={ndim}, dtype={u_map.dtype}, "
+                  f"~{n_pix * n_block} JVPs total")
 
-    # Compile + first eval (separate from sampling time).
-    t_compile = time.time()
-    _ = block_for_batch(u_map,
-                         indices_padded_j[:batch_size]).block_until_ready()
-    t_compile = time.time() - t_compile
-    if verbose:
-        print(f"  Compile + first eval: {t_compile:.1f}s")
+        @jax.jit
+        def block_for_batch(u, idx_batch):
+            # idx_batch: (batch_size, n_block)
+            def one_pixel(idx_i):  # (n_block,)
+                def jvp_for_one(idx_scalar):
+                    e = jnp.zeros(ndim, dtype=_float_dtype()).at[idx_scalar].set(1.0)
+                    _, J = jax.jvp(predict_flat_u, (u,), (e,))
+                    return J  # (n_obs_flat,)
+                J_i = jax.vmap(jvp_for_one)(idx_i)  # (n_block, n_obs_flat)
+                return J_i @ J_i.T                  # (n_block, n_block)
+            return jax.vmap(one_pixel)(idx_batch)   # (batch_size, n_block, n_block)
 
-    H_blocks = np.zeros((n_padded, n_block, n_block), dtype=np.float32)
-    t_start = time.time()
-    n_batches = n_padded // batch_size
-    report_every = max(1, n_batches // 20)
-    for b in range(n_batches):
-        s = b * batch_size
-        chunk = block_for_batch(u_map, indices_padded_j[s:s + batch_size])
-        chunk.block_until_ready()
-        H_blocks[s:s + batch_size] = np.asarray(chunk)
-        if verbose and (b + 1) % report_every == 0:
-            print(f"    batch {b+1}/{n_batches} "
-                  f"({(b+1) * batch_size}/{n_padded} pixels)")
+        # Compile + first eval (separate from sampling time).
+        t_compile = time.time()
+        _ = block_for_batch(u_map,
+                            indices_padded_j[:batch_size]).block_until_ready()
+        t_compile = time.time() - t_compile
+        if verbose:
+            print(f"  Compile + first eval: {t_compile:.1f}s")
+
+        H_blocks = np.zeros((n_padded, n_block, n_block), dtype=np.float32)
+        t_start = time.time()
+        n_batches = n_padded // batch_size
+        report_every = max(1, n_batches // 20)
+        for b in range(n_batches):
+            s = b * batch_size
+            chunk = block_for_batch(u_map, indices_padded_j[s:s + batch_size])
+            chunk.block_until_ready()
+            H_blocks[s:s + batch_size] = np.asarray(chunk)
+            if verbose and (b + 1) % report_every == 0:
+                print(f"    batch {b+1}/{n_batches} "
+                      f"({(b+1) * batch_size}/{n_padded} pixels)")
     t_data = time.time() - t_start
     H_blocks = H_blocks[:n_pix]  # discard padding
     if verbose:
