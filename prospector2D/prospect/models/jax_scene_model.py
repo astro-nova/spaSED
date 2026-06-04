@@ -534,7 +534,11 @@ class JaxSceneModel(ProspectorParams):
           ``u = L^{-T} w`` to the spatial parameter axis. With ``L`` chosen
           as the Cholesky of an estimated per-pixel mass matrix, this makes
           NUTS effectively use a block-diagonal IMM while it still sees
-          identity. Only valid for spatial parameters with ``n_per_pixel == 1``.
+          identity. Two block layouts are accepted and auto-detected from
+          ``mass_chol.shape[1]``: the single-component block (one row per
+          ``n_per_pixel == 1`` spatial param) or the **full** per-pixel block
+          (``sum(n_per_pixel)`` rows, including multi-component params such as
+          ``logsfr_ratios``), as produced by ``estimate_gn_block_diag_imm``.
 
         Parameters
         ----------
