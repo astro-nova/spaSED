@@ -42,6 +42,7 @@ __all__ = ["run_jax_nuts", "run_jax_optimize",
            "estimate_diag_inverse_mass_matrix",
            "estimate_block_diag_inverse_mass_matrix",
            "estimate_gn_block_diag_imm",
+           "estimate_gn_block_diag_imm_fast",
            "assess_inverse_mass_matrix"]
 
 
@@ -1062,6 +1063,219 @@ def estimate_gn_block_diag_imm(observations, model, sps,
         "pixel_block_indices": pixel_block_indices,
         "block_param_layout": layout,
         "n_jittered": n_jittered,
+    }
+    return chol.astype(np.float32), inv_blocks.astype(np.float32), info
+
+
+def _cholesky_blocks(H_blocks, jitter_factor, verbose):
+    """Symmetrize + Cholesky each per-pixel block, with jitter fallback.
+
+    Shared tail of the GN block estimators. Returns ``(chol, inv_blocks,
+    n_jittered)``.
+    """
+    n_pix, n_block = H_blocks.shape[0], H_blocks.shape[1]
+    chol = np.zeros_like(H_blocks)
+    inv_blocks = np.zeros_like(H_blocks)
+    n_jittered = 0
+    eye = np.eye(n_block)
+    for i in range(n_pix):
+        H_i = 0.5 * (H_blocks[i] + H_blocks[i].T)
+        diag_scale = max(np.abs(np.diag(H_i)).max(), 1.0)
+        eps = jitter_factor * diag_scale
+        success = False
+        for attempt in range(6):
+            try:
+                L_i = np.linalg.cholesky(H_i + eps * eye)
+                success = True
+                if attempt > 0:
+                    n_jittered += 1
+                break
+            except np.linalg.LinAlgError:
+                eps *= 10.0
+        if not success:
+            L_i = np.diag(np.sqrt(np.maximum(np.abs(np.diag(H_i)), eps)))
+            n_jittered += 1
+        chol[i] = L_i
+        inv_blocks[i] = np.linalg.solve(L_i.T, np.linalg.solve(L_i, eye))
+    return chol, inv_blocks, n_jittered
+
+
+def estimate_gn_block_diag_imm_fast(observations, model, sps,
+                                    u_map=None,
+                                    spatial_priors=None,
+                                    jitter_factor=1e-6,
+                                    add_prior_diag=True,
+                                    w_chunk=512,
+                                    estimation_dtype="float32",
+                                    verbose=True):
+    """Fast EXACT Gauss-Newton per-pixel block IMM via factorization.
+
+    Same result as :func:`estimate_gn_block_diag_imm` but ~100-1000x cheaper
+    in time and memory, by exploiting two structural facts:
+
+    1. The per-pixel SED + filter projection is **independent across pixels**,
+       so the model photometry ``phot[p, f]`` (pre-convolution maggies of model
+       pixel ``p`` in filter ``f``) depends only on pixel ``p``'s parameters.
+    2. The PSF convolution + flux-conserving rebin is **linear** in ``phot``.
+
+    Together these make the data Gauss-Newton block factorize exactly:
+
+        ``H_block_p = sum_f w_p[f] * g_{p,f} g_{p,f}^T``
+
+    with ``g_{p,f} = d phot[p, f] / d u_p`` (the per-pixel SED Jacobian, a
+    length-``n_block`` vector) and
+
+        ``w_p[f] = sum_{d in obs f} (mask_d / sigma_d^2) (d pred_d / d phot[p,f])^2``
+
+    the noise-weighted squared spatial response of pixel ``p`` in filter ``f``.
+    ``w`` is **parameter-independent** and is precomputed once with cheap
+    conv+rebin probes (no speculator). ``G`` is obtained with ``n_filters``
+    reverse-mode passes (jacrev of the per-pixel-summed photometry), since the
+    per-pixel block-diagonal structure means
+    ``d(sum_p phot[p,f])/d u_{p,k} = d phot[p,f]/d u_{p,k}``. So the cost is
+    ``O(n_filters)`` forward+backward passes instead of ``O(n_pix * n_block)``
+    JVPs.
+
+    The output (``chol``, ``inv_blocks``, ``info``) is a drop-in replacement
+    for :func:`estimate_gn_block_diag_imm`. **Validate** it once against the
+    slow version on a small grid (``np.allclose(chol_fast, chol_slow,
+    rtol=1e-3)``) before trusting it at scale.
+
+    Parameters
+    ----------
+    observations, model, sps, spatial_priors, u_map, jitter_factor,
+    add_prior_diag, estimation_dtype, verbose :
+        As in :func:`estimate_gn_block_diag_imm`.
+    w_chunk : int, optional
+        Number of spatial-response probes (model pixels) evaluated per vmapped
+        chunk when precomputing ``w``. Lower if the one-time ``w`` pass OOMs.
+        Default 512.
+
+    Returns
+    -------
+    mass_chol, inverse_mass_blocks, info :
+        Same structure as :func:`estimate_gn_block_diag_imm`.
+    """
+    from ..models.jax_scene_model import _compute_filter_fluxes, _rebin
+    from jax.scipy.signal import fftconvolve
+
+    if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
+        spatial_priors = SpatialPriorSet(spatial_priors)
+
+    est_dtype = _resolve_estimation_dtype(estimation_dtype)
+
+    with use_float_dtype(est_dtype):
+        # Bare-bijection coordinates (no whiten / mass_chol), matching the slow
+        # estimator: the GN block lives in this unconstrained u-space.
+        _, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
+            observations, sps, spatial_priors=spatial_priors)
+
+        spatial_names = model._spatial_param_names
+        spatial_npp = model._spatial_n_per_pixel
+        shared_names = model._shared_param_names
+        theta_index = model.theta_index
+        config_dict = model.config_dict
+        n_pix = model._n_pix
+        n_y = model.pixel_grid.n_y
+        n_x = model.pixel_grid.n_x
+
+        pixel_block_indices, layout = _build_pixel_block_indices(
+            spatial_names, spatial_npp, theta_index, n_pix)
+        n_block = pixel_block_indices.shape[1]
+        pbi_j = jnp.asarray(pixel_block_indices)
+
+        if u_map is None:
+            u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
+        else:
+            u_map = jnp.asarray(u_map, dtype=_float_dtype())
+        dtype = u_map.dtype
+
+        model.prepare_obs(observations, sps)
+        obs_data_list = model._obs_data_cache
+        combined_filter_matrix = model._combined_filter_matrix
+        n_filters = len(observations)
+
+        # --- G: per-pixel SED Jacobian via n_filters reverse-mode passes ---
+        def summed_photometry(u):
+            theta = constrain_fn(u)
+            all_phot = _compute_filter_fluxes(
+                theta, sps, shared_names, spatial_names,
+                theta_index, config_dict, combined_filter_matrix)
+            return jnp.sum(all_phot, axis=0)  # (n_filters,)
+
+        if verbose:
+            print(f"Fast GN block IMM: {n_pix} pixels, {n_block}x{n_block} "
+                  f"blocks, {n_filters} filters, dtype={dtype}")
+            print(f"  G via {n_filters} reverse-mode passes...")
+        t0 = time.time()
+        G_full = jax.jacrev(summed_photometry)(u_map)  # (n_filters, ndim)
+        G_full.block_until_ready()
+        # (n_pix, n_filters, n_block): columns belonging to each pixel's block.
+        G_pix = jnp.transpose(G_full[:, pbi_j], (1, 0, 2))
+        if verbose:
+            print(f"    done in {time.time() - t0:.1f}s")
+
+        # --- w: noise-weighted squared spatial response (param-independent) ---
+        if verbose:
+            print(f"  w via conv+rebin probes (chunk={w_chunk})...")
+        t0 = time.time()
+        w_cols = []
+        for f, obs in enumerate(observations):
+            psf_f = jnp.asarray(obs_data_list[f]["psf"], dtype=dtype)
+            out_shape = obs_data_list[f]["output_shape"]
+            same_shape = (tuple(out_shape) == (n_y, n_x))
+            mask_f = jnp.asarray(obs.mask, dtype=bool)
+            unc_f = jnp.asarray(obs.uncertainty, dtype=dtype)
+            W_img = jnp.where(mask_f,
+                              1.0 / jnp.where(mask_f, unc_f, 1.0) ** 2, 0.0)
+
+            def one_probe(p):
+                row, col = p // n_x, p % n_x
+                e = jnp.zeros((n_y, n_x), dtype=dtype).at[row, col].set(1.0)
+                m = fftconvolve(e, psf_f, mode="same")
+                if not same_shape:
+                    m = _rebin(m, out_shape)
+                return jnp.sum(W_img * m ** 2)
+
+            def chunk_w(start):
+                ps = jnp.minimum(start + jnp.arange(w_chunk), n_pix - 1)
+                return jax.vmap(one_probe)(ps)
+
+            starts = jnp.arange(0, n_pix, w_chunk)
+            w_f = jax.lax.map(chunk_w, starts).reshape(-1)[:n_pix]
+            w_cols.append(w_f)
+        w = jnp.stack(w_cols, axis=1)  # (n_pix, n_filters)
+        w.block_until_ready()
+        if verbose:
+            print(f"    done in {time.time() - t0:.1f}s")
+
+        # --- Assemble blocks: H_p = sum_f w_p[f] g_{p,f} g_{p,f}^T ---
+        H_blocks = jnp.einsum("pfj,pf,pfk->pjk", G_pix, w, G_pix)
+
+    H_blocks = np.asarray(H_blocks, dtype=np.float64)
+
+    if add_prior_diag:
+        diag_add = _gn_prior_diag_contributions(
+            model, u_map, spatial_priors, theta_index, n_y, n_x,
+            pixel_block_indices, layout)
+        diag_idx = np.arange(n_block)
+        H_blocks[:, diag_idx, diag_idx] += diag_add
+        if verbose:
+            n_helped = int((diag_add > 0).sum())
+            print(f"  Prior diagonal added to {n_helped}/{n_pix * n_block} "
+                  f"block-diag entries")
+
+    chol, inv_blocks, n_jittered = _cholesky_blocks(
+        H_blocks, jitter_factor, verbose)
+    if verbose:
+        print(f"  Jittered/fallback blocks: {n_jittered}/{n_pix}")
+
+    info = {
+        "hessian_blocks": H_blocks.astype(np.float32),
+        "pixel_block_indices": pixel_block_indices,
+        "block_param_layout": layout,
+        "n_jittered": n_jittered,
+        "w_spatial_response": np.asarray(w),
     }
     return chol.astype(np.float32), inv_blocks.astype(np.float32), info
 
