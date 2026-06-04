@@ -831,6 +831,7 @@ def estimate_gn_block_diag_imm(observations, model, sps,
                                 jitter_factor=1e-6,
                                 add_prior_diag=True,
                                 estimation_dtype="float32",
+                                low_memory=False,
                                 verbose=True):
     """Deterministic Gauss-Newton per-pixel block IMM via batched JVPs.
 
@@ -855,6 +856,15 @@ def estimate_gn_block_diag_imm(observations, model, sps,
         mapped through the bare bijection.
     batch_size : int, optional
         Number of pixels processed per JIT-compiled batch. Default 8.
+        Peak memory scales with ``batch_size`` (and, when
+        ``low_memory=False``, with the block size). Lower it first if you OOM.
+    low_memory : bool, optional
+        If True, evaluate the per-basis-vector JVPs **sequentially**
+        (``jax.lax.map``) instead of in parallel (``jax.vmap``). This caps
+        peak GPU memory at a single forward-model JVP regardless of
+        ``batch_size`` and block size — at the cost of speed (the JVPs no
+        longer run concurrently). Use this when the default (or even
+        ``batch_size=1``) runs out of memory. Default False.
     jitter_factor : float, optional
         Relative jitter added to each block before Cholesky. Default 1e-6
         (much smaller than the Hutchinson estimator since GN blocks are PSD by
@@ -945,7 +955,14 @@ def estimate_gn_block_diag_imm(observations, model, sps,
         if verbose:
             print(f"GN block-diagonal IMM: {n_pix} pixels, {n_block}x{n_block} "
                   f"blocks, ndim={ndim}, dtype={u_map.dtype}, "
-                  f"~{n_pix * n_block} JVPs total")
+                  f"~{n_pix * n_block} JVPs total"
+                  f"{', low_memory (sequential JVPs)' if low_memory else ''}")
+
+        # Sequential (lax.map) vs parallel (vmap) JVP evaluation. Sequential
+        # caps peak memory at one forward-model JVP; parallel is faster but
+        # multiplies memory by batch_size * n_block.
+        def _map(f, xs):
+            return jax.lax.map(f, xs) if low_memory else jax.vmap(f)(xs)
 
         @jax.jit
         def block_for_batch(u, idx_batch):
@@ -955,9 +972,9 @@ def estimate_gn_block_diag_imm(observations, model, sps,
                     e = jnp.zeros(ndim, dtype=_float_dtype()).at[idx_scalar].set(1.0)
                     _, J = jax.jvp(predict_flat_u, (u,), (e,))
                     return J  # (n_obs_flat,)
-                J_i = jax.vmap(jvp_for_one)(idx_i)  # (n_block, n_obs_flat)
+                J_i = _map(jvp_for_one, idx_i)      # (n_block, n_obs_flat)
                 return J_i @ J_i.T                  # (n_block, n_block)
-            return jax.vmap(one_pixel)(idx_batch)   # (batch_size, n_block, n_block)
+            return _map(one_pixel, idx_batch)       # (batch_size, n_block, n_block)
 
         # Compile + first eval (separate from sampling time).
         t_compile = time.time()
