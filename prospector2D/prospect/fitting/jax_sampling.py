@@ -503,22 +503,51 @@ def assess_inverse_mass_matrix(observations, model, sps,
         if implied_depth is not None:
             print(f"  implied NUTS tree depth ~ {implied_depth} "
                   f"(saturation likely if this exceeds max_tree_depth)")
-        # Actionable diagnosis
+        # Actionable diagnosis. The headline signals are cond(A) / implied
+        # tree depth; diag(A) mean is a secondary scale check. Advice is
+        # tailored to whether a block (mass_chol) is in use.
+        using_block = mass_chol is not None
+        well_conditioned = (np.isfinite(cond) and lam_min > 0
+                            and cond < 100.0
+                            and implied_depth is not None
+                            and implied_depth <= 5)
         if not np.isfinite(cond) or lam_min <= 0:
             print("  *** lambda_min <= 0: H is not PSD at u_map "
                   "(not a mode, or float32 noise) — optimize further / "
                   "increase n_power_iter. ***")
-        elif abs(diag_mean - 1.0) > 0.5 or diag_std > 0.75:
-            print("  -> diag(A) is far from 1: the diagonal estimate is off. "
-                  "Increase n_samples in the estimator or re-estimate at a "
-                  "better-converged u_map.")
-        elif cond > 30.0:
-            print("  -> diag(A)~1 but cond>>1: leftover ill-conditioning is "
-                  "OFF-DIAGONAL (intra-pixel correlation). A better diagonal "
-                  "won't help — add mass_chol (estimate_gn_block_diag_imm) "
-                  "and/or whiten_gmrf.")
+        elif well_conditioned:
+            note = ""
+            if abs(diag_mean - 1.0) > 1.0:
+                note = (f" (diag(A) mean={diag_mean:.2f}≠1 → steps a bit "
+                        f"{'small' if diag_mean > 1 else 'large'}, minor)")
+            print(f"  -> GOOD: cond={cond:.1f}, implied tree depth "
+                  f"~{implied_depth} (≤ typical max_tree_depth). "
+                  f"NUTS should mix.{note}")
+        elif diag_mean < 0.2:
+            if using_block:
+                print("  -> diag(A) ≪ 1: directions are over-shrunk — the GMRF "
+                      "prior is likely double-counted (block add_prior_diag=True "
+                      "AND whiten_gmrf). Re-estimate the block with "
+                      "add_prior_diag=False when combining with whitening.")
+            else:
+                print("  -> diag(A) ≪ 1: the IMM over-shrinks; re-estimate at a "
+                      "better-converged u_map.")
+        elif diag_mean > 5.0:
+            print("  -> diag(A) ≫ 1: under-preconditioned / poorly scaled "
+                  "(e.g. identity, or a diagonal estimate that is off).")
+        elif cond >= 100.0:
+            if using_block:
+                print("  -> cond still high with a block: residual correlation "
+                      "is cross-pixel (spatial). Add whiten_gmrf — with the "
+                      "block estimated via add_prior_diag=False to avoid "
+                      "double-counting the prior.")
+            else:
+                print("  -> diag(A)~1 but cond≫1: leftover ill-conditioning is "
+                      "OFF-DIAGONAL (intra-pixel correlation). A better diagonal "
+                      "won't help — add mass_chol (estimate_gn_block_diag_imm"
+                      "[_fast]) and/or whiten_gmrf.")
         else:
-            print("  -> IMM looks good: well-scaled and well-conditioned.")
+            print("  -> acceptable: moderately conditioned.")
 
     return {
         "diag_A_mean": diag_mean,
