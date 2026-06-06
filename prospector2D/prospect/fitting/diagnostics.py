@@ -289,9 +289,10 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
             var = unc**2
             safe_var = jnp.where(mask, var, 1.0)
             chi2 = jnp.sum(residual**2 / safe_var)
-            n_data = jnp.sum(mask)
-            lnp = lnp - 0.5 * (chi2 + n_data * jnp.log(2 * jnp.pi)
-                                + jnp.sum(jnp.where(mask, jnp.log(safe_var), 0.0)))
+            # Theta-independent Gaussian normalization terms are omitted to match
+            # JaxSceneModel.build_log_posterior_fn (see note there). Keeps this
+            # diagnostic's reported lnp consistent with the sampler's log p.
+            lnp = lnp - 0.5 * chi2
         return lnp
 
     # Spatial prior

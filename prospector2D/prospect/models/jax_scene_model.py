@@ -806,6 +806,18 @@ class JaxSceneModel(ProspectorParams):
             )
 
             # --- Chi-squared likelihood ---
+            # The Gaussian normalization terms -- n_data*log(2*pi) and
+            # sum(log(var)) -- are theta-INDEPENDENT constants in this 2D path
+            # (the uncertainties are fixed; there is no jitter/outlier noise
+            # parameter). They are intentionally omitted: dropping a constant
+            # leaves the posterior shape, gradients, and samples unchanged, but
+            # keeps |log p| small (~0.5*dof) instead of ~1e6 for maggie-scale
+            # fluxes. That large constant offset is dominated by sum(log(var))
+            # for tiny maggie uncertainties and, if retained, destroys float32
+            # precision in the NUTS energy / accept-reject and U-turn checks
+            # (the ULP near 1e6 is ~0.25, larger than the energy drift NUTS
+            # must resolve). If a theta-DEPENDENT noise parameter is ever added,
+            # the log(var) term becomes informative and must be restored here.
             lnp_data = 0.0
             for pred, flux, unc, mask in zip(predictions, obs_flux_list,
                                              obs_unc_list, obs_mask_list):
@@ -814,9 +826,7 @@ class JaxSceneModel(ProspectorParams):
                 # Avoid division by zero in masked pixels
                 safe_var = jnp.where(mask, var, 1.0)
                 chi2 = jnp.sum(residual**2 / safe_var)
-                n_data = jnp.sum(mask)
-                lnp_data = lnp_data - 0.5 * (chi2 + n_data * jnp.log(2 * jnp.pi)
-                                              + jnp.sum(jnp.where(mask, jnp.log(safe_var), 0.0)))
+                lnp_data = lnp_data - 0.5 * chi2
 
             # --- Spatial priors (operate on physical theta) ---
             lnp_spatial = 0.0
