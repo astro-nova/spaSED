@@ -184,11 +184,26 @@ def run_jax_chees(observations, model, sps,
         print(f"  ChEES tuned_params keys: {list(tuned_params.keys())}")
 
     adapted_step_size = float(np.asarray(tuned_params["step_size"]).mean())
-    trajectory_length = float(np.asarray(tuned_params.get("trajectory_length",
-                                                          tuned_params.get("integration_steps", 1.0))).mean())
+    if "trajectory_length" in tuned_params:
+        trajectory_length = float(np.asarray(tuned_params["trajectory_length"]).mean())
+    elif "integration_steps" in tuned_params:
+        trajectory_length = float(np.asarray(tuned_params["integration_steps"]).mean()) * adapted_step_size
+    elif "integration_steps_fn" in tuned_params:
+        fn = tuned_params["integration_steps_fn"]
+        probe_keys = jax.random.split(jax.random.PRNGKey(0), 64)
+        steps_samples = np.asarray([int(fn(k)) for k in probe_keys])
+        mean_steps = float(steps_samples.mean())
+        trajectory_length = mean_steps * adapted_step_size
+    else:
+        trajectory_length = float("nan")
+        steps_samples = None
     if verbose:
         print(f"  Adapted step size: {adapted_step_size:.3e}")
         print(f"  Adapted trajectory length: {trajectory_length:.3e}")
+        if "integration_steps_fn" in tuned_params:
+            print(f"  Integration steps: mean={mean_steps:.1f}, "
+                  f"range=[{steps_samples.min()}, {steps_samples.max()}], "
+                  f"median={int(np.median(steps_samples))}")
 
     # ---- Production sampling ----
     if verbose:
