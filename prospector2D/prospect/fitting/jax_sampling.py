@@ -1494,7 +1494,16 @@ def run_jax_nuts(observations, model, sps,
                                      max_num_doublings=max_tree_depth)
         state = init_sampler.init(initial_position)
 
-        log_step = float(np.log(initial_step_size))
+        # Nesterov dual-averaging step-size adaptation (the same scheme BlackJAX's
+        # window_adaptation uses internally), driving only the step size while the
+        # fixed identity/mass_chol IMM stays put. Replaces the old hand-rolled
+        # Robbins-Monro integrator, which overshot, used a fixed-timescale learning
+        # rate that ignored num_warmup (so half the warmup was wasted on the
+        # transient regardless of budget), and read out an un-averaged final step.
+        from blackjax.adaptation.step_size import dual_averaging_adaptation
+        da_init, da_update, da_final = dual_averaging_adaptation(target_acceptance)
+        da_state = da_init(initial_step_size)
+
         accept_hist, div_hist, nstep_hist = [], [], []
 
         rng_key, warmup_rng = jax.random.split(rng_key)
@@ -1502,7 +1511,10 @@ def run_jax_nuts(observations, model, sps,
 
         report_every = max(1, num_warmup // 20)
         for i in range(num_warmup):
-            step_size_j = jnp.asarray(np.exp(log_step), dtype=_float_dtype())
+            # Run each warmup step at the running (non-averaged) step size; the
+            # averaged value is only used for production. da_state.log_step_size is
+            # the same state field window_adaptation reads for its running step.
+            step_size_j = jnp.asarray(np.exp(da_state.log_step_size), dtype=_float_dtype())
             state, info = warmup_step(state, warmup_keys[i], step_size_j)
             accept = float(info.acceptance_rate)
             n_leap = int(info.num_integration_steps)
@@ -1510,16 +1522,16 @@ def run_jax_nuts(observations, model, sps,
             accept_hist.append(accept)
             div_hist.append(is_div)
             nstep_hist.append(n_leap)
-            # Robbins-Monro update on log step size, decaying learning rate
-            eta = 0.05 / (1.0 + i / 50.0)
-            log_step = log_step + eta * (accept - target_acceptance)
+            # update() takes the acceptance rate directly (computes the error internally)
+            da_state = da_update(da_state, info.acceptance_rate)
 
             if verbose and (i + 1) % report_every == 0:
                 print(f"    warmup {i+1:4d}/{num_warmup}: "
-                      f"accept={accept:.3f}, step={np.exp(log_step):.3e}, "
+                      f"accept={accept:.3f}, step={float(step_size_j):.3e}, "
                       f"n_leap={n_leap}, div={is_div}")
 
-        adapted_step_size = jnp.asarray(np.exp(log_step), dtype=_float_dtype())
+        # Polyak-averaged step size (final()), not the last running value.
+        adapted_step_size = jnp.asarray(da_final(da_state), dtype=_float_dtype())
         inverse_mass_matrix = imm_j
         last_state = state
 
