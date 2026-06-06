@@ -845,8 +845,35 @@ class JaxSceneModel(ProspectorParams):
                 u_eff = apply_inverse_mass_transform(u_eff)
                 return u_eff
 
+            def u_to_z(u):
+                """Map bare-bijection u-space to sampler-space z (forward reparam).
+
+                Use this to transform an unconstrained-space point (e.g. a u_map
+                from MAP optimization run without reparam) into the coordinates
+                that the reparam-enabled log_posterior actually consumes.
+                """
+                z = apply_inverse_whitening(u)
+                z = apply_inverse_mass_transform(z)
+                return z
+
+            def z_to_u(z):
+                """Map sampler-space z to bare-bijection u-space (inverse reparam)."""
+                u = apply_mass_transform(z)
+                u = apply_whitening(u)
+                return u
+
+            unconstrain_with_reparam.u_to_z = u_to_z
+            unconstrain_with_reparam.z_to_u = z_to_u
+            constrain_with_reparam.u_to_z = u_to_z
+            constrain_with_reparam.z_to_u = z_to_u
+
             return log_posterior, constrain_with_reparam, unconstrain_with_reparam
 
+        identity = lambda x: x
+        unconstrain.u_to_z = identity
+        unconstrain.z_to_u = identity
+        constrain.u_to_z = identity
+        constrain.z_to_u = identity
         return log_posterior, constrain, unconstrain
 
     def get_pixel_map(self, param_name):

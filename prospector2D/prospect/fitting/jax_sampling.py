@@ -285,6 +285,11 @@ def estimate_diag_inverse_mass_matrix(observations, model, sps,
             u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
         else:
             u_map = jnp.asarray(u_map, dtype=_float_dtype())
+            # Forward-transform u-space MAP into sampler-space z when whitening
+            # is active; otherwise the HVP probes a non-MAP point. See note in
+            # assess_inverse_mass_matrix.
+            if whiten_gmrf is not None:
+                u_map = unconstrain_fn.u_to_z(u_map)
 
         neg_grad = jax.grad(lambda u: -log_posterior_fn(u))
 
@@ -428,9 +433,17 @@ def assess_inverse_mass_matrix(observations, model, sps,
         )
 
         if u_map is None:
+            # unconstrain_fn returns sampler-space (z) when reparam is active.
             u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
         else:
             u_map = jnp.asarray(u_map, dtype=_float_dtype())
+            # User-supplied u_map is in bare-bijection u-space (the MAP
+            # optimizer runs without reparam). When reparam is active, the
+            # log_posterior consumes sampler-space z, so we must forward-
+            # transform u -> z before probing the Hessian, or we'd be
+            # measuring curvature at a random non-MAP point.
+            if whiten_gmrf is not None or mass_chol is not None:
+                u_map = unconstrain_fn.u_to_z(u_map)
 
         s = jnp.sqrt(jnp.asarray(inverse_mass_matrix, dtype=_float_dtype()))
         neg_grad = jax.grad(lambda u: -log_posterior_fn(u))
