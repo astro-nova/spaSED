@@ -190,8 +190,13 @@ def run_jax_chees(observations, model, sps,
         trajectory_length = float(np.asarray(tuned_params["integration_steps"]).mean()) * adapted_step_size
     elif "integration_steps_fn" in tuned_params:
         fn = tuned_params["integration_steps_fn"]
-        probe_keys = jax.random.split(jax.random.PRNGKey(0), 64)
-        steps_samples = np.asarray([int(fn(k)) for k in probe_keys])
+        next_arg_fn = tuned_params["next_random_arg_fn"]
+        arg = jnp.asarray(0, dtype=jnp.int32)
+        steps_list = []
+        for _ in range(64):
+            steps_list.append(int(fn(arg)))
+            arg = next_arg_fn(arg)
+        steps_samples = np.asarray(steps_list)
         mean_steps = float(steps_samples.mean())
         trajectory_length = mean_steps * adapted_step_size
     else:
