@@ -541,7 +541,8 @@ def assess_inverse_mass_matrix(observations, model, sps,
                 print("  -> diag(A) ≪ 1: directions are over-shrunk — the GMRF "
                       "prior is likely double-counted (block add_prior_diag=True "
                       "AND whiten_gmrf). Re-estimate the block with "
-                      "add_prior_diag=False when combining with whitening.")
+                      "add_gmrf_diag=False (keep add_bijection_diag=True) for "
+                      "the whitened params.")
             else:
                 print("  -> diag(A) ≪ 1: the IMM over-shrinks; re-estimate at a "
                       "better-converged u_map.")
@@ -552,8 +553,9 @@ def assess_inverse_mass_matrix(observations, model, sps,
             if using_block:
                 print("  -> cond still high with a block: residual correlation "
                       "is cross-pixel (spatial). Add whiten_gmrf — with the "
-                      "block estimated via add_prior_diag=False to avoid "
-                      "double-counting the prior.")
+                      "block estimated via add_gmrf_diag=False (keep "
+                      "add_bijection_diag=True) for the whitened params to "
+                      "avoid double-counting the prior.")
             else:
                 print("  -> diag(A)~1 but cond≫1: leftover ill-conditioning is "
                       "OFF-DIAGONAL (intra-pixel correlation). A better diagonal "
@@ -785,10 +787,20 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
                                   pixel_block_indices, layout):
     """Analytical GMRF + bijection log-Jacobian additions to block diagonals.
 
+    The two contributions are returned **separately** so callers can add them
+    independently. This matters when a parameter is GMRF-whitened: whitening
+    absorbs the GMRF prior into the sampling coordinate, so its ``gmrf_add``
+    must be dropped to avoid double-counting — but the bijection log-Jacobian
+    Hessian (``bij_add``) lives *outside* the whitening (the DCT acts under the
+    bijection) and must still be added, or a bounded, data-uninformative
+    parameter's block is left near-singular.
+
     Returns
     -------
-    diag_add : ndarray of shape ``(n_pix, n_block)``
-        Per-(pixel, block-column) diagonal contribution to add to ``H_blocks``.
+    gmrf_add : ndarray of shape ``(n_pix, n_block)``
+        Per-(pixel, block-column) GMRF prior diagonal contribution.
+    bij_add : ndarray of shape ``(n_pix, n_block)``
+        Per-(pixel, block-column) bijection log-Jacobian Hessian contribution.
     """
     from ..models.spatial_priors import GMRFPrior  # local import to avoid cycle
 
@@ -853,18 +865,19 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
                 for name, lam in prior.smoothing.items():
                     gmrf_lam[name] = gmrf_lam.get(name, 0.0) + float(lam)
 
-    diag_add = np.zeros((n_pix, n_block), dtype=np.float64)
+    gmrf_add = np.zeros((n_pix, n_block), dtype=np.float64)
+    bij_add = np.zeros((n_pix, n_block), dtype=np.float64)
     for k, (name, _c) in enumerate(layout):
         idx = pixel_block_indices[:, k]              # (n_pix,)
         fp2 = fprime[idx] ** 2
         # GMRF: chain-ruled per-pixel diagonal contribution.
         lam = gmrf_lam.get(name, 0.0)
         if lam > 0.0:
-            diag_add[:, k] += lam * nbr_flat * fp2
+            gmrf_add[:, k] += lam * nbr_flat * fp2
         # Bijection log-Jacobian: per-dim diagonal Hessian (no chain rule needed
         # since it's already in u-space).
-        diag_add[:, k] += neg_logjac_diag[idx]
-    return diag_add.astype(np.float32)
+        bij_add[:, k] += neg_logjac_diag[idx]
+    return gmrf_add.astype(np.float32), bij_add.astype(np.float32)
 
 
 def estimate_gn_block_diag_imm(observations, model, sps,
@@ -873,6 +886,8 @@ def estimate_gn_block_diag_imm(observations, model, sps,
                                 batch_size=8,
                                 jitter_factor=1e-6,
                                 add_prior_diag=True,
+                                add_gmrf_diag=None,
+                                add_bijection_diag=None,
                                 estimation_dtype="float32",
                                 low_memory=False,
                                 verbose=True):
@@ -916,9 +931,19 @@ def estimate_gn_block_diag_imm(observations, model, sps,
         (much smaller than the Hutchinson estimator since GN blocks are PSD by
         construction; jitter only handles numerical edge cases).
     add_prior_diag : bool, optional
-        If True (default), add analytical GMRF + bijection log-Jacobian
-        contributions to block diagonals. Helps faint-data pixels by giving
-        them a real prior-derived curvature floor.
+        Master default for the two finer flags below. If True (default), add
+        analytical GMRF + bijection log-Jacobian contributions to block
+        diagonals. Helps faint-data pixels by giving them a real prior-derived
+        curvature floor.
+    add_gmrf_diag : bool or None, optional
+        Whether to add the GMRF prior diagonal. If None (default), follows
+        ``add_prior_diag``. Set False for parameters whose GMRF prior is
+        handled by ``whiten_gmrf`` (else the prior is double-counted).
+    add_bijection_diag : bool or None, optional
+        Whether to add the bijection log-Jacobian Hessian diagonal. If None
+        (default), follows ``add_prior_diag``. Keep True even when whitening:
+        the bijection acts under the whitening, so a bounded,
+        data-uninformative block is left near-singular without it.
 
     Returns
     -------
@@ -1053,18 +1078,25 @@ def estimate_gn_block_diag_imm(observations, model, sps,
     if verbose:
         print(f"  Data Hessian time: {t_data:.1f}s")
 
-    # Add analytical prior + log-Jacobian diagonal contributions.
-    if add_prior_diag:
-        diag_add = _gn_prior_diag_contributions(
+    # Add analytical prior + log-Jacobian diagonal contributions. The GMRF and
+    # bijection parts are gated independently so whitened params can keep the
+    # bijection curvature while dropping the (whitening-absorbed) GMRF prior.
+    _add_gmrf = add_prior_diag if add_gmrf_diag is None else add_gmrf_diag
+    _add_bij = add_prior_diag if add_bijection_diag is None else add_bijection_diag
+    if _add_gmrf or _add_bij:
+        gmrf_add, bij_add = _gn_prior_diag_contributions(
             model, u_map, spatial_priors,
             theta_index, n_y, n_x,
             pixel_block_indices, layout)
+        diag_add = ((gmrf_add if _add_gmrf else 0.0)
+                    + (bij_add if _add_bij else 0.0))
         # Add diag_add to the diagonal of each block.
         diag_idx = np.arange(n_block)
         H_blocks[:, diag_idx, diag_idx] += diag_add
         if verbose:
             n_helped = int((diag_add > 0).sum())
-            print(f"  Prior diagonal added to {n_helped}/{n_pix * n_block} "
+            print(f"  Prior diagonal added (gmrf={_add_gmrf}, "
+                  f"bijection={_add_bij}) to {n_helped}/{n_pix * n_block} "
                   f"block-diag entries (median contribution: "
                   f"{float(np.median(diag_add[diag_add > 0])) if n_helped else 0:.3e})")
 
@@ -1147,6 +1179,8 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
                                     spatial_priors=None,
                                     jitter_factor=1e-6,
                                     add_prior_diag=True,
+                                    add_gmrf_diag=None,
+                                    add_bijection_diag=None,
                                     w_chunk=512,
                                     estimation_dtype="float32",
                                     verbose=True):
@@ -1186,7 +1220,8 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
     Parameters
     ----------
     observations, model, sps, spatial_priors, u_map, jitter_factor,
-    add_prior_diag, estimation_dtype, verbose :
+    add_prior_diag, add_gmrf_diag, add_bijection_diag, estimation_dtype,
+    verbose :
         As in :func:`estimate_gn_block_diag_imm`.
     w_chunk : int, optional
         Number of spatial-response probes (model pixels) evaluated per vmapped
@@ -1296,15 +1331,20 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
 
     H_blocks = np.asarray(H_blocks, dtype=np.float64)
 
-    if add_prior_diag:
-        diag_add = _gn_prior_diag_contributions(
+    _add_gmrf = add_prior_diag if add_gmrf_diag is None else add_gmrf_diag
+    _add_bij = add_prior_diag if add_bijection_diag is None else add_bijection_diag
+    if _add_gmrf or _add_bij:
+        gmrf_add, bij_add = _gn_prior_diag_contributions(
             model, u_map, spatial_priors, theta_index, n_y, n_x,
             pixel_block_indices, layout)
+        diag_add = ((gmrf_add if _add_gmrf else 0.0)
+                    + (bij_add if _add_bij else 0.0))
         diag_idx = np.arange(n_block)
         H_blocks[:, diag_idx, diag_idx] += diag_add
         if verbose:
             n_helped = int((diag_add > 0).sum())
-            print(f"  Prior diagonal added to {n_helped}/{n_pix * n_block} "
+            print(f"  Prior diagonal added (gmrf={_add_gmrf}, "
+                  f"bijection={_add_bij}) to {n_helped}/{n_pix * n_block} "
                   f"block-diag entries")
 
     chol, inv_blocks, n_jittered = _cholesky_blocks(
@@ -1333,6 +1373,7 @@ def run_jax_nuts(observations, model, sps,
                  initial_inverse_mass_matrix=None,
                  whiten_gmrf=None,
                  mass_chol=None,
+                 adapt_imm_with_mass_chol=False,
                  rng_seed=0,
                  verbose=True,
                  warmup_only=False,
@@ -1388,6 +1429,19 @@ def run_jax_nuts(observations, model, sps,
         precompute via :py:func:`estimate_diag_inverse_mass_matrix` from a
         MAP estimate, then pass here to skip the slow mass-matrix learning
         phase of warmup.
+
+    adapt_imm_with_mass_chol : bool, optional
+        Only relevant when ``mass_chol`` is supplied. By default (False), a
+        ``mass_chol`` run uses an identity sampler IMM with step-size-only
+        adaptation, since the block reparam already encodes the per-pixel
+        metric. Set True to instead run full window adaptation *on top of*
+        the block reparam, learning a diagonal IMM in the reparameterized
+        sampling space. This mops up residual per-axis scaling the per-pixel
+        blocks miss — notably, it gives wide/flat directions a large diagonal
+        IMM (≈ their marginal variance), enlarging NUTS steps along them.
+        Requires a roughly stationary warmup to estimate variances well; if
+        the chain is still relaxing from the start point, pre-relax first.
+        Default: False.
 
     rng_seed : int, optional
         Random seed. Default: 0.
@@ -1459,12 +1513,21 @@ def run_jax_nuts(observations, model, sps,
 
     # When mass_chol absorbs the block IMM, the optimal IMM in sampling space
     # is ~identity. Default to identity + step-size-only adaptation rather
-    # than re-learning what mass_chol already encodes.
+    # than re-learning what mass_chol already encodes. The exception is
+    # ``adapt_imm_with_mass_chol``: there we *want* window adaptation to learn a
+    # diagonal IMM on top of the block reparam, mopping up the residual scaling
+    # the per-pixel blocks miss (e.g. inflating wide/flat directions' steps).
     if (mass_chol is not None and initial_inverse_mass_matrix is None
-            and warmup_result is None):
+            and warmup_result is None and not adapt_imm_with_mass_chol):
         initial_inverse_mass_matrix = np.ones(ndim, dtype=np.float32)
         if verbose:
             print("  Defaulting sampler IMM to identity (mass_chol active).")
+    elif (mass_chol is not None and adapt_imm_with_mass_chol
+            and initial_inverse_mass_matrix is None and warmup_result is None
+            and verbose):
+        print("  mass_chol active + adapt_imm_with_mass_chol=True: running "
+              "window adaptation for a diagonal IMM on top of the block "
+              "reparam.")
 
     if warmup_result is not None:
         # Reuse tuned warmup state/parameters from a previous run
