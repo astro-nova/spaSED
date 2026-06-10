@@ -63,6 +63,17 @@ class ImageObservation:
         ``flux_maggies = flux_counts * 10^(-0.4 * zeropoint)``.
         If None (default), flux must already be in maggies.
 
+    error_floor : float, optional
+        Fractional systematic error floor. If provided, the per-pixel
+        uncertainty becomes ``sqrt(unc^2 + (error_floor * |flux|)^2)``
+        (applied after any zeropoint conversion). Recommended ~0.01-0.02
+        to encode the SED emulator's accuracy: speculator is only ~1%
+        accurate, so pixels with SNR >> 100 are otherwise fit below the
+        model's own systematic floor (overconfident posteriors shaped by
+        emulator artifacts). Capping SNR at ~1/error_floor also keeps
+        float32 sampling inside its precision budget. Default None
+        (no floor).
+
     noise : NoiseModel, optional
         Noise model instance for likelihood evaluation.
 
@@ -74,7 +85,7 @@ class ImageObservation:
 
     def __init__(self, flux, uncertainty, mask, filter_name,
                  psf, pixel_scale, model_pixel_scale, psf_supersampling=1.0,
-                 zeropoint=None, noise=None, name=None):
+                 zeropoint=None, error_floor=None, noise=None, name=None):
 
         flux = np.asarray(flux, dtype=float)
         uncertainty = np.asarray(uncertainty, dtype=float)
@@ -83,6 +94,10 @@ class ImageObservation:
             counts_to_maggies = 10 ** (-0.4 * zeropoint)
             flux = flux * counts_to_maggies
             uncertainty = uncertainty * counts_to_maggies
+
+        self.error_floor = error_floor
+        if error_floor is not None and error_floor > 0:
+            uncertainty = np.hypot(uncertainty, error_floor * np.abs(flux))
 
         self.flux = flux
         self.uncertainty = uncertainty

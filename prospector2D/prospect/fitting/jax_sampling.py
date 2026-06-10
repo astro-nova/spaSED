@@ -251,12 +251,15 @@ def run_jax_optimize(observations, model, sps,
         # Bare-bijection coordinates of the current best (identity when
         # center=False).
         u_map_bare = np.asarray(constrain_fn.z_to_u(u_best))
+        # The gain in lnp this stage = the centered objective scipy actually
+        # minimized (it starts each re-centered stage at ~0; the offset
+        # cancels in the difference).
+        stage_gain = float(val0) - float(res.fun)
         if verbose:
             print(f"  [stage {stage + 1}/{n_stages}] {res.message} "
-                  f"(nit={res.nit}, -lnP = {float(res.fun) - lnp_offset:.6e})")
-        # Stop the ladder once a stage stops paying (the offset cancels in
-        # the difference, so this is the absolute lnp gain of this stage).
-        stage_gain = float(val0) - float(res.fun)
+                  f"(nit={res.nit}, -lnP = {float(res.fun) - lnp_offset:.6e}, "
+                  f"stage gain = {stage_gain:.3e})")
+        # Stop the ladder once a stage stops paying.
         if stage_gain < recenter_min_gain:
             if verbose and stage + 1 < n_stages:
                 print(f"  Stage gain {stage_gain:.3e} < recenter_min_gain="
