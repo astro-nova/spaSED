@@ -271,27 +271,95 @@ def _batched_ratios_to_masses(logmass, logsfr_ratios, agebins):
     return m1[:, None] * coeffs                                       # (N, nbins)
 
 
-def nonpar_recent_sfr(logmass, logsfr_ratios, agebins, sfr_period=0.1):
-    """vectorized over samples (first axis of `logmass`/`logsfr_ratios`)
-    """
+def _recent_sfr_block(logmass, logsfr_ratios, agebins, ft, sfr_period):
+    """Compute recent SFR for one block of samples (no chunking)."""
     masses = _batched_ratios_to_masses(logmass, logsfr_ratios, agebins)
-    ages = 10**(agebins - 9)
-    # fractional coverage of the bin by the sfr period
-    ft = np.clip((sfr_period - ages[:, 0]) / (ages[:, 1] - ages[:, 0]), 0., 1)
     mformed = (ft * masses).sum(axis=-1)
     return mformed / (sfr_period * 1e9)
 
 
-def nonpar_mwa(logmass, logsfr_ratios, agebins):
-    """mass-weighted age, vectorized
+def nonpar_recent_sfr(logmass, logsfr_ratios, agebins, sfr_period=0.1,
+                      chunksize=None, progress=False):
+    """vectorized over samples (first axis of `logmass`/`logsfr_ratios`)
+
+    Parameters
+    ----------
+    chunksize : int (optional)
+        If given, process the samples in blocks of this many at a time instead
+        of all at once. This bounds peak memory (the intermediate mass array is
+        (chunksize, nbins) rather than (nsamples, nbins)) and lets `progress`
+        show a tqdm bar. If None, all samples are processed in a single
+        vectorized call.
+    progress : bool (optional, default: False)
+        If True (and `chunksize` is set), display a tqdm progress bar over the
+        chunks.
     """
-    sfrs = np.array([ratios_to_sfrs(logm, sr, agebins)
-                     for logm, sr in zip(logmass, logsfr_ratios)])
-    ages = 10**(agebins)
-    dtsq = (ages[:, 1]**2 - ages[:, 0]**2) / 2
-    mwa = [(dtsq * sfr).sum() / 10**logm
-           for sfr, logm in zip(sfrs, logmass)]
-    return np.array(mwa) / 1e9
+    ages = 10**(agebins - 9)
+    # fractional coverage of the bin by the sfr period
+    ft = np.clip((sfr_period - ages[:, 0]) / (ages[:, 1] - ages[:, 0]), 0., 1)
+
+    logmass = np.asarray(logmass, dtype=float)
+    logsfr_ratios = np.asarray(logsfr_ratios, dtype=float)
+    nsamples = logmass.reshape(logmass.shape[0], -1).shape[0]
+
+    if chunksize is None:
+        return _recent_sfr_block(logmass, logsfr_ratios, agebins, ft, sfr_period)
+
+    starts = range(0, nsamples, chunksize)
+    if progress:
+        from tqdm import tqdm
+        starts = tqdm(starts, total=(nsamples + chunksize - 1) // chunksize)
+
+    out = np.empty(nsamples, dtype=float)
+    for start in starts:
+        sl = slice(start, start + chunksize)
+        out[sl] = _recent_sfr_block(logmass[sl], logsfr_ratios[sl],
+                                    agebins, ft, sfr_period)
+    return out
+
+
+def _mwa_block(logmass, logsfr_ratios, agebins, midpoint):
+    """Mass-weighted age (Gyr) for one block of samples (no chunking)."""
+    masses = _batched_ratios_to_masses(logmass, logsfr_ratios, agebins)  # (N, nbins)
+    # masses.sum(-1) == 10**logmass by construction
+    mwa = (midpoint * masses).sum(axis=-1) / masses.sum(axis=-1)
+    return mwa / 1e9
+
+
+def nonpar_mwa(logmass, logsfr_ratios, agebins, chunksize=None, progress=False):
+    """mass-weighted age (Gyr), vectorized over samples (first axis of
+    `logmass`/`logsfr_ratios`)
+
+    Parameters
+    ----------
+    chunksize : int (optional)
+        If given, process the samples in blocks of this many at a time. Bounds
+        peak memory and enables the `progress` bar. If None, all samples are
+        processed in a single vectorized call.
+    progress : bool (optional, default: False)
+        If True (and `chunksize` is set), display a tqdm progress bar.
+    """
+    ages = 10**agebins                            # bin edges in years
+    # dtsq * (mass / dt) reduces to mass * bin-midpoint age
+    midpoint = (ages[:, 1] + ages[:, 0]) / 2      # (nbins,)
+
+    logmass = np.asarray(logmass, dtype=float)
+    logsfr_ratios = np.asarray(logsfr_ratios, dtype=float)
+    nsamples = logmass.reshape(logmass.shape[0], -1).shape[0]
+
+    if chunksize is None:
+        return _mwa_block(logmass, logsfr_ratios, agebins, midpoint)
+
+    starts = range(0, nsamples, chunksize)
+    if progress:
+        from tqdm import tqdm
+        starts = tqdm(starts, total=(nsamples + chunksize - 1) // chunksize)
+
+    out = np.empty(nsamples, dtype=float)
+    for start in starts:
+        sl = slice(start, start + chunksize)
+        out[sl] = _mwa_block(logmass[sl], logsfr_ratios[sl], agebins, midpoint)
+    return out
 
 
 def sfh_to_cmf(sfrs, agebins):
