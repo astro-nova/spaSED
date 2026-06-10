@@ -75,14 +75,29 @@ def run_jax_optimize(observations, model, sps,
                      method="L-BFGS-B",
                      maxiter=500,
                      tol=1e-4,
+                     center=True,
+                     n_recenter=1,
                      verbose=True,
                      **min_opts):
     """Find the MAP estimate via gradient-based optimization.
 
     Uses JAX autodiff for exact gradients and ``scipy.optimize.minimize``
     for the optimizer (no extra dependencies). Optimization is performed
-    in the same unconstrained space used by NUTS, so the returned ``u_map``
-    can be handed directly to ``run_jax_nuts`` as an initial position.
+    in the same unconstrained space used by NUTS; the returned ``u_map``
+    is in **bare-bijection** coordinates regardless of ``center``, so it
+    feeds the IMM estimators and ``assess_inverse_mass_matrix`` unchanged.
+
+    Centering (``center=True``, default) optimizes the reference-centered
+    log-posterior (see ``JaxSceneModel.build_log_posterior_fn``) and then
+    **re-centers on the current best and re-solves** ``n_recenter`` times.
+    This matters for actually reaching the mode: scipy's L-BFGS-B stopping
+    test is *relative* (``df <= ftol * max(|f|, 1)``), so on an uncentered
+    objective of magnitude ~1e6 it stops once the gain per iteration drops
+    below ``tol * 1e6`` — typically thousands of lnp units short of the
+    optimum along sloppy directions (the chain then "finds a better point"
+    during sampling). Near a good reference the centered objective is O(1),
+    making the same ``tol`` effectively absolute, and the delta-chi2 form
+    keeps small improvements resolvable in float32.
 
     Parameters
     ----------
@@ -95,10 +110,22 @@ def run_jax_optimize(observations, model, sps,
         ``"Newton-CG"`` also work but require more memory.
 
     maxiter : int, optional
-        Maximum optimizer iterations. Default 500.
+        Maximum optimizer iterations **per stage**. Default 500.
 
     tol : float, optional
-        Convergence tolerance on log-posterior. Default 1e-4.
+        Convergence tolerance on log-posterior. Default 1e-4. With
+        ``center=True`` the later (re-centered) stages interpret this
+        near-absolutely; with ``center=False`` it is relative to the raw
+        |lnp| (see above).
+
+    center : bool, optional
+        Optimize the centered log-posterior. Default True.
+
+    n_recenter : int, optional
+        Number of re-centered refinement solves after the first stage
+        (each re-centers ``u_ref`` on the current best and restarts the
+        optimizer there). Each stage pays one JIT recompile. Default 1.
+        Ignored when ``center=False``.
 
     verbose : bool, optional
         Print progress every 10 iterations. Default True.
@@ -112,16 +139,22 @@ def run_jax_optimize(observations, model, sps,
         Dictionary with keys:
 
         - ``"theta_map"`` : ndarray, MAP estimate in physical parameter space
-        - ``"u_map"`` : ndarray, MAP in unconstrained space (pass as
-          ``initial_position`` to NUTS via ``model.theta = theta_map``)
-        - ``"log_posterior"`` : float, log-posterior at MAP
-        - ``"n_iter"`` : int, number of optimizer iterations used
-        - ``"n_fev"`` : int, number of function evaluations
-        - ``"success"`` : bool, scipy convergence flag
-        - ``"message"`` : str, scipy termination message
-        - ``"scipy_result"`` : full ``OptimizeResult`` for inspection
-        - ``"history"`` : list of (iter, log_posterior) tuples
-        - ``"constrain_fn"`` : the bijection (useful for post-hoc analysis)
+        - ``"u_map"`` : ndarray, MAP in **bare** unconstrained space (feed to
+          the IMM estimators; ``run_jax_nuts`` recenters itself from
+          ``model.theta``)
+        - ``"log_posterior"`` : float, **absolute** log-posterior at MAP
+          (centered value + offset; comparable across runs)
+        - ``"lnp_offset"`` : float, the final stage's centering constant
+        - ``"n_iter"`` : int, optimizer iterations summed over stages
+        - ``"n_fev"`` : int, function evaluations summed over stages
+        - ``"success"`` : bool, scipy convergence flag (final stage)
+        - ``"message"`` : str, scipy termination message (final stage)
+        - ``"scipy_result"`` : final stage's ``OptimizeResult`` (NOTE:
+          ``res.x`` is in the final stage's *centered* coordinates; use
+          ``"u_map"`` for the bare-space optimum)
+        - ``"history"`` : list of (iter, -lnP_absolute) tuples across stages
+        - ``"constrain_fn"`` : the final stage's bijection (input is the
+          centered coordinate when ``center=True``; carries ``.z_to_u``)
 
     duration : float
         Wall time in seconds.
@@ -129,74 +162,110 @@ def run_jax_optimize(observations, model, sps,
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
-    log_posterior_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
-        observations, sps, spatial_priors=spatial_priors)
-
     ndim = model.ndim
+    n_stages = 1 + max(0, int(n_recenter)) if center else 1
     if verbose:
         print(f"JAX MAP optimization: {ndim} free parameters, "
-              f"method={method}, maxiter={maxiter}")
-
-    # JIT a combined value+grad of -log_posterior (we minimize)
-    @jax.jit
-    def neg_value_and_grad(u):
-        val, grad = jax.value_and_grad(log_posterior_fn)(u)
-        return -val, -grad
-
-    # Initial position in unconstrained space
-    u0 = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
-    u0_np = np.asarray(u0, dtype=np.float64)
-
-    # Trigger compilation on init (separates compile time from optimize time)
-    t_compile = time.time()
-    val0, _ = neg_value_and_grad(u0)
-    val0.block_until_ready()
-    t_compile = time.time() - t_compile
-    if verbose:
-        print(f"  JIT compile + first eval: {t_compile:.1f}s, "
-              f"initial -lnP = {float(val0):.4e}")
+              f"method={method}, maxiter={maxiter}/stage"
+              + (f", centered ({n_stages} stages)" if center else ""))
 
     history = []
-
-    def scipy_objective(u_np):
-        u_j = jnp.asarray(u_np, dtype=_float_dtype())
-        val, grad = neg_value_and_grad(u_j)
-        return float(np.asarray(val, dtype=np.float64)), \
-               np.asarray(grad, dtype=np.float64)
-
-    def callback(u_np, *args):
-        # Some scipy methods pass (xk, OptimizeResult); accept either signature.
-        val, _ = scipy_objective(u_np)
-        history.append((len(history), val))
-        if verbose and len(history) % 10 == 0:
-            print(f"    iter {len(history):4d}: -lnP = {val:.6e}")
-
-    options = dict(maxiter=maxiter, disp=False)
-    options.update(min_opts)
-
+    u_ref = "init" if center else None
+    total_nit = 0
+    total_nfev = 0
     t_start = time.time()
-    res = minimize(
-        scipy_objective, u0_np,
-        jac=True, method=method, tol=tol,
-        callback=callback, options=options,
-    )
+
+    for stage in range(n_stages):
+        log_posterior_fn, constrain_fn, unconstrain_fn = \
+            model.build_log_posterior_fn(
+                observations, sps, spatial_priors=spatial_priors, u_ref=u_ref)
+        lnp_offset = float(getattr(log_posterior_fn, "lnp_offset", 0.0))
+
+        # JIT a combined value+grad of -log_posterior (we minimize).
+        # Recompiled per stage (the reference constants change).
+        @jax.jit
+        def neg_value_and_grad(u):
+            val, grad = jax.value_and_grad(log_posterior_fn)(u)
+            return -val, -grad
+
+        # Initial position: stage 0 starts from model.theta (exactly the
+        # origin when centered); re-centered stages start at the previous
+        # optimum, which IS the origin of the new coordinates.
+        if stage == 0:
+            u0 = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
+        else:
+            u0 = jnp.zeros(ndim, dtype=_float_dtype())
+        u0_np = np.asarray(u0, dtype=np.float64)
+
+        # Trigger compilation (separates compile time from optimize time)
+        t_compile = time.time()
+        val0, _ = neg_value_and_grad(u0)
+        val0.block_until_ready()
+        t_compile = time.time() - t_compile
+        if verbose:
+            print(f"  [stage {stage + 1}/{n_stages}] compile + first eval: "
+                  f"{t_compile:.1f}s, initial -lnP = "
+                  f"{float(val0) - lnp_offset:.6e}")
+
+        # Cache the most recent objective value so the progress callback
+        # doesn't pay a full extra forward+grad eval per iteration.
+        last_f = [float(val0)]
+
+        def scipy_objective(u_np):
+            u_j = jnp.asarray(u_np, dtype=_float_dtype())
+            val, grad = neg_value_and_grad(u_j)
+            f = float(np.asarray(val, dtype=np.float64))
+            last_f[0] = f
+            return f, np.asarray(grad, dtype=np.float64)
+
+        def callback(u_np, *args):
+            # Some scipy methods pass (xk, OptimizeResult); accept either.
+            # last_f is the most recent line-search eval — for L-BFGS-B that
+            # is the accepted iterate.
+            history.append((len(history), last_f[0] - lnp_offset))
+            if verbose and len(history) % 10 == 0:
+                print(f"    iter {len(history):4d}: -lnP = "
+                      f"{history[-1][1]:.6e}")
+
+        options = dict(maxiter=maxiter, disp=False)
+        options.update(min_opts)
+
+        res = minimize(
+            scipy_objective, u0_np,
+            jac=True, method=method, tol=tol,
+            callback=callback, options=options,
+        )
+        total_nit += int(res.nit)
+        total_nfev += int(res.nfev)
+
+        u_best = jnp.asarray(res.x, dtype=_float_dtype())
+        # Bare-bijection coordinates of the current best (identity when
+        # center=False).
+        u_map_bare = np.asarray(constrain_fn.z_to_u(u_best))
+        if verbose:
+            print(f"  [stage {stage + 1}/{n_stages}] {res.message} "
+                  f"(nit={res.nit}, -lnP = {float(res.fun) - lnp_offset:.6e})")
+        # Next stage re-centers on the current optimum.
+        u_ref = u_map_bare
+
     duration = time.time() - t_start
 
-    u_map = jnp.asarray(res.x, dtype=_float_dtype())
-    theta_map = np.asarray(constrain_fn(u_map))
-    final_lnp = float(-res.fun)
+    theta_map = np.asarray(constrain_fn(u_best))
+    final_lnp = float(-res.fun) + lnp_offset
 
     if verbose:
         print(f"  Converged: {res.success} ({res.message})")
-        print(f"  Final lnP = {final_lnp:.6e}, iters = {res.nit}, fevals = {res.nfev}")
+        print(f"  Final lnP = {final_lnp:.6e}, iters = {total_nit}, "
+              f"fevals = {total_nfev}")
         print(f"  Wall time: {duration:.1f}s")
 
     result = {
         "theta_map": theta_map,
-        "u_map": np.asarray(u_map),
+        "u_map": u_map_bare,
         "log_posterior": final_lnp,
-        "n_iter": int(res.nit),
-        "n_fev": int(res.nfev),
+        "lnp_offset": lnp_offset,
+        "n_iter": total_nit,
+        "n_fev": total_nfev,
         "success": bool(res.success),
         "message": str(res.message),
         "scipy_result": res,
