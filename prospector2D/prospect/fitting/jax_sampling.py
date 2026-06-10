@@ -77,6 +77,7 @@ def run_jax_optimize(observations, model, sps,
                      tol=1e-4,
                      center=True,
                      n_recenter=1,
+                     recenter_min_gain=1.0,
                      verbose=True,
                      **min_opts):
     """Find the MAP estimate via gradient-based optimization.
@@ -122,10 +123,18 @@ def run_jax_optimize(observations, model, sps,
         Optimize the centered log-posterior. Default True.
 
     n_recenter : int, optional
-        Number of re-centered refinement solves after the first stage
-        (each re-centers ``u_ref`` on the current best and restarts the
-        optimizer there). Each stage pays one JIT recompile. Default 1.
-        Ignored when ``center=False``.
+        Maximum number of re-centered refinement solves after the first
+        stage (each re-centers ``u_ref`` on the current best and restarts
+        the optimizer there). Each stage pays one JIT recompile. Default 1;
+        set generously (e.g. 10) and let ``recenter_min_gain`` stop the
+        ladder. Ignored when ``center=False``.
+
+    recenter_min_gain : float, optional
+        Stop re-centering once a stage improves the log-posterior by less
+        than this many lnp units. The stage ladder converges geometrically
+        (each stage's ftol threshold scales with that stage's descent
+        depth), so this is the natural stopping rule. For sampling prep,
+        gains below ~sqrt(ndim) are already irrelevant. Default 1.0.
 
     verbose : bool, optional
         Print progress every 10 iterations. Default True.
@@ -245,6 +254,14 @@ def run_jax_optimize(observations, model, sps,
         if verbose:
             print(f"  [stage {stage + 1}/{n_stages}] {res.message} "
                   f"(nit={res.nit}, -lnP = {float(res.fun) - lnp_offset:.6e})")
+        # Stop the ladder once a stage stops paying (the offset cancels in
+        # the difference, so this is the absolute lnp gain of this stage).
+        stage_gain = float(val0) - float(res.fun)
+        if stage_gain < recenter_min_gain:
+            if verbose and stage + 1 < n_stages:
+                print(f"  Stage gain {stage_gain:.3e} < recenter_min_gain="
+                      f"{recenter_min_gain:g}; stopping re-centering early.")
+            break
         # Next stage re-centers on the current optimum.
         u_ref = u_map_bare
 
