@@ -239,12 +239,42 @@ def ratios_to_sfrs(logmass, logsfr_ratios, agebins):
     return sfrs
 
 
-def nonpar_recent_sfr(logmass, logsfr_ratios, agebins, sfr_period=0.1):
-    """vectorized
+def _batched_ratios_to_masses(logmass, logsfr_ratios, agebins):
+    """Vectorized form of `..models.transforms.logsfr_ratios_to_masses` over a
+    batch of samples.
+
+    Parameters
+    ----------
+    logmass : ndarray of shape (nsamples,) or (nsamples, 1)
+    logsfr_ratios : ndarray of shape (nsamples, nbins - 1)
+    agebins : ndarray of shape (nbins, 2)
+
+    Returns
+    -------
+    masses : ndarray of shape (nsamples, nbins)
     """
-    masses = [logsfr_ratios_to_masses(np.squeeze(logm), np.squeeze(sr), agebins)
-              for logm, sr in zip(logmass, logsfr_ratios)]
-    masses = np.array(masses)
+    logmass = np.asarray(logmass, dtype=float).reshape(-1)            # (N,)
+    logsfr_ratios = np.asarray(logsfr_ratios, dtype=float)
+    logsfr_ratios = logsfr_ratios.reshape(logmass.shape[0], -1)       # (N, nbins-1)
+    nbins = agebins.shape[0]
+
+    sratios = 10**np.clip(logsfr_ratios, -10, 10)                     # (N, nbins-1)
+    dt = (10**agebins[:, 1] - 10**agebins[:, 0])                      # (nbins,)
+
+    # coeffs[:, i] = (1 / prod_{j<i} sratios[:, j]) * dt[i] / dt[0]
+    # The dt product (prod(dt[1:i+1]) / prod(dt[:i])) telescopes to dt[i]/dt[0].
+    inv_cumprod = np.ones((logmass.shape[0], nbins))
+    inv_cumprod[:, 1:] = np.cumprod(1.0 / sratios, axis=1)
+    coeffs = inv_cumprod * (dt / dt[0])                               # (N, nbins)
+
+    m1 = (10**logmass) / coeffs.sum(axis=1)                           # (N,)
+    return m1[:, None] * coeffs                                       # (N, nbins)
+
+
+def nonpar_recent_sfr(logmass, logsfr_ratios, agebins, sfr_period=0.1):
+    """vectorized over samples (first axis of `logmass`/`logsfr_ratios`)
+    """
+    masses = _batched_ratios_to_masses(logmass, logsfr_ratios, agebins)
     ages = 10**(agebins - 9)
     # fractional coverage of the bin by the sfr period
     ft = np.clip((sfr_period - ages[:, 0]) / (ages[:, 1] - ages[:, 0]), 0., 1)
