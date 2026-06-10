@@ -21,6 +21,9 @@ except ImportError:
     HAS_TQDM = False
 
 from ..models.spatial_priors import SpatialPriorSet
+# Canonical implementation lives next to the mass_chol transform it must
+# match (jax_scene_model); the block-IMM estimators share it.
+from ..models.jax_scene_model import _build_pixel_block_indices
 from ..utils.jax_dtype import float_dtype as _float_dtype, use_float_dtype
 
 
@@ -179,7 +182,7 @@ def run_jax_optimize(observations, model, sps,
     )
     duration = time.time() - t_start
 
-    u_map = jnp.asarray(res.x, dtype=jnp.float32)
+    u_map = jnp.asarray(res.x, dtype=_float_dtype())
     theta_map = np.asarray(constrain_fn(u_map))
     final_lnp = float(-res.fun)
 
@@ -707,33 +710,8 @@ def estimate_block_diag_inverse_mass_matrix(observations, model, sps,
     H_blocks_np = np.asarray(H_blocks, dtype=np.float64)
 
     # Symmetrize, jitter, factor.
-    chol = np.zeros_like(H_blocks_np)
-    inv_blocks = np.zeros_like(H_blocks_np)
-    n_jittered = 0
-    eye = np.eye(n_block)
-    for i in range(n_pix):
-        H_i = 0.5 * (H_blocks_np[i] + H_blocks_np[i].T)
-        # Diagonal scale for jitter
-        diag_scale = max(np.abs(np.diag(H_i)).max(), 1.0)
-        eps = jitter * diag_scale
-        success = False
-        for attempt in range(6):
-            try:
-                L_i = np.linalg.cholesky(H_i + eps * eye)
-                success = True
-                if attempt > 0:
-                    n_jittered += 1
-                break
-            except np.linalg.LinAlgError:
-                eps *= 10.0
-        if not success:
-            # Fall back to a diagonal block scaled by the absolute diagonal
-            L_i = np.diag(np.sqrt(np.maximum(np.abs(np.diag(H_i)),
-                                              jitter * diag_scale)))
-            n_jittered += 1
-        chol[i] = L_i
-        # M_i^{-1} via cho_solve(L_i, I)
-        inv_blocks[i] = np.linalg.solve(L_i.T, np.linalg.solve(L_i, eye))
+    chol, inv_blocks, n_jittered = _cholesky_blocks(H_blocks_np, jitter,
+                                                    verbose)
 
     if verbose:
         print(f"  Sampling time: {t_sample:.1f}s")
@@ -751,35 +729,6 @@ def estimate_block_diag_inverse_mass_matrix(observations, model, sps,
     return chol.astype(np.float32), inv_blocks.astype(np.float32), info
 
 
-def _build_pixel_block_indices(spatial_names, spatial_npp, theta_index, n_pix):
-    """Build the (n_pix, n_block) index table for the per-pixel mass-matrix
-    transform with multi-component spatial parameters included.
-
-    Layout: spatial params in declaration order; each multi-component param
-    contributes its components in order. For pixel ``i`` and block column ``k``
-    corresponding to ``(name, c)``, the index into flat ``theta`` is
-
-    - ``theta_index[name].start + i``               if ``n_per_pixel == 1``
-    - ``theta_index[name].start + i * npp + c``     if ``n_per_pixel > 1``
-
-    Returns
-    -------
-    indices : ndarray of shape ``(n_pix, n_block)`` and dtype int32
-    layout : list of (name, component_index) of length n_block
-    """
-    cols = []
-    layout = []
-    for name in spatial_names:
-        npp = spatial_npp[name]
-        start = int(theta_index[name].start)
-        if npp == 1:
-            cols.append(start + np.arange(n_pix, dtype=np.int32))
-            layout.append((name, 0))
-        else:
-            for c in range(npp):
-                cols.append(start + np.arange(n_pix, dtype=np.int32) * npp + c)
-                layout.append((name, c))
-    return np.stack(cols, axis=1), layout
 
 
 def _gn_prior_diag_contributions(model, u_map, spatial_priors,
@@ -1002,15 +951,14 @@ def estimate_gn_block_diag_imm(observations, model, sps,
         from ..models.jax_scene_model import jax_predict
         shared_names = model._shared_param_names
         config_dict = model.config_dict
-        pix_scale = model.pixel_grid.pixel_scale
 
         def predict_flat_u(u):
             theta = constrain_fn(u)
             preds = jax_predict(
                 theta, sps, obs_data_list,
-                shared_names, spatial_names, spatial_npp,
-                theta_index, config_dict, n_pix, n_y, n_x,
-                pix_scale, combined_filter_matrix)
+                shared_names, spatial_names,
+                theta_index, config_dict, n_y, n_x,
+                combined_filter_matrix)
             flat = jnp.concatenate([p.reshape(-1) for p in preds])
             return jnp.where(obs_mask_concat, flat / sig_safe, 0.0)
 
@@ -1101,29 +1049,8 @@ def estimate_gn_block_diag_imm(observations, model, sps,
                   f"{float(np.median(diag_add[diag_add > 0])) if n_helped else 0:.3e})")
 
     # Cholesky each block.
-    chol = np.zeros_like(H_blocks)
-    inv_blocks = np.zeros_like(H_blocks)
-    n_jittered = 0
-    eye = np.eye(n_block)
-    for i in range(n_pix):
-        H_i = 0.5 * (H_blocks[i] + H_blocks[i].T)
-        diag_scale = max(np.abs(np.diag(H_i)).max(), 1.0)
-        eps = jitter_factor * diag_scale
-        success = False
-        for attempt in range(6):
-            try:
-                L_i = np.linalg.cholesky(H_i + eps * eye)
-                success = True
-                if attempt > 0:
-                    n_jittered += 1
-                break
-            except np.linalg.LinAlgError:
-                eps *= 10.0
-        if not success:
-            L_i = np.diag(np.sqrt(np.maximum(np.abs(np.diag(H_i)), eps)))
-            n_jittered += 1
-        chol[i] = L_i
-        inv_blocks[i] = np.linalg.solve(L_i.T, np.linalg.solve(L_i, eye))
+    chol, inv_blocks, n_jittered = _cholesky_blocks(H_blocks, jitter_factor,
+                                                    verbose)
 
     if verbose:
         print(f"  Jittered/fallback blocks: {n_jittered}/{n_pix}")
@@ -1374,6 +1301,7 @@ def run_jax_nuts(observations, model, sps,
                  whiten_gmrf=None,
                  mass_chol=None,
                  adapt_imm_with_mass_chol=False,
+                 center_at_init=True,
                  rng_seed=0,
                  verbose=True,
                  warmup_only=False,
@@ -1443,6 +1371,18 @@ def run_jax_nuts(observations, model, sps,
         the chain is still relaxing from the start point, pre-relax first.
         Default: False.
 
+    center_at_init : bool, optional
+        If True (default), recenter the sampling space and the likelihood on
+        the model's current ``theta`` (set it to the MAP first!). The
+        posterior is unchanged, but leapfrog positions become O(posterior
+        width) instead of O(|u_map|) and the data term is evaluated in
+        delta-chi2 form — both critical for float32 sampling (see
+        ``JaxSceneModel.build_log_posterior_fn``). The reference point is
+        stored in the result as ``"u_ref"`` and reused automatically when
+        resuming from ``warmup_result``. Note: ``result["log_posterior"]``
+        is then relative to the reference; the dropped constant is returned
+        as ``result["lnp_offset"]``.
+
     rng_seed : int, optional
         Random seed. Default: 0.
 
@@ -1465,6 +1405,8 @@ def run_jax_nuts(observations, model, sps,
         - ``"samples"`` : ndarray of shape ``(num_samples, ndim)``
           in physical (constrained) parameter space
         - ``"log_posterior"`` : ndarray of shape ``(num_samples,)``
+          (relative to the centering reference when ``center_at_init``;
+          add ``result["lnp_offset"]`` to recover absolute values)
         - ``"step_size"`` : float, adapted step size
         - ``"inverse_mass_matrix"`` : ndarray of shape ``(ndim,)``
         - ``"acceptance_rate"`` : ndarray of shape ``(num_samples,)``
@@ -1478,12 +1420,24 @@ def run_jax_nuts(observations, model, sps,
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
-    # Build the log-posterior (in sampling space, possibly with whitening
-    # and per-pixel block-IMM reparameterization) and bijections.
+    # Resolve the centering reference. When resuming from a warmup_result,
+    # the original reference MUST be reused (the warmup state lives in those
+    # coordinates); otherwise center on the model's current theta.
+    if warmup_result is not None:
+        u_ref = warmup_result.get("u_ref", None)
+    elif center_at_init:
+        u_ref = "init"
+    else:
+        u_ref = None
+
+    # Build the log-posterior (in sampling space, possibly with whitening,
+    # per-pixel block-IMM reparameterization, and centering) and bijections.
     log_posterior_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
         observations, sps, spatial_priors=spatial_priors,
-        whiten_gmrf=whiten_gmrf, mass_chol=mass_chol)
-    has_reparam = bool(whiten_gmrf) or (mass_chol is not None)
+        whiten_gmrf=whiten_gmrf, mass_chol=mass_chol, u_ref=u_ref)
+    u_ref = getattr(log_posterior_fn, "u_ref", None)
+    lnp_offset = float(getattr(log_posterior_fn, "lnp_offset", 0.0))
+    has_reparam = bool(whiten_gmrf) or (mass_chol is not None) or (u_ref is not None)
     if has_reparam and verbose:
         bits = []
         if whiten_gmrf:
@@ -1492,6 +1446,9 @@ def run_jax_nuts(observations, model, sps,
             bits.append(f"per-pixel block-IMM transform "
                         f"({mass_chol.shape[0]} blocks of "
                         f"{mass_chol.shape[1]}x{mass_chol.shape[2]})")
+        if u_ref is not None:
+            bits.append(f"centered at reference (lnp offset "
+                        f"{lnp_offset:+.4e})")
         print("Reparameterization: " + "; ".join(bits))
         if mass_chol is not None and initial_inverse_mass_matrix is None and (
                 not is_mass_matrix_diagonal or num_warmup > 0):
@@ -1665,6 +1622,8 @@ def run_jax_nuts(observations, model, sps,
             "warmup_info": warmup_info,
             "rng_key": rng_key,
             "constrain_fn": constrain_fn,
+            "u_ref": u_ref,
+            "lnp_offset": lnp_offset,
         }
         return result, warmup_duration
 
@@ -1756,6 +1715,8 @@ def run_jax_nuts(observations, model, sps,
         "num_steps": num_steps,
         "divergences": divergences,
         "tree_depth_saturation": frac_maxed,
+        "u_ref": u_ref,
+        "lnp_offset": lnp_offset,
     }
 
     return result, duration

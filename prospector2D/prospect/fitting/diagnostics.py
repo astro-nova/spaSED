@@ -19,7 +19,7 @@ from ..models.jax_scene_model import (
     _rebin, _luminosity_distance_mpc,
 )
 from ..models.spatial_priors import SpatialPriorSet
-from ..sources.constants import to_cgs_at_10pc as to_cgs
+from ..utils.jax_dtype import float_dtype as _float_dtype
 
 
 __all__ = ["profile_forward_model", "diagnose_posterior"]
@@ -52,7 +52,7 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
     """
     if theta is None:
         theta = model.theta
-    theta_jax = jnp.array(theta, dtype=jnp.float32)
+    theta_jax = jnp.array(theta, dtype=_float_dtype())
 
     # Ensure observations are prepared
     if model._obs_data_cache is None:
@@ -75,7 +75,7 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
     for k, info in config_dict.items():
         if k not in theta_index:
             params[k] = jnp.atleast_1d(jnp.array(info["init"],
-                                                   dtype=jnp.float32))
+                                                   dtype=_float_dtype()))
 
     pixel_params = {}
     for name in shared_names:
@@ -122,20 +122,20 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
     log_spec_batch = _time("speculator_nn_forward",
                            lambda: sps.log_spectrum_batch(theta_batch))
 
-    # 3. Flux normalization (log-space)
+    # 3. Flux normalization (log-space), mirroring _compute_filter_fluxes
     zred_val = params.get("zred", jnp.array([0.0]))
     zred = jnp.where(zred_val.size > 0, zred_val[0], 0.0)
 
     def _normalize():
         lumdist = _luminosity_distance_mpc(zred)
         lumdist_safe = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
-        mass = params["logmass"]
-        log_norms = (jnp.log(mass)
-                     + jnp.log(to_cgs)
+        if "logmass" in params:
+            log_mass = params["logmass"] * jnp.log(10.0)
+        else:
+            log_mass = jnp.log(params["mass"])
+        log_norms = (log_mass
                      + jnp.log1p(zred)
                      - 2.0 * jnp.log(lumdist_safe * 1e5))
-        # Speculator output is ln(Lsun/AA/Msun); add ln norms to get
-        # ln(Flambda) in erg/s/cm^2/AA
         return log_spec_batch + log_norms[:, None]
 
     log_flambda = _time("flux_normalization", _normalize)
@@ -166,9 +166,8 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
     _time("full_forward_model",
           lambda: jax_predict(
               theta_jax, sps, obs_data_list,
-              shared_names, spatial_names, spatial_npp,
-              theta_index, config_dict, n_pix, n_y, n_x,
-              model.pixel_grid.pixel_scale,
+              shared_names, spatial_names,
+              theta_index, config_dict, n_y, n_x,
               combined_filter_matrix))
 
     # Print results
@@ -226,7 +225,7 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
 
     if theta is None:
         theta = model.theta
-    theta_jax = jnp.array(theta, dtype=jnp.float32)
+    theta_jax = jnp.array(theta, dtype=_float_dtype())
 
     if model._obs_data_cache is None:
         model.prepare_obs(observations, sps)
@@ -243,9 +242,9 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
     pix_scale = model.pixel_grid.pixel_scale
 
     # Precompute observation data
-    obs_flux_list = [jnp.array(obs.flux, dtype=jnp.float32)
+    obs_flux_list = [jnp.array(obs.flux, dtype=_float_dtype())
                      for obs in observations]
-    obs_unc_list = [jnp.array(obs.uncertainty, dtype=jnp.float32)
+    obs_unc_list = [jnp.array(obs.uncertainty, dtype=_float_dtype())
                     for obs in observations]
     obs_mask_list = [jnp.array(obs.mask, dtype=bool) for obs in observations]
 
@@ -278,8 +277,8 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
     def log_likelihood_fn(theta):
         predictions = jax_predict(
             theta, sps, obs_data_list,
-            shared_names, spatial_names, spatial_npp,
-            theta_index, config_dict, n_pix, n_y, n_x, pix_scale,
+            shared_names, spatial_names,
+            theta_index, config_dict, n_y, n_x,
             model._combined_filter_matrix,
         )
         lnp = 0.0
@@ -290,8 +289,9 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
             safe_var = jnp.where(mask, var, 1.0)
             chi2 = jnp.sum(residual**2 / safe_var)
             # Theta-independent Gaussian normalization terms are omitted to match
-            # JaxSceneModel.build_log_posterior_fn (see note there). Keeps this
-            # diagnostic's reported lnp consistent with the sampler's log p.
+            # JaxSceneModel.build_log_posterior_fn (see note there). This reports
+            # the RAW (uncentered) lnp; a sampler run with centering reports
+            # values offset by result["lnp_offset"].
             lnp = lnp - 0.5 * chi2
         return lnp
 
@@ -442,8 +442,8 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
     # Check per-observation residuals
     predictions = jax_predict(
         theta_jax, sps, obs_data_list,
-        shared_names, spatial_names, spatial_npp,
-        theta_index, config_dict, n_pix, n_y, n_x, pix_scale,
+        shared_names, spatial_names,
+        theta_index, config_dict, n_y, n_x,
         model._combined_filter_matrix,
     )
     print("  Per-observation chi2:")

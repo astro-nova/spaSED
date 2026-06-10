@@ -140,8 +140,34 @@ unbiased estimate of the diagonal blocks of the Hessian. Cholesky-
 factor each block, and use the factor to stretch the per-pixel
 parameter vector so the data curvature looks isotropic.
 
-Why Both Work Together
-----------------------
+Shift 3: Reference Centering (Numerical, Not Geometric)
+--------------------------------------------------------
+
+The third transform is an affine shift, not a stretch: with
+``u_ref`` (the MAP in bare unconstrained coordinates; enabled by
+``center_at_init=True`` in ``run_jax_nuts``), the sampler's variable is
+the *offset* from the reference,
+
+.. math::
+
+   u = u_{\rm ref} + W\,(L^{-T} s),
+
+where :math:`W` is the whitening and :math:`L^{-T}` the block stretch.
+A translation has unit Jacobian and changes no curvature, so it cannot
+help or hurt the *geometry* — it exists purely for **float32**:
+
+* leapfrog positions stay O(posterior width) instead of inheriting the
+  magnitude of :math:`L^T u_{\rm map}` (often 1e3–1e4), where float32
+  increments quantize away;
+* the data term is computed as a delta-chi2 against the reference
+  predictions, and the constant prior/Jacobian values at the reference
+  are subtracted, so the log-posterior NUTS differences is O(1)–O(100)
+  rather than O(1e4).
+
+See :ref:`sampling-precision` for the full float32 error budget.
+
+Why Both Stretches Work Together
+--------------------------------
 
 Picture the spatial parameters as a matrix of shape
 ``(n_pix, n_param)``:

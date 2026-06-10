@@ -16,13 +16,13 @@ The old numpy 2D backend (`SceneModel` + numpy `SpeculatorBasis`, for emcee/dyne
 
 ### Precision (important for NUTS)
 
-The JAX path runs in **float32 by default** (fast on GPU). float32 starves the NUTS leapfrog and U-turn checks of precision: trajectories saturate `max_tree_depth` (the "never U-turns" symptom) and chains crawl instead of mixing. For real fits, enable double precision at the top of your script **before importing the model**:
+The JAX path runs in **float32 by default** (fast on GPU). Three things make float32 NUTS viable; the first two are built in, the third is the default:
 
-```python
-import jax; jax.config.update("jax_enable_x64", True)
-```
+1. **True-fp32 matmuls.** On Ampere+ GPUs, JAX silently runs float32 matmuls on TF32 tensor cores (10-bit mantissa, ~1e-3 relative error). For high-SNR pixels that is O(1)·sigma of *prediction noise*, which makes the chi2/NUTS energy stochastic and collapses the step size — the historical "float32 never works" symptom. The speculator NN and the filter projection now pass `precision=jax.lax.Precision.HIGHEST` explicitly (negligible cost; these matmuls are small).
+2. **Reference centering** (`u_ref` in `build_log_posterior_fn`, `center_at_init=True` in `run_jax_nuts`/`run_jax_chees`): sampling coordinates become offsets from the MAP (so leapfrog positions are O(1) instead of O(|L^T u_map|) ~ 1e3-1e4 where float32 updates quantize), and the data term is computed in delta-chi2 form (each summand O(1) instead of an O(1e4-1e6) total). Posterior unchanged; `result["log_posterior"]` is relative to the reference, with the constant in `result["lnp_offset"]`. **Set `model.theta` to the MAP before sampling** so the reference is the mode. When resuming from `warmup_result`, the stored `u_ref` is reused automatically — don't reset `model.theta` between warmup and production (the stored reference wins anyway).
+3. The intrinsic float32 floor: predicted fluxes carry ~2e-6 relative rounding (from `exp` of the log-spectrum), i.e. ~2e-6·SNR per pixel in chi units. With max-pixel SNR ≲ few hundred this contributes ≪1 to the energy error and float32 mixes; for SNR ≳ few thousand the accumulated energy noise approaches O(1) and you still need float64.
 
-All dtype-sensitive arrays go through `_float_dtype()` (in `jax_scene_model.py`, `jax_speculator_basis.py`, `spatial_priors.py`, `jax_sampling.py`), which returns float64 when x64 is enabled and float32 otherwise. `run_jax_nuts` reports tree-depth saturation; if it's high, enable x64 and add whitening + `mass_chol`.
+For float64, enable at the top of your script **before importing the model**: `import jax; jax.config.update("jax_enable_x64", True)`. All dtype-sensitive arrays go through `_float_dtype()` (in `jax_scene_model.py`, `jax_speculator_basis.py`, `spatial_priors.py`, `jax_sampling.py`, `jax_chees.py`, `diagnostics.py`), which returns float64 when x64 is enabled and float32 otherwise. `run_jax_nuts` reports tree-depth saturation; if it's still high in a float32 run despite centering + `mass_chol`, fall back to x64.
 
 ### Forward Model Pipeline (per likelihood call)
 
@@ -72,12 +72,14 @@ For a 10x10 grid, typical ndim ~900. JAX+NUTS is recommended for grids >= 10x10.
 
 ### Reparameterizations for HMC (optional)
 
-`JaxSceneModel.build_log_posterior_fn` accepts two opt-in reparameterizations that reshape the posterior geometry seen by NUTS (the posterior itself is unchanged; samples are still returned in physical units):
+`JaxSceneModel.build_log_posterior_fn` accepts three opt-in reparameterizations that reshape the posterior geometry seen by NUTS (the posterior itself is unchanged; samples are still returned in physical units):
 
 - **`whiten_gmrf={name: lam, ...}`**: 2D-DCT-based non-centered reparameterization for spatial parameters with a GMRF prior. Diagonalizes the Neumann Laplacian of the GMRF, absorbing the prior's spatial correlation structure into a change of variables. Supports `n_per_pixel >= 1` (multi-component params like `logsfr_ratios` are whitened per component, broadcasting the DCT over the component axis). Decorrelation is exact for unbounded bijections; for bounded bijections it's approximate (warning emitted; change of variables remains exact, posterior unbiased). Helpers: `gmrf_dct_eigenvalues`, `gmrf_whiten_inverse`, `gmrf_whiten_forward` in `spatial_priors.py`.
 - **`mass_chol`**: per-pixel block-diagonal stretch `u = L^{-T} w` on the spatial parameter axis. Captures intra-pixel parameter correlations (mass-age-dust degeneracies). Estimate via `estimate_block_diag_inverse_mass_matrix` in `jax_sampling.py` (Hutchinson with structured Rademacher: `E[(Hv)_i v_i^T] = H_ii`, then per-pixel Cholesky). When `mass_chol` is supplied without an explicit IMM, `run_jax_nuts` defaults to identity IMM with step-size-only adaptation.
 
-Both transforms commute (act on perpendicular axes of the spatial-param array: spatial vs parameter) and may be combined. See `docs/algorithm/reparameterization.rst` for the algorithmic discussion.
+- **`u_ref`** (or `center_at_init=True` in `run_jax_nuts`): affine recentering of the sampling space on a reference point (the MAP) plus delta-chi2 evaluation of the data term. Pure numerics — see the Precision section. Composition order: `u = u_ref + whiten(mass_transform(s))`.
+
+The whitening and block transforms commute (act on perpendicular axes of the spatial-param array: spatial vs parameter) and may be combined; the centering shift composes outermost with either. See `docs/algorithm/reparameterization.rst` for the algorithmic discussion.
 
 ### GMRF smoothing strength (`lambda`)
 

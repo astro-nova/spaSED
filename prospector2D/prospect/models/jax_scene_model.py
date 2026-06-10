@@ -139,7 +139,11 @@ def _filter_project_all(log_spec_normed, combined_filter_matrix):
         Photometric flux for every pixel in every filter, in maggies.
     """
     spec_batch = jnp.exp(jnp.clip(log_spec_normed, -87.0, 87.0))
-    return spec_batch @ combined_filter_matrix
+    # Precision.HIGHEST: keep true fp32 here — the default lets Ampere+ GPUs
+    # run this in TF32 (~1e-3 relative error), which is larger than sigma for
+    # high-SNR pixels and poisons the chi2 / NUTS energy in float32 runs.
+    return jnp.matmul(spec_batch, combined_filter_matrix,
+                      precision=jax.lax.Precision.HIGHEST)
 
 
 def _compute_filter_fluxes(theta, sps, shared_param_names,
@@ -184,8 +188,9 @@ def _compute_filter_fluxes(theta, sps, shared_param_names,
     for name in spatial_param_names:
         pixel_params[name] = params[name]
 
-    sps.update(**pixel_params)
-    theta_batch = sps._build_theta_batch()
+    # Pure call: build_theta_batch reads only its argument, so no traced
+    # values leak into sps.params during jit tracing.
+    theta_batch = sps.build_theta_batch(pixel_params)
     # Speculator returns ln of (rest-frame maggies at 10pc per Msun) at each
     # rest-frame wavelength.
     log_spec_batch = sps.log_spectrum_batch(theta_batch)
@@ -223,8 +228,8 @@ def _compute_filter_fluxes(theta, sps, shared_param_names,
 
 
 def jax_predict(theta, sps, obs_data_list, shared_param_names,
-                spatial_param_names, spatial_n_per_pixel, theta_index,
-                config_dict, n_pix, n_y, n_x, pixel_scale,
+                spatial_param_names, theta_index,
+                config_dict, n_y, n_x,
                 combined_filter_matrix=None):
     """Pure-JAX forward model: theta -> list of predicted images.
 
@@ -245,11 +250,9 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
 
     shared_param_names : list of str
     spatial_param_names : list of str
-    spatial_n_per_pixel : dict
     theta_index : dict of str -> slice
     config_dict : dict
-    n_pix, n_y, n_x : int
-    pixel_scale : float
+    n_y, n_x : int
 
     Returns
     -------
@@ -307,6 +310,40 @@ def jax_predict_on_grid(theta, sps, n_filters, shared_param_names,
     )
 
     return [all_phot[:, i].reshape(n_y, n_x) for i in range(n_filters)]
+
+
+def _build_pixel_block_indices(spatial_names, spatial_npp, theta_index, n_pix):
+    """Build the (n_pix, n_block) index table for per-pixel block transforms.
+
+    Single source of truth for the per-pixel block layout, shared by
+    ``JaxSceneModel.build_log_posterior_fn`` (the ``mass_chol`` transform)
+    and the block-IMM estimators in ``fitting.jax_sampling``.
+
+    Layout: spatial params in declaration order; each multi-component param
+    contributes its components in order. For pixel ``i`` and block column ``k``
+    corresponding to ``(name, c)``, the index into flat ``theta`` is
+
+    - ``theta_index[name].start + i``               if ``n_per_pixel == 1``
+    - ``theta_index[name].start + i * npp + c``     if ``n_per_pixel > 1``
+
+    Returns
+    -------
+    indices : ndarray of shape ``(n_pix, n_block)`` and dtype int32
+    layout : list of (name, component_index) of length n_block
+    """
+    cols = []
+    layout = []
+    for name in spatial_names:
+        npp = spatial_npp[name]
+        start = int(theta_index[name].start)
+        if npp == 1:
+            cols.append(start + np.arange(n_pix, dtype=np.int32))
+            layout.append((name, 0))
+        else:
+            for c in range(npp):
+                cols.append(start + np.arange(n_pix, dtype=np.int32) * npp + c)
+                layout.append((name, c))
+    return np.stack(cols, axis=1), layout
 
 
 class JaxSceneModel(ProspectorParams):
@@ -401,9 +438,21 @@ class JaxSceneModel(ProspectorParams):
         observations : list of ImageObservation
         sps : JaxSpeculatorBasis
         """
-        # Use a reference wavelength grid for filter weight computation
+        # Use a reference wavelength grid for filter weight computation.
+        # NOTE: the weights are frozen at the *initial* redshift. The forward
+        # model handles a varying zred only through the (1+z)/d_L^2 flux
+        # normalization, NOT by re-shifting the bands, so a free zred is
+        # only valid for tiny excursions around init.
         zred_init = float(np.atleast_1d(
             self.config_dict.get("zred", {}).get("init", 0.0))[0])
+        if self.config_dict.get("zred", {}).get("isfree", False):
+            warnings.warn(
+                "zred is a free parameter, but the filter projection weights "
+                "are computed once at zred_init and NOT updated as zred "
+                "varies. Only the flux normalization responds to zred; the "
+                "filter band-shifting does not. Fix zred, or expect biased "
+                "results for excursions beyond ~1% in (1+z).",
+                stacklevel=2)
         ref_wave = jnp.array(sps.wavelengths, dtype=_float_dtype()) * (1 + zred_init)
 
         obs_data_list = []
@@ -458,10 +507,8 @@ class JaxSceneModel(ProspectorParams):
         predictions = jax_predict(
             theta_jax, sps, self._obs_data_cache,
             self._shared_param_names, self._spatial_param_names,
-            self._spatial_n_per_pixel, self.theta_index,
-            self.config_dict, self._n_pix,
+            self.theta_index, self.config_dict,
             self.pixel_grid.n_y, self.pixel_grid.n_x,
-            self.pixel_grid.pixel_scale,
             self._combined_filter_matrix,
         )
 
@@ -505,7 +552,8 @@ class JaxSceneModel(ProspectorParams):
     def build_log_posterior_fn(self, observations, sps, spatial_priors=None,
                                barrier_k=None,
                                whiten_gmrf=None,
-                               mass_chol=None):
+                               mass_chol=None,
+                               u_ref=None):
         """Build a pure JAX log-posterior function for HMC sampling.
 
         The returned log-posterior operates in **unconstrained space** via
@@ -513,7 +561,7 @@ class JaxSceneModel(ProspectorParams):
         one-sided bounds). NUTS samples over all of R^n; the transform
         and its log-Jacobian are applied internally.
 
-        Two optional reparameterizations can be layered on top of the
+        Three optional reparameterizations can be layered on top of the
         bijection to improve HMC geometry on correlated posteriors:
 
         - ``whiten_gmrf`` applies a 2D-DCT-based non-centered
@@ -540,6 +588,27 @@ class JaxSceneModel(ProspectorParams):
           (``sum(n_per_pixel)`` rows, including multi-component params such as
           ``logsfr_ratios``), as produced by ``estimate_gn_block_diag_imm``.
 
+        - ``u_ref`` recenters everything on a reference point (typically the
+          MAP). This is a pure numerical-precision device — the posterior is
+          unchanged — but it is what makes **float32 sampling** viable:
+
+          * The sampling variable becomes the *offset* from ``u_ref``, so
+            leapfrog positions are O(posterior width) instead of
+            O(|u_map|) (or O(|L^T u_map|) under ``mass_chol``, which can
+            reach 1e3-1e4 where float32 position updates quantize badly).
+          * The data term is evaluated in **delta-chi2 form**: with
+            reference predictions ``pred_ref`` precomputed at ``u_ref``,
+            ``lnp_data = -sum[r_ref*(pred-pred_ref)/sigma^2
+            + 0.5*(pred-pred_ref)^2/sigma^2]``, which equals
+            ``-0.5*(chi2 - chi2_ref)`` exactly but never forms the O(1e4-1e6)
+            chi2 total, so every summand stays small in float32.
+          * The (constant) jacobian and spatial-prior values at ``u_ref``
+            are subtracted, so the returned log-posterior is ~0 at the
+            reference instead of O(1e4).
+
+          The dropped constant is exposed as ``log_posterior_fn.lnp_offset``
+          (raw lnp = returned lnp + offset).
+
         Parameters
         ----------
         observations : list of ImageObservation
@@ -551,15 +620,21 @@ class JaxSceneModel(ProspectorParams):
             Smoothing strengths for DCT-whitened spatial parameters.
         mass_chol : ndarray of shape ``(n_pix, n_block, n_block)``, optional
             Lower-triangular Cholesky factors of per-pixel mass matrix
-            blocks. The block axis ordering matches ``mass_chol_param_names``
-            (next argument). If supplied, the spatial axes of the sampling
+            blocks. If supplied, the spatial axes of the sampling
             variable are interpreted in ``w`` coordinates and converted via
             ``u = L^{-T} w`` before the bijection.
+        u_ref : ndarray of shape ``(ndim,)`` or ``"init"``, optional
+            Reference point in **bare-bijection** unconstrained space (e.g.
+            ``opt_result["u_map"]`` from :func:`run_jax_optimize`). The
+            string ``"init"`` uses the model's current ``theta``. Enables
+            the centering described above. Default None (no centering).
 
         Returns
         -------
         log_posterior_fn : callable
-            ``f(u) -> float`` where ``u`` lives in unconstrained space.
+            ``f(u) -> float`` where ``u`` lives in (sampling) unconstrained
+            space. When ``u_ref`` is set, carries an ``lnp_offset`` float
+            attribute (the dropped constant).
         constrain_fn : callable
             ``f(u) -> theta`` maps unconstrained to physical parameters.
         unconstrain_fn : callable
@@ -656,7 +731,6 @@ class JaxSceneModel(ProspectorParams):
         n_pix = self._n_pix
         n_y = self.pixel_grid.n_y
         n_x = self.pixel_grid.n_x
-        pix_scale = self.pixel_grid.pixel_scale
 
         # ---- Whitening reparameterization for GMRF-coupled spatial params ----
         whiten_gmrf = whiten_gmrf or {}
@@ -684,50 +758,28 @@ class JaxSceneModel(ProspectorParams):
 
         # ---- Block-diagonal mass-matrix transform (per-pixel) ----
         # Two layouts supported, auto-detected from mass_chol.shape[1]:
-        #   - "single": only n_per_pixel==1 spatial params (original layout)
-        #   - "full":   all spatial params, with each multi-component param
-        #               contributing its components in order. The per-pixel
-        #               block size is sum(n_per_pixel) over all spatial params.
-        # The per-pixel-(name, c) slot maps to theta index:
-        #   single-component (npp=1): theta_index[name].start + i
-        #   multi-component (npp>1):  theta_index[name].start + i*npp + c
+        #   - "full":   all spatial params (the _build_pixel_block_indices
+        #               layout, including multi-component params)
+        #   - "single": only the n_per_pixel==1 columns of that layout
         if mass_chol is not None:
             mass_chol = jnp.asarray(mass_chol, dtype=_float_dtype())
             n_block_received = int(mass_chol.shape[1])
-            n_block_single = sum(1 for n in spatial_names if spatial_npp[n] == 1)
-            n_block_full = sum(spatial_npp[n] for n in spatial_names)
+            indices_full, layout_full = _build_pixel_block_indices(
+                spatial_names, spatial_npp, theta_index, n_pix)
+            single_cols = [k for k, (name, _c) in enumerate(layout_full)
+                           if spatial_npp[name] == 1]
+            n_block_full = len(layout_full)
+            n_block_single = len(single_cols)
 
-            def _idx_full():
-                cols = []
-                for name in spatial_names:
-                    npp_n = spatial_npp[name]
-                    start_n = int(theta_index[name].start)
-                    if npp_n == 1:
-                        cols.append(start_n + np.arange(n_pix, dtype=np.int32))
-                    else:
-                        for c in range(npp_n):
-                            cols.append(start_n
-                                        + np.arange(n_pix, dtype=np.int32) * npp_n
-                                        + c)
-                return np.stack(cols, axis=1)  # (n_pix, n_block_full)
-
-            def _idx_single():
-                cols = []
-                for name in spatial_names:
-                    if spatial_npp[name] == 1:
-                        start_n = int(theta_index[name].start)
-                        cols.append(start_n + np.arange(n_pix, dtype=np.int32))
-                if not cols:
+            if n_block_received == n_block_full:
+                pixel_block_indices = indices_full
+                n_block = n_block_full
+            elif n_block_received == n_block_single:
+                if n_block_single == 0:
                     raise ValueError(
                         "mass_chol provided but no n_per_pixel==1 spatial "
                         "params exist; nothing to transform")
-                return np.stack(cols, axis=1)  # (n_pix, n_block_single)
-
-            if n_block_received == n_block_full:
-                pixel_block_indices = _idx_full()
-                n_block = n_block_full
-            elif n_block_received == n_block_single:
-                pixel_block_indices = _idx_single()
+                pixel_block_indices = indices_full[:, single_cols]
                 n_block = n_block_single
             else:
                 raise ValueError(
@@ -786,22 +838,71 @@ class JaxSceneModel(ProspectorParams):
                 u = u.at[idx].set(z)
             return u
 
+        # ---- Per-obs noise weights, precomputed once: w = mask / sigma^2 ----
+        obs_w_list = []
+        for unc, mask in zip(obs_unc_list, obs_mask_list):
+            safe_var = jnp.where(mask, unc**2, 1.0)
+            obs_w_list.append(jnp.where(mask, 1.0 / safe_var, 0.0))
+
+        # ---- Reference-point centering (u_ref) ----
+        # Everything here is a constant shift / change of origin: the
+        # posterior is identical, but float32 arithmetic sees small numbers.
+        if isinstance(u_ref, str):
+            if u_ref != "init":
+                raise ValueError(
+                    f"u_ref must be an array, 'init', or None; got {u_ref!r}")
+            u_ref = unconstrain(jnp.array(self.theta, dtype=_float_dtype()))
+        centered = u_ref is not None
+
+        chi2_ref = 0.0
+        ldj_ref = 0.0
+        lnp_spatial_ref = 0.0
+        u_ref_j = None
+        preds_ref = None
+        a_ref_list = None
+        if centered:
+            u_ref_j = jnp.asarray(u_ref, dtype=_float_dtype())
+            theta_ref = constrain(u_ref_j)
+            preds_ref = jax_predict(
+                theta_ref, sps, obs_data_list,
+                shared_names, spatial_names,
+                theta_index, config_dict, n_y, n_x,
+                combined_filter_matrix,
+            )
+            ldj_ref = float(log_det_jacobian(u_ref_j))
+            if spatial_priors is not None:
+                lnp_spatial_ref = float(spatial_priors.log_prior(
+                    theta_ref, theta_index, spatial_names, spatial_npp,
+                    n_y, n_x))
+            # a_ref = w * (pred_ref - flux): linear coefficient of the
+            # delta-chi2 expansion. chi2_ref is the dropped constant.
+            a_ref_list = []
+            for pred_r, flux, w in zip(preds_ref, obs_flux_list, obs_w_list):
+                r = pred_r - flux
+                a_ref_list.append(w * r)
+                chi2_ref += float(jnp.sum(w * r * r))
+
         def log_posterior(u):
             # Sampling space -> existing unconstrained space.
             # Mass transform first (acts on parameter axis), then whitening
             # (acts on spatial axis); they commute for n_per_pixel=1 params.
+            # The u_ref shift is outermost: the sampling variable is the
+            # offset from the reference point (O(posterior width), which is
+            # what keeps float32 leapfrog position updates from quantizing).
             u_eff = apply_mass_transform(u)
             u_eff = apply_whitening(u_eff)
+            if centered:
+                u_eff = u_ref_j + u_eff
 
             # --- Transform to constrained (physical) space ---
             theta = constrain(u_eff)
-            lnp_jacobian = log_det_jacobian(u_eff)
+            lnp_jacobian = log_det_jacobian(u_eff) - ldj_ref
 
             # --- Forward model (operates on physical theta) ---
             predictions = jax_predict(
                 theta, sps, obs_data_list,
-                shared_names, spatial_names, spatial_npp,
-                theta_index, config_dict, n_pix, n_y, n_x, pix_scale,
+                shared_names, spatial_names,
+                theta_index, config_dict, n_y, n_x,
                 combined_filter_matrix,
             )
 
@@ -812,21 +913,28 @@ class JaxSceneModel(ProspectorParams):
             # parameter). They are intentionally omitted: dropping a constant
             # leaves the posterior shape, gradients, and samples unchanged, but
             # keeps |log p| small (~0.5*dof) instead of ~1e6 for maggie-scale
-            # fluxes. That large constant offset is dominated by sum(log(var))
-            # for tiny maggie uncertainties and, if retained, destroys float32
-            # precision in the NUTS energy / accept-reject and U-turn checks
-            # (the ULP near 1e6 is ~0.25, larger than the energy drift NUTS
-            # must resolve). If a theta-DEPENDENT noise parameter is ever added,
+            # fluxes. If a theta-DEPENDENT noise parameter is ever added,
             # the log(var) term becomes informative and must be restored here.
+            #
+            # When centered, the data term is the delta-chi2 expansion around
+            # the reference predictions:
+            #   chi2 - chi2_ref = sum[ 2*w*r_ref*delta + w*delta^2 ],
+            #   delta = pred - pred_ref,  r_ref = pred_ref - flux.
+            # Algebraically identical to -0.5*(chi2 - chi2_ref) but never
+            # forms the O(dof) chi2 total, so each summand stays O(1) and
+            # float32 retains the information NUTS needs.
             lnp_data = 0.0
-            for pred, flux, unc, mask in zip(predictions, obs_flux_list,
-                                             obs_unc_list, obs_mask_list):
-                residual = (pred - flux) * mask
-                var = unc**2
-                # Avoid division by zero in masked pixels
-                safe_var = jnp.where(mask, var, 1.0)
-                chi2 = jnp.sum(residual**2 / safe_var)
-                lnp_data = lnp_data - 0.5 * chi2
+            if centered:
+                for pred, pred_r, a_ref, w in zip(predictions, preds_ref,
+                                                  a_ref_list, obs_w_list):
+                    delta = pred - pred_r
+                    lnp_data = lnp_data - jnp.sum((a_ref + 0.5 * w * delta)
+                                                  * delta)
+            else:
+                for pred, flux, w in zip(predictions, obs_flux_list,
+                                         obs_w_list):
+                    residual = pred - flux
+                    lnp_data = lnp_data - 0.5 * jnp.sum(w * residual**2)
 
             # --- Spatial priors (operate on physical theta) ---
             lnp_spatial = 0.0
@@ -834,23 +942,33 @@ class JaxSceneModel(ProspectorParams):
                 lnp_spatial = spatial_priors.log_prior(theta, theta_index,
                                                        spatial_names,
                                                        spatial_npp,
-                                                       n_y, n_x)
+                                                       n_y, n_x) - lnp_spatial_ref
 
             return lnp_jacobian + lnp_data + lnp_spatial
 
+        # Constant dropped by the centering: raw lnp = returned lnp + offset.
+        log_posterior.lnp_offset = ((-0.5 * chi2_ref + ldj_ref
+                                     + lnp_spatial_ref) if centered else 0.0)
+        log_posterior.chi2_ref = chi2_ref
+        log_posterior.u_ref = (np.asarray(u_ref_j) if centered else None)
+
         # Wrap the elementwise bijection so callers convert in/out of the
-        # sampling space (whitened-z + per-pixel-w) rather than the
-        # bare-bijection u.
-        has_reparam = bool(whiten_items) or (mass_chol is not None)
+        # sampling space (whitened-z + per-pixel-w + u_ref offset) rather
+        # than the bare-bijection u.
+        has_reparam = bool(whiten_items) or (mass_chol is not None) or centered
 
         if has_reparam:
             def constrain_with_reparam(u):
                 u_eff = apply_mass_transform(u)
                 u_eff = apply_whitening(u_eff)
+                if centered:
+                    u_eff = u_ref_j + u_eff
                 return constrain(u_eff)
 
             def unconstrain_with_reparam(theta):
                 u_eff = unconstrain(theta)
+                if centered:
+                    u_eff = u_eff - u_ref_j
                 u_eff = apply_inverse_whitening(u_eff)
                 u_eff = apply_inverse_mass_transform(u_eff)
                 return u_eff
@@ -862,6 +980,8 @@ class JaxSceneModel(ProspectorParams):
                 from MAP optimization run without reparam) into the coordinates
                 that the reparam-enabled log_posterior actually consumes.
                 """
+                if centered:
+                    u = u - u_ref_j
                 z = apply_inverse_whitening(u)
                 z = apply_inverse_mass_transform(z)
                 return z
@@ -870,6 +990,8 @@ class JaxSceneModel(ProspectorParams):
                 """Map sampler-space z to bare-bijection u-space (inverse reparam)."""
                 u = apply_mass_transform(z)
                 u = apply_whitening(u)
+                if centered:
+                    u = u_ref_j + u
                 return u
 
             unconstrain_with_reparam.u_to_z = u_to_z

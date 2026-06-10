@@ -13,35 +13,58 @@ algorithmic choices live.
 
 .. _sampling-precision:
 
-Numerical precision (enable float64)
-------------------------------------
+Numerical precision (float32 vs float64)
+----------------------------------------
 
-The JAX path runs in **float32 by default** — fast on GPU, but a common
-cause of NUTS failing to converge on this problem. In float32 the
-leapfrog integrator and the no-U-turn termination check accumulate
-round-off; dual averaging then shrinks the step size to keep the
-acceptance rate up, and trajectories grow until they hit
-``max_tree_depth`` on essentially every iteration. The symptom is a
-chain that *never U-turns*: point estimates look fine, but
-:math:`\hat R` / ESS never converge no matter how long you warm up or
-sample.
+The JAX path runs in **float32 by default** — fast and half the memory
+on GPU. Historically float32 NUTS failed on this problem (step size
+collapses, trajectories hit ``max_tree_depth`` on every iteration, the
+chain *never U-turns*). That failure had three distinct causes, two of
+which are now fixed in the library:
 
-The fix is to run in double precision. Set this **before importing the
-model** (it must be set before any array is created):
+1. **TF32 matmuls** (fixed). On Ampere+ GPUs, JAX dispatches float32
+   matmuls to TF32 tensor cores — a 10-bit mantissa, ~1e-3 relative
+   error. The speculator network and the filter projection are matmuls,
+   so every predicted flux carried ~1e-3 relative noise. For a pixel
+   with SNR :math:`s`, that is :math:`10^{-3} s` sigma of *prediction
+   noise*; summed over the bright pixels it produced tens of units of
+   random noise in the NUTS energy, which no step size can survive.
+   These matmuls now pass ``precision=jax.lax.Precision.HIGHEST``
+   (true fp32; negligible cost at these sizes).
 
-.. code-block:: python
+2. **Large coordinates and large lnp totals** (fixed by centering, on
+   by default). With ``center_at_init=True``, ``run_jax_nuts`` samples
+   the *offset* from the model's current ``theta`` (set it to the MAP
+   first), so leapfrog positions are O(1) instead of
+   O(:math:`|L^T u_{\rm map}|`) ~ 1e3–1e4, where float32 position
+   updates quantize. The data term is evaluated in **delta-chi2 form**
+   around the reference predictions, so the log-posterior is O(1) near
+   the mode instead of an O(1e4–1e6) total whose float32 ULP exceeds
+   the energy increments NUTS must resolve. The posterior is unchanged;
+   ``result["log_posterior"]`` is relative to the reference and
+   ``result["lnp_offset"]`` holds the dropped constant.
 
-   import jax
-   jax.config.update("jax_enable_x64", True)
+3. **The intrinsic float32 floor** (not fixable in float32). The
+   ``exp`` of the log-spectrum leaves ~2e-6 relative rounding on every
+   predicted flux, i.e. ~:math:`2\times10^{-6} s` sigma per pixel.
+   With maximum per-pixel SNR up to a few hundred this is harmless;
+   if your brightest pixels reach SNR of several thousand, the
+   accumulated energy noise approaches O(1) per trajectory and you
+   should run in double precision:
+
+   .. code-block:: python
+
+      import jax
+      jax.config.update("jax_enable_x64", True)   # before importing the model
 
 All dtype-sensitive arrays in the JAX path go through a ``_float_dtype()``
 helper that returns float64 when x64 is enabled and float32 otherwise,
 so a single config flag flips the whole forward model, prior, and
 sampler. ``run_jax_nuts`` reports the **tree-depth saturation** — the
 fraction of samples that hit ``max_tree_depth`` — and warns when it
-exceeds 20%. If enabling x64 does not bring it down, the next suspects
-are an un-decorrelated near-degenerate direction (whiten it + use a
-block ``mass_chol``) rather than longer runs.
+exceeds 20%. If a centered float32 run still saturates, the next
+suspects are an un-decorrelated near-degenerate direction (use a block
+``mass_chol``, and whitening if prior-dominated) and, failing that, x64.
 
 NUTS in Unconstrained Space
 ---------------------------

@@ -204,21 +204,13 @@ class GMRFPrior:
             vals = theta[theta_index[name]]
             n_per_pixel = spatial_n_per_pixel[name]
 
-            if n_per_pixel == 1:
-                field = vals.reshape(n_y, n_x)
-                # Vertical differences
-                diff_v = field[1:, :] - field[:-1, :]
-                # Horizontal differences
-                diff_h = field[:, 1:] - field[:, :-1]
-                lnp = lnp - 0.5 * lam * (jnp.sum(diff_v**2)
-                                          + jnp.sum(diff_h**2))
-            else:
-                # Multi-component parameter (e.g., logsfr_ratios with 6 bins)
-                field = vals.reshape(n_y, n_x, n_per_pixel)
-                diff_v = field[1:, :, :] - field[:-1, :, :]
-                diff_h = field[:, 1:, :] - field[:, :-1, :]
-                lnp = lnp - 0.5 * lam * (jnp.sum(diff_v**2)
-                                          + jnp.sum(diff_h**2))
+            # Components (n_per_pixel >= 1) are smoothed independently; the
+            # trailing axis broadcasts through the spatial differences.
+            field = vals.reshape(n_y, n_x, n_per_pixel)
+            diff_v = field[1:, :, :] - field[:-1, :, :]
+            diff_h = field[:, 1:, :] - field[:, :-1, :]
+            lnp = lnp - 0.5 * lam * (jnp.sum(diff_v**2)
+                                      + jnp.sum(diff_h**2))
 
         return lnp
 
@@ -287,13 +279,9 @@ class RadialAGNPrior:
             vals = theta[theta_index[name]]
             n_per_pixel = spatial_n_per_pixel.get(name, 1)
 
-            if n_per_pixel == 1:
-                field = vals.reshape(n_y, n_x)
-                lnp = lnp - 0.5 * jnp.sum(radial_weight * field**2)
-            else:
-                field = vals.reshape(n_y, n_x, n_per_pixel)
-                lnp = lnp - 0.5 * jnp.sum(
-                    radial_weight[:, :, None] * field**2)
+            field = vals.reshape(n_y, n_x, n_per_pixel)
+            lnp = lnp - 0.5 * jnp.sum(
+                radial_weight[:, :, None] * field**2)
 
         return lnp
 
