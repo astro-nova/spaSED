@@ -85,7 +85,7 @@ def build_psfs(size=90):
 
     fwhm_px = NEW_PSF_FWHM / PXSCALE
     gamma = fwhm_px / 2 / np.sqrt(2 ** (1 / MOFFAT_ALPHA) - 1) / 3
-    psf_new = Moffat2DKernel(gamma, MOFFAT_ALPHA, x_size=90, y_size=90)
+    psf_new = Moffat2DKernel(gamma, MOFFAT_ALPHA, x_size=size, y_size=size)
     return psf_og, psf_new
 
 
