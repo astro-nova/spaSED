@@ -251,6 +251,59 @@ def resample_reproject(img, out_shape):
     return arr
 
 
+def _overlap_matrix_1d(n_in, n_out):
+    """1D flux-conserving area-overlap matrix ``W`` of shape ``(n_out, n_in)``.
+
+    Output pixel ``j`` spans ``[j*s, (j+1)*s)`` in input-pixel coordinates with
+    ``s = n_in/n_out``, so the output grid exactly tiles the input footprint
+    (the same alignment ``resample_reproject`` uses). ``W[j, i]`` is the length
+    of overlap between output pixel ``j`` and input pixel ``i``. Each column
+    sums to 1 (every input pixel fully allocated) so ``y = W @ x`` conserves
+    total flux exactly. Cost is ``O(n_out * s)`` to build; ``W`` is banded.
+    """
+    s = n_in / n_out
+    W = np.zeros((n_out, n_in), dtype=np.float64)
+    for j in range(n_out):
+        lo, hi = j * s, (j + 1) * s
+        i0 = int(np.floor(lo))
+        i1 = min(int(np.ceil(hi)), n_in)
+        idx = np.arange(i0, i1)
+        ov = np.minimum(hi, idx + 1.0) - np.maximum(lo, idx.astype(np.float64))
+        W[j, idx] = np.clip(ov, 0.0, None)
+    return W
+
+
+def build_overlap_matrices(in_shape, out_shape):
+    """Separable exact-area-overlap operator ``(Wy, Wx)`` for axis-aligned
+    rescaling. Precompute once (depends only on shapes); the resample is then
+    the two matmuls ``Wy @ img @ Wx.T``."""
+    Wy = _overlap_matrix_1d(in_shape[0], out_shape[0])
+    Wx = _overlap_matrix_1d(in_shape[1], out_shape[1])
+    return Wy, Wx
+
+
+def resample_area_jax(img, out_shape, mats=None):
+    """Exact area-overlap resample in JAX -- a candidate ``_rebin`` replacement.
+
+    For axis-aligned grids the 2D pixel-area overlap factorizes into a product
+    of two 1D overlaps, so exact reprojection reduces to ``Wy @ img @ Wx.T``
+    with ``Wy, Wx`` precomputed. This is the separable, jit/grad-friendly
+    equivalent of ``reproject_exact`` (which it should match to ~machine
+    precision for these axis-aligned, near-equatorial grids): no per-pixel
+    polygon clipping, two small dense matmuls, total flux conserved exactly.
+
+    Pass precomputed ``mats=(Wy, Wx)`` (from :func:`build_overlap_matrices`) to
+    avoid rebuilding them every call -- in the forward model these would be
+    built once in ``prepare_obs`` per observation.
+    """
+    img = jnp.asarray(img, dtype=jnp.float64)
+    if mats is None:
+        mats = build_overlap_matrices(img.shape, tuple(out_shape))
+    Wy = jnp.asarray(mats[0], dtype=jnp.float64)
+    Wx = jnp.asarray(mats[1], dtype=jnp.float64)
+    return Wy @ img @ Wx.T
+
+
 # --------------------------------------------------------------------------
 # Tests / report
 # --------------------------------------------------------------------------
@@ -362,6 +415,8 @@ def run_resampling_report(img, factor=None, jax_method="bilinear", jax_aa=True):
     if HAVE_JAX:
         r_jx = resample_jax(img, out_shape, method=jax_method, aa=jax_aa)
         print(f"    jax _rebin ({jax_method})         : {flux(r_jx)/flux(img):.6f}")
+        r_ja = resample_area_jax(img, out_shape)
+        print(f"    jax area-overlap (NEW)        : {flux(r_ja)/flux(img):.6f}")
 
     # reproject_exact is the gold standard (exact area overlap, no aliasing);
     # measure every other method against it.
@@ -371,6 +426,8 @@ def run_resampling_report(img, factor=None, jax_method="bilinear", jax_aa=True):
         compare("skimage(noAA) vs reproject", r_sk_noaa, r_rp)
         if HAVE_JAX:
             compare("jax _rebin    vs reproject", r_jx, r_rp)
+            # Should match reproject to ~machine precision (separable exact area).
+            compare("jax area-ovl  vs reproject", r_ja, r_rp)
 
     if HAVE_JAX:
         print("\n  agreement vs jax _rebin (the forward model):")
@@ -400,10 +457,14 @@ def run_resampling_report(img, factor=None, jax_method="bilinear", jax_aa=True):
         a_jx = resample_jax(checker, out_shape) / (n_in / n_out)
         print(f"    jax _rebin      mean={a_jx.mean():.4f} std={a_jx.std():.4f} "
               "(low std = anti-aliased; antialias=True)")
+        a_ja = resample_area_jax(checker, out_shape) / area_ratio
+        print(f"    jax area-overlap mean={a_ja.mean():.4f} std={a_ja.std():.4f} "
+              "(matches reproject; exact area average)")
 
     return dict(skimage=r_sk, skimage_noaa=r_sk_noaa,
                 reproject=r_rp,
-                jax=(r_jx if HAVE_JAX else None))
+                jax=(r_jx if HAVE_JAX else None),
+                jax_area=(r_ja if HAVE_JAX else None))
 
 
 def run_pipeline_report(img, psf=None, factor=None):
@@ -435,6 +496,7 @@ def run_pipeline_report(img, psf=None, factor=None):
     out_shape = r_sk.shape
     r_rp = resample_reproject(conv_fine, out_shape) if HAVE_REPROJECT else None
     r_jx = resample_jax(conv_fine, out_shape) if HAVE_JAX else None
+    r_ja = resample_area_jax(conv_fine, out_shape) if HAVE_JAX else None
 
     print(f"  PSF FWHM ~ {NEW_PSF_FWHM/PXSCALE:.1f} fine-px "
           f"(~{NEW_PSF_FWHM/NEW_PXSCALE:.1f} output-px); output Nyquist is "
@@ -444,24 +506,22 @@ def run_pipeline_report(img, psf=None, factor=None):
     if HAVE_REPROJECT:
         print("\n  vs reproject_exact (whole-image and peak-local):")
         if HAVE_JAX:
-            compare("jax     vs reproject", r_jx, r_rp)
-            peak_residual("jax     vs reproject", r_jx, r_rp)
-        compare("skimage vs reproject", r_sk, r_rp)
-        peak_residual("skimage vs reproject", r_sk, r_rp)
+            compare("jax _rebin   vs reproject", r_jx, r_rp)
+            peak_residual("jax _rebin   vs reproject", r_jx, r_rp)
+            compare("jax area-ovl vs reproject", r_ja, r_rp)
+            peak_residual("jax area-ovl vs reproject", r_ja, r_rp)
+        compare("skimage      vs reproject", r_sk, r_rp)
+        peak_residual("skimage      vs reproject", r_sk, r_rp)
 
     if HAVE_JAX:
-        print("\n  data (skimage) vs model (jax) -- the actual fit mismatch:")
-        compare("skimage vs jax", r_sk, r_jx)
-        peak_residual("skimage vs jax", r_sk, r_jx)
-        print("\n  Compare this peak-local number to the RAW-image resampling "
-              "report:\n  if it drops by ~10x, PSF convolution suppresses the "
-              "issue and the\n  raw ~10% is not biasing the fit. If it stays "
-              "large, data and model\n  must be reconciled (same resampling "
-              "operator, e.g. an area-overlap\n  matmul for _rebin matching "
-              "reproject_exact).")
+        print("\n  data (skimage) vs model -- the actual fit mismatch:")
+        compare("skimage vs jax _rebin  ", r_sk, r_jx)
+        peak_residual("skimage vs jax _rebin  ", r_sk, r_jx)
+        compare("skimage vs jax area-ovl", r_sk, r_ja)
+        peak_residual("skimage vs jax area-ovl", r_sk, r_ja)
 
     return dict(conv_fine=conv_fine, skimage=r_sk,
-                reproject=r_rp, jax=r_jx)
+                reproject=r_rp, jax=r_jx, jax_area=r_ja)
 
 
 def plot_comparison(img, conv, resamp):
@@ -485,12 +545,17 @@ def plot_comparison(img, conv, resamp):
     if resamp.get("reproject") is not None:
         panels.append(("resamp reproject (ref)", resamp["reproject"], "img"))
     if resamp["jax"] is not None:
-        panels.append(("resamp jax", resamp["jax"], "img"))
+        panels.append(("resamp jax _rebin", resamp["jax"], "img"))
         panels.append(("resamp skimage-jax", resamp["skimage"] - resamp["jax"],
                        "diff"))
         if resamp.get("reproject") is not None:
-            panels.append(("resamp jax-reproject",
+            panels.append(("resamp jax_rebin-reproject",
                            resamp["jax"] - resamp["reproject"], "diff"))
+    if resamp.get("jax_area") is not None:
+        panels.append(("resamp jax area-overlap", resamp["jax_area"], "img"))
+        if resamp.get("reproject") is not None:
+            panels.append(("resamp area-overlap-reproject",
+                           resamp["jax_area"] - resamp["reproject"], "diff"))
 
     ncol = 4
     nrow = int(np.ceil(len(panels) / ncol))
@@ -545,6 +610,25 @@ def test_resampling_flux_conserved():
         # Exact area overlap: flux conserved to ~machine precision.
         r_rp = resample_reproject(img, r_sk.shape)
         assert abs(flux(r_rp) / flux(img) - 1.0) < 1e-4
+
+
+def test_area_overlap_matches_reproject():
+    """The separable JAX area-overlap resampler should reproduce reproject_exact
+    (both are exact area overlap on axis-aligned grids) and conserve flux to
+    machine precision."""
+    if not HAVE_JAX:
+        return
+    img = build_test_image(n=160)
+    out_shape = resample_skimage(img, NEW_PXSCALE / PXSCALE).shape
+    r_ja = np.asarray(resample_area_jax(img, out_shape))
+    # Flux conserved exactly.
+    assert abs(flux(r_ja) / flux(img) - 1.0) < 1e-6
+    # Matches reproject_exact (allow a little slack for reproject's TAN
+    # projection distortion / edge polygon handling).
+    if HAVE_REPROJECT:
+        r_rp = resample_reproject(img, out_shape)
+        rel = np.linalg.norm(r_ja - r_rp) / np.linalg.norm(r_rp)
+        assert rel < 5e-3, f"area-overlap vs reproject rel L2 = {rel:.2e}"
 
 
 def print_summary():
