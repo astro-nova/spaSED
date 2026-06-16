@@ -225,7 +225,7 @@ def resample_reproject(img, out_shape):
     wcs_in = _make_wcs(img.shape, PXSCALE)
     wcs_out = _make_wcs(out_shape, (out_py, out_px))
     arr, _ = reproject_exact((img, wcs_in), wcs_out,
-                             shape_out=tuple(out_shape), conserve_flux=True)
+                             shape_out=tuple(out_shape))
     return arr
 
 
