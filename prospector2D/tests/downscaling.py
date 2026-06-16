@@ -515,7 +515,7 @@ def run_all(img=None, n=240, factor=None, psf=None, plot=False, **kwargs):
         psf = psf_new
 
     conv = run_convolution_report(img, psf)
-    resamp = run_resampling_report(img, factor=factor)
+    resamp = run_resampling_report(img, factor=factor, **kwargs)
     print_summary()
 
     out = dict(img=img, psf_og=psf_og, psf_new=psf_new,
