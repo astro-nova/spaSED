@@ -79,7 +79,7 @@ MOFFAT_ALPHA = 1.5      # Moffat power-law index ("large wings")
 # --------------------------------------------------------------------------
 # Builders (mirror the notebook exactly)
 # --------------------------------------------------------------------------
-def build_psfs():
+def build_psfs(size=90):
     """Return ``(psf_og, psf_new)`` exactly as constructed in the notebook."""
     psf_og = Gaussian2DKernel(PSF_FWHM_OG / PXSCALE / 2.3548)
 
