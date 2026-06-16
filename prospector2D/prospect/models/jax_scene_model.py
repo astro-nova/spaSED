@@ -61,7 +61,7 @@ __all__ = ["JaxSceneModel"]
 
 # --- Pure JAX functions for the forward model ---
 
-def _rebin(model_image, output_shape, method="bilinear"):
+def _rebin(model_image, output_shape, method="bilinear", aa=True):
     """Flux-conserving resampling to an arbitrary output shape.
 
     Uses ``jax.image.resize`` with bilinear interpolation, which supports
@@ -80,7 +80,7 @@ def _rebin(model_image, output_shape, method="bilinear"):
     """
     n_in = model_image.shape[0] * model_image.shape[1]
     n_out = output_shape[0] * output_shape[1]
-    rebinned = jax.image.resize(model_image, output_shape, method=method)
+    rebinned = jax.image.resize(model_image, output_shape, method=method, antialias=aa)
     return rebinned * (n_in / n_out)
 
 

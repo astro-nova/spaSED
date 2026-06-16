@@ -189,10 +189,10 @@ def resample_skimage(img, factor, anti_aliasing=True):
     return out * (factor_true ** 2)
 
 
-def resample_jax(img, out_shape, method="bilinear"):
+def resample_jax(img, out_shape, method="bilinear", aa=True):
     """What the forward model uses: _rebin = resize(bilinear)*n_in/n_out."""
     return np.asarray(jax_rebin(jnp.asarray(img, dtype=jnp.float64),
-                                tuple(out_shape), method=method))
+                                tuple(out_shape), method=method, aa=aa))
 
 
 def _make_wcs(shape, pxscale):
@@ -288,7 +288,7 @@ def run_convolution_report(img, psf):
                 jax=(c_jx if HAVE_JAX else None))
 
 
-def run_resampling_report(img, factor=None, jax_method="bilinear"):
+def run_resampling_report(img, factor=None, jax_method="bilinear", jax_aa=True):
     """Compare resampling backends. ``factor`` overrides the pixel-scale ratio
     (default ``NEW_PXSCALE/PXSCALE``); pass your own to downsample an arbitrary
     image by an arbitrary amount."""
