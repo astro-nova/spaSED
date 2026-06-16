@@ -1,0 +1,393 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""Compare the image-degradation pipeline used to GENERATE the low-res mock
+data (``nbs/03 TNG Data.ipynb``) against the JAX forward-model degradation
+applied during fitting (``prospect/models/jax_scene_model.py``).
+
+If these two pipelines disagree, the forward model is fitting data that was
+produced by a *different* operator than the one it applies, which biases the
+recovered maps. This script isolates the two steps and quantifies the
+disagreement.
+
+Two operations are compared independently.
+
+1. PSF convolution
+     - notebook  : ``scipy.ndimage.convolve``            (reflect boundary)  [what generated the data]
+     - reference : ``astropy.convolution.convolve_fft``  (zero-pad boundary)
+     - jax       : ``jax.scipy.signal.fftconvolve(mode='same')``             [forward model]
+
+2. Resampling to the observation pixel scale
+     - notebook  : ``skimage.transform.rescale(1/f) * f**2`` (anti_aliasing=True)  [what generated the data]
+     - jax       : ``jax.image.resize(bilinear) * n_in/n_out``                     [forward model, ``_rebin``]
+
+For each it checks (a) flux conservation and (b) image-to-image agreement, plus
+a few extra structural checks (PSF centering / half-pixel shift, high-frequency
+aliasing, output-shape rounding). Everything is printed; a comparison figure is
+saved if matplotlib is available.
+
+Run::
+
+    cd prospector2D && python tests/downscaling.py
+
+The pytest-style ``test_*`` functions assert only on the things that *should*
+hold (flux conservation within tolerance, astropy<->jax interior agreement);
+the cross-method differences are reported but not asserted, because the methods
+genuinely differ and the point of this file is to measure by how much.
+"""
+
+import numpy as np
+
+from scipy.ndimage import convolve as ndi_convolve
+from astropy.convolution import (Moffat2DKernel, Gaussian2DKernel,
+                                 convolve_fft)
+from skimage import transform as T
+
+try:
+    import jax
+    import jax.numpy as jnp
+    from prospect.models.jax_scene_model import _rebin as jax_rebin
+    HAVE_JAX = True
+except Exception as e:  # noqa: BLE001
+    HAVE_JAX = False
+    _JAX_ERR = e
+
+
+# Geometry from the notebook (nbs/03 TNG Data.ipynb)
+PXSCALE = 0.04939       # native model/data pixel scale, arcsec/pix
+NEW_PXSCALE = 0.2       # degraded ("seeing-limited") pixel scale, arcsec/pix
+PSF_FWHM_OG = 0.15      # arcsec, original CASTOR PSF (Gaussian)
+NEW_PSF_FWHM = 0.6      # arcsec, degraded Moffat PSF
+MOFFAT_ALPHA = 1.5      # Moffat power-law index ("large wings")
+
+
+# --------------------------------------------------------------------------
+# Builders (mirror the notebook exactly)
+# --------------------------------------------------------------------------
+def build_psfs():
+    """Return ``(psf_og, psf_new)`` exactly as constructed in the notebook."""
+    psf_og = Gaussian2DKernel(PSF_FWHM_OG / PXSCALE / 2.3548)
+
+    fwhm_px = NEW_PSF_FWHM / PXSCALE
+    gamma = fwhm_px / 2 / np.sqrt(2 ** (1 / MOFFAT_ALPHA) - 1) / 3
+    psf_new = Moffat2DKernel(gamma, MOFFAT_ALPHA, x_size=90, y_size=90)
+    return psf_og, psf_new
+
+
+def build_test_image(n=240, seed=0):
+    """A galaxy-like test image with structure on a range of spatial scales.
+
+    Exponential disk + a handful of bright compact clumps + a single-pixel
+    point source. The compact features deliberately probe the high-frequency
+    response (aliasing) of the resampling step; the point source probes PSF
+    centering.
+    """
+    rng = np.random.default_rng(seed)
+    y, x = np.mgrid[0:n, 0:n]
+    cy, cx = n / 2, n / 2
+    r = np.hypot(x - cx, y - cy)
+
+    # Smooth exponential disk (well-resolved component)
+    img = 50.0 * np.exp(-r / (0.12 * n))
+
+    # Compact clumps (high spatial frequency, ~1-2 px FWHM)
+    for _ in range(8):
+        clump_y = rng.uniform(0.25 * n, 0.75 * n)
+        clump_x = rng.uniform(0.25 * n, 0.75 * n)
+        amp = rng.uniform(20, 80)
+        sig = rng.uniform(0.8, 2.0)
+        img += amp * np.exp(-((x - clump_x) ** 2 + (y - clump_y) ** 2)
+                            / (2 * sig ** 2))
+
+    return img.astype(np.float64)
+
+
+# --------------------------------------------------------------------------
+# Metrics
+# --------------------------------------------------------------------------
+def flux(a):
+    return float(np.sum(np.asarray(a)))
+
+
+def compare(name, a, b):
+    """Print agreement metrics between two equal-shape images."""
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    if a.shape != b.shape:
+        print(f"  [{name}] SHAPE MISMATCH: {a.shape} vs {b.shape}")
+        return None
+    diff = a - b
+    denom = np.maximum(np.abs(a).max(), 1e-30)
+    max_abs = np.abs(diff).max()
+    rms = np.sqrt(np.mean(diff ** 2))
+    # relative L2
+    rel_l2 = np.linalg.norm(diff) / max(np.linalg.norm(a), 1e-30)
+    # correlation
+    corr = np.corrcoef(a.ravel(), b.ravel())[0, 1]
+    print(f"  [{name}]  max|Δ|/peak={max_abs/denom:.3e}  "
+          f"relL2={rel_l2:.3e}  corr={corr:.6f}  "
+          f"fluxΔ={(flux(a)-flux(b))/max(flux(a),1e-30):+.3e}")
+    return dict(max_abs=max_abs, rms=rms, rel_l2=rel_l2, corr=corr)
+
+
+def centroid(a):
+    a = np.clip(np.asarray(a, dtype=np.float64), 0, None)
+    s = a.sum()
+    if s <= 0:
+        return (np.nan, np.nan)
+    y, x = np.mgrid[0:a.shape[0], 0:a.shape[1]]
+    return (float((y * a).sum() / s), float((x * a).sum() / s))
+
+
+# --------------------------------------------------------------------------
+# The three convolution paths
+# --------------------------------------------------------------------------
+def convolve_scipy(img, kernel):
+    """What the notebook actually uses: scipy.ndimage.convolve (reflect)."""
+    return ndi_convolve(img, np.asarray(kernel))
+
+
+def convolve_astropy(img, kernel):
+    """Reference linear (zero-padded) convolution via astropy."""
+    return convolve_fft(img, np.asarray(kernel),
+                        boundary='fill', fill_value=0.0,
+                        normalize_kernel=False, allow_huge=True)
+
+
+def convolve_jax(img, kernel):
+    """What the forward model uses: jax fftconvolve(mode='same')."""
+    out = jax.scipy.signal.fftconvolve(jnp.asarray(img, dtype=jnp.float64),
+                                       jnp.asarray(np.asarray(kernel),
+                                                   dtype=jnp.float64),
+                                       mode='same')
+    return np.asarray(out)
+
+
+# --------------------------------------------------------------------------
+# The two resampling paths
+# --------------------------------------------------------------------------
+def resample_skimage(img, factor, anti_aliasing=True):
+    """What the notebook uses: skimage rescale(1/f) * f**2."""
+    out = T.rescale(img, 1.0 / factor, order=1,
+                    anti_aliasing=anti_aliasing, mode='reflect')
+    return out * (factor ** 2)
+
+
+def resample_jax(img, out_shape):
+    """What the forward model uses: _rebin = resize(bilinear)*n_in/n_out."""
+    return np.asarray(jax_rebin(jnp.asarray(img, dtype=jnp.float64),
+                                tuple(out_shape)))
+
+
+# --------------------------------------------------------------------------
+# Tests / report
+# --------------------------------------------------------------------------
+def run_convolution_report(img, psf):
+    print("\n" + "=" * 70)
+    print("CONVOLUTION")
+    print("=" * 70)
+    k = np.asarray(psf)
+    print(f"  kernel shape={k.shape} (even-sized => center between pixels)")
+    print(f"  kernel sum={k.sum():.8f}  (1.0 => flux-conserving)")
+    print(f"  input total flux={flux(img):.6f}")
+
+    c_sp = convolve_scipy(img, psf)
+    c_ap = convolve_astropy(img, psf)
+    print(f"\n  flux out / flux in:")
+    print(f"    scipy.ndimage (reflect) : {flux(c_sp)/flux(img):.6f}")
+    print(f"    astropy convolve_fft    : {flux(c_ap)/flux(img):.6f}")
+
+    if HAVE_JAX:
+        c_jx = convolve_jax(img, psf)
+        print(f"    jax fftconvolve         : {flux(c_jx)/flux(img):.6f}")
+
+    print("\n  pairwise image agreement:")
+    compare("scipy  vs astropy", c_sp, c_ap)
+    if HAVE_JAX:
+        compare("astropy vs jax  ", c_ap, c_jx)
+        compare("scipy  vs jax   ", c_sp, c_jx)
+
+    # interior-only comparison: strip a kernel-half border so boundary
+    # treatment (reflect vs zero-pad) doesn't dominate the metric.
+    b = max(k.shape) // 2 + 1
+    print(f"\n  interior-only (strip {b}px border, removes boundary effects):")
+    compare("scipy  vs astropy (interior)",
+            c_sp[b:-b, b:-b], c_ap[b:-b, b:-b])
+    if HAVE_JAX:
+        compare("astropy vs jax   (interior)",
+                c_ap[b:-b, b:-b], c_jx[b:-b, b:-b])
+
+    # PSF centering: convolve a single-pixel point source, compare centroids.
+    n = img.shape[0]
+    pt = np.zeros((n, n))
+    pt[n // 2, n // 2] = 1.0
+    print("\n  point-source centroid (detects half-pixel PSF shifts):")
+    print(f"    input point      : ({n//2}.000, {n//2}.000)")
+    p_sp = convolve_scipy(pt, psf)
+    p_ap = convolve_astropy(pt, psf)
+    cy, cx = centroid(p_sp); print(f"    scipy   centroid : ({cy:.3f}, {cx:.3f})")
+    cy, cx = centroid(p_ap); print(f"    astropy centroid : ({cy:.3f}, {cx:.3f})")
+    if HAVE_JAX:
+        p_jx = convolve_jax(pt, psf)
+        cy, cx = centroid(p_jx); print(f"    jax     centroid : ({cy:.3f}, {cx:.3f})")
+
+    return dict(scipy=c_sp, astropy=c_ap,
+                jax=(c_jx if HAVE_JAX else None))
+
+
+def run_resampling_report(img):
+    print("\n" + "=" * 70)
+    print("RESAMPLING / DOWNSAMPLING")
+    print("=" * 70)
+    factor = NEW_PXSCALE / PXSCALE
+    print(f"  downsample factor = new/old pxscale = {factor:.6f}  (non-integer)")
+    print(f"  input shape={img.shape}  total flux={flux(img):.6f}")
+
+    # skimage path (anti-aliased, as in the notebook) defines the data shape.
+    r_sk = resample_skimage(img, factor, anti_aliasing=True)
+    r_sk_noaa = resample_skimage(img, factor, anti_aliasing=False)
+    out_shape = r_sk.shape
+    print(f"  skimage output shape={out_shape}")
+
+    n_in = img.shape[0] * img.shape[1]
+    n_out = out_shape[0] * out_shape[1]
+    print(f"  n_in/n_out={n_in/n_out:.6f}   factor**2={factor**2:.6f}   "
+          f"(skimage uses factor**2; _rebin uses n_in/n_out)")
+
+    print(f"\n  flux out / flux in:")
+    print(f"    skimage (anti_aliasing=True ) : {flux(r_sk)/flux(img):.6f}")
+    print(f"    skimage (anti_aliasing=False) : {flux(r_sk_noaa)/flux(img):.6f}")
+
+    if HAVE_JAX:
+        r_jx = resample_jax(img, out_shape)
+        print(f"    jax _rebin (bilinear)         : {flux(r_jx)/flux(img):.6f}")
+
+        print("\n  image agreement (same output grid):")
+        compare("skimage(AA)   vs jax", r_sk, r_jx)
+        compare("skimage(noAA) vs jax", r_sk_noaa, r_jx)
+        print("\n  Note: skimage default anti_aliasing pre-smooths before "
+              "decimation;\n  jax bilinear does NOT. For a >4x downsample this "
+              "is the dominant\n  difference and a real forward-model/data "
+              "mismatch.")
+
+    # Aliasing probe: downsample a checkerboard-modulated image. A proper
+    # area-average -> ~uniform; bilinear point sampling -> moire/aliasing.
+    n = img.shape[0]
+    yy, xx = np.mgrid[0:n, 0:n]
+    checker = (1.0 + 0.5 * np.cos(np.pi * xx) * np.cos(np.pi * yy))
+    print("\n  high-frequency aliasing probe (Nyquist checkerboard, "
+          "true mean=1.0):")
+    a_sk = resample_skimage(checker, factor, anti_aliasing=True) / (factor ** 2)
+    print(f"    skimage(AA) mean={a_sk.mean():.4f} std={a_sk.std():.4f} "
+          "(low std = aliasing suppressed)")
+    if HAVE_JAX:
+        a_jx = resample_jax(checker, out_shape) / (n_in / n_out)
+        print(f"    jax _rebin  mean={a_jx.mean():.4f} std={a_jx.std():.4f} "
+              "(high std = aliasing leaks through)")
+
+    return dict(skimage=r_sk, skimage_noaa=r_sk_noaa,
+                jax=(r_jx if HAVE_JAX else None))
+
+
+def save_figure(img, conv, resamp, path="downscaling_compare.png"):
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception:  # noqa: BLE001
+        print("\n(matplotlib unavailable; skipping figure)")
+        return
+
+    panels = [("input", img),
+              ("conv scipy", conv["scipy"]),
+              ("conv astropy", conv["astropy"])]
+    if conv["jax"] is not None:
+        panels.append(("conv jax", conv["jax"]))
+        panels.append(("conv astropy-jax",
+                       conv["astropy"] - conv["jax"]))
+    panels += [("resamp skimage(AA)", resamp["skimage"]),
+               ("resamp skimage(noAA)", resamp["skimage_noaa"])]
+    if resamp["jax"] is not None:
+        panels.append(("resamp jax", resamp["jax"]))
+        panels.append(("resamp skimage-jax",
+                       resamp["skimage"] - resamp["jax"]))
+
+    ncol = 4
+    nrow = int(np.ceil(len(panels) / ncol))
+    fig, axs = plt.subplots(nrow, ncol, figsize=(3 * ncol, 3 * nrow))
+    axs = np.atleast_1d(axs).ravel()
+    for ax, (title, arr) in zip(axs, panels):
+        im = ax.imshow(arr, origin="lower", cmap="viridis")
+        ax.set_title(title, fontsize=8)
+        ax.axis("off")
+        fig.colorbar(im, ax=ax, fraction=0.046)
+    for ax in axs[len(panels):]:
+        ax.axis("off")
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    print(f"\nSaved comparison figure -> {path}")
+
+
+# --------------------------------------------------------------------------
+# pytest entry points (lenient: assert only what must hold)
+# --------------------------------------------------------------------------
+def test_convolution_flux_conserved():
+    """Interior flux is conserved by a sum-1 kernel for all methods."""
+    img = build_test_image(n=160)
+    _, psf = build_psfs()
+    # scipy reflect conserves total; astropy zero-pad loses edge flux only.
+    assert abs(flux(convolve_scipy(img, psf)) / flux(img) - 1.0) < 1e-3
+    if HAVE_JAX:
+        # jax fftconvolve = linear convolution; interior must match astropy.
+        c_ap = convolve_astropy(img, psf)
+        c_jx = convolve_jax(img, psf)
+        b = max(np.asarray(psf).shape) // 2 + 1
+        rel = (np.linalg.norm(c_ap[b:-b, b:-b] - c_jx[b:-b, b:-b])
+               / np.linalg.norm(c_ap[b:-b, b:-b]))
+        assert rel < 1e-4, f"astropy vs jax interior rel L2 = {rel:.2e}"
+
+
+def test_resampling_flux_conserved():
+    """Both resamplers conserve total flux to ~percent level."""
+    img = build_test_image(n=160)
+    factor = NEW_PXSCALE / PXSCALE
+    r_sk = resample_skimage(img, factor)
+    assert abs(flux(r_sk) / flux(img) - 1.0) < 0.05
+    if HAVE_JAX:
+        r_jx = resample_jax(img, r_sk.shape)
+        assert abs(flux(r_jx) / flux(img) - 1.0) < 0.05
+
+
+def main():
+    print("=" * 70)
+    print("DOWNSCALING PIPELINE COMPARISON")
+    print("data-generation (notebook) vs forward model (jax_scene_model)")
+    print("=" * 70)
+    if not HAVE_JAX:
+        print(f"\n!! JAX / prospect import failed: {_JAX_ERR}")
+        print("!! Running notebook-side paths only; jax paths skipped.\n")
+
+    img = build_test_image(n=240)
+    psf_og, psf_new = build_psfs()
+
+    conv = run_convolution_report(img, psf_new)
+    resamp = run_resampling_report(img)
+    save_figure(img, conv, resamp)
+
+    print("\n" + "=" * 70)
+    print("SUMMARY OF LIKELY ISSUES")
+    print("=" * 70)
+    print("""\
+  1. Boundary handling: notebook scipy.ndimage.convolve uses 'reflect';
+     jax fftconvolve uses zero-padding. Differs in a ~kernel-half border.
+  2. Anti-aliasing: skimage.rescale pre-smooths before decimation (default);
+     jax _rebin (bilinear) does not. For the ~4x downsample here this leaves
+     high-frequency power in the model that the data does not have -> bias.
+  3. Flux-conservation constant: skimage uses factor**2, _rebin uses
+     n_in/n_out; they differ when the output shape is rounded (non-integer
+     factor), giving a small global flux offset between data and model.
+  4. PSF centering: the Moffat kernel is even-sized (90x90); confirm the
+     point-source centroid does not shift by half a pixel between methods.""")
+
+
+if __name__ == "__main__":
+    main()
