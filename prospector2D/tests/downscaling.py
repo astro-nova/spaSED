@@ -185,7 +185,8 @@ def resample_skimage(img, factor, anti_aliasing=True):
     """What the notebook uses: skimage rescale(1/f) * f**2."""
     out = T.rescale(img, 1.0 / factor, order=1,
                     anti_aliasing=anti_aliasing, mode='reflect')
-    return out * (factor ** 2)
+    factor_true = img.shape[0] / out.shape[0]
+    return out * (factor_true ** 2)
 
 
 def resample_jax(img, out_shape):
@@ -226,6 +227,8 @@ def resample_reproject(img, out_shape):
     wcs_out = _make_wcs(out_shape, (out_py, out_px))
     arr, _ = reproject_exact((img, wcs_in), wcs_out,
                              shape_out=tuple(out_shape))
+    factor = (img.shape[0] * img.shape[1]) / (out_shape[0] * out_shape[1])
+    arr *= factor  # reproject_exact does not apply the n_in/n_out flux scaling
     return arr
 
 
