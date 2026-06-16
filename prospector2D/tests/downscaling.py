@@ -288,7 +288,7 @@ def run_convolution_report(img, psf):
                 jax=(c_jx if HAVE_JAX else None))
 
 
-def run_resampling_report(img, factor=None):
+def run_resampling_report(img, factor=None, jax_method="bilinear"):
     """Compare resampling backends. ``factor`` overrides the pixel-scale ratio
     (default ``NEW_PXSCALE/PXSCALE``); pass your own to downsample an arbitrary
     image by an arbitrary amount."""
@@ -324,7 +324,7 @@ def run_resampling_report(img, factor=None):
               f"{_REPROJECT_ERR})")
     if HAVE_JAX:
         r_jx = resample_jax(img, out_shape)
-        print(f"    jax _rebin (bilinear)         : {flux(r_jx)/flux(img):.6f}")
+        print(f"    jax _rebin ({jax_method})         : {flux(r_jx)/flux(img):.6f}")
 
     # reproject_exact is the gold standard (exact area overlap, no aliasing);
     # measure every other method against it.
@@ -470,7 +470,7 @@ def print_summary():
      point-source centroid does not shift by half a pixel between methods.""")
 
 
-def run_all(img=None, n=240, factor=None, psf=None, plot=False):
+def run_all(img=None, n=240, factor=None, psf=None, plot=False, **kwargs):
     """Run the full comparison and return everything for interactive use.
 
     Parameters
