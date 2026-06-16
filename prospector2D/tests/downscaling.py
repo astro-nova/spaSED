@@ -19,6 +19,7 @@ Two operations are compared independently.
 2. Resampling to the observation pixel scale
      - notebook  : ``skimage.transform.rescale(1/f) * f**2`` (anti_aliasing=True)  [what generated the data]
      - jax       : ``jax.image.resize(bilinear) * n_in/n_out``                     [forward model, ``_rebin``]
+     - reference : ``reproject.reproject_exact``  (exact area overlap, flux-conserving) [gold standard]
 
 For each it checks (a) flux conservation and (b) image-to-image agreement, plus
 a few extra structural checks (PSF centering / half-pixel shift, high-frequency
@@ -57,6 +58,14 @@ try:
 except Exception as e:  # noqa: BLE001
     HAVE_JAX = False
     _JAX_ERR = e
+
+try:
+    from reproject import reproject_exact
+    from astropy.wcs import WCS
+    HAVE_REPROJECT = True
+except Exception as e:  # noqa: BLE001
+    HAVE_REPROJECT = False
+    _REPROJECT_ERR = e
 
 
 # Geometry from the notebook (nbs/03 TNG Data.ipynb)
@@ -185,6 +194,41 @@ def resample_jax(img, out_shape):
                                 tuple(out_shape)))
 
 
+def _make_wcs(shape, pxscale):
+    """Minimal TAN WCS centered on (RA,Dec)=(0,0).
+
+    ``pxscale`` is arcsec/pix, scalar or ``(py, px)``. ``crpix`` is placed at
+    the image center so two grids built this way share the same sky footprint
+    (required for a meaningful flux-conserving comparison).
+    """
+    py, px = (pxscale, pxscale) if np.isscalar(pxscale) else pxscale
+    w = WCS(naxis=2)
+    w.wcs.crpix = [shape[1] / 2 + 0.5, shape[0] / 2 + 0.5]
+    w.wcs.cdelt = [-px / 3600.0, py / 3600.0]
+    w.wcs.crval = [0.0, 0.0]
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    return w
+
+
+def resample_reproject(img, out_shape):
+    """Exact area-overlap, flux-conserving resample (reproject_exact).
+
+    This is the gold-standard reference: it integrates the exact overlap area
+    between input and output pixels (spherical-polygon intersection), so total
+    flux is conserved to machine precision and there is no aliasing. The output
+    pixel scale is derived from the input footprint / ``out_shape`` so the two
+    grids cover identical sky (per-axis, handling non-integer factors).
+    """
+    img = np.asarray(img, dtype=np.float64)
+    out_py = img.shape[0] * PXSCALE / out_shape[0]
+    out_px = img.shape[1] * PXSCALE / out_shape[1]
+    wcs_in = _make_wcs(img.shape, PXSCALE)
+    wcs_out = _make_wcs(out_shape, (out_py, out_px))
+    arr, _ = reproject_exact((img, wcs_in), wcs_out,
+                             shape_out=tuple(out_shape), conserve_flux=True)
+    return arr
+
+
 # --------------------------------------------------------------------------
 # Tests / report
 # --------------------------------------------------------------------------
@@ -241,34 +285,55 @@ def run_convolution_report(img, psf):
                 jax=(c_jx if HAVE_JAX else None))
 
 
-def run_resampling_report(img):
+def run_resampling_report(img, factor=None):
+    """Compare resampling backends. ``factor`` overrides the pixel-scale ratio
+    (default ``NEW_PXSCALE/PXSCALE``); pass your own to downsample an arbitrary
+    image by an arbitrary amount."""
     print("\n" + "=" * 70)
     print("RESAMPLING / DOWNSAMPLING")
     print("=" * 70)
-    factor = NEW_PXSCALE / PXSCALE
-    print(f"  downsample factor = new/old pxscale = {factor:.6f}  (non-integer)")
+    img = np.asarray(img, dtype=np.float64)
+    if factor is None:
+        factor = NEW_PXSCALE / PXSCALE
+    print(f"  downsample factor = {factor:.6f}")
     print(f"  input shape={img.shape}  total flux={flux(img):.6f}")
 
     # skimage path (anti-aliased, as in the notebook) defines the data shape.
     r_sk = resample_skimage(img, factor, anti_aliasing=True)
     r_sk_noaa = resample_skimage(img, factor, anti_aliasing=False)
     out_shape = r_sk.shape
-    print(f"  skimage output shape={out_shape}")
+    print(f"  output shape={out_shape}")
 
     n_in = img.shape[0] * img.shape[1]
     n_out = out_shape[0] * out_shape[1]
     print(f"  n_in/n_out={n_in/n_out:.6f}   factor**2={factor**2:.6f}   "
           f"(skimage uses factor**2; _rebin uses n_in/n_out)")
 
+    r_rp = resample_reproject(img, out_shape) if HAVE_REPROJECT else None
+
     print(f"\n  flux out / flux in:")
     print(f"    skimage (anti_aliasing=True ) : {flux(r_sk)/flux(img):.6f}")
     print(f"    skimage (anti_aliasing=False) : {flux(r_sk_noaa)/flux(img):.6f}")
-
+    if HAVE_REPROJECT:
+        print(f"    reproject_exact (REFERENCE)   : {flux(r_rp)/flux(img):.6f}")
+    else:
+        print(f"    reproject_exact               : (unavailable: "
+              f"{_REPROJECT_ERR})")
     if HAVE_JAX:
         r_jx = resample_jax(img, out_shape)
         print(f"    jax _rebin (bilinear)         : {flux(r_jx)/flux(img):.6f}")
 
-        print("\n  image agreement (same output grid):")
+    # reproject_exact is the gold standard (exact area overlap, no aliasing);
+    # measure every other method against it.
+    if HAVE_REPROJECT:
+        print("\n  agreement vs reproject_exact (the reference):")
+        compare("skimage(AA)   vs reproject", r_sk, r_rp)
+        compare("skimage(noAA) vs reproject", r_sk_noaa, r_rp)
+        if HAVE_JAX:
+            compare("jax _rebin    vs reproject", r_jx, r_rp)
+
+    if HAVE_JAX:
+        print("\n  agreement vs jax _rebin (the forward model):")
         compare("skimage(AA)   vs jax", r_sk, r_jx)
         compare("skimage(noAA) vs jax", r_sk_noaa, r_jx)
         print("\n  Note: skimage default anti_aliasing pre-smooths before "
@@ -279,19 +344,24 @@ def run_resampling_report(img):
     # Aliasing probe: downsample a checkerboard-modulated image. A proper
     # area-average -> ~uniform; bilinear point sampling -> moire/aliasing.
     n = img.shape[0]
-    yy, xx = np.mgrid[0:n, 0:n]
+    yy, xx = np.mgrid[0:n, 0:img.shape[1]]
     checker = (1.0 + 0.5 * np.cos(np.pi * xx) * np.cos(np.pi * yy))
     print("\n  high-frequency aliasing probe (Nyquist checkerboard, "
           "true mean=1.0):")
     a_sk = resample_skimage(checker, factor, anti_aliasing=True) / (factor ** 2)
-    print(f"    skimage(AA) mean={a_sk.mean():.4f} std={a_sk.std():.4f} "
+    print(f"    skimage(AA)     mean={a_sk.mean():.4f} std={a_sk.std():.4f} "
           "(low std = aliasing suppressed)")
+    if HAVE_REPROJECT:
+        a_rp = resample_reproject(checker, out_shape) / (n_in / n_out)
+        print(f"    reproject_exact mean={a_rp.mean():.4f} std={a_rp.std():.4f} "
+              "(reference: exact area average)")
     if HAVE_JAX:
         a_jx = resample_jax(checker, out_shape) / (n_in / n_out)
-        print(f"    jax _rebin  mean={a_jx.mean():.4f} std={a_jx.std():.4f} "
+        print(f"    jax _rebin      mean={a_jx.mean():.4f} std={a_jx.std():.4f} "
               "(high std = aliasing leaks through)")
 
     return dict(skimage=r_sk, skimage_noaa=r_sk_noaa,
+                reproject=r_rp,
                 jax=(r_jx if HAVE_JAX else None))
 
 
@@ -313,10 +383,15 @@ def plot_comparison(img, conv, resamp):
         panels.append(("conv astropy-jax", conv["astropy"] - conv["jax"], "diff"))
     panels += [("resamp skimage(AA)", resamp["skimage"], "img"),
                ("resamp skimage(noAA)", resamp["skimage_noaa"], "img")]
+    if resamp.get("reproject") is not None:
+        panels.append(("resamp reproject (ref)", resamp["reproject"], "img"))
     if resamp["jax"] is not None:
         panels.append(("resamp jax", resamp["jax"], "img"))
         panels.append(("resamp skimage-jax", resamp["skimage"] - resamp["jax"],
                        "diff"))
+        if resamp.get("reproject") is not None:
+            panels.append(("resamp jax-reproject",
+                           resamp["jax"] - resamp["reproject"], "diff"))
 
     ncol = 4
     nrow = int(np.ceil(len(panels) / ncol))
@@ -367,6 +442,10 @@ def test_resampling_flux_conserved():
     if HAVE_JAX:
         r_jx = resample_jax(img, r_sk.shape)
         assert abs(flux(r_jx) / flux(img) - 1.0) < 0.05
+    if HAVE_REPROJECT:
+        # Exact area overlap: flux conserved to ~machine precision.
+        r_rp = resample_reproject(img, r_sk.shape)
+        assert abs(flux(r_rp) / flux(img) - 1.0) < 1e-4
 
 
 def print_summary():
@@ -379,6 +458,8 @@ def print_summary():
   2. Anti-aliasing: skimage.rescale pre-smooths before decimation (default);
      jax _rebin (bilinear) does not. For the ~4x downsample here this leaves
      high-frequency power in the model that the data does not have -> bias.
+     reproject_exact (the reference) is the correct flux-conserving target;
+     compare both skimage and jax against it to see which the data matches.
   3. Flux-conservation constant: skimage uses factor**2, _rebin uses
      n_in/n_out; they differ when the output shape is rounded (non-integer
      factor), giving a small global flux offset between data and model.
@@ -386,16 +467,23 @@ def print_summary():
      point-source centroid does not shift by half a pixel between methods.""")
 
 
-def run_all(img=None, n=240, plot=False):
+def run_all(img=None, n=240, factor=None, psf=None, plot=False):
     """Run the full comparison and return everything for interactive use.
 
     Parameters
     ----------
     img : ndarray, optional
         Fine-grid test image. Defaults to ``build_test_image(n)``. Pass your
-        own (e.g. a real high-res band) to test on actual data.
+        own (e.g. a real high-res band) to test convolution + resampling on
+        actual data.
     n : int
         Size of the synthetic image when ``img`` is None.
+    factor : float, optional
+        Downsample factor for the resampling step. Defaults to
+        ``NEW_PXSCALE/PXSCALE``. Pass your own to rescale by an arbitrary
+        amount.
+    psf : ndarray, optional
+        Convolution kernel. Defaults to the notebook's degraded Moffat PSF.
     plot : bool
         If True, also build the inline comparison figure (needs matplotlib).
 
@@ -403,7 +491,7 @@ def run_all(img=None, n=240, plot=False):
     -------
     dict with keys ``img``, ``psf_og``, ``psf_new``, ``conv``, ``resamp`` and
     (if ``plot``) ``fig``, ``axs``. ``conv``/``resamp`` hold the per-backend
-    output images so you can inspect/diff them yourself in the notebook.
+    output images (incl. ``reproject``) so you can inspect/diff them yourself.
     """
     print("=" * 70)
     print("DOWNSCALING PIPELINE COMPARISON")
@@ -411,14 +499,20 @@ def run_all(img=None, n=240, plot=False):
     print("=" * 70)
     if not HAVE_JAX:
         print(f"\n!! JAX / prospect import failed: {_JAX_ERR}")
-        print("!! Running notebook-side paths only; jax paths skipped.\n")
+        print("!! jax forward-model paths skipped.")
+    if not HAVE_REPROJECT:
+        print(f"!! reproject unavailable ({_REPROJECT_ERR}); "
+              "reference path skipped. `pip install reproject`")
 
     if img is None:
         img = build_test_image(n=n)
+    img = np.asarray(img, dtype=np.float64)
     psf_og, psf_new = build_psfs()
+    if psf is None:
+        psf = psf_new
 
-    conv = run_convolution_report(img, psf_new)
-    resamp = run_resampling_report(img)
+    conv = run_convolution_report(img, psf)
+    resamp = run_resampling_report(img, factor=factor)
     print_summary()
 
     out = dict(img=img, psf_og=psf_og, psf_new=psf_new,
