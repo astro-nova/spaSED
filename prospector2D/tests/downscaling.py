@@ -154,6 +154,22 @@ def centroid(a):
     return (float((y * a).sum() / s), float((x * a).sum() / s))
 
 
+def peak_residual(name, a, ref, half=2):
+    """Report the local residual in a (2*half+1) box around ref's brightest
+    pixel, relative to the peak value. This is the metric that matters for
+    'how wrong is the model right where a bright compact source sits'."""
+    a = np.asarray(a, dtype=np.float64)
+    ref = np.asarray(ref, dtype=np.float64)
+    iy, ix = np.unravel_index(np.argmax(ref), ref.shape)
+    sl = (slice(max(iy - half, 0), iy + half + 1),
+          slice(max(ix - half, 0), ix + half + 1))
+    peak = max(ref.max(), 1e-30)
+    local = np.abs(a[sl] - ref[sl]).max() / peak
+    print(f"  [{name}]  peak-local max|Δ|/peak={local:.3e}  "
+          f"(at pixel {iy},{ix})")
+    return local
+
+
 # --------------------------------------------------------------------------
 # The three convolution paths
 # --------------------------------------------------------------------------
@@ -323,7 +339,7 @@ def run_resampling_report(img, factor=None, jax_method="bilinear", jax_aa=True):
         print(f"    reproject_exact               : (unavailable: "
               f"{_REPROJECT_ERR})")
     if HAVE_JAX:
-        r_jx = resample_jax(img, out_shape, method=jax_method)
+        r_jx = resample_jax(img, out_shape, method=jax_method, aa=jax_aa)
         print(f"    jax _rebin ({jax_method})         : {flux(r_jx)/flux(img):.6f}")
 
     # reproject_exact is the gold standard (exact area overlap, no aliasing);
@@ -339,10 +355,11 @@ def run_resampling_report(img, factor=None, jax_method="bilinear", jax_aa=True):
         print("\n  agreement vs jax _rebin (the forward model):")
         compare("skimage(AA)   vs jax", r_sk, r_jx)
         compare("skimage(noAA) vs jax", r_sk_noaa, r_jx)
-        print("\n  Note: skimage default anti_aliasing pre-smooths before "
-              "decimation;\n  jax bilinear does NOT. For a >4x downsample this "
-              "is the dominant\n  difference and a real forward-model/data "
-              "mismatch.")
+        print("\n  Note: with antialias=True, jax _rebin DOES average over the\n"
+              "  downsample footprint, but with a triangle kernel; skimage uses\n"
+              "  a Gaussian pre-filter and reproject a box (exact area). All\n"
+              "  conserve total flux; they differ in effective kernel shape, so\n"
+              "  residuals concentrate at compact/high-frequency features.")
 
     # Aliasing probe: downsample a checkerboard-modulated image. A proper
     # area-average -> ~uniform; bilinear point sampling -> moire/aliasing.
@@ -366,6 +383,64 @@ def run_resampling_report(img, factor=None, jax_method="bilinear", jax_aa=True):
     return dict(skimage=r_sk, skimage_noaa=r_sk_noaa,
                 reproject=r_rp,
                 jax=(r_jx if HAVE_JAX else None))
+
+
+def run_pipeline_report(img, psf=None, factor=None):
+    """Realistic regime: PSF-convolve *then* resample, as both the notebook
+    data-generation and the jax forward model actually do.
+
+    The standalone resampling report deliberately downsamples the RAW image,
+    which is the worst case (full power above the output Nyquist). In practice
+    the resampling input is PSF-smoothed, which should suppress the kernel-shape
+    (box vs triangle vs Gaussian) disagreement. This function quantifies the
+    residual that actually reaches the likelihood.
+
+    All three resamplers are fed the SAME convolved fine image (scipy/reflect,
+    matching the notebook) so the comparison isolates the resampling step.
+    """
+    print("\n" + "=" * 70)
+    print("FULL PIPELINE (convolve -> resample), the regime the model uses")
+    print("=" * 70)
+    img = np.asarray(img, dtype=np.float64)
+    if psf is None:
+        _, psf = build_psfs()
+    if factor is None:
+        factor = NEW_PXSCALE / PXSCALE
+
+    # Shared PSF-convolved fine image (notebook uses scipy.ndimage.convolve).
+    conv_fine = convolve_scipy(img, psf)
+
+    r_sk = resample_skimage(conv_fine, factor, anti_aliasing=True)
+    out_shape = r_sk.shape
+    r_rp = resample_reproject(conv_fine, out_shape) if HAVE_REPROJECT else None
+    r_jx = resample_jax(conv_fine, out_shape) if HAVE_JAX else None
+
+    print(f"  PSF FWHM ~ {NEW_PSF_FWHM/PXSCALE:.1f} fine-px "
+          f"(~{NEW_PSF_FWHM/NEW_PXSCALE:.1f} output-px); output Nyquist is "
+          "2 output-px.\n  If FWHM >> 2 output-px the resampling kernel choice "
+          "should barely matter.")
+
+    if HAVE_REPROJECT:
+        print("\n  vs reproject_exact (whole-image and peak-local):")
+        if HAVE_JAX:
+            compare("jax     vs reproject", r_jx, r_rp)
+            peak_residual("jax     vs reproject", r_jx, r_rp)
+        compare("skimage vs reproject", r_sk, r_rp)
+        peak_residual("skimage vs reproject", r_sk, r_rp)
+
+    if HAVE_JAX:
+        print("\n  data (skimage) vs model (jax) -- the actual fit mismatch:")
+        compare("skimage vs jax", r_sk, r_jx)
+        peak_residual("skimage vs jax", r_sk, r_jx)
+        print("\n  Compare this peak-local number to the RAW-image resampling "
+              "report:\n  if it drops by ~10x, PSF convolution suppresses the "
+              "issue and the\n  raw ~10% is not biasing the fit. If it stays "
+              "large, data and model\n  must be reconciled (same resampling "
+              "operator, e.g. an area-overlap\n  matmul for _rebin matching "
+              "reproject_exact).")
+
+    return dict(conv_fine=conv_fine, skimage=r_sk,
+                reproject=r_rp, jax=r_jx)
 
 
 def plot_comparison(img, conv, resamp):
@@ -458,11 +533,12 @@ def print_summary():
     print("""\
   1. Boundary handling: notebook scipy.ndimage.convolve uses 'reflect';
      jax fftconvolve uses zero-padding. Differs in a ~kernel-half border.
-  2. Anti-aliasing: skimage.rescale pre-smooths before decimation (default);
-     jax _rebin (bilinear) does not. For the ~4x downsample here this leaves
-     high-frequency power in the model that the data does not have -> bias.
-     reproject_exact (the reference) is the correct flux-conserving target;
-     compare both skimage and jax against it to see which the data matches.
+  2. Resampling kernel shape: all three conserve total flux but use different
+     effective kernels (skimage=Gaussian pre-filter, jax _rebin=triangle via
+     antialias=True, reproject=exact box/area). They disagree most at compact
+     high-frequency features (~10% at bright point sources on a RAW image).
+     This largely cancels once the image is PSF-convolved first -- see the
+     FULL PIPELINE report for the residual that actually reaches the fit.
   3. Flux-conservation constant: skimage uses factor**2, _rebin uses
      n_in/n_out; they differ when the output shape is rounded (non-integer
      factor), giving a small global flux offset between data and model.
@@ -492,9 +568,11 @@ def run_all(img=None, n=240, factor=None, psf=None, plot=False, **kwargs):
 
     Returns
     -------
-    dict with keys ``img``, ``psf_og``, ``psf_new``, ``conv``, ``resamp`` and
-    (if ``plot``) ``fig``, ``axs``. ``conv``/``resamp`` hold the per-backend
-    output images (incl. ``reproject``) so you can inspect/diff them yourself.
+    dict with keys ``img``, ``psf_og``, ``psf_new``, ``conv``, ``resamp``,
+    ``pipeline`` and (if ``plot``) ``fig``, ``axs``. ``conv``/``resamp``/
+    ``pipeline`` hold the per-backend output images (incl. ``reproject``) so
+    you can inspect/diff them yourself. ``pipeline`` is the realistic
+    convolve->resample regime; ``resamp`` is the raw-image worst case.
     """
     print("=" * 70)
     print("DOWNSCALING PIPELINE COMPARISON")
@@ -516,10 +594,11 @@ def run_all(img=None, n=240, factor=None, psf=None, plot=False, **kwargs):
 
     conv = run_convolution_report(img, psf)
     resamp = run_resampling_report(img, factor=factor, **kwargs)
+    pipeline = run_pipeline_report(img, psf=psf, factor=factor)
     print_summary()
 
     out = dict(img=img, psf_og=psf_og, psf_new=psf_new,
-               conv=conv, resamp=resamp)
+               conv=conv, resamp=resamp, pipeline=pipeline)
     if plot:
         out["fig"], out["axs"] = plot_comparison(img, conv, resamp)
     return out
