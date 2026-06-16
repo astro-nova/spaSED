@@ -113,8 +113,21 @@ def _rebin(model_image, wy, wx):
                       precision=p)
 
 
+def _nearest_odd(x):
+    """Nearest odd integer to ``x`` (>= 1).
+
+    Used to keep a rebinned PSF centered: an odd kernel has its symmetric
+    center on a pixel, so ``fftconvolve(mode='same')`` applies no net shift
+    (an even kernel would shift the convolved image by half a pixel).
+    """
+    n = int(round(x))
+    if n % 2 == 0:
+        n = n - 1 if x < n else n + 1
+    return max(1, n)
+
+
 def rebin_to_pixel_scale(image, psf, new_pixel_scale, pixel_scale,
-                         renormalize_psf=True):
+                         renormalize_psf=True, psf_odd=True):
     """Flux-conservingly rebin an image *and* its PSF to a new pixel scale.
 
     Both arrays are resampled with the same exact area-overlap operator the
@@ -160,6 +173,14 @@ def rebin_to_pixel_scale(image, psf, new_pixel_scale, pixel_scale,
         Current pixel scale shared by ``image`` and ``psf``.
     renormalize_psf : bool, optional
         Renormalise the rebinned PSF to sum to 1 (default True).
+    psf_odd : bool, optional
+        Force the rebinned PSF to odd dimensions (default True). A centered
+        PSF has its peak at the footprint midpoint, which maps to a pixel
+        *center* only when the output size is odd; an even output puts the
+        peak on a pixel boundary and ``fftconvolve(mode='same')`` then shifts
+        the convolved image by half an output pixel. Keep this on whenever the
+        PSF will be convolved (the half-pixel error is largest at big
+        downsample factors, where the PSF lands on a small grid).
 
     Returns
     -------
@@ -168,8 +189,13 @@ def rebin_to_pixel_scale(image, psf, new_pixel_scale, pixel_scale,
     psf_out : np.ndarray
         Rebinned PSF (renormalised by default).
     realised_pixel_scale : float
-        The pixel scale actually achieved (``pixel_scale * ny / out_ny``),
-        which differs from ``new_pixel_scale`` by less than one output pixel.
+        The pixel scale actually achieved, ``pixel_scale * ny / out_ny`` where
+        ``out_ny = round(ny / (new_pixel_scale / pixel_scale))``. It differs
+        from ``new_pixel_scale`` by less than one output pixel because the
+        output must be a whole number of pixels (e.g. a 120 px, 0.06"/px image
+        asked for 0.13" gives out_ny=55 -> 0.1309", not exactly 0.13"). Use
+        *this* value downstream (WCS, the next observation's ``pixel_scale``)
+        rather than the unrealisable request.
     """
     image = jnp.asarray(image, dtype=_float_dtype())
     psf = jnp.asarray(psf, dtype=_float_dtype())
@@ -193,10 +219,13 @@ def rebin_to_pixel_scale(image, psf, new_pixel_scale, pixel_scale,
     )
 
     # 2. PSF: rescale by the image's *realised* factor so both end on the same
-    # physical grid; its own integer rounding is sub-pixel.
+    # physical grid; its own integer rounding is sub-pixel. Snap to odd dims
+    # (when requested) so a centered PSF stays peak-on-pixel for convolution.
     ky, kx = psf.shape
-    out_ky = max(1, int(round(ky / fy)))
-    out_kx = max(1, int(round(kx / fx)))
+    if psf_odd:
+        out_ky, out_kx = _nearest_odd(ky / fy), _nearest_odd(kx / fx)
+    else:
+        out_ky, out_kx = max(1, int(round(ky / fy))), max(1, int(round(kx / fx)))
     psf_out = _rebin(
         psf,
         jnp.asarray(_overlap_matrix_1d(ky, out_ky), dtype=_float_dtype()),
@@ -220,6 +249,13 @@ def rebin_to_pixel_scale(image, psf, new_pixel_scale, pixel_scale,
             f"PSF could not match the image scale within 2% "
             f"(PSF {psf_realised:.4g} vs image {realised_y:.4g}); the PSF is "
             f"too small for clean rebinning to this scale.",
+            stacklevel=2)
+    if min(out_ky, out_kx) < 5:
+        warnings.warn(
+            f"Rebinned PSF is only {out_ky}x{out_kx} pixels: at this "
+            f"downsample factor it is likely undersampled (FWHM approaching "
+            f"the pixel scale), so the convolution kernel is coarse. This is a "
+            f"resolution limit of the data, not a bug.",
             stacklevel=2)
 
     return np.asarray(image_out), np.asarray(psf_out), realised_y
