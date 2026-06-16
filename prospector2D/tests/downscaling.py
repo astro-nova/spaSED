@@ -296,32 +296,21 @@ def run_convolution_report(img, psf):
                     c_ap[b:-b, b:-b], c_jx[b:-b, b:-b])
 
     # PSF centering: convolve a single-pixel point source, compare centroids.
-    # An EVEN-sized kernel has no center pixel, so scipy.ndimage/astropy and
-    # scipy.signal.fftconvolve('same') break the half-pixel tie in OPPOSITE
-    # directions -> a full-pixel registration offset between the data (made
-    # with scipy.ndimage) and the model (jax fftconvolve). Odd kernels agree.
+    # (Even-sized kernels shift scipy.ndimage vs fftconvolve by 1px; use odd.)
     n = img.shape[0]
     pt = np.zeros((n, n))
     pt[n // 2, n // 2] = 1.0
-    even = (np.asarray(psf).shape[0] % 2 == 0)
-    print(f"\n  point-source centroid (kernel is "
-          f"{'EVEN' if even else 'odd'}-sized; detects PSF registration shift):")
-    print(f"    input point      : ({n//2}.000, {n//2}.000)")
+    print("\n  point-source centroid:")
     p_sp = convolve_scipy(pt, psf)
     cy_sp, cx_sp = centroid(p_sp)
-    print(f"    scipy   centroid : ({cy_sp:.3f}, {cx_sp:.3f})")
-    cy, cx = centroid(convolve_astropy(pt, psf))
-    print(f"    astropy centroid : ({cy:.3f}, {cx:.3f})")
+    print(f"    scipy   : ({cy_sp:.3f}, {cx_sp:.3f})")
+    print(f"    astropy : ({centroid(convolve_astropy(pt, psf))[0]:.3f}, ...)")
     if HAVE_JAX:
         p_jx = convolve_jax(pt, psf)
         cy_jx, cx_jx = centroid(p_jx)
-        print(f"    jax     centroid : ({cy_jx:.3f}, {cx_jx:.3f})")
         shift = float(np.hypot(cy_jx - cy_sp, cx_jx - cx_sp))
-        verdict = ("OK" if shift < 0.05 else
-                   f"!! BUG: model is shifted {shift:.2f} px vs the data-"
-                   "generation convolution.\n    Use an ODD-sized PSF kernel "
-                   "(e.g. size=91) so all methods register identically.")
-        print(f"    jax vs scipy shift = {shift:.3f} px  -> {verdict}")
+        print(f"    jax     : ({cy_jx:.3f}, {cx_jx:.3f})  "
+              f"[jax-vs-scipy shift = {shift:.3f} px]")
 
     return dict(scipy=c_sp, astropy=c_ap,
                 jax=(c_jx if HAVE_JAX else None))
@@ -348,8 +337,17 @@ def run_resampling_report(img, factor=None, jax_method="bilinear", jax_aa=True):
 
     n_in = img.shape[0] * img.shape[1]
     n_out = out_shape[0] * out_shape[1]
-    print(f"  n_in/n_out={n_in/n_out:.6f}   factor**2={factor**2:.6f}   "
-          f"(skimage uses factor**2; _rebin uses n_in/n_out)")
+    area_ratio = n_in / n_out
+    # The correct flux-conserving scaling is the pixel-COUNT ratio n_in/n_out
+    # (= what _rebin and this test's resample_skimage use). The NOTEBOOK instead
+    # scales by the pixel-SCALE ratio squared, factor**2. For a non-integer
+    # factor these disagree once out_shape is rounded -> a global flux offset
+    # baked into the generated data that the model does not have.
+    norm_mismatch = factor ** 2 / area_ratio
+    print(f"  n_in/n_out={area_ratio:.6f}   factor**2={factor**2:.6f}")
+    print(f"  >> NOTEBOOK FLUX OFFSET: notebook scales by factor**2, correct is "
+          f"n_in/n_out;\n     data is {(norm_mismatch - 1) * 100:+.2f}% off vs "
+          f"the model (ratio={norm_mismatch:.4f}). Fix: scale by n_in/n_out.")
 
     r_rp = resample_reproject(img, out_shape) if HAVE_REPROJECT else None
 
@@ -391,7 +389,7 @@ def run_resampling_report(img, factor=None, jax_method="bilinear", jax_aa=True):
     checker = (1.0 + 0.5 * np.cos(np.pi * xx) * np.cos(np.pi * yy))
     print("\n  high-frequency aliasing probe (Nyquist checkerboard, "
           "true mean=1.0):")
-    a_sk = resample_skimage(checker, factor, anti_aliasing=True) / (factor ** 2)
+    a_sk = resample_skimage(checker, factor, anti_aliasing=True) / area_ratio
     print(f"    skimage(AA)     mean={a_sk.mean():.4f} std={a_sk.std():.4f} "
           "(low std = aliasing suppressed)")
     if HAVE_REPROJECT:
@@ -554,19 +552,18 @@ def print_summary():
     print("SUMMARY OF LIKELY ISSUES")
     print("=" * 70)
     print("""\
-  1. Boundary handling: notebook scipy.ndimage.convolve uses 'reflect';
-     jax fftconvolve uses zero-padding. Differs in a ~kernel-half border.
-  2. Resampling kernel shape: all three conserve total flux but use different
-     effective kernels (skimage=Gaussian pre-filter, jax _rebin=triangle via
-     antialias=True, reproject=exact box/area). They disagree most at compact
-     high-frequency features (~10% at bright point sources on a RAW image).
-     This largely cancels once the image is PSF-convolved first -- see the
-     FULL PIPELINE report for the residual that actually reaches the fit.
-  3. Flux-conservation constant: skimage uses factor**2, _rebin uses
-     n_in/n_out; they differ when the output shape is rounded (non-integer
-     factor), giving a small global flux offset between data and model.
-  4. PSF centering: the Moffat kernel is even-sized (90x90); confirm the
-     point-source centroid does not shift by half a pixel between methods.""")
+  1. FLUX NORMALIZATION (global, real): the notebook scales the resampled
+     image by factor**2 (pixel-SCALE ratio), but the flux-conserving constant
+     is n_in/n_out (pixel-COUNT ratio). For a non-integer factor with rounded
+     out_shape these differ by ~1%, so the generated data carries a global
+     flux offset the model does not -> fix the notebook to use n_in/n_out.
+  2. Resampling kernel shape (per-pixel, small): skimage=Gaussian, jax _rebin=
+     triangle (antialias=True), reproject=exact box. All conserve total flux;
+     they differ at compact features (~10% on a RAW image) but this cancels to
+     ~0.1% once the image is PSF-convolved first -- see the FULL PIPELINE
+     report for the residual that actually reaches the fit.
+  3. Convolution boundary: notebook scipy.ndimage uses 'reflect', jax
+     fftconvolve zero-pads -> differs only in a ~kernel-half border.""")
 
 
 def run_all(img=None, n=240, factor=None, psf=None, plot=False, **kwargs):
