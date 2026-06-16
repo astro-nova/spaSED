@@ -189,10 +189,10 @@ def resample_skimage(img, factor, anti_aliasing=True):
     return out * (factor_true ** 2)
 
 
-def resample_jax(img, out_shape):
+def resample_jax(img, out_shape, method="bilinear"):
     """What the forward model uses: _rebin = resize(bilinear)*n_in/n_out."""
     return np.asarray(jax_rebin(jnp.asarray(img, dtype=jnp.float64),
-                                tuple(out_shape)))
+                                tuple(out_shape), method=method))
 
 
 def _make_wcs(shape, pxscale):
