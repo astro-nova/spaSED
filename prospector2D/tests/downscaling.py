@@ -131,6 +131,9 @@ def compare(name, a, b):
     if a.shape != b.shape:
         print(f"  [{name}] SHAPE MISMATCH: {a.shape} vs {b.shape}")
         return None
+    if a.size == 0:
+        print(f"  [{name}] EMPTY (image too small for this comparison)")
+        return None
     diff = a - b
     denom = np.maximum(np.abs(a).max(), 1e-30)
     max_abs = np.abs(diff).max()
@@ -277,28 +280,48 @@ def run_convolution_report(img, psf):
         compare("scipy  vs jax   ", c_sp, c_jx)
 
     # interior-only comparison: strip a kernel-half border so boundary
-    # treatment (reflect vs zero-pad) doesn't dominate the metric.
+    # treatment (reflect vs zero-pad) doesn't dominate the metric. Cap the
+    # border so a small image (smaller than the kernel) still leaves a region.
     b = max(k.shape) // 2 + 1
-    print(f"\n  interior-only (strip {b}px border, removes boundary effects):")
-    compare("scipy  vs astropy (interior)",
-            c_sp[b:-b, b:-b], c_ap[b:-b, b:-b])
-    if HAVE_JAX:
-        compare("astropy vs jax   (interior)",
-                c_ap[b:-b, b:-b], c_jx[b:-b, b:-b])
+    b = min(b, min(img.shape) // 2 - 1)
+    if b <= 0:
+        print(f"\n  interior-only: skipped (image {img.shape} too small "
+              f"relative to kernel {k.shape})")
+    else:
+        print(f"\n  interior-only (strip {b}px border, removes boundary effects):")
+        compare("scipy  vs astropy (interior)",
+                c_sp[b:-b, b:-b], c_ap[b:-b, b:-b])
+        if HAVE_JAX:
+            compare("astropy vs jax   (interior)",
+                    c_ap[b:-b, b:-b], c_jx[b:-b, b:-b])
 
     # PSF centering: convolve a single-pixel point source, compare centroids.
+    # An EVEN-sized kernel has no center pixel, so scipy.ndimage/astropy and
+    # scipy.signal.fftconvolve('same') break the half-pixel tie in OPPOSITE
+    # directions -> a full-pixel registration offset between the data (made
+    # with scipy.ndimage) and the model (jax fftconvolve). Odd kernels agree.
     n = img.shape[0]
     pt = np.zeros((n, n))
     pt[n // 2, n // 2] = 1.0
-    print("\n  point-source centroid (detects half-pixel PSF shifts):")
+    even = (np.asarray(psf).shape[0] % 2 == 0)
+    print(f"\n  point-source centroid (kernel is "
+          f"{'EVEN' if even else 'odd'}-sized; detects PSF registration shift):")
     print(f"    input point      : ({n//2}.000, {n//2}.000)")
     p_sp = convolve_scipy(pt, psf)
-    p_ap = convolve_astropy(pt, psf)
-    cy, cx = centroid(p_sp); print(f"    scipy   centroid : ({cy:.3f}, {cx:.3f})")
-    cy, cx = centroid(p_ap); print(f"    astropy centroid : ({cy:.3f}, {cx:.3f})")
+    cy_sp, cx_sp = centroid(p_sp)
+    print(f"    scipy   centroid : ({cy_sp:.3f}, {cx_sp:.3f})")
+    cy, cx = centroid(convolve_astropy(pt, psf))
+    print(f"    astropy centroid : ({cy:.3f}, {cx:.3f})")
     if HAVE_JAX:
         p_jx = convolve_jax(pt, psf)
-        cy, cx = centroid(p_jx); print(f"    jax     centroid : ({cy:.3f}, {cx:.3f})")
+        cy_jx, cx_jx = centroid(p_jx)
+        print(f"    jax     centroid : ({cy_jx:.3f}, {cx_jx:.3f})")
+        shift = float(np.hypot(cy_jx - cy_sp, cx_jx - cx_sp))
+        verdict = ("OK" if shift < 0.05 else
+                   f"!! BUG: model is shifted {shift:.2f} px vs the data-"
+                   "generation convolution.\n    Use an ODD-sized PSF kernel "
+                   "(e.g. size=91) so all methods register identically.")
+        print(f"    jax vs scipy shift = {shift:.3f} px  -> {verdict}")
 
     return dict(scipy=c_sp, astropy=c_ap,
                 jax=(c_jx if HAVE_JAX else None))
@@ -378,7 +401,7 @@ def run_resampling_report(img, factor=None, jax_method="bilinear", jax_aa=True):
     if HAVE_JAX:
         a_jx = resample_jax(checker, out_shape) / (n_in / n_out)
         print(f"    jax _rebin      mean={a_jx.mean():.4f} std={a_jx.std():.4f} "
-              "(high std = aliasing leaks through)")
+              "(low std = anti-aliased; antialias=True)")
 
     return dict(skimage=r_sk, skimage_noaa=r_sk_noaa,
                 reproject=r_rp,
