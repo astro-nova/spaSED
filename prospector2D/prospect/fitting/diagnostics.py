@@ -149,7 +149,8 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
     # 5-6. Per-observation: PSF convolution, rebinning
     for i, obs_d in enumerate(obs_data_list):
         psf = obs_d["psf"]
-        out_shape = obs_d["output_shape"]
+        rebin_wy = obs_d["rebin_wy"]
+        rebin_wx = obs_d["rebin_wx"]
 
         model_image = all_phot[:, i].reshape(n_y, n_x)
 
@@ -158,9 +159,9 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
 
         convolved = fftconvolve(model_image, psf, mode='same')
 
-        if (n_y, n_x) != out_shape:
+        if rebin_wy is not None:
             _time(f"obs{i}_rebin",
-                  lambda: _rebin(convolved, out_shape))
+                  lambda: _rebin(convolved, rebin_wy, rebin_wx))
 
     # 7. Full forward model (for comparison)
     _time("full_forward_model",

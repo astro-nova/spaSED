@@ -61,27 +61,56 @@ __all__ = ["JaxSceneModel"]
 
 # --- Pure JAX functions for the forward model ---
 
-def _rebin(model_image, output_shape, method="bilinear", aa=True):
-    """Flux-conserving resampling to an arbitrary output shape.
+def _overlap_matrix_1d(n_in, n_out):
+    """1D flux-conserving area-overlap weights of shape ``(n_out, n_in)``.
 
-    Uses ``jax.image.resize`` with bilinear interpolation, which supports
-    non-integer scale factors. Total flux is conserved by multiplying by the
-    ratio of input to output pixel counts.
+    Output pixel ``j`` spans ``[j*s, (j+1)*s)`` in input-pixel coordinates with
+    ``s = n_in/n_out``, so the output grid exactly tiles the input footprint.
+    ``W[j, i]`` is the overlap length between output pixel ``j`` and input pixel
+    ``i``; each input column sums to 1, so ``y = W @ x`` conserves total flux
+    exactly. Pure NumPy: depends only on shapes, so it is evaluated once at
+    trace time and baked into the compiled graph as a constant.
+    """
+    s = n_in / n_out
+    W = np.zeros((n_out, n_in))
+    for j in range(n_out):
+        lo, hi = j * s, (j + 1) * s
+        i0 = int(np.floor(lo))
+        i1 = min(int(np.ceil(hi)), n_in)
+        idx = np.arange(i0, i1)
+        ov = np.minimum(hi, idx + 1.0) - np.maximum(lo, idx.astype(float))
+        W[j, idx] = np.clip(ov, 0.0, None)
+    return W
+
+
+def _rebin(model_image, wy, wx):
+    """Flux-conserving exact area-overlap resampling: ``Wy @ image @ Wx.T``.
+
+    For axis-aligned grids the 2D pixel-area overlap separates into a product
+    of two 1D overlaps, so resampling reduces to two matmuls with the per-axis
+    overlap matrices. This matches an exact reprojection and conserves total
+    flux exactly, unlike interpolation (``jax.image.resize``) which redistributes
+    flux at compact/high-frequency features.
+
+    ``wy`` (``(ny_out, ny)``) and ``wx`` (``(nx_out, nx)``) depend only on the
+    grid shapes and are precomputed once per observation in
+    :meth:`JaxSceneModel.prepare_obs` (see :func:`_overlap_matrix_1d`).
 
     Parameters
     ----------
     model_image : jnp.ndarray of shape ``(ny, nx)``
-    output_shape : tuple of (int, int)
-        Target ``(ny_out, nx_out)`` shape.
+    wy, wx : jnp.ndarray
+        Per-axis overlap matrices.
 
     Returns
     -------
     rebinned : jnp.ndarray of shape ``(ny_out, nx_out)``
     """
-    n_in = model_image.shape[0] * model_image.shape[1]
-    n_out = output_shape[0] * output_shape[1]
-    rebinned = jax.image.resize(model_image, output_shape, method=method, antialias=aa)
-    return rebinned * (n_in / n_out)
+    # Precision.HIGHEST: keep true fp32 (TF32 tensor cores add ~1e-3 relative
+    # error that would poison the chi2/NUTS energy in float32 runs).
+    p = jax.lax.Precision.HIGHEST
+    return jnp.matmul(jnp.matmul(wy, model_image, precision=p), wx.T,
+                      precision=p)
 
 
 def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
@@ -269,8 +298,9 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
     for i, obs_d in enumerate(obs_data_list):
         model_image = all_phot[:, i].reshape(n_y, n_x)
         model_image = fftconvolve(model_image, obs_d["psf"], mode='same')
-        if (n_y, n_x) != obs_d["output_shape"]:
-            model_image = _rebin(model_image, obs_d["output_shape"])
+        if obs_d["rebin_wy"] is not None:
+            model_image = _rebin(model_image, obs_d["rebin_wy"],
+                                 obs_d["rebin_wx"])
         predictions.append(model_image)
 
     return predictions
@@ -455,6 +485,7 @@ class JaxSceneModel(ProspectorParams):
                 stacklevel=2)
         ref_wave = jnp.array(sps.wavelengths, dtype=_float_dtype()) * (1 + zred_init)
 
+        n_y, n_x = self.pixel_grid.n_y, self.pixel_grid.n_x
         obs_data_list = []
         combined_cols = []
         for obs in observations:
@@ -465,10 +496,23 @@ class JaxSceneModel(ProspectorParams):
             # of a spectrum already in maggies units.
             wsum = float(jnp.sum(weights))
             norm_weights = weights / wsum if wsum > 0 else weights
+            # Precompute the flux-conserving area-overlap resampling matrices
+            # once per observation (they depend only on the model->obs grid
+            # shapes). None when no resampling is needed.
+            out_shape = tuple(obs.flux.shape)
+            if out_shape == (n_y, n_x):
+                rebin_wy = rebin_wx = None
+            else:
+                rebin_wy = jnp.array(_overlap_matrix_1d(n_y, out_shape[0]),
+                                     dtype=_float_dtype())
+                rebin_wx = jnp.array(_overlap_matrix_1d(n_x, out_shape[1]),
+                                     dtype=_float_dtype())
             obs_data_list.append({
                 "psf": jnp.array(obs.psf, dtype=_float_dtype()),
                 "filter_weights": norm_weights,
-                "output_shape": tuple(obs.flux.shape),
+                "output_shape": out_shape,
+                "rebin_wy": rebin_wy,
+                "rebin_wx": rebin_wx,
             })
             combined_cols.append(norm_weights)
 

@@ -53,7 +53,6 @@ from skimage import transform as T
 try:
     import jax
     import jax.numpy as jnp
-    from prospect.models.jax_scene_model import _rebin as jax_rebin
     HAVE_JAX = True
 except Exception as e:  # noqa: BLE001
     HAVE_JAX = False
@@ -209,9 +208,15 @@ def resample_skimage(img, factor, anti_aliasing=True):
 
 
 def resample_jax(img, out_shape, method="bilinear", aa=True):
-    """What the forward model uses: _rebin = resize(bilinear)*n_in/n_out."""
-    return np.asarray(jax_rebin(jnp.asarray(img, dtype=jnp.float64),
-                                tuple(out_shape), method=method, aa=aa))
+    """The FORMER forward-model resampler: jax.image.resize * n_in/n_out.
+
+    Kept for comparison; the model now uses the exact area-overlap resampler
+    (see resample_area_jax / jax_scene_model._rebin)."""
+    img = jnp.asarray(img, dtype=jnp.float64)
+    n_in = img.shape[0] * img.shape[1]
+    n_out = out_shape[0] * out_shape[1]
+    out = jax.image.resize(img, tuple(out_shape), method=method, antialias=aa)
+    return np.asarray(out * (n_in / n_out))
 
 
 def _make_wcs(shape, pxscale):

@@ -1315,8 +1315,11 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
         w_cols = []
         for f, obs in enumerate(observations):
             psf_f = jnp.asarray(obs_data_list[f]["psf"], dtype=dtype)
-            out_shape = obs_data_list[f]["output_shape"]
-            same_shape = (tuple(out_shape) == (n_y, n_x))
+            rebin_wy = obs_data_list[f]["rebin_wy"]
+            rebin_wx = obs_data_list[f]["rebin_wx"]
+            if rebin_wy is not None:
+                rebin_wy = jnp.asarray(rebin_wy, dtype=dtype)
+                rebin_wx = jnp.asarray(rebin_wx, dtype=dtype)
             mask_f = jnp.asarray(obs.mask, dtype=bool)
             unc_f = jnp.asarray(obs.uncertainty, dtype=dtype)
             W_img = jnp.where(mask_f,
@@ -1326,8 +1329,8 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
                 row, col = p // n_x, p % n_x
                 e = jnp.zeros((n_y, n_x), dtype=dtype).at[row, col].set(1.0)
                 m = fftconvolve(e, psf_f, mode="same")
-                if not same_shape:
-                    m = _rebin(m, out_shape)
+                if rebin_wy is not None:
+                    m = _rebin(m, rebin_wy, rebin_wx)
                 return jnp.sum(W_img * m ** 2)
 
             def chunk_w(start):
