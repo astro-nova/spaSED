@@ -56,7 +56,7 @@ def _luminosity_distance_mpc(z):
     return d_L
 
 
-__all__ = ["JaxSceneModel"]
+__all__ = ["JaxSceneModel", "rebin_to_pixel_scale"]
 
 
 # --- Pure JAX functions for the forward model ---
@@ -111,6 +111,118 @@ def _rebin(model_image, wy, wx):
     p = jax.lax.Precision.HIGHEST
     return jnp.matmul(jnp.matmul(wy, model_image, precision=p), wx.T,
                       precision=p)
+
+
+def rebin_to_pixel_scale(image, psf, new_pixel_scale, pixel_scale,
+                         renormalize_psf=True):
+    """Flux-conservingly rebin an image *and* its PSF to a new pixel scale.
+
+    Both arrays are resampled with the same exact area-overlap operator the
+    forward model uses (:func:`_rebin`), so total flux is conserved exactly
+    and the result is jit/grad-clean. Works in either direction: a coarser
+    ``new_pixel_scale`` (> ``pixel_scale``) downsamples, a finer one upsamples.
+
+    Resolving the "different sizes" complication
+    --------------------------------------------
+    The image and the PSF share the *same* starting ``pixel_scale`` but have
+    different extents (e.g. a 120x120 image and a 25x25 PSF). To stay
+    physically consistent for convolution they must be rescaled by the **same
+    factor**, and each must end on a **whole** number of pixels. Those two
+    requirements only coexist exactly when the factor divides both sizes.
+
+    The key fact that dissolves most of the tension: ``_overlap_matrix_1d``
+    (hence ``_rebin``) is exact for *arbitrary, non-integer* factors -- the
+    factor itself need not be an integer, only each output *shape* must be a
+    whole pixel count. So the scheme is:
+
+    1. Round the **image** output shape to the nearest integer at the
+       requested scale. The image is the larger array, so its realised factor
+       ``n_in / n_out`` lands closest to the request (rounding error ~ 1/n).
+       This realised factor defines the *actual* common scale returned.
+    2. Rescale the **PSF** by that same realised factor, rounding its (small)
+       output shape to the nearest integer. Its residual rounding is at most
+       half an output pixel; because area-overlap conserves flux exactly and
+       the PSF is renormalised to unit sum, that sub-pixel scale slack is
+       harmless (and well inside the PSF's own ~few-percent accuracy).
+
+    The realised scale is returned so the caller uses one consistent value
+    everywhere instead of the (slightly unrealisable) requested one.
+
+    Parameters
+    ----------
+    image : array of shape ``(ny, nx)``
+        Image to rebin, in flux (maggies) units.
+    psf : array of shape ``(ky, kx)``
+        PSF on the *same* ``pixel_scale`` as ``image``.
+    new_pixel_scale : float
+        Target pixel scale (same units as ``pixel_scale``, e.g. arcsec/pix).
+    pixel_scale : float
+        Current pixel scale shared by ``image`` and ``psf``.
+    renormalize_psf : bool, optional
+        Renormalise the rebinned PSF to sum to 1 (default True).
+
+    Returns
+    -------
+    image_out : np.ndarray
+        Rebinned image (flux conserved).
+    psf_out : np.ndarray
+        Rebinned PSF (renormalised by default).
+    realised_pixel_scale : float
+        The pixel scale actually achieved (``pixel_scale * ny / out_ny``),
+        which differs from ``new_pixel_scale`` by less than one output pixel.
+    """
+    image = jnp.asarray(image, dtype=_float_dtype())
+    psf = jnp.asarray(psf, dtype=_float_dtype())
+    if image.ndim != 2 or psf.ndim != 2:
+        raise ValueError("image and psf must both be 2D arrays")
+    if new_pixel_scale <= 0 or pixel_scale <= 0:
+        raise ValueError("pixel scales must be positive")
+
+    factor = new_pixel_scale / pixel_scale  # >1 down-sample, <1 up-sample
+
+    # 1. Image: nearest whole pixel count at the requested scale.
+    ny, nx = image.shape
+    out_ny = max(1, int(round(ny / factor)))
+    out_nx = max(1, int(round(nx / factor)))
+    # Realised per-axis factors (the actual scale achieved).
+    fy, fx = ny / out_ny, nx / out_nx
+    image_out = _rebin(
+        image,
+        jnp.asarray(_overlap_matrix_1d(ny, out_ny), dtype=_float_dtype()),
+        jnp.asarray(_overlap_matrix_1d(nx, out_nx), dtype=_float_dtype()),
+    )
+
+    # 2. PSF: rescale by the image's *realised* factor so both end on the same
+    # physical grid; its own integer rounding is sub-pixel.
+    ky, kx = psf.shape
+    out_ky = max(1, int(round(ky / fy)))
+    out_kx = max(1, int(round(kx / fx)))
+    psf_out = _rebin(
+        psf,
+        jnp.asarray(_overlap_matrix_1d(ky, out_ky), dtype=_float_dtype()),
+        jnp.asarray(_overlap_matrix_1d(kx, out_kx), dtype=_float_dtype()),
+    )
+    if renormalize_psf:
+        s = jnp.sum(psf_out)
+        psf_out = jnp.where(s > 0, psf_out / s, psf_out)
+
+    # Warn if the achieved scale is meaningfully anisotropic (non-square inputs
+    # whose axes round differently) or if the small PSF can't co-scale tightly.
+    realised_y, realised_x = pixel_scale * fy, pixel_scale * fx
+    if abs(realised_y - realised_x) > 0.01 * realised_y:
+        warnings.warn(
+            f"Rebinned scale is anisotropic: y={realised_y:.4g}, "
+            f"x={realised_x:.4g}. Returning the y-axis value.",
+            stacklevel=2)
+    psf_realised = pixel_scale * ky / out_ky
+    if abs(psf_realised - realised_y) > 0.02 * realised_y:
+        warnings.warn(
+            f"PSF could not match the image scale within 2% "
+            f"(PSF {psf_realised:.4g} vs image {realised_y:.4g}); the PSF is "
+            f"too small for clean rebinning to this scale.",
+            stacklevel=2)
+
+    return np.asarray(image_out), np.asarray(psf_out), realised_y
 
 
 def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
