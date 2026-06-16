@@ -323,7 +323,7 @@ def run_resampling_report(img, factor=None, jax_method="bilinear"):
         print(f"    reproject_exact               : (unavailable: "
               f"{_REPROJECT_ERR})")
     if HAVE_JAX:
-        r_jx = resample_jax(img, out_shape)
+        r_jx = resample_jax(img, out_shape, method=jax_method)
         print(f"    jax _rebin ({jax_method})         : {flux(r_jx)/flux(img):.6f}")
 
     # reproject_exact is the gold standard (exact area overlap, no aliasing);
