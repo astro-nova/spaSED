@@ -22,12 +22,19 @@ Two operations are compared independently.
 
 For each it checks (a) flux conservation and (b) image-to-image agreement, plus
 a few extra structural checks (PSF centering / half-pixel shift, high-frequency
-aliasing, output-shape rounding). Everything is printed; a comparison figure is
-saved if matplotlib is available.
+aliasing, output-shape rounding). Everything is printed.
 
-Run::
+Notebook usage::
 
-    cd prospector2D && python tests/downscaling.py
+    import downscaling as ds          # (or %run downscaling.py)
+    res = ds.run_all()                # prints the full report, returns a dict
+    ds.plot_comparison(res["img"], res["conv"], res["resamp"])  # inline figure
+
+    # or drive individual pieces with your own image / PSF:
+    img = ds.build_test_image(n=240)
+    _, psf = ds.build_psfs()
+    conv = ds.run_convolution_report(img, psf)   # returns {scipy, astropy, jax}
+    resamp = ds.run_resampling_report(img)        # returns {skimage, ..., jax}
 
 The pytest-style ``test_*`` functions assert only on the things that *should*
 hold (flux conservation within tolerance, astropy<->jax interior agreement);
@@ -288,43 +295,48 @@ def run_resampling_report(img):
                 jax=(r_jx if HAVE_JAX else None))
 
 
-def save_figure(img, conv, resamp, path="downscaling_compare.png"):
-    try:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except Exception:  # noqa: BLE001
-        print("\n(matplotlib unavailable; skipping figure)")
-        return
+def plot_comparison(img, conv, resamp):
+    """Build an inline comparison figure and return ``(fig, axs)``.
 
-    panels = [("input", img),
-              ("conv scipy", conv["scipy"]),
-              ("conv astropy", conv["astropy"])]
+    Intended for interactive/notebook use: the figure is returned (and shown
+    by the notebook's inline backend), not saved. Convolution and resampling
+    panels are auto-scaled independently; difference panels use a symmetric
+    diverging scale so sign is visible.
+    """
+    import matplotlib.pyplot as plt
+
+    panels = [("input", img, "img"),
+              ("conv scipy", conv["scipy"], "img"),
+              ("conv astropy", conv["astropy"], "img")]
     if conv["jax"] is not None:
-        panels.append(("conv jax", conv["jax"]))
-        panels.append(("conv astropy-jax",
-                       conv["astropy"] - conv["jax"]))
-    panels += [("resamp skimage(AA)", resamp["skimage"]),
-               ("resamp skimage(noAA)", resamp["skimage_noaa"])]
+        panels.append(("conv jax", conv["jax"], "img"))
+        panels.append(("conv astropy-jax", conv["astropy"] - conv["jax"], "diff"))
+    panels += [("resamp skimage(AA)", resamp["skimage"], "img"),
+               ("resamp skimage(noAA)", resamp["skimage_noaa"], "img")]
     if resamp["jax"] is not None:
-        panels.append(("resamp jax", resamp["jax"]))
-        panels.append(("resamp skimage-jax",
-                       resamp["skimage"] - resamp["jax"]))
+        panels.append(("resamp jax", resamp["jax"], "img"))
+        panels.append(("resamp skimage-jax", resamp["skimage"] - resamp["jax"],
+                       "diff"))
 
     ncol = 4
     nrow = int(np.ceil(len(panels) / ncol))
     fig, axs = plt.subplots(nrow, ncol, figsize=(3 * ncol, 3 * nrow))
     axs = np.atleast_1d(axs).ravel()
-    for ax, (title, arr) in zip(axs, panels):
-        im = ax.imshow(arr, origin="lower", cmap="viridis")
+    for ax, (title, arr, kind) in zip(axs, panels):
+        arr = np.asarray(arr)
+        if kind == "diff":
+            vmax = np.abs(arr).max() or 1.0
+            im = ax.imshow(arr, origin="lower", cmap="RdBu_r",
+                           vmin=-vmax, vmax=vmax)
+        else:
+            im = ax.imshow(arr, origin="lower", cmap="viridis")
         ax.set_title(title, fontsize=8)
         ax.axis("off")
         fig.colorbar(im, ax=ax, fraction=0.046)
     for ax in axs[len(panels):]:
         ax.axis("off")
     fig.tight_layout()
-    fig.savefig(path, dpi=110)
-    print(f"\nSaved comparison figure -> {path}")
+    return fig, axs
 
 
 # --------------------------------------------------------------------------
@@ -357,22 +369,7 @@ def test_resampling_flux_conserved():
         assert abs(flux(r_jx) / flux(img) - 1.0) < 0.05
 
 
-def main():
-    print("=" * 70)
-    print("DOWNSCALING PIPELINE COMPARISON")
-    print("data-generation (notebook) vs forward model (jax_scene_model)")
-    print("=" * 70)
-    if not HAVE_JAX:
-        print(f"\n!! JAX / prospect import failed: {_JAX_ERR}")
-        print("!! Running notebook-side paths only; jax paths skipped.\n")
-
-    img = build_test_image(n=240)
-    psf_og, psf_new = build_psfs()
-
-    conv = run_convolution_report(img, psf_new)
-    resamp = run_resampling_report(img)
-    save_figure(img, conv, resamp)
-
+def print_summary():
     print("\n" + "=" * 70)
     print("SUMMARY OF LIKELY ISSUES")
     print("=" * 70)
@@ -389,5 +386,47 @@ def main():
      point-source centroid does not shift by half a pixel between methods.""")
 
 
+def run_all(img=None, n=240, plot=False):
+    """Run the full comparison and return everything for interactive use.
+
+    Parameters
+    ----------
+    img : ndarray, optional
+        Fine-grid test image. Defaults to ``build_test_image(n)``. Pass your
+        own (e.g. a real high-res band) to test on actual data.
+    n : int
+        Size of the synthetic image when ``img`` is None.
+    plot : bool
+        If True, also build the inline comparison figure (needs matplotlib).
+
+    Returns
+    -------
+    dict with keys ``img``, ``psf_og``, ``psf_new``, ``conv``, ``resamp`` and
+    (if ``plot``) ``fig``, ``axs``. ``conv``/``resamp`` hold the per-backend
+    output images so you can inspect/diff them yourself in the notebook.
+    """
+    print("=" * 70)
+    print("DOWNSCALING PIPELINE COMPARISON")
+    print("data-generation (notebook) vs forward model (jax_scene_model)")
+    print("=" * 70)
+    if not HAVE_JAX:
+        print(f"\n!! JAX / prospect import failed: {_JAX_ERR}")
+        print("!! Running notebook-side paths only; jax paths skipped.\n")
+
+    if img is None:
+        img = build_test_image(n=n)
+    psf_og, psf_new = build_psfs()
+
+    conv = run_convolution_report(img, psf_new)
+    resamp = run_resampling_report(img)
+    print_summary()
+
+    out = dict(img=img, psf_og=psf_og, psf_new=psf_new,
+               conv=conv, resamp=resamp)
+    if plot:
+        out["fig"], out["axs"] = plot_comparison(img, conv, resamp)
+    return out
+
+
 if __name__ == "__main__":
-    main()
+    run_all()
