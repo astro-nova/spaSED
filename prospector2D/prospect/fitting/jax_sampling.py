@@ -1346,7 +1346,12 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
                   f"blocks, {n_filters} filters, dtype={dtype}")
             print(f"  G via {n_filters} reverse-mode passes...")
         t0 = time.time()
-        G_full = jax.jacrev(summed_photometry)(u_map)  # (n_filters, ndim)
+        # One forward pass, then the n_filters VJPs sequentially: jacrev would
+        # vmap them, holding n_filters copies of the (n_pix, n_wave) backward
+        # intermediates at once.
+        _, vjp_fn = jax.vjp(summed_photometry, u_map)
+        G_full = jax.lax.map(lambda c: vjp_fn(c)[0],
+                             jnp.eye(n_filters, dtype=dtype))  # (n_filters, ndim)
         G_full.block_until_ready()
         # (n_pix, n_filters, n_block): columns belonging to each pixel's block.
         G_pix = jnp.transpose(G_full[:, pbi_j], (1, 0, 2))
