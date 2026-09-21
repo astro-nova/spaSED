@@ -32,7 +32,7 @@ This means a single fit naturally handles multi-resolution data (e.g., HST at 0.
 
 ## Architecture
 
-Prospector 2D is built as a layer on top of the existing Prospector infrastructure. The existing fitting loop, likelihood code, samplers, and prior system all work unchanged.
+Prospector 2D is built as a layer on top of the existing Prospector parameter and observation infrastructure. Its differentiable scene likelihood and JAX samplers are specific to the 2D path.
 
 ### New Components
 
@@ -49,7 +49,7 @@ Prospector 2D is built as a layer on top of the existing Prospector infrastructu
 
 ### Key Design Decisions
 
-- **JaxSceneModel inherits ProspectorParams**, so it reuses Prospector's parameter handling, prior system, and bookkeeping unchanged — only the forward model and sampler are new.
+- **JaxSceneModel inherits ProspectorParams**, so it reuses parameter indexing and bookkeeping. Its JAX posterior has explicit implementations for `Uniform`/`TopHat`, `Normal`, `StudentT`, `ClippedNormal`, `LogUniform`, `LogNormal`, and `Beta`; other prior types are rejected rather than treated as flat.
 
 - **2D arrays + 2D boolean masks** naturally flatten to 1D via numpy advanced indexing, so the existing `NoiseModel.lnlike` works without modification.
 
@@ -70,8 +70,8 @@ model, so it scales to the high-dimensional posteriors of large grids (ndim ~900
 for 10×10).
 
 > **Enable double precision for real fits.** Put this at the very top of your
-> script, before importing the model. float32 (the GPU-friendly default) makes
-> NUTS trajectories saturate `max_tree_depth` ("never U-turns") and chains crawl:
+> script, before importing the model. float64 is recommended for demanding
+> high-dimensional fits because float32 can lose precision in long trajectories:
 >
 > ```python
 > import jax
@@ -197,7 +197,7 @@ print(f"Mean acceptance: {result['acceptance_rate'].mean():.3f}")
 
 For problems where a strong GMRF prior couples many pixels, or where intra-pixel parameter degeneracies (mass-age, dust-metallicity) dominate the posterior shape, `run_jax_nuts` accepts two optional **reparameterizations** that reshape the geometry without changing the posterior:
 
-- `whiten_gmrf={param: lambda, ...}` absorbs the GMRF prior's spatial correlation structure into a 2D-DCT-based change of variables, leaving an isotropic prior in the sampler's working coordinates. Valid only for single-component spatial parameters with unbounded priors (e.g. `logmass`).
+- `whiten_gmrf={param: lambda, ...}` absorbs the GMRF spatial correlation operator into a 2D-DCT-based change of variables. Bounds and ordinary parameter-prior curvature remain, so the complete prior is generally not isotropic in these coordinates.
 - `mass_chol` applies a per-pixel block-diagonal Cholesky stretch to capture intra-pixel parameter correlations. Estimated cheaply at the MAP via `estimate_block_diag_inverse_mass_matrix`.
 
 ```python
@@ -206,7 +206,7 @@ from prospect.fitting.jax_sampling import estimate_block_diag_inverse_mass_matri
 
 # 1. Find the MAP first.
 map_result, _ = run_jax_optimize(obs_list, model, sps, spatial_priors=spatial_priors)
-model.theta = map_result['theta_map']
+model.set_parameters(map_result['theta_map'])
 
 # 2. Estimate per-pixel block-diagonal mass matrix at the MAP.
 mass_chol, inv_blocks, info = estimate_block_diag_inverse_mass_matrix(
@@ -276,7 +276,7 @@ The bundled `speculator` package also provides **Photulator** -- a direct photom
 
 ## Multi-Resolution Image Handling
 
-The model pixel grid must be finer than all observation pixel scales (recommended: half the finest PSF FWHM). Observation pixel scales must be integer multiples of the model pixel scale.
+The model pixel grid should sample the narrowest PSF adequately (a common choice is at most half its FWHM). Pixel-scale ratios may be non-integer: exact physical pixel-edge overlaps map the model grid to each observation.
 
 ```
 Model grid:     0.05"/pix  (20x20 = 400 pixels)
@@ -287,7 +287,7 @@ HST F814W:      rebin 2x  -> 0.10"/pix  (10x10)
 Spitzer IRAC:   rebin 12x -> 0.60"/pix  (1x1 or 2x2)
 ```
 
-For each filter, the model image is first convolved with that filter's PSF, then rebinned by summing pixels. The PSF is provided on the observation pixel scale (optionally supersampled by a factor N via `psf_supersampling`) and is automatically rescaled to the model grid internally.
+For each filter, the model image is convolved with that filter's PSF, then integrated over the observation pixels. `PixelGrid.center` locates the model footprint; `ImageObservation.spatial_offset` locates an observation relative to it. Geometry must fully cover the requested footprint unless `allow_partial_overlap=True`, which is intended for explicit model halos or deliberate crops. PSFs are sampled on a centered odd grid at the model pixel scale, avoiding the half-pixel ambiguity of even convolution kernels.
 
 ## Parameter Space
 
@@ -314,7 +314,9 @@ The 2D scene model is JAX-only: the number of free parameters (hundreds to thous
 
 ### JAX Scene Model
 
-`JaxSceneModel` uses JAX operations throughout: `jax.scipy.signal.fftconvolve` for PSF convolution, flux-conserving bilinear `jax.image.resize` for rebinning, and a single matmul for filter projection across all bands. It provides `build_log_posterior_fn()`, which returns a pure JAX log-posterior (in unconstrained space, with optional whitening/`mass_chol` reparameterizations) suitable for differentiation.
+`JaxSceneModel` uses JAX operations throughout: `jax.scipy.signal.fftconvolve` for PSF convolution, separable physical area-overlap matrices for resampling, and matrix projection through the filters. Fixed-redshift fits precompute a stacked filter matrix and evaluate only the spectral wavelength subset that contributes to those filters. Free-redshift fits recompute differentiable projection weights as redshift moves. Observation caches include their geometry, PSF, filter, SPS wavelength grid, and redshift mode, and are rebuilt when those inputs change.
+
+`build_log_posterior_fn()` evaluates the declared parameter densities as well as spatial priors and the image likelihood. Sampling includes the unconstrained-to-physical Jacobian. `run_jax_optimize` omits that coordinate Jacobian, so `theta_map` is a MAP estimate for the density in physical parameter space. The JAX likelihood currently supports only the base independent-Gaussian `NoiseModel`; custom noise subclasses and parameter configurations using `depends_on` are rejected explicitly.
 
 ### Spatial Priors
 
@@ -348,11 +350,11 @@ The No-U-Turn Sampler (NUTS) from BlackJAX efficiently explores the high-dimensi
 
 ### Recommended recipe for correlated posteriors: MAP + block IMM + whitening
 
-When neighboring pixels are strongly correlated (typical with GMRF priors and/or PSF cross-talk), plain NUTS window adaptation with a diagonal mass matrix produces a poorly conditioned metric — the chain hits `max_tree_depth` every step and never mixes. The fix has three parts, all using functions that exist in `prospect.fitting.jax_sampling`:
+When neighboring pixels are strongly correlated, plain NUTS window adaptation with a diagonal mass matrix can produce a poorly conditioned metric. Three tools can help:
 
-1. **float64.** `jax.config.update("jax_enable_x64", True)` at the top of the script. This is the single biggest lever for chains that never U-turn (float32 leapfrog/U-turn roundoff forces tiny steps → max tree depth).
+1. **float64.** `jax.config.update("jax_enable_x64", True)` at the top of the script improves numerical headroom. Returned samples retain the configured sampling precision.
 2. **Start at the MAP** via `run_jax_optimize` (L-BFGS on exact JAX gradients).
-3. **Reparameterize**: `whiten_gmrf` decorrelates the GMRF-coupled spatial axes, and `mass_chol` (a per-pixel block-diagonal Cholesky, estimated at the MAP) absorbs intra-pixel degeneracies (mass↔age↔dust). The two act on perpendicular axes and combine.
+3. **Reparameterize**: `whiten_gmrf` reduces correlations induced by the GMRF operator, and `mass_chol` (a per-pixel block-diagonal Cholesky, estimated at the MAP) targets intra-pixel degeneracies. They may be combined, but their linear transforms need not commute when multi-component blocks are present.
 
 ```python
 import jax
@@ -367,7 +369,7 @@ whiten = {'logmass': 100.0, 'logzsol': 400.0, 'logsfr_ratios': 50.0}
 # Stage 1: MAP (good init + the point we linearize the metric around)
 map_result, _ = run_jax_optimize(obs_list, model, sps,
                                   spatial_priors=spatial_priors)
-model.theta = map_result['theta_map']
+model.set_parameters(map_result['theta_map'])
 
 # Stage 2: deterministic Gauss-Newton per-pixel block IMM at the MAP.
 # (estimate_block_diag_inverse_mass_matrix is a stochastic Hutchinson
@@ -517,7 +519,7 @@ info = diagnose_posterior(model, obs_list, sps, spatial_priors=spatial_priors)
 # Step 3: MAP, then a per-pixel block IMM at the MAP
 map_result, _ = run_jax_optimize(obs_list, model, sps,
                                  spatial_priors=spatial_priors)
-model.theta = map_result['theta_map']
+model.set_parameters(map_result['theta_map'])
 mass_chol, _, _ = estimate_gn_block_diag_imm(
     obs_list, model, sps, u_map=map_result['u_map'],
     spatial_priors=spatial_priors)
@@ -541,17 +543,19 @@ The two-stage warmup workflow (`warmup_only=True` then `warmup_result=...`) is a
 
 All Prospector dependencies, plus:
 - `speculator` (included in this repository) -- pre-trained emulator weights
-- `scikit-image` (PSF rescaling in `ImageObservation`, Sersic init)
-- `sedpy` (for filter transmission curves)
+- `scikit-image` (Sersic initialization)
+- `astro-sedpy` (imported as `sedpy`, for filter transmission curves)
+- `scipy`
 
 The JAX backend is **required** for 2D fitting (the numpy backend was removed):
-- `jax` >= 0.4.20
-- `jaxlib` >= 0.4.20
-- `blackjax` >= 1.0
+- `jax` >= 0.4.30 (installs a compatible CPU `jaxlib`; use JAX's accelerator-specific installation instructions for GPU/TPU)
+- `blackjax` >= 1.2
 
 Run in double precision for sampling: `jax.config.update("jax_enable_x64", True)`.
 
-Install with: `pip install -e ".[jax]"`
+From the repository root, install with: `pip install -e "./prospector2D[jax]"`.
+TensorFlow is needed only to train speculator models and is available through
+the separate `training` extra.
 
 ## Repository Structure
 

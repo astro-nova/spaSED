@@ -52,38 +52,31 @@ JAX Path: Inline Gaussian
 For NUTS, the likelihood is inlined inside
 :py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`
 because that whole function must be JAX-traceable. The chi-squared
-block below is *one of three additive terms* in the scalar returned
+block is one term in the scalar returned
 to BlackJAX — see :ref:`jax-bayesian-framework` for how it combines
-with the constraint Jacobian and the spatial priors.
+with the parameter densities, constraint Jacobian, and spatial priors.
 
 .. code-block:: python
 
-   for pred, flux, unc, mask in zip(predictions, obs_flux_list,
-                                    obs_unc_list, obs_mask_list):
-       residual = (pred - flux) * mask
-       var = unc**2
-       safe_var = jnp.where(mask, var, 1.0)
-       chi2 = jnp.sum(residual**2 / safe_var)
-       n_data = jnp.sum(mask)
-       lnp_data = lnp_data - 0.5 * (
-           chi2 + n_data * jnp.log(2 * jnp.pi)
-           + jnp.sum(jnp.where(mask, jnp.log(safe_var), 0.0))
-       )
+   safe_flux = jnp.where(mask, flux, 0.0)
+   safe_var = jnp.where(mask, uncertainty**2, 1.0)
+   weight = jnp.where(mask, 1.0 / safe_var, 0.0)
+   residual = prediction - safe_flux
+   lnp_data = -0.5 * jnp.sum(weight * residual**2)
 
 Three implementation details matter:
 
-* **Mask as a float weight, not an indexer.** Boolean-indexed reshapes
-  are not differentiable, so masked contributions are *zeroed out*
-  rather than removed. ``residual = (pred - flux) * mask`` drops bad
-  pixels out of the chi-squared sum.
+* **Finite masked data.** Masked flux is replaced before residual
+  arithmetic. Multiplying a residual by zero is insufficient because
+  IEEE floating point defines ``0 * NaN`` as NaN.
 * **Safe variance.** ``safe_var = jnp.where(mask, var, 1.0)`` prevents
   a division-by-zero for masked pixels whose variance is zero or
   non-finite. The ``1.0`` is arbitrary; the *numerator* is zero at
   those pixels, so the contribution to the sum is zero regardless.
-* **Log-variance masked too.** The :math:`\ln \sigma^2` term is added
-  only at unmasked pixels via the same trick
-  (``jnp.where(mask, jnp.log(safe_var), 0.0)``) so that the
-  normalisation constant is consistent with the data term.
+The Gaussian normalisation is omitted because uncertainty is fixed and it
+is constant with respect to the sampled parameters. This path accepts only
+the base independent-Gaussian ``NoiseModel``. Custom noise subclasses are
+rejected rather than silently ignored.
 
 .. _jax-bayesian-framework:
 
@@ -103,6 +96,8 @@ is therefore the log-posterior in :math:`\mathbf{u}`-space:
    \ln p(\mathbf{u} \mid \mathbf{d}) \;=\;
      \underbrace{\ln p(\mathbf{d} \mid \theta(\mathbf{u}))}_{\text{data (eq.~\ref{loglike})}}
      \;+\;
+     \underbrace{\ln p_{\mathrm{parameter}}\bigl(\theta(\mathbf{u})\bigr)}_{\text{declared parameter priors}}
+     \;+\;
      \underbrace{\ln p_{\mathrm{spatial}}\bigl(\theta(\mathbf{u})\bigr)}_{\text{spatial prior}}
      \;+\;
      \underbrace{\ln\Bigl|\det \tfrac{\partial \theta}{\partial \mathbf{u}}\Bigr|}_{\text{change-of-variables}}
@@ -113,11 +108,12 @@ The three terms correspond directly to three lines in ``log_posterior(u)``:
 .. code-block:: python
 
    theta          = constrain(u)
+   lnp_parameter  = parameter_log_prior(theta)
    lnp_jacobian   = log_det_jacobian(u)
    # predictions  = jax_predict(theta, ...)
    # lnp_data     = -0.5 * sum_b chi2_b + normalisation   (see above)
    lnp_spatial    = spatial_priors.log_prior(theta, ...)  # if provided
-   return lnp_jacobian + lnp_data + lnp_spatial
+   return lnp_parameter + lnp_jacobian + lnp_data + lnp_spatial
 
 Parameter Constraints
 ~~~~~~~~~~~~~~~~~~~~~
@@ -154,27 +150,21 @@ per-dimension :math:`\ln|g_i'|` is summed into ``lnp_jacobian`` so
 that samples drawn uniformly in :math:`\mathbf{u}` correspond to
 samples drawn from the intended density in :math:`\theta`.
 
-Base Prior Convention
-~~~~~~~~~~~~~~~~~~~~~
+Parameter Prior Convention
+~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Only the **bounds** of each Prospector prior are consumed by
-``build_log_posterior_fn`` — the prior density itself is not
-evaluated. Combined with the change-of-variables Jacobian, this is
-equivalent to placing a *uniform prior on each parameter's bounded
-interval*, regardless of whether the underlying
-:py:class:`~prospect.models.priors.Prior` was declared ``TopHat``,
-``Normal``, ``LogUniform``, etc.
+The JAX posterior evaluates normalized densities for ``Uniform``/
+``TopHat``, ``Normal``, ``StudentT``, ``ClippedNormal``, ``LogUniform``,
+``LogNormal``, and ``Beta``. Bounds select the unconstrained bijection;
+the density and the change-of-variables Jacobian are separate terms.
+Unsupported prior classes are rejected explicitly. Configurations using
+``depends_on`` are also rejected because this forward path does not apply
+Prospector's Python dependency transforms while tracing JAX code.
 
-Practical consequences:
-
-* To impose a log-uniform prior on mass, declare a ``TopHat`` prior
-  on ``logmass`` rather than a ``LogUniform`` prior on ``mass``. The
-  Jacobian of the sigmoid bijection on ``logmass`` then yields
-  exactly the intended log-uniform density on ``mass``.
-* Informative per-parameter priors (e.g. a Gaussian on redshift)
-  must be added explicitly as an extra term in the spatial-prior
-  set, or by pre-transforming the parameter so that a uniform
-  density on the transformed variable matches the desired density.
+NUTS uses ``include_transform_jacobian=True`` because it samples a density
+in unconstrained coordinates. ``run_jax_optimize`` uses ``False`` so its
+reported ``theta_map`` maximizes the posterior density in physical
+parameter coordinates. These objectives differ for nonlinear bijections.
 
 Spatial Priors
 ~~~~~~~~~~~~~~
@@ -198,11 +188,7 @@ Multiple spatial priors combine additively through
 :py:class:`~prospect.models.spatial_priors.SpatialPriorSet`. See
 :doc:`priors` for the explicit functional forms.
 
-Spatial priors are **JAX-only**: the NumPy path does not apply them.
-In practice this is fine because emcee/dynesty are used on small
-grids where per-pixel priors alone are tractable, while large grids
-(where GMRF smoothing actually matters for identifiability) are run
-through NUTS.
+Spatial priors are specific to the JAX scene posterior.
 
 Mask Convention
 ---------------

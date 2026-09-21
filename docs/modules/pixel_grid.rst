@@ -42,7 +42,7 @@ if :math:`r < 1` (that would mean the observation is *finer* than the
 model, which the rebinning step cannot handle meaningfully).
 
 This ratio is informational; the actual rebinning in the forward
-model uses a bilinear resize and therefore does not require
+model uses exact physical pixel overlaps and therefore does not require
 integer-ratio geometry. See
 :doc:`../algorithm/resampling`.
 

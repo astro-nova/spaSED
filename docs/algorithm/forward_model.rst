@@ -28,13 +28,13 @@ The model image itself is
    :label: modelimage
 
    \bigl[\mathbf{I}_b(\theta)\bigr]_i \;=\;
-   \frac{1}{\mathrm{ABzp}_b} \int T_b(\lambda) \, \lambda \,
-     F_{\lambda, i}(\theta) \, d\lambda ,
+   \frac{\int T_b(\lambda)\,f_{i,\mathrm{maggies}}(\lambda)
+     \,d\lambda/\lambda}
+     {\int T_b(\lambda)\,d\lambda/\lambda} ,
 
-for model pixel :math:`i` (flattened row-major). :math:`F_{\lambda, i}`
-is the observed-frame flux density produced by SED evaluation at the
-per-pixel parameter values, and :math:`\mathrm{ABzp}_b` is the AB
-zero-point integral that converts physical flux to maggies.
+for model pixel :math:`i` (flattened row-major). The emulator spectrum is
+normalized into observed-frame AB flux units before this photon-counting
+average.
 
 Pipeline Stages
 ---------------
@@ -63,10 +63,8 @@ following stages; each is documented in its own page.
    Each filter is applied as a single dot product:
    :math:`F_\lambda \cdot w_b`, where the weights
    :math:`w_b = T_b \lambda\, d\lambda / \mathrm{ABzp}_b` are computed
-   once per observation and cached. The JAX path stacks all weight
-   vectors into a single :math:`(n_\lambda, N_{\text{filt}})` matrix
-   and performs one matmul to produce per-pixel photometry in every
-   filter simultaneously. See :doc:`filter_projection`.
+   once for fixed-redshift fits. Free-redshift fits rebuild the weights
+   differentiably at each evaluation. See :doc:`filter_projection`.
 
 5. **PSF convolution.**
    The model image is convolved with the PSF on the fine grid using
@@ -74,10 +72,9 @@ following stages; each is documented in its own page.
    See :doc:`psf_convolution`.
 
 6. **Flux-conserving resampling.**
-   The convolved image is resized from the model grid to the observation
-   grid using bilinear interpolation with an explicit
-   :math:`n_{\text{in}}/n_{\text{out}}` rescaling that conserves total
-   flux. See :doc:`resampling`.
+   Exact physical pixel-edge overlaps integrate the convolved model into
+   the observation grid. This supports non-integer scales and explicit
+   spatial offsets. See :doc:`resampling`.
 
 The returned list has one 2-D array per observation, shaped like the
 observation's ``flux`` array, and can be compared to data through the
@@ -92,9 +89,8 @@ distribution before it is degraded by any filter's PSF. The rule of
 thumb is:
 
 * **Model pixel scale ≲ half the FWHM of the narrowest PSF** (Nyquist).
-* Each **observation's pixel scale must be an integer multiple** (or a
-  close multiple) of the model pixel scale, so that
-  flux-conserving rebinning has a well-defined target shape.
+* Model and observation footprints must have defined centres and compatible
+  coverage. Deliberate crops or model halos use ``allow_partial_overlap``.
 
 On that grid, the PSF convolution is exact up to the model's own
 resolution, and the rebinning step is a small, bounded-error operation.
@@ -155,5 +151,4 @@ Where to Go Next
   stacked-matmul batching strategy.
 * :doc:`psf_convolution` — PSF preparation and same-size FFT
   convolution.
-* :doc:`resampling` — the flux-conserving bilinear resize and its
-  alternatives.
+* :doc:`resampling` — exact area-overlap projection and its geometry.

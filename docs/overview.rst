@@ -115,7 +115,7 @@ Three observations make the implementation surprisingly compact:
    multiplication. A 20×20 grid costs ~1 ms per spectrum batch.
 
 3. **The forward model is a graph of differentiable primitives.**
-   ``exp``, matmul, FFT convolution, and bilinear resize are all
+   ``exp``, matmul, FFT convolution, and area-overlap projection are all
    implemented in JAX. Automatic differentiation gives an exact gradient
    of the log-posterior with respect to every parameter, which is what
    BlackJAX NUTS needs.

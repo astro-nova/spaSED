@@ -23,7 +23,8 @@ ImageObservation
 * the PSF, rescaled to the model pixel grid at construction;
 * the pixel scale, used to size the output of the rebinning step;
 * an optional zero-point for converting counts → maggies;
-* a noise model (default: diagonal Gaussian).
+* a noise model (the JAX scene posterior currently accepts only the base
+  diagonal-Gaussian model).
 
 **Key design decisions**
 
@@ -41,14 +42,19 @@ ImageObservation
 
 * *PSF on the model grid.* The PSF is supplied at the observation's
   pixel scale (or supersampled by ``psf_supersampling``) and is
-  *rescaled at construction* to the model pixel scale using bicubic
-  interpolation. Rescaling once at construction avoids doing it on
-  every likelihood call.
+  resampled at construction onto a physically centred, odd-sized model
+  grid. Explicit centre coordinates avoid the half-pixel shift associated
+  with an even convolution kernel.
 
 * *PSF normalisation.* The stored PSF is re-normalised to sum to 1
   after interpolation. This guarantees that convolution conserves flux
   and makes the convolution kernel independent of whether the user's
   raw PSF was photometric or unit-sum.
+
+* *Geometry.* ``spatial_offset=(y, x)`` places the observation centre
+  relative to ``PixelGrid.center``. Partial footprint coverage is rejected
+  unless ``allow_partial_overlap=True`` is supplied for a deliberate crop
+  or model halo.
 
 * *Dict-like access.* The object implements ``__getitem__`` and
   ``get`` so that code written for the original Prospector 1-D

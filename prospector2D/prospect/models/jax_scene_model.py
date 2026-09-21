@@ -1,14 +1,19 @@
 import warnings
+import hashlib
 import numpy as np
 from copy import deepcopy
+from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
 from jax.scipy.signal import fftconvolve
 
 from .parameters import ProspectorParams
+from .jax_priors import build_parameter_log_prior
 from .spatial_priors import (gmrf_dct_eigenvalues,
                              gmrf_whiten_inverse, gmrf_whiten_forward)
+from .image_geometry import (overlap_matrix_1d as _physical_overlap_matrix_1d,
+                             covering_size, resample_flux, resample_psf)
 from ..utils.jax_dtype import float_dtype as _float_dtype
 
 
@@ -35,7 +40,7 @@ def _luminosity_distance_mpc(z):
     """
     # Comoving distance via numerical integration of 1/E(z)
     # d_c = (c/H0) * integral_0^z dz' / sqrt(Om0*(1+z')^3 + (1-Om0))
-    n_steps = 100
+    n_steps = 101  # Simpson's rule requires an even number of intervals.
     # Force the working dtype: jnp.linspace always returns the default float
     # (float64 under jax_enable_x64) regardless of `z`'s dtype, which would
     # make d_L a strong float64 scalar and promote the whole spectrum array to
@@ -49,7 +54,7 @@ def _luminosity_distance_mpc(z):
 
     # Simpson's rule
     y = e_inv(z_grid)
-    integral = (dz / 3.0) * (y[0] + y[-1] + 4 * jnp.sum(y[1:-1:2]) + 2 * jnp.sum(y[2:-2:2]))
+    integral = (dz / 3.0) * (y[0] + y[-1] + 4 * jnp.sum(y[1:-1:2]) + 2 * jnp.sum(y[2:-1:2]))
 
     d_c = (_c_km_s / _H0) * integral  # comoving distance in Mpc
     d_L = (1 + z) * d_c
@@ -61,26 +66,19 @@ __all__ = ["JaxSceneModel", "rebin_to_pixel_scale"]
 
 # --- Pure JAX functions for the forward model ---
 
-def _overlap_matrix_1d(n_in, n_out):
+def _overlap_matrix_1d(n_in, n_out, input_scale=1.0, output_scale=None,
+                       input_center=0.0, output_center=0.0):
     """1D flux-conserving area-overlap weights of shape ``(n_out, n_in)``.
 
-    Output pixel ``j`` spans ``[j*s, (j+1)*s)`` in input-pixel coordinates with
-    ``s = n_in/n_out``, so the output grid exactly tiles the input footprint.
-    ``W[j, i]`` is the overlap length between output pixel ``j`` and input pixel
-    ``i``; each input column sums to 1, so ``y = W @ x`` conserves total flux
-    exactly. Pure NumPy: depends only on shapes, so it is evaluated once at
-    trace time and baked into the compiled graph as a constant.
+    Grid edges are defined in physical coordinates by their pixel scales and
+    centres. ``W[j, i]`` is physical overlap divided by ``input_scale``;
+    covered input columns sum to one.  Omitting ``output_scale`` retains the
+    legacy equal-footprint shape-only behavior.  Pure NumPy: prepare this
+    matrix outside traced code and bake it into the compiled graph.
     """
-    s = n_in / n_out
-    W = np.zeros((n_out, n_in))
-    for j in range(n_out):
-        lo, hi = j * s, (j + 1) * s
-        i0 = int(np.floor(lo))
-        i1 = min(int(np.ceil(hi)), n_in)
-        idx = np.arange(i0, i1)
-        ov = np.minimum(hi, idx + 1.0) - np.maximum(lo, idx.astype(float))
-        W[j, idx] = np.clip(ov, 0.0, None)
-    return W
+    return _physical_overlap_matrix_1d(
+        n_in, n_out, input_scale, output_scale,
+        input_center, output_center)
 
 
 def _rebin(model_image, wy, wx):
@@ -130,36 +128,15 @@ def rebin_to_pixel_scale(image, psf, new_pixel_scale, pixel_scale,
                          renormalize_psf=True, psf_odd=True):
     """Flux-conservingly rebin an image *and* its PSF to a new pixel scale.
 
-    Both arrays are resampled with the same exact area-overlap operator the
-    forward model uses (:func:`_rebin`), so total flux is conserved exactly
-    and the result is jit/grad-clean. Works in either direction: a coarser
-    ``new_pixel_scale`` (> ``pixel_scale``) downsamples, a finer one upsamples.
+    The science image uses exact area overlaps, while the PSF is interpolated
+    at physical pixel centres to preserve its width.  This is a host-side
+    preprocessing utility returning NumPy arrays, not a JIT-traced operation.
+    Works in either direction.
 
-    Resolving the "different sizes" complication
-    --------------------------------------------
-    The image and the PSF share the *same* starting ``pixel_scale`` but have
-    different extents (e.g. a 120x120 image and a 25x25 PSF). To stay
-    physically consistent for convolution they must be rescaled by the **same
-    factor**, and each must end on a **whole** number of pixels. Those two
-    requirements only coexist exactly when the factor divides both sizes.
-
-    The key fact that dissolves most of the tension: ``_overlap_matrix_1d``
-    (hence ``_rebin``) is exact for *arbitrary, non-integer* factors -- the
-    factor itself need not be an integer, only each output *shape* must be a
-    whole pixel count. So the scheme is:
-
-    1. Round the **image** output shape to the nearest integer at the
-       requested scale. The image is the larger array, so its realised factor
-       ``n_in / n_out`` lands closest to the request (rounding error ~ 1/n).
-       This realised factor defines the *actual* common scale returned.
-    2. Rescale the **PSF** by that same realised factor, rounding its (small)
-       output shape to the nearest integer. Its residual rounding is at most
-       half an output pixel; because area-overlap conserves flux exactly and
-       the PSF is renormalised to unit sum, that sub-pixel scale slack is
-       harmless (and well inside the PSF's own ~few-percent accuracy).
-
-    The realised scale is returned so the caller uses one consistent value
-    everywhere instead of the (slightly unrealisable) requested one.
+    Output pixels have exactly ``new_pixel_scale``.  The centred output
+    footprint is padded to the smallest whole-pixel shape that contains the
+    input footprint.  The PSF uses the same physical scale and odd support,
+    preventing the half-pixel shift caused by even convolution kernels.
 
     Parameters
     ----------
@@ -188,68 +165,33 @@ def rebin_to_pixel_scale(image, psf, new_pixel_scale, pixel_scale,
         Rebinned image (flux conserved).
     psf_out : np.ndarray
         Rebinned PSF (renormalised by default).
-    realised_pixel_scale : float
-        The pixel scale actually achieved, ``pixel_scale * ny / out_ny`` where
-        ``out_ny = round(ny / (new_pixel_scale / pixel_scale))``. It differs
-        from ``new_pixel_scale`` by less than one output pixel because the
-        output must be a whole number of pixels (e.g. a 120 px, 0.06"/px image
-        asked for 0.13" gives out_ny=55 -> 0.1309", not exactly 0.13"). Use
-        *this* value downstream (WCS, the next observation's ``pixel_scale``)
-        rather than the unrealisable request.
+    output_pixel_scale : float
+        Exactly ``new_pixel_scale`` for both returned arrays.
     """
-    image = jnp.asarray(image, dtype=_float_dtype())
-    psf = jnp.asarray(psf, dtype=_float_dtype())
+    image = np.asarray(image, dtype=float)
+    psf = np.asarray(psf, dtype=float)
     if image.ndim != 2 or psf.ndim != 2:
         raise ValueError("image and psf must both be 2D arrays")
     if new_pixel_scale <= 0 or pixel_scale <= 0:
         raise ValueError("pixel scales must be positive")
 
-    factor = new_pixel_scale / pixel_scale  # >1 down-sample, <1 up-sample
-
-    # 1. Image: nearest whole pixel count at the requested scale.
-    ny, nx = image.shape
-    out_ny = max(1, int(round(ny / factor)))
-    out_nx = max(1, int(round(nx / factor)))
-    # Realised per-axis factors (the actual scale achieved).
-    fy, fx = ny / out_ny, nx / out_nx
-    image_out = _rebin(
-        image,
-        jnp.asarray(_overlap_matrix_1d(ny, out_ny), dtype=_float_dtype()),
-        jnp.asarray(_overlap_matrix_1d(nx, out_nx), dtype=_float_dtype()),
-    )
-
-    # 2. PSF: rescale by the image's *realised* factor so both end on the same
-    # physical grid; its own integer rounding is sub-pixel. Snap to odd dims
-    # (when requested) so a centered PSF stays peak-on-pixel for convolution.
-    ky, kx = psf.shape
+    out_shape = tuple(covering_size(n, pixel_scale, new_pixel_scale)
+                      for n in image.shape)
+    image_out = resample_flux(image, pixel_scale, new_pixel_scale, out_shape)
     if psf_odd:
-        out_ky, out_kx = _nearest_odd(ky / fy), _nearest_odd(kx / fx)
+        psf_out = resample_psf(psf, pixel_scale, new_pixel_scale,
+                               normalize=renormalize_psf)
     else:
-        out_ky, out_kx = max(1, int(round(ky / fy))), max(1, int(round(kx / fx)))
-    psf_out = _rebin(
-        psf,
-        jnp.asarray(_overlap_matrix_1d(ky, out_ky), dtype=_float_dtype()),
-        jnp.asarray(_overlap_matrix_1d(kx, out_kx), dtype=_float_dtype()),
-    )
-    if renormalize_psf:
-        s = jnp.sum(psf_out)
-        psf_out = jnp.where(s > 0, psf_out / s, psf_out)
+        psf_shape = tuple(covering_size(n, pixel_scale, new_pixel_scale)
+                          for n in psf.shape)
+        psf_out = resample_flux(psf, pixel_scale, new_pixel_scale, psf_shape)
+        if renormalize_psf:
+            s = psf_out.sum()
+            if not np.isfinite(s) or s <= 0:
+                raise ValueError("PSF must have a finite positive sum")
+            psf_out = psf_out / s
 
-    # Warn if the achieved scale is meaningfully anisotropic (non-square inputs
-    # whose axes round differently) or if the small PSF can't co-scale tightly.
-    realised_y, realised_x = pixel_scale * fy, pixel_scale * fx
-    if abs(realised_y - realised_x) > 0.01 * realised_y:
-        warnings.warn(
-            f"Rebinned scale is anisotropic: y={realised_y:.4g}, "
-            f"x={realised_x:.4g}. Returning the y-axis value.",
-            stacklevel=2)
-    psf_realised = pixel_scale * ky / out_ky
-    if abs(psf_realised - realised_y) > 0.02 * realised_y:
-        warnings.warn(
-            f"PSF could not match the image scale within 2% "
-            f"(PSF {psf_realised:.4g} vs image {realised_y:.4g}); the PSF is "
-            f"too small for clean rebinning to this scale.",
-            stacklevel=2)
+    out_ky, out_kx = psf_out.shape
     if min(out_ky, out_kx) < 5:
         warnings.warn(
             f"Rebinned PSF is only {out_ky}x{out_kx} pixels: at this "
@@ -258,7 +200,7 @@ def rebin_to_pixel_scale(image, psf, new_pixel_scale, pixel_scale,
             f"resolution limit of the data, not a bug.",
             stacklevel=2)
 
-    return np.asarray(image_out), np.asarray(psf_out), realised_y
+    return np.asarray(image_out), np.asarray(psf_out), float(new_pixel_scale)
 
 
 def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
@@ -292,6 +234,36 @@ def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
     dw = dw.at[:-1].add(dx / 2)
     dw = dw.at[1:].add(dx / 2)
     return trans * dw / obs_wave
+
+
+@dataclass(frozen=True)
+class PreparedFilterProjection:
+    """Immutable filter constants captured by a compiled scene prediction.
+
+    Free-redshift projections retain the full wavelength grid. Fixed-redshift
+    projections may reconstruct only wavelengths with nonzero filter weights.
+    """
+
+    matrix: object
+    rest_wave: object
+    filters: tuple
+    free_redshift: bool = False
+    spectrum_fn: object = None
+    luminosity_distance: object = None
+
+    def weights_at(self, zred):
+        if not self.free_redshift:
+            return self.matrix
+        obs_wave = self.rest_wave * (1.0 + zred)
+        columns = []
+        for wave, transmission in self.filters:
+            weights = _compute_filter_weights(wave, transmission, obs_wave)
+            total = jnp.sum(weights)
+            # An unsupported passband must not silently predict zero flux.
+            columns.append(jnp.where(total > 0,
+                                      weights / jnp.maximum(total, 1e-30),
+                                      jnp.nan))
+        return jnp.stack(columns, axis=1)
 
 
 def _filter_project_all(log_spec_normed, combined_filter_matrix):
@@ -370,7 +342,10 @@ def _compute_filter_fluxes(theta, sps, shared_param_names,
     theta_batch = sps.build_theta_batch(pixel_params)
     # Speculator returns ln of (rest-frame maggies at 10pc per Msun) at each
     # rest-frame wavelength.
-    log_spec_batch = sps.log_spectrum_batch(theta_batch)
+    projection = combined_filter_matrix
+    spectrum_fn = (projection.spectrum_fn
+                   if isinstance(projection, PreparedFilterProjection) else None)
+    log_spec_batch = (spectrum_fn or sps.log_spectrum_batch)(theta_batch)
 
     # Per-pixel normalization to convert rest-frame maggies-at-10pc per Msun
     # to observed-frame maggies:
@@ -379,7 +354,13 @@ def _compute_filter_fluxes(theta, sps, shared_param_names,
     zred_val = params.get("zred", jnp.array([0.0], dtype=_float_dtype()))
     zred = jnp.where(zred_val.size > 0, zred_val[0], 0.0)
 
-    lumdist = _luminosity_distance_mpc(zred)
+    if isinstance(projection, PreparedFilterProjection):
+        combined_filter_matrix = projection.weights_at(zred)
+        lumdist = projection.luminosity_distance
+    else:
+        lumdist = None
+    if lumdist is None:
+        lumdist = _luminosity_distance_mpc(zred)
     # Floor at 1e-5 Mpc (= 10 pc) to avoid div by zero at z=0.
     lumdist = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
 
@@ -402,6 +383,17 @@ def _compute_filter_fluxes(theta, sps, shared_param_names,
     all_phot = _filter_project_all(log_spec_normed, combined_filter_matrix)
 
     return all_phot
+
+
+def _project_image(model_image, obs_data):
+    """Apply the band's linear convolution and physical pixel integration."""
+    convolved = fftconvolve(model_image, obs_data["psf"], mode="same")
+    block_shape = obs_data.get("block_shape")
+    if block_shape is not None:
+        return convolved.reshape(block_shape).sum(axis=(1, 3))
+    if obs_data["rebin_wy"] is not None:
+        return _rebin(convolved, obs_data["rebin_wy"], obs_data["rebin_wx"])
+    return convolved
 
 
 def jax_predict(theta, sps, obs_data_list, shared_param_names,
@@ -445,11 +437,7 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
     predictions = []
     for i, obs_d in enumerate(obs_data_list):
         model_image = all_phot[:, i].reshape(n_y, n_x)
-        model_image = fftconvolve(model_image, obs_d["psf"], mode='same')
-        if obs_d["rebin_wy"] is not None:
-            model_image = _rebin(model_image, obs_d["rebin_wy"],
-                                 obs_d["rebin_wx"])
-        predictions.append(model_image)
+        predictions.append(_project_image(model_image, obs_d))
 
     return predictions
 
@@ -512,6 +500,8 @@ def _build_pixel_block_indices(spatial_names, spatial_npp, theta_index, n_pix):
     cols = []
     layout = []
     for name in spatial_names:
+        if name not in theta_index:
+            continue
         npp = spatial_npp[name]
         start = int(theta_index[name].start)
         if npp == 1:
@@ -521,7 +511,9 @@ def _build_pixel_block_indices(spatial_names, spatial_npp, theta_index, n_pix):
             for c in range(npp):
                 cols.append(start + np.arange(n_pix, dtype=np.int32) * npp + c)
                 layout.append((name, c))
-    return np.stack(cols, axis=1), layout
+    indices = (np.stack(cols, axis=1) if cols else
+               np.empty((n_pix, 0), dtype=np.int32))
+    return indices, layout
 
 
 class JaxSceneModel(ProspectorParams):
@@ -592,6 +584,7 @@ class JaxSceneModel(ProspectorParams):
         # Cache for precomputed observation data (populated by prepare_obs)
         self._obs_data_cache = None
         self._combined_filter_matrix = None
+        self._obs_cache_key = None
 
     @staticmethod
     def _expand_prior(prior, n_total):
@@ -605,75 +598,157 @@ class JaxSceneModel(ProspectorParams):
         return new_prior
 
     def prepare_obs(self, observations, sps):
-        """Precompute observation metadata for the JAX forward model.
+        """Validate physical grids and cache immutable projection constants.
 
-        This must be called once before fitting. It converts PSFs, filter
-        weights, and other per-observation constants into JAX arrays and
-        caches them for use in the jitted forward model.
-
-        Parameters
-        ----------
-        observations : list of ImageObservation
-        sps : JaxSpeculatorBasis
+        Grids share their midpoint unless ``spatial_offset`` is specified.
+        Different footprints require ``allow_partial_overlap=True``; this
+        explicitly permits a model halo or a cropped observation. There is
+        zero emission outside the model footprint, including for convolution.
+        Content-based cache keys detect changed filters, PSFs, scales, shapes,
+        and SPS wavelength grids on every public prediction call.
         """
-        # Use a reference wavelength grid for filter weight computation.
-        # NOTE: the weights are frozen at the *initial* redshift. The forward
-        # model handles a varying zred only through the (1+z)/d_L^2 flux
-        # normalization, NOT by re-shifting the bands, so a free zred is
-        # only valid for tiny excursions around init.
+        if not observations:
+            raise ValueError("At least one image observation is required")
+        if sps is None:
+            raise ValueError("A spectral source is required to prepare observations")
+        if "zred" in self._spatial_param_names:
+            raise ValueError("zred must be a shared scalar parameter")
+        for name, spec in self.config_dict.items():
+            if spec.get("depends_on") is not None:
+                raise TypeError("JAX scene models do not propagate `depends_on` "
+                                f"parameter transforms: {name}")
         zred_init = float(np.atleast_1d(
             self.config_dict.get("zred", {}).get("init", 0.0))[0])
-        if self.config_dict.get("zred", {}).get("isfree", False):
-            warnings.warn(
-                "zred is a free parameter, but the filter projection weights "
-                "are computed once at zred_init and NOT updated as zred "
-                "varies. Only the flux normalization responds to zred; the "
-                "filter band-shifting does not. Fix zred, or expect biased "
-                "results for excursions beyond ~1% in (1+z).",
-                stacklevel=2)
-        ref_wave = jnp.array(sps.wavelengths, dtype=_float_dtype()) * (1 + zred_init)
+        if not np.isfinite(zred_init) or zred_init < 0:
+            raise ValueError("zred must be finite and nonnegative")
+        free_zred = "zred" in self.theta_index
+        rest_wave = np.asarray(sps.wavelengths)
+        if (rest_wave.ndim != 1 or rest_wave.size < 2
+                or not np.all(np.isfinite(rest_wave))
+                or rest_wave[0] <= 0 or np.any(np.diff(rest_wave) <= 0)):
+            raise ValueError("SPS wavelengths must be finite, positive and increasing")
+        grid = self.pixel_grid
+        n_y, n_x = grid.n_y, grid.n_x
+        center = getattr(grid, "center", (0.0, 0.0))
+        digest = hashlib.sha256()
 
-        n_y, n_x = self.pixel_grid.n_y, self.pixel_grid.n_x
+        def hash_array(value):
+            array = np.ascontiguousarray(value)
+            digest.update(str((array.shape, array.dtype.str)).encode())
+            digest.update(array.tobytes())
+
+        hash_array(rest_wave)
+        hash_array([n_y, n_x, grid.pixel_scale, *center, zred_init, free_zred])
+        digest.update(str((id(sps), str(_float_dtype()))).encode())
+        for obs in observations:
+            obs.rectify()
+            if not np.isclose(obs.model_pixel_scale, grid.pixel_scale,
+                              rtol=1e-8, atol=0):
+                raise ValueError("Observation model_pixel_scale differs from PixelGrid")
+            if obs.pixel_scale < grid.pixel_scale * (1.0 - 1e-8):
+                raise ValueError("The model grid must be at least as fine as each observation")
+            offset = getattr(obs, "spatial_offset", (0.0, 0.0))
+            if len(offset) != 2 or not np.all(np.isfinite(offset)):
+                raise ValueError("spatial_offset must be a finite (y, x) pair")
+            hash_array([*obs.flux.shape, obs.pixel_scale, obs.model_pixel_scale,
+                        *offset, getattr(obs, "allow_partial_overlap", False)])
+            hash_array(obs.psf)
+            hash_array(obs._filter.wavelength)
+            hash_array(obs._filter.transmission)
+        key = digest.digest()
+        if key == self._obs_cache_key:
+            self._sps_ref = sps
+            return
+
+        ref_wave = jnp.asarray(rest_wave, dtype=_float_dtype()) * (1 + zred_init)
         obs_data_list = []
         combined_cols = []
+        filters = []
         for obs in observations:
             filt = obs._filter
+            filter_wave = np.asarray(filt.wavelength)
+            transmission = np.asarray(filt.transmission)
+            if (filter_wave.ndim != 1 or filter_wave.size < 2
+                    or transmission.shape != filter_wave.shape
+                    or not np.all(np.isfinite(filter_wave))
+                    or not np.all(np.isfinite(transmission))
+                    or np.any(np.diff(filter_wave) <= 0)
+                    or np.any(transmission < 0)):
+                raise ValueError("Filter wavelengths/transmission must be finite and ordered")
+            filters.append((jnp.asarray(filter_wave, dtype=_float_dtype()),
+                            jnp.asarray(transmission, dtype=_float_dtype())))
             weights = _compute_filter_weights(
-                filt.wavelength, filt.transmission, ref_wave)
-            # Normalize so the matmul gives photon-counting filter average
-            # of a spectrum already in maggies units.
+                filter_wave, transmission, ref_wave)
             wsum = float(jnp.sum(weights))
-            norm_weights = weights / wsum if wsum > 0 else weights
-            # Precompute the flux-conserving area-overlap resampling matrices
-            # once per observation (they depend only on the model->obs grid
-            # shapes). None when no resampling is needed.
+            if not np.isfinite(wsum) or wsum <= 0:
+                raise ValueError(f"Filter {obs.filter_name!r} has no SPS wavelength coverage")
+            norm_weights = weights / wsum
             out_shape = tuple(obs.flux.shape)
-            if out_shape == (n_y, n_x):
+            offset = getattr(obs, "spatial_offset", (0.0, 0.0))
+            wy = _overlap_matrix_1d(n_y, out_shape[0], grid.pixel_scale,
+                                    obs.pixel_scale, center[0], center[0] + offset[0])
+            wx = _overlap_matrix_1d(n_x, out_shape[1], grid.pixel_scale,
+                                    obs.pixel_scale, center[1], center[1] + offset[1])
+            if not getattr(obs, "allow_partial_overlap", False):
+                ratio = obs.pixel_scale / grid.pixel_scale
+                equal_footprints = all(
+                    np.allclose(w.sum(axis=0), 1, rtol=1e-8, atol=1e-8)
+                    and np.allclose(w.sum(axis=1), ratio, rtol=1e-8, atol=1e-8)
+                    for w in (wy, wx))
+                if not equal_footprints:
+                    raise ValueError(
+                        "Model and observation footprints differ. Check shapes, "
+                        "pixel scales and spatial_offset, or explicitly set "
+                        "allow_partial_overlap=True for a halo/crop.")
+            if not np.any(wy) or not np.any(wx):
+                raise ValueError("Model and observation footprints do not overlap")
+            identity = (wy.shape[0] == wy.shape[1] and wx.shape[0] == wx.shape[1]
+                        and np.allclose(wy, np.eye(n_y), rtol=0, atol=1e-12)
+                        and np.allclose(wx, np.eye(n_x), rtol=0, atol=1e-12))
+            if identity:
                 rebin_wy = rebin_wx = None
             else:
-                rebin_wy = jnp.array(_overlap_matrix_1d(n_y, out_shape[0]),
-                                     dtype=_float_dtype())
-                rebin_wx = jnp.array(_overlap_matrix_1d(n_x, out_shape[1]),
-                                     dtype=_float_dtype())
+                rebin_wy = jnp.asarray(wy, dtype=_float_dtype())
+                rebin_wx = jnp.asarray(wx, dtype=_float_dtype())
+            block_shape = None
+            if n_y % out_shape[0] == 0 and n_x % out_shape[1] == 0:
+                fy, fx = n_y // out_shape[0], n_x // out_shape[1]
+                if (np.allclose(wy, np.repeat(np.eye(out_shape[0]), fy, axis=1), rtol=0, atol=1e-12)
+                        and np.allclose(wx, np.repeat(np.eye(out_shape[1]), fx, axis=1), rtol=0, atol=1e-12)):
+                    block_shape = (out_shape[0], fy, out_shape[1], fx)
             obs_data_list.append({
                 "psf": jnp.array(obs.psf, dtype=_float_dtype()),
                 "filter_weights": norm_weights,
                 "output_shape": out_shape,
                 "rebin_wy": rebin_wy,
                 "rebin_wx": rebin_wx,
+                "block_shape": block_shape,
             })
             combined_cols.append(norm_weights)
 
         # (n_wave, n_filters) — one matmul replaces N per-filter projections.
         # Cast to the working dtype so the projection matmul keeps the big
         # (n_pix, n_wave) spectrum array in float32 (no float64 promotion).
-        self._combined_filter_matrix = jnp.stack(combined_cols, axis=1).astype(
-            _float_dtype())
-        self._obs_data_cache = obs_data_list
+        matrix = jnp.stack(combined_cols, axis=1).astype(_float_dtype())
+        spectrum_fn = None
+        if not free_zred and hasattr(sps, "prepare_wavelength_subset"):
+            indices = np.flatnonzero(np.any(np.asarray(matrix) != 0, axis=1))
+            spectrum_fn = sps.prepare_wavelength_subset(indices)
+            matrix = matrix[indices]
+        self._combined_filter_matrix = PreparedFilterProjection(
+            matrix, jnp.asarray(rest_wave, dtype=_float_dtype()), tuple(filters),
+            free_zred, spectrum_fn,
+            None if free_zred else _luminosity_distance_mpc(zred_init))
+        self._obs_data_cache = tuple(obs_data_list)
+        self._obs_cache_key = key
         self._sps_ref = sps
 
     def predict(self, theta, observations, sps=None, **extras):
         """Generate 2D model image predictions using JAX.
+
+        This host-side adapter validates/caches observations and updates the
+        inherited parameter state. For JIT/autodiff use ``jax_predict`` with
+        prepared constants, or ``build_log_posterior_fn`` for inference.
 
         Parameters
         ----------
@@ -687,10 +762,9 @@ class JaxSceneModel(ProspectorParams):
         mfrac : float
         """
         if sps is None:
-            sps = self._sps_ref
+            sps = getattr(self, "_sps_ref", None)
 
-        if self._obs_data_cache is None:
-            self.prepare_obs(observations, sps)
+        self.prepare_obs(observations, sps)
 
         self.set_parameters(np.asarray(theta))
 
@@ -722,10 +796,9 @@ class JaxSceneModel(ProspectorParams):
         mfrac : float
         """
         if sps is None:
-            sps = self._sps_ref
+            sps = getattr(self, "_sps_ref", None)
 
-        if self._obs_data_cache is None:
-            self.prepare_obs(observations, sps)
+        self.prepare_obs(observations, sps)
 
         self.set_parameters(np.asarray(theta))
 
@@ -745,7 +818,8 @@ class JaxSceneModel(ProspectorParams):
                                barrier_k=None,
                                whiten_gmrf=None,
                                mass_chol=None,
-                               u_ref=None):
+                               u_ref=None,
+                               include_transform_jacobian=True):
         """Build a pure JAX log-posterior function for HMC sampling.
 
         The returned log-posterior operates in **unconstrained space** via
@@ -794,9 +868,9 @@ class JaxSceneModel(ProspectorParams):
             + 0.5*(pred-pred_ref)^2/sigma^2]``, which equals
             ``-0.5*(chi2 - chi2_ref)`` exactly but never forms the O(1e4-1e6)
             chi2 total, so every summand stays small in float32.
-          * The (constant) jacobian and spatial-prior values at ``u_ref``
-            are subtracted, so the returned log-posterior is ~0 at the
-            reference instead of O(1e4).
+          * The (constant) parameter-prior, jacobian, and spatial-prior values
+            at ``u_ref`` are subtracted, so the returned log-posterior is ~0
+            at the reference instead of O(1e4).
 
           The dropped constant is exposed as ``log_posterior_fn.lnp_offset``
           (raw lnp = returned lnp + offset).
@@ -820,6 +894,11 @@ class JaxSceneModel(ProspectorParams):
             ``opt_result["u_map"]`` from :func:`run_jax_optimize`). The
             string ``"init"`` uses the model's current ``theta``. Enables
             the centering described above. Default None (no centering).
+        include_transform_jacobian : bool, optional
+            Include ``log|d theta / d u|`` in the returned density. Keep the
+            default ``True`` for sampling in unconstrained coordinates. Set
+            it to ``False`` to optimize the posterior density defined in
+            physical parameter space while retaining this parameterization.
 
         Returns
         -------
@@ -832,14 +911,41 @@ class JaxSceneModel(ProspectorParams):
         unconstrain_fn : callable
             ``f(theta) -> u`` maps physical parameters to unconstrained.
         """
+        dependent = [name for name, info in self.config_dict.items()
+                     if info.get("depends_on") is not None]
+        if dependent:
+            raise TypeError(
+                "JAX scene models do not propagate `depends_on` parameter "
+                "transforms; unsupported parameters: " + ", ".join(dependent))
+
         self.prepare_obs(observations, sps)
+
+        # This path implements independent Gaussian pixel noise directly.
+        # Custom NoiseModel subclasses may encode covariance, outliers, or
+        # parameter-dependent variance and cannot be silently ignored.
+        from ..likelihood.noise_model import NoiseModel
+        for obs in observations:
+            if type(obs.noise) is not NoiseModel:
+                raise TypeError(
+                    "JAX scene likelihood supports only the base NoiseModel; "
+                    f"observation {obs.name!r} uses {type(obs.noise).__name__}")
+            outlier_name = obs.noise.frac_out_name
+            outlier_config = self.config_dict.get(outlier_name, {})
+            if (obs.noise.kernels or np.any(np.asarray(obs.noise.f_outlier) != 0)
+                    or outlier_config.get("isfree", False)
+                    or np.any(np.asarray(outlier_config.get("init", 0)) != 0)):
+                raise TypeError("JAX scene likelihood does not support outlier or kernel noise")
 
         # Precompute observed data as JAX arrays
         obs_flux_list = []
         obs_unc_list = []
         obs_mask_list = []
         for obs in observations:
-            obs_flux_list.append(jnp.array(obs.flux, dtype=_float_dtype()))
+            # Masked NaNs must be replaced before residual arithmetic: 0*NaN
+            # is still NaN in IEEE floating point.
+            obs_flux_list.append(jnp.where(
+                jnp.array(obs.mask, dtype=bool),
+                jnp.array(obs.flux, dtype=_float_dtype()), 0.0))
             obs_unc_list.append(jnp.array(obs.uncertainty, dtype=_float_dtype()))
             obs_mask_list.append(jnp.array(obs.mask, dtype=bool))
 
@@ -860,6 +966,10 @@ class JaxSceneModel(ProspectorParams):
         # 2 = lower-only (exp shift), 3 = upper-only (neg-exp shift)
         fin_lo = np.isfinite(all_lo)
         fin_hi = np.isfinite(all_hi)
+        invalid_bounds = fin_lo & fin_hi & (all_hi <= all_lo)
+        if np.any(invalid_bounds):
+            bad = np.flatnonzero(invalid_bounds).tolist()
+            raise ValueError(f"Prior upper bound must exceed lower bound at {bad}")
         ttype = np.zeros(self.ndim, dtype=np.int32)
         ttype[fin_lo & fin_hi] = 1
         ttype[fin_lo & ~fin_hi] = 2
@@ -868,8 +978,13 @@ class JaxSceneModel(ProspectorParams):
 
         # Precompute widths for doubly-bounded dims (safe default 1 elsewhere)
         widths = np.where(ttype == 1, all_hi - all_lo, 1.0)
-        lo_j = jnp.array(all_lo, dtype=_float_dtype())
-        hi_j = jnp.array(all_hi, dtype=_float_dtype())
+        # XLA evaluates both arms of ``where``. Keep inactive expressions
+        # finite so an identity transform cannot acquire NaN tangents from an
+        # unused expression involving an infinite bound.
+        safe_lo = np.where(fin_lo, all_lo, 0.0)
+        safe_hi = np.where(fin_hi, all_hi, 0.0)
+        lo_j = jnp.array(safe_lo, dtype=_float_dtype())
+        hi_j = jnp.array(safe_hi, dtype=_float_dtype())
         w_j = jnp.array(widths, dtype=_float_dtype())
         log_w_j = jnp.log(w_j)  # precompute for Jacobian
 
@@ -881,9 +996,11 @@ class JaxSceneModel(ProspectorParams):
             # type 1: theta = lo + width * sigmoid(u)
             # type 2: theta = lo + exp(u)
             # type 3: theta = hi - exp(-u)
+            lower_exp = jnp.exp(jnp.where(ttype_j == 2, u, 0.0))
+            upper_exp = jnp.exp(jnp.where(ttype_j == 3, -u, 0.0))
             theta = jnp.where(ttype_j == 1, lo_j + w_j * sig_u,
-                    jnp.where(ttype_j == 2, lo_j + jnp.exp(u),
-                    jnp.where(ttype_j == 3, hi_j - jnp.exp(-u),
+                    jnp.where(ttype_j == 2, lo_j + lower_exp,
+                    jnp.where(ttype_j == 3, hi_j - upper_exp,
                               u)))
             return theta
 
@@ -891,8 +1008,9 @@ class JaxSceneModel(ProspectorParams):
             """Map constrained theta -> unconstrained u (per-element)."""
             # Normalized position in [0,1] for doubly-bounded dims
             t = (theta - lo_j) / w_j
-            t_safe = jnp.clip(t, 1e-6, 1.0 - 1e-6)
-            u = jnp.where(ttype_j == 1, jnp.log(t_safe) - jnp.log(1.0 - t_safe),
+            limits = jnp.finfo(theta.dtype)
+            t_safe = jnp.clip(t, limits.tiny, 1.0 - limits.eps / 2)
+            u = jnp.where(ttype_j == 1, jnp.log(t_safe) - jnp.log1p(-t_safe),
                 jnp.where(ttype_j == 2, jnp.log(jnp.maximum(theta - lo_j, 1e-30)),
                 jnp.where(ttype_j == 3, -jnp.log(jnp.maximum(hi_j - theta, 1e-30)),
                           theta)))
@@ -915,11 +1033,15 @@ class JaxSceneModel(ProspectorParams):
         # Capture references for the closure
         obs_data_list = self._obs_data_cache
         combined_filter_matrix = self._combined_filter_matrix
-        shared_names = self._shared_param_names
-        spatial_names = self._spatial_param_names
-        spatial_npp = self._spatial_n_per_pixel
-        theta_index = self.theta_index
-        config_dict = self.config_dict
+        # Snapshot Python metadata captured by the JAX closure. Reconfiguring
+        # the mutable model later must not alter a posterior already built.
+        shared_names = tuple(self._shared_param_names)
+        spatial_names = tuple(self._spatial_param_names)
+        spatial_npp = dict(self._spatial_n_per_pixel)
+        theta_index = deepcopy(self.theta_index)
+        config_dict = deepcopy(self.config_dict)
+        parameter_log_prior = build_parameter_log_prior(config_dict,
+                                                         theta_index)
         n_pix = self._n_pix
         n_y = self.pixel_grid.n_y
         n_x = self.pixel_grid.n_x
@@ -930,6 +1052,10 @@ class JaxSceneModel(ProspectorParams):
             if name not in spatial_names:
                 raise ValueError(
                     f"whiten_gmrf: '{name}' is not a spatial parameter")
+            if name not in theta_index:
+                raise ValueError(f"whiten_gmrf: '{name}' must be a free spatial parameter")
+            if not np.isfinite(whiten_gmrf[name]) or whiten_gmrf[name] <= 0:
+                raise ValueError(f"whiten_gmrf: '{name}' precision must be finite and positive")
             if ttype[theta_index[name]].max() != 0:
                 warnings.warn(
                     f"whiten_gmrf: '{name}' uses a non-identity bijection "
@@ -1049,6 +1175,7 @@ class JaxSceneModel(ProspectorParams):
         chi2_ref = 0.0
         ldj_ref = 0.0
         lnp_spatial_ref = 0.0
+        lnp_parameter_ref = 0.0
         u_ref_j = None
         preds_ref = None
         a_ref_list = None
@@ -1062,6 +1189,7 @@ class JaxSceneModel(ProspectorParams):
                 combined_filter_matrix,
             )
             ldj_ref = float(log_det_jacobian(u_ref_j))
+            lnp_parameter_ref = float(parameter_log_prior(theta_ref))
             if spatial_priors is not None:
                 lnp_spatial_ref = float(spatial_priors.log_prior(
                     theta_ref, theta_index, spatial_names, spatial_npp,
@@ -1076,8 +1204,8 @@ class JaxSceneModel(ProspectorParams):
 
         def log_posterior(u):
             # Sampling space -> existing unconstrained space.
-            # Mass transform first (acts on parameter axis), then whitening
-            # (acts on spatial axis); they commute for n_per_pixel=1 params.
+            # Mass transform first, then spatial whitening. Pixel-dependent
+            # blocks generally do not commute with whitening; preserve order.
             # The u_ref shift is outermost: the sampling variable is the
             # offset from the reference point (O(posterior width), which is
             # what keeps float32 leapfrog position updates from quantizing).
@@ -1088,7 +1216,10 @@ class JaxSceneModel(ProspectorParams):
 
             # --- Transform to constrained (physical) space ---
             theta = constrain(u_eff)
-            lnp_jacobian = log_det_jacobian(u_eff) - ldj_ref
+            lnp_jacobian = (log_det_jacobian(u_eff) - ldj_ref
+                            if include_transform_jacobian else 0.0)
+            lnp_parameter = (parameter_log_prior(theta)
+                             - lnp_parameter_ref)
 
             # --- Forward model (operates on physical theta) ---
             predictions = jax_predict(
@@ -1136,11 +1267,13 @@ class JaxSceneModel(ProspectorParams):
                                                        spatial_npp,
                                                        n_y, n_x) - lnp_spatial_ref
 
-            return lnp_jacobian + lnp_data + lnp_spatial
+            return lnp_parameter + lnp_jacobian + lnp_data + lnp_spatial
 
         # Constant dropped by the centering: raw lnp = returned lnp + offset.
-        log_posterior.lnp_offset = ((-0.5 * chi2_ref + ldj_ref
-                                     + lnp_spatial_ref) if centered else 0.0)
+        log_posterior.lnp_offset = (
+            (-0.5 * chi2_ref + lnp_parameter_ref + lnp_spatial_ref
+             + (ldj_ref if include_transform_jacobian else 0.0))
+            if centered else 0.0)
         log_posterior.chi2_ref = chi2_ref
         log_posterior.u_ref = (np.asarray(u_ref_j) if centered else None)
 

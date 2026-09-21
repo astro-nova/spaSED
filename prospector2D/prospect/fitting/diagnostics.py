@@ -16,8 +16,9 @@ from jax.scipy.signal import fftconvolve
 
 from ..models.jax_scene_model import (
     jax_predict, _filter_project_all,
-    _rebin, _luminosity_distance_mpc,
+    _rebin, _luminosity_distance_mpc, PreparedFilterProjection,
 )
+from ..models.jax_priors import build_parameter_log_prior
 from ..models.spatial_priors import SpatialPriorSet
 from ..utils.jax_dtype import float_dtype as _float_dtype
 
@@ -55,8 +56,7 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
     theta_jax = jnp.array(theta, dtype=_float_dtype())
 
     # Ensure observations are prepared
-    if model._obs_data_cache is None:
-        model.prepare_obs(observations, sps)
+    model.prepare_obs(observations, sps)
 
     obs_data_list = model._obs_data_cache
     theta_index = model.theta_index
@@ -114,13 +114,15 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
         return result
 
     # 1. Speculator: build theta batch
-    sps.update(**pixel_params)
     theta_batch = _time("speculator_build_theta",
-                        lambda: sps._build_theta_batch())
+                        lambda: sps.build_theta_batch(pixel_params))
 
     # 2. Speculator: evaluate neural net
+    projection = model._combined_filter_matrix
+    spectrum_fn = (projection.spectrum_fn
+                   if isinstance(projection, PreparedFilterProjection) else None)
     log_spec_batch = _time("speculator_nn_forward",
-                           lambda: sps.log_spectrum_batch(theta_batch))
+                           lambda: (spectrum_fn or sps.log_spectrum_batch)(theta_batch))
 
     # 3. Flux normalization (log-space), mirroring _compute_filter_fluxes
     zred_val = params.get("zred", jnp.array([0.0]))
@@ -142,9 +144,12 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
 
     # 4. Batched filter projection (all filters in one matmul)
     combined_filter_matrix = model._combined_filter_matrix
+    weights = (combined_filter_matrix.weights_at(zred)
+               if isinstance(combined_filter_matrix, PreparedFilterProjection)
+               else combined_filter_matrix)
     all_phot = _time("filter_project_all",
                      lambda: _filter_project_all(log_flambda,
-                                                 combined_filter_matrix))
+                                                 weights))
 
     # 5-6. Per-observation: PSF convolution, rebinning
     for i, obs_d in enumerate(obs_data_list):
@@ -159,7 +164,10 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
 
         convolved = fftconvolve(model_image, psf, mode='same')
 
-        if rebin_wy is not None:
+        if obs_d.get("block_shape") is not None:
+            _time(f"obs{i}_rebin",
+                  lambda: convolved.reshape(obs_d["block_shape"]).sum(axis=(1, 3)))
+        elif rebin_wy is not None:
             _time(f"obs{i}_rebin",
                   lambda: _rebin(convolved, rebin_wy, rebin_wx))
 
@@ -228,8 +236,9 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
         theta = model.theta
     theta_jax = jnp.array(theta, dtype=_float_dtype())
 
-    if model._obs_data_cache is None:
-        model.prepare_obs(observations, sps)
+    # Reuse posterior validation for priors, dependencies and noise contracts.
+    model.build_log_posterior_fn(observations, sps, spatial_priors=spatial_priors,
+                                 include_transform_jacobian=False)
 
     obs_data_list = model._obs_data_cache
     theta_index = model.theta_index
@@ -243,7 +252,7 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
     pix_scale = model.pixel_grid.pixel_scale
 
     # Precompute observation data
-    obs_flux_list = [jnp.array(obs.flux, dtype=_float_dtype())
+    obs_flux_list = [jnp.asarray(np.where(obs.mask, obs.flux, 0.0), dtype=_float_dtype())
                      for obs in observations]
     obs_unc_list = [jnp.array(obs.uncertainty, dtype=_float_dtype())
                     for obs in observations]
@@ -266,13 +275,7 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
     # --- Evaluate each component separately ---
 
     # Prior
-    def log_prior_fn(theta):
-        lnp = 0.0
-        for inds, lo, hi in bounds:
-            vals = theta[inds]
-            in_bounds = jnp.all((vals >= lo) & (vals <= hi))
-            lnp = jnp.where(in_bounds, lnp, -jnp.inf)
-        return lnp
+    log_prior_fn = build_parameter_log_prior(config_dict, theta_index)
 
     # Likelihood
     def log_likelihood_fn(theta):

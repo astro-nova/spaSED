@@ -259,7 +259,8 @@ class JaxSpeculatorBasis:
         -------
         theta_batch : jnp.ndarray of shape ``(n_pix, n_params)``
         """
-        # Determine n_pix from the first non-scalar spatial parameter
+        # Determine n_pix from the first mapped per-pixel array. If every SED
+        # input is shared, mass still carries the scene's pixel dimension.
         n_pix = 1
         for name, idx, transform in self._param_map:
             val = jnp.atleast_1d(jnp.array(params.get(name, 0.0)))
@@ -271,6 +272,14 @@ class JaxSpeculatorBasis:
             elif val.size > 1:
                 n_pix = val.size
                 break
+
+        if n_pix == 1:
+            for name in ("logmass", "mass"):
+                if name in params:
+                    size = jnp.atleast_1d(jnp.asarray(params[name])).size
+                    if size > 1:
+                        n_pix = size
+                        break
 
         if n_pix == 1:
             return self._build_theta(params)[None, :]
@@ -285,7 +294,10 @@ class JaxSpeculatorBasis:
                 # Spatial parameter: expand to (n_pix, n_sub)
                 val = jnp.atleast_1d(val)
                 n_sub = idx.stop - idx.start
-                if val.size == n_sub:
+                if val.size == 1:
+                    theta_batch = theta_batch.at[:, idx].set(
+                        jnp.broadcast_to(val, (n_pix, n_sub)))
+                elif val.size == n_sub:
                     theta_batch = theta_batch.at[:, idx].set(val[None, :])
                 else:
                     theta_batch = theta_batch.at[:, idx].set(
@@ -333,6 +345,43 @@ class JaxSpeculatorBasis:
                      for w in self._sub_models]
         log_spec_full = jnp.concatenate(log_specs, axis=-1)
         return log_spec_full[:, self._wave_idx_jax]
+
+    def prepare_wavelength_subset(self, indices):
+        """Return a pure evaluator reconstructing only selected wavelengths.
+
+        Unused wavelength submodels are skipped altogether. Slicing the PCA
+        reconstruction columns is exact because hidden layers and PCA
+        coefficients do not depend on which output wavelengths are requested.
+        The full-spectrum evaluator and this object's weights stay unchanged.
+        """
+        indices = np.asarray(indices, dtype=int)
+        if (indices.ndim != 1 or indices.size == 0
+                or np.any(indices < 0) or np.any(indices >= self._wavelengths.size)):
+            raise ValueError("indices must select at least one valid wavelength")
+        raw_indices = self._wave_idx[indices]
+        offset = 0
+        selected = []
+        positions = []
+        for weights in self._sub_models:
+            count = weights["n_wavelengths"]
+            mask = (raw_indices >= offset) & (raw_indices < offset + count)
+            if np.any(mask):
+                local = raw_indices[mask] - offset
+                subset = dict(weights)
+                subset["pca_transform_matrix"] = weights["pca_transform_matrix"][:, local]
+                for name in ("log_spectrum_shift", "log_spectrum_scale"):
+                    subset[name] = jnp.broadcast_to(weights[name], (count,))[local]
+                selected.append(subset)
+                positions.extend(np.flatnonzero(mask))
+            offset += count
+        restore_order = jnp.asarray(np.argsort(positions))
+        selected = tuple(selected)
+
+        def evaluate(theta_batch):
+            spectra = [self._forward_sub_model(w, theta_batch) for w in selected]
+            return jnp.concatenate(spectra, axis=-1)[:, restore_order]
+
+        return evaluate
 
     def get_galaxy_spectrum(self, **params):
         """Predict the galaxy spectrum using the JAX speculator emulator.

@@ -16,11 +16,9 @@ algorithmic choices live.
 Numerical precision (float32 vs float64)
 ----------------------------------------
 
-The JAX path runs in **float32 by default** — fast and half the memory
-on GPU. Historically float32 NUTS failed on this problem (step size
-collapses, trajectories hit ``max_tree_depth`` on every iteration, the
-chain *never U-turns*). That failure had three distinct causes, two of
-which are now fixed in the library:
+The JAX path runs in **float32 by default**, which is fast and uses less
+accelerator memory. Float64 is recommended for demanding high-SNR or
+high-dimensional fits. Several implementation choices improve either mode:
 
 1. **TF32 matmuls** (fixed). On Ampere+ GPUs, JAX dispatches float32
    matmuls to TF32 tensor cores — a 10-bit mantissa, ~1e-3 relative
@@ -44,13 +42,10 @@ which are now fixed in the library:
    ``result["log_posterior"]`` is relative to the reference and
    ``result["lnp_offset"]`` holds the dropped constant.
 
-3. **The intrinsic float32 floor** (not fixable in float32). The
-   ``exp`` of the log-spectrum leaves ~2e-6 relative rounding on every
-   predicted flux, i.e. ~:math:`2\times10^{-6} s` sigma per pixel.
-   With maximum per-pixel SNR up to a few hundred this is harmless;
-   if your brightest pixels reach SNR of several thousand, the
-   accumulated energy noise approaches O(1) per trajectory and you
-   should run in double precision:
+3. **Finite-precision limits.** Rounding accumulates across the forward
+   model and Hamiltonian trajectory. Its practical effect depends on SNR,
+   dimensionality, hardware, and trajectory length. Use double precision
+   when diagnostics in float32 are unsatisfactory:
 
    .. code-block:: python
 
@@ -211,9 +206,9 @@ posterior geometry instead:
   applies a per-pixel block-diagonal stretch derived from the Hessian
   at the MAP, absorbing intra-pixel parameter correlations.
 
-Both pass through ``run_jax_nuts`` as keyword arguments. They are
-independent and may be combined; the two stretches act on perpendicular
-axes of the parameter array and do not interfere. See
+Both pass through ``run_jax_nuts`` as keyword arguments and may be combined.
+They target different correlation structures, but their linear transforms
+need not commute for multi-component parameter blocks. See
 :doc:`reparameterization` for the algorithmic discussion and a
 plain-language explanation of why these stretches help.
 
@@ -237,16 +232,18 @@ with
   ``constrain_fn``. When the optional reparameterizations from
   :doc:`reparameterization` are active, ``constrain_fn`` is the wrapped
   version that composes the inverse stretches; the output is still in
-  physical units regardless.
-* ``log_posterior`` — the posterior value at each sample, in
-  the *sampling* (post-reparameterization) space; differs from the
-  physical-space log-posterior by a constant Jacobian determinant when
-  reparameterizations are active.
+  physical units regardless. Output retains the configured sampling dtype,
+  including float64 when x64 is enabled.
+* ``log_posterior`` — the density value at each sample in sampling
+  coordinates, including the unconstrained-to-physical Jacobian. For
+  nonlinear bounded transforms this difference from the physical-space
+  density is position-dependent; use the physical objective when reporting
+  or comparing MAP values.
 * ``acceptance_rate``, ``num_steps``, ``divergences`` — per-iteration
   NUTS diagnostics.
 * ``tree_depth_saturation`` — fraction of samples that hit
-  ``max_tree_depth`` (see :ref:`sampling-precision`). A high value means
-  the chain is crawling, not mixing.
+  ``max_tree_depth`` (see :ref:`sampling-precision`). A high value signals
+  that the configured trajectory limit is active and merits investigation.
 * ``step_size``, ``inverse_mass_matrix`` — the tuned warmup values.
 
 The diagnostics are essential — any posterior analysis should first

@@ -35,11 +35,10 @@ Forward Model
   observation is degraded. See :doc:`algorithm/forward_model` and
   :doc:`algorithm/psf_convolution`.
 
-* **Flux-conserving bilinear rebinning.**
-  ``resize`` + an explicit :math:`n_{\text{in}}/n_{\text{out}}`
-  multiplier, rather than integer-ratio block sums, because arbitrary
-  pixel-scale ratios must be supported and the alternative introduces
-  a sub-pixel phase error. See :doc:`algorithm/resampling`.
+* **Exact physical area-overlap resampling.**
+  Separable pixel-edge overlap matrices support arbitrary scale ratios and
+  explicit grid offsets while conserving covered flux. See
+  :doc:`algorithm/resampling`.
 
 * **Per-pixel SED evaluation is a single batched matmul.**
   Speculator is wrapped so that all :math:`n_{\text{pix}}` parameter
@@ -160,10 +159,9 @@ Initialisation
 Software Choices
 ----------------
 
-* **scikit-image ``rescale`` and ``resize`` for PSF / image
-  resampling.** Well-tested, supports anti-aliasing, and produces the
-  same bilinear kernel that ``jax.image.resize`` gives — so the NumPy
-  and JAX back-ends are numerically comparable.
+* **Explicit physical geometry for PSF and image resampling.** Science
+  images use exact pixel overlaps; PSFs use centred odd support at the
+  model scale so their width and convolution origin stay well defined.
 
 * **``scipy.signal.fftconvolve`` / ``jax.scipy.signal.fftconvolve``
   with mode='same'.** FFT convolution is fast for typical PSF sizes

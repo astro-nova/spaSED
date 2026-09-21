@@ -49,6 +49,15 @@ __all__ = ["run_jax_nuts", "run_jax_optimize",
            "assess_inverse_mass_matrix"]
 
 
+def _constrain_samples_on_cpu(positions, constrain_fn):
+    """Apply a constraint map on CPU without changing position precision."""
+    positions = np.asarray(positions)
+    cpu = jax.devices("cpu")[0]
+    constrain_vmap_cpu = jax.jit(jax.vmap(constrain_fn), backend="cpu")
+    positions_cpu = jax.device_put(positions, cpu)
+    return np.asarray(constrain_vmap_cpu(positions_cpu))
+
+
 def _tqdm_progress_bar_scan(num_samples):
     """Wrap a scan function with a tqdm progress bar via jax.debug.callback."""
     bar = _tqdm(total=num_samples, desc="NUTS sampling")
@@ -187,7 +196,8 @@ def run_jax_optimize(observations, model, sps,
     for stage in range(n_stages):
         log_posterior_fn, constrain_fn, unconstrain_fn = \
             model.build_log_posterior_fn(
-                observations, sps, spatial_priors=spatial_priors, u_ref=u_ref)
+                observations, sps, spatial_priors=spatial_priors, u_ref=u_ref,
+                include_transform_jacobian=False)
         lnp_offset = float(getattr(log_posterior_fn, "lnp_offset", 0.0))
 
         # JIT a combined value+grad of -log_posterior (we minimize).
@@ -918,6 +928,39 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
     return gmrf_add.astype(np.float32), bij_add.astype(np.float32)
 
 
+def _gn_parameter_prior_blocks(model, constrain_fn, u_map,
+                               pixel_block_indices):
+    """Return negative-log parameter-prior Hessian blocks in ``u`` space.
+
+    This is kept separate from the Gauss--Newton data term because configured
+    Prospector priors need not be Gaussian.  Differentiating the actual JAX
+    prior also captures the chain rule through each parameter bijection.
+    """
+    from ..models.jax_priors import build_parameter_log_prior
+
+    log_prior_theta = build_parameter_log_prior(
+        model.config_dict, model.theta_index)
+
+    def neg_log_prior_u(u):
+        return -log_prior_theta(constrain_fn(u))
+
+    u = jnp.asarray(u_map, dtype=_float_dtype())
+    grad_fn = jax.grad(neg_log_prior_u)
+    flat_indices = jnp.asarray(pixel_block_indices).reshape(-1)
+
+    # Every supported parameter prior and every bare bijection is scalar and
+    # separable.  The Hessian is therefore diagonal, so H @ 1 returns its full
+    # diagonal in a single Hessian-vector product.
+    _, diagonal = jax.jvp(grad_fn, (u,), (jnp.ones_like(u),))
+    diagonal = diagonal[flat_indices]
+    n_pix, n_block = pixel_block_indices.shape
+    blocks = np.zeros((n_pix, n_block, n_block), dtype=np.float64)
+    diag_index = np.arange(n_block)
+    blocks[:, diag_index, diag_index] = np.asarray(diagonal).reshape(
+        n_pix, n_block)
+    return blocks
+
+
 def estimate_gn_block_diag_imm(observations, model, sps,
                                 u_map=None,
                                 spatial_priors=None,
@@ -970,9 +1013,9 @@ def estimate_gn_block_diag_imm(observations, model, sps,
         construction; jitter only handles numerical edge cases).
     add_prior_diag : bool, optional
         Master default for the two finer flags below. If True (default), add
-        analytical GMRF + bijection log-Jacobian contributions to block
-        diagonals. Helps faint-data pixels by giving them a real prior-derived
-        curvature floor.
+        configured parameter-prior blocks plus analytical GMRF and bijection
+        log-Jacobian contributions. Helps faint-data pixels by giving them a
+        real prior-derived curvature floor.
     add_gmrf_diag : bool or None, optional
         Whether to add the GMRF prior diagonal. If None (default), follows
         ``add_prior_diag``. Set False for parameters whose GMRF prior is
@@ -1120,6 +1163,9 @@ def estimate_gn_block_diag_imm(observations, model, sps,
     # bijection curvature while dropping the (whitening-absorbed) GMRF prior.
     _add_gmrf = add_prior_diag if add_gmrf_diag is None else add_gmrf_diag
     _add_bij = add_prior_diag if add_bijection_diag is None else add_bijection_diag
+    if add_prior_diag:
+        H_blocks += _gn_parameter_prior_blocks(
+            model, constrain_fn, u_map, pixel_block_indices)
     if _add_gmrf or _add_bij:
         gmrf_add, bij_add = _gn_prior_diag_contributions(
             model, u_map, spatial_priors,
@@ -1132,7 +1178,7 @@ def estimate_gn_block_diag_imm(observations, model, sps,
         H_blocks[:, diag_idx, diag_idx] += diag_add
         if verbose:
             n_helped = int((diag_add > 0).sum())
-            print(f"  Prior diagonal added (gmrf={_add_gmrf}, "
+            print(f"  Spatial/Jacobian diagonal added (gmrf={_add_gmrf}, "
                   f"bijection={_add_bij}) to {n_helped}/{n_pix * n_block} "
                   f"block-diag entries (median contribution: "
                   f"{float(np.median(diag_add[diag_add > 0])) if n_helped else 0:.3e})")
@@ -1249,8 +1295,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
     mass_chol, inverse_mass_blocks, info :
         Same structure as :func:`estimate_gn_block_diag_imm`.
     """
-    from ..models.jax_scene_model import _compute_filter_fluxes, _rebin
-    from jax.scipy.signal import fftconvolve
+    from ..models.jax_scene_model import _compute_filter_fluxes, _project_image
 
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
@@ -1314,12 +1359,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
         t0 = time.time()
         w_cols = []
         for f, obs in enumerate(observations):
-            psf_f = jnp.asarray(obs_data_list[f]["psf"], dtype=dtype)
-            rebin_wy = obs_data_list[f]["rebin_wy"]
-            rebin_wx = obs_data_list[f]["rebin_wx"]
-            if rebin_wy is not None:
-                rebin_wy = jnp.asarray(rebin_wy, dtype=dtype)
-                rebin_wx = jnp.asarray(rebin_wx, dtype=dtype)
+            obs_data = obs_data_list[f]
             mask_f = jnp.asarray(obs.mask, dtype=bool)
             unc_f = jnp.asarray(obs.uncertainty, dtype=dtype)
             W_img = jnp.where(mask_f,
@@ -1328,9 +1368,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
             def one_probe(p):
                 row, col = p // n_x, p % n_x
                 e = jnp.zeros((n_y, n_x), dtype=dtype).at[row, col].set(1.0)
-                m = fftconvolve(e, psf_f, mode="same")
-                if rebin_wy is not None:
-                    m = _rebin(m, rebin_wy, rebin_wx)
+                m = _project_image(e, obs_data)
                 return jnp.sum(W_img * m ** 2)
 
             def chunk_w(start):
@@ -1352,6 +1390,9 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
 
     _add_gmrf = add_prior_diag if add_gmrf_diag is None else add_gmrf_diag
     _add_bij = add_prior_diag if add_bijection_diag is None else add_bijection_diag
+    if add_prior_diag:
+        H_blocks += _gn_parameter_prior_blocks(
+            model, constrain_fn, u_map, pixel_block_indices)
     if _add_gmrf or _add_bij:
         gmrf_add, bij_add = _gn_prior_diag_contributions(
             model, u_map, spatial_priors, theta_index, n_y, n_x,
@@ -1362,7 +1403,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
         H_blocks[:, diag_idx, diag_idx] += diag_add
         if verbose:
             n_helped = int((diag_add > 0).sum())
-            print(f"  Prior diagonal added (gmrf={_add_gmrf}, "
+            print(f"  Spatial/Jacobian diagonal added (gmrf={_add_gmrf}, "
                   f"bijection={_add_bij}) to {n_helped}/{n_pix * n_block} "
                   f"block-diag entries")
 
@@ -1793,10 +1834,9 @@ def run_jax_nuts(observations, model, sps,
     if verbose:
         print("Constraining samples to physical space (on CPU)...")
 
-    cpu = jax.devices("cpu")[0]
-    constrain_vmap_cpu = jax.jit(jax.vmap(constrain_fn), backend="cpu")
-    positions_cpu = jax.device_put(positions.astype(np.float32), cpu)
-    constrained = np.asarray(constrain_vmap_cpu(positions_cpu))
+    # Preserve the sampling precision through the nonlinear constraint map.
+    # Downcasting here can noticeably perturb samples near tight bounds.
+    constrained = _constrain_samples_on_cpu(positions, constrain_fn)
 
     result = {
         "samples": constrained,

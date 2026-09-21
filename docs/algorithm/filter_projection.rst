@@ -1,32 +1,25 @@
 Filter Projection
 =================
 
-After per-pixel spectra are produced in observed-frame
-:math:`F_\lambda`, the next step is to integrate them through each
-filter's transmission curve to produce a photometric flux per pixel
-per band, in **maggies**.
+After per-pixel spectra are produced as monochromatic AB fluxes in maggies,
+the next step averages them through each filter's transmission curve.
 
 Photon-Counting Integral
 ------------------------
 
-For a photon-counting detector, the AB-normalised flux in a filter is
+For a photon-counting detector, averaging an AB-flux spectrum
+:math:`f_{\mathrm{maggies}}(\lambda)` gives
 
 .. math::
    :label: abmaggies
 
-   m_b \;=\; \frac{\int T_b(\lambda) \, \lambda \, F_\lambda \,
-     d\lambda}{\int T_b(\lambda) \, \lambda \, F_\lambda^{\mathrm{AB}} \,
-     d\lambda} ,
+   m_b \;=\; \frac{\int T_b(\lambda)
+     f_{\mathrm{maggies}}(\lambda)\,d\lambda/\lambda}
+     {\int T_b(\lambda)\,d\lambda/\lambda} .
 
-where :math:`F_\lambda^{\mathrm{AB}} \propto \lambda^{-2}` is the AB
-reference spectrum. The denominator is the *AB zero-point integral*,
-:math:`\mathrm{ABzp}_b`, and is a property of the filter alone — not of
-the galaxy. ``sedpy`` exposes it as ``filt.ab_zero_counts``.
-
-The :math:`\lambda` factor inside the integral is the photon-counting
-convention (number of photons ∝ :math:`\lambda F_\lambda`). Missing or
-mis-placing it is another classical bug; the unit tests check the
-photometry against ``sedpy``'s own ``Filter.ab_mag`` for a known SED.
+The :math:`d\lambda/\lambda` measure is the photon-counting convention
+after expressing the spectrum in AB flux units. The denominator normalizes
+the transmission-weighted average.
 
 Pre-Computed Integration Weights
 --------------------------------
@@ -38,15 +31,13 @@ over wavelength. The integration weight on a discretised grid
 .. math::
    :label: fweights
 
-   w_{b,k} \;=\; \frac{T_b(\lambda_k) \, \lambda_k \, \Delta\lambda_k}
-                       {\mathrm{ABzp}_b} ,
+   w_{b,k} \;=\; T_b(\lambda_k)\,\Delta\lambda_k/\lambda_k ,
 
 so that
 
 .. math::
 
-   m_{b,i} \;=\; \sum_k F_{\lambda,i,k} \, w_{b,k}
-   \;=\; \bigl(\mathbf{F}_\lambda \cdot \mathbf{w}_b\bigr)_i .
+   m_{b,i} \;=\; \frac{\sum_k f_{i,k} \, w_{b,k}}{\sum_k w_{b,k}} .
 
 ``Δλ_k`` is the trapezoidal-rule increment around :math:`\lambda_k`,
 constructed by accumulating half of each adjacent interval:
@@ -69,36 +60,27 @@ used for every pixel. It is shared because the observed-frame
 wavelength grid depends only on the shared redshift, so the weights
 :math:`\mathbf{w}_b` are the same for every pixel.
 
-Caching and Stacked Matmul
+Caching and Redshift Modes
 --------------------------
 
-Because :math:`\mathbf{w}_b` only changes when the shared redshift
-:math:`z` changes (and, in the current code, :math:`z` is held at the
-value used in ``prepare_obs``), we can **pre-compute and cache** the
-weights.
-
-* **NumPy back-end**
-  (:py:meth:`~prospect.models.scene_model.SceneModel._filter_project_batch`):
-  a dictionary ``_filter_cache`` keyed by ``obs.filter_name`` holds the
-  weight vector for each observation, built on first use. Per
-  likelihood call, each filter is a single
-  :math:`\mathbf{F}_\lambda \mathbf{w}_b` matmul.
-
-* **JAX back-end**
-  (:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.prepare_obs`
-  and
-  :py:func:`~prospect.models.jax_scene_model._filter_project_all`):
-  *all* weight vectors are stacked into a single matrix
+For fixed redshift, all weight vectors are precomputed and stacked into
+a single matrix
   :math:`W \in \mathbb{R}^{n_\lambda \times N_{\text{filt}}}`, and
 
   .. math::
 
       \mathbf{m} \;=\; \mathbf{F}_\lambda \, W
 
-  gives the photometry for *every* filter in one matmul. Importantly,
-  this collapses what would otherwise be ``N_filters`` Python-level
-  matmul calls into a single fused kernel, which JAX can then
-  JIT-compile and schedule on a GPU.
+  gives the photometry for every filter in one matmul. Wavelengths with
+  zero support in every filter are excluded before emulator reconstruction,
+  reducing fixed-redshift work for narrow filter sets.
+
+When ``zred`` is free, the observed-frame grid and filter weights are
+recomputed with JAX operations inside the forward model. Both the distance
+normalization and movement of spectral features through filters therefore
+respond to redshift. Prepared observation state is keyed by filter curves,
+PSFs, geometry, the SPS wavelength grid, and redshift mode; changing one of
+those inputs rebuilds the cache.
 
 Log-Space Integration Trick
 ---------------------------
@@ -119,9 +101,9 @@ band is exact at float32 precision.
 Zero-Point Convention
 ---------------------
 
-Because the weights already include :math:`1 / \mathrm{ABzp}_b`, the
-output of the matmul is dimensionally in **maggies** (the flux in units
-of 3631 Jy). This matches the convention of
+Because the input spectrum is in maggies and the weights form a normalized
+average, the output is also in **maggies** (flux in units of 3631 Jy). This
+matches the convention of
 :py:class:`~prospect.observation.image_observation.ImageObservation`:
 if the raw data came in counts, the
 ``zeropoint`` argument to ``ImageObservation`` converts it to maggies

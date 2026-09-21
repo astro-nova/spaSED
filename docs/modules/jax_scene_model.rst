@@ -28,15 +28,14 @@ NumPy path for numerical consistency.
 
 .. autofunction:: _rebin
 
-Flux-conserving bilinear rebinning (Equation :eq:`rebin`), using
-``jax.image.resize`` with ``method="bilinear"``.
+Flux-conserving resampling using separable physical pixel-area overlap
+matrices (Equation :eq:`rebin`).
 
 .. autofunction:: _compute_filter_weights
 
-Per-filter integration weights on the shared observed-frame
-wavelength grid. See :eq:`fweights`. Does **not** divide by
-``ab_zero_counts``; that step happens once in ``prepare_obs`` when
-the stacked weight matrix is assembled.
+Per-filter photon-counting weights on the shared observed-frame wavelength
+grid. See :eq:`fweights`. ``prepare_obs`` normalizes each column by its
+weight sum when assembling a fixed-redshift projection.
 
 .. autofunction:: _filter_project_all
 
@@ -106,23 +105,18 @@ Methods
 
 .. automethod:: JaxSceneModel.prepare_obs
 
-Precomputes per-observation JAX arrays (PSF, filter weights, output
-shape) and the **stacked filter matrix**
-:math:`W \in \mathbb{R}^{n_\lambda \times N_{\text{filt}}}`. Called
-automatically on the first ``predict``; call it explicitly if you
-change the observation list.
-
-The filter weights are computed using the *initial* ``zred`` (from the
-config) as a reference wavelength grid, so that the stacked matrix
-can be cached. Updating ``zred`` during sampling is supported up to
-small perturbations; large shifts in ``zred`` should trigger a
-re-``prepare_obs``.
+Prepares PSFs, physical overlap matrices, filters, output shapes, and the
+SPS wavelength projection. Fixed-redshift models cache a stacked filter
+matrix and reconstruct only contributing wavelengths. Free-redshift models
+retain filter data for differentiable weight computation. A cache signature
+covers observation contents, geometry, the SPS wavelength grid, and redshift
+mode, so later calls rebuild state when these inputs change.
 
 .. automethod:: JaxSceneModel.predict
 
 Runs ``jax_predict`` on the precomputed observation arrays. Input
-``theta`` is coerced to float32 JAX. Returns a Python list of JAX
-arrays plus a surviving-mass fraction of 1.0.
+``theta`` is converted to the configured JAX working precision. Returns a
+Python list of JAX arrays plus a surviving-mass fraction of 1.0.
 
 .. automethod:: JaxSceneModel.predict_model_grid
 
@@ -138,8 +132,10 @@ Diagnostic only.
 
 * ``log_posterior_fn(u)`` — evaluates the log-posterior *in
   unconstrained space* :math:`u \in \mathbb{R}^n`. Internally applies
-  the per-dimension bijection, the Jacobian correction, the forward
-  model, the chi-squared likelihood, and any spatial priors.
+  the per-dimension bijection, declared parameter density, optional
+  Jacobian correction, forward model, chi-squared likelihood, and any
+  spatial priors. The Jacobian is included for sampling and excluded by
+  the physical-space MAP optimizer.
 * ``constrain_fn(u) -> theta`` — vectorised smooth bijection from
   unconstrained to physical parameter space.
 * ``unconstrain_fn(theta) -> u`` — its inverse.
@@ -152,8 +148,10 @@ Four bijection types are used, encoded as an integer per dimension
 * ``2`` — exp from :math:`[\ell, \infty)`.
 * ``3`` — neg-exp to :math:`(-\infty, h]`.
 
-The bounds come from the prior's ``bounds()`` method; if that isn't
-available, the parameter is treated as unbounded.
+The bounds come from the prior's ``bounds()`` method. Supported densities
+are ``Uniform``/``TopHat``, ``Normal``, ``StudentT``, ``ClippedNormal``,
+``LogUniform``, ``LogNormal``, and ``Beta``. Unknown prior classes and
+``depends_on`` configurations are rejected explicitly.
 
 .. automethod:: JaxSceneModel.get_pixel_map
 

@@ -113,18 +113,27 @@ def fit_sersic_2d(image, mask=None, x0_init=None, y0_init=None):
     model : ndarray
         Best-fit model image, same shape as input.
     """
+    image = np.asarray(image, dtype=float)
+    if image.ndim != 2:
+        raise ValueError("image must be two dimensional")
     n_y, n_x = image.shape
     yy, xx = np.mgrid[:n_y, :n_x]
 
     if mask is None:
         mask = np.ones_like(image, dtype=bool)
+    mask = np.asarray(mask, dtype=bool)
+    if mask.shape != image.shape:
+        raise ValueError("mask and image must have the same shape")
+    mask = mask & np.isfinite(image)
+    if not mask.any():
+        raise ValueError("Sersic initialization needs at least one finite unmasked pixel")
 
     # Clip negative pixels for centroid calculation
-    flux_pos = np.maximum(image * mask, 0)
+    flux_pos = np.maximum(np.where(mask, image, 0.0), 0)
     total = flux_pos.sum()
     if total <= 0:
-        total = 1.0
         flux_pos = mask.astype(float)
+        total = flux_pos.sum()
 
     if x0_init is None:
         x0_init = np.sum(xx * flux_pos) / total
@@ -142,11 +151,9 @@ def fit_sersic_2d(image, mask=None, x0_init=None, y0_init=None):
     lower = [0.0,   0.5,  0.3, -n_x * 0.5, -n_y * 0.5, 0.0,  -np.pi]
     upper = [np.inf, max(n_x, n_y) * 2, 8.0, n_x * 1.5, n_y * 1.5, 0.95, np.pi]
 
-    weights = np.sqrt(mask.astype(float))
-
     def residuals(p):
         model = sersic_2d((yy, xx), *p)
-        return ((model - image) * weights).ravel()
+        return model[mask] - image[mask]
 
     result = least_squares(residuals, p0, bounds=(lower, upper),
                            method='trf', max_nfev=500)
@@ -310,8 +317,12 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
     # Scale Sersic parameters from observation to model pixels
     scale = observation.pixel_scale / pixel_grid.pixel_scale
     model_params = sersic_params.copy()
-    model_params['x0'] *= scale
-    model_params['y0'] *= scale
+    obs_ny, obs_nx = observation.flux.shape
+    offset_y, offset_x = getattr(observation, "spatial_offset", (0.0, 0.0))
+    model_params['x0'] = ((sersic_params['x0'] - (obs_nx - 1) / 2) * scale
+                          + (n_x - 1) / 2 + offset_x / pixel_grid.pixel_scale)
+    model_params['y0'] = ((sersic_params['y0'] - (obs_ny - 1) / 2) * scale
+                          + (n_y - 1) / 2 + offset_y / pixel_grid.pixel_scale)
     model_params['r_e'] *= scale
     model_params['I_e'] = 1.0  # Normalize to I_e = 1
 

@@ -44,6 +44,9 @@ genuinely differ and the point of this file is to measure by how much.
 """
 
 import numpy as np
+from prospect.models.jax_scene_model import (
+    _overlap_matrix_1d, _rebin as _production_rebin,
+)
 
 from scipy.ndimage import convolve as ndi_convolve
 from astropy.convolution import (Moffat2DKernel, Gaussian2DKernel,
@@ -256,28 +259,6 @@ def resample_reproject(img, out_shape):
     return arr
 
 
-def _overlap_matrix_1d(n_in, n_out):
-    """1D flux-conserving area-overlap matrix ``W`` of shape ``(n_out, n_in)``.
-
-    Output pixel ``j`` spans ``[j*s, (j+1)*s)`` in input-pixel coordinates with
-    ``s = n_in/n_out``, so the output grid exactly tiles the input footprint
-    (the same alignment ``resample_reproject`` uses). ``W[j, i]`` is the length
-    of overlap between output pixel ``j`` and input pixel ``i``. Each column
-    sums to 1 (every input pixel fully allocated) so ``y = W @ x`` conserves
-    total flux exactly. Cost is ``O(n_out * s)`` to build; ``W`` is banded.
-    """
-    s = n_in / n_out
-    W = np.zeros((n_out, n_in), dtype=np.float64)
-    for j in range(n_out):
-        lo, hi = j * s, (j + 1) * s
-        i0 = int(np.floor(lo))
-        i1 = min(int(np.ceil(hi)), n_in)
-        idx = np.arange(i0, i1)
-        ov = np.minimum(hi, idx + 1.0) - np.maximum(lo, idx.astype(np.float64))
-        W[j, idx] = np.clip(ov, 0.0, None)
-    return W
-
-
 def build_overlap_matrices(in_shape, out_shape):
     """Separable exact-area-overlap operator ``(Wy, Wx)`` for axis-aligned
     rescaling. Precompute once (depends only on shapes); the resample is then
@@ -306,7 +287,7 @@ def resample_area_jax(img, out_shape, mats=None):
         mats = build_overlap_matrices(img.shape, tuple(out_shape))
     Wy = jnp.asarray(mats[0], dtype=jnp.float64)
     Wx = jnp.asarray(mats[1], dtype=jnp.float64)
-    return Wy @ img @ Wx.T
+    return _production_rebin(img, Wy, Wx)
 
 
 # --------------------------------------------------------------------------

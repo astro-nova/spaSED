@@ -25,6 +25,7 @@ except ImportError:
 
 from ..models.spatial_priors import SpatialPriorSet
 from ..utils.jax_dtype import float_dtype as _float_dtype
+from .jax_sampling import _constrain_samples_on_cpu
 
 
 __all__ = ["run_jax_chees"]
@@ -76,11 +77,10 @@ def run_jax_chees(observations, model, sps,
         than NUTS's 0.80). Default 0.65.
 
     initial_inverse_mass_matrix : array-like, optional
-        Pre-computed inverse mass matrix (e.g., from a NUTS warmup or
-        the diagonal Hessian at the MAP). Shape ``(ndim,)`` for diagonal
-        or ``(ndim, ndim)`` for dense. ChEES does not adapt the mass
-        matrix, so this is held fixed for warmup and production.
-        If None, defaults to ``jnp.ones(ndim)``.
+        Identity vector or matrix. BlackJAX ChEES adaptation currently fixes
+        the warmup metric to identity, so non-identity values are rejected to
+        avoid using inconsistent metrics for warmup and production. If None,
+        defaults to ``jnp.ones(ndim)``.
 
     whiten_gmrf : dict, optional
         Forwarded to :func:`JaxSceneModel.build_log_posterior_fn` to
@@ -144,14 +144,9 @@ def run_jax_chees(observations, model, sps,
 
     rng_key = jax.random.PRNGKey(rng_seed)
 
-    # ---- Initial positions for parallel chains ----
-    rng_key, init_key = jax.random.split(rng_key)
-    # Build inits from current model.theta in (possibly reparameterized)
-    # unconstrained space (caller has already set sensible parameters).
-    base = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
-    jitter = jax.random.normal(init_key, (num_chains, ndim),
-                                dtype=_float_dtype()) * init_jitter
-    initial_positions = base[None, :] + jitter
+    # BlackJAX 1.x ChEES adaptation fixes the warmup metric to identity and
+    # does not accept a user metric.  Refuse a different production metric:
+    # adapting one geometry and sampling another invalidates the tuning.
     if initial_inverse_mass_matrix is None:
         # mass_chol absorbs the block IMM; identity is the right default.
         inverse_mass_matrix = jnp.ones(ndim, dtype=_float_dtype())
@@ -161,6 +156,21 @@ def run_jax_chees(observations, model, sps,
         inverse_mass_matrix = jnp.asarray(initial_inverse_mass_matrix,
                                           dtype=_float_dtype())
         imm_source = f"user-supplied {tuple(inverse_mass_matrix.shape)}"
+        supplied = np.asarray(initial_inverse_mass_matrix)
+        identity = (np.ones(ndim) if supplied.ndim == 1 else np.eye(ndim))
+        if supplied.shape != identity.shape or not np.allclose(supplied, identity):
+            raise ValueError(
+                "BlackJAX ChEES adaptation uses an identity inverse mass "
+                "matrix during warmup; a non-identity "
+                "initial_inverse_mass_matrix cannot be used consistently")
+
+    # ---- Initial positions for parallel chains ----
+    rng_key, init_key = jax.random.split(rng_key)
+    # Build inits from current model.theta in unconstrained coordinates.
+    base = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
+    jitter = jax.random.normal(init_key, (num_chains, ndim),
+                                dtype=_float_dtype()) * init_jitter
+    initial_positions = base[None, :] + jitter
     if verbose:
         print(f"  Initialized from model.theta + jitter (std={init_jitter})")
         print(f"  Inverse mass matrix: {imm_source}")
@@ -291,10 +301,9 @@ def run_jax_chees(observations, model, sps,
     if verbose:
         print("Constraining samples to physical space (on CPU)...")
 
-    cpu = jax.devices("cpu")[0]
-    constrain_vmap_cpu = jax.jit(jax.vmap(constrain_fn), backend="cpu")
-    flat = positions.reshape(num_chains * num_samples, ndim).astype(np.float32)
-    constrained_flat = np.asarray(constrain_vmap_cpu(jax.device_put(flat, cpu)))
+    # Preserve the sampling precision through the nonlinear constraint map.
+    flat = positions.reshape(num_chains * num_samples, ndim)
+    constrained_flat = _constrain_samples_on_cpu(flat, constrain_fn)
     constrained = constrained_flat.reshape(num_chains, num_samples, ndim)
 
     if verbose:

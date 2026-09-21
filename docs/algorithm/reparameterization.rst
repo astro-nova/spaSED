@@ -177,12 +177,10 @@ Picture the spatial parameters as a matrix of shape
 * The per-pixel block IMM operates **row-wise** (within one pixel,
   across all parameters — the parameter axis).
 
-These are *perpendicular* axes of the parameter array, so the two
-stretches don't interfere. Combined, they remove the two dominant
-correlation patterns. The third (cross-pixel cross-parameter
-correlations, e.g. mass at pixel A coupled to dust at pixel B) is
-genuinely small in our setting; we leave it to NUTS's residual diagonal
-adaptation.
+These stretches target different axes and can be combined, but they need
+not commute for multi-component blocks. Their composition addresses two
+common correlation patterns; remaining cross-pixel, cross-parameter
+structure is left to sampler adaptation.
 
 What This Does *Not* Do
 -----------------------
@@ -241,7 +239,7 @@ Both transforms are opt-in keyword arguments to
    # 1. MAP first.
    map_result, _ = run_jax_optimize(observations, model, sps,
                                     spatial_priors=spatial_priors)
-   model.theta = map_result["theta_map"]
+   model.set_parameters(map_result["theta_map"])
 
    # 2. Estimate per-pixel block-diagonal mass-matrix Cholesky at MAP.
    mass_chol, inv_blocks, info = estimate_block_diag_inverse_mass_matrix(
@@ -276,18 +274,16 @@ Restrictions
   :class:`GMRFPrior`'s per-component independent smoothing — so the
   same DCT machinery applies, broadcast over the component axis.
 
-* ``whiten_gmrf`` works **best with an unbounded (identity) bijection**
-  — typical for ``Normal`` or ``StudentT`` priors with no finite
-  bounds. For these the GMRF prior contribution in z-space is exactly
-  isotropic. With a sigmoid-bounded prior (e.g. a flat
+* ``whiten_gmrf`` works **best with an unbounded (identity) bijection**.
+  It whitens the GMRF correlation operator, but ordinary parameter-prior
+  curvature (including a ``Normal`` or ``StudentT`` density) remains, so
+  the complete prior is not generally isotropic. With a sigmoid-bounded prior (e.g. a flat
   ``Uniform(lo, hi)``) the change of variables is still exact and the
   inferred posterior is unbiased, but the prior contribution in z-space
   is only *approximately* isotropic because of the nonlinear sigmoid
   between :math:`u` and :math:`\theta`. A warning is emitted in this
-  case. The sampler is still better off than without whitening; it
-  just doesn't get the full benefit. Switching to an unbounded
-  ``Normal`` or ``StudentT`` prior recovers exact decorrelation if you
-  want it.
+  case. Whether this improves efficiency depends on the likelihood and
+  remaining parameter-prior geometry.
 
 * The block-IMM transform is also restricted to ``N == 1`` spatial
   parameters; multi-component spatial parameters are passed through

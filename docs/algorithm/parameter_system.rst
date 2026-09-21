@@ -27,8 +27,9 @@ Two dictionaries are passed to
        ...
    }
 
-Each entry has the same grammar as a standard Prospector parameter
-spec (``N``, ``isfree``, ``init``, ``prior``, ``depends_on`` …). What
+Each entry uses the standard Prospector fields ``N``, ``isfree``, ``init``,
+and ``prior``. The JAX scene posterior rejects ``depends_on`` transforms,
+because arbitrary Python dependency functions cannot be traced. What
 distinguishes the two dictionaries is *how the constructor expands
 them*:
 
@@ -88,8 +89,7 @@ Shared vs Spatial: Physical Examples
   * ``zred`` — the redshift of the galaxy, the same at every pixel.
   * ``lumdist`` — optional, used instead of a cosmology-computed
     distance.
-  * ``f_outlier``, ``nsigma_outlier`` — noise-model hyperparameters
-    shared across pixels.
+  * global SED parameters that apply uniformly to every pixel.
 
 * **Spatial**
   * ``logmass`` — stellar mass varies by orders of magnitude across

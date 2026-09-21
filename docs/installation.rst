@@ -14,8 +14,8 @@ Requirements
 * Python ≥ 3.9
 * ``numpy``
 * ``scipy``
-* ``sedpy``        — filter I/O
-* ``scikit-image`` — PSF rescaling and flux-conserving rebinning
+* ``astro-sedpy``  — filter I/O (imported as ``sedpy``)
+* ``scikit-image`` — Sersic initialization
 * ``astropy``      — cosmology (WMAP9 is the reference)
 * ``speculator``   — bundled in ``speculator/``; provides the trained
   neural SED emulator
@@ -67,11 +67,11 @@ without reinstallation:
 
 .. code-block:: bash
 
-   cd prospector2D/prospector2D
-   pip install -e .
+   # from the repository root
+   pip install -e "./prospector2D[jax]"
 
-The bundled Prospector and speculator packages are picked up from
-``prospector/`` and ``speculator/`` at the repo root.
+TensorFlow is not required for inference. Install the ``training`` extra only
+when training speculator models: ``pip install -e "./prospector2D[training]"``.
 
 Testing the Install
 -------------------

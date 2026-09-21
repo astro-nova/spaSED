@@ -41,19 +41,14 @@ handles this:
 .. code-block:: python
 
    psf_pixel_scale = pixel_scale / psf_supersampling
-   scale_factor = psf_pixel_scale / model_pixel_scale
-   self.psf = rescale(psf, scale_factor, order=3,
-                      mode='constant', anti_aliasing=True)
-   if self.psf.sum() > 0:
-       self.psf /= self.psf.sum()
+   self.psf = resample_psf(psf, psf_pixel_scale, model_pixel_scale)
 
 Key choices:
 
-* **Bicubic interpolation (``order=3``)** preserves the PSF core shape
-  better than linear during upscaling.
-* **Anti-aliasing when downscaling** (``anti_aliasing=True``) prevents
-  aliasing artefacts when the observation PSF is supersampled and we
-  scale down to the model grid.
+* **Physical centre coordinates** preserve the kernel origin while changing
+  its sampling scale.
+* **Odd output support** places a symmetric PSF origin on a pixel centre,
+  avoiding an even kernel's half-pixel shift in ``mode="same"`` convolution.
 * **Normalization to sum to 1** guarantees that convolution conserves
   total flux. Prospector 2D re-normalizes explicitly here because
   trimming / rescaling can change the PSF integral by fractions of a
@@ -79,8 +74,8 @@ rebinning. This ordering is crucial:
 
 Doing convolution on the fine model grid means:
 
-* The PSF is always adequately sampled (the model grid is finer than
-  any single observation's grid).
+* The PSF can be adequately sampled when the model grid is chosen finely
+  enough; the code warns when scale conversion leaves very small support.
 * The output, once rebinned, is automatically at the correct
   resolution.
 
