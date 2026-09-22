@@ -1421,8 +1421,9 @@ class JaxSceneModel(ProspectorParams):
         -------
         wave : ndarray of shape ``(n_wave,)``
             Observed-frame wavelength in Angstroms.
-        spectrum : ndarray of shape ``(n_wave,)``
-            ``sum_k weights[k] * f_nu[k]`` in maggies.
+        spectrum : ndarray of shape ``(n_wave,)`` or ``(n_rows, n_wave)``
+            ``sum_k weights[..., k] * f_nu[k]`` in maggies; ``weights`` may
+            be ``(n_sel,)`` or ``(n_rows, n_sel)``.
         """
         theta_jax = jnp.asarray(theta, dtype=_float_dtype())
         params, pixel_params = _unpack_scene_params(
@@ -1445,7 +1446,7 @@ class JaxSceneModel(ProspectorParams):
                         + log_norms[idx][:, None])
             spec = np.asarray(jnp.exp(jnp.clip(log_spec, -87.0, 87.0)),
                               dtype=float)
-            spectrum = spectrum + weights[start:start + chunk_size] @ spec
+            spectrum = spectrum + weights[..., start:start + chunk_size] @ spec
         wave = np.asarray(sps.wavelengths, dtype=float) * (1.0 + float(zred))
         return wave, np.asarray(spectrum)
 
@@ -1496,24 +1497,20 @@ class JaxSceneModel(ProspectorParams):
 
     def aperture_sed(self, theta, observations, sps, pixel, radius,
                      oversample=16):
-        """Model and observed SED in a circular aperture centred on a pixel.
+        """Observed and PSF-convolved model SED in a circular aperture.
 
-        The same physical aperture (radius in the angular units of the pixel
-        scales, normally arcsec) is laid on the model grid and on every
-        observation grid, with fractional pixel coverage:
+        The aperture (radius in the angular units of the pixel scales,
+        normally arcsec) is centred on a model pixel and laid on every
+        observation grid with fractional pixel coverage. Observed images and
+        the PSF-convolved, resampled model images are summed over the same
+        *unmasked* aperture pixels, so they compare directly: no PSF
+        correction is applied to the data.
 
-        - ``spectrum`` / ``phot``: intrinsic model emission inside the
-          aperture (no PSF), i.e. the aperture's "true" SED.
-        - ``phot_model``: the PSF-convolved, resampled model images summed in
-          the aperture, i.e. what each instrument sees.
-        - ``phot_obs`` / ``phot_unc``: observed images summed over *unmasked*
-          aperture pixels, with ``phot_model_matched`` the model summed over
-          the same pixels. ``(phot_obs - phot_model_matched) / phot_unc`` is
-          the aperture residual.
-        - ``phot_obs_corrected`` / ``unc_corrected``: the observed aperture
-          flux times the model's own PSF-and-mask correction
-          ``phot / phot_model_matched``. These are on the same footing as
-          ``spectrum`` and ``phot``, so they can be plotted over them.
+        Each band has its own PSF, so there is one model spectrum per band:
+        the sum of model-pixel spectra weighted by that band's aperture mapped
+        back onto the model grid (the adjoint of PSF convolution + resampling).
+        Projecting ``band_spectra[b]`` through filter ``b`` gives
+        ``phot_model[b]``.
 
         The uncertainty is a quadrature sum, which ignores pixel-to-pixel
         noise correlations (e.g. from drizzling), so it is a lower bound for
@@ -1534,10 +1531,14 @@ class JaxSceneModel(ProspectorParams):
         Returns
         -------
         sed : dict
-            The keys listed above (per-band arrays, in maggies), plus
-            ``wavelength``, ``filter_names``, ``filter_wavelength``,
-            ``masked_fraction`` (fraction of each band's aperture weight
-            that is masked), ``pixel``, ``radius``.
+            Per band, in maggies: ``phot_obs``, ``phot_unc``, ``phot_model``
+            (PSF-convolved model over the same pixels) and ``phot_intrinsic``
+            (model inside the aperture without PSF, for reference).
+            ``wavelength`` (observed frame, AA), ``band_spectra``
+            ``(n_band, n_wave)``, ``spectrum_intrinsic`` ``(n_wave,)``,
+            ``masked_fraction`` (fraction of each band's aperture weight that
+            is masked), ``filter_names``, ``filter_wavelength``, ``pixel``,
+            ``radius``.
 
         Notes
         -----
@@ -1553,41 +1554,54 @@ class JaxSceneModel(ProspectorParams):
             return _aperture_weights(shape, scale, grid_center, position,
                                      radius, oversample, label)
 
-        w_model = aperture(grid.shape, grid.pixel_scale, center, "model grid")
+        w_intrinsic = aperture(grid.shape, grid.pixel_scale, center,
+                               "model grid")
         grid_images, _ = self.predict_model_grid(theta, observations, sps)
         predictions, _ = self.predict(theta, observations, sps)
 
-        keys = ("phot", "phot_model", "phot_model_matched", "phot_obs",
-                "phot_unc", "masked_fraction")
+        keys = ("phot_obs", "phot_unc", "phot_model", "phot_intrinsic",
+                "masked_fraction")
         out = {k: [] for k in keys}
-        for obs, grid_img, pred in zip(observations, grid_images, predictions):
+        model_weights = []
+        zero_image = jnp.zeros(grid.shape, dtype=_float_dtype())
+        for obs, obs_data, grid_img, pred in zip(
+                observations, self._obs_data_cache, grid_images, predictions):
             offset = getattr(obs, "spatial_offset", (0.0, 0.0))
             w = aperture(obs.flux.shape, obs.pixel_scale,
                          (center[0] + offset[0], center[1] + offset[1]),
                          f"{obs.filter_name} image")
             good = np.asarray(obs.mask, dtype=bool)
             w_good = np.where(good, w, 0.0)
-            pred = np.asarray(pred, dtype=float)
-            out["phot"].append(float(np.sum(w_model * np.asarray(grid_img))))
-            out["phot_model"].append(float(np.sum(w * pred)))
-            out["phot_model_matched"].append(float(np.sum(w_good * pred)))
+            # Aperture pulled back to the model grid: sum(w_good * P(img))
+            # == sum(P^T(w_good) * img) for the band's linear projection P.
+            _, pullback = jax.vjp(lambda img: _project_image(img, obs_data),
+                                  zero_image)
+            w_model, = pullback(jnp.asarray(w_good, dtype=_float_dtype()))
+            model_weights.append(np.asarray(w_model, dtype=float))
+
             out["phot_obs"].append(
                 float(np.sum(w_good * np.where(good, obs.flux, 0.0))))
             out["phot_unc"].append(float(np.sqrt(np.sum(
                 w_good**2 * np.where(good, obs.uncertainty, 0.0)**2))))
+            out["phot_model"].append(
+                float(np.sum(w_good * np.asarray(pred, dtype=float))))
+            out["phot_intrinsic"].append(
+                float(np.sum(w_intrinsic * np.asarray(grid_img))))
             out["masked_fraction"].append(1.0 - w_good.sum() / w.sum())
         out = {k: np.array(v) for k, v in out.items()}
 
-        with np.errstate(divide="ignore", invalid="ignore"):
-            correction = np.where(out["phot_model_matched"] != 0,
-                                  out["phot"] / out["phot_model_matched"],
-                                  np.nan)
-        out["phot_obs_corrected"] = out["phot_obs"] * correction
-        out["unc_corrected"] = out["phot_unc"] * np.abs(correction)
-
-        inside = np.flatnonzero(w_model.ravel() > 0)
-        out["wavelength"], out["spectrum"] = self._weighted_spectrum(
-            theta, sps, inside, w_model.ravel()[inside])
+        # Rows: one per band, then the intrinsic aperture. Skip pixels whose
+        # weight is only FFT round-off to avoid evaluating the whole grid.
+        weights = np.stack([mw.ravel() for mw in model_weights]
+                           + [w_intrinsic.ravel()])
+        scale = np.abs(weights).max(axis=1, keepdims=True)
+        inside = np.flatnonzero(np.any(np.abs(weights) > 1e-7 * scale,
+                                       axis=0))
+        wave, spectra = self._weighted_spectrum(theta, sps, inside,
+                                                weights[:, inside])
+        out["wavelength"] = wave
+        out["band_spectra"] = spectra[:-1]
+        out["spectrum_intrinsic"] = spectra[-1]
         out["filter_names"] = [obs.filter_name for obs in observations]
         out["filter_wavelength"] = np.array(
             [obs._filter.wave_effective for obs in observations])
