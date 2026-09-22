@@ -40,6 +40,65 @@ def overlap_matrix_1d(n_in, n_out, input_scale=1.0, output_scale=None,
     return np.maximum(hi - lo, 0.0) / float(input_scale)
 
 
+
+def pixel_center(index, n, pixel_scale, center=0.0):
+    """Physical coordinate of the centre of pixel ``index`` on a centred grid."""
+    edges = centered_edges(n, pixel_scale, center)
+    return 0.5 * (edges[index] + edges[index + 1])
+
+
+def circular_aperture_weights(shape, pixel_scale, grid_center, position,
+                              radius, oversample=16):
+    """Fraction of each pixel's area inside a circular aperture.
+
+    Parameters
+    ----------
+    shape : (int, int)
+        ``(n_y, n_x)`` of the grid.
+    pixel_scale : float
+        Pixel size, in the same angular units as ``position`` and ``radius``.
+    grid_center : (float, float)
+        Physical ``(y, x)`` midpoint of the grid.
+    position : (float, float)
+        Physical ``(y, x)`` centre of the aperture.
+    radius : float
+        Aperture radius.
+    oversample : int, optional
+        Sub-pixel samples per axis used to estimate partial coverage.
+
+    Returns
+    -------
+    weights : ndarray of shape ``shape``
+        Values in ``[0, 1]``; the aperture sum of an integrated-flux image is
+        ``(weights * image).sum()``.
+    """
+    radius = float(radius)
+    oversample = int(oversample)
+    if not np.isfinite(radius) or radius <= 0:
+        raise ValueError("radius must be finite and positive")
+    if oversample < 1:
+        raise ValueError("oversample must be a positive integer")
+    weights = np.zeros(tuple(shape), dtype=float)
+    sub = (np.arange(oversample) + 0.5) / oversample
+    ranges = []
+    samples = []
+    for n, c, p in zip(shape, grid_center, position):
+        edges = centered_edges(n, pixel_scale, c)
+        # Only pixels overlapping the aperture's bounding box.
+        lo = max(int(np.searchsorted(edges, p - radius, side="right")) - 1, 0)
+        hi = min(int(np.searchsorted(edges, p + radius, side="left")), n)
+        if hi <= lo:
+            return weights
+        ranges.append(slice(lo, hi))
+        samples.append((edges[lo:hi, None] + sub[None, :] * pixel_scale
+                        ).ravel() - p)
+    dy, dx = samples
+    inside = (dy[:, None] ** 2 + dx[None, :] ** 2) <= radius ** 2
+    ny, nx = ranges[0].stop - ranges[0].start, ranges[1].stop - ranges[1].start
+    weights[ranges[0], ranges[1]] = inside.reshape(
+        ny, oversample, nx, oversample).mean(axis=(1, 3))
+    return weights
+
 def covering_size(n_in, input_scale, output_scale, odd=False):
     """Smallest output size whose centred footprint covers the input."""
     if (int(n_in) < 1 or not np.isfinite(input_scale)

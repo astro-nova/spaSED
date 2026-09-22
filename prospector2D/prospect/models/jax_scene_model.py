@@ -13,6 +13,7 @@ from .jax_priors import build_parameter_log_prior
 from .spatial_priors import (gmrf_dct_eigenvalues,
                              gmrf_whiten_inverse, gmrf_whiten_forward)
 from .image_geometry import (overlap_matrix_1d as _physical_overlap_matrix_1d,
+                             circular_aperture_weights, pixel_center,
                              covering_size, resample_flux, resample_psf)
 from ..utils.jax_dtype import float_dtype as _float_dtype
 
@@ -295,6 +296,70 @@ def _filter_project_all(log_spec_normed, combined_filter_matrix):
                       precision=jax.lax.Precision.HIGHEST)
 
 
+def _unpack_scene_params(theta, shared_param_names, spatial_param_names,
+                         theta_index, config_dict):
+    """Split theta into a full parameter dict and the per-pixel SPS inputs.
+
+    Returns
+    -------
+    params : dict
+        Every configured parameter (free from ``theta``, fixed from its
+        ``init``), as 1D arrays.
+    pixel_params : dict
+        Shared parameters as scalars (or their vector) and spatial
+        parameters as flat ``(n_pix * N,)`` arrays, ready for
+        ``sps.build_theta_batch``.
+    """
+    params = {}
+    for k, inds in theta_index.items():
+        params[k] = theta[inds]
+
+    # Propagate fixed (non-free) parameters
+    for k, info in config_dict.items():
+        if k not in theta_index:
+            params[k] = jnp.atleast_1d(jnp.array(info["init"],
+                                                   dtype=_float_dtype()))
+
+    pixel_params = {}
+    for name in shared_param_names:
+        val = params[name]
+        pixel_params[name] = val[0] if val.size == 1 else val
+    for name in spatial_param_names:
+        pixel_params[name] = params[name]
+    return params, pixel_params
+
+
+def _scene_zred(params):
+    """Scalar redshift from a parameter dict (0 when absent)."""
+    zred_val = params.get("zred", jnp.array([0.0], dtype=_float_dtype()))
+    return jnp.where(zred_val.size > 0, zred_val[0], 0.0)
+
+
+def _log_flux_normalization(params, zred, lumdist=None):
+    """Per-pixel ln normalization from speculator units to observed maggies.
+
+    Converts rest-frame maggies-at-10pc per Msun to observed-frame maggies:
+    ``maggies_obs = spec * mass * (1+z) / (d_L/10pc)^2``. The ``(1+z)`` is
+    the L_nu -> F_nu redshift factor.
+
+    Returns
+    -------
+    log_norms : jnp.ndarray of shape ``(n_pix,)``
+    """
+    if lumdist is None:
+        lumdist = _luminosity_distance_mpc(zred)
+    # Floor at 1e-5 Mpc (= 10 pc) to avoid div by zero at z=0.
+    lumdist = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
+
+    # Prefer logmass (log10 Msun) to avoid exp->log round-trip.
+    if "logmass" in params:
+        log_mass = params["logmass"] * jnp.log(10.0)   # log10 -> ln
+    else:
+        log_mass = jnp.log(params["mass"])
+
+    return log_mass + jnp.log1p(zred) - 2.0 * jnp.log(lumdist * 1e5)
+
+
 def _compute_filter_fluxes(theta, sps, shared_param_names,
                            spatial_param_names, theta_index,
                            config_dict, combined_filter_matrix):
@@ -318,24 +383,9 @@ def _compute_filter_fluxes(theta, sps, shared_param_names,
     all_phot : jnp.ndarray of shape ``(n_pix, n_filters)``
         Photometric flux for every pixel in every filter, in maggies.
     """
-    # Unpack theta into parameter dict
-    params = {}
-    for k, inds in theta_index.items():
-        params[k] = theta[inds]
-
-    # Propagate fixed (non-free) parameters
-    for k, info in config_dict.items():
-        if k not in theta_index:
-            params[k] = jnp.atleast_1d(jnp.array(info["init"],
-                                                   dtype=_float_dtype()))
-
-    # Build per-pixel parameter dict for speculator
-    pixel_params = {}
-    for name in shared_param_names:
-        val = params[name]
-        pixel_params[name] = val[0] if val.size == 1 else val
-    for name in spatial_param_names:
-        pixel_params[name] = params[name]
+    params, pixel_params = _unpack_scene_params(
+        theta, shared_param_names, spatial_param_names,
+        theta_index, config_dict)
 
     # Pure call: build_theta_batch reads only its argument, so no traced
     # values leak into sps.params during jit tracing.
@@ -347,34 +397,13 @@ def _compute_filter_fluxes(theta, sps, shared_param_names,
                    if isinstance(projection, PreparedFilterProjection) else None)
     log_spec_batch = (spectrum_fn or sps.log_spectrum_batch)(theta_batch)
 
-    # Per-pixel normalization to convert rest-frame maggies-at-10pc per Msun
-    # to observed-frame maggies:
-    #   maggies_obs = spec * mass * (1+z) / (d_L/10pc)^2
-    # The (1+z) is the L_nu -> F_nu redshift factor.
-    zred_val = params.get("zred", jnp.array([0.0], dtype=_float_dtype()))
-    zred = jnp.where(zred_val.size > 0, zred_val[0], 0.0)
-
+    zred = _scene_zred(params)
     if isinstance(projection, PreparedFilterProjection):
         combined_filter_matrix = projection.weights_at(zred)
         lumdist = projection.luminosity_distance
     else:
         lumdist = None
-    if lumdist is None:
-        lumdist = _luminosity_distance_mpc(zred)
-    # Floor at 1e-5 Mpc (= 10 pc) to avoid div by zero at z=0.
-    lumdist = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
-
-    # Prefer logmass (log10 Msun) to avoid exp->log round-trip.
-    _LN10 = jnp.log(10.0)
-    if "logmass" in params:
-        log_mass = params["logmass"] * _LN10   # log10 -> ln
-    else:
-        mass = params["mass"]
-        log_mass = jnp.log(mass)
-
-    log_norms = (log_mass
-                 + jnp.log1p(zred)
-                 - 2.0 * jnp.log(lumdist * 1e5))
+    log_norms = _log_flux_normalization(params, zred, lumdist)
     log_spec_normed = log_spec_batch + log_norms[:, None]
 
     # Batched filter projection: one matmul for all filters.
@@ -514,6 +543,21 @@ def _build_pixel_block_indices(spatial_names, spatial_npp, theta_index, n_pix):
     indices = (np.stack(cols, axis=1) if cols else
                np.empty((n_pix, 0), dtype=np.int32))
     return indices, layout
+
+
+def _aperture_weights(shape, scale, grid_center, position, radius,
+                      oversample, label):
+    """Circular-aperture pixel weights, warning if the grid truncates it."""
+    half = (0.5 * shape[0] * scale, 0.5 * shape[1] * scale)
+    if any(abs(p - c) + radius > h + 1e-9 * scale
+           for p, c, h in zip(position, grid_center, half)):
+        warnings.warn(f"Aperture extends beyond the {label} footprint; it is "
+                      "truncated there.", UserWarning, stacklevel=4)
+    w = circular_aperture_weights(shape, scale, grid_center, position,
+                                  radius, oversample)
+    if not np.any(w):
+        raise ValueError(f"Aperture covers no {label} pixels")
+    return w
 
 
 class JaxSceneModel(ProspectorParams):
@@ -1346,3 +1390,346 @@ class JaxSceneModel(ProspectorParams):
         else:
             return vals.reshape(self.pixel_grid.n_y, self.pixel_grid.n_x,
                                 n_per_pixel)
+
+    # ------------------------------------------------------------------
+    # SED extraction
+    # ------------------------------------------------------------------
+
+    def _check_pixel(self, pixel):
+        iy, ix = (int(i) for i in pixel)
+        if not (0 <= iy < self.pixel_grid.n_y and 0 <= ix < self.pixel_grid.n_x):
+            raise IndexError(f"pixel {pixel} outside the "
+                             f"{self.pixel_grid.shape} model grid")
+        return iy, ix
+
+    def _pixel_position(self, iy, ix):
+        """Physical ``(y, x)`` centre of model pixel ``(iy, ix)``."""
+        grid = self.pixel_grid
+        center = getattr(grid, "center", (0.0, 0.0))
+        return (pixel_center(iy, grid.n_y, grid.pixel_scale, center[0]),
+                pixel_center(ix, grid.n_x, grid.pixel_scale, center[1]))
+
+    def _weighted_spectrum(self, theta, sps, flat_indices, weights,
+                           chunk_size=1024):
+        """Weighted sum of observed-frame model-pixel spectra.
+
+        Uses the full SPS wavelength grid (the fit itself may evaluate only
+        the in-filter subset) and the same unpacking and flux normalization
+        as the forward model.
+
+        Returns
+        -------
+        wave : ndarray of shape ``(n_wave,)``
+            Observed-frame wavelength in Angstroms.
+        spectrum : ndarray of shape ``(n_wave,)``
+            ``sum_k weights[k] * f_nu[k]`` in maggies.
+        """
+        theta_jax = jnp.asarray(theta, dtype=_float_dtype())
+        params, pixel_params = _unpack_scene_params(
+            theta_jax, self._shared_param_names, self._spatial_param_names,
+            self.theta_index, self.config_dict)
+        theta_batch = sps.build_theta_batch(pixel_params)
+        if theta_batch.shape[0] == 1:
+            theta_batch = jnp.broadcast_to(
+                theta_batch, (self._n_pix, theta_batch.shape[1]))
+        zred = _scene_zred(params)
+        log_norms = jnp.broadcast_to(
+            _log_flux_normalization(params, zred), (self._n_pix,))
+
+        flat_indices = np.asarray(flat_indices, dtype=int)
+        weights = np.asarray(weights, dtype=float)
+        spectrum = 0.0
+        for start in range(0, flat_indices.size, chunk_size):
+            idx = flat_indices[start:start + chunk_size]
+            log_spec = (sps.log_spectrum_batch(theta_batch[idx])
+                        + log_norms[idx][:, None])
+            spec = np.asarray(jnp.exp(jnp.clip(log_spec, -87.0, 87.0)),
+                              dtype=float)
+            spectrum = spectrum + weights[start:start + chunk_size] @ spec
+        wave = np.asarray(sps.wavelengths, dtype=float) * (1.0 + float(zred))
+        return wave, np.asarray(spectrum)
+
+    def pixel_sed(self, theta, observations, sps, pixel):
+        """Intrinsic ("perfect") SED of a single model pixel.
+
+        This is the pixel's own emission before PSF convolution and
+        resampling, i.e. what the model says is physically there. It is not
+        directly comparable to observed pixel values; use
+        :meth:`aperture_sed` for a data comparison.
+
+        Parameters
+        ----------
+        theta : ndarray of shape ``(ndim,)``
+            Parameter vector (e.g. the MAP, or one posterior sample).
+        observations : list of ImageObservation
+            Defines the filters for the synthetic photometry.
+        sps : JaxSpeculatorBasis
+        pixel : (int, int)
+            Model-grid ``(iy, ix)``, same indexing as :meth:`get_pixel_map`.
+
+        Returns
+        -------
+        sed : dict
+            ``wavelength`` (observed frame, AA), ``spectrum`` (f_nu,
+            maggies), ``filter_names``, ``filter_wavelength`` (effective,
+            AA), ``phot`` (maggies; filter projection of ``spectrum``,
+            identical to :meth:`predict_model_grid` at this pixel), ``pixel``.
+
+        Notes
+        -----
+        Updates the model's parameter state to ``theta`` (as :meth:`predict`
+        does).
+        """
+        iy, ix = self._check_pixel(pixel)
+        grid_images, _ = self.predict_model_grid(theta, observations, sps)
+        wave, spectrum = self._weighted_spectrum(
+            theta, sps, [iy * self.pixel_grid.n_x + ix], [1.0])
+        return {
+            "wavelength": wave,
+            "spectrum": spectrum,
+            "filter_names": [obs.filter_name for obs in observations],
+            "filter_wavelength": np.array(
+                [obs._filter.wave_effective for obs in observations]),
+            "phot": np.array([float(img[iy, ix]) for img in grid_images]),
+            "pixel": (iy, ix),
+        }
+
+    def aperture_sed(self, theta, observations, sps, pixel, radius,
+                     oversample=16):
+        """Model and observed SED in a circular aperture centred on a pixel.
+
+        The same physical aperture (radius in the angular units of the pixel
+        scales, normally arcsec) is laid on the model grid and on every
+        observation grid, with fractional pixel coverage:
+
+        - ``spectrum`` / ``phot``: intrinsic model emission inside the
+          aperture (no PSF), i.e. the aperture's "true" SED.
+        - ``phot_model``: the PSF-convolved, resampled model images summed in
+          the aperture, i.e. what each instrument sees.
+        - ``phot_obs`` / ``phot_unc``: observed images summed over *unmasked*
+          aperture pixels, with ``phot_model_matched`` the model summed over
+          the same pixels. ``(phot_obs - phot_model_matched) / phot_unc`` is
+          the aperture residual.
+        - ``phot_obs_corrected`` / ``unc_corrected``: the observed aperture
+          flux times the model's own PSF-and-mask correction
+          ``phot / phot_model_matched``. These are on the same footing as
+          ``spectrum`` and ``phot``, so they can be plotted over them.
+
+        The uncertainty is a quadrature sum, which ignores pixel-to-pixel
+        noise correlations (e.g. from drizzling), so it is a lower bound for
+        correlated-noise images.
+
+        Parameters
+        ----------
+        theta : ndarray of shape ``(ndim,)``
+        observations : list of ImageObservation
+        sps : JaxSpeculatorBasis
+        pixel : (int, int)
+            Model-grid ``(iy, ix)`` of the aperture centre.
+        radius : float
+            Aperture radius, same units as the pixel scales (arcsec).
+        oversample : int, optional
+            Sub-pixel samples per axis for partial pixel coverage.
+
+        Returns
+        -------
+        sed : dict
+            The keys listed above (per-band arrays, in maggies), plus
+            ``wavelength``, ``filter_names``, ``filter_wavelength``,
+            ``masked_fraction`` (fraction of each band's aperture weight
+            that is masked), ``pixel``, ``radius``.
+
+        Notes
+        -----
+        Updates the model's parameter state to ``theta`` (as :meth:`predict`
+        does).
+        """
+        iy, ix = self._check_pixel(pixel)
+        grid = self.pixel_grid
+        center = getattr(grid, "center", (0.0, 0.0))
+        position = self._pixel_position(iy, ix)
+
+        def aperture(shape, scale, grid_center, label):
+            return _aperture_weights(shape, scale, grid_center, position,
+                                     radius, oversample, label)
+
+        w_model = aperture(grid.shape, grid.pixel_scale, center, "model grid")
+        grid_images, _ = self.predict_model_grid(theta, observations, sps)
+        predictions, _ = self.predict(theta, observations, sps)
+
+        keys = ("phot", "phot_model", "phot_model_matched", "phot_obs",
+                "phot_unc", "masked_fraction")
+        out = {k: [] for k in keys}
+        for obs, grid_img, pred in zip(observations, grid_images, predictions):
+            offset = getattr(obs, "spatial_offset", (0.0, 0.0))
+            w = aperture(obs.flux.shape, obs.pixel_scale,
+                         (center[0] + offset[0], center[1] + offset[1]),
+                         f"{obs.filter_name} image")
+            good = np.asarray(obs.mask, dtype=bool)
+            w_good = np.where(good, w, 0.0)
+            pred = np.asarray(pred, dtype=float)
+            out["phot"].append(float(np.sum(w_model * np.asarray(grid_img))))
+            out["phot_model"].append(float(np.sum(w * pred)))
+            out["phot_model_matched"].append(float(np.sum(w_good * pred)))
+            out["phot_obs"].append(
+                float(np.sum(w_good * np.where(good, obs.flux, 0.0))))
+            out["phot_unc"].append(float(np.sqrt(np.sum(
+                w_good**2 * np.where(good, obs.uncertainty, 0.0)**2))))
+            out["masked_fraction"].append(1.0 - w_good.sum() / w.sum())
+        out = {k: np.array(v) for k, v in out.items()}
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            correction = np.where(out["phot_model_matched"] != 0,
+                                  out["phot"] / out["phot_model_matched"],
+                                  np.nan)
+        out["phot_obs_corrected"] = out["phot_obs"] * correction
+        out["unc_corrected"] = out["phot_unc"] * np.abs(correction)
+
+        inside = np.flatnonzero(w_model.ravel() > 0)
+        out["wavelength"], out["spectrum"] = self._weighted_spectrum(
+            theta, sps, inside, w_model.ravel()[inside])
+        out["filter_names"] = [obs.filter_name for obs in observations]
+        out["filter_wavelength"] = np.array(
+            [obs._filter.wave_effective for obs in observations])
+        out["pixel"] = (iy, ix)
+        out["radius"] = float(radius)
+        return out
+
+    def component_sed(self, theta, components, pixel, radius=None, sps=None,
+                      oversample=16, nebular=True, max_pixels=100):
+        """Physical-component SED of a pixel or aperture, recomputed with FSPS.
+
+        The emulator predicts only total spectra, so components come from
+        ``components`` (a :class:`~prospect.sources.fsps_components.ProspectorAlphaComponents`)
+        evaluated at each pixel's parameters, then normalized exactly like
+        the forward model and summed with the aperture weights. Spectra are
+        intrinsic (no PSF), like :meth:`pixel_sed`.
+
+        Parameters
+        ----------
+        theta : ndarray of shape ``(ndim,)``
+        components : ProspectorAlphaComponents
+        pixel : (int, int)
+            Model-grid ``(iy, ix)``.
+        radius : float, optional
+            Aperture radius (arcsec). ``None`` decomposes the single pixel.
+        sps : JaxSpeculatorBasis, optional
+            If given, the emulator total over the same pixels is returned
+            too, with an FSPS-vs-emulator check (see Returns). Recommended:
+            the check verifies the FSPS setup matches the emulator training.
+        oversample : int, optional
+            Sub-pixel samples per axis for aperture coverage.
+        nebular : bool, optional
+            Also compute the nebular contribution (one extra FSPS call per
+            pixel).
+        max_pixels : int, optional
+            Refuse larger apertures (each pixel costs ``~6 + nbins`` FSPS
+            calls, 0.1-1 s each).
+
+        Returns
+        -------
+        sed : dict
+            ``wavelength`` (observed frame, AA) and, in maggies:
+            ``total``, ``agn``, ``dust_emission``, ``attenuated``,
+            ``intrinsic``, ``dust_absorbed``, ``nebular`` (if requested),
+            ``age_bins`` ``(nbins, n_wave)``; plus ``agebins`` (log10 yr),
+            ``sfh_mass`` (Msun formed per bin, summed over the aperture),
+            ``pixel``, ``radius``, ``n_pixels``. With ``sps``:
+            ``emulator_wavelength``, ``emulator_spectrum``,
+            ``emulator_log_ratio`` (ln FSPS/emulator on the emulator grid)
+            and ``emulator_mismatch`` (median absolute log ratio in the
+            emulator's UV, optical and IR ranges).
+
+        Notes
+        -----
+        Updates the model's parameter state to ``theta``.
+        """
+        iy, ix = self._check_pixel(pixel)
+        grid = self.pixel_grid
+        if radius is None:
+            flat = np.array([iy * grid.n_x + ix])
+            weights = np.array([1.0])
+        else:
+            w = _aperture_weights(grid.shape, grid.pixel_scale,
+                                  getattr(grid, "center", (0.0, 0.0)),
+                                  self._pixel_position(iy, ix), radius,
+                                  oversample, "model grid").ravel()
+            flat = np.flatnonzero(w > 0)
+            weights = w[flat]
+        if flat.size > max_pixels:
+            raise ValueError(
+                f"Aperture covers {flat.size} model pixels (> max_pixels="
+                f"{max_pixels}); each needs several FSPS calls. Use a smaller "
+                "radius or raise max_pixels.")
+
+        theta = np.asarray(theta, dtype=float)
+        self.set_parameters(theta)
+        params, _ = _unpack_scene_params(
+            theta, self._shared_param_names, self._spatial_param_names,
+            self.theta_index, self.config_dict)
+        params = {k: np.atleast_1d(np.asarray(v, dtype=float))
+                  for k, v in params.items()}
+        zred = float(_scene_zred(params))
+        log_norms = np.broadcast_to(
+            np.asarray(_log_flux_normalization(params, zred), dtype=float),
+            (self._n_pix,))
+        if "logmass" in params:
+            masses = np.broadcast_to(10 ** params["logmass"], (self._n_pix,))
+        else:
+            masses = np.broadcast_to(params["mass"], (self._n_pix,))
+
+        def params_at(k):
+            p = {}
+            for name in self._shared_param_names:
+                val = params[name]
+                p[name] = val[0] if val.size == 1 else val
+            for name in self._spatial_param_names:
+                npp = self._spatial_n_per_pixel[name]
+                p[name] = params[name].reshape(self._n_pix, npp)[k]
+            return p
+
+        spectra = ["total", "agn", "dust_emission", "attenuated", "intrinsic",
+                   "dust_absorbed", "age_bins"] + (["nebular"] if nebular else [])
+        out = {key: 0.0 for key in spectra}
+        sfh_mass = 0.0
+        for k, wk in zip(flat, weights):
+            comps = components.components(params_at(k), zred, nebular=nebular)
+            scale = wk * np.exp(log_norms[k])
+            for key in spectra:
+                out[key] = out[key] + scale * comps[key]
+            sfh_mass = sfh_mass + wk * masses[k] * comps["mass"]
+            out["agebins"] = comps["agebins"]
+
+        out["wavelength"] = np.asarray(components.wavelengths) * (1.0 + zred)
+        out["sfh_mass"] = sfh_mass
+        out["pixel"] = (iy, ix)
+        out["radius"] = None if radius is None else float(radius)
+        out["n_pixels"] = int(flat.size)
+
+        if sps is not None:
+            emu_wave, emu_spec = self._weighted_spectrum(theta, sps, flat,
+                                                         weights)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                fsps_on_emu = np.interp(emu_wave, out["wavelength"],
+                                        out["total"])
+                log_ratio = np.log(fsps_on_emu / emu_spec)
+            rest = emu_wave / (1.0 + zred)
+            mismatch = {}
+            for name, lo, hi in (("uv", 0.0, 4000.0),
+                                 ("optical", 4000.0, 11000.0),
+                                 ("ir", 11000.0, np.inf)):
+                sel = (rest >= lo) & (rest < hi) & np.isfinite(log_ratio)
+                mismatch[name] = (float(np.median(np.abs(log_ratio[sel])))
+                                  if np.any(sel) else np.nan)
+            if any(v > 0.05 for v in mismatch.values()):
+                warnings.warn(
+                    "FSPS components differ from the emulator total by more "
+                    f"than 5% (median |ln ratio| {mismatch}). The FSPS setup "
+                    "may not match the emulator training: check the fixed "
+                    "dust-emission parameters (IR), gas_logu (lines) and "
+                    "units (a constant offset).", UserWarning, stacklevel=2)
+            out["emulator_wavelength"] = emu_wave
+            out["emulator_spectrum"] = emu_spec
+            out["emulator_log_ratio"] = log_ratio
+            out["emulator_mismatch"] = mismatch
+        return out
