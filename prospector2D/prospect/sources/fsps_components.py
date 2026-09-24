@@ -25,7 +25,8 @@ import numpy as np
 from .constants import to_cgs_at_10pc, jansky_cgs
 from ..models.transforms import logsfr_ratios_to_masses
 
-__all__ = ["ProspectorAlphaComponents", "continuity_agebins"]
+__all__ = ["ProspectorAlphaComponents", "continuity_agebins",
+           "split_age_ranges"]
 
 # Lsun/Hz -> maggies at 10 pc, the emulator's normalization.
 _LSUN_HZ_TO_MAGGIES_10PC = to_cgs_at_10pc / (3631.0 * jansky_cgs)
@@ -54,6 +55,65 @@ def continuity_agebins(zred, nbins=7):
     return np.array([agelims[:-1], agelims[1:]]).T
 
 
+def split_age_ranges(agebins, mass, age_ranges, min_width=1e6):
+    """Divide a binned SFH among lookback-time ranges.
+
+    The SFR is constant within each SFH bin, so a bin cut at an arbitrary age
+    shares its mass in proportion to linear time. Every range becomes a
+    tabular SFH on a common refined grid, zero outside the range.
+
+    Parameters
+    ----------
+    agebins : ndarray of shape ``(nbins, 2)``
+        SFH bin edges in log10(yr), youngest first and contiguous.
+    mass : ndarray of shape ``(nbins,)``
+        Mass formed in each bin.
+    age_ranges : sequence of ``(lo, hi)``
+        Lookback-time ranges in yr. They are clipped to the SFH (so
+        ``(1e8, 14e9)`` ends at the age of the universe) and may leave gaps or
+        overlap.
+    min_width : float, optional
+        Range edges within this many yr of an SFH edge snap onto it; FSPS
+        rejects shorter bins.
+
+    Returns
+    -------
+    fine_agebins : ndarray of shape ``(n_fine, 2)``
+        Refined bin edges in log10(yr).
+    range_masses : ndarray of shape ``(n_ranges, n_fine)``
+        Mass formed in each refined bin, per range.
+    ranges : ndarray of shape ``(n_ranges, 2)``
+        The clipped and snapped ranges in yr.
+    """
+    edges = 10 ** np.asarray(agebins, dtype=float)
+    parent = np.append(edges[:, 0], edges[-1, 1])
+    ranges = np.array(age_ranges, dtype=float)
+    if (ranges.ndim != 2 or ranges.shape[1] != 2 or len(ranges) == 0
+            or not np.all(np.isfinite(ranges)) or np.any(ranges < 0)
+            or np.any(ranges[:, 1] <= ranges[:, 0])):
+        raise ValueError("age_ranges must be (lo, hi) lookback times in yr "
+                         "with 0 <= lo < hi")
+    ranges = np.clip(ranges, parent[0], parent[-1])
+    if np.any(ranges[:, 1] <= ranges[:, 0]):
+        raise ValueError(f"an age range lies outside the SFH, which spans "
+                         f"{parent[0]:.3g}-{parent[-1]:.4g} yr")
+    nearest = parent[np.argmin(np.abs(parent[None, None, :]
+                                      - ranges[..., None]), axis=-1)]
+    ranges = np.where(np.abs(nearest - ranges) < min_width, nearest, ranges)
+    fine = np.unique(np.concatenate([parent, ranges.ravel()]))
+    if np.min(np.diff(fine)) < min_width:
+        raise ValueError("age range edges must be at least 1 Myr apart from "
+                         "each other and from the SFH bin edges")
+    lo, hi = fine[:-1], fine[1:]
+    j = np.searchsorted(parent, lo, side="right") - 1
+    fine_mass = (np.asarray(mass, dtype=float)[j] * (hi - lo)
+                 / (parent[j + 1] - parent[j]))
+    inside = ((lo[None, :] >= ranges[:, :1] * (1 - 1e-12))
+              & (hi[None, :] <= ranges[:, 1:] * (1 + 1e-12)))
+    fine_agebins = np.log10(np.column_stack([lo, hi]))
+    return fine_agebins, np.where(inside, fine_mass[None, :], 0.0), ranges
+
+
 class ProspectorAlphaComponents:
     """FSPS component spectra for Prospector-alpha emulator parameters.
 
@@ -73,8 +133,10 @@ class ProspectorAlphaComponents:
 
     Notes
     -----
-    Each :meth:`components` call runs FSPS ``5 + nbins`` times (about
-    0.1-1 s each), so aperture decompositions scale with the pixel count.
+    Each :meth:`components` call runs FSPS ``4 + n_age`` times, plus one for
+    the nebular part (about 0.1-1 s each), where ``n_age`` is ``nbins`` or the
+    number of requested age ranges; aperture decompositions scale with the
+    pixel count.
     """
 
     def __init__(self, nbins=7, duste_umin=1.0, duste_qpah=4.0,
@@ -163,7 +225,7 @@ class ProspectorAlphaComponents:
         # FastStepBasis normalizes per Msun formed; restore this mass.
         return spec * mass.sum() * _LSUN_HZ_TO_MAGGIES_10PC
 
-    def components(self, params, zred, nebular=True):
+    def components(self, params, zred, nebular=True, age_ranges=None):
         """Decompose one pixel's spectrum into physical components.
 
         All spectra are rest frame, in maggies at 10 pc per Msun formed (the
@@ -171,7 +233,7 @@ class ProspectorAlphaComponents:
 
         - ``total = attenuated + dust_emission + agn``
         - ``intrinsic - attenuated = dust_absorbed``
-        - ``sum(age_bins) = attenuated``
+        - ``sum(age_bins) = attenuated`` when the age ranges tile the SFH
 
         Parameters
         ----------
@@ -180,6 +242,10 @@ class ProspectorAlphaComponents:
         zred : float
         nebular : bool, optional
             Also compute the nebular (line + continuum) contribution.
+        age_ranges : sequence of ``(lo, hi)``, optional
+            Lookback-time ranges in yr for ``age_bins``, e.g.
+            ``[(0, 1e8), (1e8, 14e9)]``; see :func:`split_age_ranges`. One
+            FSPS call each. Default: the SFH bins themselves.
 
         Returns
         -------
@@ -188,9 +254,10 @@ class ProspectorAlphaComponents:
             ``attenuated`` (stars + nebular after dust, no dust emission or
             AGN); ``intrinsic`` (the same before dust); ``dust_absorbed``;
             ``nebular`` (attenuated; if requested); ``age_bins``
-            (``(nbins, n_wave)``, attenuated light of stars formed in each
-            bin, with their nebular emission); ``agebins``; ``mass``
-            (fraction formed per bin).
+            (``(n_age, n_wave)``, attenuated light of stars formed in each
+            age range, with their nebular emission); ``agebins`` (the age
+            ranges, log10 yr); ``mass`` (fraction of the mass formed in each
+            range).
         """
         base = self.fsps_params(params, zred)
         total = self._spectrum(base)
@@ -198,13 +265,20 @@ class ProspectorAlphaComponents:
         attenuated = self._spectrum(base, fagn=0.0, add_dust_emission=False)
         intrinsic = self._spectrum(base, fagn=0.0, add_dust_emission=False,
                                    dust1=0.0, dust2=0.0)
-        age_bins = np.zeros((self.nbins, total.size))
-        for i, m in enumerate(base["mass"]):
-            if m > 0:
-                one_bin = np.where(np.arange(self.nbins) == i, m, 0.0)
+        if age_ranges is None:
+            sfh_agebins = base["agebins"]
+            range_masses = np.diag(base["mass"])
+            agebins = base["agebins"]
+        else:
+            sfh_agebins, range_masses, ranges = split_age_ranges(
+                base["agebins"], base["mass"], age_ranges)
+            agebins = np.log10(ranges)
+        age_bins = np.zeros((len(range_masses), total.size))
+        for i, masses in enumerate(range_masses):
+            if masses.sum() > 0:
                 age_bins[i] = self._spectrum(base, fagn=0.0,
                                              add_dust_emission=False,
-                                             mass=one_bin)
+                                             agebins=sfh_agebins, mass=masses)
         out = {
             "total": total,
             "agn": total - no_agn,
@@ -213,8 +287,8 @@ class ProspectorAlphaComponents:
             "intrinsic": intrinsic,
             "dust_absorbed": intrinsic - attenuated,
             "age_bins": age_bins,
-            "agebins": base["agebins"],
-            "mass": base["mass"],
+            "agebins": agebins,
+            "mass": range_masses.sum(axis=1),
         }
         if nebular:
             no_neb = self._spectrum(base, fagn=0.0, add_dust_emission=False,
