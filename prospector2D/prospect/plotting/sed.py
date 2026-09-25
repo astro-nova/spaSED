@@ -507,7 +507,7 @@ _COMPONENT_STYLES = (
     ("total", "k", "-", 1.2, "total"),
     ("attenuated", "C1", "-", 1.0, "stars + nebular, attenuated"),
     ("intrinsic", "C1", ":", 1.0, "stars + nebular, dust-free"),
-    ("dust_emission", "darkred", "-", 1.0, "dust emission"),
+    ("dust_emission", "darkred", "--", 1.2, "dust emission"),
     ("agn", "darkgreen", "-", 1.0, "AGN torus"),
     ("nebular", "C4", "-", 0.6, "nebular"),
 )
