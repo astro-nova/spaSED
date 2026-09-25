@@ -298,6 +298,16 @@ class JaxSceneModel(ProspectorParams):
         super().__init__(combined_config, verbose=verbose,
                          param_order=param_order, **kwargs)
 
+        # The pure-JAX forward model sets fixed parameters from "init" and
+        # never calls "depends_on", so such a tie would be silently ignored.
+        dependent = [k for k, v in self.config_dict.items() if "depends_on" in v]
+        if dependent:
+            raise ValueError(
+                f"JaxSceneModel does not support 'depends_on' (parameters "
+                f"{dependent}). Tie them in the spectral model instead, e.g. "
+                f"SpectralModel([...], param_ties={{'gas_logz': 'logzsol'}}), "
+                f"and leave them out of the config.")
+
         # Cache for precomputed observation data (populated by prepare_obs)
         self._obs_data_cache = None
         self._combined_filter_matrix = None

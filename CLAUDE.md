@@ -47,7 +47,7 @@ prospect/
     image_observation.py    # ImageObservation (2D image data, one per filter)
     observation.py          # Base Observation, Photometry, Spectrum, Lines (1D)
   spectral/                 # modular per-pixel spectral model (numpy + JAX, one code path)
-    base.py                 # SpectralModel, Emitter/Stage/Derived, quantity resolution, ties, scene_configs
+    base.py                 # SpectralModel, Emitter/Stage/Derived, quantity resolution, ties, param_ties, scene_configs
     speculator.py           # SpeculatorContinuum (stock networks; intrinsic mode + young split; max_resolution)
     young.py                # YoungStars (<10 Myr stars per unit SFR, FSPS table)
     nebular.py              # NebularLines / NebularContinuum (tied to sfr_young, logzsol)

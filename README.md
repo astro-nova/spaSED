@@ -293,9 +293,118 @@ Prospector 2D uses [speculator](https://arxiv.org/abs/1911.11778) (Alsing et al.
 - Batched evaluation (all pixels simultaneously via matrix multiplication)
 - Full UV-to-IR coverage (1000 A - 30 um) via three stitched sub-models
 
-The emulated spectrum includes dust attenuation, nebular emission, and AGN emission. Pre-trained models are included in the `speculator/trained_models/` directory.
+The stock networks were trained on FSPS spectra that include dust attenuation, dust emission, the AGN torus and the nebular *continuum*, but not nebular emission lines; lines come from the separate `NebularLines` module. The recommended setup, `SpeculatorContinuum(model_dir, intrinsic=True)`, uses the network only for the dust-free stars and takes dust, dust emission and the torus from separate modules (see `MODULAR_SPECTRAL_MODEL.md` and the parameter tables below). Pre-trained models are included in the `speculator/trained_models/` directory.
 
 The `SpeculatorBasis` class also supports **Photulator** -- a direct photometry emulator that predicts magnitudes without generating a full spectrum. This requires user-trained models for specific filter sets.
+
+## Model Parameters
+
+These are all the parameters the spectral modules in `prospect.spectral` can take. A parameter is only fitted if you give it a prior (`free=` in `scene_configs`, or `isfree=True` in a hand-written config); everything else stays fixed at its default, so a longer list here does not mean more free parameters. `print(sm.describe())` lists the parameters of the model you actually built, with the defaults it will use.
+
+The *range* column means one of three things:
+
+- **training**: the range the stock `prospector_alpha` emulator was trained on. Outside it the network extrapolates, so treat these as hard limits for the prior. They are read from the networks' input normalisation (midpoint ± 3σ of each input), and they match the Prospector-α priors. The exception is `logzsol`, which was drawn from a mass–metallicity prior: its normalisation is centred at −0.37 with σ = 0.36, so most of its training spectra lie near there, and the range given is the Prospector-α bound.
+- **grid**: the range of a shipped data table. Interpolation is clamped at the edges, so the model stops changing (and the gradient is zero) outside it.
+- **prior**: a reasonable prior when neither of the above applies.
+
+In the suggestion column, *spatial* means one value per pixel, *shared* means one value for the whole galaxy, and *fixed* means leave it at its default.
+
+### Stars (`SpeculatorContinuum`)
+
+| Parameter | Units | Default | Range | Suggestion |
+|---|---|---|---|---|
+| `logmass` (or `mass`) | log10 M⊙ formed | required | no limit (a pure scale factor) | free, spatial. Initialise with `initialize_logmass_from_image` |
+| `logzsol` | log10 Z*/Z⊙ | required | training −1.98 to 0.19 | free, spatial; smooth it with the GMRF prior |
+| `logsfr_ratios` (6 values) | log10 SFR_j/SFR_j+1, youngest first | 0 (constant SFH) | training −5 to 5 | free, spatial. Prospector-α uses StudentT(0, 0.3, ν = 2) |
+| `gas_logz` | log10 Zgas/Z⊙ | 0 | training −2 to 0.5; nebular grid −1.98 to 0.2 | tie to `logzsol` (see [Tying parameters](#tying-parameters)) |
+| `gas_logu` | log10 U | −2 | nebular grid −4 to −1 | fixed. Used by the young/old split and by the nebular modules |
+| `zred` | | 0 | training 0.5 to 2.5 | fixed, shared (always shared). See the note below |
+
+In the recommended `intrinsic=True` mode the network's dust and torus inputs are pinned (`dust2 = 0`, torus at its floor), and the parameters below come from the other modules. Without `intrinsic`, the stock network reads `dust2`, `dust_index`, `dust_ratio`, `fagn` and `agn_tau` itself, and then their training ranges are hard limits: `dust2` 0 to 4, `dust_index` −1 to 0.4, `dust_ratio` 0 to 2, `fagn` 1e-5 to 3, `agn_tau` 5 to 150.
+
+A note on `zred`: in these networks redshift only sets the SFH age bins (the age of the universe), and the training normalisation puts the training set at 0.5 < z < 2.5. An earlier comparison with FSPS at z = 0.05 looked fine, but below z = 0.5 the oldest bin reaches ages the network never saw, so low-redshift fits deserve a check. In `JaxSceneModel` the continuum filter matrix is computed at the initial `zred`, so keep `zred` fixed there.
+
+### Dust attenuation (`DustAttenuation`)
+
+| Parameter | Units | Default | Range | Suggestion |
+|---|---|---|---|---|
+| `dust2` | τ_V, diffuse dust | 0 | prior 0 to 4 | free, spatial; little or no smoothing (dust is patchy) |
+| `dust_index` | slope of the KC13 / power-law curve | 0 | prior −1 to 0.4 | free and shared, or fixed at 0 |
+| `dust_ratio` | τ_birth / τ_diffuse (`birth="ratio"`) | 1 | prior 0 to 2; Prospector-α uses ClippedNormal(1, 0.3) | fixed at 1, or free and shared |
+| `dust1` | τ_V of the birth cloud (only with `birth="dust1"`) | 0 | prior 0 to 4 | use instead of `dust_ratio` |
+| `dust1_index` | birth-cloud power-law slope | −1 (FSPS) | | fixed |
+| `dust4`, `dust4_index` | extra AGN-disk reddening | 0, −0.8 | | fixed, unless you use `AGNDisk` |
+
+### Nebular emission (`NebularLines`, `NebularContinuum`)
+
+| Parameter | Units | Default | Range | Suggestion |
+|---|---|---|---|---|
+| `gas_logz` | log10 Zgas/Z⊙ | 0 | grid −1.98 to 0.2 | tie to `logzsol` |
+| `gas_logu` | log10 U | −2 | grid −4 to −1 | fixed, unless you have strong-line images |
+
+The line luminosities also follow the stellar `logzsol` (through the ionising photon rate) and the SFR in the last 20 Myr from the stellar SFH, so they add no free parameters of their own.
+
+### Dust emission (`DustEmission`)
+
+| Parameter | Units | Default | Range | Suggestion |
+|---|---|---|---|---|
+| `duste_umin` | minimum radiation field (DL07) | 1 | grid 0.1 to 25 | fixed |
+| `duste_qpah` | PAH mass fraction, % | 4 | grid 0.47 to 4.58 | fixed |
+| `duste_gamma` | fraction of dust heated by the power-law U component | 1e-3 | 0 to 1 (clipped) | fixed |
+
+The total IR luminosity is set by energy balance (whatever the dust absorbs), so these three only change the *shape* of the spectrum redward of about 1 µm. They leave UV to near-IR photometry untouched. Fix them at the Prospector defaults unless you have at least two bands in the rest-frame mid/far-IR (for example WISE W3 and W4 or MIPS 24 µm); even then, fit them as shared parameters, with `duste_qpah` the first to free, since the PAH features fall in W3.
+
+### AGN (`AGNTorus`, `AGNDisk`, `AGNLines`)
+
+| Parameter | Module | Units | Default | Range | Suggestion |
+|---|---|---|---|---|---|
+| `fagn` | `AGNTorus("fagn")` | L_torus / L_bol of the stars | 1e-5 (off) | prior 1e-5 to 3, log-uniform | free, spatial, with `RadialAGNPrior`; or fixed at 1e-5 for no AGN |
+| `log_ltorus` | `AGNTorus("absolute")` | log10 L⊙ | 0 | | alternative to `fagn` |
+| `agn_tau` | `AGNTorus` | torus optical depth | 20 | grid 5 to 150 | fixed, or free and shared with mid-IR data |
+| `log_lagn_5500` | `AGNDisk("absolute")` | log10 λL_λ(5500 Å) / L⊙ | −10 (off) | | free only if a nuclear point source is expected |
+| `fagn_bbb` / `log_fagn_bbb` | `AGNDisk("galaxy_5500")` | L_AGN / L_galaxy at 5500 Å | 0 / −5 | | alternative normalisation (Wang et al. 2024) |
+| `agn_alpha_nu` | `AGNDisk(template="powerlaw")` | L_ν ∝ ν^α | −0.44 | | fixed |
+| `log_lhbeta_agn` | `AGNLines("absolute")` | log10 L(Hβ) / L⊙ | 0 (negligible) | | |
+| `agn_elum` | `AGNLines("mass")` | L⊙(Hβ) per M⊙ formed | 0 | | Prospector's normalisation |
+| `log_hbeta_to_l5500` | `AGNLines("disk")` | log10 L(Hβ) / λL_λ(5500) | −2.5 | | ties the lines to the disk |
+
+### Other
+
+| Parameter | Module | Default | Suggestion |
+|---|---|---|---|
+| `igm_factor` | `IGMAbsorption` | 1 | fixed |
+| `log_sfr_young` (any name you choose) | `param_quantity("sfr_young", ...)` | | only if you want the nebular SFR decoupled from the stellar SFH |
+
+### A typical set of free parameters
+
+For optical to near-IR imaging, a sensible starting point is `logmass`, `logzsol`, `logsfr_ratios` and `dust2` free per pixel, `dust_index` free and shared, `gas_logz` tied to `logzsol`, and everything else fixed. That is 9 parameters per pixel plus one shared, the same count as the example in [Parameter Space](#parameter-space). Add `fagn` per pixel (with the radial AGN prior) if a nucleus is expected, and the `duste_*` parameters only with mid/far-IR coverage.
+
+```python
+from prospect.spectral import (SpectralModel, SpeculatorContinuum, NebularLines,
+                               DustAttenuation, DustEmission, AGNTorus)
+T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
+
+sm = SpectralModel([SpeculatorContinuum(model_dir, intrinsic=True, max_resolution=500),
+                    NebularLines(), DustAttenuation("kc13"), DustEmission(), AGNTorus("fagn")],
+                   param_ties={"gas_logz": "logzsol"})
+shared, spatial = sm.scene_configs(
+    spatial=["logmass", "logzsol", "logsfr_ratios", "dust2"],
+    free={"logmass": T(4, 12), "logzsol": T(-1.98, 0.19), "logsfr_ratios": T(-5, 5),
+          "dust2": T(0, 4), "dust_index": T(-1, 0.4)},
+    init={"logmass": logmass_flat, "zred": 1.0})
+model = JaxSceneModel(shared, spatial, grid)
+```
+
+### Tying parameters
+
+A parameter can follow another one instead of being set. The common case is the gas-phase metallicity, which broadband images barely constrain:
+
+```python
+sm = SpectralModel([...], param_ties={"gas_logz": "logzsol"})                    # equal, pixel by pixel
+sm = SpectralModel([...], param_ties={"gas_logz": lambda p, xp: p["logzsol"] - 0.2})  # any function
+```
+
+A tied parameter stops being a parameter of the model. It disappears from `scene_configs`, `describe()` lists it under "Tied parameters", every module that reads it (here the emulator, the young/old split and the nebular lines) sees the tied value, and putting it in a config raises an error. This works the same way in `SceneModel` and `JaxSceneModel`. Prospector's own `depends_on` config entry works in the numpy `SceneModel` only; `JaxSceneModel` refuses it, because its compiled forward model would silently ignore it.
 
 ## Multi-Resolution Image Handling
 

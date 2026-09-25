@@ -35,6 +35,9 @@ Components talk to each other in two ways:
   This is what links e.g. the nebular emission to the SFH of whatever stellar
   emulator is in use, without either knowing about the other.
 
+A parameter can also follow another one, ``param_ties={"gas_logz": "logzsol"}``;
+it then stops being a parameter of the model.
+
 Everything numerical is written against an array namespace ``xp`` that is
 either :mod:`numpy` or :mod:`jax.numpy`, so the same components serve the
 numpy scene model and the jit/grad-able JAX scene model.
@@ -409,13 +412,25 @@ class SpectralModel:
         ``"from:<component name>"`` (use that component's provided value),
         or a callable ``f(p, xp) -> array``.  A key can be qualified as
         ``"<component>.<quantity>"`` to tie only for one consumer.
+    param_ties : dict, optional
+        Parameters that follow other parameters instead of being set, e.g.
+        ``{"gas_logz": "logzsol"}`` (gas-phase metallicity equal to the
+        stellar one, in every pixel) or
+        ``{"gas_logz": lambda p, xp: p["logzsol"] - 0.2}``.  Values are a
+        parameter name or a callable ``f(p, xp)`` returning the per-pixel
+        value.  A tied parameter is no longer a parameter of the model: it is
+        left out of ``parameters`` and ``scene_configs``, every component that
+        reads it sees the tied value, and passing it to :meth:`evaluate`
+        raises.  Ties are computed from the parameter values before any
+        component runs, in the order given.
     wave : array, optional
         Rest-frame wavelength grid.  Default: the first emitter that defines one.
     backend : "numpy" or "jax"
         Default array backend for :meth:`evaluate`.
     """
 
-    def __init__(self, components, ties=None, wave=None, backend="numpy"):
+    def __init__(self, components, ties=None, param_ties=None, wave=None,
+                 backend="numpy"):
         self.components = list(components)
         names = [c.name for c in self.components]
         dup = {n for n in names if names.count(n) > 1}
@@ -423,6 +438,7 @@ class SpectralModel:
             raise ValueError(f"Component names must be unique; duplicated: {dup}")
         self._by_name = {c.name: c for c in self.components}
         self.ties = dict(ties or {})
+        self.param_ties = OrderedDict(param_ties or {})
         self.xp = get_xp(backend)
 
         # --- wavelength grid ---
@@ -514,6 +530,31 @@ class SpectralModel:
                 self._add_param(spec, c.name)
         for spec in extra:
             self._add_param(spec, "ties")
+        self._tie_parameters()
+
+    def _tie_parameters(self):
+        """Move ``param_ties`` targets out of the parameter list."""
+        self.tied_parameters = OrderedDict()
+        for name, src in self.param_ties.items():
+            if name not in self.parameters:
+                raise ValueError(f"param_ties: '{name}' is not a parameter of this model")
+            spec = self.parameters.pop(name)
+            if isinstance(src, str):
+                if src == name:
+                    raise ValueError(f"param_ties: '{name}' is tied to itself")
+                sspec = self.parameters.get(src, self.tied_parameters.get(src))
+                if sspec is None:
+                    raise ValueError(f"param_ties: '{name}' is tied to '{src}', which is "
+                                     f"not a parameter of this model (or a tie listed "
+                                     f"after it)")
+                if sspec.n != spec.n or (spec.shared and not sspec.shared):
+                    raise ValueError(f"param_ties: cannot tie '{name}' (n={spec.n}, "
+                                     f"shared={spec.shared}) to '{src}' (n={sspec.n}, "
+                                     f"shared={sspec.shared})")
+            elif not callable(src):
+                raise ValueError(f"param_ties: '{name}' must map to a parameter name "
+                                 f"or a callable f(p, xp), got {src!r}")
+            self.tied_parameters[name] = spec
 
     def _add_param(self, spec, owner):
         name = spec.name
@@ -565,7 +606,7 @@ class SpectralModel:
                 raise ValueError(f"Cannot interpret tie {key!r}: {t!r}")
         if qn in providers and providers[qn] != comp.name:
             return ("component", providers[qn])
-        if qn in self.parameters:
+        if qn in self.parameters or qn in self.tied_parameters:
             return ("param", qn)
         return None
 
@@ -627,6 +668,13 @@ class SpectralModel:
             v = pixel_param(params, spec, n_pix, xp)
             if v is not None:
                 p[name] = v
+        for name, src in self.param_ties.items():
+            if name in params:
+                raise ValueError(
+                    f"'{name}' is tied to {src if isinstance(src, str) else 'a function'} "
+                    f"(param_ties) and cannot be set; remove it from the parameters")
+            v = p[src] if isinstance(src, str) else src(p, xp)
+            p[name] = pixel_param({name: v}, self.tied_parameters[name], n_pix, xp)
 
         ctx = Context(self, n_pix, xp)
         provided = {}
@@ -776,6 +824,10 @@ class SpectralModel:
         free = dict(free or {})
         init = dict(init or {})
         unknown = (set(spatial) | set(free) | set(init)) - set(self.parameters)
+        tied = unknown & set(self.tied_parameters)
+        if tied:
+            raise KeyError(f"{sorted(tied)} tied through param_ties; they follow "
+                           f"other parameters and cannot be set")
         if unknown:
             raise KeyError(f"Not parameters of this model: {sorted(unknown)}")
         shared, spat = OrderedDict(), OrderedDict()
@@ -848,6 +900,12 @@ class SpectralModel:
             sh = " shared" if r["shared"] else ""
             lines.append(f"  {r['name']:16s} [{r['n']}]{sh} default={d} "
                          f"{r['units']} : {', '.join(r['used_by'])}")
+        if self.param_ties:
+            lines += ["", "Tied parameters (param_ties):"]
+            for name, src in self.param_ties.items():
+                s = src if isinstance(src, str) else "callable"
+                lines.append(f"  {name:16s} <- {s} : "
+                             f"{', '.join(self._param_owners[name])}")
         return "\n".join(lines)
 
     def __repr__(self):

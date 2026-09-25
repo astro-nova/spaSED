@@ -251,7 +251,7 @@ params ──► [derived]   e.g. Av,eta → dust2,dust1 ; ContinuitySFH ; param
 |---|---|---|---|---|
 | `sfr_young` | M⊙/yr, `(n_pix, 2)`: mean SFR in [0,10) and [10,20) Myr | stellar emitter's SFH (α: `logmass, logsfr_ratios, zred`) | NebularLines/Continuum, YoungStars, young split | `param_quantity("sfr_young", "log_sfr_young", log=True)` + `ties={"sfr_young": "from:log_sfr_young"}` |
 | `logzsol` | log10 Z*/Z⊙ | stellar emitter | nebular modules (Q(t, Z*)), YoungStars | `ties={"nebular_lines.logzsol": "param:logzsol_neb"}` |
-| `gas_logz` | log10 Zgas/Z⊙ | a parameter shared by the emulator and the nebular modules | both | `NebularLines(gas_logz="gas_logz_lines")` |
+| `gas_logz` | log10 Zgas/Z⊙ | a parameter shared by the emulator and the nebular modules | both | `NebularLines(gas_logz="gas_logz_lines")`; tie to the stars with `param_ties={"gas_logz": "logzsol"}` |
 | `mass_formed` | M⊙ | stellar emitter | `AGNLines("mass")` | default AGN modes don't use it |
 | `L_bol_star` | L⊙ | intrinsic stellar emitter (grid integral + young-star EUV) | `AGNTorus("fagn")` | `AGNTorus("absolute")` |
 | `L_absorbed` | L⊙ | DustAttenuation (all channels it attenuates, or `energy_balance=[...]`) | DustEmission | — |
@@ -309,6 +309,21 @@ sm = SpectralModel([SpeculatorContinuum(model_dir), NebularLines(),
 
 `ties` also accepts `"param:<name>"` and callables `f(p, xp)`. A key can be scoped to one
 consumer, e.g. `"nebular_lines.logzsol"`.
+
+### Tying one parameter to another
+
+`ties` links *quantities*. To make a *parameter* follow another one, use `param_ties`:
+
+```python
+sm = SpectralModel([SpeculatorContinuum(model_dir, intrinsic=True), NebularLines(),
+                    DustAttenuation("kc13")],
+                   param_ties={"gas_logz": "logzsol"})     # or a callable f(p, xp)
+```
+
+The tied parameter is computed before any component runs, so the emulator, the young/old split
+and the nebular lines all see the same value. It is no longer a parameter of the model: it is left
+out of `scene_configs`, listed under "Tied parameters" by `describe()`, and setting it raises.
+`JaxSceneModel` rejects Prospector's `depends_on`, which its compiled forward model would ignore.
 
 ### Writing a new emission mechanism
 
@@ -451,6 +466,13 @@ the relative overheads should be smaller.
   - logzsol ∈ [−2, 0.5], gas_logz ∈ [−1.98, 0.2], gas_logu ∈ [−4, −1]
   - duste_qpah ∈ [0.47, 4.58], duste_umin ∈ [0.1, 25]
   - agn_tau ∈ [5, 150]
+- **Emulator training ranges.** The stock networks' input normalisation (midpoint ± 3σ) gives
+  their training ranges, which match the Prospector-α priors: `logsfr_ratios` −5 to 5, `dust2`
+  0 to 4, `dust_index` −1 to 0.4, `dust_ratio` 0 to 2, `fagn` 1e-5 to 3, `agn_tau` 5 to 150,
+  `gas_logz` −2 to 0.5 and `zred` 0.5 to 2.5. `logzsol` was drawn from a mass–metallicity prior
+  (normalisation centred at −0.37, σ 0.36) within the Prospector-α bound −1.98 to 0.19. Below
+  z = 0.5 the oldest SFH bin is older than anything in the training set. The README has the full
+  parameter table.
 - `AGNDisk("galaxy_5500")` de-reddens the galaxy with `dust2` only, which is Prospector's AGN
   treatment.
 - The 1.3% numpy-vs-JAX difference on *resampled* images is the existing mismatch between
