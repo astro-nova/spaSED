@@ -8,6 +8,7 @@ from . import observation
 from . import fitting
 from . import io
 from . import sources
+from . import spectral
 from . import utils
 from . import likelihood
 from . import plotting

@@ -15,12 +15,18 @@ Built as a layer on top of existing Prospector. The fitting loop, likelihood, sa
 
 ### Forward Model Pipeline (per likelihood call)
 
-1. Evaluate SED at every model pixel via speculator (neural emulator, batched)
+1. Evaluate the per-pixel `SpectralModel` (`prospect/spectral/`): emitters (speculator
+   continuum, nebular lines, AGN disk/lines, ...) -> stages (dust, IGM) -> rest-frame
+   ln L_nu [Lsun/Hz] continuum + line luminosities [Lsun]
 2. For each filter/observation:
-   a. Project pixel spectra through filter transmission → model flux image
+   a. Project continuum (F_nu weights) and lines (delta functions) through the filter → model flux image
    b. Convolve with PSF on the fine model grid
    c. Resample to observation pixel scale (flux-conserving `resize`)
 3. Compare to observed images via chi-squared likelihood
+
+The scene models take a `SpectralModel` as `sps`; legacy `SpeculatorBasis`/`JaxSpeculatorBasis`
+objects are wrapped automatically. See `MODULAR_SPECTRAL_MODEL.md` for the component system,
+the parameter/quantity registry and the verified unit conventions.
 
 ### Key Modules
 
@@ -38,9 +44,18 @@ prospect/
   observation/
     image_observation.py    # ImageObservation (2D image data, one per filter)
     observation.py          # Base Observation, Photometry, Spectrum, Lines (1D)
+  spectral/                 # modular per-pixel spectral model (numpy + JAX, one code path)
+    base.py                 # SpectralModel, Emitter/Stage/Derived, quantity resolution, ties
+    speculator.py           # SpeculatorContinuum (stock networks, TF-free loader, alpha preset)
+    nebular.py              # NebularLines / NebularContinuum (tied to sfr_young, logzsol)
+    nebular_build.py        # builds nebular tables from FSPS Cloudy grids (needs python-fsps)
+    agn.py                  # AGNDisk (Temple+21, Wang+24), AGNLines (Richardson+14)
+    attenuation.py          # DustAttenuation stage, FSPS curves (kc13, calzetti, ...)
+    igm.py, sfh.py, cosmology.py
+    data/                   # nebular_lines_fsps_mist.npz
   sources/
-    speculator_basis.py     # SpeculatorBasis (neural SED emulator, numpy)
-    jax_speculator_basis.py # JaxSpeculatorBasis (neural SED emulator, JAX)
+    speculator_basis.py     # SpeculatorBasis (legacy, numpy; wrapped by prospect.spectral)
+    jax_speculator_basis.py # JaxSpeculatorBasis (legacy, JAX; wrapped by prospect.spectral)
     galaxy_basis.py         # FSPS-based sources (original)
   likelihood/
     likelihood.py           # compute_lnlike, compute_chi (thin wrappers on noise model)
@@ -64,7 +79,9 @@ For a 10x10 grid, typical ndim ~900. JAX+NUTS is recommended for grids >= 10x10.
 - **Flux units**: maggies throughout. `ImageObservation` accepts an optional `zeropoint` to convert from counts.
 - **PSF**: Provided on observation pixel scale (optionally supersampled). Rescaled to model grid internally by `ImageObservation.__init__`.
 - **Resampling**: Both backends use bilinear `resize` (not integer block-sum) with flux conservation via `n_in / n_out` scaling.
-- **Speculator input**: Parameters are transformed from Prospector conventions to speculator's native space (see `DEFAULT_PARAM_MAP` in `speculator_basis.py`).
+- **Speculator input**: Parameters are transformed from Prospector conventions to speculator's native space (`PROSPECTOR_ALPHA_INPUTS` in `spectral/speculator.py`, legacy `DEFAULT_PARAM_MAP`). Verified against python-fsps: logzsol, logsfr_ratios, gas_logz in **log10**; sqrt(dust2); ln fagn, ln agn_tau.
+- **Speculator output**: ln(F_nu / maggies) of 1 Msun formed at 10 pc = ln L_nu[Lsun/Hz] + 29.8117 (`LN_MAGGIES_10PC_OFFSET`). Not L_lambda. No emission lines (add `NebularLines`).
+- **Spectral-model units**: continuum channels are ln L_nu [Lsun/Hz], absolute (mass applied); lines are L [Lsun]. F_nu = L_nu Lsun (1+z)/(4 pi d_L^2); line flux = L Lsun/(4 pi d_L^2).
 
 ## Testing
 
@@ -73,6 +90,9 @@ cd prospector2D && python -m pytest tests/
 ```
 
 Tests don't require JAX. JAX-specific tests are in `tests/` but may be skipped if JAX is not installed.
+The original Prospector tests need `$SPS_HOME` (FSPS data); `tests/test_spectral_fsps.py` also needs
+python-fsps, and `SPECULATOR_MODEL_DIR` for the emulator-convention check. `sedpy` on PyPI is a
+different package; install `astro-sedpy`.
 
 ## Dependencies
 

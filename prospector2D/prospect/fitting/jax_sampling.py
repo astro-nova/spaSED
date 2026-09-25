@@ -70,7 +70,7 @@ def run_jax_nuts(observations, model, sps,
     model : JaxSceneModel
         The JAX-differentiable 2D scene model.
 
-    sps : JaxSpeculatorBasis
+    sps : SpectralModel or JaxSpeculatorBasis
         JAX spectral source.
 
     spatial_priors : SpatialPriorSet or list, optional

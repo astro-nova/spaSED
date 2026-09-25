@@ -34,7 +34,6 @@ dependencies = [
     "scikit-image>=0.22",  # for rebinning with rescale
     "sedpy==0.4.1", # filter transmission curves
     "tensorflow==2.13", #tensorflow for speculator
-    "
 ]
 
 [project.optional-dependencies]
@@ -56,6 +55,8 @@ namespaces = false
 
 [tool.setuptools.package-data]
 "prospect.models.prior_data" = ["*.txt"]
+"prospect.sources.agn_data" = ["*.txt"]
+"prospect.spectral" = ["data/*.npz"]
 
 [tool.pytest.ini_options]
 addopts = "--durations=0 --maxfail=1 -W ignore::DeprecationWarning -vs"

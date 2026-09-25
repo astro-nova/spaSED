@@ -8,25 +8,31 @@ from functools import partial
 
 from astropy.cosmology import WMAP9 as cosmo
 
+from ..spectral.speculator import LN_MAGGIES_10PC_OFFSET
+
 
 __all__ = ["JaxSpeculatorBasis"]
 
 
-# Default parameter mapping for the Prospector-alpha model.
+# Default parameter mapping for the stock Prospector-alpha speculator models.
 # Each entry: (prospector_param_name, theta_index_or_slice, transform_func)
 # The transform converts from standard prospector conventions to speculator's
-# native input space.
+# native input space.  Conventions were verified against python-fsps (see
+# MODULAR_SPECTRAL_MODEL.md): logzsol, logsfr_ratios and gas_logz enter in
+# log10 (Prospector units, *not* ln), dust2 as sqrt(tau_V), fagn and agn_tau
+# as natural logs.  The network output is ln(F_nu / maggies) for 1 Msun formed
+# at 10 pc; subtract LN_MAGGIES_10PC_OFFSET to get ln(L_nu / (Lsun/Hz)).
 _LN10 = np.log(10.0)
 
 DEFAULT_PARAM_MAP = [
-    ("logzsol",        0,           lambda x: x * _LN10),         # log10 -> ln
-    ("logsfr_ratios",  slice(1, 7), None),                        # already ln
+    ("logzsol",        0,           None),                        # log10, direct
+    ("logsfr_ratios",  slice(1, 7), None),                        # log10, direct
     ("dust2",          7,           lambda x: jnp.sqrt(jnp.maximum(x, 0.0))),  # tau -> sqrt(tau), clamp for NUTS safety
     ("dust_index",     8,           None),                        # direct
-    ("dust1_fraction", 9,           None),                        # direct
+    ("dust1_fraction", 9,           None),                        # tau1/tau2 (Prospector dust_ratio)
     ("fagn",           10,          lambda x: jnp.log(jnp.maximum(x, 1e-5))),   # -> ln (floor at training min)
     ("agn_tau",        11,          lambda x: jnp.log(jnp.maximum(x, 5.0))),    # -> ln (floor at training min)
-    ("gas_logz",       12,          lambda x: x * _LN10),         # log10 -> ln
+    ("gas_logz",       12,          None),                        # log10, direct
     ("zred",           13,          None),                        # direct
 ]
 
@@ -44,6 +50,7 @@ def _load_speculator_weights(filename):
     weights : dict
         Dictionary containing all model weights and metadata as JAX arrays.
     """
+    from ..spectral.speculator import _TFStubUnpickler
     with open(filename + ".pkl", "rb") as f:
         (W_, b_, alphas_, betas_,
          parameters_shift_, parameters_scale_,
@@ -51,7 +58,7 @@ def _load_speculator_weights(filename):
          log_spectrum_shift_, log_spectrum_scale_,
          pca_transform_matrix_,
          n_parameters, n_wavelengths, wavelengths,
-         n_pcas, n_hidden, n_layers, architecture) = pickle.load(f)
+         n_pcas, n_hidden, n_layers, architecture) = _TFStubUnpickler(f).load()
 
     return {
         "W": [jnp.array(w, dtype=jnp.float32) for w in W_],
@@ -293,8 +300,9 @@ class JaxSpeculatorBasis:
         Returns
         -------
         log_spec : jnp.ndarray of shape ``(n_pix, n_wave)``
-            Log-spectrum (ln of Lsun/AA per Msun formed) at the
-            stitched wavelength grid.
+            ln(F_nu / maggies) of 1 Msun formed at 10 pc (stock models) at
+            the stitched wavelength grid; subtract ``LN_MAGGIES_10PC_OFFSET``
+            for ln(L_nu / (Lsun/Hz)).
         """
         log_specs = [self._forward_sub_model(w, theta_batch)
                      for w in self._sub_models]
@@ -315,7 +323,7 @@ class JaxSpeculatorBasis:
             Rest-frame wavelength in Angstroms.
 
         spectrum : jnp.ndarray of shape ``(nwave,)``
-            Spectral luminosity density in Lsun/AA per solar mass formed.
+            L_nu in Lsun/Hz per solar mass formed.
 
         mass_fraction : float
             Always 1.0 (speculator does not track mass loss).
@@ -325,8 +333,8 @@ class JaxSpeculatorBasis:
         theta_batch = theta[None, :]  # (1, n_params)
 
         log_spec = self.log_spectrum_batch(theta_batch)[0]
-        # Speculator outputs ln(Lsun/AA/Msun)
-        spec = jnp.exp(log_spec)
+        # Speculator outputs ln(maggies at 10 pc per Msun); convert to Lsun/Hz
+        spec = jnp.exp(log_spec - LN_MAGGIES_10PC_OFFSET)
 
         return self._wavelengths.copy(), spec, 1.0
 

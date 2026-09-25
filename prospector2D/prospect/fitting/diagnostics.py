@@ -20,6 +20,7 @@ from ..models.jax_scene_model import (
 )
 from ..models.spatial_priors import SpatialPriorSet
 from ..sources.constants import to_cgs_at_10pc as to_cgs
+from ..spectral import as_spectral_model
 
 
 __all__ = ["profile_forward_model", "diagnose_posterior"]
@@ -38,7 +39,7 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
         Configured model (with observations prepared).
     observations : list of ImageObservation
         The observation list.
-    sps : JaxSpeculatorBasis
+    sps : SpectralModel or JaxSpeculatorBasis
         The JAX spectral source.
     theta : ndarray, optional
         Parameter vector. If None, uses ``model.theta``.
@@ -77,13 +78,6 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
             params[k] = jnp.atleast_1d(jnp.array(info["init"],
                                                    dtype=jnp.float32))
 
-    pixel_params = {}
-    for name in shared_names:
-        val = params[name]
-        pixel_params[name] = val[0] if val.size == 1 else val
-    for name in spatial_names:
-        pixel_params[name] = params[name]
-
     timings = {}
 
     def _time(label, fn, n=n_repeat):
@@ -113,37 +107,28 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
         timings[label] = avg
         return result
 
-    # 1. Speculator: build theta batch
-    sps.update(**pixel_params)
-    theta_batch = _time("speculator_build_theta",
-                        lambda: sps._build_theta_batch())
+    # 1. Spectral model: all components (emulator, lines, AGN, dust) per pixel
+    sm = as_spectral_model(sps, backend="jax")
+    evaluate = jax.jit(lambda prm: sm.evaluate(prm, n_pix=n_pix, xp=jnp).ln_lnu)
+    ln_lnu = _time("spectral_model_evaluate (jit)", lambda: evaluate(params))
 
-    # 2. Speculator: evaluate neural net
-    log_spec_batch = _time("speculator_nn_forward",
-                           lambda: sps.log_spectrum_batch(theta_batch))
-
-    # 3. Flux normalization (log-space)
+    # 2. Flux normalization (log-space): F_nu = L_nu Lsun (1+z) / (4 pi d_L^2)
     zred_val = params.get("zred", jnp.array([0.0]))
-    zred = jnp.where(zred_val.size > 0, zred_val[0], 0.0)
+    zred = jnp.reshape(zred_val, (-1,))[0]
 
     def _normalize():
         lumdist = _luminosity_distance_mpc(zred)
         lumdist_safe = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
-        mass = params["logmass"]
-        log_norms = (jnp.log(mass)
-                     + jnp.log(to_cgs)
-                     + jnp.log1p(zred)
-                     - 2.0 * jnp.log(lumdist_safe * 1e5))
-        # Speculator output is ln(Lsun/AA/Msun); add ln norms to get
-        # ln(Flambda) in erg/s/cm^2/AA
-        return log_spec_batch + log_norms[:, None]
+        log_norm = (jnp.log(to_cgs) + jnp.log1p(zred)
+                    - 2.0 * jnp.log(lumdist_safe * 1e5))
+        return ln_lnu + log_norm
 
-    log_flambda = _time("flux_normalization", _normalize)
+    log_fnu = _time("flux_normalization", _normalize)
 
-    # 4. Batched filter projection (all filters in one matmul)
+    # 3. Batched filter projection (all filters in one matmul)
     combined_filter_matrix = model._combined_filter_matrix
     all_phot = _time("filter_project_all",
-                     lambda: _filter_project_all(log_flambda,
+                     lambda: _filter_project_all(log_fnu,
                                                  combined_filter_matrix))
 
     # 5-6. Per-observation: PSF convolution, rebinning
@@ -211,7 +196,7 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
     ----------
     model : JaxSceneModel
     observations : list of ImageObservation
-    sps : JaxSpeculatorBasis
+    sps : SpectralModel or JaxSpeculatorBasis
     spatial_priors : SpatialPriorSet or list, optional
     theta : ndarray, optional
         Point to evaluate at. Default: ``model.theta``.

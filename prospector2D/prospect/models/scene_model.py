@@ -5,7 +5,7 @@ from skimage.transform import resize
 
 from .parameters import ProspectorParams
 from ..sources.constants import to_cgs_at_10pc as to_cgs
-from ..sources.constants import cosmo
+from ..sources.constants import cosmo, lightspeed
 
 
 __all__ = ["SceneModel"]
@@ -18,8 +18,10 @@ class SceneModel(ProspectorParams):
     parameters), while some parameters are shared across all pixels (shared
     parameters). For each image observation, the model:
 
-    1. Evaluates the SED source (e.g. speculator) for every pixel in batch
-    2. Projects each spectrum through the filter to get a model flux image
+    1. Evaluates the spectral model (``prospect.spectral.SpectralModel``,
+       e.g. speculator + nebular lines + AGN + dust) for every pixel in batch
+    2. Projects each continuum through the filter and adds the emission lines
+       to get a model flux image
     3. Convolves with the filter's PSF
     4. Rebins to the observation's pixel scale
 
@@ -121,8 +123,9 @@ class SceneModel(ProspectorParams):
         observations : list of ImageObservation
             The image observations to predict.
 
-        sps : SpeculatorBasis
-            The spectral source with batched evaluation support.
+        sps : SpectralModel or SpeculatorBasis
+            The per-pixel spectral model.  Legacy speculator bases are wrapped
+            in a single-component :class:`prospect.spectral.SpectralModel`.
 
         Returns
         -------
@@ -133,47 +136,33 @@ class SceneModel(ProspectorParams):
             Surviving stellar mass fraction (1.0 for speculator).
         """
         self.set_parameters(theta)
+        sm = self._spectral_model(sps)
 
-        # Build per-pixel parameter dict for the SPS source
-        pixel_params = self._build_pixel_params()
-        sps.update(**pixel_params)
+        # Rest-frame ln L_nu (Lsun/Hz, absolute) and line luminosities (Lsun)
+        out = sm.evaluate(self.params, n_pix=self._n_pix, xp=np)
+        self._last_spectral_output = out
 
-        # Batched speculator evaluation: (n_pix, n_wave)
-        # log_spectrum_batch returns ln(Lsun/AA/Msun)
-        theta_batch = sps._build_theta_batch()
-        spec_batch = np.exp(sps.log_spectrum_batch(theta_batch))
-
-        # Per-pixel flux normalization: Lsun/AA/Msun -> Flambda [erg/s/cm^2/AA]
-        norms = self._compute_flux_norms()
-        flambda_batch = spec_batch * norms[:, None]
-
-        # Observed-frame wavelength (shared redshift)
         zred = self._get_shared_param('zred', default=0.0)
-        obs_wave = sps.wavelengths * (1 + zred)
+        cont_norm, line_norm = self._compute_flux_norms()
+        lnu_batch = out.lnu
 
-        # Generate prediction for each image observation
         predictions = []
         for obs in observations:
-            pred = self._predict_image(obs, flambda_batch, obs_wave)
-            predictions.append(pred)
+            phot = cont_norm * (lnu_batch @ self._filter_weights(obs, sm.wave, zred))
+            if out.line_lum is not None:
+                phot = phot + line_norm * (
+                    out.line_lum @ self._line_weights(obs, out.line_wave, zred))
+            predictions.append(self._image_from_phot(obs, phot))
 
         return predictions, 1.0
 
-    def _build_pixel_params(self):
-        """Build parameter dict for the SPS source.
-
-        Shared params are scalar, spatial params retain their (n_pix,) or
-        (n_pix * N_sub,) shapes for batched speculator evaluation.
-        """
-        pixel_params = {}
-        for name in self._shared_param_names:
-            val = self.params[name]
-            pixel_params[name] = val[0] if val.size == 1 else val
-
-        for name in self._spatial_param_names:
-            pixel_params[name] = self.params[name]
-
-        return pixel_params
+    def _spectral_model(self, sps):
+        """Cache the SpectralModel built from (or equal to) ``sps``."""
+        from ..spectral import as_spectral_model
+        cached = getattr(self, "_sm_cache", None)
+        if cached is None or cached[0] is not sps:
+            self._sm_cache = (sps, as_spectral_model(sps, backend="numpy"))
+        return self._sm_cache[1]
 
     def _get_shared_param(self, name, default=0.0):
         """Get a shared parameter value as a scalar."""
@@ -181,25 +170,20 @@ class SceneModel(ProspectorParams):
         return float(np.atleast_1d(val)[0])
 
     def _compute_flux_norms(self):
-        """Compute per-pixel flux normalization (Lsun/AA/Msun -> erg/s/cm^2/AA).
+        """Distance normalisations for continuum and lines.
 
-        Converts the speculator rest-frame luminosity density to observed-frame
-        flux density at the observer:
+        Rest-frame L_nu [Lsun/Hz] -> observed F_nu [erg/s/cm^2/Hz]::
 
-            Flambda = Llambda * mass * (Lsun / 4pi d^2) / (1+z)
+            F_nu = L_nu * Lsun * (1+z) / (4 pi d_L^2) = L_nu * to_cgs * (1+z) / dfactor
 
-        The 1/(1+z) converts from per-rest-frame-Angstrom to
-        per-observed-frame-Angstrom (the inverse of the F_nu convention).
-        ``to_cgs = Lsun / (4pi (10pc)^2)`` is the reference normalization,
-        and ``dfactor = (d_L / 10pc)^2`` rescales to the actual distance.
-
-        If ``logmass`` is a model parameter, it is used directly (via
-        ``10**logmass``) instead of ``mass``.  This avoids numerical issues
-        when sampling in linear mass space.
+        (Prospector's ``flux_norm`` convention: per-Hz densities gain 1+z.)
+        Line luminosity [Lsun] -> flux [erg/s/cm^2]: ``L * to_cgs / dfactor``.
+        ``to_cgs = Lsun / (4 pi (10pc)^2)``, ``dfactor = (d_L / 10pc)^2``.
+        Mass is applied by the spectral model (``logmass`` or ``mass``).
 
         Returns
         -------
-        norms : ndarray of shape ``(n_pix,)``
+        cont_norm, line_norm : float
         """
         zred = self._get_shared_param('zred', 0.0)
 
@@ -209,87 +193,32 @@ class SceneModel(ProspectorParams):
             lumdist = cosmo.luminosity_distance(zred).to('Mpc').value
 
         dfactor = (lumdist * 1e5)**2
+        return to_cgs * (1 + zred) / dfactor, to_cgs / dfactor
 
-        # Prefer logmass (log10 Msun) if available; fall back to linear mass
-        if 'logmass' in self.params:
-            mass = 10.0 ** self.params['logmass']
-        else:
-            mass = self.params['mass']
-
-        return mass * to_cgs / (dfactor * (1 + zred))
-
-    def _predict_image(self, obs, flambda_batch, obs_wave):
-        """Generate model image for one ImageObservation.
-
-        Parameters
-        ----------
-        obs : ImageObservation
-            The observation to predict.
-
-        flambda_batch : ndarray of shape ``(n_pix, n_wave)``
-            Flux-density spectra in erg/s/cm^2/AA for all model pixels.
-
-        obs_wave : ndarray of shape ``(n_wave,)``
-            Observed-frame wavelengths in Angstroms.
-
-        Returns
-        -------
-        model_image : ndarray of shape ``(n_y_obs, n_x_obs)``
-            Predicted image in maggies, same shape as ``obs.flux``.
-        """
-        # Project spectra through filter for all pixels
-        phot = self._filter_project_batch(obs, flambda_batch, obs_wave)
-
-        # Reshape to model image grid
+    def _image_from_phot(self, obs, phot):
+        """PSF-convolve and resample per-pixel photometry to the observation."""
         model_image = phot.reshape(self.pixel_grid.n_y, self.pixel_grid.n_x)
-
-        # Convolve with PSF on the fine model grid
         model_image = fftconvolve(model_image, obs.psf, mode='same')
+        return self._rebin(model_image, obs.flux.shape)
 
-        # Resample to observation pixel grid
-        model_image = self._rebin(model_image, obs.flux.shape)
-
-        return model_image
-
-    def _filter_project_batch(self, obs, flambda_batch, obs_wave):
-        """Project all pixel Flambda spectra through a filter to get maggies.
-
-        Computes:  maggies = sum(Flambda * T * lambda * dw) / ab_zero_counts
-
-        where ab_zero_counts = sum(Flambda_AB * T * lambda * dw) for the
-        AB reference spectrum. The weights are pre-divided by ab_zero_counts
-        so a single dot product gives maggies directly.
-
-        Parameters
-        ----------
-        obs : ImageObservation
-        flambda_batch : ndarray of shape ``(n_pix, n_wave)``
-            Spectra in erg/s/cm^2/AA.
-        obs_wave : ndarray of shape ``(n_wave,)``
-            Observed-frame wavelengths in Angstroms.
-
-        Returns
-        -------
-        phot : ndarray of shape ``(n_pix,)``
-            Per-pixel photometry in maggies.
-        """
-        filt = obs._filter
-
-        # Check cache for precomputed weights
-        cache_key = obs.filter_name
-        if cache_key not in self._filter_cache:
-            self._filter_cache[cache_key] = self._compute_filter_weights(
-                filt, obs_wave)
-        weights = self._filter_cache[cache_key]
-
-        return flambda_batch @ weights
+    def _filter_weights(self, obs, rest_wave, zred):
+        """Cached F_nu -> maggies weights for one filter at redshift ``zred``."""
+        key = (obs.filter_name, float(zred), len(rest_wave))
+        if key not in self._filter_cache:
+            if len(self._filter_cache) > 256:     # zred free: do not grow forever
+                self._filter_cache.clear()
+            self._filter_cache[key] = self._compute_filter_weights(
+                obs._filter, rest_wave * (1 + zred))
+        return self._filter_cache[key]
 
     @staticmethod
     def _compute_filter_weights(filt, obs_wave):
-        """Precompute normalized filter integration weights.
+        """Integration weights such that ``F_nu @ weights`` gives maggies.
 
-        Returns weights = T(lambda) * lambda * dw / ab_zero_counts,
-        so that ``Flambda @ weights`` gives maggies directly.
+        sedpy's photon-counting convention for an F_lambda spectrum is
+        ``maggies = sum(F_lambda T lambda dlambda) / ab_zero_counts``; with
+        ``F_lambda = F_nu c / lambda^2`` the weights for F_nu are
+        ``T c dlambda / (lambda ab_zero_counts)`` (trapezoidal dlambda).
 
         Parameters
         ----------
@@ -300,18 +229,26 @@ class SceneModel(ProspectorParams):
         -------
         weights : ndarray of shape ``(n_wave,)``
         """
-        # Interpolate filter transmission onto model wavelength grid
         trans = np.interp(obs_wave, filt.wavelength, filt.transmission,
                           left=0.0, right=0.0)
-
-        # Trapezoidal rule weights: average of adjacent intervals
         dw = np.zeros_like(obs_wave)
         dx = np.diff(obs_wave)
         dw[:-1] += dx / 2
         dw[1:] += dx / 2
+        return trans * lightspeed * dw / obs_wave / filt.ab_zero_counts
 
-        # Integration weights: T * lambda * dw / ab_zero_counts -> maggies
-        return trans * obs_wave * dw / filt.ab_zero_counts
+    @staticmethod
+    def _line_weights(obs, rest_line_wave, zred):
+        """Weights such that ``line_flux @ weights`` gives maggies.
+
+        A line of flux F (erg/s/cm^2) is a delta function in F_lambda, so
+        ``maggies = F T(lambda_obs) lambda_obs / ab_zero_counts``
+        (as ``SpecModel.nebline_photometry``).
+        """
+        filt = obs._filter
+        lw = rest_line_wave * (1 + zred)
+        trans = np.interp(lw, filt.wavelength, filt.transmission, left=0.0, right=0.0)
+        return trans * lw / filt.ab_zero_counts
 
     def _rebin(self, model_image, output_shape):
         """Resample model image to the observation pixel grid.

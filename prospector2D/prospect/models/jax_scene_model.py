@@ -8,45 +8,19 @@ from jax.scipy.signal import fftconvolve
 
 from .parameters import ProspectorParams
 from ..sources.constants import to_cgs_at_10pc as to_cgs
-
-
-# WMAP9 cosmology parameters for JAX-compatible luminosity distance
-_H0 = 69.32  # km/s/Mpc
-_Om0 = 0.2865
-_c_km_s = 299792.458  # speed of light in km/s
+from ..sources.constants import lightspeed
+from ..spectral import as_spectral_model
+from ..spectral.cosmology import luminosity_distance_mpc
 
 
 def _luminosity_distance_mpc(z):
-    """JAX-compatible luminosity distance for flat LCDM (WMAP9 parameters).
+    """JAX-compatible luminosity distance (flat LCDM, WMAP9), in Mpc.
 
-    Uses Simpson's rule integration for the comoving distance.
-
-    Parameters
-    ----------
-    z : float or jnp.ndarray
-        Redshift.
-
-    Returns
-    -------
-    d_L : same type as z
-        Luminosity distance in Mpc.
+    Delegates to :func:`prospect.spectral.cosmology.luminosity_distance_mpc`
+    (Simpson's rule on an odd number of points; agrees with astropy WMAP9 to
+    <4e-4 for z < 6).
     """
-    # Comoving distance via numerical integration of 1/E(z)
-    # d_c = (c/H0) * integral_0^z dz' / sqrt(Om0*(1+z')^3 + (1-Om0))
-    n_steps = 100
-    z_grid = jnp.linspace(0.0, z, n_steps)
-    dz = z / (n_steps - 1)
-
-    def e_inv(zp):
-        return 1.0 / jnp.sqrt(_Om0 * (1 + zp)**3 + (1 - _Om0))
-
-    # Simpson's rule
-    y = e_inv(z_grid)
-    integral = (dz / 3.0) * (y[0] + y[-1] + 4 * jnp.sum(y[1:-1:2]) + 2 * jnp.sum(y[2:-2:2]))
-
-    d_c = (_c_km_s / _H0) * integral  # comoving distance in Mpc
-    d_L = (1 + z) * d_c
-    return d_L
+    return luminosity_distance_mpc(z, xp=jnp)
 
 
 __all__ = ["JaxSceneModel"]
@@ -108,20 +82,20 @@ def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
     return trans * obs_wave * dw
 
 
-def _filter_project_all(log_flambda, combined_filter_matrix):
+def _filter_project_all(log_fnu, combined_filter_matrix):
     """Project all pixel spectra through ALL filters in one matmul.
 
     Works in log-space to avoid float32 overflow: exponentiates the
-    log Flambda spectrum once, then dots with pre-normalized filter
+    log F_nu spectrum once, then dots with pre-normalized filter
     weights to get maggies.
 
     Parameters
     ----------
-    log_flambda : jnp.ndarray of shape ``(n_pix, n_wave)``
-        ln(Flambda) in erg/s/cm^2/AA (natural log).
+    log_fnu : jnp.ndarray of shape ``(n_pix, n_wave)``
+        ln(F_nu) in erg/s/cm^2/Hz (natural log), observed frame.
     combined_filter_matrix : jnp.ndarray of shape ``(n_wave, n_filters)``
-        Stacked filter weights (T * lambda * dw / ab_zero_counts),
-        pre-divided by ab_zero_counts so the matmul gives maggies.
+        Stacked F_nu filter weights (T * c * dw / (lambda * ab_zero_counts)),
+        so the matmul gives maggies.
 
     Returns
     -------
@@ -130,20 +104,20 @@ def _filter_project_all(log_flambda, combined_filter_matrix):
     """
     # Clip to float32-safe range; only affects out-of-band wavelengths
     # where combined_filter_matrix is zero.
-    flambda_batch = jnp.exp(jnp.clip(log_flambda, -87.0, 87.0))
-    return flambda_batch @ combined_filter_matrix
+    fnu_batch = jnp.exp(jnp.clip(log_fnu, -87.0, 87.0))
+    return fnu_batch @ combined_filter_matrix
 
 
-def _predict_image(flambda_batch, psf, filter_weights, output_shape, n_y, n_x):
+def _predict_image(fnu_batch, psf, filter_weights, output_shape, n_y, n_x):
     """Generate a model image for one observation.
 
     Parameters
     ----------
-    flambda_batch : jnp.ndarray of shape ``(n_pix, n_wave)``
-        Flux-density spectra in erg/s/cm^2/AA.
+    fnu_batch : jnp.ndarray of shape ``(n_pix, n_wave)``
+        Flux-density spectra in erg/s/cm^2/Hz.
     psf : jnp.ndarray of shape ``(ky, kx)``
     filter_weights : jnp.ndarray of shape ``(n_wave,)``
-        Integration weights: T * lambda * dw / ab_zero_counts.
+        F_nu integration weights: T * c * dw / (lambda * ab_zero_counts).
     output_shape : tuple of (int, int)
         Target observation shape ``(n_y_obs, n_x_obs)``.
     n_y, n_x : int
@@ -154,12 +128,22 @@ def _predict_image(flambda_batch, psf, filter_weights, output_shape, n_y, n_x):
     model_image : jnp.ndarray
         Predicted image in maggies, resampled to observation pixel scale.
     """
-    phot = flambda_batch @ filter_weights
+    phot = fnu_batch @ filter_weights
     model_image = phot.reshape(n_y, n_x)
     model_image = fftconvolve(model_image, psf, mode='same')
     if (n_y, n_x) != output_shape:
         model_image = _rebin(model_image, output_shape)
     return model_image
+
+
+def _line_filter_matrix(line_wave_obs, obs_data_list):
+    """(n_lines, n_filters) weights: line flux [erg/s/cm^2] -> maggies."""
+    cols = []
+    for obs_d in obs_data_list:
+        trans = jnp.interp(line_wave_obs, obs_d["filt_wave"], obs_d["filt_trans"],
+                           left=0.0, right=0.0)
+        cols.append(trans * line_wave_obs / obs_d["ab_zero_counts"])
+    return jnp.stack(cols, axis=1)
 
 
 def jax_predict(theta, sps, obs_data_list, shared_param_names,
@@ -176,12 +160,13 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
     theta : jnp.ndarray of shape ``(ndim,)``
         Free parameter vector.
 
-    sps : JaxSpeculatorBasis
-        JAX spectral source (weights are accessed but not modified).
+    sps : SpectralModel or JaxSpeculatorBasis
+        Per-pixel spectral model (legacy bases are wrapped).
 
     obs_data_list : list of dict
-        Precomputed observation metadata. Each dict contains JAX arrays for
-        ``psf``, ``filter_weights``, ``output_shape``.
+        Precomputed observation metadata (``prepare_obs``): ``psf``,
+        ``output_shape``, and the filter curve (``filt_wave``,
+        ``filt_trans``, ``ab_zero_counts``) used for emission lines.
 
     shared_param_names : list of str
     spatial_param_names : list of str
@@ -190,12 +175,16 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
     config_dict : dict
     n_pix, n_y, n_x : int
     pixel_scale : float
+    combined_filter_matrix : jnp.ndarray (n_wave, n_filters)
+        F_nu -> maggies weights at the reference redshift.
 
     Returns
     -------
     predictions : list of jnp.ndarray
         One predicted image per observation.
     """
+    sm = as_spectral_model(sps, backend="jax")
+
     # Unpack theta into parameter dict
     params = {}
     for k, inds in theta_index.items():
@@ -207,53 +196,30 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
             params[k] = jnp.atleast_1d(jnp.array(info["init"],
                                                    dtype=jnp.float32))
 
-    # Build per-pixel parameter dict for speculator
-    pixel_params = {}
-    for name in shared_param_names:
-        val = params[name]
-        pixel_params[name] = val[0] if val.size == 1 else val
-    for name in spatial_param_names:
-        pixel_params[name] = params[name]
+    # Rest-frame ln L_nu [Lsun/Hz] (mass applied) and lines [Lsun]
+    out = sm.evaluate(params, n_pix=n_pix, xp=jnp)
 
-    sps.update(**pixel_params)
-    theta_batch = sps._build_theta_batch()
-    # Speculator returns ln(Lsun/AA/Msun)
-    log_spec_batch = sps.log_spectrum_batch(theta_batch)
-
-    # Flux normalization in log-space (natural log throughout).
-    # Flambda = Llambda(Lsun/AA/Msun) * mass * Lsun / ((1+z) * 4pi dL^2)
-    # The 1/(1+z) converts from per-rest-AA to per-observed-AA.
-    # where to_cgs = Lsun / (4pi (10pc)^2), dfactor = (dL/10pc)^2
     zred_val = params.get("zred", jnp.array([0.0]))
-    zred = jnp.where(zred_val.size > 0, zred_val[0], 0.0)
+    zred = jnp.reshape(zred_val, (-1,))[0]
 
     lumdist = _luminosity_distance_mpc(zred)
     # Floor at 1e-5 Mpc (= 10 pc, matching to_cgs_at_10pc reference) to
     # avoid division by zero when zred is 0 or very small.
     lumdist = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
+    ln_dfactor = 2.0 * jnp.log(lumdist * 1e5)
 
-    # Prefer logmass (log10 Msun) to avoid exp->log round-trip.
-    # logmass gives exact gradients; linear mass loses precision at
-    # high mass and produces poorly-scaled gradients.
-    _LN10 = jnp.log(10.0)
-    if "logmass" in params:
-        log_mass = params["logmass"] * _LN10   # log10 -> ln
-    else:
-        mass = params["mass"]
-        log_mass = jnp.log(mass)
+    # F_nu = L_nu * Lsun (1+z) / (4 pi d_L^2)  [Prospector flux_norm convention]
+    # Project the linear L_nu first and scale afterwards: the matmul stays in
+    # float32-safe magnitudes and the channel sum never goes through a log.
+    ln_cont_norm = jnp.log(to_cgs) + jnp.log1p(zred) - ln_dfactor
+    all_phot = (out.lnu @ combined_filter_matrix) * jnp.exp(ln_cont_norm)
 
-    log_norms = (log_mass
-                 + jnp.log(to_cgs)
-                 - jnp.log1p(zred)
-                 - 2.0 * jnp.log(lumdist * 1e5))
-    log_flambda = log_spec_batch + log_norms[:, None]
-
-    # Observed-frame wavelengths
-    obs_wave = jnp.array(sps.wavelengths) * (1 + zred)
-
-    # Batched filter projection: one matmul for all filters
-    # combined_filter_matrix has weights T*lambda*dw/ab_zero_counts
-    all_phot = _filter_project_all(log_flambda, combined_filter_matrix)
+    # Emission lines: flux = L * Lsun / (4 pi d_L^2), delta functions in the filters
+    if out.line_lum is not None:
+        line_obs = jnp.asarray(out.line_wave) * (1 + zred)
+        lmat = _line_filter_matrix(line_obs, obs_data_list)
+        line_flux = out.line_lum * jnp.exp(jnp.log(to_cgs) - ln_dfactor)
+        all_phot = all_phot + line_flux @ lmat
 
     # Per-observation PSF convolution and rebinning
     predictions = []
@@ -354,34 +320,42 @@ class JaxSceneModel(ProspectorParams):
         weights, and other per-observation constants into JAX arrays and
         caches them for use in the jitted forward model.
 
+        The continuum filter matrix is computed at the initial ``zred``
+        (fine when ``zred`` is fixed); line weights are recomputed in the
+        forward model from the stored filter curves.
+
         Parameters
         ----------
         observations : list of ImageObservation
-        sps : JaxSpeculatorBasis
+        sps : SpectralModel or JaxSpeculatorBasis
         """
-        # Use a reference wavelength grid for filter weight computation
+        sm = as_spectral_model(sps, backend="jax")
         zred_init = float(np.atleast_1d(
             self.config_dict.get("zred", {}).get("init", 0.0))[0])
-        ref_wave = jnp.array(sps.wavelengths) * (1 + zred_init)
+        ref_wave = np.asarray(sm.wave, dtype=np.float64) * (1 + zred_init)
 
         obs_data_list = []
         combined_cols = []
         for obs in observations:
             filt = obs._filter
-            weights = _compute_filter_weights(
-                filt.wavelength, filt.transmission, ref_wave)
             abc = float(filt.ab_zero_counts)
+            # T * lambda * dw / abc applies to F_lambda; x c / lambda^2 for F_nu
+            weights = np.asarray(_compute_filter_weights(
+                filt.wavelength, filt.transmission, jnp.asarray(ref_wave)))
+            weights = weights * lightspeed / ref_wave**2 / abc
             obs_data_list.append({
                 "psf": jnp.array(obs.psf, dtype=jnp.float32),
-                "filter_weights": weights / abc,
+                "filter_weights": jnp.asarray(weights, dtype=jnp.float32),
                 "output_shape": tuple(obs.flux.shape),
+                "filt_wave": jnp.asarray(filt.wavelength, dtype=jnp.float32),
+                "filt_trans": jnp.asarray(filt.transmission, dtype=jnp.float32),
+                "ab_zero_counts": abc,
             })
-            # Pre-divide by ab_zero_counts so the batched matmul
-            # converts Flambda directly to maggies.
-            combined_cols.append(weights / abc)
+            combined_cols.append(weights)
 
         # (n_wave, n_filters) — one matmul replaces N per-filter projections
-        self._combined_filter_matrix = jnp.stack(combined_cols, axis=1)
+        self._combined_filter_matrix = jnp.asarray(
+            np.stack(combined_cols, axis=1), dtype=jnp.float32)
         self._obs_data_cache = obs_data_list
         self._sps_ref = sps
 
@@ -392,7 +366,7 @@ class JaxSceneModel(ProspectorParams):
         ----------
         theta : ndarray or jnp.ndarray of shape ``(ndim,)``
         observations : list of ImageObservation
-        sps : JaxSpeculatorBasis
+        sps : SpectralModel or JaxSpeculatorBasis
 
         Returns
         -------
@@ -431,7 +405,7 @@ class JaxSceneModel(ProspectorParams):
         Parameters
         ----------
         observations : list of ImageObservation
-        sps : JaxSpeculatorBasis
+        sps : SpectralModel or JaxSpeculatorBasis
         spatial_priors : SpatialPriorSet, optional
             Spatial priors (GMRF, radial AGN, etc.)
         barrier_k : float, optional

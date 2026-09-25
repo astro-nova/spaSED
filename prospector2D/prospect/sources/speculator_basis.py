@@ -8,25 +8,31 @@ except ImportError:
 
 from astropy.cosmology import WMAP9 as cosmo
 
+from ..spectral.speculator import LN_MAGGIES_10PC_OFFSET
+
 
 __all__ = ["SpeculatorBasis"]
 
 
-# Default parameter mapping for the Prospector-alpha model.
+# Default parameter mapping for the stock Prospector-alpha speculator models.
 # Each entry: (prospector_param_name, theta_index_or_slice, transform_func)
 # The transform converts from standard prospector conventions to speculator's
-# native input space.
+# native input space.  Conventions were verified against python-fsps (see
+# MODULAR_SPECTRAL_MODEL.md): logzsol, logsfr_ratios and gas_logz enter in
+# log10 (Prospector units, *not* ln), dust2 as sqrt(tau_V), fagn and agn_tau
+# as natural logs.  The network output is ln(F_nu / maggies) for 1 Msun formed
+# at 10 pc; subtract LN_MAGGIES_10PC_OFFSET to get ln(L_nu / (Lsun/Hz)).
 _LN10 = np.log(10.0)
 
 DEFAULT_PARAM_MAP = [
-    ("logzsol",        0,           lambda x: x * _LN10),         # log10 -> ln
-    ("logsfr_ratios",  slice(1, 7), None),                        # already ln
+    ("logzsol",        0,           None),                        # log10, direct
+    ("logsfr_ratios",  slice(1, 7), None),                        # log10, direct
     ("dust2",          7,           lambda x: np.sqrt(x)),        # tau -> sqrt(tau)
     ("dust_index",     8,           None),                        # direct
-    ("dust1_fraction", 9,           None),                        # direct
+    ("dust1_fraction", 9,           None),                        # tau1/tau2 (Prospector dust_ratio)
     ("fagn",           10,          lambda x: np.log(np.maximum(x, 1e-5))),   # -> ln (floor at training min)
     ("agn_tau",        11,          lambda x: np.log(np.maximum(x, 5.0))),    # -> ln (floor at training min)
-    ("gas_logz",       12,          lambda x: x * _LN10),         # log10 -> ln
+    ("gas_logz",       12,          None),                        # log10, direct
     ("zred",           13,          None),                        # direct
 ]
 
@@ -74,9 +80,9 @@ class SpeculatorBasis(object):
 
     Notes
     -----
-    The emulated spectrum already includes dust attenuation, AGN emission,
-    and nebular emission. Emission line marginalization features in
-    ``SpecModel`` are therefore not available when using this source.
+    The emulated spectrum includes dust attenuation, dust emission, the AGN
+    torus and the nebular *continuum*, but not nebular emission lines; add
+    those with :class:`prospect.spectral.NebularLines`.
 
     The ``mass`` parameter is not part of the speculator theta vector; it is
     handled by ``SpecModel.flux_norm()`` which scales the unit-mass spectrum
@@ -181,7 +187,7 @@ class SpeculatorBasis(object):
             Rest-frame wavelength in Angstroms.
 
         spectrum : ndarray of shape ``(nwave,)``
-            Spectral luminosity density in Lsun/AA per solar mass formed.
+            L_nu in Lsun/Hz per solar mass formed.
 
         mass_fraction : float
             Fraction of formed stellar mass still surviving. Returns 1.0
@@ -195,16 +201,16 @@ class SpeculatorBasis(object):
         log_spec_full = np.concatenate(log_specs)
 
         # Select unique wavelength entries (handles any overlap at boundaries)
-        # Speculator outputs ln(Lsun/AA/Msun)
-        spec = np.exp(log_spec_full[self._wave_idx])
+        # Speculator outputs ln(maggies at 10 pc per Msun formed) -> Lsun/Hz
+        spec = np.exp(log_spec_full[self._wave_idx] - LN_MAGGIES_10PC_OFFSET)
 
         return self._wavelengths.copy(), spec, 1.0
 
     def get_galaxy_elines(self):
         """Return emission line wavelengths and luminosities.
 
-        Returns empty arrays because speculator's prediction already includes
-        nebular emission in the continuum spectrum.
+        Returns empty arrays: the emulator has no emission lines (use
+        ``prospect.spectral.NebularLines``).
 
         Returns
         -------
@@ -346,8 +352,9 @@ class SpeculatorBasis(object):
         Returns
         -------
         log_spec : ndarray of shape ``(n_pix, n_wave)``
-            Log-spectrum (ln of Lsun/AA per Msun formed) at the
-            stitched wavelength grid.
+            ln(F_nu / maggies) of 1 Msun formed at 10 pc (stock models) at the
+            stitched wavelength grid; subtract ``LN_MAGGIES_10PC_OFFSET`` for
+            ln(L_nu / (Lsun/Hz)).
         """
         log_specs = [m.log_spectrum_(theta_batch) for m in self._models]
         log_spec_full = np.concatenate(log_specs, axis=-1)

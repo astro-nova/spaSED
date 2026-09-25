@@ -187,24 +187,32 @@ def add_igm(wave, spec, zred=None, igm_factor=1.0, add_igm_absorption=None, **kw
 
 #---------------- AGN torus emission ----------------
 
-SPS_HOME = os.getenv('SPS_HOME')
-Nenkova2008 = np.genfromtxt(os.path.join(SPS_HOME, 'dust', 'Nenkova08_y010_torusg_n10_q2.0.dat'),
+agndust_tau = np.array([5.0, 10.0, 20.0, 30.0, 40.0, 60.0, 80.0, 100.0, 150.0])
+nagndust = agndust_tau.shape[0] # =9, number of optical depths for AGN dust models
+_NENKOVA = None
+
+
+def _load_nenkova2008():
+    """Read the Nenkova+08 torus library from $SPS_HOME on first use.
+
+    Loading lazily keeps ``import prospect`` working without FSPS data.
+    """
+    global _NENKOVA
+    if _NENKOVA is None:
+        sps_home = os.getenv('SPS_HOME')
+        if sps_home is None:
+            raise EnvironmentError("SPS_HOME must be set to use the AGN torus model")
+        tab = np.genfromtxt(os.path.join(sps_home, 'dust', 'Nenkova08_y010_torusg_n10_q2.0.dat'),
                             dtype=[('wave', 'f8'),
-                                   ('fnu_5', '<U20'), ('fnu_10', '<U20'), ('fnu_20', '<U20'), 
-                                   ('fnu_30', '<U20'), ('fnu_40', '<U20'), ('fnu_60', '<U20'), 
+                                   ('fnu_5', '<U20'), ('fnu_10', '<U20'), ('fnu_20', '<U20'),
+                                   ('fnu_30', '<U20'), ('fnu_40', '<U20'), ('fnu_60', '<U20'),
                                    ('fnu_80', '<U20'), ('fnu_100', '<U20'), ('fnu_150', '<U20')],
                             delimiter='   ', skip_header=4)
-agndust_tau = np.array([5.0, 10.0, 20.0, 30.0, 40.0, 60.0, 80.0, 100.0, 150.0])
-agndust_lam = Nenkova2008['wave']
-nagndust = agndust_tau.shape[0] # =9, number of optical depths for AGN dust models
-nagndust_spec = Nenkova2008['wave'].shape[0] # =125, number of spectral points in the input library
-
-agndust_specinit = [Nenkova2008['fnu_5'],  Nenkova2008['fnu_10'], Nenkova2008['fnu_20'],
-                    Nenkova2008['fnu_30'], Nenkova2008['fnu_40'], Nenkova2008['fnu_60'],
-                    Nenkova2008['fnu_80'], Nenkova2008['fnu_100'], Nenkova2008['fnu_150']]
-agndust_specinit = np.vstack(agndust_specinit).T
-agndust_specinit = np.array(agndust_specinit, dtype=np.float64)
-# agndust_specinit[agndust_lam<3e4,:] = 0
+        spec = np.vstack([tab['fnu_5'], tab['fnu_10'], tab['fnu_20'],
+                          tab['fnu_30'], tab['fnu_40'], tab['fnu_60'],
+                          tab['fnu_80'], tab['fnu_100'], tab['fnu_150']]).T
+        _NENKOVA = (tab['wave'], np.array(spec, dtype=np.float64))
+    return _NENKOVA
 
 def agn_torus(wave, agn_tau):
     """AGN torus emission based on Nenkova+2008
@@ -214,6 +222,8 @@ def agn_torus(wave, agn_tau):
 
     returns an AGN torus spectrum, interpolated on the input wavelength grid and agn_tau
     """
+    agndust_lam, agndust_specinit = _load_nenkova2008()
+    nagndust_spec = agndust_lam.shape[0]
     agndust_spec = np.zeros((len(wave), nagndust), dtype=np.float64)
 
     # interpolate data onto wave

@@ -1,0 +1,784 @@
+"""Core of the modular spectral model.
+
+A :class:`SpectralModel` is an ordered set of *components* that together turn a
+parameter dictionary into, for every model pixel, a rest-frame continuum and
+a set of emission-line luminosities.  Components come in three kinds:
+
+``emitter``
+    Produces named *channels*: continuum channels (``ln L_nu`` in Lsun/Hz on
+    the model wavelength grid, shape ``(n_pix, n_wave)``) and/or line channels
+    (``L`` in Lsun, shape ``(n_pix, n_lines)``).  Each channel is flagged as
+    already attenuated or not.  Examples: an SED emulator, nebular lines, an
+    AGN accretion disk.
+
+``stage``
+    Transforms existing channels, e.g. dust attenuation or IGM absorption.
+
+``derived``
+    Adds parameters and/or quantities computed from other parameters, e.g.
+    ``dust1 = dust_ratio * dust2`` or a mapping between parameterisations.
+
+Components talk to each other in two ways:
+
+* **Parameters** are shared by name.  If two components declare ``dust2``
+  they see the same (per-pixel) value.
+* **Quantities** are physical intermediate products (``sfr_young``,
+  ``logzsol``, ``ln_L5500_intrinsic``, ...).  A component lists the
+  quantities it ``provides`` and ``requires``; :class:`SpectralModel`
+  resolves every requirement once, at construction, in this order:
+
+  1. an explicit tie, ``ties={"sfr_young": ...}``;
+  2. the first component that provides it;
+  3. a parameter of the same name.
+
+  Anything unresolved raises immediately, naming the component that needs it.
+  This is what links e.g. the nebular emission to the SFH of whatever stellar
+  emulator is in use, without either knowing about the other.
+
+Everything numerical is written against an array namespace ``xp`` that is
+either :mod:`numpy` or :mod:`jax.numpy`, so the same components serve the
+numpy scene model and the jit/grad-able JAX scene model.
+
+Units
+-----
+continuum : ln L_nu, L_nu in Lsun/Hz, absolute (mass already applied), rest frame
+lines     : L in Lsun, rest-frame vacuum wavelengths in Angstrom
+"""
+
+from dataclasses import dataclass, field
+from collections import OrderedDict
+
+import numpy as np
+
+
+__all__ = ["Parameter", "OPTIONAL", "Component", "Emitter", "Stage",
+           "Derived", "param_quantity", "SpectralModel", "SpectralOutput",
+           "ChannelInfo", "Output",
+           "get_xp", "is_jax", "pixel_param", "as_float", "backend_const", "LN10",
+           "LN_FLOOR"]
+
+LN10 = float(np.log(10.0))
+
+# Floor for log-luminosities that would otherwise be -inf (float32 safe).
+LN_FLOOR = -80.0
+
+
+class _Optional:
+    """Sentinel default: the parameter may be absent (then it is not in ``p``)."""
+
+    def __repr__(self):
+        return "OPTIONAL"
+
+
+OPTIONAL = _Optional()
+
+
+def get_xp(backend):
+    """Return the array namespace for a backend name or module."""
+    if backend is None or backend in ("numpy", "np") or backend is np:
+        return np
+    if isinstance(backend, str) and backend in ("jax", "jnp"):
+        import jax.numpy as jnp
+        return jnp
+    if hasattr(backend, "asarray"):
+        return backend
+    raise ValueError(f"Unknown backend {backend!r}; use 'numpy' or 'jax'")
+
+
+def is_jax(xp):
+    return xp is not np
+
+
+def as_float(x, xp):
+    """Convert to the backend's default float type."""
+    if xp is np:
+        return np.asarray(x, dtype=np.float64)
+    return xp.asarray(x, dtype=xp.result_type(float))
+
+
+def backend_const(x, xp):
+    """Convert a numpy constant for caching; never returns a JAX tracer.
+
+    Inside ``jax.jit`` every jnp operation is staged, so constants that are
+    cached across calls must be created under ``ensure_compile_time_eval``.
+    """
+    if xp is np:
+        return np.asarray(x, dtype=np.float64)
+    import jax
+    with jax.ensure_compile_time_eval():
+        return xp.asarray(np.asarray(x), dtype=xp.result_type(float))
+
+
+@dataclass(frozen=True)
+class Parameter:
+    """Declaration of a parameter a component reads.
+
+    Parameters
+    ----------
+    name : str
+    default : float, array, None or OPTIONAL
+        ``None`` means required; ``OPTIONAL`` means it may be absent.
+    units, doc : str
+    n : int
+        Number of values per pixel (e.g. 6 for ``logsfr_ratios``).
+    shared : bool
+        Must be one value for the whole scene (e.g. ``zred``).  Returned as a
+        scalar (``n == 1``) or ``(n,)`` array instead of per-pixel.
+    """
+    name: str
+    default: object = None
+    units: str = ""
+    doc: str = ""
+    n: int = 1
+    shared: bool = False
+
+
+@dataclass(frozen=True)
+class ChannelInfo:
+    """Static description of a channel produced by an emitter."""
+    kind: str            # "continuum" or "lines"
+    attenuated: bool     # True if dust is already applied by the emitter
+
+
+def pixel_param(params, spec, n_pix, xp):
+    """Fetch a parameter from a parameter dict and broadcast it per pixel.
+
+    Scalars (or length-``n`` vectors) are treated as shared and broadcast;
+    ``n_pix`` (or ``n_pix * n``) sized arrays are treated as spatial.
+
+    Returns
+    -------
+    value : array of shape ``(n_pix,)`` or ``(n_pix, n)``; scalar or ``(n,)``
+        if ``spec.shared``.  ``None`` if the parameter is absent and OPTIONAL.
+    """
+    val = params.get(spec.name, None)
+    if val is None:
+        if spec.default is OPTIONAL:
+            return None
+        if spec.default is None:
+            raise KeyError(f"Required parameter '{spec.name}' is missing "
+                           f"from the parameter dictionary")
+        val = spec.default
+    val = as_float(val, xp)
+    size = int(np.prod(val.shape)) if val.ndim else 1
+    n = spec.n
+    if size == 1 and n > 1:
+        val = xp.broadcast_to(val.reshape(()), (n,))
+        size = n
+    if spec.shared:
+        if size != n:
+            raise ValueError(f"Parameter '{spec.name}' must be shared "
+                             f"(size {n}), got size {size}")
+        return val.reshape(()) if n == 1 else val.reshape(n)
+    if n == 1:
+        if size == 1:
+            return xp.broadcast_to(val.reshape(()), (n_pix,))
+        if size == n_pix:
+            return val.reshape(n_pix)
+    else:
+        if size == n:
+            return xp.broadcast_to(val.reshape(1, n), (n_pix, n))
+        if size == n_pix * n:
+            return val.reshape(n_pix, n)
+    raise ValueError(f"Parameter '{spec.name}' has size {size}; expected "
+                     f"{n} (shared) or {n_pix * n} (n_pix={n_pix} x {n})")
+
+
+@dataclass
+class Output:
+    """What a component returns from ``__call__``.
+
+    ``continuum`` maps channel -> ln L_nu array ``(n_pix, n_wave)``;
+    ``lines`` maps channel -> L array ``(n_pix, n_lines_of_channel)``;
+    ``quantities`` maps quantity name -> value; ``params`` holds parameter
+    overrides visible to later components.
+    """
+    continuum: dict = field(default_factory=dict)
+    lines: dict = field(default_factory=dict)
+    quantities: dict = field(default_factory=dict)
+    params: dict = field(default_factory=dict)
+
+
+class Context:
+    """Mutable per-evaluation state passed to every component."""
+
+    def __init__(self, model, n_pix, xp):
+        self.model = model
+        self.wave = model.wave
+        self.n_pix = n_pix
+        self.xp = xp
+        self.continuum = OrderedDict()   # channel -> ln L_nu
+        self.lines = OrderedDict()       # channel -> L
+        self.attenuated = {}             # channel -> bool
+
+    def line_wave(self, channel):
+        return self.model.line_waves[channel]
+
+
+class Component:
+    """Base class for all spectral components.
+
+    Subclasses set ``kind`` and fill ``parameters``, ``requires``,
+    ``optional_requires`` and ``provides`` (usually in ``__init__``), and
+    implement ``__call__(p, q, ctx, xp) -> Output`` where ``p`` is the dict
+    of per-pixel parameters and ``q`` the dict of resolved required quantities.
+    """
+    kind = "component"
+
+    def __init__(self, name=None):
+        self.name = name or type(self).__name__
+        self.parameters = []
+        self.requires = []
+        self.optional_requires = []
+        self.provides = []
+        self._consts = {}
+
+    # --- hooks -------------------------------------------------------------
+    def wavelength_grid(self):
+        """Rest-frame wavelength grid (Angstrom) this component defines, or None."""
+        return None
+
+    def setup(self, model):
+        """Called once by the SpectralModel after the wavelength grid is set."""
+        pass
+
+    def __call__(self, p, q, ctx, xp):
+        raise NotImplementedError
+
+    def describe(self):
+        return ""
+
+    # --- helpers -----------------------------------------------------------
+    def const(self, key, xp, builder=None):
+        """Cache numpy constants converted to the backend of ``xp``."""
+        ck = (key, "np" if xp is np else "jax")
+        if ck not in self._consts:
+            value = builder() if builder is not None else getattr(self, key)
+            self._consts[ck] = backend_const(value, xp)
+        return self._consts[ck]
+
+
+class Emitter(Component):
+    """A component that produces continuum and/or line channels."""
+    kind = "emitter"
+    #: dict channel name -> ChannelInfo, set by subclasses
+    channels = {}
+
+    def line_wavelengths(self, channel):
+        """Rest wavelengths (Angstrom) of the lines of a line channel."""
+        raise NotImplementedError
+
+
+class Stage(Component):
+    """A component that transforms existing channels."""
+    kind = "stage"
+
+
+class Derived(Component):
+    """Computes parameters/quantities from a function.
+
+    Parameters
+    ----------
+    func : callable ``f(p, q, xp) -> dict``
+        Returns a dict; keys in ``param_names`` become parameter overrides,
+        keys in ``quantity_names`` become provided quantities.
+    parameters : list of Parameter
+        Parameters ``func`` reads.
+    requires : list of str
+        Quantities ``func`` reads (available in ``q``).
+    outputs_params, outputs_quantities : list of str
+    """
+
+    kind = "derived"
+
+    def __init__(self, func, parameters=(), requires=(),
+                 outputs_params=(), outputs_quantities=(), name=None):
+        super().__init__(name=name or getattr(func, "__name__", "derived"))
+        self.func = func
+        self.parameters = list(parameters)
+        self.requires = list(requires)
+        self.outputs_params = list(outputs_params)
+        self.provides = list(outputs_quantities)
+
+    def __call__(self, p, q, ctx, xp):
+        res = self.func(p, q, xp)
+        out = Output()
+        for k, v in res.items():
+            if k in self.outputs_params:
+                out.params[k] = v
+            elif k in self.provides:
+                out.quantities[k] = v
+            else:
+                raise KeyError(f"{self.name}: output '{k}' not declared")
+        return out
+
+
+def param_quantity(quantity, param, log=False, default=0.0, units="", doc=""):
+    """A Derived component that turns a (free) parameter into a quantity.
+
+    Use it to *untie* a quantity from its default provider, e.g. make the
+    nebular SFR a free spatial parameter instead of the emulator's SFH::
+
+        SpectralModel([..., param_quantity("sfr_young", "log_sfr_young", log=True)],
+                      ties={"sfr_young": "from:log_sfr_young"})
+
+    Parameters
+    ----------
+    quantity : str   name of the provided quantity
+    param : str      parameter name (also the component name)
+    log : bool       parameter is log10 of the quantity
+    """
+    def f(p, q, xp):
+        v = p[param]
+        return {quantity: 10**v if log else v}
+    return Derived(f, parameters=[Parameter(param, default, units, doc)],
+                   outputs_quantities=[quantity], name=param)
+
+
+@dataclass
+class SpectralOutput:
+    """Result of :meth:`SpectralModel.evaluate`.
+
+    Attributes
+    ----------
+    wave : ndarray (n_wave,)
+        Rest-frame wavelength grid, Angstrom.
+    ln_lnu : array (n_pix, n_wave)
+        ln of the total continuum L_nu in Lsun/Hz (absolute).
+    lnu : array (n_pix, n_wave)
+        The same in linear units (use this for photometry).
+    line_wave : ndarray (n_lines,)
+        Rest-frame wavelengths of the model line list (union over emitters).
+    line_lum : array (n_pix, n_lines) or None
+        Total line luminosities in Lsun (after attenuation stages).
+    channels : dict
+        Per-channel arrays (continuum: ln L_nu, lines: L on channel's own
+        line list) after all stages.
+    quantities : dict
+        All provided quantities, keyed ``"component.quantity"``.
+    """
+    wave: np.ndarray
+    ln_lnu: object
+    lnu: object
+    line_wave: np.ndarray
+    line_lum: object
+    channels: dict
+    quantities: dict
+
+
+_KIND_RANK = {"derived": 0, "emitter": 1, "stage": 2}
+
+
+class SpectralModel:
+    """Composable per-pixel spectral model.
+
+    Parameters
+    ----------
+    components : list of Component
+    ties : dict, optional
+        Explicit sources for required quantities.  Values can be
+        ``"param:<name>"`` (read a parameter, which becomes declared),
+        ``"from:<component name>"`` (use that component's provided value),
+        or a callable ``f(p, xp) -> array``.  A key can be qualified as
+        ``"<component>.<quantity>"`` to tie only for one consumer.
+    wave : array, optional
+        Rest-frame wavelength grid.  Default: the first emitter that defines one.
+    backend : "numpy" or "jax"
+        Default array backend for :meth:`evaluate`.
+    """
+
+    def __init__(self, components, ties=None, wave=None, backend="numpy"):
+        self.components = list(components)
+        names = [c.name for c in self.components]
+        dup = {n for n in names if names.count(n) > 1}
+        if dup:
+            raise ValueError(f"Component names must be unique; duplicated: {dup}")
+        self._by_name = {c.name: c for c in self.components}
+        self.ties = dict(ties or {})
+        self.xp = get_xp(backend)
+
+        # --- wavelength grid ---
+        if wave is None:
+            for c in self.components:
+                w = c.wavelength_grid()
+                if w is not None:
+                    wave = w
+                    break
+        if wave is None:
+            raise ValueError("No component defines a wavelength grid; pass wave=")
+        self.wave = np.asarray(wave, dtype=np.float64)
+
+        # --- channels ---
+        self.channels = OrderedDict()
+        for c in self.components:
+            for ch, info in getattr(c, "channels", {}).items():
+                if ch in self.channels:
+                    raise ValueError(f"Channel '{ch}' produced by two components")
+                self.channels[ch] = (c.name, info)
+
+        for c in self.components:
+            c.setup(self)
+
+        # --- line list (union over line channels) ---
+        self.line_waves = OrderedDict()
+        for ch, (cname, info) in self.channels.items():
+            if info.kind == "lines":
+                self.line_waves[ch] = np.asarray(
+                    self._by_name[cname].line_wavelengths(ch), dtype=np.float64)
+        self._build_line_union()
+
+        # --- parameters (union) and quantity resolution ---
+        self._collect_parameters()
+        self._resolve_quantities()
+        self._order = self._toposort()
+
+    # ------------------------------------------------------------------
+    # construction helpers
+    # ------------------------------------------------------------------
+    def _build_line_union(self, tol=0.5):
+        """Union line list; lines of *different* channels within ``tol`` AA merge.
+
+        Lines within one channel are never merged, so e.g. the full FSPS list
+        survives intact and AGN lines map onto its entries.
+        """
+        union = []
+        assign = {}
+        for ch, w in self.line_waves.items():
+            taken = set()
+            slots = []
+            for lam in w:
+                cand = [j for j, u in enumerate(union)
+                        if abs(lam - u) < tol and j not in taken]
+                if cand:
+                    j = min(cand, key=lambda j: abs(lam - union[j]))
+                else:
+                    union.append(float(lam))
+                    j = len(union) - 1
+                taken.add(j)
+                slots.append(j)
+            assign[ch] = slots
+        order = np.argsort(union, kind="stable")
+        rank = np.empty(len(union), dtype=int)
+        rank[order] = np.arange(len(union))
+        self.line_wave = np.asarray(union, dtype=np.float64)[order]
+        self._line_maps = {}
+        for ch, slots in assign.items():
+            m = np.zeros((len(slots), len(self.line_wave)))
+            m[np.arange(len(slots)), rank[slots]] = 1.0
+            self._line_maps[ch] = m
+
+    def _collect_parameters(self):
+        self.parameters = OrderedDict()
+        self._param_owners = {}
+        extra = []
+        for key, src in self.ties.items():
+            if isinstance(src, str) and src.startswith("param:"):
+                extra.append(Parameter(src[len("param:"):], default=None,
+                                       doc=f"tied to quantity '{key}'"))
+        for c in self.components:
+            for spec in c.parameters:
+                self._add_param(spec, c.name)
+        for spec in extra:
+            self._add_param(spec, "ties")
+
+    def _add_param(self, spec, owner):
+        name = spec.name
+        if name in self.parameters:
+            old = self.parameters[name]
+            if old.n != spec.n or old.shared != spec.shared:
+                raise ValueError(f"Parameter '{name}' declared inconsistently "
+                                 f"by {self._param_owners[name]} and {owner}")
+            # required wins over defaults; OPTIONAL loses to anything
+            if spec.default is None or old.default is OPTIONAL:
+                self.parameters[name] = spec
+            self._param_owners[name].append(owner)
+        else:
+            self.parameters[name] = spec
+            self._param_owners[name] = [owner]
+
+    def _resolve_quantities(self):
+        self._sources = {}
+        providers = OrderedDict()
+        for c in self.components:
+            for qn in c.provides:
+                providers.setdefault(qn, c.name)
+        for c in self.components:
+            for qn in list(c.requires) + list(c.optional_requires):
+                optional = qn not in c.requires
+                src = self._find_source(c, qn, providers)
+                if src is None and not optional:
+                    raise ValueError(
+                        f"Component '{c.name}' requires quantity '{qn}', but no "
+                        f"component provides it and it is not a parameter. "
+                        f"Add a provider, a parameter '{qn}', or "
+                        f"ties={{'{qn}': ...}}.")
+                self._sources[(c.name, qn)] = src
+
+    def _find_source(self, comp, qn, providers):
+        for key in (f"{comp.name}.{qn}", qn):
+            if key in self.ties:
+                t = self.ties[key]
+                if callable(t):
+                    return ("callable", t)
+                if isinstance(t, str) and t.startswith("param:"):
+                    return ("param", t[len("param:"):])
+                if isinstance(t, str) and t.startswith("from:"):
+                    cname = t[len("from:"):]
+                    if cname not in self._by_name or qn not in self._by_name[cname].provides:
+                        raise ValueError(f"Tie {key!r}: component '{cname}' "
+                                         f"does not provide '{qn}'")
+                    return ("component", cname)
+                raise ValueError(f"Cannot interpret tie {key!r}: {t!r}")
+        if qn in providers and providers[qn] != comp.name:
+            return ("component", providers[qn])
+        if qn in self.parameters:
+            return ("param", qn)
+        return None
+
+    def _toposort(self):
+        deps = {c.name: set() for c in self.components}
+        for (cname, qn), src in self._sources.items():
+            if src is not None and src[0] == "component":
+                deps[cname].add(src[1])
+        pos = {c.name: i for i, c in enumerate(self.components)}
+        done, order = set(), []
+        remaining = list(self.components)
+        while remaining:
+            ready = [c for c in remaining if deps[c.name] <= done]
+            if not ready:
+                raise ValueError("Cyclic quantity dependencies between: "
+                                 f"{[c.name for c in remaining]}")
+            nxt = min(ready, key=lambda c: (_KIND_RANK.get(c.kind, 1), pos[c.name]))
+            order.append(nxt)
+            done.add(nxt.name)
+            remaining.remove(nxt)
+        return order
+
+    # ------------------------------------------------------------------
+    # evaluation
+    # ------------------------------------------------------------------
+    def infer_n_pix(self, params):
+        n_pix = 1
+        for name, spec in self.parameters.items():
+            if spec.shared or name not in params:
+                continue
+            size = int(np.size(params[name]))
+            if size > spec.n:
+                n_pix = max(n_pix, size // spec.n)
+        return n_pix
+
+    def evaluate(self, params, n_pix=None, xp=None, return_channels=False):
+        """Evaluate the model for every pixel.
+
+        Parameters
+        ----------
+        params : dict
+            Parameter values.  Shared parameters are scalars (or length ``N``),
+            spatial ones have ``n_pix`` (or ``n_pix * N``) elements.
+        n_pix : int, optional
+            Number of pixels; inferred from parameter sizes if omitted.
+        xp : module, optional
+            Array namespace override (``numpy`` or ``jax.numpy``).
+
+        Returns
+        -------
+        SpectralOutput
+        """
+        xp = self.xp if xp is None else get_xp(xp)
+        if n_pix is None:
+            n_pix = self.infer_n_pix(params)
+
+        p = {}
+        for name, spec in self.parameters.items():
+            v = pixel_param(params, spec, n_pix, xp)
+            if v is not None:
+                p[name] = v
+
+        ctx = Context(self, n_pix, xp)
+        provided = {}
+        for comp in self._order:
+            q = {}
+            for qn in list(comp.requires) + list(comp.optional_requires):
+                src = self._sources.get((comp.name, qn))
+                if src is None:
+                    continue
+                how, what = src
+                if how == "component":
+                    q[qn] = provided[(what, qn)]
+                elif how == "param":
+                    q[qn] = p[what]
+                else:
+                    q[qn] = what(p, xp)
+            out = comp(p, q, ctx, xp)
+            p.update(out.params)
+            for k, v in out.quantities.items():
+                provided[(comp.name, k)] = v
+            for ch, v in out.continuum.items():
+                ctx.continuum[ch] = v
+            for ch, v in out.lines.items():
+                ctx.lines[ch] = v
+
+        # --- sum continuum channels in linear space ---
+        # (cheaper than logaddexp, especially for gradients; under jit the
+        # log below is dead code if only ``lnu`` is used downstream)
+        lnu = None
+        for ch, v in ctx.continuum.items():
+            e = xp.exp(xp.clip(v, LN_FLOOR, 87.0))
+            lnu = e if lnu is None else lnu + e
+        if lnu is None:
+            lnu = xp.full((n_pix, len(self.wave)), float(np.exp(LN_FLOOR)))
+        ln_tot = xp.log(lnu)
+
+        # --- map line channels onto the union line list ---
+        line_lum = None
+        for ch, v in ctx.lines.items():
+            contrib = v @ self.const_line_map(ch, xp)
+            line_lum = contrib if line_lum is None else line_lum + contrib
+
+        channels = {}
+        if return_channels:
+            channels.update(ctx.continuum)
+            channels.update(ctx.lines)
+        quantities = {f"{c}.{k}": v for (c, k), v in provided.items()}
+        return SpectralOutput(wave=self.wave, ln_lnu=ln_tot, lnu=lnu,
+                              line_wave=self.line_wave, line_lum=line_lum,
+                              channels=channels, quantities=quantities)
+
+    def const_line_map(self, ch, xp):
+        key = ("_line_map", ch, "np" if xp is np else "jax")
+        cache = self.__dict__.setdefault("_consts", {})
+        if key not in cache:
+            cache[key] = backend_const(self._line_maps[ch], xp)
+        return cache[key]
+
+    @property
+    def has_lines(self):
+        return len(self.line_wave) > 0
+
+    # ------------------------------------------------------------------
+    # conveniences
+    # ------------------------------------------------------------------
+    def spectrum(self, params, n_pix=None, line_sigma_kms=100.0, wave=None):
+        """Linear L_nu (Lsun/Hz) with emission lines drawn as Gaussians.
+
+        Numpy only; for plotting and 1D comparisons.  Line flux is spread as
+        ``L_line * G(lambda) * lambda^2 / c`` so it integrates to ``L_line``
+        over frequency.
+
+        Returns
+        -------
+        wave : ndarray (n_wave,)
+        lnu : ndarray (n_pix, n_wave)
+        """
+        from ..sources.constants import lightspeed, ckms
+        out = self.evaluate(params, n_pix=n_pix, xp=np)
+        w = self.wave if wave is None else np.asarray(wave, dtype=float)
+        lnu = np.exp(out.ln_lnu)
+        if wave is not None:
+            lnu = np.array([np.interp(w, self.wave, row) for row in lnu])
+        if out.line_lum is not None and self.has_lines:
+            sig = self.line_wave * line_sigma_kms / ckms
+            g = (np.exp(-0.5 * ((w[:, None] - self.line_wave[None, :]) / sig)**2)
+                 / (np.sqrt(2 * np.pi) * sig))              # 1/AA
+            g = g * (w[:, None]**2 / lightspeed)            # -> 1/Hz
+            lnu = lnu + out.line_lum @ g.T
+        return w, lnu
+
+    def parameter_table(self):
+        """List of dicts describing all parameters (name, n, default, units, owners)."""
+        rows = []
+        for name, spec in self.parameters.items():
+            rows.append(dict(name=name, n=spec.n, shared=spec.shared,
+                             default=spec.default, units=spec.units,
+                             doc=spec.doc, used_by=list(self._param_owners[name])))
+        return rows
+
+    def config_template(self):
+        """Prospector-style parameter specs (all fixed at defaults).
+
+        Split the result into ``shared_config`` / ``spatial_config`` and set
+        ``isfree`` and priors for the parameters you want to fit.
+        """
+        cfg = OrderedDict()
+        for name, spec in self.parameters.items():
+            init = spec.default
+            if init is None or init is OPTIONAL:
+                init = 0.0
+            cfg[name] = {"N": spec.n, "isfree": False,
+                         "init": np.atleast_1d(init).astype(float),
+                         "units": spec.units}
+        return cfg
+
+    def describe(self):
+        """Human-readable summary of components, channels, links and parameters."""
+        lines = ["SpectralModel", "=" * 13,
+                 f"wavelength grid: {len(self.wave)} points, "
+                 f"{self.wave.min():.0f}-{self.wave.max():.0f} AA (rest)",
+                 f"line list: {len(self.line_wave)} lines", "",
+                 "Evaluation order:"]
+        for c in self._order:
+            lines.append(f"  [{c.kind}] {c.name}")
+            chans = getattr(c, "channels", {})
+            for ch, info in chans.items():
+                lines.append(f"      channel {ch}: {info.kind}, "
+                             f"{'pre-attenuated' if info.attenuated else 'intrinsic'}")
+            for qn in c.provides:
+                lines.append(f"      provides {qn}")
+            for qn in list(c.requires) + list(c.optional_requires):
+                src = self._sources.get((c.name, qn))
+                if src is None:
+                    s = "(optional, not available)"
+                elif src[0] == "component":
+                    s = f"<- {src[1]}"
+                elif src[0] == "param":
+                    s = f"<- parameter '{src[1]}'"
+                else:
+                    s = "<- callable tie"
+                lines.append(f"      requires {qn} {s}")
+            extra = c.describe()
+            if extra:
+                lines.extend("      " + s for s in extra.splitlines())
+        lines += ["", "Parameters (name [n] default units : used by):"]
+        for r in self.parameter_table():
+            d = "required" if r["default"] is None else r["default"]
+            sh = " shared" if r["shared"] else ""
+            lines.append(f"  {r['name']:16s} [{r['n']}]{sh} default={d} "
+                         f"{r['units']} : {', '.join(r['used_by'])}")
+        return "\n".join(lines)
+
+    def __repr__(self):
+        return self.describe()
+
+    # ------------------------------------------------------------------
+    # 1D Prospector adapter
+    # ------------------------------------------------------------------
+    def get_galaxy_spectrum(self, **params):
+        """Prospector ``sps`` interface: rest-frame L_nu per Msun formed.
+
+        Returns ``(wave, spec, mfrac)`` with ``spec`` in Lsun/Hz per Msun
+        formed so that ``SpecModel.flux_norm()`` can apply the mass.
+        """
+        out = self.evaluate(params, n_pix=1, xp=np)
+        mass = self._mass_formed(out, params)
+        self._last_1d = (out, mass)
+        return self.wave.copy(), np.exp(out.ln_lnu[0]) / mass, 1.0
+
+    def get_galaxy_elines(self):
+        """Prospector ``sps`` interface: line wavelengths and Lsun per Msun formed."""
+        out, mass = self._last_1d
+        if out.line_lum is None:
+            return self.line_wave.copy(), np.zeros(len(self.line_wave))
+        return self.line_wave.copy(), np.asarray(out.line_lum[0]) / mass
+
+    @staticmethod
+    def _mass_formed(out, params):
+        for k, v in out.quantities.items():
+            if k.endswith(".mass_formed"):
+                return float(np.atleast_1d(v)[0])
+        if "logmass" in params:
+            return float(10**np.atleast_1d(params["logmass"])[0])
+        return float(np.sum(params.get("mass", 1.0)))
+
+    @property
+    def spectral_resolution(self):
+        return 0.0
