@@ -217,6 +217,34 @@ def _plot_model_phot(ax, fwave, point, low, high, color, label, marker):
                 mec=color, ms=7, label=label)
 
 
+def _band_colors(wave_effective):
+    """Bandpass colors from ``Spectral``, blue to red by effective wavelength.
+
+    Colors follow the wavelength rank, so bands keep distinct colors however
+    they are spaced, and the curves and photometry of a band always match.
+    """
+    import matplotlib.pyplot as plt
+
+    wave_effective = np.asarray(wave_effective, dtype=float)
+    rank = np.empty(wave_effective.size)
+    rank[np.argsort(wave_effective, kind="stable")] = np.arange(
+        wave_effective.size)
+    cmap = plt.get_cmap("Spectral_r")
+    return [cmap(r / max(wave_effective.size - 1, 1)) for r in rank]
+
+
+def _plot_band_phot(ax, fwave, point, low, high, colors, label):
+    """Model photometry as open boxes, each in its bandpass color."""
+    for i, color in enumerate(colors):
+        band = slice(i, i + 1)
+        _plot_model_phot(ax, fwave[band], point[band],
+                         None if low is None else low[band],
+                         None if high is None else high[band],
+                         color, None, "s")
+    ax.plot([], [], marker="s", ls="none", mfc="none", mec="0.3", ms=7,
+            label=label)
+
+
 def _observed(sed, fwave):
     observed = np.asarray(sed["phot_obs"], dtype=float)
     uncertainty = np.asarray(sed["phot_unc"], dtype=float)
@@ -225,11 +253,22 @@ def _observed(sed, fwave):
     return observed, uncertainty, good
 
 
+def _plot_observed(ax, fwave, observed, uncertainty, good, colors):
+    """Observed photometry as filled points, each in its bandpass color."""
+    for i in np.flatnonzero(good):
+        ax.errorbar(fwave[i], observed[i], yerr=uncertainty[i], fmt="o",
+                    color=colors[i], mec="k", mew=0.5, ms=6, zorder=4)
+    ax.plot([], [], "o", color="0.3", mec="k", mew=0.5, ms=6,
+            label="observed photometry")
+
+
 def _plot_residuals(residual_ax, fwave, observed, uncertainty, good, phot,
-                    color):
+                    colors):
     with np.errstate(divide="ignore", invalid="ignore"):
         chi = (observed - phot) / uncertainty
-    residual_ax.plot(fwave[good], chi[good], "o", color=color)
+    good = np.flatnonzero(good)
+    residual_ax.scatter(fwave[good], chi[good], c=[colors[i] for i in good],
+                        edgecolors="k", linewidths=0.5, zorder=3)
     residual_ax.axhline(0, color="k", lw=0.5, ls="--")
     residual_ax.set_ylabel(r"$\chi$")
 
@@ -248,29 +287,40 @@ def _filter_objects(base, filters):
     return filters
 
 
+def _project_phot(sed, key, filters):
+    """Filter projection of a spectrum (observed-frame f_nu in maggies)."""
+    from sedpy.observate import getSED
+    from ..sources.constants import lightspeed, jansky_cgs
+
+    wave = np.asarray(sed["wavelength"], dtype=float)
+    flambda = (_spectrum_values(sed, key) * lightspeed / wave**2
+               * (3631.0 * jansky_cgs))
+    return np.atleast_1d(np.squeeze(np.asarray(
+        getSED(wave, flambda, filters, linear_flux=True))))
+
+
 def _plot_bandpasses(ax, base, filters, height):
     """Filter curves along the bottom of ``ax``, peak-normalized to ``height``.
 
     The y coordinate is a fraction of the axes height, so the curves keep
     their size and position whatever the flux scale.
     """
-    from matplotlib.colors import LinearSegmentedColormap
-
     curves = []
     for filt in _filter_objects(base, filters):
         wave = np.asarray(getattr(filt, "wavelength", []), dtype=float)
         trans = np.asarray(getattr(filt, "transmission", []), dtype=float)
-        if wave.size and wave.shape == trans.shape:
-            valid = np.isfinite(wave) & np.isfinite(trans)
-            if np.any(valid) and np.max(trans[valid]) > 0:
-                effective = float(getattr(filt, "wave_effective", np.median(wave[valid])))
-                curves.append((effective, wave[valid], trans[valid]))
-    curves.sort(key=lambda curve: curve[0])
-    cmap = LinearSegmentedColormap.from_list(
-        "bandpass_rgb", ["blue", "green", "red"])
+        valid = (np.isfinite(wave) & np.isfinite(trans)
+                 if wave.size and wave.shape == trans.shape else None)
+        effective = getattr(filt, "wave_effective", None)
+        if effective is None:
+            effective = np.median(wave[valid]) if valid is not None else np.nan
+        curves.append((float(effective), wave, trans, valid))
+    colors = _band_colors([curve[0] for curve in curves])
     transform = ax.get_xaxis_transform()
-    for i, (_, wave, trans) in enumerate(curves):
-        color = cmap(i / max(len(curves) - 1, 1))
+    for (_, wave, trans, valid), color in zip(curves, colors):
+        if valid is None or not np.any(valid) or np.max(trans[valid]) <= 0:
+            continue
+        wave, trans = wave[valid], trans[valid]
         y = 0.01 + height * trans / np.max(trans)
         ax.plot(wave, y, color=color, lw=1.0, alpha=0.7,
                 transform=transform, zorder=0)
@@ -454,22 +504,21 @@ def plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None,
 
     limits = []
     phot = None
+    band_colors = _band_colors(fwave)
     if fwave.size:
         phot, phot_low, phot_high = _phot_summary(
             model, samples, best_fit, lambda s: _model_phot(s, apply_psf))
-        _plot_model_phot(ax, fwave, phot, phot_low, phot_high, "C0",
-                         f"{center_name} photometry"
-                         + (" (PSF-matched)" if apply_psf else ""), "s")
+        _plot_band_phot(ax, fwave, phot, phot_low, phot_high, band_colors,
+                        f"{center_name} photometry"
+                        + (" (PSF-matched)" if apply_psf else ""))
         limits += [phot, phot_low, phot_high]
     if has_obs:
         observed, uncertainty, good = _observed(display_base, fwave)
-        ax.errorbar(fwave[good], observed[good], yerr=uncertainty[good],
-                    fmt="o", color="C3", ms=5, zorder=4,
-                    label="observed photometry")
+        _plot_observed(ax, fwave, observed, uncertainty, good, band_colors)
         limits += [observed[good], (observed + uncertainty)[good]]
         if residual_ax is not None:
             _plot_residuals(residual_ax, fwave, observed, uncertainty, good,
-                            phot, "C3")
+                            phot, band_colors)
     elif residual_ax is not None:
         residual_ax.set_visible(False)
 
@@ -524,7 +573,8 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
     """Plot the physical decomposition of a pixel or aperture SED.
 
     Every component (total, attenuated and dust-free stellar + nebular
-    light, dust emission, AGN torus, nebular, and optionally each age range)
+    light, dust emission, AGN torus, nebular, and each age range when
+    ``component_sed`` was given ``age_ranges``)
     is drawn as a single spectrum over the full wavelength range: the best
     fit or the pointwise posterior median, with its 16–84% band in the
     component's color. ``N_samples`` randomly chosen draws of the total are
@@ -532,8 +582,10 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
     sums, without wavelength-dependent corrections. Apertures are assumed
     to contain the PSF spread; ``apply_psf`` selects only the photometry.
     Observed photometry, model photometry of the total and a residual panel
-    follow :func:`plot_scene_sed`. The age ranges are those chosen with
-    ``component_sed(..., age_ranges=...)``.
+    follow :func:`plot_scene_sed`, including the filter curves; each band's
+    curve, observed point and model box share one color. The age ranges are
+    those chosen with ``component_sed(..., age_ranges=...)``; without them
+    the SED carries no age breakdown and none is drawn.
 
     Parameters
     ----------
@@ -548,7 +600,7 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
         ``ax.scene_residual_ax``. ``ratio_ax`` shows ln(FSPS / emulator)
         when the center SED carries that comparison.
     show_age_bins : bool
-        Show each stellar age-bin spectrum.
+        Show each stellar age-range spectrum, when the SED has them.
     wave_range : pair of float
         Observed-frame wavelength limits in Angstroms.
     dynamic_range : float
@@ -574,7 +626,9 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
     show_component_phot : bool
         Also mark the synthetic photometry of each component.
     filters : sequence of sedpy filters or names, optional
-        Throughput curves; defaults to the SED's filters.
+        Throughput curves; defaults to the SED's filters. For an intrinsic
+        SED from ``component_sed`` without ``observations``, the total
+        spectrum is also projected through them for the model photometry.
     show_filters : bool
         Draw filter curves along the bottom of the SED axes.
     filter_height : float
@@ -600,6 +654,13 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
     wave = np.asarray(model["wavelength"], dtype=float)
     fwave = np.asarray(display_base.get("filter_wavelength", []), dtype=float)
     apply_psf = _resolve_apply_psf(model, base, apply_psf, psf_uncorrected)
+    # Without observations in the SED, filters= still gives bandpasses and
+    # intrinsic model photometry projected from the total spectrum.
+    projection_filters = None
+    if not fwave.size and not apply_psf:
+        projection_filters = _filter_objects(display_base, filters)
+        fwave = np.array([f.wave_effective for f in projection_filters],
+                         dtype=float)
     has_obs = ("phot_obs" in display_base and "phot_unc" in display_base and
                fwave.size > 0)
     if has_obs and not apply_psf:
@@ -673,24 +734,25 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
                     color, None, ".")
 
     phot = None
+    band_colors = _band_colors(fwave)
     if fwave.size:
         phot, phot_low, phot_high = _phot_summary(
             model, samples, best_fit,
-            lambda s: _component_phot(s, "total", apply_psf))
+            lambda s: (_project_phot(s, "total", projection_filters)
+                       if projection_filters else
+                       _component_phot(s, "total", apply_psf)))
         if phot is not None:
-            _plot_model_phot(ax, fwave, phot, phot_low, phot_high, "0.35",
-                             f"{center_name} photometry"
-                             + (" (PSF-matched)" if apply_psf else ""), "o")
+            _plot_band_phot(ax, fwave, phot, phot_low, phot_high,
+                            band_colors, f"{center_name} photometry"
+                            + (" (PSF-matched)" if apply_psf else ""))
             limits += [phot, phot_low, phot_high]
     if has_obs:
         observed, uncertainty, good = _observed(display_base, fwave)
-        ax.errorbar(fwave[good], observed[good], yerr=uncertainty[good],
-                    fmt="s", color="C0", ms=5, zorder=4,
-                    label="observed photometry")
+        _plot_observed(ax, fwave, observed, uncertainty, good, band_colors)
         limits += [observed[good], (observed + uncertainty)[good]]
         if residual_ax is not None and phot is not None:
             _plot_residuals(residual_ax, fwave, observed, uncertainty, good,
-                            phot, "C0")
+                            phot, band_colors)
     elif residual_ax is not None:
         residual_ax.set_visible(False)
 

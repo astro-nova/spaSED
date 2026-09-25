@@ -1736,17 +1736,18 @@ class JaxSceneModel(ProspectorParams):
         age_ranges : sequence of ``(lo, hi)``, optional
             Lookback-time ranges in yr for ``age_bins``, e.g.
             ``[(0, 1e8), (1e8, 14e9)]`` (clipped to the age of the universe).
-            Each costs one FSPS call per pixel. Default: the SFH bins.
+            Each costs one FSPS call per pixel. Default: no age breakdown
+            (``age_bins``, ``agebins`` and ``sfh_mass`` are omitted).
 
         Returns
         -------
         sed : dict
             ``wavelength`` (observed frame, AA) and, in maggies:
             ``total``, ``agn``, ``dust_emission``, ``attenuated``,
-            ``intrinsic``, ``dust_absorbed``, ``nebular`` (if requested),
-            ``age_bins`` ``(n_age, n_wave)``; plus ``agebins`` (the age
-            ranges, log10 yr), ``sfh_mass`` (Msun formed in each age range,
-            summed over the aperture),
+            ``intrinsic``, ``dust_absorbed``, ``nebular`` (if requested);
+            with ``age_ranges``, ``age_bins`` ``(n_age, n_wave)``, ``agebins``
+            (the age ranges, log10 yr) and ``sfh_mass`` (Msun formed in each
+            age range, summed over the aperture); and
             ``pixel``, ``radius``, ``n_pixels``. With ``sps``:
             ``emulator_wavelength``, ``emulator_spectrum``,
             ``emulator_log_ratio`` (ln FSPS/emulator on the emulator grid)
@@ -1854,14 +1855,17 @@ class JaxSceneModel(ProspectorParams):
                 p[name] = params[name].reshape(self._n_pix, npp)[k]
             return p
 
-        spectra = ["total", "agn", "dust_emission", "attenuated", "intrinsic",
-                   "dust_absorbed", "age_bins"] + (["nebular"] if nebular else [])
+        with_age = age_ranges is not None
+        spectra = (["total", "agn", "dust_emission", "attenuated", "intrinsic",
+                    "dust_absorbed"] + (["nebular"] if nebular else [])
+                   + (["age_bins"] if with_age else []))
         out = {key: 0.0 for key in spectra}
         band_components = ({key: 0.0 for key in spectra} if apply_psf else None)
         sfh_mass = 0.0
         for k, wk in zip(flat, weights):
             comps = components.components(params_at(k), zred, nebular=nebular,
-                                          age_ranges=age_ranges)
+                                          age_ranges=age_ranges,
+                                          age_bins=with_age)
             normalization = np.exp(log_norms[k])
             scale = wk * normalization
             for key in spectra:
@@ -1872,14 +1876,16 @@ class JaxSceneModel(ProspectorParams):
                     band_components[key] = (band_components[key]
                         + (band_weights[:, k] * normalization).reshape(shape)
                         * comps[key])
-            sfh_mass = sfh_mass + wk * masses[k] * comps["mass"]
-            out["agebins"] = comps["agebins"]
+            if with_age:
+                sfh_mass = sfh_mass + wk * masses[k] * comps["mass"]
+                out["agebins"] = comps["agebins"]
 
         out["wavelength"] = np.asarray(components.wavelengths) * (1.0 + zred)
         out["zred"] = zred
         out["sed_kind"] = "model_pixel" if radius is None else "aperture"
         out["apply_psf"] = apply_psf
-        out["sfh_mass"] = sfh_mass
+        if with_age:
+            out["sfh_mass"] = sfh_mass
         out["pixel"] = (iy, ix)
         out["radius"] = None if radius is None else float(radius)
         out["n_pixels"] = int(np.count_nonzero(intrinsic_flat > 0))
@@ -1905,9 +1911,11 @@ class JaxSceneModel(ProspectorParams):
             conversion = lightspeed / wave**2 * (3631.0 * jansky_cgs)
 
             component_keys = [key for key in spectra if key != "age_bins"]
-            component_spectra = np.concatenate(
-                [np.stack([out[key] for key in component_keys]),
-                 np.atleast_2d(out["age_bins"])], axis=0)
+            component_spectra = np.stack([out[key] for key in component_keys])
+            if with_age:
+                component_spectra = np.concatenate(
+                    [component_spectra, np.atleast_2d(out["age_bins"])],
+                    axis=0)
             component_fluxes = np.asarray(getSED(
                 wave, component_spectra * conversion, filters,
                 linear_flux=True)).reshape(component_spectra.shape[0],
@@ -1915,18 +1923,19 @@ class JaxSceneModel(ProspectorParams):
             out["component_phot_intrinsic"] = {
                 key: component_fluxes[i] for i, key in enumerate(component_keys)
             }
-            out["component_phot_intrinsic"]["age_bins"] = component_fluxes[
-                len(component_keys):]
+            if with_age:
+                out["component_phot_intrinsic"]["age_bins"] = (
+                    component_fluxes[len(component_keys):])
             out["phot_intrinsic"] = out["component_phot_intrinsic"]["total"]
             if apply_psf:
                 n_band = len(observations)
-                n_age = np.atleast_2d(out["age_bins"]).shape[0]
                 band_rows = np.concatenate(
-                    [np.concatenate(
-                        [band_components[key] for key in component_keys],
-                        axis=0),
-                     band_components["age_bins"].reshape(
-                         n_band * n_age, wave.size)], axis=0)
+                    [band_components[key] for key in component_keys], axis=0)
+                if with_age:
+                    n_age = np.atleast_2d(out["age_bins"]).shape[0]
+                    band_rows = np.concatenate(
+                        [band_rows, band_components["age_bins"].reshape(
+                            n_band * n_age, wave.size)], axis=0)
                 band_fluxes = np.asarray(getSED(
                     wave, band_rows * conversion, filters,
                     linear_flux=True)).reshape(band_rows.shape[0], n_band)
@@ -1934,10 +1943,11 @@ class JaxSceneModel(ProspectorParams):
                 for i, key in enumerate(component_keys):
                     rows = band_fluxes[i * n_band:(i + 1) * n_band]
                     out["component_phot"][key] = np.diag(rows)
-                age_fluxes = band_fluxes[len(component_keys) * n_band:]
-                age_fluxes = age_fluxes.reshape(n_band, n_age, n_band)
-                out["component_phot"]["age_bins"] = np.stack(
-                    [age_fluxes[b, :, b] for b in range(n_band)], axis=1)
+                if with_age:
+                    age_fluxes = band_fluxes[len(component_keys) * n_band:]
+                    age_fluxes = age_fluxes.reshape(n_band, n_age, n_band)
+                    out["component_phot"]["age_bins"] = np.stack(
+                        [age_fluxes[b, :, b] for b in range(n_band)], axis=1)
             else:
                 out["component_phot"] = out["component_phot_intrinsic"]
             out["phot"] = out["component_phot"]["total"]

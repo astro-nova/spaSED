@@ -229,7 +229,8 @@ class ProspectorAlphaComponents:
         # FastStepBasis normalizes per Msun formed; restore this mass.
         return spec * mass.sum() * _LSUN_HZ_TO_MAGGIES_10PC
 
-    def components(self, params, zred, nebular=True, age_ranges=None):
+    def components(self, params, zred, nebular=True, age_ranges=None,
+                   age_bins=True):
         """Decompose one pixel's spectrum into physical components.
 
         All spectra are rest frame, in maggies at 10 pc per Msun formed (the
@@ -250,6 +251,9 @@ class ProspectorAlphaComponents:
             Lookback-time ranges in yr for ``age_bins``, e.g.
             ``[(0, 1e8), (1e8, 14e9)]``; see :func:`split_age_ranges`. One
             FSPS call each. Default: the SFH bins themselves.
+        age_bins : bool, optional
+            Compute the age breakdown (``age_bins``, ``agebins``, ``mass``);
+            ``False`` skips those FSPS calls and omits the keys.
 
         Returns
         -------
@@ -257,11 +261,11 @@ class ProspectorAlphaComponents:
             ``total``; ``agn`` (torus emission); ``dust_emission``;
             ``attenuated`` (stars + nebular after dust, no dust emission or
             AGN); ``intrinsic`` (the same before dust); ``dust_absorbed``;
-            ``nebular`` (attenuated; if requested); ``age_bins``
-            (``(n_age, n_wave)``, attenuated light of stars formed in each
-            age range, with their nebular emission); ``agebins`` (the age
-            ranges, log10 yr); ``mass`` (fraction of the mass formed in each
-            range).
+            ``nebular`` (attenuated; if requested); and, with ``age_bins``,
+            ``age_bins`` (``(n_age, n_wave)``, attenuated light of stars
+            formed in each age range, with their nebular emission);
+            ``agebins`` (the age ranges, log10 yr); ``mass`` (fraction of the
+            mass formed in each range).
         """
         base = self.fsps_params(params, zred)
         total = self._spectrum(base)
@@ -269,20 +273,6 @@ class ProspectorAlphaComponents:
         attenuated = self._spectrum(base, fagn=0.0, add_dust_emission=False)
         intrinsic = self._spectrum(base, fagn=0.0, add_dust_emission=False,
                                    dust1=0.0, dust2=0.0)
-        if age_ranges is None:
-            sfh_agebins = base["agebins"]
-            range_masses = np.diag(base["mass"])
-            agebins = base["agebins"]
-        else:
-            sfh_agebins, range_masses, ranges = split_age_ranges(
-                base["agebins"], base["mass"], age_ranges)
-            agebins = np.log10(ranges)
-        age_bins = np.zeros((len(range_masses), total.size))
-        for i, masses in enumerate(range_masses):
-            if masses.sum() > 0:
-                age_bins[i] = self._spectrum(base, fagn=0.0,
-                                             add_dust_emission=False,
-                                             agebins=sfh_agebins, mass=masses)
         out = {
             "total": total,
             "agn": total - no_agn,
@@ -290,10 +280,26 @@ class ProspectorAlphaComponents:
             "attenuated": attenuated,
             "intrinsic": intrinsic,
             "dust_absorbed": intrinsic - attenuated,
-            "age_bins": age_bins,
-            "agebins": agebins,
-            "mass": range_masses.sum(axis=1),
         }
+        if age_bins:
+            if age_ranges is None:
+                sfh_agebins = base["agebins"]
+                range_masses = np.diag(base["mass"])
+                agebins = base["agebins"]
+            else:
+                sfh_agebins, range_masses, ranges = split_age_ranges(
+                    base["agebins"], base["mass"], age_ranges)
+                agebins = np.log10(ranges)
+            spectra = np.zeros((len(range_masses), total.size))
+            for i, masses in enumerate(range_masses):
+                if masses.sum() > 0:
+                    spectra[i] = self._spectrum(base, fagn=0.0,
+                                                add_dust_emission=False,
+                                                agebins=sfh_agebins,
+                                                mass=masses)
+            out["age_bins"] = spectra
+            out["agebins"] = agebins
+            out["mass"] = range_masses.sum(axis=1)
         if nebular:
             no_neb = self._spectrum(base, fagn=0.0, add_dust_emission=False,
                                     add_neb_emission=False,
