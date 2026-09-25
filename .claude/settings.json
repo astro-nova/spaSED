@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -c ' *)",
+      "Bash(python -c \"import jax, blackjax; print\\(jax.__version__, blackjax.__version__\\)\")",
+      "Bash(python -m py_compile prospector2D/prospect/models/jax_scene_model.py prospector2D/prospect/models/spatial_priors.py prospector2D/prospect/sources/jax_speculator_basis.py prospector2D/prospect/fitting/jax_sampling.py prospector2D/prospect/fitting/jax_chees.py prospector2D/prospect/fitting/diagnostics.py)",
+      "Bash(python -m compileall -q /home/liza/projects/prospector2D/prospector2D/prospect)",
+      "Bash(python -m py_compile /home/liza/projects/prospector2D/prospector2D/tests/test_jax_scene_helpers.py)",
+      "Bash(grep -n \"^=\\\\+\\\\|^-\\\\+\\\\|^~\\\\+\\\\|^[A-Z].*$\" /home/liza/projects/prospector2D/docs/algorithm/reparameterization.rst)",
+      "Bash(python -m py_compile /home/liza/projects/prospector2D/prospector2D/prospect/fitting/jax_sampling.py)",
+      "Bash(python -m py_compile /home/liza/projects/prospector2D/prospector2D/prospect/observation/image_observation.py)",
+      "Bash(python -m py_compile prospector2D/prospect/models/jax_scene_model.py)"
+    ]
+  }
+}

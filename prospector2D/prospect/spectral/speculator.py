@@ -23,7 +23,7 @@ from collections import namedtuple
 import numpy as np
 
 from .base import (Emitter, Parameter, ChannelInfo, Output, OPTIONAL, LN10,
-                   LN_FLOOR, backend_const)
+                   LN_FLOOR, backend_const, matmul)
 from .attenuation import curve_tau
 from .sfh import continuity_sfr_young
 from ..sources.constants import to_cgs_at_10pc, jansky_cgs, lightspeed
@@ -124,12 +124,12 @@ def speculator_forward(theta, w, xp):
     x = (theta - w["parameters_shift"]) / w["parameters_scale"]
     n = len(w["W"])
     for i in range(n - 1):
-        z = x @ w["W"][i] + w["b"][i]
+        z = matmul(x, w["W"][i], xp) + w["b"][i]
         gate = 1.0 / (1.0 + xp.exp(-w["alphas"][i] * z))
         x = (w["betas"][i] + (1.0 - w["betas"][i]) * gate) * z
-    x = x @ w["W"][-1] + w["b"][-1]
+    x = matmul(x, w["W"][-1], xp) + w["b"][-1]
     pca = x * w["pca_scale"] + w["pca_shift"]
-    return (pca @ w["pca_transform_matrix"]) * w["log_spectrum_scale"] \
+    return matmul(pca, w["pca_transform_matrix"], xp) * w["log_spectrum_scale"] \
         + w["log_spectrum_shift"]
 
 
@@ -474,7 +474,7 @@ class SpeculatorContinuum(Emitter):
         if not self.young_split:
             out.continuum[self.channel] = ln_lnu
             if self.intrinsic:
-                qo["L_bol_star"] = xp.exp(ln_lnu) @ self.const("_w_nu", xp)
+                qo["L_bol_star"] = matmul(xp.exp(ln_lnu), self.const("_w_nu", xp), xp)
             return out
 
         # --- young/old split: young = (<10 Myr stars + their nebular continuum)
@@ -488,7 +488,7 @@ class SpeculatorContinuum(Emitter):
         old = xp.maximum(total - young, 1e-4 * total)
         out.continuum_lin["stellar_young"] = young
         out.continuum_lin["stellar_old"] = old
-        qo["L_bol_star"] = (total @ self.const("_w_nu", xp)
+        qo["L_bol_star"] = (matmul(total, self.const("_w_nu", xp), xp)
                             + sfr0 * self._young.lbol_below_per_sfr(z, xp))
         return out
 

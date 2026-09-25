@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .base import Stage, Parameter, Output
+from .base import Stage, Parameter, Output, matmul
 
 __all__ = ["CURVES", "Screen", "DustAttenuation", "DEFAULT_CHANNEL_SCREENS",
            "calzetti00_static", "curve_tau"]
@@ -258,13 +258,15 @@ class DustAttenuation(Stage):
                     tau = tau + cache[(s, key)]
                 out.continuum[ch] = ctx.continuum[ch] - tau
                 if need_labs and ch in self._eb:
-                    labs = labs + (ctx.lin(ch) * (1 - xp.exp(-tau))) @ self.const("_w_nu", xp)
+                    labs = labs + matmul(ctx.lin(ch) * (1 - xp.exp(-tau)),
+                                         self.const("_w_nu", xp), xp)
             elif is_cont:
                 trans = transmission(scr, key, wave)
                 att = ctx.continuum[ch] * trans
                 out.continuum_lin[ch] = att
                 if need_labs and ch in self._eb:
-                    labs = labs + (ctx.continuum[ch] - att) @ self.const("_w_nu", xp)
+                    labs = labs + matmul(ctx.continuum[ch] - att,
+                                         self.const("_w_nu", xp), xp)
             else:
                 trans = transmission(scr, key, wave)
                 out.lines[ch] = ctx.lines[ch] * trans

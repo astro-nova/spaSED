@@ -1,5 +1,58 @@
 .. :changelog:
 
+Unreleased (2D / float32 sampling improvements, 2026-06-10)
++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+- **float32 NUTS fixes** (the headline change — float32 sampling was
+  previously unusable and required ``jax_enable_x64``):
+
+  - Force ``Precision.HIGHEST`` on the speculator NN and filter-projection
+    matmuls. On Ampere+ GPUs the JAX default dispatches float32 matmuls to
+    TF32 (~1e-3 relative error), which injects O(sigma) prediction noise
+    into high-SNR pixels and makes the NUTS energy stochastic.
+  - New ``u_ref`` reparameterization in
+    ``JaxSceneModel.build_log_posterior_fn`` (exposed as
+    ``center_at_init=True``, the new default, in ``run_jax_nuts`` and
+    ``run_jax_chees``): samples the *offset* from a reference point
+    (typically the MAP) and evaluates the data term in delta-chi2 form.
+    Posterior identical; ``result["log_posterior"]`` is now relative to the
+    reference, with the dropped constant in ``result["lnp_offset"]``.
+    ``warmup_result`` round-trips the reference automatically.
+
+- ``JaxSpeculatorBasis.build_theta_batch(params)`` is a pure function of its
+  argument; the 2D forward model no longer calls ``sps.update`` inside
+  traced code (previously leaked JAX tracers into ``sps.params``).
+- ``ImageObservation`` gains an ``error_floor`` option: a fractional
+  systematic uncertainty added in quadrature
+  (``sqrt(unc^2 + (error_floor*|flux|)^2)``). Use ~0.01-0.02 to encode the
+  speculator emulator's ~1% accuracy — without it, pixels with SNR >> 100
+  are fit below the model's own systematic floor, and the float32 energy
+  budget can be exceeded on very deep / mock data.
+- ``prepare_obs`` warns if ``zred`` is free: filter weights are frozen at
+  ``zred_init`` and only the flux normalization responds to redshift.
+- Fixed ``profile_forward_model`` flux normalization (it computed
+  ``log(logmass)``) and made diagnostics respect the active float dtype.
+- ``run_jax_optimize`` now optimizes the **centered** log-posterior and
+  re-centers on the current best for ``n_recenter`` (default 1) refinement
+  stages. Rationale: scipy L-BFGS-B's stopping test is relative
+  (``df <= ftol * max(|f|, 1)``), so an uncentered ~1e6-magnitude objective
+  stops once per-iteration gains drop below ``tol * 1e6`` — leaving the
+  "MAP" unconverged along sloppy directions (observed as the sampler
+  drifting to better lnp than the MAP). The stage ladder self-terminates
+  once a stage gains less than ``recenter_min_gain`` lnp units (default 1).
+  ``result["u_map"]`` remains in bare
+  coordinates; ``result["log_posterior"]`` is absolute. The progress
+  callback no longer re-evaluates the objective (one fewer forward+grad per
+  iteration), and ``u_map`` is returned at the active dtype instead of
+  hard-coded float32.
+- Internal dedup: one canonical ``_build_pixel_block_indices`` (shared by the
+  ``mass_chol`` transform and the GN block-IMM estimators) and one
+  ``_cholesky_blocks`` used by all block estimators; ``jax_predict`` dropped
+  three unused arguments (``spatial_n_per_pixel``, ``n_pix``,
+  ``pixel_scale``).
+- Simplified ``GMRFPrior``/``RadialAGNPrior`` to a single
+  ``(n_y, n_x, n_per_pixel)`` code path.
+
+
 v1.4.0 (2024-07-06)
 +++++++++++++++++++
 - Adds the stochastic SFH hyper-prior courtesy @jwan22

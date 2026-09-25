@@ -8,8 +8,16 @@ from functools import partial
 
 from astropy.cosmology import WMAP9 as cosmo
 
-from ..spectral.speculator import LN_MAGGIES_10PC_OFFSET
+from .constants import to_cgs_at_10pc, jansky_cgs
 
+# ln(maggies of 1 Lsun/Hz at 10 pc); the same value as
+# prospect.spectral.speculator.LN_MAGGIES_10PC_OFFSET, computed here because
+# importing prospect.spectral from this package would be circular
+# (spectral.speculator imports sources.constants).
+LN_MAGGIES_10PC_OFFSET = float(np.log(to_cgs_at_10pc / (3631 * jansky_cgs)))
+
+
+from ..utils.jax_dtype import float_dtype as _float_dtype
 
 __all__ = ["JaxSpeculatorBasis"]
 
@@ -96,6 +104,13 @@ def _nn_forward(parameters, W, b, alphas, betas,
 
     Supports both single (n_params,) and batched (n_pix, n_params) input.
 
+    All matmuls run at ``Precision.HIGHEST``: on Ampere+ GPUs JAX otherwise
+    dispatches float32 matmuls to TF32 tensor cores (10-bit mantissa,
+    ~1e-3 relative error). That error propagates into the predicted fluxes
+    and, for high-SNR pixels, turns into O(1)-sigma prediction noise that
+    wrecks the NUTS energy. These matmuls are tiny, so true fp32 costs
+    nothing measurable.
+
     Parameters
     ----------
     parameters : jnp.ndarray of shape ``(n_params,)`` or ``(n_pix, n_params)``
@@ -110,22 +125,25 @@ def _nn_forward(parameters, W, b, alphas, betas,
     -------
     log_spectrum : jnp.ndarray of shape ``(n_wavelengths,)`` or ``(n_pix, n_wavelengths)``
     """
+    _hi = jax.lax.Precision.HIGHEST
+
     # Input normalization
     x = (parameters - parameters_shift) / parameters_scale
 
     # Hidden layers with sigmoid-gated linear activation
     n_layers = len(W)
     for i in range(n_layers - 1):
-        z = x @ W[i] + b[i]
+        z = jnp.matmul(x, W[i], precision=_hi) + b[i]
         gate = jax.nn.sigmoid(alphas[i] * z)
         x = (betas[i] + (1.0 - betas[i]) * gate) * z
 
     # Output layer (linear, no activation)
-    x = x @ W[-1] + b[-1]
+    x = jnp.matmul(x, W[-1], precision=_hi) + b[-1]
 
     # PCA denormalization and reconstruction
     pca_coeffs = x * pca_scale + pca_shift
-    log_spec = pca_coeffs @ pca_transform_matrix * log_spectrum_scale + log_spectrum_shift
+    log_spec = (jnp.matmul(pca_coeffs, pca_transform_matrix, precision=_hi)
+                * log_spectrum_scale + log_spectrum_shift)
 
     return log_spec
 
@@ -206,17 +224,25 @@ class JaxSpeculatorBasis:
             except (TypeError, KeyError):
                 self.params[k] = jnp.array(v) if not callable(v) else v
 
-    def _build_theta(self):
-        """Assemble a single speculator theta vector from stored parameters.
+    def _build_theta(self, params=None):
+        """Assemble a single speculator theta vector.
+
+        Parameters
+        ----------
+        params : dict, optional
+            Parameter dictionary. Defaults to ``self.params`` (the stored
+            state, for the 1D-compatible API).
 
         Returns
         -------
         theta : jnp.ndarray of shape ``(n_params,)``
         """
-        theta = jnp.zeros(self._n_params)
+        if params is None:
+            params = self.params
+        theta = jnp.zeros(self._n_params, dtype=_float_dtype())
         for name, idx, transform in self._param_map:
-            val = self.params.get(name, 0.0)
-            val = jnp.array(val, dtype=jnp.float32)
+            val = params.get(name, 0.0)
+            val = jnp.array(val, dtype=_float_dtype())
             # For scalar indices, squeeze to scalar; for slices, ensure at least 1d
             if isinstance(idx, slice):
                 val = jnp.atleast_1d(val)
@@ -227,17 +253,30 @@ class JaxSpeculatorBasis:
             theta = theta.at[idx].set(val)
         return theta
 
-    def _build_theta_batch(self):
-        """Assemble per-pixel speculator theta vectors.
+    def build_theta_batch(self, params):
+        """Assemble per-pixel speculator theta vectors from a parameter dict.
+
+        Pure function of its input: does **not** read or mutate
+        ``self.params``, so it is safe to call inside ``jax.jit``-traced
+        code without leaking tracers into the object's state. This is the
+        entry point the 2D forward model uses.
+
+        Parameters
+        ----------
+        params : dict
+            Mapping of prospector parameter name -> value. Spatial
+            parameters are flat ``(n_pix,)`` or ``(n_pix * n_sub,)`` arrays;
+            shared parameters are scalars.
 
         Returns
         -------
         theta_batch : jnp.ndarray of shape ``(n_pix, n_params)``
         """
-        # Determine n_pix from the first non-scalar spatial parameter
+        # Determine n_pix from the first mapped per-pixel array. If every SED
+        # input is shared, mass still carries the scene's pixel dimension.
         n_pix = 1
         for name, idx, transform in self._param_map:
-            val = jnp.atleast_1d(jnp.array(self.params.get(name, 0.0)))
+            val = jnp.atleast_1d(jnp.array(params.get(name, 0.0)))
             if isinstance(idx, slice):
                 n_sub = idx.stop - idx.start
                 if val.size > n_sub:
@@ -248,11 +287,19 @@ class JaxSpeculatorBasis:
                 break
 
         if n_pix == 1:
-            return self._build_theta()[None, :]
+            for name in ("logmass", "mass"):
+                if name in params:
+                    size = jnp.atleast_1d(jnp.asarray(params[name])).size
+                    if size > 1:
+                        n_pix = size
+                        break
 
-        theta_batch = jnp.zeros((n_pix, self._n_params))
+        if n_pix == 1:
+            return self._build_theta(params)[None, :]
+
+        theta_batch = jnp.zeros((n_pix, self._n_params), dtype=_float_dtype())
         for name, idx, transform in self._param_map:
-            val = jnp.array(self.params.get(name, 0.0), dtype=jnp.float32)
+            val = jnp.array(params.get(name, 0.0), dtype=_float_dtype())
             if transform is not None:
                 val = transform(val)
 
@@ -260,21 +307,25 @@ class JaxSpeculatorBasis:
                 # Spatial parameter: expand to (n_pix, n_sub)
                 val = jnp.atleast_1d(val)
                 n_sub = idx.stop - idx.start
-                if val.size == n_sub:
+                if val.size == 1:
+                    theta_batch = theta_batch.at[:, idx].set(
+                        jnp.broadcast_to(val, (n_pix, n_sub)))
+                elif val.size == n_sub:
                     theta_batch = theta_batch.at[:, idx].set(val[None, :])
                 else:
                     theta_batch = theta_batch.at[:, idx].set(
                         val.reshape(n_pix, n_sub))
             else:
-                # Scalar parameter: broadcast to all n_pix
+                # Scalar parameter: broadcast to all n_pix; a spatial
+                # parameter at a scalar index broadcasts the same way.
                 val = jnp.asarray(val)
-                if val.size == 1:
-                    theta_batch = theta_batch.at[:, idx].set(val)
-                else:
-                    # Spatial parameter at scalar index (shouldn't happen)
-                    theta_batch = theta_batch.at[:, idx].set(val)
+                theta_batch = theta_batch.at[:, idx].set(val)
 
         return theta_batch
+
+    def _build_theta_batch(self):
+        """Backward-compatible wrapper: build from stored ``self.params``."""
+        return self.build_theta_batch(self.params)
 
     def _forward_sub_model(self, weights, parameters):
         """Run the forward pass for one sub-model."""
@@ -308,6 +359,43 @@ class JaxSpeculatorBasis:
                      for w in self._sub_models]
         log_spec_full = jnp.concatenate(log_specs, axis=-1)
         return log_spec_full[:, self._wave_idx_jax]
+
+    def prepare_wavelength_subset(self, indices):
+        """Return a pure evaluator reconstructing only selected wavelengths.
+
+        Unused wavelength submodels are skipped altogether. Slicing the PCA
+        reconstruction columns is exact because hidden layers and PCA
+        coefficients do not depend on which output wavelengths are requested.
+        The full-spectrum evaluator and this object's weights stay unchanged.
+        """
+        indices = np.asarray(indices, dtype=int)
+        if (indices.ndim != 1 or indices.size == 0
+                or np.any(indices < 0) or np.any(indices >= self._wavelengths.size)):
+            raise ValueError("indices must select at least one valid wavelength")
+        raw_indices = self._wave_idx[indices]
+        offset = 0
+        selected = []
+        positions = []
+        for weights in self._sub_models:
+            count = weights["n_wavelengths"]
+            mask = (raw_indices >= offset) & (raw_indices < offset + count)
+            if np.any(mask):
+                local = raw_indices[mask] - offset
+                subset = dict(weights)
+                subset["pca_transform_matrix"] = weights["pca_transform_matrix"][:, local]
+                for name in ("log_spectrum_shift", "log_spectrum_scale"):
+                    subset[name] = jnp.broadcast_to(weights[name], (count,))[local]
+                selected.append(subset)
+                positions.extend(np.flatnonzero(mask))
+            offset += count
+        restore_order = jnp.asarray(np.argsort(positions))
+        selected = tuple(selected)
+
+        def evaluate(theta_batch):
+            spectra = [self._forward_sub_model(w, theta_batch) for w in selected]
+            return jnp.concatenate(spectra, axis=-1)[:, restore_order]
+
+        return evaluate
 
     def get_galaxy_spectrum(self, **params):
         """Predict the galaxy spectrum using the JAX speculator emulator.

@@ -1,8 +1,7 @@
 import numpy as np
 from sedpy.observate import Filter, FilterSet
-from skimage.transform import rescale
-
 from ..likelihood.noise_model import NoiseModel
+from ..models.image_geometry import resample_psf
 
 
 __all__ = ["ImageObservation"]
@@ -12,7 +11,7 @@ class ImageObservation:
     """A 2D image observation for a single photometric filter.
 
     Each ImageObservation represents one band of imaging data. Multiple
-    ImageObservation instances (one per filter) are passed to SceneModel
+    ImageObservation instances (one per filter) are passed to JaxSceneModel
     for spatially-resolved fitting.
 
     The 2D arrays for flux, uncertainty, and mask are stored as-is. When
@@ -63,18 +62,41 @@ class ImageObservation:
         ``flux_maggies = flux_counts * 10^(-0.4 * zeropoint)``.
         If None (default), flux must already be in maggies.
 
+    error_floor : float, optional
+        Fractional systematic error floor. If provided, the per-pixel
+        uncertainty becomes ``sqrt(unc^2 + (error_floor * |flux|)^2)``
+        (applied after any zeropoint conversion). Recommended ~0.01-0.02
+        to encode the SED emulator's accuracy: speculator is only ~1%
+        accurate, so pixels with SNR >> 100 are otherwise fit below the
+        model's own systematic floor (overconfident posteriors shaped by
+        emulator artifacts). Capping SNR at ~1/error_floor also keeps
+        float32 sampling inside its precision budget. Default None
+        (no floor).
+
     noise : NoiseModel, optional
         Noise model instance for likelihood evaluation.
 
     name : str, optional
         A name for this observation.
+
+    spatial_offset : pair of float, optional
+        ``(y, x)`` offset of the observation footprint centre from the model
+        grid centre, in the same angular units as ``pixel_scale``.  The
+        default is aligned, concentric grids.
+
+    allow_partial_overlap : bool, optional
+        Permit the observation and model footprints to cover one another only
+        partially.  This is useful for deliberate model halos or cropped
+        observations.  Geometry preparation should otherwise reject partial
+        coverage so flux cannot silently disappear at a boundary.
     """
 
     _kind = "image"
 
     def __init__(self, flux, uncertainty, mask, filter_name,
                  psf, pixel_scale, model_pixel_scale, psf_supersampling=1.0,
-                 zeropoint=None, noise=None, name=None):
+                 zeropoint=None, error_floor=None, noise=None, name=None,
+                 spatial_offset=(0.0, 0.0), allow_partial_overlap=False):
 
         flux = np.asarray(flux, dtype=float)
         uncertainty = np.asarray(uncertainty, dtype=float)
@@ -83,6 +105,10 @@ class ImageObservation:
             counts_to_maggies = 10 ** (-0.4 * zeropoint)
             flux = flux * counts_to_maggies
             uncertainty = uncertainty * counts_to_maggies
+
+        self.error_floor = error_floor
+        if error_floor is not None and error_floor > 0:
+            uncertainty = np.hypot(uncertainty, error_floor * np.abs(flux))
 
         self.flux = flux
         self.uncertainty = uncertainty
@@ -96,19 +122,29 @@ class ImageObservation:
         self.pixel_scale = float(pixel_scale)
         self.model_pixel_scale = float(model_pixel_scale)
         self.psf_supersampling = float(psf_supersampling)
+        if (not np.isfinite(self.pixel_scale) or self.pixel_scale <= 0
+                or not np.isfinite(self.model_pixel_scale)
+                or self.model_pixel_scale <= 0
+                or not np.isfinite(self.psf_supersampling)
+                or self.psf_supersampling <= 0):
+            raise ValueError(
+                "pixel scales and psf_supersampling must be finite and positive")
         self.noise = noise if noise is not None else NoiseModel()
         self.name = name or f"image-{filter_name}"
+        if len(spatial_offset) != 2 or not np.all(np.isfinite(spatial_offset)):
+            raise ValueError("spatial_offset must be a finite (y, x) pair")
+        self.spatial_offset = (float(spatial_offset[0]),
+                               float(spatial_offset[1]))
+        self.allow_partial_overlap = bool(allow_partial_overlap)
 
         # Rescale PSF from observation grid to model grid
         psf = np.asarray(psf, dtype=float)
         psf_pixel_scale = pixel_scale / psf_supersampling
-        scale_factor = psf_pixel_scale / model_pixel_scale
-        self.psf = rescale(psf, scale_factor, order=3, mode='constant', anti_aliasing=True)
-
-        # Normalize PSF to sum to 1
-        psf_sum = self.psf.sum()
-        if psf_sum > 0:
-            self.psf = self.psf / psf_sum
+        self.psf = resample_psf(psf, psf_pixel_scale, model_pixel_scale)
+        # Both image and PSF grids use their footprint midpoint as origin.
+        # This is explicit metadata for physical overlap/reprojection code.
+        self.grid_center = self.spatial_offset
+        self.psf_center = (0.0, 0.0)
 
     def __repr__(self):
         return (f"ImageObservation({self.name}, "

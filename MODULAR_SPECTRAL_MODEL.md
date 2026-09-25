@@ -13,10 +13,10 @@ IR re-emission, AGN) with separate modules.
   - *stages*: dust attenuation, IGM
   - *derived* pieces: parameter mappings
 
-  Both scene models take it as `sps` and keep their old interface,
-  `SceneModel(shared_config, spatial_config, grid)`. Every parameter of every module can be shared
-  or spatial, exactly as before. The legacy `SpeculatorBasis`/`JaxSpeculatorBasis` still work and
-  are wrapped automatically.
+  `JaxSceneModel` takes it as `sps` and keeps its interface,
+  `JaxSceneModel(shared_config, spatial_config, grid)`. Every parameter of every module can be
+  shared or spatial, exactly as before. A legacy `JaxSpeculatorBasis` still works, through the
+  original emulator-only path.
 - **Speculator for the stellar templates only: yes, today, with the stock networks.**
   `SpeculatorContinuum(model_dir, intrinsic=True)` pins the network's dust and torus inputs to zero,
   so it returns the dust-free stellar (+ nebular continuum) spectrum. It then splits that spectrum
@@ -240,8 +240,10 @@ params ──► [derived]   e.g. Av,eta → dust2,dust1 ; ContinuitySFH ; param
 - **Channels** carry an `attenuated` flag. The dust stage only touches intrinsic channels, with
   default screens per channel name that you can override. Emitters can return channels as
   ln Lν or linear Lν; linear saves exp/log passes, which matter for gradients.
-- **One code path for numpy and JAX.** The numpy `SceneModel` and the jit/grad `JaxSceneModel` run
-  the same components (agreement 5e-5). There is no TensorFlow dependency.
+- **One code path for numpy and JAX.** Components are written against an array namespace `xp`, so
+  the same code runs in numpy (for analysis and tests) and inside the jit/grad `JaxSceneModel`
+  (agreement 5e-5). Matrix products go through `matmul(a, b, xp)`, which asks JAX for full float32
+  precision rather than TF32. There is no TensorFlow dependency.
 
 ## Parameter registry
 
@@ -402,9 +404,10 @@ the relative overheads should be smaller.
 
 ## Validation (all in `tests/`)
 
-- `tests/test_spectral_model.py` (34 tests, needs no FSPS or emulator). It covers:
-  - core machinery: broadcasting, link resolution and error messages, ties, `param_quantity`,
-    line-list union, channel sums, `scene_configs` round-trip through `SceneModel`
+- `tests/test_spectral_model.py` (needs no FSPS or emulator). It covers:
+  - core machinery: broadcasting, link resolution and error messages, ties, `param_ties`,
+    `param_quantity`, line-list union, channel sums, `scene_configs` round-trip through
+    `JaxSceneModel`
   - SFH, curves and IGM against Prospector's `transforms` / `fake_fsps` (1e-10 / machine
     precision)
   - AGN normalisation modes
@@ -414,7 +417,8 @@ the relative overheads should be smaller.
   - a fake speculator network against an independent forward pass: units, intrinsic mode (pinned
     inputs, young + old = total), `max_resolution` equals the bin-mean of ln Lν
   - numpy ≡ JAX, finite gradients, legacy `JaxSpeculatorBasis` ≡ new emitter
-  - scene photometry against a hand integration (1e-6), `JaxSceneModel` ≡ `SceneModel`
+  - scene photometry against a hand integration (float32, 3e-3), `pixel_sed` photometry against
+    the model-grid images, finite gradients of the log-posterior with a parameter tie
 - `tests/test_spectral_fsps.py` (skipped without python-fsps):
   - nebular lines ≤ 3% of FSPS for 3 settings
   - FSPS young/old → dust + dust emission + torus + lines ≤ 1% of full FSPS at 1200 Å–300 µm
@@ -422,7 +426,6 @@ the relative overheads should be smaller.
   - YoungStars ≤ 0.5% (measured 0.1%)
   - with `SPECULATOR_MODEL_DIR` set: the stock-emulator conventions, and the modular emulator
     chain against FSPS
-- The existing suite (102 tests) still passes: 144 in total.
 
 ## Behaviour changes for existing code
 
@@ -435,9 +438,8 @@ the relative overheads should be smaller.
    normalisation will look ~2 dex off now.
 3. The JAX luminosity distance used Simpson's rule on an even number of points (1% low, i.e. 2%
    in flux). It now agrees with astropy WMAP9 to < 4e-4.
-4. The numpy `SceneModel` filter cache is keyed by (filter, z), so it is correct for free `zred`.
-   The JAX continuum filter matrix is still frozen at the initial `zred`, as before. Line weights
-   are recomputed inside the trace.
+4. With a free `zred`, `JaxSceneModel` recomputes the continuum filter weights inside the trace;
+   the line weights are always recomputed there.
 5. Defaults for network inputs missing from the config differ from the legacy basis:
    `dust_ratio` = 1 (legacy `dust1_fraction` fell back to 0) and `agn_tau` = 20 (legacy 0 →
    floored to 5). With all inputs explicit the two paths are identical (tested).
@@ -475,8 +477,6 @@ the relative overheads should be smaller.
   parameter table.
 - `AGNDisk("galaxy_5500")` de-reddens the galaxy with `dust2` only, which is Prospector's AGN
   treatment.
-- The 1.3% numpy-vs-JAX difference on *resampled* images is the existing mismatch between
-  skimage `resize(anti_aliasing=True)` and `jax.image.resize`, unrelated to this change.
 
 ## Files
 

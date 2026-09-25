@@ -20,7 +20,7 @@ import json
 
 import numpy as np
 
-from .base import Emitter, Parameter, ChannelInfo, Output, LN_FLOOR
+from .base import Emitter, Parameter, ChannelInfo, Output, LN_FLOOR, matmul
 
 __all__ = ["NebularTable", "NebularLines", "NebularContinuum",
            "DEFAULT_NEBULAR_TABLE", "DEFAULT_NEBULAR_CONT_TABLE", "trilinear"]
@@ -234,7 +234,7 @@ class NebularContinuum(_NebularBase):
         basis = self.const(f"_b{w}", xp, lambda w=w: self._pca[w][1])
         mean = self.const(f"_m{w}", xp, lambda w=w: self._pca[w][2])
         c = trilinear(coeff, self.table.axes, x, xp)
-        return mean[None, :] + c @ basis
+        return mean[None, :] + matmul(c, basis, xp)
 
     def __call__(self, p, q, ctx, xp):
         x = self._coords(p, q)

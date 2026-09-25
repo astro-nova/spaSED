@@ -8,10 +8,21 @@ Extends the [Prospector](https://github.com/bd-j/prospector) framework to 2D. In
 
 ## Architecture
 
-Built as a layer on top of existing Prospector. The fitting loop, likelihood, samplers, and prior system are unchanged. Two parallel backends:
+Built as a layer on top of existing Prospector, reusing its prior system, parameter handling (`ProspectorParams`), noise model, and the 1D `SpecModel`. The 2D forward model and fitting are **JAX-only**:
 
-- **Numpy** (`SceneModel` + `SpeculatorBasis`): for emcee/dynesty, small grids
-- **JAX** (`JaxSceneModel` + `JaxSpeculatorBasis`): for BlackJAX NUTS, large grids with autodiff
+- **JAX** (`JaxSceneModel` + `SpectralModel`): forward model is `jit`/`grad` compatible; sampling is BlackJAX NUTS via `run_jax_nuts`.
+
+The old numpy 2D backend (`SceneModel` + numpy `SpeculatorBasis`, for emcee/dynesty) was **removed** — it duplicated the forward model, only worked on small grids, and was never used in practice. emcee/dynesty remain available for upstream 1D Prospector models, just not for the 2D scene model.
+
+### Precision (important for NUTS)
+
+The JAX path runs in **float32 by default** (fast on GPU). Three things make float32 NUTS viable; the first two are built in, the third is the default:
+
+1. **True-fp32 matmuls.** On **Ampere+ GPUs only**, JAX silently runs float32 matmuls on TF32 tensor cores (10-bit mantissa, ~1e-3 relative error). For high-SNR pixels that is O(1)·sigma of *prediction noise*, which makes the chi2/NUTS energy stochastic and collapses the step size. The speculator NN and the filter projection now pass `precision=jax.lax.Precision.HIGHEST` explicitly (negligible cost; these matmuls are small). Pre-Ampere GPUs (e.g. V100) were never affected — this fix changes nothing there.
+2. **Reference centering** (`u_ref` in `build_log_posterior_fn`, `center_at_init=True` in `run_jax_nuts`/`run_jax_chees`): sampling coordinates become offsets from the MAP (so leapfrog positions are O(1) instead of O(|L^T u_map|) ~ 1e3-1e4 where float32 updates quantize), and the data term is computed in delta-chi2 form (each summand O(1) instead of an O(1e4-1e6) total). Posterior unchanged; `result["log_posterior"]` is relative to the reference, with the constant in `result["lnp_offset"]`. **Set `model.theta` to the MAP before sampling** so the reference is the mode. When resuming from `warmup_result`, the stored `u_ref` is reused automatically — don't reset `model.theta` between warmup and production (the stored reference wins anyway).
+3. The intrinsic float32 floor: predicted fluxes carry ~1e-5 relative rounding (`exp` of the log-spectrum + fp32 accumulation over the wavelength grid), i.e. ~1e-5·SNR per pixel in chi units. With max-pixel SNR ≲ few hundred this contributes ≪1 to the energy error and float32 mixes; for SNR ≳ few thousand the accumulated energy noise approaches O(1). Before reaching for float64, note that SNR ≳ 100 per pixel already exceeds the **speculator emulator's ~1% accuracy** — such data should carry an `error_floor` (~0.01–0.02, see `ImageObservation`) on statistical grounds anyway, which as a side effect caps SNR and keeps float32 comfortably inside budget.
+
+For float64, enable at the top of your script **before importing the model**: `import jax; jax.config.update("jax_enable_x64", True)`. All dtype-sensitive arrays go through `_float_dtype()` (in `jax_scene_model.py`, `jax_speculator_basis.py`, `spatial_priors.py`, `jax_sampling.py`, `jax_chees.py`, `diagnostics.py`), which returns float64 when x64 is enabled and float32 otherwise. `prospect.spectral` does not use `_float_dtype()`: it builds its arrays at JAX's default float, which follows the same x64 switch (fine at float32; float64 runs of the full model don't fit on the GPU anyway). `run_jax_nuts` reports tree-depth saturation; if it's still high in a float32 run despite centering + `mass_chol`, fall back to x64.
 
 ### Forward Model Pipeline (per likelihood call)
 
@@ -21,24 +32,25 @@ Built as a layer on top of existing Prospector. The fitting loop, likelihood, sa
 2. For each filter/observation:
    a. Project continuum (F_nu weights) and lines (delta functions) through the filter → model flux image
    b. Convolve with PSF on the fine model grid
-   c. Resample to observation pixel scale (flux-conserving `resize`)
+   c. Resample to observation pixel scale (exact flux-conserving area overlap)
 3. Compare to observed images via chi-squared likelihood
 
-The scene models take a `SpectralModel` as `sps` (shared/spatial configs unchanged; see
-`SpectralModel.scene_configs`); legacy `SpeculatorBasis`/`JaxSpeculatorBasis` objects are wrapped
-automatically. Recommended for the stock networks: `SpeculatorContinuum(dir, intrinsic=True)` +
+`JaxSceneModel` takes a `SpectralModel` as `sps` (shared/spatial configs unchanged; see
+`SpectralModel.scene_configs`); a legacy `JaxSpeculatorBasis` still works through the original
+emulator-only path (no lines, wavelength-subset evaluation at fixed z). Recommended for the stock networks: `SpeculatorContinuum(dir, intrinsic=True)` +
 `NebularLines`, `DustAttenuation`, `DustEmission`, `AGNTorus` (emulator for dust-free stars only). See `MODULAR_SPECTRAL_MODEL.md` for the component system,
 the parameter/quantity registry and the verified unit conventions.
 
 ### Key Modules
 
+The package root is `prospector2D/prospect/` (note the doubled name).
+
 ```
-prospect/
+prospector2D/prospect/
   models/
-    scene_model.py          # SceneModel (numpy forward model, inherits ProspectorParams)
-    jax_scene_model.py      # JaxSceneModel (JAX forward model, jit/grad compatible)
+    jax_scene_model.py      # JaxSceneModel (JAX forward model, jit/grad; build_log_posterior_fn)
     pixel_grid.py           # PixelGrid (model spatial grid definition)
-    spatial_priors.py       # GMRFPrior, RadialAGNPrior, SpatialPriorSet (JAX)
+    spatial_priors.py       # GMRFPrior, RadialAGNPrior, SpatialPriorSet, whitening helpers (JAX)
     initialization.py       # Sersic fitting and logmass initialization from images
     parameters.py           # ProspectorParams base class (theta <-> params, priors)
     sedmodel.py             # SpecModel (original 1D model)
@@ -46,7 +58,7 @@ prospect/
   observation/
     image_observation.py    # ImageObservation (2D image data, one per filter)
     observation.py          # Base Observation, Photometry, Spectrum, Lines (1D)
-  spectral/                 # modular per-pixel spectral model (numpy + JAX, one code path)
+  spectral/                 # modular per-pixel spectral model (xp-generic; used with JAX in the scene model)
     base.py                 # SpectralModel, Emitter/Stage/Derived, quantity resolution, ties, param_ties, scene_configs
     speculator.py           # SpeculatorContinuum (stock networks; intrinsic mode + young split; max_resolution)
     young.py                # YoungStars (<10 Myr stars per unit SFR, FSPS table)
@@ -58,34 +70,56 @@ prospect/
     build_tables.py         # builds all data tables from $SPS_HOME (needs python-fsps)
     data/                   # shipped .npz tables (nebular, young stars, DL07, torus)
   sources/
-    speculator_basis.py     # SpeculatorBasis (legacy, numpy; wrapped by prospect.spectral)
-    jax_speculator_basis.py # JaxSpeculatorBasis (legacy, JAX; wrapped by prospect.spectral)
-    galaxy_basis.py         # FSPS-based sources (original)
+    jax_speculator_basis.py # JaxSpeculatorBasis (legacy emulator-only source, JAX)
+    galaxy_basis.py         # FSPS-based sources (original 1D)
+    fsps_components.py      # FSPS component spectra for SED plots (component_sed)
   likelihood/
     likelihood.py           # compute_lnlike, compute_chi (thin wrappers on noise model)
     noise_model.py          # NoiseModel, NoiseModelCov, NoiseModelKDE
   fitting/
-    fitting.py              # lnprobfn, fit_model (dispatches to emcee/dynesty/NUTS)
-    jax_sampling.py         # run_jax_nuts (BlackJAX NUTS with window adaptation)
+    fitting.py              # lnprobfn, fit_model (dispatch; jax_hmc -> run_jax_nuts)
+    jax_sampling.py         # run_jax_nuts, MAP optimize, IMM estimators (diag/block/GN)
+    jax_chees.py            # ChEES adaptive HMC -- experimental, never worked reliably; not maintained
 ```
 
 ### Parameter System
 
-Parameters split into **shared** (global, e.g., redshift) and **spatial** (per-pixel, e.g., logmass, dust). `SceneModel.__init__` expands spatial params to `n_pix * N` and replicates priors. The theta vector is: `[shared_params..., spatial_params...]`.
+Parameters split into **shared** (global, e.g., redshift) and **spatial** (per-pixel, e.g., logmass, dust). `JaxSceneModel.__init__` expands spatial params to `n_pix * N` and replicates priors. The theta vector is: `[shared_params..., spatial_params...]`.
 
-**`logmass` vs `mass`**: Both backends accept `logmass` (log10 Msun) as a spatial parameter. When present, the forward model uses it directly — the JAX backend avoids the exp→log round-trip (`logmass * ln10` instead of `log(10**logmass)`), producing exact gradients and equalizing parameter scales. Use `initialize_logmass_from_image()` to set spatially varying initial values from a reference-band Sersic fit.
+**`logmass` vs `mass`**: The model accepts `logmass` (log10 Msun) as a spatial parameter. When present, the forward model uses it directly (`logmass * ln10` instead of `log(10**logmass)`), producing exact gradients and equalizing parameter scales. Use `initialize_logmass_from_image()` to set spatially varying initial values from a reference-band Sersic fit.
 
 For a 10x10 grid, typical ndim ~900. JAX+NUTS is recommended for grids >= 10x10.
+
+### Reparameterizations for HMC (optional)
+
+`JaxSceneModel.build_log_posterior_fn` accepts three opt-in reparameterizations that reshape the posterior geometry seen by NUTS (the posterior itself is unchanged; samples are still returned in physical units):
+
+- **`whiten_gmrf={name: lam, ...}`**: 2D-DCT-based non-centered reparameterization for spatial parameters with a GMRF prior. Diagonalizes the Neumann Laplacian of the GMRF, absorbing the prior's spatial correlation structure into a change of variables. Supports `n_per_pixel >= 1` (multi-component params like `logsfr_ratios` are whitened per component, broadcasting the DCT over the component axis). Decorrelation is exact for unbounded bijections; for bounded bijections it's approximate (warning emitted; change of variables remains exact, posterior unbiased). Helpers: `gmrf_dct_eigenvalues`, `gmrf_whiten_inverse`, `gmrf_whiten_forward` in `spatial_priors.py`.
+- **`mass_chol`**: per-pixel block-diagonal stretch `u = L^{-T} w` on the spatial parameter axis. Captures intra-pixel parameter correlations (mass-age-dust degeneracies). Estimate via `estimate_block_diag_inverse_mass_matrix` in `jax_sampling.py` (Hutchinson with structured Rademacher: `E[(Hv)_i v_i^T] = H_ii`, then per-pixel Cholesky). When `mass_chol` is supplied without an explicit IMM, `run_jax_nuts` defaults to identity IMM with step-size-only adaptation.
+
+- **`u_ref`** (or `center_at_init=True` in `run_jax_nuts`): affine recentering of the sampling space on a reference point (the MAP) plus delta-chi2 evaluation of the data term. Pure numerics — see the Precision section. Composition order: `u = u_ref + whiten(mass_transform(s))`.
+
+The whitening and block transforms commute (act on perpendicular axes of the spatial-param array: spatial vs parameter) and may be combined; the centering shift composes outermost with either. See `docs/algorithm/reparameterization.rst` for the algorithmic discussion.
+
+### GMRF smoothing strength (`lambda`)
+
+`GMRFPrior` penalizes neighbour differences with **precision** `lambda`: `ln p = -0.5 * lambda * Σ (x_i − x_j)²`. A single adjacent-pixel difference therefore has scale `≈ 1/sqrt(lambda)` *in the parameter's own units*. Pick `lambda` from the pixel-to-pixel smoothness you want, **not** from a "default ~1":
+
+- `lambda = 1 / σ_smooth²` where `σ_smooth` is the acceptable RMS step between neighbours.
+- For dex-valued params (`logmass`, `logzsol`, `logsfr_ratios`) wanting ~0.05–0.1 dex steps → `lambda ≈ 100–400`.
+- `lambda ≈ 1` means neighbours may differ by ~1 dex — essentially **no** smoothing. This is why values of ~100 are needed for visibly smooth maps; the old "~1" guidance was wrong.
+
+Use `spatial_priors.lambda_from_pixel_sigma(sigma)` to convert. When `whiten_gmrf` is used, its `lam` per parameter **must match** the `GMRFPrior` smoothing for that parameter.
 
 ## Conventions
 
 - **Mask convention in `ImageObservation`**: User passes `True` = bad pixel. Stored internally as inverted (`True` = good) for consistency with the rest of Prospector (noise model indexes with `obs.mask`).
 - **Flux units**: maggies throughout. `ImageObservation` accepts an optional `zeropoint` to convert from counts.
 - **PSF**: Provided on observation pixel scale (optionally supersampled). Rescaled to model grid internally by `ImageObservation.__init__`.
-- **Resampling**: Both backends use bilinear `resize` (not integer block-sum) with flux conservation via `n_in / n_out` scaling.
-- **Speculator input**: Parameters are transformed from Prospector conventions to speculator's native space (`PROSPECTOR_ALPHA_INPUTS` in `spectral/speculator.py`, legacy `DEFAULT_PARAM_MAP`). Verified against python-fsps: logzsol, logsfr_ratios, gas_logz in **log10**; sqrt(dust2); ln fagn, ln agn_tau.
+- **Resampling**: exact flux-conserving area-overlap matrices (`Wy @ image @ Wx.T`, built in `prepare_obs` from `image_geometry.py`), or a block sum when the ratio is an integer. Model and observation footprints must match unless `allow_partial_overlap=True`.
+- **Speculator input**: Parameters are transformed from Prospector conventions to speculator's native space (`PROSPECTOR_ALPHA_INPUTS` in `spectral/speculator.py`, legacy `DEFAULT_PARAM_MAP` in `jax_speculator_basis.py`). Verified against python-fsps: logzsol, logsfr_ratios, gas_logz in **log10**; sqrt(dust2); ln fagn, ln agn_tau.
 - **Speculator output**: ln(F_nu / maggies) of 1 Msun formed at 10 pc = ln L_nu[Lsun/Hz] + 29.8117 (`LN_MAGGIES_10PC_OFFSET`). Not L_lambda. No emission lines (add `NebularLines`).
-- **Spectral-model units**: continuum channels are ln L_nu [Lsun/Hz], absolute (mass applied); lines are L [Lsun]. F_nu = L_nu Lsun (1+z)/(4 pi d_L^2); line flux = L Lsun/(4 pi d_L^2).
+- **Spectral-model units**: continuum channels are ln L_nu [Lsun/Hz], absolute (mass applied); lines are L [Lsun]. F_nu = L_nu Lsun (1+z)/(4 pi d_L^2); line flux = L Lsun/(4 pi d_L^2). In `jax_scene_model.py` the continuum goes through the normalized photon-counting filter weights and lines through `_line_filter_matrix` (delta functions).
 
 ## Testing
 
@@ -93,12 +127,10 @@ For a 10x10 grid, typical ndim ~900. JAX+NUTS is recommended for grids >= 10x10.
 cd prospector2D && python -m pytest tests/
 ```
 
-Tests don't require JAX. JAX-specific tests are in `tests/` but may be skipped if JAX is not installed.
-The original Prospector tests need `$SPS_HOME` (FSPS data); `tests/test_spectral_fsps.py` also needs
-python-fsps, and `SPECULATOR_MODEL_DIR` for the emulator-convention check. `sedpy` on PyPI is a
-different package; install `astro-sedpy`.
+Many tests don't require JAX (they exercise upstream 1D Prospector). 2D/JAX-specific tests `pytest.importorskip` JAX/blackjax/speculator or are skipped if JAX is unavailable.
+`tests/test_spectral_model.py` needs neither FSPS nor the emulator. The original Prospector tests need `$SPS_HOME` (FSPS data); `tests/test_spectral_fsps.py` also needs python-fsps, and `SPECULATOR_MODEL_DIR` for the emulator-convention check. `sedpy` on PyPI is a different package; install `astro-sedpy`.
 
 ## Dependencies
 
-Core: numpy, scipy, sedpy, speculator (bundled), scikit-image
-JAX backend: jax, jaxlib, blackjax >= 1.0
+Core: numpy, scipy, astro-sedpy, scikit-image (used by `ImageObservation` PSF rescaling and `initialization`)
+JAX backend (required for 2D fitting): jax, jaxlib, blackjax >= 1.0

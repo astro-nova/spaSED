@@ -58,7 +58,7 @@ __all__ = ["Parameter", "OPTIONAL", "Component", "Emitter", "Stage",
            "Derived", "param_quantity", "SpectralModel", "SpectralOutput",
            "ChannelInfo", "Output",
            "get_xp", "is_jax", "pixel_param", "as_float", "backend_const", "LN10",
-           "LN_FLOOR"]
+           "LN_FLOOR", "matmul"]
 
 LN10 = float(np.log(10.0))
 
@@ -97,6 +97,19 @@ def as_float(x, xp):
     if xp is np:
         return np.asarray(x, dtype=np.float64)
     return xp.asarray(x, dtype=xp.result_type(float))
+
+
+def matmul(a, b, xp):
+    """``a @ b``; on JAX at full float32 precision.
+
+    On Ampere and newer GPUs JAX otherwise runs float32 matrix products on
+    TF32 tensor cores (~1e-3 relative error), which is larger than the noise
+    of high-S/N pixels and makes the NUTS energy noisy.
+    """
+    if xp is np:
+        return a @ b
+    import jax
+    return xp.matmul(a, b, precision=jax.lax.Precision.HIGHEST)
 
 
 def backend_const(x, xp):
@@ -718,7 +731,7 @@ class SpectralModel:
         # --- map line channels onto the union line list ---
         line_lum = None
         for ch, v in ctx.lines.items():
-            contrib = v @ self.const_line_map(ch, xp)
+            contrib = matmul(v, self.const_line_map(ch, xp), xp)
             line_lum = contrib if line_lum is None else line_lum + contrib
 
         channels = {}

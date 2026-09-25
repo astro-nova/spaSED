@@ -177,7 +177,7 @@ def test_jax_scene_model_rejects_depends_on():
               "gas_logz": {"N": 1, "isfree": False, "init": 0.0,
                            "depends_on": lambda logzsol=0.0, **kw: logzsol}}
     spatial = {"logzsol": {"N": 1, "isfree": False, "init": -0.5}}
-    with pytest.raises(ValueError, match="param_ties"):
+    with pytest.raises(TypeError, match="param_ties"):
         JaxSceneModel(shared, spatial, PixelGrid(2, 2, 0.1), verbose=False)
 
 
@@ -477,15 +477,16 @@ def _scene_setup(n_obs_pix=4):
     return grid, obs, shared, spatial
 
 
+@needs_jax
 def test_scene_model_photometry_by_hand():
-    from prospect.models import SceneModel
+    from prospect.models import JaxSceneModel
     from prospect.sources.constants import to_cgs_at_10pc, lightspeed
     from astropy.cosmology import WMAP9
     grid, obs, shared, spatial = _scene_setup()
     sm = full_model()
-    model = SceneModel(shared, spatial, grid, verbose=False)
-    pred, _ = model.predict(model.theta, obs, sps=sm)
-    out = model._last_spectral_output
+    model = JaxSceneModel(shared, spatial, grid, verbose=False)
+    pred, _ = model.predict_model_grid(model.theta, obs, sps=sm)
+    out = sm.evaluate(model.params, n_pix=grid.n_pix)
     z = 0.3
     dfac = (WMAP9.luminosity_distance(z).value * 1e5)**2
     for o, img in zip(obs, pred):
@@ -497,28 +498,39 @@ def test_scene_model_photometry_by_hand():
         lw = out.line_wave * (1 + z)
         lt = np.interp(lw, f.wavelength, f.transmission, left=0, right=0)
         lines = np.sum(out.line_lum[4] * to_cgs_at_10pc / dfac * lt * lw) / f.ab_zero_counts
-        np.testing.assert_allclose(img[1, 1], cont + lines, rtol=1e-6)
+        # float32 forward model, filter normalisation on the model grid
+        np.testing.assert_allclose(float(np.asarray(img)[1, 1]), cont + lines, rtol=3e-3)
         assert lines > 0
 
 
 @needs_jax
-def test_jax_scene_matches_numpy_and_is_differentiable():
-    from prospect.models import SceneModel, JaxSceneModel
+def test_jax_scene_is_differentiable_with_ties():
+    from prospect.models import JaxSceneModel
+    grid, obs, shared, spatial = _scene_setup()
+    sm = full_model(param_ties={"gas_logz": "logzsol"})
+    model = JaxSceneModel(shared, spatial, grid, verbose=False)
+    a, _ = model.predict(model.theta, obs, sps=sm)
+    for o, x in zip(obs, a):
+        o.flux = 1.1 * np.asarray(x)
+        o.uncertainty = 0.05 * np.asarray(x) + 1e-15
+    lnp, _, unconstrain = model.build_log_posterior_fn(obs, sm)
+    u0 = unconstrain(jnp.asarray(model.theta, dtype=jnp.float32))
+    g = jax.jit(jax.grad(lnp))(u0)
+    assert bool(jnp.all(jnp.isfinite(g)))
+    assert float(jnp.linalg.norm(g[model.theta_index["log_lhbeta_agn"]])) > 0
+
+
+@needs_jax
+def test_spectral_pixel_sed_matches_model_grid():
+    from prospect.models import JaxSceneModel
     grid, obs, shared, spatial = _scene_setup()
     sm = full_model()
-    m_np = SceneModel(shared, spatial, grid, verbose=False)
-    m_jx = JaxSceneModel(shared, spatial, grid, verbose=False)
-    a, _ = m_np.predict(m_np.theta, obs, sps=sm)
-    b, _ = m_jx.predict(m_jx.theta, obs, sps=sm)
-    for x, y in zip(a, b):
-        np.testing.assert_allclose(np.asarray(y), x, rtol=2e-3)
-    for o, x in zip(obs, a):
-        o.flux = 1.1 * x
-        o.uncertainty = 0.05 * x + 1e-15
-    lnp = m_jx.build_log_posterior_fn(obs, sm)
-    g = jax.jit(jax.grad(lnp))(jnp.asarray(m_jx.theta, dtype=jnp.float32))
-    assert bool(jnp.all(jnp.isfinite(g)))
-    assert float(jnp.linalg.norm(g[m_jx.theta_index["log_lhbeta_agn"]])) > 0
+    model = JaxSceneModel(shared, spatial, grid, verbose=False)
+    grid_pred, _ = model.predict_model_grid(model.theta, obs, sps=sm)
+    sed = model.pixel_sed(model.theta, obs, sm, (1, 1))
+    ref = np.array([float(np.asarray(img)[1, 1]) for img in grid_pred])
+    # lines are drawn into one grid bin in the SED; the fit uses delta functions
+    np.testing.assert_allclose(sed["phot"], ref, rtol=2e-2)
 
 
 # ----------------------------------------------------------------------------
@@ -618,8 +630,9 @@ def test_speculator_intrinsic_mode(tmp_path):
     assert "stellar.L_bol_star" in out.quantities
 
 
+@needs_jax
 def test_scene_configs_roundtrip():
-    from prospect.models import SceneModel, PixelGrid, priors
+    from prospect.models import JaxSceneModel, PixelGrid, priors
     sm = full_model()
     shared, spatial = sm.scene_configs(
         spatial=["logmass", "dust2", "log_lagn_5500"],
@@ -628,7 +641,7 @@ def test_scene_configs_roundtrip():
         init={"logmass": np.linspace(8, 9, 4), "zred": 0.2})
     assert "logmass" in spatial and "gas_logu" in shared and shared["gas_logu"]["isfree"]
     assert shared["zred"]["init"][0] == 0.2
-    model = SceneModel(shared, spatial, PixelGrid(2, 2, 0.1), verbose=False)
+    model = JaxSceneModel(shared, spatial, PixelGrid(2, 2, 0.1), verbose=False)
     np.testing.assert_allclose(model.params["logmass"], np.linspace(8, 9, 4))
     with pytest.raises(ValueError, match="shared"):
         sm.scene_configs(spatial=["zred"], init={"logmass": 9.0})

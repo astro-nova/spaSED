@@ -10,7 +10,7 @@ parametric Bagpipes-style SFHs, a free parameter - just has to deliver this.
 
 import numpy as np
 
-from .base import LN10, Derived, Parameter
+from .base import LN10, Derived, Parameter, matmul
 from .cosmology import age_of_universe_yr
 
 __all__ = ["YOUNG_WINDOWS_YR", "PROSPECTOR_ALPHA_AGEBINS",
@@ -82,7 +82,7 @@ def window_sfrs(ln_sfr_bins, agebins, xp=np, windows=YOUNG_WINDOWS_YR):
     cols = []
     for w0, w1 in windows:
         overlap = xp.clip(xp.minimum(hi, w1) - xp.maximum(lo, w0), 0.0, None)
-        cols.append(xp.exp(ln_sfr_bins) @ (overlap / (w1 - w0)))
+        cols.append(matmul(xp.exp(ln_sfr_bins), overlap / (w1 - w0), xp))
     return xp.stack(cols, axis=1)
 
 

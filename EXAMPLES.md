@@ -2,7 +2,7 @@
 
 These examples show how to set up Prospector 2D fits for a few common situations. The first one goes through a complete fit step by step; the later ones start from it and only show what changes. The [README](README.md) has the reference material they rely on: the [parameter tables](README.md#model-parameters), how [priors](README.md#priors) are treated, and the rules for [multi-resolution images](README.md#multi-resolution-images). The spectral components themselves are described in [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md).
 
-All examples use the JAX scene model and NUTS, and assume these imports:
+All examples use the JAX scene model, and assume these imports:
 
 ```python
 import numpy as np
@@ -11,13 +11,15 @@ from prospect.models.spatial_priors import GMRFPrior, RadialAGNPrior
 from prospect.observation import ImageObservation
 from prospect.spectral import (SpectralModel, SpeculatorContinuum, NebularLines,
                                DustAttenuation, DustEmission, AGNTorus, AGNDisk, AGNLines)
-from prospect.fitting import run_jax_nuts, profile_forward_model, diagnose_posterior
+from prospect.fitting import (run_jax_optimize, run_jax_nuts,
+                              profile_forward_model, diagnose_posterior)
+from prospect.fitting.jax_sampling import estimate_gn_block_diag_imm_fast
 
 MODEL_DIR = "speculator/trained_models/prospector_alpha"
 T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
 ```
 
-`T` is only a short name for a top-hat prior. Since the JAX posterior uses only the bounds of a prior, top-hats are the natural choice everywhere.
+`T` is only a short name for a top-hat prior, which suits parameters with physical or training limits. Other prior shapes (`Normal`, `StudentT`, `ClippedNormal`, `LogUniform`, `LogNormal`, `Beta`) work as well; the README's [priors section](README.md#priors) explains how they are handled.
 
 ## 1. Preparing the images
 
@@ -39,8 +41,11 @@ obs_f160w = ImageObservation(
     filter_name="wfc3_ir_f160w",
     psf=f160w_psf, psf_supersampling=2,     # PSF sampled at twice the image resolution
     pixel_scale=0.1, model_pixel_scale=grid.pixel_scale,
-    zeropoint=25.95)
+    zeropoint=25.95,
+    error_floor=0.02)                       # 2% systematic floor on the uncertainties
 ```
+
+The error floor adds 2% of each pixel's flux to its uncertainty in quadrature. The emulator itself is accurate to a few per cent, so pixels with a signal-to-noise far above 50 would otherwise be fitted more tightly than the model can support, and the floor also keeps float32 sampling comfortable.
 
 When a filter is not in sedpy's library, build a sedpy `Filter` from its transmission curve and pass that instead of a name:
 
@@ -53,17 +58,11 @@ obs_f158 = ImageObservation(flux=..., uncertainty=..., mask=..., filter_name=rom
                             psf=..., pixel_scale=0.11, model_pixel_scale=grid.pixel_scale)
 ```
 
-Finally, run `rectify()` on every observation (it also masks non-finite pixels and pixels with non-positive uncertainty) and check that every image covers the model's field. The model image is resampled to each image's shape, so a cutout that covers a different area silently distorts the fluxes.
-
 ```python
 obs_list = [obs_f435w, obs_f606w, obs_f814w, obs_f125w, obs_f160w]
-[obs.rectify() for obs in obs_list]
-
-for obs in obs_list:
-    ny, nx = obs.flux.shape
-    assert np.isclose(nx * obs.pixel_scale, grid.n_x * grid.pixel_scale, rtol=0.02), obs.name
-    assert np.isclose(ny * obs.pixel_scale, grid.n_y * grid.pixel_scale, rtol=0.02), obs.name
 ```
+
+The scene model checks the geometry when it first sees the observations: each image must cover exactly the model's footprint, and pixels with non-finite values or non-positive uncertainty are masked. If an image is offset from the model grid, give it `spatial_offset=(dy, dx)` in arcseconds; if it deliberately covers a different area (a model halo around the data, or a cropped image), pass `allow_partial_overlap=True`.
 
 ## 2. Optical to near-IR imaging of a star-forming galaxy
 
@@ -109,19 +108,20 @@ print(model.ndim)          # 9 per pixel + 1 shared = 14401 for 40 x 40
 
 A few things about the choices here:
 
-- `zred` stays fixed. The JAX scene model computes the continuum filter matrix at the initial redshift, and the stock emulator was trained for 0.5 < z < 2.5.
-- The starting values sit inside the bounds (`dust2` at 0.3, not 0), because each bound is a steep soft barrier.
+- `zred` stays fixed here, as it usually is for a galaxy with a known redshift. It can be free (the filter weights are then recomputed as it moves), but remember that the stock emulator was trained for 0.5 < z < 2.5.
+- The starting values sit strictly inside the bounds (`dust2` at 0.3, not 0): a bounded parameter is sampled through a sigmoid, which only reaches its bounds at infinity.
 - `dust_ratio`, `gas_logu`, `dust1_index` and the rest keep their defaults, which are the Prospector-α values.
 
 ### Spatial priors
 
-The GMRF prior ties neighbouring pixels together. The difference between neighbours is roughly Gaussian with σ = 1/√λ, which gives a way to choose λ: here mass may change by about 0.2 dex from one pixel to the next, metallicity by about 0.1 dex, and each SFR ratio by about 0.3. Dust is left unsmoothed.
+The GMRF prior ties neighbouring pixels together. The difference between neighbours is roughly Gaussian with σ = 1/√λ, which gives a way to choose λ (`spatial_priors.lambda_from_pixel_sigma` does the conversion): here mass may change by about 0.1 dex from one pixel to the next, metallicity by about 0.05 dex, and each SFR ratio by about 0.14. Dust is left unsmoothed.
 
 ```python
-spatial_priors = [GMRFPrior(smoothing={"logmass": 25, "logzsol": 100, "logsfr_ratios": 10})]
+smoothing = {"logmass": 100, "logzsol": 400, "logsfr_ratios": 50}
+spatial_priors = [GMRFPrior(smoothing=smoothing)]
 ```
 
-### Checks before sampling
+### Checks before fitting
 
 ```python
 timings = profile_forward_model(model, obs_list, sm)
@@ -130,20 +130,57 @@ info = diagnose_posterior(model, obs_list, sm, spatial_priors=spatial_priors)
 
 The profile shows where the time goes in one evaluation (often the spectral model and the PSF convolutions of the largest images). The diagnostics should show a finite log-posterior, no non-finite gradients, and reduced χ² values that are large but not absurd at the starting point. A reduced χ² of 10⁴ or more usually means a unit problem: a missing or wrong zeropoint, or images in different flux units.
 
+### The MAP
+
+```python
+map_result, t_map = run_jax_optimize(obs_list, model, sm, spatial_priors=spatial_priors,
+                                     maxiter=10000, tol=1e-4)
+model.set_parameters(map_result["theta_map"])
+info = diagnose_posterior(model, obs_list, sm, spatial_priors=spatial_priors,
+                          theta=map_result["theta_map"])
+```
+
+The MAP is a good point to look at the fit before sampling: the reduced χ² of each image should now be close to 1, and the residual images (see [section 7](#7-working-with-the-results)) should show no strong structure. Setting the model's parameters to the MAP matters, because the sampler centres its coordinates on the model's current parameters.
+
+### The mass matrix
+
+Within one pixel, mass, age, dust and metallicity are strongly correlated. A per-pixel block mass matrix, estimated from the Gauss-Newton curvature at the MAP, lets NUTS take long steps along those degeneracies:
+
+```python
+mass_chol, inv_blocks, gn_info = estimate_gn_block_diag_imm_fast(
+    obs_list, model, sm, u_map=map_result["u_map"], spatial_priors=spatial_priors)
+print("near-singular blocks:", gn_info["n_jittered"])      # should be ~0
+```
+
 ### Sampling
 
 ```python
 warmup, t_warm = run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
-                              num_warmup=500, warmup_only=True)
+                              mass_chol=mass_chol, initial_step_size=0.1,
+                              num_warmup=500, max_tree_depth=8, warmup_only=True)
 print(f"step size {float(warmup['step_size']):.2e}, warmup took {t_warm / 60:.1f} min")
 
 result, t_prod = run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
-                              num_samples=1000, warmup_result=warmup)
+                              mass_chol=mass_chol, warmup_result=warmup,
+                              num_samples=2000, max_tree_depth=8)
 print(f"{result['divergences'].sum()} divergences, "
       f"mean acceptance {result['acceptance_rate'].mean():.2f}")
 ```
 
-A very small adapted step size (below about 1e-4) usually points to a badly scaled or unconstrained direction. `diagnose_posterior` shows which parameter group has the largest gradients; tightening its bounds, smoothing it, or fixing it are the usual remedies. [Section 7](#7-working-with-the-results) shows what to do with `result`.
+With `mass_chol`, warmup adapts only the step size, since the mass matrix is already in the right scale; that is why the initial step size can start at 0.1. A very small adapted step size (below about 1e-3) or many steps per sample usually points to a direction the mass matrix does not capture. `diagnose_posterior` shows which parameter group has the largest gradients; tightening its prior, smoothing it, or fixing it are the usual remedies.
+
+With strong smoothing, the GMRF also couples each parameter across the whole grid. Whitening it (the README's [fitting section](README.md#whitening-the-gmrf) explains how) removes that coupling; the smoothing strengths given to `whiten_gmrf` must be the same as in the `GMRFPrior`, and the mass matrix is then estimated without the GMRF term:
+
+```python
+mass_chol, _, _ = estimate_gn_block_diag_imm_fast(
+    obs_list, model, sm, u_map=map_result["u_map"], spatial_priors=spatial_priors,
+    add_prior_diag=False, add_bijection_diag=True)
+result, _ = run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
+                         mass_chol=mass_chol, whiten_gmrf=smoothing,
+                         num_warmup=500, num_samples=2000, max_tree_depth=8)
+```
+
+[Section 7](#7-working-with-the-results) shows what to do with `result`.
 
 ## 3. Adding mid-IR bands
 
@@ -216,7 +253,7 @@ sm = SpectralModel([SpeculatorContinuum(MODEL_DIR, max_resolution=500),
 
 Here `dust2` (which has no default in this mode, so it needs an `init` or a prior), `dust_index`, `dust_ratio`, `fagn` and `agn_tau` go into the network, and `DustAttenuation` applies the same values to the lines only. Their training ranges are then hard limits: `dust2` 0–4, `dust_index` −1–0.4, `dust_ratio` 0–2, `fagn` 1e-5–3, `agn_tau` 5–150. Starting values have to sit inside them, e.g. `fagn` at 1e-3 with `T(1e-5, 3)`. The IR spectrum is whatever the network learned; the intrinsic set-up of section 3 follows FSPS much more closely in the mid-IR.
 
-A legacy `JaxSpeculatorBasis` can still be passed as `sps`; it behaves like this set-up without `NebularLines`. Note that the flux normalisation was corrected after the earlier fits (the network outputs L_ν per solar mass, not L_λ), so masses from those fits are about 2 dex too low and are not directly comparable.
+A legacy `JaxSpeculatorBasis` can still be passed as `sps`; it behaves like this set-up without `NebularLines`. Fits made with it before this version are not directly comparable to new ones: it used to multiply `logzsol` and `gas_logz` by ln 10 before they entered the network, so those fits used more extreme metallicities than their parameter values say. Older versions of the code also had the flux normalisation wrong (see [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md#behaviour-changes-for-existing-code)).
 
 ## 6. Other ways to link parameters
 
@@ -246,7 +283,7 @@ sm = SpectralModel([SpeculatorContinuum(MODEL_DIR, intrinsic=True, max_resolutio
 
 ### Parameter maps from the samples
 
-`result["samples"]` has shape `(n_samples, ndim)`, and `model.theta_index` gives each parameter's slice. Spatial parameters are stored pixel by pixel, so they reshape directly into maps:
+`result["samples"]` has shape `(n_samples, ndim)`, in physical units, and `model.theta_index` gives each parameter's slice. Spatial parameters are stored pixel by pixel, so they reshape directly into maps:
 
 ```python
 samples = result["samples"]
@@ -312,6 +349,18 @@ wave, spec = sm.spectrum(model.params, n_pix=grid.n_pix)   # continuum + lines d
 
 `sm.describe()` lists every quantity each component provides; they appear in `out.quantities` as `"<component>.<quantity>"`.
 
+### SEDs of a pixel or an aperture
+
+The scene model extracts observed-frame spectra and photometry directly, in maggies:
+
+```python
+sed = model.pixel_sed(theta_med, obs_list, sm, pixel=(20, 20))           # the model pixel itself
+ap = model.aperture_sed(theta_med, obs_list, sm, pixel=(20, 20), radius=0.3)
+print(ap["phot_model"], ap["phot_obs"], ap["phot_unc"])
+```
+
+`pixel_sed` gives the pixel's own spectrum before the PSF. `aperture_sed` gives the model and observed photometry in a circular aperture (radius in arcseconds), with the model seen through each band's PSF and pixel grid, so the two can be compared directly; `ap["spectrum"]` is a single spectrum with the normalisation of that PSF-matched photometry. Emission lines are drawn into the wavelength bins of the model, so the synthetic photometry of these spectra agrees with the fit's. `component_sed` splits the spectrum into physical components with FSPS (it needs python-fsps), and the plotting helpers in `prospect.plotting.sed` draw all three.
+
 ## 8. Speed
 
 A few settings make most of the difference:
@@ -320,5 +369,6 @@ A few settings make most of the difference:
 - A model grid no finer than about half the PSF FWHM. Cost and the number of parameters both scale with the number of model pixels.
 - Only the modules the data can see. Every continuum channel (young and old stars, dust emission, torus, disk) is a full `n_pix × n_wave` array in the forward and backward pass; emission lines are cheap.
 - Small image cutouts. The PSF convolutions grow with the image size, and the largest images often dominate `profile_forward_model`.
+- The fast mass-matrix estimator. `estimate_gn_block_diag_imm_fast` needs one backward pass per filter; its one-time spatial-response step can be made to use less memory with a smaller `w_chunk`.
 
 Measured costs of the different set-ups are in [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md#speed).
