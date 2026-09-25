@@ -470,3 +470,139 @@ def test_jax_scene_matches_numpy_and_is_differentiable():
     g = jax.jit(jax.grad(lnp))(jnp.asarray(m_jx.theta, dtype=jnp.float32))
     assert bool(jnp.all(jnp.isfinite(g)))
     assert float(jnp.linalg.norm(g[m_jx.theta_index["log_lhbeta_agn"]])) > 0
+
+
+# ----------------------------------------------------------------------------
+# IR modules, young stars, intrinsic emulator mode, scene_configs
+# ----------------------------------------------------------------------------
+
+class WideStars(PowerLawStars):
+    """Intrinsic stars on a grid covering the dust/torus templates."""
+    channels = {"stellar_old": ChannelInfo("continuum", False)}
+
+    def wavelength_grid(self):
+        return np.logspace(np.log10(912.0), 8.0, 3000)
+
+    def __call__(self, p, q, ctx, xp):
+        out = super().__call__(p, q, ctx, xp)
+        ln = out.continuum.pop("stellar")
+        out.continuum["stellar_old"] = ln - 1.5 * xp.log(xp.asarray(ctx.wave) / 5500.0)[None, :] * 2
+        return out
+
+
+def _lbol(sm, lnu):
+    from prospect.spectral.dust_emission import _nu_weights
+    return lnu @ _nu_weights(sm.wave)
+
+
+def test_dust_emission_conserves_energy():
+    from prospect.spectral import DustEmission
+    sm = SpectralModel([WideStars(), DustAttenuation("kc13"), DustEmission()])
+    p = dict(logmass=9.0, dust2=np.array([0.2, 1.0, 3.0]), dust_index=-0.3,
+             duste_umin=np.array([0.5, 2.0, 10.0]), duste_qpah=np.array([1.0, 3.0, 4.5]),
+             duste_gamma=0.05)
+    out = sm.evaluate(p, n_pix=3, return_channels=True)
+    ref = SpectralModel([WideStars()]).evaluate(p, n_pix=3)
+    np.testing.assert_allclose(_lbol(sm, out.lnu), _lbol(sm, ref.lnu), rtol=5e-3)
+    labs = out.quantities["dust.L_absorbed"]
+    dust = _lbol(sm, np.exp(out.channels["dust_emission"]))
+    np.testing.assert_allclose(dust, labs, rtol=5e-3)
+    assert np.all(np.exp(out.channels["dust_emission"])[:, sm.wave < 9000] < 1e-30)
+
+
+def test_absorbed_luminosity_only_when_consumed():
+    sm = SpectralModel([WideStars(), DustAttenuation("kc13")])
+    out = sm.evaluate(dict(logmass=9.0, dust2=0.5), n_pix=1)
+    assert out.quantities["dust.L_absorbed"] is None
+
+
+def test_agn_torus_normalizations():
+    from prospect.spectral import AGNTorus, Parameter as P
+    sm = SpectralModel([WideStars(), AGNTorus()])
+    out = sm.evaluate(dict(logmass=9.0, log_ltorus=10.0, agn_tau=np.array([5.0, 33.0, 150.0])),
+                      n_pix=3, return_channels=True)
+    # ~1.5% of the template energy lies blueward of 912 AA (outside this grid)
+    np.testing.assert_allclose(_lbol(sm, np.exp(out.channels["agn_torus"])), 1e10, rtol=0.03)
+    with pytest.raises(ValueError, match="L_bol_star"):
+        SpectralModel([WideStars(), AGNTorus("fagn")])
+    smf = SpectralModel([WideStars(), AGNTorus("fagn")], ties={"L_bol_star": "param:lbol"})
+    o = smf.evaluate(dict(logmass=9.0, fagn=0.5, lbol=4e9), n_pix=1, return_channels=True)
+    np.testing.assert_allclose(_lbol(smf, np.exp(o.channels["agn_torus"])), 2e9, rtol=0.03)
+
+
+def test_young_stars_scale_with_sfr_and_metallicity_axis():
+    from prospect.spectral import YoungStars
+    sm = SpectralModel([PowerLawStars(), YoungStars()])
+    a = sm.evaluate(dict(logmass=9.0, log_sfr=0.0, logzsol=-0.5), n_pix=1, return_channels=True)
+    b = sm.evaluate(dict(logmass=9.0, log_sfr=1.0, logzsol=-0.5), n_pix=1, return_channels=True)
+    np.testing.assert_allclose(np.exp(b.channels["stellar_young"]),
+                               10 * np.exp(a.channels["stellar_young"]), rtol=1e-8)
+    assert b.quantities["young_stars.L_bol_young"][0] > 0
+
+
+def test_nebular_continuum_default_table():
+    from prospect.spectral import NebularContinuum
+    sm = SpectralModel([PowerLawStars(), NebularContinuum()])
+    out = sm.evaluate(dict(logmass=9.0, log_sfr=0.0, logzsol=-0.3), n_pix=1, return_channels=True)
+    lnu = np.exp(out.channels["nebc_young"][0])
+    i = np.argmin(np.abs(sm.wave - 3640))           # Balmer jump
+    assert lnu[i - 3] > 1.5 * lnu[i + 3]
+
+
+def test_speculator_intrinsic_mode(tmp_path):
+    _write_fake_speculator(str(tmp_path))
+    em = SpeculatorContinuum(str(tmp_path), intrinsic=True)
+    sm = SpectralModel([em, DustAttenuation("kc13")])
+    assert "dust2" not in [p.name for p in em.parameters]
+    assert set(em.channels) == {"stellar_young", "stellar_old"}
+    p = dict(SPEC_PARAMS)
+    theta = em.build_theta(_broadcast(sm, p, 2), 2, np)
+    np.testing.assert_allclose(theta[:, 7], 0.0)                  # sqrt(dust2) pinned
+    np.testing.assert_allclose(theta[:, 10], np.log(1e-5))        # torus at floor
+    out = sm.evaluate(dict(p, dust2=0.0), n_pix=2, return_channels=True)
+    nosplit = SpectralModel([SpeculatorContinuum(str(tmp_path), intrinsic=True,
+                                                 young_split=False)])
+    tot = nosplit.evaluate(p, n_pix=2).lnu
+    young, old = np.exp(out.channels["stellar_young"]), np.exp(out.channels["stellar_old"])
+    unclipped = old > 2e-4 * tot
+    np.testing.assert_allclose((young + old)[unclipped], tot[unclipped], rtol=1e-8)
+    assert "stellar.L_bol_star" in out.quantities
+
+
+def test_scene_configs_roundtrip():
+    from prospect.models import SceneModel, PixelGrid, priors
+    sm = full_model()
+    shared, spatial = sm.scene_configs(
+        spatial=["logmass", "dust2", "log_lagn_5500"],
+        free={"logmass": priors.TopHat(mini=6, maxi=12), "dust2": priors.TopHat(mini=0, maxi=3),
+              "gas_logu": priors.TopHat(mini=-4, maxi=-1)},
+        init={"logmass": np.linspace(8, 9, 4), "zred": 0.2})
+    assert "logmass" in spatial and "gas_logu" in shared and shared["gas_logu"]["isfree"]
+    assert shared["zred"]["init"][0] == 0.2
+    model = SceneModel(shared, spatial, PixelGrid(2, 2, 0.1), verbose=False)
+    np.testing.assert_allclose(model.params["logmass"], np.linspace(8, 9, 4))
+    with pytest.raises(ValueError, match="shared"):
+        sm.scene_configs(spatial=["zred"], init={"logmass": 9.0})
+    with pytest.raises(ValueError, match="required"):
+        sm.scene_configs()
+
+
+def test_speculator_max_resolution_is_bin_mean_of_ln(tmp_path):
+    _write_fake_speculator(str(tmp_path))
+    fine = SpeculatorContinuum(str(tmp_path))
+    coarse = SpeculatorContinuum(str(tmp_path), max_resolution=15.0)
+    sm_f, sm_c = SpectralModel([fine]), SpectralModel([coarse])
+    assert len(sm_c.wave) < len(sm_f.wave)
+    a = sm_f.evaluate(SPEC_PARAMS, n_pix=2).ln_lnu
+    b = sm_c.evaluate(SPEC_PARAMS, n_pix=2).ln_lnu
+    # bins never straddle sub-networks; rebuild the expected bin means per sub-network
+    expect, waves, off = [], [], 0
+    for sub in ("100_400", "400_1100", "1100_30000"):
+        with open(os.path.join(str(tmp_path), sub, "model.pkl"), "rb") as f:
+            w = pickle.load(f)[13]
+        B = SpeculatorContinuum._bin_matrix(np.asarray(w), 15.0)
+        expect.append(a[:, off:off + len(w)] @ B)
+        waves.append(np.asarray(w) @ B)
+        off += len(w)
+    np.testing.assert_allclose(sm_c.wave, np.concatenate(waves))
+    np.testing.assert_allclose(b, np.concatenate(expect, axis=1), rtol=1e-5, atol=1e-5)

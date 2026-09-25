@@ -1,6 +1,6 @@
 """Nebular emission lines and continuum tied to the young SFH.
 
-Both components read a table (see :mod:`prospect.spectral.nebular_build`)
+Both components read a table (see :mod:`prospect.spectral.build_tables`)
 of ``Lambda_w(logzsol, gas_logz, gas_logu)`` = luminosity per unit SFR for
 the young-age windows ``w`` ([0,10) and [10,20) Myr).  At runtime::
 
@@ -23,10 +23,11 @@ import numpy as np
 from .base import Emitter, Parameter, ChannelInfo, Output, LN_FLOOR
 
 __all__ = ["NebularTable", "NebularLines", "NebularContinuum",
-           "DEFAULT_NEBULAR_TABLE"]
+           "DEFAULT_NEBULAR_TABLE", "DEFAULT_NEBULAR_CONT_TABLE", "trilinear"]
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 DEFAULT_NEBULAR_TABLE = os.path.join(DATA_DIR, "nebular_lines_fsps_mist.npz")
+DEFAULT_NEBULAR_CONT_TABLE = os.path.join(DATA_DIR, "nebular_cont_fsps_mist_svd.npz")
 
 
 class NebularTable:
@@ -49,7 +50,7 @@ class NebularTable:
 
     @property
     def has_continuum(self):
-        return "ln_cont" in self.data
+        return "ln_cont" in self.data or "cont_coeff" in self.data
 
 
 def _axis_weights(x, grid, xp):
@@ -170,31 +171,49 @@ class NebularContinuum(_NebularBase):
     """Nebular continuum (free-free, free-bound, 2-photon) tied to SFR_young.
 
     Only for emitters that do *not* already include it (the stock speculator
-    Prospector-alpha networks do).  Needs a table built with
-    ``scripts/build_nebular_tables.py --continuum``.  At setup the ln-table is
-    put on the model grid and compressed with an SVD (``n_components``) so the
-    per-pixel cost is ``O(n_pix x n_components x n_wave)``.
+    Prospector-alpha networks do).  The default table (shipped) is the FSPS
+    Cloudy continuum stored as an SVD (16 components, max |d ln L| = 0.005);
+    a raw table from ``build_tables.build_nebular_table(continuum=True)`` is
+    compressed at setup with ``n_components``.  Per-pixel cost is
+    ``O(n_pix x n_components x n_wave)``.
     """
 
-    def __init__(self, table, gas_logz="gas_logz", gas_logu="gas_logu",
+    def __init__(self, table=None, gas_logz="gas_logz", gas_logu="gas_logu",
                  gas_logu_default=-2.0, n_components=12,
                  channels=("nebc_young", "nebc_old"), name="nebular_continuum"):
-        super().__init__(table, gas_logz, gas_logu, gas_logu_default, name)
+        super().__init__(table or DEFAULT_NEBULAR_CONT_TABLE, gas_logz, gas_logu,
+                         gas_logu_default, name)
         if not self.table.has_continuum:
-            raise ValueError("table has no continuum; rebuild with --continuum")
+            raise ValueError("table has no continuum; build one with "
+                             "scripts/build_spectral_tables.py")
         self.n_components = n_components
         self.channel_names = tuple(channels)
         self.channels = {ch: ChannelInfo("continuum", False) for ch in channels}
 
     def setup(self, model):
+        self.setup_wave(model.wave)
+
+    def setup_wave(self, wave):
+        """Put the (compressed) continuum table on the rest-frame grid ``wave``."""
         d = self.table.data
         cw = np.asarray(d["cont_wave"], dtype=float)
-        lnc = d["ln_cont"].astype(np.float64)
-        nw = lnc.shape[0]
-        wave = model.wave
         lo, hi = cw.min(), cw.max()
+        out = (wave < lo) | (wave > hi)
         self._pca = []
         self.max_svd_error = 0.0
+        if "cont_coeff" in d:
+            # pre-compressed table: interpolate mean and basis (linear in ln L)
+            for w in range(d["cont_mean"].shape[0]):
+                mean = np.interp(wave, cw, d["cont_mean"][w].astype(float))
+                basis = np.array([np.interp(wave, cw, b.astype(float))
+                                  for b in d["cont_basis"][w]])
+                mean[out] = LN_FLOOR
+                basis[:, out] = 0.0
+                coeff = d["cont_coeff"][w].astype(float)
+                self._pca.append((coeff.reshape(-1, coeff.shape[-1]), basis, mean))
+            return
+        lnc = d["ln_cont"].astype(np.float64)
+        nw = lnc.shape[0]
         for w in range(nw):
             rows = lnc[w].reshape(-1, lnc.shape[-1])
             on = np.array([np.interp(wave, cw, r) for r in rows])
@@ -209,16 +228,20 @@ class NebularContinuum(_NebularBase):
             self.max_svd_error = max(self.max_svd_error, float(err.max()))
             self._pca.append((coeff, basis, mean))
 
+    def ln_per_sfr(self, w, x, xp):
+        """ln L_nu per unit SFR of window ``w`` at coords ``x`` -> (n_pix, n_wave)."""
+        coeff = self.const(f"_c{w}", xp, lambda w=w: self._pca[w][0])
+        basis = self.const(f"_b{w}", xp, lambda w=w: self._pca[w][1])
+        mean = self.const(f"_m{w}", xp, lambda w=w: self._pca[w][2])
+        c = trilinear(coeff, self.table.axes, x, xp)
+        return mean[None, :] + c @ basis
+
     def __call__(self, p, q, ctx, xp):
         x = self._coords(p, q)
         sfr = self._sfr(q, xp)
         out = Output()
         for w, ch in enumerate(self.channel_names):
-            coeff = self.const(f"_c{w}", xp, lambda w=w: self._pca[w][0])
-            basis = self.const(f"_b{w}", xp, lambda w=w: self._pca[w][1])
-            mean = self.const(f"_m{w}", xp, lambda w=w: self._pca[w][2])
-            c = trilinear(coeff, self.table.axes, x, xp)
-            ln = mean[None, :] + c @ basis + xp.log(sfr[:, w:w + 1])
+            ln = self.ln_per_sfr(w, x, xp) + xp.log(sfr[:, w:w + 1])
             out.continuum[ch] = xp.maximum(ln, LN_FLOOR)
         return out
 

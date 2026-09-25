@@ -10,6 +10,12 @@ Build a model from components (emitters, stages, derived quantities)::
                         DustAttenuation("kc13")])
     print(sm.describe())
 
+or use the emulator for the dust-free stars only and model the rest::
+
+    sm = SpectralModel([SpeculatorContinuum(model_dir, intrinsic=True),
+                        NebularLines(), DustAttenuation("kc13"),
+                        DustEmission(), AGNTorus("fagn")])
+
 See ``MODULAR_SPECTRAL_MODEL.md`` at the repository root for conventions.
 """
 
@@ -29,6 +35,9 @@ try:
     from .agn import *
 except ImportError:      # pragma: no cover
     pass
+
+from .young import *
+from .dust_emission import *
 
 
 def as_spectral_model(sps, backend=None):

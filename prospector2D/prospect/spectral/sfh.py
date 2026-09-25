@@ -59,6 +59,8 @@ def continuity_ln_sfrs(logmass, logsfr_ratios, agebins, xp=np, clip=10.0):
     agebins : (nbins, 2) log10(yr)
     """
     r = xp.clip(logsfr_ratios, -clip, clip)
+    if r.ndim == 1:                  # a single ratio per pixel (2 bins)
+        r = r[:, None]
     zeros = xp.zeros_like(r[:, :1])
     c = xp.concatenate([zeros, xp.cumsum(r, axis=1)], axis=1)       # (n_pix, nbins)
     dt = 10**agebins[:, 1] - 10**agebins[:, 0]
@@ -92,7 +94,7 @@ def continuity_sfr_young(logmass, logsfr_ratios, zred, xp=np, agebins="zred",
     the stock speculator emulator); otherwise pass a fixed ``(nbins, 2)``
     array of log10(yr) edges.
     """
-    nbins = logsfr_ratios.shape[-1] + 1
+    nbins = (logsfr_ratios.shape[-1] if logsfr_ratios.ndim == 2 else 1) + 1
     if isinstance(agebins, str) and agebins == "zred":
         ab = zred_to_agebins(zred, nbins, xp=xp, first_bins=first_bins)
     else:

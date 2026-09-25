@@ -63,7 +63,10 @@ class IGMAbsorption(Stage):
         for ch in self._chans:
             if ch in ctx.continuum:
                 tau = madau95_tau(ctx.wave, zred, xp)[None, :]
-                out.continuum[ch] = ctx.continuum[ch] - fac * tau
+                if ctx.is_log[ch]:
+                    out.continuum[ch] = ctx.continuum[ch] - fac * tau
+                else:
+                    out.continuum_lin[ch] = ctx.continuum[ch] * xp.exp(-fac * tau)
             elif ch in ctx.lines:
                 tau = madau95_tau(ctx.line_wave(ch), zred, xp)[None, :]
                 out.lines[ch] = ctx.lines[ch] * xp.exp(-fac * tau)

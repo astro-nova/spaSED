@@ -33,7 +33,11 @@ import numpy as np
 from .base import Emitter, Parameter, ChannelInfo, Output, LN10, LN_FLOOR
 from ..sources.constants import lightspeed
 
-__all__ = ["AGNDisk", "AGNLines", "RICHARDSON14_LINES", "temple21_template"]
+__all__ = ["AGNDisk", "AGNLines", "AGNTorus", "RICHARDSON14_LINES",
+           "temple21_template", "DEFAULT_TORUS_TABLE"]
+
+DEFAULT_TORUS_TABLE = os.path.join(os.path.dirname(__file__), "data",
+                                   "agn_torus_nenkova08.npz")
 
 _AGN_DATA = os.path.join(os.path.dirname(__file__), "..", "sources", "agn_data")
 _LN_5500_OVER_C = float(np.log(5500.0 / lightspeed))   # ln(lambda/c) in s
@@ -188,3 +192,68 @@ class AGNLines(Emitter):
             lhb = 10**(p["log_hbeta_to_l5500"] + q["agn_log_l5500"])
         ratio = self.const("_ratio", xp)
         return Output(lines={self.channel: lhb[:, None] * ratio[None, :]})
+
+
+class AGNTorus(Emitter):
+    """AGN dusty torus, Nenkova et al. (2008) clumpy models as in FSPS.
+
+    ``L_nu = L_torus * f_nu(lambda; agn_tau)`` with ``int f_nu dnu = 1``;
+    templates are log-interpolated onto the grid and linearly in ``agn_tau``
+    (clamped to 5-150), exactly as FSPS ``agn_dust``.  Channel ``agn_torus``
+    is intrinsic; ``DustAttenuation`` applies the diffuse screen (FSPS).
+
+    Parameters
+    ----------
+    normalization : {"absolute", "fagn"}
+        ``absolute``: ``log_ltorus`` = log10(L_torus / Lsun).
+        ``fagn`` (FSPS/Prospector): ``L_torus = fagn * L_bol_star``; requires
+        the ``L_bol_star`` quantity (an intrinsic stellar emitter provides it).
+
+    Do not combine with a stellar emitter that already contains the torus
+    (the stock speculator networks in their default, non-intrinsic mode).
+    """
+
+    def __init__(self, normalization="absolute", table=None, channel="agn_torus",
+                 name="agn_torus"):
+        super().__init__(name=name)
+        with np.load(table or DEFAULT_TORUS_TABLE) as d:
+            self._twave = np.asarray(d["wave"], dtype=float)
+            self._tau = np.asarray(d["tau"], dtype=float)
+            self._fnu = np.asarray(d["fnu"], dtype=float)          # (n_tau, n_w)
+        self.normalization = normalization
+        self.channel = channel
+        self.channels = {channel: ChannelInfo("continuum", False)}
+        if normalization == "absolute":
+            self.parameters = [Parameter("log_ltorus", 0.0, "log10 Lsun",
+                                         "torus bolometric luminosity")]
+        elif normalization == "fagn":
+            self.parameters = [Parameter("fagn", 1e-5, "",
+                                         "L_torus / L_bol of the stars (FSPS)")]
+            self.requires = ["L_bol_star"]
+        else:
+            raise ValueError("normalization must be 'absolute' or 'fagn'")
+        self.parameters.append(Parameter("agn_tau", 20.0, "",
+                                         "torus optical depth (5-150)"))
+
+    def setup(self, model):
+        wave = model.wave
+        tw = self._twave
+        inside = (wave >= tw.min()) & (wave <= tw.max())
+        tab = np.zeros((len(self._tau), len(wave)))
+        for i, f in enumerate(self._fnu):
+            tab[i, inside] = 10**np.interp(np.log10(wave[inside]), np.log10(tw),
+                                           np.log10(f + 1e-30)) - 1e-30
+        self._tab = np.clip(tab, 0.0, None)
+
+    def __call__(self, p, q, ctx, xp):
+        tau = p["agn_tau"]
+        g = xp.asarray(self._tau)
+        i = xp.clip(xp.searchsorted(g, tau, side="right") - 1, 0, len(self._tau) - 2)
+        f = xp.clip((tau - g[i]) / (g[i + 1] - g[i]), 0.0, 1.0)
+        tab = self.const("_tab", xp)
+        shape = (1 - f)[:, None] * tab[i] + f[:, None] * tab[i + 1]
+        if self.normalization == "absolute":
+            lbol = 10**p["log_ltorus"]
+        else:
+            lbol = p["fagn"] * q["L_bol_star"]
+        return Output(continuum_lin={self.channel: shape * lbol[:, None]})

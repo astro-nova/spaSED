@@ -179,3 +179,113 @@ def _line_names(sps_home, line_wave):
     if len(info) != len(line_wave) or not np.allclose(info["wave"], line_wave, atol=0.5):
         raise ValueError("emlines_info.dat does not match the Cloudy line list")
     return [str(n) for n in info["name"]]
+
+
+# ---------------------------------------------------------------------------
+# Young stars, dust emission, AGN torus, compressed nebular continuum
+# ---------------------------------------------------------------------------
+
+def build_young_star_table(out_path, logzsol_grid=None, window_yr=(0.0, 1e7),
+                           imf_type=1, n_sub=40):
+    """Stellar L_nu of the young (< 10 Myr) population per unit SFR.
+
+    ``Y(lambda; Z*) = int_window L_ssp(lambda, t; Z*) dt``  [Lsun/Hz per Msun/yr],
+    no nebular emission and no dust.  SSP spectra are interpolated linearly in
+    log(age) between FSPS ages (as FSPS weights tabular SFHs), and ages below
+    the first SSP age use the first SSP.  Used to split an emulated *total*
+    stellar spectrum into young and old parts (for birth-cloud dust), or as a
+    stand-alone emitter next to an emulator trained on the old population.
+    """
+    import fsps
+    if logzsol_grid is None:
+        logzsol_grid = np.round(np.arange(-2.0, 0.51, 0.25), 3)
+    sp = fsps.StellarPopulation(zcontinuous=1, sfh=0, imf_type=imf_type,
+                                add_neb_emission=False, add_dust_emission=False)
+    t0, t1 = window_yr
+    tabs = []
+    for z in logzsol_grid:
+        sp.params["logzsol"] = float(z)
+        wave, spec = sp.get_spectrum(peraa=False)            # (n_age, n_wave)
+        la = np.asarray(sp.ssp_ages, dtype=float)
+        # fine time grid, linear-in-L interpolation in log(age)
+        lt = np.linspace(la[0], np.log10(t1), int((np.log10(t1) - la[0]) / 0.05) * n_sub + 1)
+        t = 10**lt
+        idx = np.clip(np.searchsorted(la, lt, side="right") - 1, 0, len(la) - 2)
+        x = np.clip((lt - la[idx]) / (la[idx + 1] - la[idx]), 0.0, 1.0)
+        L = (1 - x)[:, None] * spec[idx] + x[:, None] * spec[idx + 1]
+        sel = (t >= max(t0, t[0])) & (t <= t1)
+        integ = np.trapezoid(L[sel], t[sel], axis=0)
+        if t0 < t[0]:                                         # [t0, first SSP age]
+            integ = integ + spec[0] * (t[0] - t0)
+        tabs.append(integ)
+    tab = dict(wave=np.asarray(wave, dtype=float), logzsol=np.asarray(logzsol_grid, float),
+               window_yr=np.asarray(window_yr, float),
+               ln_lnu=np.log(np.array(tabs) + 1e-70).astype(np.float32),
+               meta=np.array(json.dumps({"units": "Lsun/Hz per (Msun/yr)",
+                                         "libraries": [l.decode() if isinstance(l, bytes) else str(l)
+                                                       for l in sp.libraries],
+                                         "imf_type": imf_type})))
+    np.savez_compressed(out_path, **tab)
+    return tab
+
+
+def build_dust_emission_table(out_path, sps_home=None, model="DL07"):
+    """Draine & Li (2007) dust emission templates as used by FSPS.
+
+    Stores ``S[qpah, umin, k, lambda]`` (k=0: delta function at Umin,
+    k=1: power law Umin..1e6), in the file units (Jy cm^2 sr^-1 H^-1).
+    """
+    sps_home = sps_home or os.environ["SPS_HOME"]
+    qpah = np.array([0.47, 1.12, 1.77, 2.50, 3.19, 3.90, 4.58])
+    umin = np.array([0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.7, 0.8, 1.0, 1.2, 1.5, 2.0,
+                     2.5, 3.0, 4.0, 5.0, 7.0, 8.0, 12.0, 15.0, 20.0, 25.0])
+    S = []
+    for k in range(len(qpah)):
+        d = np.loadtxt(os.path.join(sps_home, "dust", "dustem", f"{model}_MW3.1_{k}0.dat"),
+                       skiprows=2)
+        wave = d[:, 0] * 1e4
+        S.append(d[:, 1:].T.reshape(len(umin), 2, -1))
+    np.savez_compressed(out_path, wave=wave, qpah=qpah, umin=umin,
+                        S=np.array(S, dtype=np.float32),
+                        meta=np.array(json.dumps({"model": model,
+                                                  "units": "Jy cm2 sr-1 H-1 (L_nu per H)"})))
+
+
+def build_torus_table(out_path, sps_home=None):
+    """Nenkova et al. (2008) clumpy torus templates as used by FSPS (int f_nu dnu = 1)."""
+    sps_home = sps_home or os.environ["SPS_HOME"]
+    path = os.path.join(sps_home, "dust", "Nenkova08_y010_torusg_n10_q2.0.dat")
+    d = np.loadtxt(path, skiprows=4)
+    tau = np.loadtxt(path, skiprows=3, max_rows=1)
+    np.savez_compressed(out_path, wave=d[:, 0], tau=tau, fnu=d[:, 1:].T.astype(np.float64))
+
+
+def compress_nebular_continuum(in_path, out_path, n_components=16,
+                               wave_range=(900.0, 1e6)):
+    """SVD-compress the ``ln_cont`` table of a nebular table built with ``continuum=True``.
+
+    Only ``wave_range`` (AA) is kept (the full Cloudy grid runs from X-rays to
+    radio, where the floored values ruin a low-rank fit).  Writes
+    ``cont_wave, cont_mean (n_w, n_lam), cont_basis (n_w, K, n_lam),
+    cont_coeff (n_w, nZ*, nZg, nU, K)`` plus the axes.  Returns the max |d ln L|.
+    """
+    d = dict(np.load(in_path))
+    keep = (d["cont_wave"] >= wave_range[0]) & (d["cont_wave"] <= wave_range[1])
+    d["cont_wave"] = d["cont_wave"][keep]
+    ln = d["ln_cont"][..., keep].astype(np.float64)
+    nw = ln.shape[0]
+    means, bases, coeffs, err = [], [], [], 0.0
+    for w in range(nw):
+        rows = np.maximum(ln[w].reshape(-1, ln.shape[-1]), -80.0)
+        mean = rows.mean(axis=0)
+        u, s, vt = np.linalg.svd(rows - mean, full_matrices=False)
+        c = u[:, :n_components] * s[:n_components]
+        err = max(err, float(np.abs(c @ vt[:n_components] + mean - rows).max()))
+        means.append(mean)
+        bases.append(vt[:n_components])
+        coeffs.append(c.reshape(ln.shape[1:-1] + (n_components,)))
+    out = {k: d[k] for k in ("logzsol", "gas_logz", "gas_logu", "windows_yr", "meta")}
+    out.update(cont_wave=d["cont_wave"], cont_mean=np.array(means, np.float32),
+               cont_basis=np.array(bases, np.float32), cont_coeff=np.array(coeffs, np.float32))
+    np.savez_compressed(out_path, **out)
+    return err

@@ -30,7 +30,7 @@ from ..sources.constants import to_cgs_at_10pc, jansky_cgs, lightspeed
 
 __all__ = ["EmulatorInput", "PROSPECTOR_ALPHA_INPUTS", "load_speculator_weights",
            "speculator_forward", "SpeculatorContinuum", "LN_MAGGIES_10PC_OFFSET",
-           "ln_floor", "sqrt_pos"]
+           "ln_floor", "sqrt_pos", "INTRINSIC_FIXED_INPUTS"]
 
 #: ln(maggies of 1 Lsun/Hz at 10 pc) -- subtract to go from emulator output to ln L_nu
 LN_MAGGIES_10PC_OFFSET = float(np.log(to_cgs_at_10pc / (3631 * jansky_cgs)))
@@ -66,6 +66,11 @@ PROSPECTOR_ALPHA_INPUTS = [
 ]
 
 SUBMODELS = ("100_400", "400_1100", "1100_30000")
+
+#: Inputs pinned in ``intrinsic=True`` mode: no dust (hence no dust emission)
+#: and the torus at the training floor, leaving stars + nebular continuum.
+INTRINSIC_FIXED_INPUTS = {"dust2": 0.0, "dust_index": 0.0, "dust_ratio": 0.0,
+                          "fagn": 1e-5, "agn_tau": 20.0}
 
 
 class _TFStubUnpickler(pickle.Unpickler):
@@ -156,16 +161,51 @@ class SpeculatorContinuum(Emitter):
     attenuated : bool
         Whether the network output already includes dust (stock: True).
     channel : str
+    intrinsic : bool
+        Use the network only for the dust-free stellar (+ nebular continuum)
+        spectrum: pins ``INTRINSIC_FIXED_INPUTS`` (dust2 = 0, torus at its
+        floor), so dust attenuation, dust emission and the torus can come from
+        ``DustAttenuation``, ``DustEmission`` and ``AGNTorus``.  Provides
+        ``L_bol_star`` for ``AGNTorus("fagn")``.
+    young_split : bool
+        With ``intrinsic``: split the output into ``stellar_young`` (< 10 Myr
+        stars + their nebular continuum, from exact FSPS tables per unit SFR)
+        and ``stellar_old`` (the rest), so ``DustAttenuation`` can apply
+        birth-cloud dust to the young part as FSPS does.  Otherwise a single
+        ``stellar_nosplit`` channel gets the diffuse screen only.
+    fixed_inputs : dict, optional
+        Network inputs pinned to constants (not exposed as parameters).
+    max_resolution : float, optional
+        Bin the network output into bins no narrower than lambda / R.  The
+        binning is folded into the PCA basis (bin-mean of ln L_nu), so the
+        network itself outputs the coarse grid: no runtime cost, and every
+        downstream module works on fewer points.  The stock optical network
+        samples at 0.9 AA (R ~ 6000); for photometry R = 1000 changes
+        magnitudes by < 0.003 (p99, FUV-W3), R = 500 by < 0.005 -- well below
+        the emulator's own ~5% accuracy.  Default: no binning.
     """
 
     def __init__(self, model_dir=None, inputs=None, n_inputs=14,
                  output_units="ln_maggies_10pc", submodels=SUBMODELS,
                  wave_range=None, mass_param="auto", sfh="continuity_zred",
                  baked_dust_curve="kc13", attenuated=True, channel="stellar",
-                 forward=None, wave=None, name="stellar"):
+                 forward=None, wave=None, intrinsic=False, young_split=True,
+                 young_table=None, nebular_continuum_table=None,
+                 fixed_inputs=None, max_resolution=None, name="stellar"):
         super().__init__(name=name)
         self.inputs = list(inputs if inputs is not None else PROSPECTOR_ALPHA_INPUTS)
         self.n_inputs = n_inputs
+        input_names = {inp.name for inp in self.inputs}
+        self.fixed_inputs = dict(fixed_inputs or {})
+        self.intrinsic = intrinsic
+        self.young_split = intrinsic and young_split
+        if intrinsic:
+            for k, v in INTRINSIC_FIXED_INPUTS.items():
+                if k in input_names:
+                    self.fixed_inputs.setdefault(k, v)
+            attenuated = False
+            if channel == "stellar":
+                channel = "stellar_nosplit"
         if output_units not in ("ln_maggies_10pc", "ln_Lnu", "ln_Llambda"):
             raise ValueError(f"unknown output_units {output_units!r}")
         self.output_units = output_units
@@ -173,7 +213,18 @@ class SpeculatorContinuum(Emitter):
         self.sfh = sfh
         self.baked_dust_curve = baked_dust_curve
         self.channel = channel
-        self.channels = {channel: ChannelInfo("continuum", attenuated)}
+        self._attenuated = attenuated
+        if self.young_split:
+            from .young import YoungStars
+            from .nebular import NebularContinuum
+            if "logzsol" not in input_names:
+                raise ValueError("young_split needs a logzsol input")
+            self._young = YoungStars(young_table)
+            self._nebc = NebularContinuum(nebular_continuum_table)
+            self.channels = {"stellar_young": ChannelInfo("continuum", False),
+                             "stellar_old": ChannelInfo("continuum", False)}
+        else:
+            self.channels = {channel: ChannelInfo("continuum", attenuated)}
 
         if forward is not None:
             # externally supplied network (e.g. a legacy basis object)
@@ -184,11 +235,16 @@ class SpeculatorContinuum(Emitter):
             if model_dir is None:
                 raise ValueError("model_dir is required")
             self._forward_ext = None
-            self._load(model_dir, submodels, wave_range)
+            self._load(model_dir, submodels, wave_range, max_resolution)
+        if forward is not None and max_resolution is not None:
+            raise ValueError("max_resolution needs the networks (model_dir)")
+        self.max_resolution = max_resolution
 
         # --- parameter declarations ---
         names = {}
         for inp in self.inputs:
+            if inp.name in self.fixed_inputs:
+                continue
             n = (inp.index.stop - inp.index.start) if isinstance(inp.index, slice) else 1
             shared = inp.name == "zred"
             names[inp.name] = Parameter(inp.name, inp.default, inp.units, inp.doc,
@@ -200,19 +256,44 @@ class SpeculatorContinuum(Emitter):
         if mass_param in ("auto", "mass"):
             names["mass"] = Parameter("mass", OPTIONAL if mass_param == "auto" else None,
                                       "Msun", "total stellar mass formed")
+        if self.young_split:
+            names["gas_logu"] = Parameter("gas_logu", -2.0, "log10 U",
+                                          "ionisation parameter (young nebular continuum)")
         self.parameters = list(names.values())
         self._input_names = [inp.name for inp in self.inputs]
 
         self.provides = ["mass_formed", "ln_L5500", "ln_L5500_intrinsic"]
+        if intrinsic:
+            self.provides.append("L_bol_star")
         if "logzsol" in self._input_names:
             self.provides.append("logzsol")
+        if self.young_split and sfh is None:
+            raise ValueError("young_split needs an SFH provider (sfh=...)")
         if sfh is not None:
             if sfh == "continuity_zred" and not {"logsfr_ratios", "zred"} <= set(self._input_names):
                 raise ValueError("sfh='continuity_zred' needs logsfr_ratios and zred inputs")
             self.provides.append("sfr_young")
 
     # ------------------------------------------------------------------
-    def _load(self, model_dir, submodels, wave_range):
+    @staticmethod
+    def _bin_matrix(w, R):
+        """dlambda-weighted bin-averaging matrix (n_fine, n_coarse), bins >= lambda/R."""
+        n = len(w)
+        dl = np.gradient(w) if n > 1 else np.ones(1)
+        starts, i = [], 0
+        while i < n:
+            starts.append(i)
+            j = i + 1
+            while j < n and (w[j] - w[i]) < w[i] / R:
+                j += 1
+            i = j
+        seg = np.repeat(np.arange(len(starts)), np.diff(np.append(starts, n)))
+        B = np.zeros((n, len(starts)))
+        B[np.arange(n), seg] = dl
+        B /= B.sum(axis=0, keepdims=True)
+        return B
+
+    def _load(self, model_dir, submodels, wave_range, max_resolution=None):
         subs = []
         for sm in submodels:
             w = load_speculator_weights(os.path.join(model_dir, sm, "model"))
@@ -226,6 +307,7 @@ class SpeculatorContinuum(Emitter):
             keep_global &= (((raw >= lo) & (raw <= hi))
                             | ((raw >= 5480) & (raw <= 5520)))
         off = 0
+        n_fine = 0
         self._subs = []
         waves = []
         for s in subs:
@@ -238,9 +320,21 @@ class SpeculatorContinuum(Emitter):
             s["pca_transform_matrix"] = s["pca_transform_matrix"][:, keep]
             s["log_spectrum_shift"] = s["log_spectrum_shift"][keep]
             s["log_spectrum_scale"] = s["log_spectrum_scale"][keep]
-            waves.append(s["wavelengths"][keep])
+            wk = s["wavelengths"][keep]
+            n_fine += len(wk)
+            if max_resolution is not None:
+                # ln L = (pca @ M) * scale + shift is linear in the PCA
+                # coefficients: fold the bin average into M and shift.
+                B = self._bin_matrix(wk, float(max_resolution))
+                M = s["pca_transform_matrix"].astype(np.float64) * s["log_spectrum_scale"][None, :]
+                s["pca_transform_matrix"] = (M @ B).astype(np.float32)
+                s["log_spectrum_shift"] = (s["log_spectrum_shift"] @ B).astype(np.float32)
+                s["log_spectrum_scale"] = np.ones(B.shape[1], dtype=np.float32)
+                wk = wk @ B
+            waves.append(wk)
             self._subs.append(s)
         wave = np.concatenate(waves)
+        self._n_fine = n_fine
         self._order = np.argsort(wave, kind="stable")
         self._wave = wave[self._order]
         self._sorted = bool(np.all(self._order == np.arange(wave.size)))
@@ -275,6 +369,12 @@ class SpeculatorContinuum(Emitter):
         w0, w1 = self._wave[i - 1], self._wave[i]
         self._i5500 = i
         self._f5500 = float((5500.0 - w0) / (w1 - w0))
+        if self.intrinsic:
+            from .dust_emission import _nu_weights
+            self._w_nu = _nu_weights(wave)
+        if self.young_split:
+            self._young.setup_wave(wave)
+            self._nebc.setup_wave(wave)
         if self.output_units == "ln_Llambda":
             self._ln_lam2_c = np.log(self._wave**2 / lightspeed)
 
@@ -299,7 +399,12 @@ class SpeculatorContinuum(Emitter):
         """Network input matrix ``(n_pix, n_inputs)`` from per-pixel params."""
         cols = [None] * self.n_inputs
         for inp in self.inputs:
-            v = p[inp.name]
+            if inp.name in self.fixed_inputs:
+                n = (inp.index.stop - inp.index.start) if isinstance(inp.index, slice) else None
+                v = xp.full((n_pix,) if n is None else (n_pix, n),
+                            float(self.fixed_inputs[inp.name]))
+            else:
+                v = p[inp.name]
             if inp.name == "zred" or v.ndim == 0:
                 v = xp.broadcast_to(v, (n_pix,))
             if inp.transform is not None:
@@ -343,13 +448,13 @@ class SpeculatorContinuum(Emitter):
             raise KeyError(f"{self.name}: needs 'logmass' or 'mass'")
         ln_lnu = xp.maximum(ln_lnu + ln_mass[:, None], LN_FLOOR)
 
-        out = Output(continuum={self.channel: ln_lnu})
+        out = Output()
         qo = out.quantities
         qo["mass_formed"] = xp.exp(ln_mass)
         i, f = self._i5500, self._f5500
         ln5500 = (1 - f) * ln_lnu[:, i - 1] + f * ln_lnu[:, i]
         qo["ln_L5500"] = ln5500
-        if self.channels[self.channel].attenuated and "dust2" in p:
+        if self._attenuated and "dust2" in p:
             idx = p.get("dust_index", xp.zeros(n_pix))
             tau = curve_tau(self.baked_dust_curve, np.array([5500.0]),
                             p["dust2"], idx, xp)[:, 0]
@@ -365,10 +470,37 @@ class SpeculatorContinuum(Emitter):
                 logmass = p["logmass"] if "logmass" in p else xp.log10(p["mass"])
                 qo["sfr_young"] = continuity_sfr_young(
                     logmass, p["logsfr_ratios"], p["zred"], xp=xp)
+
+        if not self.young_split:
+            out.continuum[self.channel] = ln_lnu
+            if self.intrinsic:
+                qo["L_bol_star"] = xp.exp(ln_lnu) @ self.const("_w_nu", xp)
+            return out
+
+        # --- young/old split: young = (<10 Myr stars + their nebular continuum)
+        total = xp.exp(ln_lnu)
+        sfr = qo["sfr_young"]
+        sfr0 = sfr[:, 0] if sfr.ndim == 2 else sfr
+        z = p["logzsol"]
+        x = (z, p["gas_logz"], p["gas_logu"])
+        young = (self._young.lin_per_sfr(z, xp) + xp.exp(self._nebc.ln_per_sfr(0, x, xp))) \
+            * sfr0[:, None]
+        old = xp.maximum(total - young, 1e-4 * total)
+        out.continuum_lin["stellar_young"] = young
+        out.continuum_lin["stellar_old"] = old
+        qo["L_bol_star"] = (total @ self.const("_w_nu", xp)
+                            + sfr0 * self._young.lbol_below_per_sfr(z, xp))
         return out
 
     def describe(self):
         src = "external forward" if self._forward_ext is not None else \
             f"{len(self._subs)} sub-networks"
-        return (f"speculator ({src}), output {self.output_units}, "
-                f"{len(self._wave)} wavelengths")
+        txt = (f"speculator ({src}), output {self.output_units}, "
+               f"{len(self._wave)} wavelengths")
+        if self.max_resolution is not None:
+            txt += f" (binned to R <= {self.max_resolution:g} from {self._n_fine})"
+        if self.fixed_inputs:
+            txt += "\nfixed inputs: " + ", ".join(f"{k}={v:g}" for k, v in self.fixed_inputs.items())
+        if self.young_split:
+            txt += "\nyoung/old split at 10 Myr (FSPS young-star + nebular-continuum tables)"
+        return txt

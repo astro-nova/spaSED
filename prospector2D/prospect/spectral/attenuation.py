@@ -123,7 +123,9 @@ DEFAULT_CHANNEL_SCREENS = {
     "neb_old": ("diffuse",),
     "nebc_young": ("diffuse", "birth"),
     "nebc_old": ("diffuse",),
+    "stellar_nosplit": ("diffuse",),   # intrinsic emulator without young/old split
     "agn": ("diffuse", "agn"),
+    "agn_torus": ("diffuse",),         # FSPS: torus seen through dust2
     "agn_lines": (),          # Prospector adds AGN lines unattenuated
 }
 
@@ -144,11 +146,20 @@ class DustAttenuation(Stage):
     screens : dict, optional
         Extra or replacement ``Screen`` definitions, e.g. a separate AGN
         diffuse screen ``{"diffuse_agn": Screen("dust2_agn", "kc13", "dust_index")}``.
+    energy_balance : list of str, optional
+        Channels whose absorbed luminosity counts in ``L_absorbed`` (the input
+        of ``DustEmission``).  Default: every channel this stage attenuates.
+
+    Provides ``L_absorbed`` (Lsun, per pixel; only computed if some component
+    uses it) and ``tau_diffuse`` (callable ``wave -> (n_pix, n_wave)`` optical
+    depth of the diffuse screen, used for dust self-absorption).
     """
 
     def __init__(self, curve="kc13", birth="ratio", channel_screens=None,
-                 screens=None, name="dust"):
+                 screens=None, energy_balance=None, name="dust"):
         super().__init__(name=name)
+        self.provides = ["L_absorbed", "tau_diffuse"]
+        self.energy_balance = energy_balance
         if curve not in CURVES:
             raise ValueError(f"Unknown curve {curve!r}; options: {list(CURVES)}")
         if birth == "ratio":
@@ -198,6 +209,10 @@ class DustAttenuation(Stage):
             if scr:
                 self._apply[ch] = scr
         self._model = model
+        from .dust_emission import _nu_weights
+        self._w_nu = _nu_weights(model.wave)
+        eb = self.energy_balance
+        self._eb = set(self._apply) if eb is None else set(eb) & set(self._apply)
 
     def _tau(self, screen_name, wave, p, xp):
         s = self.screens[screen_name]
@@ -213,24 +228,50 @@ class DustAttenuation(Stage):
     def __call__(self, p, q, ctx, xp):
         out = Output()
         cache = {}
+        need_labs = "L_absorbed" in getattr(self, "consumed", ())
+        labs = 0.0
+        trans_cache = {}
+
+        def transmission(scr, key, wave):
+            """Product of per-screen transmissions, each exp(-tau) computed once."""
+            t = None
+            for s in scr:
+                if (s, key) not in trans_cache:
+                    if (s, key) not in cache:
+                        cache[(s, key)] = self._tau(s, wave, p, xp)
+                    trans_cache[(s, key)] = xp.exp(-cache[(s, key)])
+                t = trans_cache[(s, key)] if t is None else t * trans_cache[(s, key)]
+            return t
+
         for ch, scr in self._apply.items():
             if ch in ctx.continuum:
-                key, wave = "__cont__", ctx.wave
-                src = ctx.continuum
+                key, wave, is_cont = "__cont__", ctx.wave, True
             elif ch in ctx.lines:
-                key, wave = ch, ctx.line_wave(ch)
-                src = ctx.lines
+                key, wave, is_cont = ch, ctx.line_wave(ch), False
             else:
                 continue
-            tau = 0.0
-            for s in scr:
-                if (s, key) not in cache:
-                    cache[(s, key)] = self._tau(s, wave, p, xp)
-                tau = tau + cache[(s, key)]
-            if src is ctx.continuum:
-                out.continuum[ch] = src[ch] - tau
+            if is_cont and ctx.is_log[ch]:
+                tau = 0.0
+                for s in scr:
+                    if (s, key) not in cache:
+                        cache[(s, key)] = self._tau(s, wave, p, xp)
+                    tau = tau + cache[(s, key)]
+                out.continuum[ch] = ctx.continuum[ch] - tau
+                if need_labs and ch in self._eb:
+                    labs = labs + (ctx.lin(ch) * (1 - xp.exp(-tau))) @ self.const("_w_nu", xp)
+            elif is_cont:
+                trans = transmission(scr, key, wave)
+                att = ctx.continuum[ch] * trans
+                out.continuum_lin[ch] = att
+                if need_labs and ch in self._eb:
+                    labs = labs + (ctx.continuum[ch] - att) @ self.const("_w_nu", xp)
             else:
-                out.lines[ch] = src[ch] * xp.exp(-tau)
+                trans = transmission(scr, key, wave)
+                out.lines[ch] = ctx.lines[ch] * trans
+                if need_labs and ch in self._eb:
+                    labs = labs + xp.sum(ctx.lines[ch] * (1 - trans), axis=1)
+        out.quantities["L_absorbed"] = labs * xp.ones(ctx.n_pix) if need_labs else None
+        out.quantities["tau_diffuse"] = lambda wave: self._tau("diffuse", wave, p, xp)
         return out
 
     def describe(self):

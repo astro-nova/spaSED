@@ -1,40 +1,51 @@
 # Modular spectral model (`prospect.spectral`)
 
-This documents the refactor of how the per-pixel spectrum is built in prospector2D, the unit and
-log conventions that were tested along the way, and how to use and extend the new pieces.
+This documents how the per-pixel spectrum is built in prospector2D: the component system, the unit
+and log conventions that were tested along the way, and how to use and extend it. The main use
+case is emulating only the stellar templates and doing everything else (dust, nebular emission,
+IR re-emission, AGN) with separate modules.
 
 ## TL;DR
 
-- The per-pixel SED is now a `SpectralModel` built from **components**: *emitters* (the stellar
-  emulator, nebular lines, nebular continuum, AGN disk, AGN lines), *stages* (dust attenuation,
-  IGM) and *derived* pieces (parameter mappings). Both scene models accept it as `sps`; the legacy
-  `SpeculatorBasis`/`JaxSpeculatorBasis` still work and are wrapped automatically.
-- Components are linked by **quantities** (`sfr_young`, `logzsol`, `mass_formed`,
-  `ln_L5500_intrinsic`, `agn_log_l5500`, ...) that one component *provides* and another *requires*.
-  The model resolves all links when it is built and fails loudly on anything missing. This is how
-  the nebular lines follow the emulator's SFH and metallicity without either module knowing
-  about the other. Swap the emulator for a Bagpipes-trained one and the nebular module still works,
-  as long as the new emitter provides the same quantities.
-- **Unit bug, now fixed.** The stock speculator networks output **ln Fν in maggies for 1 M⊙ at
-  10 pc** (= ln Lν[L⊙/Hz] + 29.81), not ln Lλ[L⊙/Å]. `logzsol` and `gas_logz` go into the network in
-  **log10**, not ln. The previous code got both wrong. The flux error was ∝ λ² (×90 at 5500 Å,
-  ×1200 at 2 µm), which is a colour distortion as well as a normalisation error. Existing fits are
-  affected, see [Behaviour changes](#behaviour-changes-for-existing-code).
-- Nebular lines use FSPS's Cloudy grids (Byler+17) × FSPS SSP ionising-photon rates, tabulated per
-  unit SFR. They agree with python-fsps to ≤1% (≤3% is the test threshold) for all strong lines,
-  including dust and off-grid U. The nebular continuum agrees to 0.5%.
-- Dust is its own stage. On CPU, the cost for 20×20 pixels (value+grad of the full log-posterior)
-  goes from 25 ms with the emulator alone, to 31 ms with nebular lines + dust, to 41 ms with
-  nebular + AGN disk + AGN lines + dust. At 10×10 the full stack adds about 11%.
+- The per-pixel SED is a `SpectralModel` built from **components**:
+  - *emitters*: stellar emulator, young stars, nebular lines and continuum, AGN disk, torus and
+    lines, dust emission
+  - *stages*: dust attenuation, IGM
+  - *derived* pieces: parameter mappings
+
+  Both scene models take it as `sps` and keep their old interface,
+  `SceneModel(shared_config, spatial_config, grid)`. Every parameter of every module can be shared
+  or spatial, exactly as before. The legacy `SpeculatorBasis`/`JaxSpeculatorBasis` still work and
+  are wrapped automatically.
+- **Speculator for the stellar templates only: yes, today, with the stock networks.**
+  `SpeculatorContinuum(model_dir, intrinsic=True)` pins the network's dust and torus inputs to zero,
+  so it returns the dust-free stellar (+ nebular continuum) spectrum. It then splits that spectrum
+  at 10 Myr into young and old parts using an exact FSPS table for the young stars. Everything else
+  comes from modules: `DustAttenuation` (birth cloud + diffuse), `NebularLines`, `DustEmission`
+  (DL07 energy balance), `AGNTorus` and the AGN disk and lines.
+  - The modules alone, fed FSPS's own young/old stars, reproduce full FSPS to ≤0.6% (typically
+    ≤0.3%) from 1200 Å to 300 µm.
+  - With the stock network as the stellar input, the modular chain matches FSPS as well as the
+    stock network does in UV–NIR, and much better at 5–30 µm.
+  - With `max_resolution=500` a gradient costs 1.0–1.2× what the stock setup you ran before
+    cost.
+- Components are linked by **quantities** (`sfr_young`, `logzsol`, `mass_formed`, `L_bol_star`,
+  `L_absorbed`, ...) that one component provides and another requires. That is how the stellar
+  emulator's SFR and metallicity drive the nebular emission, and how the absorbed luminosity drives
+  the IR, without the modules knowing about each other. The model resolves all links at
+  construction and fails loudly on anything missing.
+- **Unit bug, fixed.** The stock speculator networks output **ln Fν in maggies for 1 M⊙ at 10 pc**
+  (= ln Lν[L⊙/Hz] + 29.81), not ln Lλ[L⊙/Å]. `logzsol` and `gas_logz` go into the network in
+  **log10**, not ln. The previous code got both wrong, with a λ²-shaped flux error: ×90 at 5500 Å,
+  ×1200 at 2 µm. See [Behaviour changes](#behaviour-changes-for-existing-code).
 
 ## Unit and log conventions (tested, not assumed)
 
 I downloaded the stock `trained_models/prospector_alpha/{100_400,400_1100,1100_30000}/model.pkl`
 from the speculator repo. They load without TensorFlow via a stub for TF's `ListWrapper`. I ran
 the network against python-fsps: `FastStepBasis`, MIST + C3K, 7-bin continuity SFH with
-`zred_to_agebins`, `dust_type=4`, `imf_type=1`, nebular continuum on and lines off, DL07 dust
-emission and the Nenkova torus. The residuals (emulator − FSPS) are in natural log over
-1300 Å–5 µm:
+`zred_to_agebins`, `dust_type=4`, `imf_type=1`, nebular continuum on and lines off, DL07 and the
+Nenkova torus. The residuals (emulator − FSPS) are in natural log over 1300 Å–5 µm:
 
 | quantity | convention | evidence |
 |---|---|---|
@@ -45,148 +56,259 @@ emission and the Nenkova torus. The residuals (emulator − FSPS) are in natural
 | θ8, θ9 | `dust_index` (KC13), τ₁/τ₂ (= Prospector `dust_ratio`) | training mean of θ9 is 1.0 ± 0.33, i.e. the α prior ClippedNormal(1, 0.3) |
 | θ10, θ11 | ln `fagn`, ln `agn_tau` | training means −5.2, 3.31 (= ln 27) |
 | θ12 `gas_logz` | **log10** | 0.12 vs 2.3 if ×ln10 |
-| θ13 `zred` | sets the SFH bins through `transforms.zred_to_agebins` (0–30, 30–100 Myr fixed, 5 log bins to 0.85 t_univ, last to t_univ) | residuals unchanged at z = 0.05 and 2 |
+| θ13 `zred` | sets the SFH bins through `transforms.zred_to_agebins` (0–30, 30–100 Myr fixed, then log bins to t_univ) | residuals unchanged at z = 0.05 and 2 |
 | emission lines | **not in the emulator** | as you found from the residuals |
-
-With the correct conventions the new emitter reproduces python-fsps to a mean ln offset of −0.056
-with a scatter of 0.063 (≈5%, which is emulator accuracy plus C3K vs the library used for
-training).
+| at `dust2 = 0` | UV–NIR as accurate as at any other `dust2`: ln residual UV ±0.05, optical −0.07, NIR −0.13…+0.07 | this is what makes `intrinsic=True` possible |
 
 Prospector and FSPS conventions, from their code:
 
-- FSPS `get_spectrum(peraa=False)` returns L⊙/Hz per M⊙ formed. `emline_luminosity` is in L⊙
-  (Prospector divides it by the formed mass). FSPS itself uses L⊙ = 3.839e33 and Prospector uses
-  3.846e33.
-- Prospector `flux_norm`: maggies = Lν · mass · to_cgs/(3631 Jy) · (1+z)/dfactor. Per-Hz densities
-  gain a factor (1+z). Line flux = L · to_cgs/dfactor, with no (1+z).
+- FSPS `get_spectrum(peraa=False)` returns L⊙/Hz per M⊙ formed; `emline_luminosity` is in L⊙.
+- Prospector `flux_norm`: maggies = Lν · mass · to_cgs/(3631 Jy) · (1+z)/dfactor. Line flux =
+  L · to_cgs/dfactor, with no (1+z).
 - `logzsol`, `gas_logz`, `logsfr_ratios`, `logmass` are log10. `dust2` is τ_V.
 
-Canonical units inside the new framework:
+Canonical units inside the framework:
 
-- Continuum channels: **ln Lν [L⊙/Hz], absolute** (mass already applied), rest frame.
+- Continuum channels: **Lν [L⊙/Hz], absolute** (mass applied), rest frame, passed in ln or linear
+  form.
 - Lines: **L [L⊙]** at rest vacuum wavelengths.
-- Photometry: `maggies = Σ Fν T c dλ /(λ · ab_zero_counts)` for the continuum, and
-  `F_line T(λ_obs) λ_obs / ab_zero_counts` per line, i.e. a delta function in Fλ. This is sedpy's
-  photon-counting convention and matches `SpecModel.nebline_photometry`. A test checks the scene
-  model against an independent trapezoid integration to 1e-6.
+- Photometry: `maggies = Σ Fν T c dλ /(λ · ab_zero_counts)` for the continuum and
+  `F_line T(λ_obs) λ_obs / ab_zero_counts` per line. This is sedpy's photon-counting convention;
+  a test checks it against a hand integration to 1e-6.
+
+## Use case: speculator for the stellar templates, modules for the rest
+
+```python
+from prospect.spectral import (SpectralModel, SpeculatorContinuum, NebularLines, DustAttenuation,
+                               DustEmission, AGNTorus)
+from prospect.models import JaxSceneModel, PixelGrid, priors
+
+sm = SpectralModel([
+    SpeculatorContinuum(model_dir, intrinsic=True,   # dust-free stars + nebular continuum
+                        max_resolution=500),          # optional, see "Speed"
+    NebularLines(),              # L_line = SFR_young x Lambda(logzsol, gas_logz, gas_logu)
+    DustAttenuation("kc13"),     # birth cloud on young stars + lines, diffuse on everything
+    DustEmission(),              # DL07, energy balance with the absorbed luminosity
+    AGNTorus("fagn"),            # Nenkova+08, L_torus = fagn x L_bol,stars (FSPS definition)
+])
+print(sm.describe())             # what links to what, and every parameter with its default
+```
+
+`describe()` shows how the pieces connect:
+
+```
+[emitter] stellar           channels stellar_young, stellar_old (intrinsic)
+                            fixed inputs: dust2=0, dust_index=0, dust_ratio=0, fagn=1e-05, agn_tau=20
+                            provides sfr_young, logzsol, mass_formed, L_bol_star, ...
+[emitter] nebular_lines     requires sfr_young <- stellar, logzsol <- stellar
+[emitter] agn_torus         requires L_bol_star <- stellar
+[stage]   dust              attenuates stellar_young: diffuse + birth; stellar_old: diffuse;
+                            neb_young: diffuse + birth; neb_old: diffuse; agn_torus: diffuse
+                            provides L_absorbed, tau_diffuse
+[emitter] dust_emission     requires L_absorbed <- dust, tau_diffuse <- dust
+```
+
+Parameters now belong to the physics they describe: `dust2, dust_index, dust_ratio` to the dust
+stage, `fagn, agn_tau` to the torus, `duste_umin, duste_qpah, duste_gamma` to dust emission. The
+emulator keeps only `logmass, logzsol, logsfr_ratios, gas_logz, zred`.
+
+### The scene configs are what they were
+
+```python
+T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
+shared = {
+    "zred":        {"N": 1, "isfree": False, "init": 0.3},
+    "gas_logu":    {"N": 1, "isfree": False, "init": -2.0},
+    "dust_index":  {"N": 1, "isfree": True,  "init": 0.0, "prior": T(-1.0, 0.4)},
+    "duste_umin":  {"N": 1, "isfree": True,  "init": 1.0, "prior": T(0.1, 25.0)},
+}
+spatial = {                      # N is per pixel, as before
+    "logmass":       {"N": 1, "isfree": True, "init": logmass_map.ravel(), "prior": T(6, 12)},
+    "logzsol":       {"N": 1, "isfree": True, "init": -0.5, "prior": T(-1.9, 0.19)},
+    "logsfr_ratios": {"N": 6, "isfree": True, "init": 0.0,  "prior": T(-5, 5)},
+    "dust2":         {"N": 1, "isfree": True, "init": 0.3,  "prior": T(0, 4)},
+    "dust_ratio":    {"N": 1, "isfree": True, "init": 1.0,  "prior": T(0, 2)},
+    "fagn":          {"N": 1, "isfree": True, "init": 1e-3, "prior": T(1e-5, 3)},
+}
+model = JaxSceneModel(shared, spatial, PixelGrid(20, 20, 0.06))
+log_post = model.build_log_posterior_fn(observations, sm)          # sm goes where sps went
+```
+
+Anything you leave out (`gas_logz`, `duste_qpah`, `duste_gamma`, `agn_tau`, `dust1_index`, ...)
+is fixed at the default that `describe()` prints. To generate the dicts instead:
+
+```python
+shared, spatial = sm.scene_configs(
+    spatial=["logmass", "logzsol", "logsfr_ratios", "dust2", "dust_ratio", "fagn"],
+    free={"logmass": T(6, 12), "logzsol": T(-1.9, 0.19), "logsfr_ratios": T(-5, 5),
+          "dust2": T(0, 4), "dust_ratio": T(0, 2), "fagn": T(1e-5, 3), "duste_umin": T(0.1, 25)},
+    init={"logmass": logmass_map.ravel(), "zred": 0.3})
+```
+
+This lists every parameter of the model explicitly. Parameters in `spatial` get per-pixel
+entries, everything else is shared, parameters not in `free` are fixed, and it refuses to make a
+scene-wide parameter such as `zred` spatial.
+
+### What each piece does, and how it compares to FSPS
+
+- **Intrinsic stars** (`intrinsic=True`). The network is evaluated at `dust2 = 0`, which also
+  switches off its dust emission because nothing is absorbed, and with the torus at its training
+  floor. What is left is stars plus nebular continuum.
+- **Young/old split** (`young_split=True`, the default in intrinsic mode). FSPS applies birth-cloud
+  dust only to stars younger than 10 Myr. Per unit SFR those stars and their nebular continuum
+  depend only on metallicity (and gas Z, U), so they come from exact FSPS tables:
+  `young_stars_fsps_mist.npz` and `nebular_cont_fsps_mist_svd.npz`, times the emulator's own
+  `sfr_young`. The old part is the network total minus the young part, floored at 1e-4 of the
+  total. Network errors therefore land in the old part and are not amplified by the split.
+- **Dust emission.** FSPS's energy balance with self-absorption iterates to convergence; its
+  limit has a closed form, `L_dust = S·T_diff·L_abs / ∫ S·T_diff dν`, which is what is computed
+  (exact and differentiable). `S` is bilinear in (qpah, Umin) with a mixture weight γ, as in FSPS.
+  `L_absorbed` counts every channel the dust stage attenuates, lines included. The dust mass is
+  also provided (`dust_emission.log_dust_mass`, FSPS convention).
+- **Torus.** FSPS's `agn_dust`: Nenkova templates interpolated in `agn_tau`, scaled by
+  `fagn × L_bol,stars` and seen through the diffuse screen. `AGNTorus("absolute")` with
+  `log_ltorus` is the separable alternative.
+
+Validation against python-fsps, as ln(model/FSPS) mean ± scatter per band (these are also tests):
+
+| setup | UV 0.13–0.3 µm | opt 0.3–1 µm | NIR 1–5 µm | MIR 5–30 µm |
+|---|---|---|---|---|
+| FSPS young/old stars → dust + dust emission + torus + lines (modules only), max \|Δ ln\| | 0.0000 | 0.006 | 0.002 | 0.003 |
+| stock network, dust baked in, flat SFH, dust2 = 0.3 | +0.02±0.04 | −0.06±0.07 | −0.01±0.05 | −0.29±0.30 |
+| **modular chain** (intrinsic network + modules), same galaxy | +0.02±0.06 | −0.07±0.07 | +0.02±0.07 | −0.05±0.04 |
+| modular chain, rising SFH, dust2 = 1 | +0.01±0.17 | −0.12±0.07 | −0.14±0.06 | −0.10±0.02 |
+| modular chain, flat SFH, fagn = 0.3 | +0.03±0.07 | −0.07±0.07 | +0.01±0.05 | +0.01±0.02 |
+| intrinsic network *without* the young split, rising SFH, dust2 = 1 | **+1.22±0.14** | +0.45±0.19 | −0.07±0.05 | −0.15±0.02 |
+
+The UV–NIR residuals of the modular chain are the network's own, identical to the stock setup. In
+the MIR the modular chain is much better. The stock networks have no dust-emission inputs, and
+their baked-in dust emission disagrees with FSPS's DL07 at Prospector's default `duste_*`. Most
+likely they were trained with other `duste_*` values, but I can't check that. The last row is why the split is on by default: without it, young stars miss their
+birth-cloud dust.
+
+### Going further: an emulator for the old stars only
+
+The cheapest and cleanest end point is a network trained on **dust-free stars older than 10 Myr**
+(no nebular emission, no dust emission, no torus). Inputs would be `logzsol`, the SFH parameters
+and `zred`, so there are no dust or AGN dimensions for it to learn. Young stars, nebular emission,
+dust and IR then all come from exact tables and modules:
+
+```python
+sm = SpectralModel([
+    SpeculatorContinuum(old_star_dir, inputs=MY_INPUTS, n_inputs=len(MY_INPUTS),
+                        output_units="ln_Lnu", attenuated=False, channel="stellar_old"),
+    YoungStars(),                # < 10 Myr stars from FSPS SSPs, per unit SFR
+    NebularContinuum(), NebularLines(),
+    DustAttenuation("kc13"), DustEmission(), AGNTorus("absolute"),
+])
+```
+
+`sfh=` on the emulator (default: continuity bins from `zred`) provides `sfr_young`, so the young
+stars and nebular emission follow the emulator's SFH. To use `AGNTorus("fagn")` here, sum the two
+stellar luminosities with a `Derived` component (`L_bol_star + L_bol_young`) and tie the torus to
+it. The tables are built with `scripts/build_spectral_tables.py`, so a different IMF or isochrone
+set means one rebuild.
 
 ## Architecture
 
 ```
-params ──► [derived]  e.g. Av,eta → dust2,dust1 ; ContinuitySFH ; param_quantity
-             │ quantities
+params ──► [derived]   e.g. Av,eta → dust2,dust1 ; ContinuitySFH ; param_quantity
              ▼
-         [emitters]  SpeculatorContinuum ──provides──► sfr_young, logzsol, mass_formed,
-             │                                        ln_L5500, ln_L5500_intrinsic
-             │       NebularLines   ◄─requires── sfr_young, logzsol   (+ gas_logz, gas_logu)
-             │       NebularContinuum (same)
-             │       AGNDisk        ──provides──► agn_log_l5500
-             │       AGNLines       ◄─requires── mass_formed | agn_log_l5500 (mode dependent)
-             ▼ channels: stellar (pre-attenuated), neb_young, neb_old, agn, agn_lines, ...
-         [stages]    DustAttenuation (screens per channel), IGMAbsorption
+         [emitters]    SpeculatorContinuum ─► sfr_young, logzsol, mass_formed, L_bol_star,
+             │                                ln_L5500(_intrinsic)
+             │         YoungStars          ◄─ sfr_young, logzsol          ─► L_bol_young
+             │         NebularLines / NebularContinuum ◄─ sfr_young, logzsol (+ gas_logz, gas_logu)
+             │         AGNDisk             ─► agn_log_l5500
+             │         AGNLines            ◄─ mass_formed | agn_log_l5500 (mode dependent)
+             │         AGNTorus            ◄─ L_bol_star ("fagn" mode)
+             ▼ channels: stellar | stellar_young, stellar_old, neb_*, nebc_*, agn, agn_torus, ...
+         [stages]      DustAttenuation ─► L_absorbed, tau_diffuse ; IGMAbsorption
+             ▼
+         [emitters]    DustEmission        ◄─ L_absorbed, tau_diffuse
              ▼
          SpectralOutput: lnu (n_pix, n_wave), line_lum (n_pix, n_lines), quantities
 ```
 
-- **Parameters are shared by name.** If the emulator and the dust stage both declare `dust2`,
-  they see the same per-pixel value. Every parameter can be shared (scalar) or spatial
-  (`n_pix` values) in the scene config, and the model broadcasts accordingly.
+- **Parameters are shared by name.** Each one is shared or spatial in the scene config, and the
+  model broadcasts accordingly.
 - **Quantities are resolved once, at construction:** (1) an explicit `ties=` entry, then (2) the
   first component that provides it, then (3) a parameter of that name. Anything else raises
-  `ValueError` naming the component and the missing quantity. `sm.describe()` prints the resolved
-  graph, and `sm.parameter_table()` / `sm.config_template()` list every parameter with its
-  default and owners.
-- **Channels** carry an `attenuated` flag. The stock emulator's `stellar` channel is already
-  attenuated, so the dust stage skips it. Nebular and AGN channels are intrinsic and get screens.
-  Once there is a dust-free emulator it emits `stellar_young`/`stellar_old`, and the same stage
-  attenuates it; nothing else changes.
-- **One code path for numpy and JAX.** Every component takes the array namespace `xp`. The numpy
-  `SceneModel` and the jit/grad `JaxSceneModel` call the same code (they agree to 5e-5), and there
-  is no TensorFlow dependency any more.
+  `ValueError` naming the component and the missing quantity. The evaluation order is a
+  topological sort, which is why dust emission runs after the dust stage without you ordering
+  anything. Providers are told which of their quantities are used, so e.g. `L_absorbed` is only
+  computed when something needs it.
+- **Channels** carry an `attenuated` flag. The dust stage only touches intrinsic channels, with
+  default screens per channel name that you can override. Emitters can return channels as
+  ln Lν or linear Lν; linear saves exp/log passes, which matter for gradients.
+- **One code path for numpy and JAX.** The numpy `SceneModel` and the jit/grad `JaxSceneModel` run
+  the same components (agreement 5e-5). There is no TensorFlow dependency.
 
 ## Parameter registry
 
-### A. Quantities that link modules (defaults and how to untie)
+### A. Quantities that link modules
 
 | quantity | units / shape | default provider | consumers | untie with |
 |---|---|---|---|---|
-| `sfr_young` | M⊙/yr, `(n_pix, 2)` = mean SFR in [0,10) and [10,20) Myr | stellar emitter's SFH (α: `logmass, logsfr_ratios, zred` via `continuity_sfr_young`) | NebularLines, NebularContinuum | `param_quantity("sfr_young", "log_sfr_young", log=True)` + `ties={"sfr_young": "from:log_sfr_young"}` |
-| `logzsol` | log10 Z*/Z⊙ | stellar emitter (it sets Q(t, Z*)) | nebular modules | `ties={"nebular_lines.logzsol": "param:logzsol_neb"}` |
-| `gas_logz` | log10 Zgas/Z⊙ | a parameter, shared by the emulator (nebular continuum is baked in) and the nebular modules | both | rename in the module: `NebularLines(gas_logz="gas_logz_lines")` |
-| `mass_formed` | M⊙ | stellar emitter | `AGNLines("mass")` only | default AGN modes don't use it |
-| `ln_L5500_intrinsic` | ln L⊙/Hz; the galaxy de-reddened by the `dust2` screen only, as Prospector's `add_dust` treats the AGN | stellar emitter | `AGNDisk("galaxy_5500")` only | default `AGNDisk("absolute")` doesn't use it |
-| `agn_log_l5500` | log10 λLλ(5500)/L⊙ | AGNDisk | `AGNLines("disk")` only | — |
+| `sfr_young` | M⊙/yr, `(n_pix, 2)`: mean SFR in [0,10) and [10,20) Myr | stellar emitter's SFH (α: `logmass, logsfr_ratios, zred`) | NebularLines/Continuum, YoungStars, young split | `param_quantity("sfr_young", "log_sfr_young", log=True)` + `ties={"sfr_young": "from:log_sfr_young"}` |
+| `logzsol` | log10 Z*/Z⊙ | stellar emitter | nebular modules (Q(t, Z*)), YoungStars | `ties={"nebular_lines.logzsol": "param:logzsol_neb"}` |
+| `gas_logz` | log10 Zgas/Z⊙ | a parameter shared by the emulator and the nebular modules | both | `NebularLines(gas_logz="gas_logz_lines")` |
+| `mass_formed` | M⊙ | stellar emitter | `AGNLines("mass")` | default AGN modes don't use it |
+| `L_bol_star` | L⊙ | intrinsic stellar emitter (grid integral + young-star EUV) | `AGNTorus("fagn")` | `AGNTorus("absolute")` |
+| `L_absorbed` | L⊙ | DustAttenuation (all channels it attenuates, or `energy_balance=[...]`) | DustEmission | — |
+| `tau_diffuse` | callable λ → (n_pix, n_λ) | DustAttenuation | DustEmission (self-absorption) | — |
+| `ln_L5500_intrinsic` | ln L⊙/Hz | stellar emitter | `AGNDisk("galaxy_5500")` | default `AGNDisk("absolute")` |
+| `agn_log_l5500` | log10 λLλ(5500)/L⊙ | AGNDisk | `AGNLines("disk")` | — |
 | `zred` | shared parameter | — | emulator (age bins), distances, line λ_obs, IGM | always shared |
-| dust: `dust2, dust_index, dust_ratio, dust1_index, dust4, dust4_index` | τ_V, index | parameters | emulator (baked in) **and** `DustAttenuation` for the neb/AGN channels | give a channel its own screen: `DustAttenuation(screens={"agn_diffuse": Screen("dust2_agn", "kc13", "dust_index")}, channel_screens={"agn": ("agn_diffuse",)})` (`Screen` from `prospect.spectral`) |
-
-The "SFR tracers, metallicity, etc." of whichever stellar emulator you use are exactly these
-provided quantities. Any emulator (Prospector-α, a Bagpipes-trained network, your own) only has to
-provide `sfr_young`, `logzsol` and `mass_formed` for the nebular and AGN modules to work unchanged.
-`sfr_young` is defined on fixed young-age windows, not on a particular SFH parameterisation, for
-that reason.
+| dust: `dust2, dust_index, dust_ratio, dust1_index, dust4, dust4_index` | τ_V, index | parameters | DustAttenuation (and the stock emulator, when not intrinsic) | per-channel screens: `DustAttenuation(screens={"agn_diffuse": Screen("dust2_agn", "kc13", "dust_index")}, channel_screens={"agn": ("agn_diffuse",)})` |
 
 ### B. Parameters per module
 
 | module | parameters (default) | notes |
 |---|---|---|
-| `SpeculatorContinuum` (α preset) | `logzsol` (req.), `logsfr_ratios`[6] (0), `dust2` (req.), `dust_index` (0), `dust_ratio` (1), `fagn` (1e-5), `agn_tau` (20), `gas_logz` (0), `zred` (shared, 0), `logmass` or `mass` | verified map above; the torus stays inside the emulator |
-| `SpeculatorContinuum` (other network) | whatever its `inputs=[EmulatorInput(...)]` map says; `sfh=callable` to provide `sfr_young` | `output_units="ln_maggies_10pc"` / `"ln_Lnu"` / `"ln_Llambda"` |
-| `NebularLines` | `gas_logz` (0), `gas_logu` (−2) | requires `sfr_young, logzsol`; channels `neb_young` (dust1+dust2) / `neb_old` (dust2); `lines=`/`exclude=` subsets |
-| `NebularContinuum` | same | only for emitters **without** nebular continuum (the stock α networks have it). Needs a table built with `--continuum` |
-| `AGNDisk` | `log_lagn_5500` = log10 λLλ(5500 Å)/L⊙ (−10) **[default, separable]**, or `fagn_bbb` / `log_fagn_bbb` with `normalization="galaxy_5500"` (Wang+24); `agn_alpha_nu` (−0.44) for `template="powerlaw"` | channel `agn`, attenuated by `dust2` (+ `dust4`) |
-| `AGNLines` | `log_lhbeta_agn` = log10 L_Hβ/L⊙ (0) **[default]**, or `agn_elum` (L⊙(Hβ)/M⊙, Prospector) or `log_hbeta_to_l5500` (−2.5, tied to the disk) | Richardson+14 ratios as in `AGNSpecModel`; channel `agn_lines`, unattenuated by default (as in Prospector) |
-| `DustAttenuation` | `dust2` (0), `dust_index` (0), `dust_ratio` (1) or `dust1` (`birth="dust1"`), `dust1_index` (−1), `dust4` (0), `dust4_index` (−0.8) | curves `kc13` (α), `calzetti`, `power_law`, `reddy`; identical to `fake_fsps.attenuate` |
-| `IGMAbsorption` | `zred`, `igm_factor` (1) | Madau95, identical to `fake_fsps.add_igm`; default targets intrinsic channels only |
+| `SpeculatorContinuum` (α, dust baked in) | `logzsol` (req.), `logsfr_ratios`[6] (0), `dust2` (req.), `dust_index` (0), `dust_ratio` (1), `fagn` (1e-5), `agn_tau` (20), `gas_logz` (0), `zred` (shared), `logmass` or `mass` | channel `stellar`, pre-attenuated |
+| `SpeculatorContinuum(intrinsic=True)` | `logzsol`, `logsfr_ratios`, `gas_logz`, `zred`, `logmass`, `gas_logu` (−2, for the young split) | dust/torus inputs pinned; channels `stellar_young`/`stellar_old` (or `stellar_nosplit`); `max_resolution=R` bins the output |
+| `SpeculatorContinuum` (your network) | whatever `inputs=[EmulatorInput(...)]` says; `sfh=callable` provides `sfr_young` | `output_units="ln_maggies_10pc" / "ln_Lnu" / "ln_Llambda"` |
+| `YoungStars` | — (reads `sfr_young`, `logzsol`) | channel `stellar_young` |
+| `NebularLines` | `gas_logz` (0), `gas_logu` (−2) | channels `neb_young` / `neb_old`; `lines=` / `exclude=` |
+| `NebularContinuum` | same | shipped SVD table; only for emitters without nebular continuum |
+| `DustAttenuation` | `dust2` (0), `dust_index` (0), `dust_ratio` (1) or `dust1`, `dust1_index` (−1), `dust4` (0), `dust4_index` (−0.8) | curves `kc13`, `calzetti`, `power_law`, `reddy` (≡ `fake_fsps.attenuate`) |
+| `DustEmission` | `duste_umin` (1), `duste_qpah` (4), `duste_gamma` (1e-3) | DL07; channel `dust_emission` |
+| `AGNTorus` | `fagn` (1e-5) with `"fagn"`, or `log_ltorus` (0) with `"absolute"`; `agn_tau` (20) | Nenkova+08; channel `agn_torus` (diffuse screen) |
+| `AGNDisk` | `log_lagn_5500` (−10) **[default]**, or `fagn_bbb` / `log_fagn_bbb` with `"galaxy_5500"` (Wang+24); `agn_alpha_nu` for `"powerlaw"` | channel `agn` (diffuse + `dust4`) |
+| `AGNLines` | `log_lhbeta_agn` (0) **[default]**, `agn_elum` (`"mass"`, Prospector) or `log_hbeta_to_l5500` (`"disk"`) | Richardson+14; channel `agn_lines`, unattenuated as in Prospector |
+| `IGMAbsorption` | `zred`, `igm_factor` (1) | Madau95 (≡ `fake_fsps.add_igm`) |
 
-## Usage
+## Other usage
 
-### Prospector-α emulator + nebular lines (the new default you probably want)
+### Stock network with dust baked in, plus nebular lines
 
 ```python
-from prospect.spectral import SpectralModel, SpeculatorContinuum, NebularLines, DustAttenuation
-from prospect.models import JaxSceneModel, PixelGrid, priors
-
-sm = SpectralModel([
-    SpeculatorContinuum("/path/to/speculator/trained_models/prospector_alpha"),
-    NebularLines(),              # L = SFR_young x Lambda(logzsol, gas_logz, gas_logu)
-    DustAttenuation("kc13"),     # same dust2/dust_index/dust_ratio as the emulator
-])
-print(sm.describe())             # links, channels, all parameters with defaults
-
-shared = {"zred": {"N": 1, "isfree": False, "init": 0.3},
-          "gas_logu": {"N": 1, "isfree": False, "init": -2.0}}
-spatial = {"logmass": {..., "N": 1}, "logzsol": {...}, "logsfr_ratios": {"N": 6, ...},
-           "dust2": {...}, "dust_ratio": {...}}
-model = JaxSceneModel(shared, spatial, PixelGrid(10, 10, 0.06))
-log_post = model.build_log_posterior_fn(observations, sm)     # sm is passed as `sps`
+sm = SpectralModel([SpeculatorContinuum(model_dir), NebularLines(), DustAttenuation("kc13")])
 ```
 
-### Prospector's AGN model (Wang+24 disk, Prospector-style lines)
+Here the dust stage only attenuates the lines, using the same `dust2`/`dust_ratio` the network
+sees. This is the minimal fix of the setup you had, but the IR stays whatever the network learned.
+
+### Prospector's AGN model
 
 ```python
-from prospect.spectral import AGNDisk, AGNLines
-sm = SpectralModel([SpeculatorContinuum(md), NebularLines(),
+sm = SpectralModel([SpeculatorContinuum(model_dir), NebularLines(),
                     AGNDisk(normalization="galaxy_5500"),    # fagn_bbb = L_AGN/L_gal at 5500 A
                     AGNLines(normalization="mass"),          # agn_elum in Lsun(Hb)/Msun formed
-                    DustAttenuation("kc13")])                # AGN gets dust2 (+ dust4)
+                    DustAttenuation("kc13")])
 ```
-
-The separable version needs no stellar quantity: `AGNDisk()` with `log_lagn_5500` and
-`AGNLines()` with `log_lhbeta_agn`. To tie the lines to the disk, use `AGNLines("disk")` with
-`log_hbeta_to_l5500`.
 
 ### Untying a link
 
 ```python
 from prospect.spectral import param_quantity
-sm = SpectralModel([SpeculatorContinuum(md), NebularLines(),
+sm = SpectralModel([SpeculatorContinuum(model_dir), NebularLines(),
                     param_quantity("sfr_young", "log_sfr_young", log=True)],
-                   ties={"sfr_young": "from:log_sfr_young"})   # nebular SFR is now free per pixel
+                   ties={"sfr_young": "from:log_sfr_young"})   # nebular SFR free per pixel
 ```
 
-`ties` also accepts `"param:<name>"` (use a parameter as-is) and callables `f(p, xp)` (for
-functions of already-declared parameters). A key can be scoped to one consumer, e.g.
-`"nebular_lines.logzsol"`.
+`ties` also accepts `"param:<name>"` and callables `f(p, xp)`. A key can be scoped to one
+consumer, e.g. `"nebular_lines.logzsol"`.
 
 ### Writing a new emission mechanism
 
@@ -207,136 +329,138 @@ class PowerLawXRB(Emitter):
 
     def __call__(self, p, q, ctx, xp):
         ln = p["log_lxrb"][:, None] * LN10 + self.const("_ln_shape", xp)[None, :]
-        return Output(continuum={"xrb": ln})
+        return Output(continuum={"xrb": ln})       # or continuum_lin={...} for linear L_nu
 ```
 
-Write with `xp` operations only, and fetch numpy constants through `self.const` (which caches them
-safely outside `jit`). The component then works in both scene models and is differentiable. Add
-`"xrb": ("diffuse",)` to `DustAttenuation(channel_screens=...)` if it should be attenuated. It
-gets the diffuse screen by default, with a warning.
+Use `xp` operations only, and fetch numpy constants through `self.const`, which caches them
+safely outside `jit`. The component then works in both scene models and is differentiable. Map
+its channel in `DustAttenuation(channel_screens=...)`; unmapped intrinsic channels get the diffuse
+screen, with a warning.
 
-### Emulating Bagpipes (recipe, not yet built)
+### Emulating Bagpipes (recipe)
 
-1. Train a speculator-style network on Bagpipes stellar spectra, ideally dust-free, and load it
-   with `SpeculatorContinuum(model_dir, inputs=[EmulatorInput(...)...], output_units=...,
-   sfh=my_sfr_young_fn, attenuated=False)`. `sfh` computes `sfr_young` from the Bagpipes SFH
-   parameters.
-2. Add `Derived(lambda p, q, xp: {"dust2": p["Av"] / 1.086, ...})` to map Bagpipes dust parameters.
+1. Train a network on Bagpipes stellar spectra (dust-free, ideally old stars only, as above), and
+   load it with `SpeculatorContinuum(model_dir, inputs=[...], output_units=..., sfh=fn,
+   attenuated=False)`.
+2. Map Bagpipes dust parameters with `Derived(lambda p, q, xp: {"dust2": p["Av"] / 1.086, ...})`.
 3. Use `DustAttenuation("calzetti")` or add Bagpipes' CF00 curve to `CURVES`.
-4. For Bagpipes' own Cloudy grids, write a table in the `NebularTable` format (axes `logzsol`,
-   `gas_logz`, `gas_logu`, `windows_yr`, `ln_line`) and pass it to `NebularLines(table=...)`.
+4. For Bagpipes' Cloudy grids, write a table in the `NebularTable` format and pass it to
+   `NebularLines(table=...)`.
 
-### Nebular tables
+### Data tables
 
-`prospect/spectral/data/nebular_lines_fsps_mist.npz` (800 kB, shipped) comes from
-`scripts/build_nebular_tables.py`. It contains the Cloudy line grids in FSPS
-(`$SPS_HOME/nebular/ZAU_ND_mist.lines`, 11 Zgas × 10 ages × 7 logU × 166 lines) combined with
-FSPS SSP ionising-photon rates Q(t, Z*) for MIST + Chabrier, on 11 values of log Z* from −2 to 0.5.
-For each window, `Λ = ∫ Q(t) ℓ(Zgas, t, U) dt`, log-interpolated in age exactly as
-`add_nebular.f90`. At runtime the model does trilinear interpolation in ln Λ, clamped at the grid
-edges like FSPS. Rebuild with a different IMF, isochrones or the continuum:
+All are built from `$SPS_HOME` by `scripts/build_spectral_tables.py`, with MIST + Chabrier and
+FSPS's own constants, and shipped in `prospect/spectral/data`:
 
-```bash
-SPS_HOME=/path/to/fsps python scripts/build_nebular_tables.py --continuum --out neb_cont.npz
-```
+| file | content | size |
+|---|---|---|
+| `nebular_lines_fsps_mist.npz` | Cloudy lines × Q(t, Z*) integrated per unit SFR, 2 windows × 11 Z* × 11 Zgas × 7 U × 166 lines | 0.8 MB |
+| `nebular_cont_fsps_mist_svd.npz` | nebular continuum, same axes, SVD with 16 components (max \|Δ ln L\| 0.005), 900 Å–100 µm | 0.3 MB |
+| `young_stars_fsps_mist.npz` | ∫₀^10 Myr L_ssp dt per unit SFR, 11 Z* | 0.1 MB |
+| `dust_emission_dl07.npz` | DL07 MW3.1, 7 qpah × 22 Umin × (δ, power law) | 1.1 MB |
+| `agn_torus_nenkova08.npz` | Nenkova+08, 9 τ | 9 kB |
 
-## Dust as a stage: design and speed
+## Speed
 
-Your plan to emulate only the dust-free stellar templates and do AGN, lines and dust analytically
-is supported as is. The emulator emits unattenuated young/old channels and `DustAttenuation`
-applies birth-cloud + diffuse screens with the same code the nebular and AGN channels use now.
+Measured value+grad of the full scene log-posterior (JAX, 4 CPU cores, 8 filters FUV–MIPS24):
 
-Measured cost of the scene log-posterior (JAX, 4 CPU cores, 4 filters, 5232-point grid, 40 repeats):
+| model | `max_resolution` | n_wave | 10×10 fwd | 10×10 value+grad | 20×20 fwd | 20×20 value+grad |
+|---|---|---|---|---|---|---|
+| stock network + neb lines + dust stage | native | 5232 | 4.8 ms | 7.4 ms | 9.6 ms | 30.5 ms |
+| stock network + neb lines + dust stage | 500 | 1354 | 3.4 ms | 4.5 ms | 5.3 ms | 11.7 ms |
+| intrinsic network + split + lines + dust + dust emission + torus | native | 5232 | 9.8 ms | 29.5 ms | 48.3 ms | 101.8 ms |
+| same | 1000 | 1670 | 5.5 ms | 8.0 ms | 28.9 ms | 39.0 ms |
+| same | 500 | 1354 | 5.1 ms | 7.5 ms | 15.3 ms | 37.4 ms |
 
-| grid | model | forward | value+grad |
-|---|---|---|---|
-| 10×10 | emulator only | 3.4 ms | 6.1 ms |
-| 10×10 | + nebular lines + AGN disk + AGN lines + dust | 3.8 ms | 6.8 ms |
-| 20×20 | emulator only | 6.0 ms | 24.8 ms |
-| 20×20 | + nebular lines + dust | 9.1 ms | 31.4 ms |
-| 20×20 | + nebular + AGN disk + AGN lines + dust | 9.9 ms | 41.2 ms |
+What costs is every extra **full-resolution continuum channel** (young, old, torus, dust
+emission), each n_pix × n_wave in the forward and backward pass. Lines and screens are cheap. The
+stock optical network samples at 0.9 Å (R ≈ 6000), which photometry doesn't need.
+`max_resolution=R` folds a bin-average of ln Lν into the network's PCA basis, so the network
+outputs the coarse grid directly at no runtime cost. Over FUV–W3 and random α parameters, the
+99th-percentile photometric change is < 0.003 mag at R = 1000 and < 0.005 mag at R = 500, well
+below the ~5% emulator accuracy. It is off by default. Use it for photometry, not spectra.
 
-Lines are nearly free: they are 166 numbers per pixel and go through filters as delta functions.
-The dust screens are cheap. What costs is every extra **full-resolution continuum channel**
-(n_pix × n_wave, forward and backward): the AGN disk alone is most of the 1.65×. A dust-free
-emulator with young/old channels plus a dust stage should therefore cost roughly one or two extra
-channels, so ~1.3–1.8× on the gradient at this size on CPU, and less on GPU, where these are
-bandwidth-bound elementwise operations. It stays cheap because channels are summed in linear
-space, not with `logaddexp`, which by itself was costing 2× on the gradient in a first version.
-If your filters cover a narrow range, `SpeculatorContinuum(wave_range=(lo, hi))` slices the PCA
-columns. For the stock grid it didn't help much, because 75% of its points lie at 0.4–1.1 µm anyway.
+Two implementation choices keep the rest fast: channels are summed in linear space (a
+`logaddexp` version cost 2× on the gradient), and dust emission is only computed where the DL07
+templates are non-zero (λ ≥ 1 µm). On a GPU all of this is bandwidth-bound elementwise work, and
+the relative overheads should be smaller.
 
 ## Validation (all in `tests/`)
 
-- `tests/test_spectral_model.py` (26 tests, needs no FSPS or emulator). It covers parameter
-  broadcasting, link resolution and error messages, ties and `param_quantity`, the line-list
-  union, channel sums, and the SFR ∝ nebular scaling and dust. The continuity SFRs match
-  `transforms.logsfr_ratios_to_masses` to 1e-10 and the xp `zred_to_agebins` matches the Prospector
-  one to 2e-3 dex. The attenuation curves match `fake_fsps.attenuate` and IGM matches
-  `fake_fsps.add_igm` to machine precision. It also covers the AGN normalisation modes, a fake
-  speculator network against an independent forward pass, the unit conversions, `wave_range`,
-  numpy ≡ JAX, finite gradients, and legacy `JaxSpeculatorBasis` ≡ new emitter. Scene photometry
-  is checked against a hand integration (1e-6), `JaxSceneModel` against `SceneModel`, and the
-  posterior gradient is finite.
-- `tests/test_spectral_fsps.py` (skipped without python-fsps). NebularLines is checked against
-  FSPS lines for 3 settings, including dust and off-grid U. With `SPECULATOR_MODEL_DIR` set, the
-  test above checks the stock-emulator conventions against FSPS.
-- The existing suite (102 tests) still passes.
+- `tests/test_spectral_model.py` (34 tests, needs no FSPS or emulator). It covers:
+  - core machinery: broadcasting, link resolution and error messages, ties, `param_quantity`,
+    line-list union, channel sums, `scene_configs` round-trip through `SceneModel`
+  - SFH, curves and IGM against Prospector's `transforms` / `fake_fsps` (1e-10 / machine
+    precision)
+  - AGN normalisation modes
+  - DustEmission energy conservation (bolometric luminosity conserved to 0.5% with dust
+    emission), and `L_absorbed` only computed when used
+  - torus normalisation, young-star SFR scaling, the shipped nebular continuum (Balmer jump)
+  - a fake speculator network against an independent forward pass: units, intrinsic mode (pinned
+    inputs, young + old = total), `max_resolution` equals the bin-mean of ln Lν
+  - numpy ≡ JAX, finite gradients, legacy `JaxSpeculatorBasis` ≡ new emitter
+  - scene photometry against a hand integration (1e-6), `JaxSceneModel` ≡ `SceneModel`
+- `tests/test_spectral_fsps.py` (skipped without python-fsps):
+  - nebular lines ≤ 3% of FSPS for 3 settings
+  - FSPS young/old → dust + dust emission + torus + lines ≤ 1% of full FSPS at 1200 Å–300 µm
+    (measured ≤ 0.6%)
+  - YoungStars ≤ 0.5% (measured 0.1%)
+  - with `SPECULATOR_MODEL_DIR` set: the stock-emulator conventions, and the modular emulator
+    chain against FSPS
+- The existing suite (102 tests) still passes: 144 in total.
 
 ## Behaviour changes for existing code
 
 1. **Legacy `DEFAULT_PARAM_MAP` fixed:** `logzsol` and `gas_logz` are no longer multiplied by
    ln10. Earlier fits fed the network 2.3× more extreme metallicities than the parameter said.
-2. **Flux normalisation fixed** in both scene models (legacy bases included, since they now go
-   through the same path). The output is treated as ln Fν maggies at 10 pc, and the filter weights
-   are Fν weights with Prospector's (1+z). Before this, photometry was too bright by λ²/c ×
-   e^29.81 (≈90× at 5500 Å, ≈1200× at 2 µm), so inferred masses were ~2 dex low and colours were
-   tilted redwards. The old ln-Lλ assumption from the "fix units vol 2/3" commits was the wrong
-   one of the two candidates. Initial `logmass` values tuned against the old normalisation will
-   look ~2 dex off now.
+2. **Flux normalisation fixed** in both scene models, legacy bases included. Photometry was too
+   bright by λ²/c × e^29.81 (≈90× at 5500 Å, ≈1200× at 2 µm), so inferred masses were ~2 dex low
+   and colours were tilted redwards. The ln-Lλ assumption from the "fix units vol 2/3" commits was
+   the wrong one of the two candidates. Initial `logmass` values tuned against the old
+   normalisation will look ~2 dex off now.
 3. The JAX luminosity distance used Simpson's rule on an even number of points (1% low, i.e. 2%
-   in flux). It now uses `prospect.spectral.cosmology`, which agrees with astropy WMAP9 to <4e-4.
+   in flux). It now agrees with astropy WMAP9 to < 4e-4.
 4. The numpy `SceneModel` filter cache is keyed by (filter, z), so it is correct for free `zred`.
    The JAX continuum filter matrix is still frozen at the initial `zred`, as before. Line weights
    are recomputed inside the trace.
-5. Defaults for inputs you don't put in the config differ from the legacy basis: `dust_ratio` = 1
-   (legacy `dust1_fraction` fell back to 0) and `agn_tau` = 20 (legacy 0 → floored to 5). With all
-   inputs explicit, the legacy and new paths are identical (tested). The new α preset calls the
-   birth-cloud ratio `dust_ratio` (Prospector's name); the legacy map keeps `dust1_fraction`.
-6. `import prospect` no longer needs `$SPS_HOME`: the Nenkova torus file loads on first use.
-   `pyproject.toml` had an unterminated string that stopped pytest from starting; fixed. It now
-   also ships `agn_data/*.txt` and the nebular table as package data.
-7. `profile_forward_model` in `fitting/diagnostics.py` profiles the new stages
-   (`spectral_model_evaluate`, normalisation, filter projection, PSF, rebin).
+5. Defaults for network inputs missing from the config differ from the legacy basis:
+   `dust_ratio` = 1 (legacy `dust1_fraction` fell back to 0) and `agn_tau` = 20 (legacy 0 →
+   floored to 5). With all inputs explicit the two paths are identical (tested).
+6. `import prospect` no longer needs `$SPS_HOME` (the Nenkova file loads lazily). `pyproject.toml`
+   had an unterminated string that stopped pytest from starting; fixed, and the data tables ship
+   as package data.
+7. `profile_forward_model` in `fitting/diagnostics.py` profiles the new stages.
 
 ## Caveats and open questions
 
-- **Lyα**: included, as in FSPS and Prospector. It is Case-B Lyα from Cloudy, with no escape
-  fraction and no IGM. If your blue filters see rest 1216 Å, use
-  `NebularLines(exclude=["Ly-alpha 1215"])` or add `IGMAbsorption`.
+- **Stock network, intrinsic mode.** The young split uses `gas_logu` (default −2) for the young
+  nebular continuum it subtracts. If the networks were trained with another value, the split is
+  slightly inconsistent. The effect is second order, because nebular continuum is a small
+  fraction of young-star light.
+- **`L_bol_star`** for the torus is the grid integral (1000 Å–30 µm) plus the young stars'
+  luminosity blueward of the grid, which is where almost all EUV comes from. It includes the
+  nebular continuum, a few-per-cent difference from FSPS's stellar `lbol`.
+- **Lyα** is included, as in FSPS and Prospector: Case B, no escape fraction, no IGM. Use
+  `NebularLines(exclude=["Ly-alpha 1215"])` or `IGMAbsorption` if blue filters see it.
 - **Rest < 1216 Å of the emulator**: I didn't check whether the training spectra include IGM
-  absorption. The FSPS comparison used 1300 Å–5 µm.
+  absorption.
 - **Q(H)**: MIST (rotating) + C3K gives Hα ≈ 3.1e41 erg/s per M⊙/yr, 1.7× Kennicutt's
-  Starburst99-based calibration. This is a property of FSPS/MIST, not of this code. Other
-  isochrones need a rebuilt table.
-- The nebular link assumes the SFR is constant within each window ([0,10) and [10,20) Myr). For the
-  α bins (0–30 Myr first bin) this is exact. A bursty parametric SFH should provide window-averaged
-  SFRs.
-- Interpolation is linear in ln L inside the (logzsol, gas_logz, gas_logu) grid and clamped
-  outside it, so gradients are piecewise constant and zero outside the grid. Keep priors inside
-  logzsol ∈ [−2, 0.5], gas_logz ∈ [−1.98, 0.2], gas_logu ∈ [−4, −1].
-- `AGNDisk("galaxy_5500")` de-reddens the galaxy with `dust2` only (Prospector's AGN treatment),
-  and the emulator output includes the torus and nebular continuum at 5500 Å. Both effects are
-  small, but it isn't identical to Wang+24's `gal_tot` (young+old, no dust).
+  Starburst99-based calibration. This is a property of FSPS/MIST.
+- **Grid edges.** Interpolation in the nebular and dust tables is clamped at the grid edges
+  (no extrapolation, like FSPS), so gradients are zero outside them. Keep priors inside:
+  - logzsol ∈ [−2, 0.5], gas_logz ∈ [−1.98, 0.2], gas_logu ∈ [−4, −1]
+  - duste_qpah ∈ [0.47, 4.58], duste_umin ∈ [0.1, 25]
+  - agn_tau ∈ [5, 150]
+- `AGNDisk("galaxy_5500")` de-reddens the galaxy with `dust2` only, which is Prospector's AGN
+  treatment.
 - The 1.3% numpy-vs-JAX difference on *resampled* images is the existing mismatch between
-  skimage `resize(anti_aliasing=True)` and `jax.image.resize`. It is unrelated to this change, but
-  worth aligning.
+  skimage `resize(anti_aliasing=True)` and `jax.image.resize`, unrelated to this change.
 
 ## Files
 
-New: `prospect/spectral/{__init__,base,speculator,nebular,nebular_build,agn,attenuation,igm,sfh,cosmology}.py`,
-`prospect/spectral/data/nebular_lines_fsps_mist.npz`, `scripts/build_nebular_tables.py`,
+New: `prospect/spectral/{__init__,base,speculator,young,nebular,dust_emission,agn,attenuation,igm,sfh,cosmology,build_tables}.py`,
+`prospect/spectral/data/*.npz`, `scripts/build_spectral_tables.py`,
 `tests/test_spectral_model.py`, `tests/test_spectral_fsps.py`.
 Modified: `models/scene_model.py`, `models/jax_scene_model.py`, `sources/speculator_basis.py`,
 `sources/jax_speculator_basis.py`, `sources/fake_fsps.py`, `fitting/diagnostics.py`,
-`fitting/jax_sampling.py` (docstring), `pyproject.toml`, `CLAUDE.md`.
+`fitting/jax_sampling.py` (docstring), `prospect/__init__.py`, `pyproject.toml`, `CLAUDE.md`.

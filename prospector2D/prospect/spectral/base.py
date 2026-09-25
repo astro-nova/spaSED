@@ -189,7 +189,9 @@ class Output:
     """What a component returns from ``__call__``.
 
     ``continuum`` maps channel -> ln L_nu array ``(n_pix, n_wave)``;
-    ``lines`` maps channel -> L array ``(n_pix, n_lines_of_channel)``;
+    ``continuum_lin`` maps channel -> linear L_nu (use it when the component
+    computes linear flux anyway: it saves exp/log passes, which matter for
+    gradients); ``lines`` maps channel -> L array ``(n_pix, n_lines_of_channel)``;
     ``quantities`` maps quantity name -> value; ``params`` holds parameter
     overrides visible to later components.
     """
@@ -197,6 +199,7 @@ class Output:
     lines: dict = field(default_factory=dict)
     quantities: dict = field(default_factory=dict)
     params: dict = field(default_factory=dict)
+    continuum_lin: dict = field(default_factory=dict)
 
 
 class Context:
@@ -207,12 +210,27 @@ class Context:
         self.wave = model.wave
         self.n_pix = n_pix
         self.xp = xp
-        self.continuum = OrderedDict()   # channel -> ln L_nu
+        self.continuum = OrderedDict()   # channel -> ln L_nu or linear L_nu
+        self.is_log = {}                 # channel -> True if stored as ln
         self.lines = OrderedDict()       # channel -> L
         self.attenuated = {}             # channel -> bool
 
     def line_wave(self, channel):
         return self.model.line_waves[channel]
+
+    def lin(self, channel):
+        """Linear L_nu of a continuum channel."""
+        v = self.continuum[channel]
+        if self.is_log[channel]:
+            return self.xp.exp(self.xp.clip(v, LN_FLOOR, 87.0))
+        return v
+
+    def ln(self, channel):
+        """ln L_nu of a continuum channel."""
+        v = self.continuum[channel]
+        if self.is_log[channel]:
+            return v
+        return self.xp.log(self.xp.maximum(v, float(np.exp(LN_FLOOR))))
 
 
 class Component:
@@ -335,6 +353,16 @@ def param_quantity(quantity, param, log=False, default=0.0, units="", doc=""):
                    outputs_quantities=[quantity], name=param)
 
 
+def _prior_midpoint(prior):
+    """Middle of a prior's (finite) bounds, or None."""
+    try:
+        lo, hi = prior.bounds()
+        mid = 0.5 * (np.asarray(lo, dtype=float) + np.asarray(hi, dtype=float))
+        return mid if np.all(np.isfinite(mid)) else None
+    except Exception:
+        return None
+
+
 @dataclass
 class SpectralOutput:
     """Result of :meth:`SpectralModel.evaluate`.
@@ -431,6 +459,12 @@ class SpectralModel:
         self._collect_parameters()
         self._resolve_quantities()
         self._order = self._toposort()
+        # tell providers which of their quantities are actually used
+        for c in self.components:
+            c.consumed = set()
+        for (cname, qn), src in self._sources.items():
+            if src is not None and src[0] == "component":
+                self._by_name[src[1]].consumed.add(qn)
 
     # ------------------------------------------------------------------
     # construction helpers
@@ -615,6 +649,10 @@ class SpectralModel:
                 provided[(comp.name, k)] = v
             for ch, v in out.continuum.items():
                 ctx.continuum[ch] = v
+                ctx.is_log[ch] = True
+            for ch, v in out.continuum_lin.items():
+                ctx.continuum[ch] = v
+                ctx.is_log[ch] = False
             for ch, v in out.lines.items():
                 ctx.lines[ch] = v
 
@@ -622,8 +660,8 @@ class SpectralModel:
         # (cheaper than logaddexp, especially for gradients; under jit the
         # log below is dead code if only ``lnu`` is used downstream)
         lnu = None
-        for ch, v in ctx.continuum.items():
-            e = xp.exp(xp.clip(v, LN_FLOOR, 87.0))
+        for ch in ctx.continuum:
+            e = ctx.lin(ch)
             lnu = e if lnu is None else lnu + e
         if lnu is None:
             lnu = xp.full((n_pix, len(self.wave)), float(np.exp(LN_FLOOR)))
@@ -637,7 +675,7 @@ class SpectralModel:
 
         channels = {}
         if return_channels:
-            channels.update(ctx.continuum)
+            channels.update({ch: ctx.ln(ch) for ch in ctx.continuum})
             channels.update(ctx.lines)
         quantities = {f"{c}.{k}": v for (c, k), v in provided.items()}
         return SpectralOutput(wave=self.wave, ln_lnu=ln_tot, lnu=lnu,
@@ -708,6 +746,72 @@ class SpectralModel:
                          "init": np.atleast_1d(init).astype(float),
                          "units": spec.units}
         return cfg
+
+    def scene_configs(self, spatial=(), free=None, init=None, extra_shared=None):
+        """Split all parameters into ``(shared_config, spatial_config)``.
+
+        The result goes straight into ``SceneModel`` / ``JaxSceneModel``
+        exactly as before (shared first, spatial per pixel)::
+
+            shared, spatial = sm.scene_configs(
+                spatial=["logmass", "logzsol", "logsfr_ratios", "dust2"],
+                free={"logmass": priors.TopHat(mini=6, maxi=12), ...},
+                init={"logmass": logmass_map.ravel(), "zred": 0.3})
+            model = JaxSceneModel(shared, spatial, grid)
+
+        Parameters
+        ----------
+        spatial : list of str
+            Parameters that vary per pixel.  Everything else is shared.
+        free : dict name -> prior
+            Parameters to fit; all others are fixed at ``init`` or their default.
+            A free parameter without ``init`` or default starts at the middle
+            of its prior's bounds.
+        init : dict name -> value
+            Initial/fixed values (a spatial init can be per pixel).
+        extra_shared : dict, optional
+            Additional Prospector-style specs to merge into the shared config
+            (e.g. ``lumdist``).
+        """
+        free = dict(free or {})
+        init = dict(init or {})
+        unknown = (set(spatial) | set(free) | set(init)) - set(self.parameters)
+        if unknown:
+            raise KeyError(f"Not parameters of this model: {sorted(unknown)}")
+        shared, spat = OrderedDict(), OrderedDict()
+        missing = []
+        for name, spec in self.parameters.items():
+            used = name in spatial or name in free or name in init
+            if spec.default is OPTIONAL and not used:
+                continue
+            if name in init:
+                val = init[name]
+            elif name in free and (spec.default is None or spec.default is OPTIONAL):
+                val = _prior_midpoint(free[name])
+                if val is None:
+                    missing.append(name)
+                    continue
+            elif spec.default is None or spec.default is OPTIONAL:
+                missing.append(name)
+                continue
+            else:
+                val = spec.default
+            entry = {"N": spec.n, "isfree": name in free,
+                     "init": np.atleast_1d(np.asarray(val, dtype=float)),
+                     "units": spec.units}
+            if name in free:
+                entry["prior"] = free[name]
+            if name in spatial:
+                if spec.shared:
+                    raise ValueError(f"'{name}' must be shared across pixels")
+                spat[name] = entry
+            else:
+                shared[name] = entry
+        if missing:
+            raise ValueError(f"No default for required parameters {missing}; "
+                             f"pass them in init=")
+        shared.update(extra_shared or {})
+        return shared, spat
 
     def describe(self):
         """Human-readable summary of components, channels, links and parameters."""

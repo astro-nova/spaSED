@@ -24,8 +24,10 @@ Built as a layer on top of existing Prospector. The fitting loop, likelihood, sa
    c. Resample to observation pixel scale (flux-conserving `resize`)
 3. Compare to observed images via chi-squared likelihood
 
-The scene models take a `SpectralModel` as `sps`; legacy `SpeculatorBasis`/`JaxSpeculatorBasis`
-objects are wrapped automatically. See `MODULAR_SPECTRAL_MODEL.md` for the component system,
+The scene models take a `SpectralModel` as `sps` (shared/spatial configs unchanged; see
+`SpectralModel.scene_configs`); legacy `SpeculatorBasis`/`JaxSpeculatorBasis` objects are wrapped
+automatically. Recommended for the stock networks: `SpeculatorContinuum(dir, intrinsic=True)` +
+`NebularLines`, `DustAttenuation`, `DustEmission`, `AGNTorus` (emulator for dust-free stars only). See `MODULAR_SPECTRAL_MODEL.md` for the component system,
 the parameter/quantity registry and the verified unit conventions.
 
 ### Key Modules
@@ -45,14 +47,16 @@ prospect/
     image_observation.py    # ImageObservation (2D image data, one per filter)
     observation.py          # Base Observation, Photometry, Spectrum, Lines (1D)
   spectral/                 # modular per-pixel spectral model (numpy + JAX, one code path)
-    base.py                 # SpectralModel, Emitter/Stage/Derived, quantity resolution, ties
-    speculator.py           # SpeculatorContinuum (stock networks, TF-free loader, alpha preset)
+    base.py                 # SpectralModel, Emitter/Stage/Derived, quantity resolution, ties, scene_configs
+    speculator.py           # SpeculatorContinuum (stock networks; intrinsic mode + young split; max_resolution)
+    young.py                # YoungStars (<10 Myr stars per unit SFR, FSPS table)
     nebular.py              # NebularLines / NebularContinuum (tied to sfr_young, logzsol)
-    nebular_build.py        # builds nebular tables from FSPS Cloudy grids (needs python-fsps)
-    agn.py                  # AGNDisk (Temple+21, Wang+24), AGNLines (Richardson+14)
-    attenuation.py          # DustAttenuation stage, FSPS curves (kc13, calzetti, ...)
+    dust_emission.py        # DustEmission (DL07, energy balance incl. self-absorption)
+    agn.py                  # AGNDisk (Temple+21, Wang+24), AGNLines (Richardson+14), AGNTorus (Nenkova+08)
+    attenuation.py          # DustAttenuation stage (FSPS curves), provides L_absorbed, tau_diffuse
     igm.py, sfh.py, cosmology.py
-    data/                   # nebular_lines_fsps_mist.npz
+    build_tables.py         # builds all data tables from $SPS_HOME (needs python-fsps)
+    data/                   # shipped .npz tables (nebular, young stars, DL07, torus)
   sources/
     speculator_basis.py     # SpeculatorBasis (legacy, numpy; wrapped by prospect.spectral)
     jax_speculator_basis.py # JaxSpeculatorBasis (legacy, JAX; wrapped by prospect.spectral)
