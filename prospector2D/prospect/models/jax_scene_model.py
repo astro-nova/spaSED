@@ -560,80 +560,6 @@ def _aperture_weights(shape, scale, grid_center, position, radius,
     return w
 
 
-def _band_interpolation_weights(wave, filter_wavelength):
-    """Weights ``(n_band, n_wave)`` interpolating per-band values in wavelength.
-
-    Piecewise linear in ln(wavelength) between filter effective wavelengths
-    and constant beyond the bluest and reddest; they sum to one at every
-    wavelength. Bands sharing an effective wavelength share equally.
-    """
-    log_wave = np.log(np.asarray(wave, dtype=float))
-    centers = np.log(np.asarray(filter_wavelength, dtype=float))
-    nodes, node_of_band = np.unique(np.round(centers, 8), return_inverse=True)
-    share = 1.0 / np.bincount(node_of_band)
-    weights = np.empty((centers.size, log_wave.size))
-    for b, node in enumerate(node_of_band):
-        hat = (np.arange(nodes.size) == node).astype(float)
-        weights[b] = share[node] * np.interp(log_wave, nodes, hat)
-    return weights
-
-
-def _psf_matched_spectra(wave, band_spectra, filter_wavelength, target_phot,
-                         project, n_iter=3):
-    """Single aperture spectra consistent with PSF-matched photometry.
-
-    Each band sees the aperture through its own PSF, so the model light it
-    collects has its own spatial weighting and spectrum (``band_spectra``
-    rows). A single spectrum takes each band's row near that band and
-    interpolates the weighting in wavelength between bands. A smooth
-    multiplicative correction, fitted so the total projects onto
-    ``target_phot`` and shared by every component so they still add up,
-    removes the small mismatch left where neighbouring filters overlap.
-
-    Parameters
-    ----------
-    wave : ndarray of shape ``(n_wave,)``
-        Observed-frame wavelength of the spectra.
-    band_spectra : dict
-        Name to ``(n_band, ..., n_wave)`` per-band spectra; must include
-        ``"total"``.
-    filter_wavelength : ndarray of shape ``(n_band,)``
-    target_phot : ndarray of shape ``(n_band,)``
-        PSF-matched model photometry of the total.
-    project : callable
-        Maps a ``(n_wave,)`` spectrum to ``(n_band,)`` photometry.
-
-    Returns
-    -------
-    spectra : dict
-        Name to ``(..., n_wave)`` spectrum.
-    residual : ndarray of shape ``(n_band,)``
-        ln(target / projected total) left after the correction.
-    """
-    alpha = _band_interpolation_weights(wave, filter_wavelength)
-    spectra = {key: np.einsum("bw,b...w->...w", alpha,
-                              np.asarray(value, dtype=float))
-               for key, value in band_spectra.items()}
-    log_wave = np.log(np.asarray(wave, dtype=float))
-    centers = np.log(np.asarray(filter_wavelength, dtype=float))
-    target = np.asarray(target_phot, dtype=float)
-    correction = np.ones_like(log_wave)
-    for i in range(n_iter + 1):
-        with np.errstate(divide="ignore", invalid="ignore"):
-            residual = np.log(target / np.asarray(
-                project(spectra["total"] * correction), dtype=float))
-        good = np.isfinite(residual)
-        if i == n_iter or not np.any(good):
-            break
-        nodes, node_of_band = np.unique(np.round(centers[good], 8),
-                                        return_inverse=True)
-        node_residual = (np.bincount(node_of_band, residual[good])
-                         / np.bincount(node_of_band))
-        correction = correction * np.exp(
-            np.interp(log_wave, nodes, node_residual))
-    return {key: value * correction for key, value in spectra.items()}, residual
-
-
 class JaxSceneModel(ProspectorParams):
     """JAX-differentiable 2D spatially-resolved SED model.
 
@@ -1704,14 +1630,13 @@ class JaxSceneModel(ProspectorParams):
             ``phot_obs`` and ``phot_unc``, filter metadata, and
             ``apply_psf``. With PSF, ``band_spectra`` has one row per
             filter and ``phot_model``/``phot`` are its diagonal filter
-            projections. ``spectrum_psf`` (also ``spectrum``) is a single
-            aperture spectrum with the normalization of that PSF-matched
-            model flux: each band's row near its filter, interpolated in
-            wavelength between filters, and smoothly rescaled so that it
-            projects onto ``phot_model``; ``spectrum_psf_residual`` is the
-            ln(phot_model / projection) left per band. Without PSF,
-            ``spectrum`` is ``spectrum_intrinsic`` and ``phot`` is
-            ``phot_intrinsic``.
+            projections. ``spectrum`` is always ``spectrum_intrinsic``:
+            the sum of the physical model spectra in the aperture, without
+            wavelength-dependent rescaling. Its filter projection is
+            ``phot_intrinsic``. For apertures containing the PSF spread,
+            this approximates ``phot_model``; the per-band predictions are
+            retained to quantify any remaining spatial-response difference.
+            Without PSF, ``phot`` is ``phot_intrinsic``.
             Source pixels with pulled-back weight below 1e-7 of each row's
             maximum are omitted to suppress FFT round-off. Observed
             uncertainty assumes independent image pixels.
@@ -1754,13 +1679,9 @@ class JaxSceneModel(ProspectorParams):
             out["phot_model"] = np.diag(
                 self._spectrum_photometry(out["band_spectra"], zred))
             out["phot"] = out["phot_model"]
-            psf_spectra, residual = _psf_matched_spectra(
-                wave, {"total": out["band_spectra"]}, out["filter_wavelength"],
-                out["phot_model"],
-                lambda spectrum: self._spectrum_photometry(spectrum, zred))
-            out["spectrum_psf"] = psf_spectra["total"]
-            out["spectrum_psf_residual"] = residual
-            out["spectrum"] = out["spectrum_psf"]
+            # The aperture is assumed to contain the PSF spread. Keep the
+            # physical aperture spectrum; fitting wavelength-dependent
+            # corrections to band fluxes can manufacture spectral features.
         else:
             warnings.warn(
                 "Intrinsic aperture model photometry and observed photometry "
@@ -1838,19 +1759,25 @@ class JaxSceneModel(ProspectorParams):
             named spectrum) and ``component_phot_intrinsic`` are included.
             With PSF, ``band_components`` contains per-band spectra of shape
             ``(n_band, n_wave)`` (or ``(n_band, n_age, n_wave)`` for age bins),
-            and ``band_spectra`` aliases its total. With PSF and
-            ``observations``, ``components_psf`` holds single aperture spectra
-            of every component with the normalization of the PSF-matched
-            model flux (built as ``spectrum_psf`` in :meth:`aperture_sed`,
-            with one correction shared by all components so they still add
-            up), and ``components_psf_residual`` the per-band
-            ln(phot / projected total). Pulled-back weights below
+            and ``band_spectra`` aliases its total. The named component
+            spectra always retain their physical aperture sums, without
+            wavelength-dependent corrections. For apertures containing the
+            PSF spread, their filter projections approximate the PSF-matched
+            photometry. Pulled-back weights below
             1e-7 of each row maximum are omitted as FFT round-off. For an
             aperture, ``phot_obs`` and ``phot_unc`` are also included, in
             maggies; the latter assumes independent pixels.
 
         Notes
         -----
+        With ``sps``, ``emulator_normalization_ratio`` is the median
+        FSPS/emulator flux ratio over the finite, overlapping wavelength
+        samples. ``emulator_shape_mismatch`` is the median absolute log
+        ratio after subtracting that median log offset. These distinguish
+        a constant scale difference from a wavelength-dependent mismatch;
+        neither spectrum is rescaled. The plot also reports the median
+        ratio over its displayed wavelength range.
+
         Updates the model's parameter state to ``theta``.
         """
         iy, ix = self._check_pixel(pixel)
@@ -2016,11 +1943,6 @@ class JaxSceneModel(ProspectorParams):
             out["phot"] = out["component_phot"]["total"]
             if apply_psf:
                 out["phot_model"] = out["phot"]
-                psf_spectra, residual = _psf_matched_spectra(
-                    wave, band_components, out["filter_wavelength"],
-                    out["phot_model"], synthetic_phot)
-                out["components_psf"] = psf_spectra
-                out["components_psf_residual"] = residual
 
             if radius is not None:
                 out["phot_obs"] = geometry["phot_obs"]
@@ -2037,8 +1959,15 @@ class JaxSceneModel(ProspectorParams):
                                                          weights)
             with np.errstate(divide="ignore", invalid="ignore"):
                 fsps_on_emu = np.interp(emu_wave, out["wavelength"],
-                                        out["total"])
+                                        out["total"], left=np.nan, right=np.nan)
                 log_ratio = np.log(fsps_on_emu / emu_spec)
+            finite = np.isfinite(log_ratio)
+            log_offset = (float(np.median(log_ratio[finite]))
+                          if np.any(finite) else np.nan)
+            normalization_ratio = float(np.exp(log_offset))
+            shape_mismatch = (
+                float(np.median(np.abs(log_ratio[finite] - log_offset)))
+                if np.any(finite) else np.nan)
             rest = emu_wave / (1.0 + zred)
             mismatch = {}
             for name, lo, hi in (("uv", 0.0, 4000.0),
@@ -2050,7 +1979,10 @@ class JaxSceneModel(ProspectorParams):
             if any(v > 0.05 for v in mismatch.values()):
                 warnings.warn(
                     "FSPS components differ from the emulator total by more "
-                    f"than 5% (median |ln ratio| {mismatch}). The FSPS setup "
+                    f"than 5% (median |ln ratio| {mismatch}; median "
+                    f"FSPS/emulator scale {normalization_ratio:.4g}; "
+                    f"median |ln ratio - ln scale| {shape_mismatch:.4g}). "
+                    "The FSPS setup "
                     "may not match the emulator training: check the fixed "
                     "dust-emission parameters (IR), gas_logu (lines) and "
                     "units (a constant offset).", UserWarning, stacklevel=2)
@@ -2058,4 +1990,8 @@ class JaxSceneModel(ProspectorParams):
             out["emulator_spectrum"] = emu_spec
             out["emulator_log_ratio"] = log_ratio
             out["emulator_mismatch"] = mismatch
+            # Diagnose the scale separately; do not normalize away a real
+            # discrepancy between the two physical predictions.
+            out["emulator_normalization_ratio"] = normalization_ratio
+            out["emulator_shape_mismatch"] = shape_mismatch
         return out
