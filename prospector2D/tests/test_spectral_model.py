@@ -132,6 +132,55 @@ def test_qualified_tie_only_for_one_consumer():
     assert sm._sources[("nebular_lines", "logzsol")] == ("param", "logzsol_neb")
 
 
+def test_param_ties_gas_logz_follows_logzsol():
+    z = np.array([-1.2, -0.4, 0.1])
+    tied = SpectralModel([PowerLawStars(), NebularLines()], param_ties={"gas_logz": "logzsol"})
+    free = SpectralModel([PowerLawStars(), NebularLines()])
+    assert "gas_logz" not in tied.parameters and "gas_logz" in tied.tied_parameters
+    assert any(l.split() == ["gas_logz", "<-", "logzsol", ":", "nebular_lines"]
+               for l in tied.describe().splitlines())
+    p = dict(logmass=9.0, log_sfr=0.0, logzsol=z)
+    np.testing.assert_allclose(tied.evaluate(p, n_pix=3).line_lum,
+                               free.evaluate(dict(p, gas_logz=z), n_pix=3).line_lum, rtol=1e-12)
+    # a callable tie, e.g. an offset
+    off = SpectralModel([PowerLawStars(), NebularLines()],
+                        param_ties={"gas_logz": lambda p, xp: p["logzsol"] - 0.3})
+    np.testing.assert_allclose(off.evaluate(p, n_pix=3).line_lum,
+                               free.evaluate(dict(p, gas_logz=z - 0.3), n_pix=3).line_lum,
+                               rtol=1e-12)
+    # a tied parameter cannot be set
+    with pytest.raises(ValueError, match="tied"):
+        tied.evaluate(dict(p, gas_logz=0.0), n_pix=3)
+    with pytest.raises(KeyError, match="tied"):
+        tied.scene_configs(init={"logmass": 9.0, "gas_logz": 0.0})
+    shared, spatial = tied.scene_configs(spatial=["logmass", "logzsol"], init={"logmass": 9.0})
+    assert "gas_logz" not in shared and "gas_logz" not in spatial
+
+
+def test_param_ties_validation():
+    comps = lambda: [PowerLawStars(), NebularLines()]
+    with pytest.raises(ValueError, match="not a parameter"):
+        SpectralModel(comps(), param_ties={"nope": "logzsol"})
+    with pytest.raises(ValueError, match="not a parameter"):
+        SpectralModel(comps(), param_ties={"gas_logz": "nope"})
+    with pytest.raises(ValueError, match="cannot tie"):
+        SpectralModel(comps(), param_ties={"zred": "logzsol"})     # shared <- per pixel
+    with pytest.raises(ValueError, match="itself"):
+        SpectralModel(comps(), param_ties={"gas_logz": "gas_logz"})
+
+
+@needs_jax
+def test_jax_scene_model_rejects_depends_on():
+    from prospect.models import JaxSceneModel, PixelGrid, priors
+    shared = {"zred": {"N": 1, "isfree": True, "init": 0.1,
+                       "prior": priors.TopHat(mini=0.0, maxi=1.0)},
+              "gas_logz": {"N": 1, "isfree": False, "init": 0.0,
+                           "depends_on": lambda logzsol=0.0, **kw: logzsol}}
+    spatial = {"logzsol": {"N": 1, "isfree": False, "init": -0.5}}
+    with pytest.raises(ValueError, match="param_ties"):
+        JaxSceneModel(shared, spatial, PixelGrid(2, 2, 0.1), verbose=False)
+
+
 def test_line_union_keeps_fsps_list_and_maps_agn_lines():
     sm_n = SpectralModel([PowerLawStars(), NebularLines()])
     sm_a = full_model()
