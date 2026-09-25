@@ -1,0 +1,79 @@
+Observations
+============
+
+``prospect.observation.image_observation``
+------------------------------------------
+
+.. py:module:: prospect.observation.image_observation
+
+.. py:class:: ImageObservation(flux, uncertainty, mask, filter_name, psf, pixel_scale, model_pixel_scale, psf_supersampling=1.0, zeropoint=None, error_floor=None, noise=None, name=None, spatial_offset=(0.0, 0.0), allow_partial_overlap=False)
+
+   One image in one band: data, uncertainty, mask, filter, PSF and geometry.
+
+   :param flux: 2D image, in maggies (or in counts, with ``zeropoint``).
+   :param uncertainty: 2D 1σ uncertainty in the same units.
+   :param mask: 2D boolean, ``True`` = bad pixel. Stored inverted.
+   :param filter_name: A sedpy filter name, or a ``sedpy.observate.Filter``.
+   :param psf: 2D PSF on the image's pixel scale, or supersampled by
+      ``psf_supersampling``. Resampled onto the model grid and normalised.
+   :param float pixel_scale: Image pixel scale in arcsec.
+   :param float model_pixel_scale: The model grid's pixel scale in arcsec.
+   :param float psf_supersampling: PSF pixels per image pixel.
+   :param float zeropoint: AB zeropoint; if given, ``flux`` and
+      ``uncertainty`` are multiplied by :math:`10^{-0.4\,\mathrm{zp}}`.
+   :param float error_floor: Fractional floor added in quadrature,
+      :math:`\sigma^2 + (f\,|d|)^2`, after the zeropoint conversion.
+   :param noise: A :py:class:`~prospect.likelihood.noise_model.NoiseModel`;
+      the scene likelihood accepts only the base class without outliers or
+      kernels.
+   :param str name: A label (default ``"image-<filter>"``).
+   :param spatial_offset: ``(dy, dx)`` of the image centre from the model
+      grid centre, in arcsec.
+   :param bool allow_partial_overlap: Allow the image and the model to cover
+      different footprints.
+
+   .. py:attribute:: flux
+                     uncertainty
+
+      The data and uncertainty in maggies, after the zeropoint and error
+      floor.
+
+   .. py:attribute:: mask
+
+      ``True`` = good pixel (the inverse of the input).
+
+   .. py:attribute:: psf
+
+      The PSF on the model grid: odd-sized, centred, summing to one.
+
+   .. py:attribute:: filter_name
+
+      The filter's name (``_filter`` holds the sedpy ``Filter``).
+
+   .. py:method:: rectify()
+
+      Check shapes, mask pixels with non-finite values or non-positive
+      uncertainties, and check the PSF normalisation. Called by the scene model.
+
+   .. py:property:: ndata
+
+      Number of pixels.
+
+   .. py:property:: ndof
+
+      Number of unmasked pixels.
+
+   .. py:property:: wavelength
+
+      The filter's effective wavelength, as a one-element array.
+
+   .. py:property:: filternames
+
+      ``[filter_name]``.
+
+   .. py:property:: kind
+
+      ``"image"``.
+
+   The object also supports dictionary-style access (``obs["flux"]``,
+   ``obs.get(...)``) for compatibility with Prospector's 1D observations.

@@ -99,7 +99,7 @@ For a 10x10 grid, typical ndim ~900. JAX+NUTS is recommended for grids >= 10x10.
 
 - **`u_ref`** (or `center_at_init=True` in `run_jax_nuts`): affine recentering of the sampling space on a reference point (the MAP) plus delta-chi2 evaluation of the data term. Pure numerics — see the Precision section. Composition order: `u = u_ref + whiten(mass_transform(s))`.
 
-The whitening and block transforms commute (act on perpendicular axes of the spatial-param array: spatial vs parameter) and may be combined; the centering shift composes outermost with either. See `docs/algorithm/reparameterization.rst` for the algorithmic discussion.
+The whitening and block transforms act on perpendicular axes of the spatial-param array (spatial vs parameter) and may be combined; they commute only if the per-pixel blocks are identical, so the code applies the block stretch first, then the whitening. The centering shift composes outermost with either. See `docs/review/preconditioning.rst` for the algorithmic discussion.
 
 ### GMRF smoothing strength (`lambda`)
 

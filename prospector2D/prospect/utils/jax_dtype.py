@@ -2,7 +2,7 @@
 
 The JAX 2D forward model, priors, emulator, and sampler all build arrays at
 either float32 (GPU-fast default) or float64 (needed for NUTS to converge --
-see ``docs/algorithm/sampling.rst``). ``float_dtype()`` is the single source of
+see ``docs/review/precision.rst``). ``float_dtype()`` is the single source of
 truth: it returns float64 when the user has enabled ``jax_enable_x64`` and
 float32 otherwise.
 
