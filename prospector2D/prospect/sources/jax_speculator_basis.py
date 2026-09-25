@@ -33,8 +33,8 @@ __all__ = ["JaxSpeculatorBasis"]
 _LN10 = np.log(10.0)
 
 DEFAULT_PARAM_MAP = [
-    ("logzsol",        0,           None),                        # log10, direct
-    ("logsfr_ratios",  slice(1, 7), None),                        # log10, direct
+    ("logzsol",        0,           None),                        # log10, direct (verified vs FSPS)
+    ("logsfr_ratios",  slice(1, 7), None),                        # log10 SFR ratios; unchanged
     ("dust2",          7,           lambda x: jnp.sqrt(jnp.maximum(x, 0.0))),  # tau -> sqrt(tau), clamp for NUTS safety
     ("dust_index",     8,           None),                        # direct
     ("dust1_fraction", 9,           None),                        # tau1/tau2 (Prospector dust_ratio)
