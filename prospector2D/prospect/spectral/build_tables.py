@@ -27,6 +27,13 @@ import json
 
 import numpy as np
 
+try:
+    # NumPy 2.0+
+    from numpy import trapezoid
+except ImportError:
+    # NumPy < 2.0
+    from numpy import trapz as trapezoid
+
 __all__ = ["read_cloudy_grid", "ssp_ionizing_rates", "build_nebular_table"]
 
 # FSPS' own constants (sps_vars.f90), so Q is computed exactly as FSPS does
@@ -78,7 +85,7 @@ def ssp_ionizing_rates(logzsol_grid, imf_type=1, **sp_kwargs):
         wave, spec = sp.get_spectrum(peraa=False)       # (n_age, n_wave) Lsun/Hz
         sel = wave <= 912.0
         # Q = (Lsun/h) int L_nu dnu/nu = (Lsun/h) int L_nu dlambda/lambda
-        integ = np.trapezoid(spec[:, sel] / wave[sel], wave[sel], axis=1)
+        integ = trapezoid(spec[:, sel] / wave[sel], wave[sel], axis=1)
         qs.append(integ * _LSUN_FSPS / _HPLANCK_FSPS)
     info = {"libraries": [l.decode() if isinstance(l, bytes) else str(l)
                           for l in sp.libraries],
@@ -214,7 +221,7 @@ def build_young_star_table(out_path, logzsol_grid=None, window_yr=(0.0, 1e7),
         x = np.clip((lt - la[idx]) / (la[idx + 1] - la[idx]), 0.0, 1.0)
         L = (1 - x)[:, None] * spec[idx] + x[:, None] * spec[idx + 1]
         sel = (t >= max(t0, t[0])) & (t <= t1)
-        integ = np.trapezoid(L[sel], t[sel], axis=0)
+        integ = trapezoid(L[sel], t[sel], axis=0)
         if t0 < t[0]:                                         # [t0, first SSP age]
             integ = integ + spec[0] * (t[0] - t0)
         tabs.append(integ)

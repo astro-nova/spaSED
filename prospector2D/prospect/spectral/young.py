@@ -17,6 +17,13 @@ import json
 
 import numpy as np
 
+try:
+    # NumPy 2.0+
+    from numpy import trapezoid
+except ImportError:
+    # NumPy < 2.0
+    from numpy import trapz as trapezoid
+
 from .base import Emitter, ChannelInfo, Output, LN_FLOOR
 from ..sources.constants import lightspeed
 
@@ -81,9 +88,9 @@ class YoungStars(Emitter):
         # bolometric per unit SFR: full range, and the part blueward of the grid
         nu = lightspeed / tw
         lin = np.exp(tab)
-        self._lbol_all = -np.trapezoid(lin, nu, axis=1)
+        self._lbol_all = -trapezoid(lin, nu, axis=1)
         blue = tw < wave.min()
-        self._lbol_below = (-np.trapezoid(lin[:, blue], nu[blue], axis=1)
+        self._lbol_below = (-trapezoid(lin[:, blue], nu[blue], axis=1)
                             if blue.sum() > 1 else np.zeros(len(tab)))
 
     def ln_per_sfr(self, logzsol, xp):
