@@ -11,8 +11,10 @@ component, Draine & Li dust emission, nebular emission and an AGN torus.
 Parameters are read in the emulator's conventions (see
 ``DEFAULT_PARAM_MAP`` in ``jax_speculator_basis.py``), including its
 defaults for parameters absent from the model and its floors on ``fagn`` and
-``agn_tau``. Note that ``logsfr_ratios`` are **natural-log** SFR ratios there
-(they fill the emulator's ln slot unchanged), and are converted accordingly.
+``agn_tau``. ``logsfr_ratios`` are log10 ratios of adjacent SFRs,
+youngest bin first. They enter both the emulator and the Prospector mass
+transform unchanged. Dividing them by ln(10) changes the SFH and therefore
+the luminosity per unit formed mass.
 
 Settings the emulator does not take as inputs (dust-emission parameters,
 ``gas_logu``, ``dust1_index``) are constructor arguments; comparing the FSPS
@@ -189,16 +191,18 @@ class ProspectorAlphaComponents:
             return float(np.squeeze(params.get(name, default)))
 
         agebins = continuity_agebins(zred, self.nbins)
-        ln_ratios = np.atleast_1d(np.asarray(
+        log_ratios = np.atleast_1d(np.asarray(
             params.get("logsfr_ratios", np.zeros(self.nbins - 1)),
             dtype=float))
-        if ln_ratios.size == 1 and self.nbins > 2:
-            ln_ratios = np.full(self.nbins - 1, ln_ratios[0])
-        if ln_ratios.size != self.nbins - 1:
+        if log_ratios.size == 1 and self.nbins > 2:
+            log_ratios = np.full(self.nbins - 1, log_ratios[0])
+        if log_ratios.size != self.nbins - 1:
             raise ValueError(f"expected {self.nbins - 1} logsfr_ratios, "
-                             f"got {ln_ratios.size}")
+                             f"got {log_ratios.size}")
+        # Both interfaces use log10(SFR_young / SFR_old). The logarithm
+        # used for emulator output fluxes does not change this input unit.
         mass = logsfr_ratios_to_masses(logmass=0.0,
-                                       logsfr_ratios=ln_ratios / np.log(10),
+                                       logsfr_ratios=log_ratios,
                                        agebins=agebins)
         dust2 = max(scalar("dust2"), 0.0)
         return {

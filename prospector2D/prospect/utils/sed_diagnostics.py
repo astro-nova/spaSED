@@ -134,13 +134,12 @@ def diagnose_component_sed(model, theta, sps, components, pixel):
         }
         native_metals = dict(base, logzsol=float(native[0]),
                              gas_logz=float(native[12]))
-        native_sfh = dict(base, mass=logsfr_ratios_to_masses(
-            logmass=0., logsfr_ratios=native[1:7], agebins=base["agebins"]))
-        both = dict(native_metals, mass=native_sfh["mass"])
+        legacy_sfh = dict(base, mass=logsfr_ratios_to_masses(
+            logmass=0., logsfr_ratios=native[1:7] / np.log(10),
+            agebins=base["agebins"]))
         for name, variant in (
                 ("native_metallicity_inputs_interpreted_as_log10", native_metals),
-                ("native_SFR_inputs_interpreted_as_log10", native_sfh),
-                ("both_native_inputs_interpreted_as_log10", both)):
+                ("legacy_natural_log_SFR_conversion", legacy_sfh)):
             report["input_convention_comparisons"][name] = comparison(
                 components._spectrum(variant))
     finally:
