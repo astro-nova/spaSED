@@ -47,6 +47,7 @@ __all__ = ["run_jax_nuts", "run_jax_optimize",
            "estimate_block_diag_inverse_mass_matrix",
            "estimate_gn_block_diag_imm",
            "estimate_gn_block_diag_imm_fast",
+           "estimate_shared_block",
            "assess_inverse_mass_matrix"]
 
 
@@ -647,7 +648,12 @@ def assess_inverse_mass_matrix(observations, model, sps,
     diag_A_np = np.asarray(diag_A)
     diag_mean = float(np.mean(diag_A_np))
     diag_std = float(np.std(diag_A_np))
-    cond = lam_max / lam_min if lam_min > 0 else np.inf
+    # Power iteration returns the eigenvalue of largest MAGNITUDE. If it is
+    # negative, H is indefinite at u_map (not a mode) and the shifted
+    # iteration for lambda_min is meaningless.
+    indefinite = lam_max <= 0
+    cond = (lam_max / lam_min if (lam_min > 0 and not indefinite)
+            else np.inf)
     # NUTS trajectory ~ pi/2 * sqrt(cond) leapfrog steps; tree depth ~ log2.
     implied_depth = (int(np.ceil(np.log2(max(1.0, 0.5 * np.pi * np.sqrt(cond)))))
                      if np.isfinite(cond) else None)
@@ -669,7 +675,14 @@ def assess_inverse_mass_matrix(observations, model, sps,
                             and cond < 100.0
                             and implied_depth is not None
                             and implied_depth <= 5)
-        if not np.isfinite(cond) or lam_min <= 0:
+        if indefinite:
+            print(f"  *** Largest-magnitude eigenvalue is NEGATIVE "
+                  f"({lam_max:.3e}): H is indefinite, u_map is not a local "
+                  "mode along the direction below (often a parameter "
+                  "stalled in a sigmoid tail at a prior bound that the data "
+                  "push against). lambda_min / cond are meaningless; fix the "
+                  "optimum first. ***")
+        elif not np.isfinite(cond) or lam_min <= 0:
             print("  *** lambda_min <= 0: H is not PSD at u_map "
                   "(not a mode, or float32 noise) — optimize further / "
                   "increase n_power_iter. ***")
@@ -712,7 +725,9 @@ def assess_inverse_mass_matrix(observations, model, sps,
     by_param, top_entries = _describe_direction(model, top_dir_u)
     if verbose and by_param:
         theta_np = np.asarray(model.theta, dtype=np.float64)
-        print("  stiffest direction (lambda_max), share of |d|^2 in bare u:")
+        what = ("negative-curvature direction" if indefinite
+                else "stiffest direction (lambda_max)")
+        print(f"  {what}, share of |d|^2 in bare u:")
         print("    " + ", ".join(f"{k}: {v:.2f}" for k, v in by_param.items()
                                  if v >= 0.01))
         print("    largest entries:")
@@ -730,6 +745,7 @@ def assess_inverse_mass_matrix(observations, model, sps,
         "lambda_min": lam_min,
         "cond": cond,
         "implied_max_tree_depth": implied_depth,
+        "indefinite": indefinite,
         "top_direction_u": top_dir_u,
         "top_direction_by_param": by_param,
         "top_direction_entries": top_entries,
@@ -1801,6 +1817,125 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
     return chol.astype(np.float32), inv_blocks.astype(np.float32), info
 
 
+def estimate_shared_block(observations, model, sps, u_map=None,
+                          spatial_priors=None, min_curvature=1.0,
+                          estimation_dtype="float32", verbose=True):
+    """Dense preconditioning block for the free shared parameters.
+
+    The per-pixel ``mass_chol`` blocks never include shared parameters, so
+    with the default identity sampler IMM they are sampled at unit scale in
+    ``u``. When the data pin a combination of them tightly (e.g. SFH ratios
+    trading off against line strengths), that direction alone caps the NUTS
+    step size.
+
+    This computes the **exact** Hessian of the negative log posterior on the
+    shared block at ``u_map`` (one Hessian-vector product per shared
+    parameter, full forward model, including residual and prior/bijection
+    terms that Gauss-Newton omits), floors its eigenvalues at
+    ``min_curvature`` and returns its Cholesky factor as a ``shared_coupling``
+    with ``K = 0``: pass it as ``run_jax_nuts(..., mass_chol=mass_chol,
+    shared_coupling=block)`` (``mass_chol`` from
+    :func:`estimate_gn_block_diag_imm_fast`, whose full block layout it
+    matches). The transform is linear with a constant Jacobian; the posterior
+    is unchanged.
+
+    It scales the shared parameters by their *conditional* curvature (pixels
+    held fixed). That is what sets the stability limit of the step size; the
+    shared-pixel ridge (the marginal) is left to the sampler.
+
+    Parameters
+    ----------
+    observations, model, sps, spatial_priors, u_map, estimation_dtype, verbose :
+        As in :func:`estimate_gn_block_diag_imm_fast`. Use the MAP
+        (``opt_result["u_map"]``).
+    min_curvature : float, optional
+        Eigenvalue floor (curvature in ``u``). The default 1.0 means no shared
+        direction ever gets a larger scale than the identity it has without
+        this block, so a flat or locally non-convex direction (e.g. an AGN
+        centre with no data dependence) is not blown up. Must be > 0.
+
+    Returns
+    -------
+    block : dict
+        ``K`` (zeros), ``L_S``, ``shared_indices``, ``shared_param_layout``,
+        ``block_param_layout`` (the ``shared_coupling`` contract), plus
+        ``H_shared`` (the exact symmetrized Hessian block), ``eigenvalues``
+        and ``n_floored``.
+    """
+    from ..models.jax_scene_model import _free_shared_indices
+
+    if not np.isfinite(min_curvature) or min_curvature <= 0:
+        raise ValueError("min_curvature must be finite and positive")
+    if spatial_priors is not None and not isinstance(spatial_priors,
+                                                     SpatialPriorSet):
+        spatial_priors = SpatialPriorSet(spatial_priors)
+    shared_idx, shared_layout = _free_shared_indices(
+        model._shared_param_names, model.theta_index)
+    n_s = int(shared_idx.size)
+    if n_s == 0:
+        raise ValueError("the model has no free shared parameters")
+
+    est_dtype = _resolve_estimation_dtype(estimation_dtype)
+    with use_float_dtype(est_dtype):
+        log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
+            observations, sps, spatial_priors=spatial_priors)
+        if u_map is None:
+            u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
+        else:
+            u_map = jnp.asarray(u_map, dtype=_float_dtype())
+        neg_grad = jax.grad(lambda u: -log_posterior_fn(u))
+
+        # Same jitted-HVP pattern as assess_inverse_mass_matrix; one call per
+        # shared parameter (sequential, no lax.map).
+        @jax.jit
+        def hvp(v):
+            return jax.jvp(neg_grad, (u_map,), (v,))[1]
+
+        if verbose:
+            print(f"Shared block: exact Hessian via {n_s} HVPs "
+                  f"(ndim={u_map.shape[0]}, dtype={u_map.dtype})...")
+        t0 = time.time()
+        rows = []
+        for i in shared_idx:
+            e = jnp.zeros_like(u_map).at[int(i)].set(1.0)
+            rows.append(np.asarray(hvp(e), dtype=np.float64)[shared_idx])
+    H = np.stack(rows)
+    H = 0.5 * (H + H.T)
+    ev, Q = np.linalg.eigh(H)
+    n_floored = int(np.sum(ev < min_curvature))
+    L_S = np.linalg.cholesky((Q * np.maximum(ev, min_curvature)) @ Q.T)
+
+    _, layout = _build_pixel_block_indices(
+        model._spatial_param_names, model._spatial_n_per_pixel,
+        model.theta_index, model._n_pix)
+
+    if verbose:
+        labels = [f"{name}[{c}]" if model.config_dict[name].get("N", 1) > 1
+                  else name for name, c in shared_layout]
+        print(f"  done in {time.time() - t0:.1f}s")
+        print(f"  eigenvalues: [{ev[0]:.3e}, {ev[-1]:.3e}]; {n_floored} "
+              f"floored at {min_curvature:g}")
+        top = Q[:, -1] ** 2
+        order = np.argsort(top)[::-1][:4]
+        print("  stiffest shared direction: " + ", ".join(
+            f"{labels[k]} {top[k]:.2f}" for k in order))
+        print("  conditional curvature H_kk per shared param:")
+        for lab, hkk in zip(labels, np.diag(H)):
+            print(f"    {lab:>24s}: {hkk:10.3e}")
+
+    return {
+        "K": np.zeros((model._n_pix, len(layout), n_s)),
+        "L_S": L_S,
+        "shared_indices": shared_idx,
+        "shared_param_layout": shared_layout,
+        "block_param_layout": list(layout),
+        "H_shared": H,
+        "eigenvalues": ev,
+        "n_floored": n_floored,
+        "min_curvature": float(min_curvature),
+    }
+
+
 def _resolve_resume_transforms(warmup_result, whiten_gmrf, mass_chol,
                                shared_coupling):
     """Reuse / validate the sampling-space transform stored with a warmup.
@@ -2018,9 +2153,12 @@ def run_jax_nuts(observations, model, sps,
                         f"({mass_chol.shape[0]} blocks of "
                         f"{mass_chol.shape[1]}x{mass_chol.shape[2]})")
         if shared_coupling is not None:
-            bits.append(f"shared-spatial coupling "
+            kind = ("shared-spatial coupling, experimental"
+                    if np.any(np.asarray(shared_coupling["K"]))
+                    else "dense shared block")
+            bits.append(f"{kind} "
                         f"({len(shared_coupling['shared_indices'])} shared "
-                        f"params, experimental)")
+                        f"params)")
         if u_ref is not None:
             bits.append(f"centered at reference (lnp offset "
                         f"{lnp_offset:+.4e})")
