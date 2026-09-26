@@ -303,7 +303,7 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
             return 0.0
         return spatial_priors.log_prior(theta, theta_index,
                                         spatial_names, spatial_npp,
-                                        n_y, n_x)
+                                        n_y, n_x, config_dict=config_dict)
 
     # Full posterior
     def log_posterior_fn(theta):

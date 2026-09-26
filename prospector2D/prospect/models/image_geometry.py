@@ -47,6 +47,28 @@ def pixel_center(index, n, pixel_scale, center=0.0):
     return 0.5 * (edges[index] + edges[index + 1])
 
 
+def observation_to_model_pixel(position, observation, pixel_grid):
+    """Map a ``(y, x)`` pixel position on an observed image to the model grid.
+
+    Both positions are fractional 0-based pixel indices with pixel centres
+    at integers. Uses the observation's ``pixel_scale`` and
+    ``spatial_offset`` and the grid's ``pixel_scale``, exactly as the
+    forward model aligns the two grids. Useful for placing a
+    :class:`~prospect.models.spatial_priors.RadialAGNPrior` centre on a peak
+    measured in an observed image.
+    """
+    shape = np.shape(observation.flux)
+    offset = getattr(observation, "spatial_offset", (0.0, 0.0))
+    out = []
+    for k, n_model in enumerate(pixel_grid.shape):
+        # Physical position relative to the model grid midpoint.
+        rel = (offset[k]
+               + (float(position[k]) - 0.5 * (shape[k] - 1))
+               * observation.pixel_scale)
+        out.append(rel / pixel_grid.pixel_scale + 0.5 * (n_model - 1))
+    return tuple(out)
+
+
 def circular_aperture_weights(shape, pixel_scale, grid_center, position,
                               radius, oversample=16):
     """Fraction of each pixel's area inside a circular aperture.

@@ -10,7 +10,7 @@ from jax.scipy.signal import fftconvolve
 
 from .parameters import ProspectorParams
 from .jax_priors import build_parameter_log_prior
-from .spatial_priors import (gmrf_dct_eigenvalues,
+from .spatial_priors import (SpatialPriorSet, gmrf_dct_eigenvalues,
                              gmrf_whiten_inverse, gmrf_whiten_forward)
 from .image_geometry import (overlap_matrix_1d as _physical_overlap_matrix_1d,
                              circular_aperture_weights, pixel_center,
@@ -1192,6 +1192,14 @@ class JaxSceneModel(ProspectorParams):
         n_pix = self._n_pix
         n_y = self.pixel_grid.n_y
         n_x = self.pixel_grid.n_x
+        # A SpatialPriorSet hands the config snapshot to priors that need it
+        # (e.g. a RadialAGNPrior centred on shared parameters).
+        if spatial_priors is not None and not isinstance(spatial_priors,
+                                                         SpatialPriorSet):
+            spatial_priors = SpatialPriorSet(
+                list(spatial_priors)
+                if isinstance(spatial_priors, (list, tuple))
+                else [spatial_priors])
 
         # ---- Whitening reparameterization for GMRF-coupled spatial params ----
         whiten_gmrf = whiten_gmrf or {}
@@ -1340,7 +1348,7 @@ class JaxSceneModel(ProspectorParams):
             if spatial_priors is not None:
                 lnp_spatial_ref = float(spatial_priors.log_prior(
                     theta_ref, theta_index, spatial_names, spatial_npp,
-                    n_y, n_x))
+                    n_y, n_x, config_dict=config_dict))
             # a_ref = w * (pred_ref - flux): linear coefficient of the
             # delta-chi2 expansion. chi2_ref is the dropped constant.
             a_ref_list = []
@@ -1409,10 +1417,9 @@ class JaxSceneModel(ProspectorParams):
             # --- Spatial priors (operate on physical theta) ---
             lnp_spatial = 0.0
             if spatial_priors is not None:
-                lnp_spatial = spatial_priors.log_prior(theta, theta_index,
-                                                       spatial_names,
-                                                       spatial_npp,
-                                                       n_y, n_x) - lnp_spatial_ref
+                lnp_spatial = spatial_priors.log_prior(
+                    theta, theta_index, spatial_names, spatial_npp,
+                    n_y, n_x, config_dict=config_dict) - lnp_spatial_ref
 
             return lnp_parameter + lnp_jacobian + lnp_data + lnp_spatial
 
