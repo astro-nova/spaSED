@@ -1426,9 +1426,9 @@ def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
         warnings.warn(
             "shared_coupling: the compensated photometry derivative cancels "
             f"to {residual_fraction.min():.1e} of its size for some shared "
-            "parameter; float32 derivatives may then limit S. Compare with "
-            "estimation_dtype='float64' before trusting the weakest "
-            "eigenvalues.", stacklevel=3)
+            "parameter; float32 rounding of the derivatives may then limit "
+            "S. Treat that parameter's step_gain as approximate (S itself "
+            "stays PSD by construction).", stacklevel=3)
     if not np.isfinite(cond_S) or cond_S > 1e8:
         warnings.warn(
             f"shared_coupling: S is nearly singular (cond {cond_S:.1e}); its "
