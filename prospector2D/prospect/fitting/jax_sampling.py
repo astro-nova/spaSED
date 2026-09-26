@@ -915,7 +915,12 @@ def estimate_block_diag_inverse_mass_matrix(observations, model, sps,
 def _gn_prior_diag_contributions(model, u_map, spatial_priors,
                                   theta_index, n_y, n_x,
                                   pixel_block_indices, layout):
-    """Analytical GMRF + bijection log-Jacobian additions to block diagonals.
+    """Analytical spatial-prior + bijection log-Jacobian additions to block diagonals.
+
+    Spatial priors covered: ``GMRFPrior`` (per-pixel diagonal of the
+    neighbour Laplacian) and ``RadialAGNPrior`` (its diagonal
+    ``(r / r_scale)^2``, with the centre evaluated at ``u_map`` when free),
+    both chain-ruled Gauss-Newton style (``f'(u)^2``).
 
     The two contributions are returned **separately** so callers can add them
     independently. This matters when a parameter is GMRF-whitened: whitening
@@ -928,11 +933,12 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
     Returns
     -------
     gmrf_add : ndarray of shape ``(n_pix, n_block)``
-        Per-(pixel, block-column) GMRF prior diagonal contribution.
+        Per-(pixel, block-column) spatial-prior (GMRF + radial AGN) diagonal
+        contribution.
     bij_add : ndarray of shape ``(n_pix, n_block)``
         Per-(pixel, block-column) bijection log-Jacobian Hessian contribution.
     """
-    from ..models.spatial_priors import GMRFPrior  # local import to avoid cycle
+    from ..models.spatial_priors import GMRFPrior, RadialAGNPrior  # avoid cycle
 
     n_pix = pixel_block_indices.shape[0]
     n_block = pixel_block_indices.shape[1]
@@ -960,6 +966,7 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
     # f'(u) = dtheta/du, and Hessian of -log|J| (negative log Jacobian).
     fprime = np.ones(ndim, dtype=np.float64)
     neg_logjac_diag = np.zeros(ndim, dtype=np.float64)
+    theta_np = u_np.copy()  # physical point (for a free radial-prior centre)
 
     # Sigmoid
     mask1 = ttype == 1
@@ -969,14 +976,17 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
         width = (all_hi - all_lo)[mask1]
         fprime[mask1] = width * sig_u * (1.0 - sig_u)
         neg_logjac_diag[mask1] = 2.0 * sig_u * (1.0 - sig_u)
+        theta_np[mask1] = all_lo[mask1] + width * sig_u
     # exp shift: theta = lo + exp(u); f' = exp(u); -log|J| = -u, Hessian = 0
     mask2 = ttype == 2
     if mask2.any():
         fprime[mask2] = np.exp(np.minimum(u_np[mask2], 50.0))
+        theta_np[mask2] = all_lo[mask2] + fprime[mask2]
     # neg-exp shift: theta = hi - exp(-u); f' = exp(-u); -log|J| = u, Hessian = 0
     mask3 = ttype == 3
     if mask3.any():
         fprime[mask3] = np.exp(np.minimum(-u_np[mask3], 50.0))
+        theta_np[mask3] = all_hi[mask3] - fprime[mask3]
     # Identity (ttype == 0): fprime = 1, neg_logjac_diag = 0 — already set.
 
     # 4-connected neighbor counts on the pixel grid.
@@ -1000,6 +1010,24 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
                     gmrf_q[name] = gmrf_q.get(name, 0.0) + prior.precision(
                         name, model.config_dict, npp)
 
+    # RadialAGNPrior: -0.5 * (r / r_scale)^2 * (x - off)^2 per pixel, so its
+    # theta-space Hessian is diagonal with weight (r / r_scale)^2.
+    radial_w = {}
+    if spatial_priors is not None:
+        yy, xx = np.meshgrid(np.arange(n_y, dtype=np.float64),
+                             np.arange(n_x, dtype=np.float64), indexing="ij")
+        for prior in spatial_priors.priors:
+            if not isinstance(prior, RadialAGNPrior):
+                continue
+            (cy, cx), _ = prior._resolve_center(
+                theta_np, theta_index, model._spatial_param_names,
+                model.config_dict, n_y, n_x)
+            w_r = (((yy - float(cy)) ** 2 + (xx - float(cx)) ** 2)
+                   / prior.r_scale ** 2).reshape(-1)
+            for name in prior.param_names:
+                if name in theta_index and name in model._spatial_param_names:
+                    radial_w[name] = radial_w.get(name, 0.0) + w_r
+
     gmrf_add = np.zeros((n_pix, n_block), dtype=np.float64)
     bij_add = np.zeros((n_pix, n_block), dtype=np.float64)
     for k, (name, c) in enumerate(layout):
@@ -1009,6 +1037,8 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
         q = float(gmrf_q[name][c]) if name in gmrf_q else 0.0
         if q > 0.0:
             gmrf_add[:, k] += q * nbr_flat * fp2
+        if name in radial_w:
+            gmrf_add[:, k] += radial_w[name] * fp2
         # Bijection log-Jacobian: per-dim diagonal Hessian (no chain rule needed
         # since it's already in u-space).
         bij_add[:, k] += neg_logjac_diag[idx]
