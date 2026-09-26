@@ -658,6 +658,9 @@ def assess_inverse_mass_matrix(observations, model, sps,
     implied_depth = (int(np.ceil(np.log2(max(1.0, 0.5 * np.pi * np.sqrt(cond)))))
                      if np.isfinite(cond) else None)
 
+    by_param, top_entries = _describe_direction(model, top_dir_u)
+    shared_share = sum(by_param.get(n, 0.0) for n in model._shared_param_names)
+
     if verbose:
         print(f"  diag(A): mean={diag_mean:.3f} (target 1.0), "
               f"std={diag_std:.3f}, "
@@ -707,6 +710,11 @@ def assess_inverse_mass_matrix(observations, model, sps,
         elif diag_mean > 5.0:
             print("  -> diag(A) ≫ 1: under-preconditioned / poorly scaled "
                   "(e.g. identity, or a diagonal estimate that is off).")
+        elif cond >= 100.0 and shared_share > 0.5:
+            print("  -> the stiffest direction lies on the SHARED parameters, "
+                  "which mass_chol does not cover: add a dense shared block "
+                  "(estimate_shared_block -> run_jax_nuts(..., "
+                  "shared_coupling=block)).")
         elif cond >= 100.0:
             if using_block:
                 print("  -> cond still high with a block: residual correlation "
@@ -722,7 +730,6 @@ def assess_inverse_mass_matrix(observations, model, sps,
         else:
             print("  -> acceptable: moderately conditioned.")
 
-    by_param, top_entries = _describe_direction(model, top_dir_u)
     if verbose and by_param:
         theta_np = np.asarray(model.theta, dtype=np.float64)
         what = ("negative-curvature direction" if indefinite
