@@ -1,5 +1,44 @@
 .. :changelog:
 
+Unreleased (shared-spatial coupling, experimental, 2026-09-26)
+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+- New ``shared_coupling`` reparameterization (``build_log_posterior_fn``,
+  ``run_jax_nuts``, ``assess_inverse_mass_matrix``): extends ``mass_chol`` to
+  the free shared parameters, ``u_s = L_S^{-T} w_s``,
+  ``u_i = L_i^{-T} w_i - K_i u_s``, so a shared step carries the per-pixel
+  compensation along (e.g. a global mass-to-light shift). Estimated by
+  ``estimate_gn_block_diag_imm_fast(..., shared_coupling=True)``: ``K`` from a
+  damped per-pixel fit at the photometry level (``coupling_weights``
+  ``"coherent"``/``"diagonal"``), ``S`` as the Rayleigh-Ritz curvature along
+  the combined directions (Gauss-Newton Gram matrix through PSF + rebin plus
+  exact prior HVPs, PSD-clipped), with diagnostics. Not combinable with
+  ``whiten_gmrf``. Experimental: benchmark ESS/s against the uncoupled run.
+- ``run_jax_nuts(warmup_only=True)`` records ``whiten_gmrf``, ``mass_chol``
+  and ``shared_coupling``; resuming reuses them when not passed and raises if
+  different ones are passed (older warmup results are unchecked).
+- ``build_log_posterior_fn`` exposes ``log_posterior.log_prior_u`` (parameter
+  + spatial prior + bijection log-Jacobian at bare-bijection ``u``).
+
+Unreleased (dimensionless GMRF strength, 2026-09-26)
+++++++++++++++++++++++++++++++++++++++++++++++++++++
+- **Behaviour change:** ``GMRFPrior`` measures neighbour differences in units
+  of each parameter's prior scale ``s`` (half-width of the prior's central
+  68% interval, new ``spatial_priors.gmrf_prior_scale``):
+  ``ln p = -lambda/2 sum ((x_i - x_j) / s)^2``. ``lambda`` is now
+  dimensionless and means the same smoothness relative to the prior for every
+  parameter; multi-component parameters get a per-component ``s``. An old
+  ``lambda`` corresponds to ``lambda_old * s**2``. Every pixel must share the
+  same prior.
+- ``GMRFPrior`` sets ``requires_config`` and its ``log_prior`` needs
+  ``config_dict``; new ``GMRFPrior.precision`` returns ``lambda / s**2`` per
+  component. ``whiten_gmrf`` takes the same dimensionless ``lambda`` and is
+  converted with the same ``s``; ``gmrf_whiten_inverse``/``_forward`` accept a
+  per-component precision. The GN/IMM analytic GMRF curvature uses the scaled
+  precision.
+- ``lambda_from_pixel_sigma(sigma, prior=None)`` returns ``(s / sigma)**2``;
+  docs note that the typical interior neighbour step under the prior alone is
+  ``s / sqrt(2 lambda)``, not ``s / sqrt(lambda)``.
+
 Unreleased (RadialAGNPrior centre, 2026-09-26)
 ++++++++++++++++++++++++++++++++++++++++++++++
 - ``RadialAGNPrior`` takes ``center=(y, x)`` in model-grid pixels, either

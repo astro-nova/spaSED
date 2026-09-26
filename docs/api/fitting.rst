@@ -117,7 +117,8 @@ same in every call of a fit.
       adaptation.
    :param initial_inverse_mass_matrix: A fixed diagonal inverse mass matrix;
       only the step size is adapted.
-   :param dict whiten_gmrf: ``{name: lambda}``, GMRF whitening.
+   :param dict whiten_gmrf: ``{name: lambda}``, GMRF whitening, with the
+      same dimensionless ``lambda`` as the ``GMRFPrior``.
    :param mass_chol: Per-pixel Cholesky factors; the sampler's own inverse
       mass matrix is then the identity and only the step size is adapted,
       unless ``adapt_imm_with_mass_chol``.

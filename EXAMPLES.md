@@ -114,10 +114,10 @@ A few things about the choices here:
 
 ### Spatial priors
 
-The GMRF prior ties neighbouring pixels together. The difference between neighbours is roughly Gaussian with σ = 1/√λ, which gives a way to choose λ (`spatial_priors.lambda_from_pixel_sigma` does the conversion): here mass may change by about 0.1 dex from one pixel to the next, metallicity by about 0.05 dex, and each SFR ratio by about 0.14. Dust is left unsmoothed.
+The GMRF prior ties neighbouring pixels together. λ is measured against each parameter's prior: the difference between neighbours is penalised with width `s/√λ`, where `s` is the half-width of the prior's central 68% interval (0.34 × the width of a top-hat, so 2.73 dex for `logmass`, 0.74 dex for `logzsol` and 3.41 for the SFR ratios here). `spatial_priors.lambda_from_pixel_sigma(step, prior)` converts a step in the parameter's own units: here mass may change by about 0.1 dex from one pixel to the next, metallicity by about 0.05 dex, and each SFR ratio by about 0.14. Dust is left unsmoothed.
 
 ```python
-smoothing = {"logmass": 100, "logzsol": 400, "logsfr_ratios": 50}
+smoothing = {"logmass": 750, "logzsol": 200, "logsfr_ratios": 600}
 spatial_priors = [GMRFPrior(smoothing=smoothing)]
 ```
 
@@ -231,7 +231,7 @@ shared, spatial = sm.scene_configs(
           "dust_index": -0.3, "fagn": 0.01, "fagn_bbb": 0.01})
 
 spatial_priors = [
-    GMRFPrior(smoothing={"logmass": 25, "logzsol": 100, "logsfr_ratios": 10}),
+    GMRFPrior(smoothing={"logmass": 190, "logzsol": 55, "logsfr_ratios": 120}),
     RadialAGNPrior(r_scale=2.0, param_names=["fagn", "fagn_bbb"]),
 ]
 ```

@@ -108,8 +108,8 @@ shared, spatial = sm.scene_configs(
     init={"logmass": logmass_init, "zred": zred, "logzsol": -0.5, "dust2": 0.3})
 model = JaxSceneModel(shared, spatial, grid)
 
-# 5. Smoothness priors (lambda = 1 / sigma^2 for the neighbour-to-neighbour step)
-spatial_priors = [GMRFPrior(smoothing={"logmass": 100, "logzsol": 400, "logsfr_ratios": 50})]
+# 5. Smoothness priors (lambda = (s / step)^2, s = the prior's 68% half-width)
+spatial_priors = [GMRFPrior(smoothing={"logmass": 750, "logzsol": 200, "logsfr_ratios": 600})]
 
 # 6. MAP, then a per-pixel Gauss-Newton mass matrix at the MAP
 map_result, _ = run_jax_optimize(obs_list, model, sm, spatial_priors=spatial_priors)
@@ -259,17 +259,17 @@ Spatial priors couple the pixels and are the main regularisation of a fit. Pass 
 
 | Prior | Class | Description |
 |-------|-------|-------------|
-| GMRF | `GMRFPrior(smoothing={name: λ})` | Penalises differences between 4-connected neighbouring pixels: `ln p = -λ/2 Σ (x_i - x_j)²`. For a parameter with several values per pixel (`logsfr_ratios`) each component is smoothed with the same λ. |
+| GMRF | `GMRFPrior(smoothing={name: λ})` | Penalises differences between 4-connected neighbouring pixels, in units of the parameter's prior scale `s`: `ln p = -λ/2 Σ ((x_i - x_j) / s)²`. For a parameter with several values per pixel (`logsfr_ratios`) each component is smoothed with the same λ and its own `s`. |
 | Radial AGN | `RadialAGNPrior(r_scale, param_names, center, off_values)` | Pulls an AGN amplitude to its "no AGN" value away from the AGN centre: `ln p = -½ Σ (r_i / r_scale)² (x_i - x_off)²`, with `r_i` in model pixels. `x_off` defaults to the lower bound of the parameter's prior; the centre defaults to the grid midpoint. Default `param_names=["fagn", "fagn_bbb", "log_fagn_bbb"]`; only spatial parameters are affected. |
 
-λ is a precision on neighbour differences: the step between adjacent pixels is roughly Gaussian with σ = 1/√λ, in the parameter's own units, so λ = 100 allows about 0.1 from one pixel to the next and λ ≈ 1 means almost no smoothing. `spatial_priors.lambda_from_pixel_sigma(sigma)` converts a target step into λ. Finer model grids have more similar neighbours and call for larger λ. Some starting points:
+λ is dimensionless: it is a precision on neighbour differences measured in units of `s`, the half-width of the parameter's prior's central 68% interval (σ for a `Normal`, 0.34 × the width of a `TopHat`; `spatial_priors.gmrf_prior_scale`). The same λ therefore means the same smoothness relative to the prior for every parameter. Each penalty term has width `s/√λ`, so λ = 100 allows steps of up to about 0.1 prior widths from one pixel to the next (under the prior alone the typical interior step is `s/√(2λ)`, since every pixel has four neighbours), and λ ≈ 1 means almost no smoothing. `spatial_priors.lambda_from_pixel_sigma(sigma, prior)` converts a step in the parameter's own units into λ, `(s/sigma)²`. Every pixel must have the same prior. Finer model grids have more similar neighbours and call for larger λ. Some starting points, for the priors in the example above (`s` = 2.73 dex for `logmass`, 0.74 dex for `logzsol`, 3.41 for `logsfr_ratios`, 1.37 for `dust2`):
 
 | Parameter | λ | Neighbour step | Rationale |
 |-----------|---|-----------|-----------|
-| `logmass` | ~100 | 0.1 dex | Smooth mass distributions, but allow structure |
-| `logzsol` | ~400 | 0.05 dex | Metallicity gradients are generally smooth |
-| `logsfr_ratios` | ~50 | 0.14 | Spatially coherent, but localised star formation is possible |
-| `dust2` | 0–10 | | Dust is patchy and irregular |
+| `logmass` | ~750 | 0.1 dex | Smooth mass distributions, but allow structure |
+| `logzsol` | ~200 | 0.05 dex | Metallicity gradients are generally smooth |
+| `logsfr_ratios` | ~600 | 0.14 | Spatially coherent, but localised star formation is possible |
+| `dust2` | 0–20 | | Dust is patchy and irregular |
 
 The radial AGN prior is a Gaussian on the amplitude whose width shrinks as `r_scale / r` with radius, centred on the "no AGN" value: the lower bound of the parameter's prior (0 for `fagn`/`fagn_bbb` with a `TopHat(0, ...)` prior, the floor for `log_fagn_bbb`), or `off_values={name: value}`. Leave `agn_tau` shared or fixed.
 
@@ -340,7 +340,7 @@ Warming up and sampling in two calls lets you check the adapted step size before
 With strong smoothing, the GMRF couples each parameter across the whole grid. `whiten_gmrf={name: λ}` (accepted by `run_jax_nuts` and `build_log_posterior_fn`) samples those parameters in a 2D-DCT basis in which the GMRF is diagonal. The λ values must match the `GMRFPrior`. It combines with `mass_chol`; in that case estimate the mass matrix with `add_gmrf_diag=False` (the whitening already accounts for the GMRF) and keep `add_bijection_diag=True`:
 
 ```python
-whiten = {"logmass": 100, "logzsol": 400, "logsfr_ratios": 50}     # same as the GMRFPrior
+whiten = {"logmass": 750, "logzsol": 200, "logsfr_ratios": 600}    # same as the GMRFPrior
 mass_chol, _, _ = estimate_gn_block_diag_imm_fast(
     obs_list, model, sm, u_map=map_result["u_map"], spatial_priors=spatial_priors,
     add_prior_diag=False, add_bijection_diag=True)

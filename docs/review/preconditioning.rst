@@ -314,8 +314,9 @@ It is enabled per parameter with ``whiten_gmrf={name: λ}``. Two points
 determine how well it works:
 
 * **The strength must match the prior.** The whitening :math:`\lambda` should
-  equal the ``GMRFPrior`` strength of that parameter; that is what makes the
-  decorrelation exact. The prior is still evaluated on the un-whitened map, so
+  equal the ``GMRFPrior`` strength of that parameter (the same dimensionless
+  value; both are converted to :math:`\lambda/s^2` with the same prior scale
+  :math:`s`); that is what makes the decorrelation exact. The prior is still evaluated on the un-whitened map, so
   a mismatch (or any choice of :math:`v_0`) affects only the efficiency, never
   the posterior.
 * **Whitening acts on the unconstrained coordinate.** The whitened slice

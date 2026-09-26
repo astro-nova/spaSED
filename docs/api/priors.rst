@@ -27,12 +27,37 @@ keyword argument (for fixed parameter values and prior bounds).
 .. py:class:: GMRFPrior(smoothing)
 
    First-order Gaussian Markov random field on the 4-connected grid,
-   :math:`\ln p = -\tfrac{\lambda}{2}\sum_{i\sim j}(x_i - x_j)^2` for each listed
-   parameter (component by component for multi-valued parameters).
+   :math:`\ln p = -\tfrac{\lambda}{2}\sum_{i\sim j}\big((x_i - x_j)/s\big)^2`
+   for each listed parameter (component by component for multi-valued
+   parameters), where :math:`s` is the parameter's prior scale
+   (:py:func:`gmrf_prior_scale`). :math:`\lambda` is dimensionless and means
+   the same smoothness relative to the prior for every parameter. Sets
+   ``requires_config``; every pixel must share the same prior.
 
-   :param dict smoothing: ``{name: lambda}``; :math:`\lambda = 1/\sigma^2` for
-      a neighbour step :math:`\sigma` in the parameter's units. Unlisted
-      parameters are not smoothed.
+   :param dict smoothing: ``{name: lambda}``; :math:`\lambda = (s/\sigma)^2`
+      for a neighbour step :math:`\sigma` in the parameter's units
+      (:py:func:`lambda_from_pixel_sigma`). Unlisted parameters are not
+      smoothed.
+
+   .. py:method:: precision(name, config_dict, n_per_pixel=1)
+
+      :math:`\lambda/s^2` per component, shape ``(n_per_pixel,)``: the
+      precision on neighbour differences in the parameter's own units, as
+      used by the whitening and the mass-matrix estimators.
+
+   .. py:method:: log_prior(theta, theta_index, spatial_param_names, spatial_n_per_pixel, n_y, n_x, config_dict=None)
+
+      The log-density. ``config_dict`` is required (it holds the priors that
+      set :math:`s`); :py:class:`SpatialPriorSet` passes it.
+
+.. py:function:: gmrf_prior_scale(prior, n_per_pixel=1)
+
+   The GMRF scale :math:`s = (F^{-1}(0.841) - F^{-1}(0.159))/2`, the
+   half-width of the prior's central 68% interval: :math:`\sigma` for a
+   ``Normal``, :math:`0.34\,(\mathrm{maxi} - \mathrm{mini})` for a
+   ``TopHat``, finite for a ``StudentT``. Returns shape ``(n_per_pixel,)``;
+   accepts the configured prior or the per-pixel prior of the scene model,
+   and raises if the prior differs between pixels.
 
 .. py:class:: RadialAGNPrior(r_scale=2.0, param_names=None, center=None, off_values=None)
 
@@ -74,10 +99,13 @@ keyword argument (for fixed parameter values and prior bounds).
       The sum of the priors' log-densities. ``config_dict`` is forwarded to
       priors with ``requires_config``.
 
-.. py:function:: lambda_from_pixel_sigma(sigma)
+.. py:function:: lambda_from_pixel_sigma(sigma, prior=None)
 
-   :math:`\lambda = 1/\sigma^2`, the GMRF strength for a neighbour step
-   ``sigma``.
+   :math:`\lambda = (s/\sigma)^2`, the GMRF strength whose penalty terms
+   have width ``sigma``. Without ``prior``, ``sigma`` is in units of the
+   prior scale (:math:`s = 1`); with it, in the parameter's own units. The
+   typical interior neighbour step under the prior alone is about
+   :math:`\sigma/\sqrt{2}`.
 
 .. py:function:: gmrf_dct_eigenvalues(n_y, n_x)
 
@@ -88,7 +116,10 @@ keyword argument (for fixed parameter values and prior bounds).
 
    Map whitened :math:`z \sim \mathcal{N}(0, I)` to a field
    :math:`x \sim \mathcal{N}(0, (\lambda L)^{-1})` by DCT, scaling and
-   inverse DCT; the constant mode gets variance ``zero_mode_var``.
+   inverse DCT; the constant mode gets variance ``zero_mode_var``. Here
+   ``lam`` is the precision in the parameter's own units (scalar or one per
+   component), i.e. :py:meth:`GMRFPrior.precision`, not the dimensionless
+   :math:`\lambda`.
 
 .. py:function:: gmrf_whiten_forward(x, lam, n_y, n_x, n_per_pixel=1, mu=None, zero_mode_var=1.0)
 

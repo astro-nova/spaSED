@@ -299,7 +299,7 @@ since the whitening already accounts for it:
 
 .. code-block:: python
 
-   smoothing = {"logmass": 100, "logzsol": 400, "logsfr_ratios": 50}
+   smoothing = {"logmass": 750, "logzsol": 200, "logsfr_ratios": 600}
    spatial_priors = [GMRFPrior(smoothing=smoothing)]
 
    mass_chol, _, _ = estimate_gn_block_diag_imm_fast(

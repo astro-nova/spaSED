@@ -7,6 +7,7 @@ Provides gradient-based posterior sampling using the No-U-Turn Sampler
 
 import time
 import inspect
+import warnings
 import numpy as np
 from scipy.optimize import minimize
 
@@ -458,6 +459,7 @@ def assess_inverse_mass_matrix(observations, model, sps,
                                spatial_priors=None,
                                whiten_gmrf=None,
                                mass_chol=None,
+                               shared_coupling=None,
                                n_power_iter=24,
                                n_diag_samples=64,
                                rng_seed=0,
@@ -499,7 +501,7 @@ def assess_inverse_mass_matrix(observations, model, sps,
 
     Parameters
     ----------
-    observations, model, sps, spatial_priors, whiten_gmrf, mass_chol :
+    observations, model, sps, spatial_priors, whiten_gmrf, mass_chol, shared_coupling :
         Must match what you pass to :func:`run_jax_nuts` (the IMM lives in
         those coordinates). ``mass_chol`` defaults to None to match a
         diagonal-only setup.
@@ -532,6 +534,7 @@ def assess_inverse_mass_matrix(observations, model, sps,
         log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
             observations, sps, spatial_priors=spatial_priors,
             whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
+            shared_coupling=shared_coupling,
         )
 
         if u_map is None:
@@ -1208,6 +1211,238 @@ def estimate_gn_block_diag_imm(observations, model, sps,
     return chol.astype(np.float32), inv_blocks.astype(np.float32), info
 
 
+def _obs_weight_image(obs, dtype):
+    """Noise weights ``mask / sigma^2`` of one observation (0 where masked)."""
+    mask = jnp.asarray(obs.mask, dtype=bool)
+    unc = jnp.asarray(obs.uncertainty, dtype=dtype)
+    return jnp.where(mask, 1.0 / jnp.where(mask, unc, 1.0) ** 2, 0.0)
+
+
+def _psd_clip(X):
+    """Symmetrize and clip negative eigenvalues; return (X_psd, clipped_sum)."""
+    ev, Q = np.linalg.eigh(0.5 * (X + X.T))
+    clipped = float(-ev[ev < 0].sum())
+    return (Q * np.maximum(ev, 0.0)) @ Q.T, clipped
+
+
+def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
+                              log_prior_u, G_pix, w_diag,
+                              pixel_block_indices, layout, weights, rcond,
+                              verbose):
+    """Shared-spatial coupling ``K`` and combined-direction curvature ``S``.
+
+    Backs ``estimate_gn_block_diag_imm_fast(..., shared_coupling=True)``;
+    see its docstring for the construction. All small linear algebra runs in
+    float64 on the host; only the derivative passes and the imaging operator
+    run on the device at the estimation dtype.
+    """
+    from ..models.jax_scene_model import (_compute_filter_fluxes,
+                                          _project_image, _free_shared_indices)
+
+    shared_idx, shared_layout = _free_shared_indices(
+        model._shared_param_names, model.theta_index)
+    n_s = int(shared_idx.size)
+    if n_s == 0:
+        raise ValueError("shared_coupling=True but the model has no free "
+                         "shared parameters")
+    n_pix, n_block = pixel_block_indices.shape
+    n_y, n_x = model.pixel_grid.n_y, model.pixel_grid.n_x
+    obs_data_list = model._obs_data_cache
+    dtype = u_map.dtype
+    ndim = u_map.shape[0]
+    labels = [f"{name}[{c}]" if model.config_dict[name].get("N", 1) > 1
+              else name for name, c in shared_layout]
+
+    # --- h = d phot / d u_s: n_shared sequential forward-mode passes ---
+    def photometry(u):
+        return _compute_filter_fluxes(
+            constrain_fn(u), sps, model._shared_param_names,
+            model._spatial_param_names, model.theta_index, model.config_dict,
+            model._combined_filter_matrix, n_pix=n_pix)
+
+    if verbose:
+        print(f"  Shared coupling: {n_s} shared params, {weights} weights")
+        print(f"    h via {n_s} forward-mode passes...")
+    t0 = time.time()
+    basis = jnp.zeros((n_s, ndim), dtype=dtype).at[
+        jnp.arange(n_s), jnp.asarray(shared_idx)].set(1.0)
+    h = jax.lax.map(lambda t: jax.jvp(photometry, (u_map,), (t,))[1], basis)
+    h = np.asarray(h, dtype=np.float64).transpose(1, 2, 0)  # (n_pix, n_f, n_s)
+    if verbose:
+        print(f"    done in {time.time() - t0:.1f}s")
+
+    # --- Band weights Omega for the per-pixel compensation fit ---
+    # "coherent": each pixel's share of the curvature of a *uniform* shift,
+    # R^T (W * R 1). Matches the scale the data put on smooth, collective
+    # changes (which the per-pixel diagonal response underestimates by
+    # roughly the PSF's effective area in model pixels).
+    if weights == "coherent":
+        cols = []
+        for obs, obs_data in zip(observations, obs_data_list):
+            W_img = _obs_weight_image(obs, dtype)
+            r1, vjp_fn = jax.vjp(lambda e, d=obs_data: _project_image(e, d),
+                                 jnp.ones((n_y, n_x), dtype=dtype))
+            cols.append(vjp_fn(W_img * r1)[0].reshape(-1))
+        omega = np.maximum(
+            np.asarray(jnp.stack(cols, axis=1), dtype=np.float64), 0.0)
+    else:
+        omega = np.asarray(w_diag, dtype=np.float64)
+
+    # --- K_i: damped weighted least squares, G_i K_i ~= h_i per pixel ---
+    G = np.asarray(G_pix, dtype=np.float64)  # (n_pix, n_f, n_block)
+    M = np.einsum("pfj,pf,pfk->pjk", G, omega, G)
+    B = np.einsum("pfj,pf,pfs->pjs", G, omega, h)
+    # Damping: the pixel-local prior curvature (parameter prior, clipped at
+    # zero where the prior is not log-concave, plus the bijection's convex
+    # -log|J|). The GMRF is deliberately excluded: a uniform shift is in its
+    # null space and smooth shifts are nearly so, so its per-pixel diagonal
+    # would over-damp exactly the collective moves K describes. A relative
+    # floor (rcond * mean data diagonal) guards data-free pixels.
+    prior_blocks = _gn_parameter_prior_blocks(model, constrain_fn, u_map,
+                                              pixel_block_indices)
+    _, bij_add = _gn_prior_diag_contributions(
+        model, u_map, None, model.theta_index, n_y, n_x,
+        pixel_block_indices, layout)
+    damp = (np.maximum(np.einsum("pbb->pb", prior_blocks), 0.0)
+            + np.asarray(bij_add, dtype=np.float64))
+    diag_scale = np.einsum("pbb->p", M) / n_block
+    floor = rcond * np.maximum(diag_scale, 1e-12 * float(diag_scale.max())) \
+        + np.finfo(np.float64).tiny
+    M_reg = M.copy()
+    diag_idx = np.arange(n_block)
+    M_reg[:, diag_idx, diag_idx] += damp + floor[:, None]
+    K = np.linalg.solve(M_reg, B)  # (n_pix, n_block, n_shared)
+
+    # How often did regularization materially change K? Compare with the
+    # data-only minimum-norm solution (eigenvalue cutoff rcond * max).
+    ev, Q = np.linalg.eigh(M)
+    keep = ev > rcond * np.maximum(ev[:, -1:], 0.0)
+    inv_ev = np.where(keep, 1.0 / np.where(keep, ev, 1.0), 0.0)
+    K_data = Q @ (inv_ev[:, :, None] * (np.swapaxes(Q, 1, 2) @ B))
+    dev = np.linalg.norm((K - K_data).reshape(n_pix, -1), axis=1)
+    ref = np.linalg.norm(K_data.reshape(n_pix, -1), axis=1)
+    signal = ref > 0
+    frac_regularized = (float(np.mean(dev[signal] > 0.1 * ref[signal]))
+                        if signal.any() else 0.0)
+    frac_rank_deficient = float(np.mean(~keep.all(axis=1)))
+
+    # --- Rayleigh-Ritz curvature along v_k = e_{s_k} - K e_k ---
+    # Photometry is per-pixel, so d phot / d v_k = h - G K exactly (formed in
+    # float64 here); the imaging operator is linear, so the prediction
+    # derivative along v_k is R(r). S_data = J_K^T W J_K is a Gram matrix:
+    # PSD by construction, no subtraction of large curvatures.
+    r = h - np.einsum("pfb,pbs->pfs", G, K)
+    h_norm = np.linalg.norm(h.reshape(-1, n_s), axis=0)
+    r_norm = np.linalg.norm(r.reshape(-1, n_s), axis=0)
+    residual_fraction = r_norm / np.where(h_norm > 0, h_norm, 1.0)
+
+    def weighted_images(x):
+        """(n_pix, n_f, n_s) photometry tangents -> (n_s, n_data) sqrt(W) R x."""
+        rows = []
+        for f, (obs, obs_data) in enumerate(zip(observations, obs_data_list)):
+            sqrt_w = jnp.sqrt(_obs_weight_image(obs, dtype))
+            imgs = jnp.asarray(x[:, f, :].T.reshape(n_s, n_y, n_x),
+                               dtype=dtype)
+            proj = jax.vmap(
+                lambda e, d=obs_data: _project_image(e, d))(imgs)
+            rows.append(np.asarray(proj * sqrt_w,
+                                   dtype=np.float64).reshape(n_s, -1))
+        return np.concatenate(rows, axis=1)
+
+    J_r = weighted_images(r)
+    S_data = J_r @ J_r.T
+    J_h = weighted_images(h)
+    A_data = J_h @ J_h.T  # conditional (all pixels fixed), for diagnostics
+
+    # --- Prior curvature along the same directions (exact HVPs) ---
+    V = np.zeros((n_s, ndim), dtype=np.float64)
+    V[np.arange(n_s), shared_idx] = 1.0
+    V[:, pixel_block_indices.reshape(-1)] = -K.transpose(2, 0, 1).reshape(
+        n_s, -1)
+    grad_neg_prior = jax.grad(lambda u: -log_prior_u(u))
+
+    def hvp(v):
+        return jax.jvp(grad_neg_prior, (u_map,), (v,))[1]
+
+    HV = np.asarray(jax.lax.map(hvp, jnp.asarray(V, dtype=dtype)),
+                    dtype=np.float64)
+    # A PSD approximation is needed where the prior is not log-concave:
+    # clip negative eigenvalues of the small projected matrix (inspectable
+    # via prior_clipped_eigenvalue_sum). S_K >= S_true then holds for the
+    # Gauss-Newton + clipped-prior curvature model, not the exact Hessian.
+    S_prior, prior_clipped = _psd_clip(V @ HV.T)
+    HE = np.asarray(jax.lax.map(hvp, basis), dtype=np.float64)
+    A_prior, _ = _psd_clip(HE[:, shared_idx])
+
+    S = S_data + S_prior
+    A_cond = A_data + A_prior
+    ev_S = np.linalg.eigvalsh(0.5 * (S + S.T))
+    jitter = rcond * max(float(ev_S[-1]), np.finfo(np.float64).tiny)
+    eye = np.eye(n_s)
+    L_S = None
+    for _ in range(8):
+        try:
+            L_S = np.linalg.cholesky(0.5 * (S + S.T) + jitter * eye)
+            break
+        except np.linalg.LinAlgError:
+            jitter *= 10.0
+    if L_S is None:
+        raise np.linalg.LinAlgError("shared-coupling curvature S is not "
+                                    "positive definite even with jitter")
+    step_gain = np.sqrt(np.diag(A_cond)
+                        / np.maximum(np.diag(S), np.finfo(np.float64).tiny))
+    cond_S = float(ev_S[-1] / ev_S[0]) if ev_S[0] > 0 else np.inf
+
+    if verbose:
+        print(f"    K regularized materially (>10%) in "
+              f"{100 * frac_regularized:.1f}% of pixels; data block "
+              f"rank-deficient in {100 * frac_rank_deficient:.1f}%")
+        print(f"    residual |h - G K| / |h|: min="
+              f"{residual_fraction.min():.2e}, median="
+              f"{np.median(residual_fraction):.2e}")
+        if prior_clipped > 0:
+            print(f"    projected prior: clipped negative eigenvalues "
+                  f"(sum {prior_clipped:.3e})")
+        print(f"    S eigenvalues: [{ev_S[0]:.3e}, {ev_S[-1]:.3e}] "
+              f"(cond {cond_S:.3e}, jitter {jitter:.1e})")
+        print("    step gain sqrt(A_cond / S) per shared param:")
+        for lab, g in zip(labels, step_gain):
+            print(f"      {lab:>24s}: {g:8.2f}")
+    if np.issubdtype(dtype, np.floating) and np.finfo(dtype).bits < 64 and \
+            residual_fraction.min() < 1e-4:
+        warnings.warn(
+            "shared_coupling: the compensated photometry derivative cancels "
+            f"to {residual_fraction.min():.1e} of its size for some shared "
+            "parameter; float32 derivatives may then limit S. Compare with "
+            "estimation_dtype='float64' before trusting the weakest "
+            "eigenvalues.", stacklevel=3)
+    if not np.isfinite(cond_S) or cond_S > 1e8:
+        warnings.warn(
+            f"shared_coupling: S is nearly singular (cond {cond_S:.1e}); its "
+            "weakest direction gets a very large sampling scale. Check the "
+            "prior of the shared params with the largest step gain.",
+            stacklevel=3)
+
+    return {
+        "K": K,
+        "L_S": L_S,
+        "shared_indices": shared_idx,
+        "shared_param_layout": shared_layout,
+        "block_param_layout": list(layout),
+        "weights": weights,
+        "S": S,
+        "S_data": S_data,
+        "S_prior": S_prior,
+        "A_conditional": A_cond,
+        "step_gain": step_gain,
+        "residual_fraction": residual_fraction,
+        "k_regularized_fraction": frac_regularized,
+        "k_rank_deficient_fraction": frac_rank_deficient,
+        "prior_clipped_eigenvalue_sum": prior_clipped,
+        "S_jitter": jitter,
+    }
+
+
 def _cholesky_blocks(H_blocks, jitter_factor, verbose):
     """Symmetrize + Cholesky each per-pixel block, with jitter fallback.
 
@@ -1250,6 +1485,9 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
                                     add_bijection_diag=None,
                                     w_chunk=512,
                                     estimation_dtype="float32",
+                                    shared_coupling=False,
+                                    coupling_weights="coherent",
+                                    coupling_rcond=1e-6,
                                     verbose=True):
     """Fast EXACT Gauss-Newton per-pixel block IMM via factorization.
 
@@ -1294,14 +1532,66 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
         Number of spatial-response probes (model pixels) evaluated per vmapped
         chunk when precomputing ``w``. Lower if the one-time ``w`` pass OOMs.
         Default 512.
+    shared_coupling : bool, optional
+        **Experimental.** Also estimate the shared-spatial coupling for
+        ``run_jax_nuts(..., shared_coupling=info["shared_coupling"])``
+        (see ``JaxSceneModel.build_log_posterior_fn``). Default False.
+
+        The per-pixel blocks miss the collective degeneracy between shared
+        parameters (population, SFH) and every pixel's parameters (e.g. a
+        global mass-to-light shift). For each pixel, ``K_i`` is the
+        parameter change that compensates a unit change of the shared
+        parameters **at the photometry level**, by damped weighted least
+        squares ``G_i K_i ~= h_i`` with ``h_i = d phot_i / d u_s``. Because
+        the imaging operator is linear, exact cancellation before the PSF is
+        exact cancellation in every image. The curvature along the combined
+        directions ``v_k = e_{s_k} - K e_k`` is then evaluated directly
+        (Rayleigh-Ritz): the Gauss-Newton data term from the residual
+        photometry ``h - G K`` projected through PSF + rebin (a Gram matrix,
+        so PSD), plus exact prior Hessian-vector products along ``v_k``
+        (PSD-clipped if the prior is not log-concave). It never forms
+        ``A - B^T D^{-1} B`` with block-diagonal ``D``, which is not a Schur
+        complement of the true Hessian (the PSF and GMRF couple pixels) and
+        can be badly indefinite.
+
+        Within that Gauss-Newton + clipped-prior curvature model the result
+        satisfies ``S >= S_true`` for any ``K``: the shared directions are
+        never assigned a larger scale than that model's marginal. This does
+        not bound the conditioning of the whole transformed problem —
+        residual shared-spatial correlation remains and the geometry changes
+        away from ``u_map`` — so compare ESS/s against the uncoupled run.
+
+        Costs ``n_shared`` forward-mode passes of the photometry and
+        ``n_shared`` prior HVPs; ``K`` is ``(n_pix, n_block, n_shared)``.
+        Only this fast estimator supports it.
+    coupling_weights : {"coherent", "diagonal"}, optional
+        Band weights of the per-pixel compensation fit. ``"coherent"``
+        (default) uses each pixel's share of the curvature of a uniform
+        shift, ``R^T (W * R 1)``, which matches the data-vs-prior balance of
+        smooth collective moves. ``"diagonal"`` uses the per-pixel response
+        ``w`` of the blocks, which underestimates that curvature by roughly
+        the PSF's effective area in model pixels (so over-damps ``K``).
+    coupling_rcond : float, optional
+        Relative regularization floor for the per-pixel ``K`` solve and the
+        Cholesky of ``S``. Default 1e-6.
 
     Returns
     -------
     mass_chol, inverse_mass_blocks, info :
-        Same structure as :func:`estimate_gn_block_diag_imm`.
+        Same structure as :func:`estimate_gn_block_diag_imm`. With
+        ``shared_coupling=True``, ``info["shared_coupling"]`` holds ``K``,
+        ``L_S``, the index layouts and diagnostics: ``S`` (= ``S_data +
+        S_prior``), ``A_conditional`` (curvature with all pixels fixed),
+        ``step_gain`` (``sqrt(A_cond / S)`` per shared param: how much the
+        coupling lengthens a unit step), ``residual_fraction``
+        (``|h - G K| / |h|``), ``k_regularized_fraction``,
+        ``k_rank_deficient_fraction`` and ``prior_clipped_eigenvalue_sum``.
     """
     from ..models.jax_scene_model import _compute_filter_fluxes, _project_image
 
+    if coupling_weights not in ("coherent", "diagonal"):
+        raise ValueError("coupling_weights must be 'coherent' or 'diagonal', "
+                         f"got {coupling_weights!r}")
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
@@ -1310,7 +1600,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
     with use_float_dtype(est_dtype):
         # Bare-bijection coordinates (no whiten / mass_chol), matching the slow
         # estimator: the GN block lives in this unconstrained u-space.
-        _, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
+        bare_log_posterior, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
             observations, sps, spatial_priors=spatial_priors)
 
         spatial_names = model._spatial_param_names
@@ -1370,10 +1660,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
         w_cols = []
         for f, obs in enumerate(observations):
             obs_data = obs_data_list[f]
-            mask_f = jnp.asarray(obs.mask, dtype=bool)
-            unc_f = jnp.asarray(obs.uncertainty, dtype=dtype)
-            W_img = jnp.where(mask_f,
-                              1.0 / jnp.where(mask_f, unc_f, 1.0) ** 2, 0.0)
+            W_img = _obs_weight_image(obs, dtype)
 
             def one_probe(p):
                 row, col = p // n_x, p % n_x
@@ -1429,7 +1716,60 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
         "n_jittered": n_jittered,
         "w_spatial_response": np.asarray(w),
     }
+    if shared_coupling:
+        with use_float_dtype(est_dtype):
+            info["shared_coupling"] = _estimate_shared_coupling(
+                observations, model, sps, u_map, constrain_fn,
+                bare_log_posterior.log_prior_u, G_pix, w,
+                pixel_block_indices, layout, coupling_weights,
+                coupling_rcond, verbose)
     return chol.astype(np.float32), inv_blocks.astype(np.float32), info
+
+
+def _resolve_resume_transforms(warmup_result, whiten_gmrf, mass_chol,
+                               shared_coupling):
+    """Reuse / validate the sampling-space transform stored with a warmup.
+
+    A warmup state is only meaningful in the coordinates it was adapted in.
+    Arguments left as None are taken from the warmup; supplied ones must match
+    it exactly. Warmups from before the transform was recorded (no
+    ``"mass_chol"`` key) are passed through unchecked, as before.
+    """
+    if "mass_chol" not in warmup_result:
+        return whiten_gmrf, mass_chol, shared_coupling
+
+    def mismatch(name):
+        raise ValueError(
+            f"run_jax_nuts: {name} differs from the one used in warmup; "
+            "resume must use the identical sampling transform (pass None to "
+            "reuse the stored one)")
+
+    stored_w = dict(warmup_result.get("whiten_gmrf") or {})
+    if whiten_gmrf:
+        if dict(whiten_gmrf) != stored_w:
+            mismatch("whiten_gmrf")
+    whiten_gmrf = stored_w or None
+
+    stored_m = warmup_result.get("mass_chol")
+    if mass_chol is not None:
+        if stored_m is None or not np.array_equal(
+                np.asarray(mass_chol, dtype=np.float32),
+                np.asarray(stored_m, dtype=np.float32)):
+            mismatch("mass_chol")
+    mass_chol = stored_m
+
+    stored_c = warmup_result.get("shared_coupling")
+    if shared_coupling is not None:
+        same = stored_c is not None and all(
+            np.array_equal(np.asarray(shared_coupling[k]),
+                           np.asarray(stored_c[k]))
+            for k in ("K", "L_S", "shared_indices"))
+        same = same and ([tuple(x) for x in shared_coupling["block_param_layout"]]
+                         == [tuple(x) for x in stored_c["block_param_layout"]])
+        if not same:
+            mismatch("shared_coupling")
+    shared_coupling = stored_c
+    return whiten_gmrf, mass_chol, shared_coupling
 
 
 def run_jax_nuts(observations, model, sps,
@@ -1443,6 +1783,7 @@ def run_jax_nuts(observations, model, sps,
                  initial_inverse_mass_matrix=None,
                  whiten_gmrf=None,
                  mass_chol=None,
+                 shared_coupling=None,
                  adapt_imm_with_mass_chol=False,
                  center_at_init=True,
                  rng_seed=0,
@@ -1500,6 +1841,15 @@ def run_jax_nuts(observations, model, sps,
         precompute via :py:func:`estimate_diag_inverse_mass_matrix` from a
         MAP estimate, then pass here to skip the slow mass-matrix learning
         phase of warmup.
+
+    shared_coupling : dict, optional
+        **Experimental.** ``info["shared_coupling"]`` from
+        :func:`estimate_gn_block_diag_imm_fast` with
+        ``shared_coupling=True`` (requires ``mass_chol``; not combinable with
+        ``whiten_gmrf``). Extends the block transform to the shared
+        parameters and their coupling to every pixel. Compare ESS/s against
+        a run without it; it improves the curvature model's shared
+        directions but guarantees nothing about the full geometry.
 
     adapt_imm_with_mass_chol : bool, optional
         Only relevant when ``mass_chol`` is supplied. By default (False), a
@@ -1568,6 +1918,8 @@ def run_jax_nuts(observations, model, sps,
     # coordinates); otherwise center on the model's current theta.
     if warmup_result is not None:
         u_ref = warmup_result.get("u_ref", None)
+        whiten_gmrf, mass_chol, shared_coupling = _resolve_resume_transforms(
+            warmup_result, whiten_gmrf, mass_chol, shared_coupling)
     elif center_at_init:
         u_ref = "init"
     else:
@@ -1577,7 +1929,8 @@ def run_jax_nuts(observations, model, sps,
     # per-pixel block-IMM reparameterization, and centering) and bijections.
     log_posterior_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
         observations, sps, spatial_priors=spatial_priors,
-        whiten_gmrf=whiten_gmrf, mass_chol=mass_chol, u_ref=u_ref)
+        whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
+        shared_coupling=shared_coupling, u_ref=u_ref)
     u_ref = getattr(log_posterior_fn, "u_ref", None)
     lnp_offset = float(getattr(log_posterior_fn, "lnp_offset", 0.0))
     has_reparam = bool(whiten_gmrf) or (mass_chol is not None) or (u_ref is not None)
@@ -1589,6 +1942,10 @@ def run_jax_nuts(observations, model, sps,
             bits.append(f"per-pixel block-IMM transform "
                         f"({mass_chol.shape[0]} blocks of "
                         f"{mass_chol.shape[1]}x{mass_chol.shape[2]})")
+        if shared_coupling is not None:
+            bits.append(f"shared-spatial coupling "
+                        f"({len(shared_coupling['shared_indices'])} shared "
+                        f"params, experimental)")
         if u_ref is not None:
             bits.append(f"centered at reference (lnp offset "
                         f"{lnp_offset:+.4e})")
@@ -1767,6 +2124,12 @@ def run_jax_nuts(observations, model, sps,
             "constrain_fn": constrain_fn,
             "u_ref": u_ref,
             "lnp_offset": lnp_offset,
+            # The warmup state lives in these sampling coordinates; resuming
+            # re-uses (or validates against) exactly this transform.
+            "whiten_gmrf": dict(whiten_gmrf or {}),
+            "mass_chol": (None if mass_chol is None
+                          else np.asarray(mass_chol)),
+            "shared_coupling": shared_coupling,
         }
         return result, warmup_duration
 

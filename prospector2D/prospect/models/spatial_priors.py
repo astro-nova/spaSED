@@ -107,18 +107,16 @@ def lambda_from_pixel_sigma(sigma, prior=None):
         None (``sigma = 0.1`` -> ``lambda = 100``: steps of ~0.1 prior
         widths), otherwise in the parameter's own units.
     prior : :class:`~prospect.models.priors.Prior`, optional
-        The parameter's prior. For a multi-component prior with different
-        scales per component the result is an array; ``GMRFPrior`` takes one
-        ``lambda`` per parameter, so pass a scalar prior in that case.
+        The parameter's prior, with one scale (a multi-component prior whose
+        components differ raises; pass one component's prior).
 
     Examples
     --------
-    ~0.1 dex steps in ``logmass`` with a ``TopHat(mini=6, maxi=12)`` prior
-    (``s = 2.04`` dex) need ``lambda = (2.04 / 0.1)^2 ~ 420``.
+    ~0.1 dex steps in ``logmass`` with a ``TopHat(mini=4, maxi=12)`` prior
+    (``s = 2.73`` dex) need ``lambda = (2.73 / 0.1)^2 ~ 750``.
     """
-    s = 1.0 if prior is None else gmrf_prior_scale(prior)
-    lam = np.atleast_1d((s / float(sigma)) ** 2)
-    return float(lam[0]) if np.all(lam == lam[0]) else lam
+    s = 1.0 if prior is None else float(gmrf_prior_scale(prior)[0])
+    return (s / float(sigma)) ** 2
 
 
 def gmrf_dct_eigenvalues(n_y, n_x):

@@ -610,6 +610,30 @@ def _build_pixel_block_indices(spatial_names, spatial_npp, theta_index, n_pix):
     return indices, layout
 
 
+def _free_shared_indices(shared_names, theta_index):
+    """Flat ``theta`` indices of the free shared parameters.
+
+    Single source of truth for the shared axis of the ``shared_coupling``
+    transform, shared with its estimator in ``fitting.jax_sampling``.
+
+    Returns
+    -------
+    indices : ndarray of shape ``(n_shared,)`` and dtype int32
+        Declaration order; multi-component params contribute their components
+        in order. Fixed shared params (no ``theta_index`` entry) are omitted.
+    layout : list of (name, component_index) of length n_shared
+    """
+    indices, layout = [], []
+    for name in shared_names:
+        if name not in theta_index:
+            continue
+        inds = theta_index[name]
+        for c, i in enumerate(range(inds.start, inds.stop)):
+            indices.append(i)
+            layout.append((name, c))
+    return np.asarray(indices, dtype=np.int32), layout
+
+
 def _aperture_weights(shape, scale, grid_center, position, radius,
                       oversample, label):
     """Circular-aperture pixel weights, warning if the grid truncates it."""
@@ -965,6 +989,7 @@ class JaxSceneModel(ProspectorParams):
                                barrier_k=None,
                                whiten_gmrf=None,
                                mass_chol=None,
+                               shared_coupling=None,
                                u_ref=None,
                                include_transform_jacobian=True):
         """Build a pure JAX log-posterior function for HMC sampling.
@@ -1000,6 +1025,22 @@ class JaxSceneModel(ProspectorParams):
           ``n_per_pixel == 1`` spatial param) or the **full** per-pixel block
           (``sum(n_per_pixel)`` rows, including multi-component params such as
           ``logsfr_ratios``), as produced by ``estimate_gn_block_diag_imm``.
+
+        - ``shared_coupling`` (experimental; requires ``mass_chol``) extends
+          the block transform to the free shared parameters and their
+          coupling to every pixel:
+
+              ``u_s = L_S^{-T} w_s``,  ``u_i = L_i^{-T} w_i - K_i u_s``.
+
+          ``K_i`` is the change in pixel ``i``'s parameters that compensates
+          a unit change of the shared parameters at the photometry level, so
+          moving ``w_s`` moves along the shared-population/pixel degeneracy
+          (e.g. a global mass-to-light shift) instead of across it. ``L_S`` is
+          the Cholesky factor of the curvature along those combined
+          directions. The transform is linear with a constant Jacobian (the
+          posterior is unchanged). Build it with
+          ``estimate_gn_block_diag_imm_fast(..., shared_coupling=True)``.
+          Not combinable with ``whiten_gmrf``.
 
         - ``u_ref`` recenters everything on a reference point (typically the
           MAP). This is a pure numerical-precision device — the posterior is
@@ -1038,7 +1079,14 @@ class JaxSceneModel(ProspectorParams):
             blocks. If supplied, the spatial axes of the sampling
             variable are interpreted in ``w`` coordinates and converted via
             ``u = L^{-T} w`` before the bijection.
-        u_ref : ndarray of shape ``(ndim,)`` or ``"init"``, optional
+        shared_coupling : dict, optional
+            ``info["shared_coupling"]`` from
+            ``estimate_gn_block_diag_imm_fast(..., shared_coupling=True)``;
+            needs keys ``K`` ``(n_pix, n_block, n_shared)``, ``L_S``
+            ``(n_shared, n_shared)`` lower-triangular, ``shared_indices`` and
+            ``block_param_layout`` (validated against this model and
+            ``mass_chol``).
+        u_ref :ndarray of shape ``(ndim,)`` or ``"init"``, optional
             Reference point in **bare-bijection** unconstrained space (e.g.
             ``opt_result["u_map"]`` from :func:`run_jax_optimize`). The
             string ``"init"`` uses the model's current ``theta``. Enables
@@ -1254,6 +1302,7 @@ class JaxSceneModel(ProspectorParams):
             if n_block_received == n_block_full:
                 pixel_block_indices = indices_full
                 n_block = n_block_full
+                block_layout = list(layout_full)
             elif n_block_received == n_block_single:
                 if n_block_single == 0:
                     raise ValueError(
@@ -1261,6 +1310,7 @@ class JaxSceneModel(ProspectorParams):
                         "params exist; nothing to transform")
                 pixel_block_indices = indices_full[:, single_cols]
                 n_block = n_block_single
+                block_layout = [layout_full[k] for k in single_cols]
             else:
                 raise ValueError(
                     f"mass_chol shape {tuple(mass_chol.shape)}: second axis "
@@ -1277,6 +1327,49 @@ class JaxSceneModel(ProspectorParams):
         else:
             pixel_block_indices_j = None
             n_block = 0
+
+        # ---- Shared-spatial coupling (extends the block transform) ----
+        coupled = shared_coupling is not None
+        if coupled:
+            if mass_chol is None:
+                raise ValueError("shared_coupling requires mass_chol (the "
+                                 "per-pixel factors it extends)")
+            if whiten_items:
+                raise ValueError("shared_coupling cannot be combined with "
+                                 "whiten_gmrf (composition not implemented)")
+            sc_indices, _ = _free_shared_indices(shared_names, theta_index)
+            given = np.asarray(shared_coupling["shared_indices"])
+            if given.shape != sc_indices.shape or not np.array_equal(
+                    given, sc_indices):
+                raise ValueError(
+                    "shared_coupling: shared_indices do not match this "
+                    "model's free shared parameters (estimated for a "
+                    "different configuration?)")
+            given_layout = [tuple(x) for x in
+                            shared_coupling["block_param_layout"]]
+            if given_layout != [tuple(x) for x in block_layout]:
+                raise ValueError(
+                    "shared_coupling: block_param_layout "
+                    f"{given_layout} does not match the mass_chol block "
+                    f"layout {block_layout}")
+            n_shared = sc_indices.size
+            sc_K = np.asarray(shared_coupling["K"])
+            sc_L = np.asarray(shared_coupling["L_S"])
+            if sc_K.shape != (n_pix, n_block, n_shared):
+                raise ValueError(
+                    f"shared_coupling: K shape {sc_K.shape} does not match "
+                    f"expected ({n_pix}, {n_block}, {n_shared})")
+            if (sc_L.shape != (n_shared, n_shared)
+                    or not np.all(np.isfinite(sc_L))
+                    or not np.all(np.isfinite(sc_K))
+                    or np.any(np.triu(sc_L, 1) != 0)
+                    or np.any(np.diag(sc_L) <= 0)):
+                raise ValueError(
+                    "shared_coupling: L_S must be a finite lower-triangular "
+                    f"({n_shared}, {n_shared}) matrix with positive diagonal")
+            sc_indices_j = jnp.asarray(sc_indices)
+            sc_K_j = jnp.asarray(sc_K, dtype=_float_dtype())
+            sc_L_j = jnp.asarray(sc_L, dtype=_float_dtype())
 
         def apply_whitening(u):
             """Replace whitened-z slices in u with their inverse-whitened values."""
@@ -1298,6 +1391,15 @@ class JaxSceneModel(ProspectorParams):
             u_pix = jax.vmap(
                 lambda L, w: jax.scipy.linalg.solve_triangular(
                     L, w, lower=True, trans="T"))(mass_chol, w_pix)
+            if coupled:
+                # u_s = L_S^{-T} w_s; each pixel then moves by -K_i u_s so a
+                # shared step follows the compensating per-pixel change.
+                u_s = jax.scipy.linalg.solve_triangular(
+                    sc_L_j, u[sc_indices_j], lower=True, trans="T")
+                u_pix = u_pix - jnp.einsum(
+                    "pbs,s->pb", sc_K_j, u_s,
+                    precision=jax.lax.Precision.HIGHEST)
+                u = u.at[sc_indices_j].set(u_s)
             return u.at[pixel_block_indices_j].set(u_pix)
 
         def apply_inverse_mass_transform(u):
@@ -1305,6 +1407,12 @@ class JaxSceneModel(ProspectorParams):
             if mass_chol is None:
                 return u
             u_pix = u[pixel_block_indices_j]
+            if coupled:
+                u_s = u[sc_indices_j]
+                u_pix = u_pix + jnp.einsum(
+                    "pbs,s->pb", sc_K_j, u_s,
+                    precision=jax.lax.Precision.HIGHEST)
+                u = u.at[sc_indices_j].set(sc_L_j.T @ u_s)
             w_pix = jax.vmap(lambda L, x: L.T @ x)(mass_chol, u_pix)
             return u.at[pixel_block_indices_j].set(w_pix)
 
@@ -1437,6 +1545,24 @@ class JaxSceneModel(ProspectorParams):
             if centered else 0.0)
         log_posterior.chi2_ref = chi2_ref
         log_posterior.u_ref = (np.asarray(u_ref_j) if centered else None)
+
+        def log_prior_u(u):
+            """Parameter + spatial log-prior + bijection log-Jacobian.
+
+            Evaluated at a **bare-bijection** ``u`` (no reparameterization,
+            no centering); the log-Jacobian is always included. Lets the
+            curvature estimators differentiate exactly the prior the sampler
+            sees, without the data term.
+            """
+            theta = constrain(u)
+            lnp = parameter_log_prior(theta) + log_det_jacobian(u)
+            if spatial_priors is not None:
+                lnp = lnp + spatial_priors.log_prior(
+                    theta, theta_index, spatial_names, spatial_npp,
+                    n_y, n_x, config_dict=config_dict)
+            return lnp
+
+        log_posterior.log_prior_u = log_prior_u
 
         # Wrap the elementwise bijection so callers convert in/out of the
         # sampling space (whitened-z + per-pixel-w + u_ref offset) rather

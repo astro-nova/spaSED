@@ -15,38 +15,50 @@ Smoothness: the GMRF prior
 
 :py:class:`~prospect.models.spatial_priors.GMRFPrior` penalises differences
 between neighbouring pixels (above, below, left and right) of each parameter
-you list:
+you list, measured in units of the parameter's prior scale :math:`s`:
 
 .. math::
 
-   \ln p(\mathbf{x}) = -\frac{\lambda}{2} \sum_{i \sim j} (x_i - x_j)^2 .
+   \ln p(\mathbf{x}) = -\frac{\lambda}{2} \sum_{i \sim j}
+   \left(\frac{x_i - x_j}{s}\right)^2 .
+
+:math:`s` is the half-width of the prior's central 68% interval
+(:py:func:`~prospect.models.spatial_priors.gmrf_prior_scale`): :math:`\sigma`
+for a ``Normal`` prior, 0.34 times the width of a ``TopHat``. It is read from
+the model, so every pixel of a smoothed parameter must have the same prior.
 
 .. code-block:: python
 
-   spatial_priors = [GMRFPrior(smoothing={"logmass": 100, "logzsol": 400, "logsfr_ratios": 50})]
+   spatial_priors = [GMRFPrior(smoothing={"logmass": 750, "logzsol": 200, "logsfr_ratios": 600})]
 
 Parameters that are not listed are not smoothed. A parameter with several
 values per pixel, such as ``logsfr_ratios``, has each of its components
-smoothed separately with the same :math:`\lambda`.
+smoothed separately with the same :math:`\lambda` (and each component's own
+:math:`s`).
 
 Choosing the smoothing strength
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-:math:`\lambda` is a *precision* on neighbour differences: under the prior
-alone, the step from one pixel to the next is roughly Gaussian with standard
-deviation :math:`1/\sqrt{\lambda}`, in the parameter's own units. So the
-natural way to choose it is to decide how large a step between neighbouring
-pixels is plausible, and invert:
+:math:`\lambda` is a dimensionless *precision* on neighbour differences
+measured in prior widths, so the same value means the same smoothness
+relative to the prior for every parameter. Each penalty term has width
+:math:`s/\sqrt{\lambda}`; under the prior alone, the typical step between
+interior neighbours is a little smaller, :math:`s/\sqrt{2\lambda}`, because
+each pixel is tied to four neighbours. So the natural way to choose it is to
+decide how large a step between neighbouring pixels is plausible, and invert:
 
 .. math::
 
-   \lambda = \frac{1}{\sigma_{\rm step}^2} .
+   \lambda = \left(\frac{s}{\sigma_{\rm step}}\right)^2 .
 
 :py:func:`~prospect.models.spatial_priors.lambda_from_pixel_sigma` does this
-conversion. A value of :math:`\lambda \approx 1` allows neighbouring pixels to
-differ by about 1 dex, which is essentially no smoothing; visibly smooth maps
-of logarithmic parameters need :math:`\lambda` of order 100. Some starting
-points:
+conversion (``lambda_from_pixel_sigma(0.1, prior)`` for a step of 0.1 in the
+parameter's units). :math:`\lambda = 100` allows steps of up to about 0.1
+prior widths, and :math:`\lambda \approx 1` is essentially no smoothing. Some
+starting points, for the priors of the tutorial (``TopHat(4, 12)`` for
+``logmass``, :math:`s` = 2.73 dex; ``TopHat(-1.98, 0.19)`` for ``logzsol``,
+0.74 dex; ``TopHat(-5, 5)`` for ``logsfr_ratios``, 3.41; ``TopHat(0, 4)`` for
+``dust2``, 1.37):
 
 .. list-table::
    :header-rows: 1
@@ -57,22 +69,22 @@ points:
      - Step between neighbours
      - Reasoning
    * - ``logmass``
-     - ~100
+     - ~750
      - 0.1 dex
      - Mass distributions are smooth, but structure such as spiral arms and
        clumps should survive.
    * - ``logzsol``
-     - ~400
+     - ~200
      - 0.05 dex
      - Metallicity gradients are usually gentle, and broadband data constrain
        metallicity only weakly.
    * - ``logsfr_ratios``
-     - ~50
+     - ~600
      - 0.14
      - Star formation histories are spatially coherent, but localised star
        formation is possible.
    * - ``dust2``
-     - 0–10
+     - 0–20
      -
      - Dust is patchy and irregular.
 
@@ -110,7 +122,7 @@ shrinks as :math:`r_{\rm scale}/r`:
 .. code-block:: python
 
    spatial_priors = [
-       GMRFPrior(smoothing={"logmass": 100, "logzsol": 400, "logsfr_ratios": 50}),
+       GMRFPrior(smoothing={"logmass": 750, "logzsol": 200, "logsfr_ratios": 600}),
        RadialAGNPrior(r_scale=2.0, param_names=["fagn", "fagn_bbb"]),
    ]
 

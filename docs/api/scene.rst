@@ -104,7 +104,7 @@ and geometry.
       :param spatial_priors: A :py:class:`~prospect.models.spatial_priors.SpatialPriorSet`.
       :param dict whiten_gmrf: ``{name: lam}``; sample these spatial
          parameters in DCT-whitened coordinates. ``lam`` must match the GMRF
-         prior.
+         prior (the same dimensionless value).
       :param mass_chol: ``(n_pix, k, k)`` Cholesky factors of per-pixel mass
          blocks; applies ``u = L^{-T} w`` per pixel. The block layout (all
          spatial values, or only single-component parameters) is detected

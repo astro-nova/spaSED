@@ -93,7 +93,7 @@ images, which later pages take apart step by step:
    model = JaxSceneModel(shared, spatial, grid)
 
    # 4. Spatial priors
-   spatial_priors = [GMRFPrior(smoothing={"logmass": 100, "logzsol": 400, "logsfr_ratios": 50})]
+   spatial_priors = [GMRFPrior(smoothing={"logmass": 750, "logzsol": 200, "logsfr_ratios": 600})]
 
    # 5. MAP, a per-pixel mass matrix at the MAP, then NUTS
    map_result, _ = run_jax_optimize(obs_list, model, sm, spatial_priors=spatial_priors,
