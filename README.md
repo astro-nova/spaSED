@@ -389,7 +389,7 @@ Each NUTS sample needs many gradient evaluations of the full model, so even smal
 
 - `pixel_sed(theta, observations, sps, pixel)`: the model pixel's own spectrum and synthetic photometry, before the PSF.
 - `aperture_sed(theta, observations, sps, pixel, radius)`: the model and observed photometry in a circular aperture, with the model seen through each band's PSF and pixel grid, so the two are directly comparable.
-- `component_sed(theta, components, pixel, radius=None, ...)`: the spectrum split into physical components (stars by age, attenuated and intrinsic light, dust emission, AGN, nebular emission), recomputed with FSPS through `prospect.sources.fsps_components`; this needs python-fsps.
+- `component_sed(theta, sm, pixel, radius=None, ...)`: the spectrum split into the emitters of the `SpectralModel` `sm` (`SpeculatorContinuum`, `NebularLines`, `AGNDisk`, `DustEmission`, ...), each after dust attenuation; they sum to the total. Stellar age ranges (`age_ranges=`) are recomputed with FSPS through `age_model=ProspectorAlphaComponents()` (`prospect.sources.fsps_components`, needs python-fsps). Passing a `ProspectorAlphaComponents` instead of `sm` gives the older all-FSPS decomposition. `plot_scene_components(..., components=["AGNDisk", ...])` chooses which components are drawn.
 
 With a `SpectralModel`, emission lines appear in these spectra drawn into the model's wavelength bins, so their synthetic photometry agrees with the fit's. The plotting helpers in `prospect.plotting.sed` show these outputs.
 
@@ -401,7 +401,7 @@ From the repository root: `pip install -e "./prospector2D[jax]"`. This installs:
 - `astro-sedpy` for the filter curves (imported as `sedpy`; the package called `sedpy` on PyPI is a different one)
 - `jax` >= 0.4.30 and `blackjax` >= 1.2. For a GPU, install JAX following its accelerator-specific instructions.
 
-The stock emulator networks live in `speculator/trained_models/prospector_alpha/` and are read without TensorFlow; TensorFlow is only needed to train new networks (the `training` extra). The spectral data tables ship with the package in `prospect/spectral/data/`; rebuilding them (for another IMF or isochrone set) needs python-fsps and `$SPS_HOME`, through `scripts/build_spectral_tables.py`. `component_sed` also needs python-fsps.
+The stock emulator networks live in `speculator/trained_models/prospector_alpha/` and are read without TensorFlow; TensorFlow is only needed to train new networks (the `training` extra). The spectral data tables ship with the package in `prospect/spectral/data/`; rebuilding them (for another IMF or isochrone set) needs python-fsps and `$SPS_HOME`, through `scripts/build_spectral_tables.py`. `component_sed` needs python-fsps for age ranges and the FSPS decomposition.
 
 ## Testing
 

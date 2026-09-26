@@ -58,7 +58,7 @@ are related by a fixed per-parameter transform stored as
 
     DEFAULT_PARAM_MAP = [
         ("logzsol",        0,           lambda x: x * ln10),          # log10 -> ln
-        ("logsfr_ratios",  slice(1, 7), None),                         # already ln
+        ("logsfr_ratios",  slice(1, 7), None),                         # log10 SFR ratios; unchanged
         ("dust2",          7,           lambda x: sqrt(x)),            # tau -> sqrt(tau)
         ("dust_index",     8,           None),
         ("dust1_fraction", 9,           None),

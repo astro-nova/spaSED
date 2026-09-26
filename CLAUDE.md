@@ -72,7 +72,7 @@ prospector2D/prospect/
   sources/
     jax_speculator_basis.py # JaxSpeculatorBasis (legacy emulator-only source, JAX)
     galaxy_basis.py         # FSPS-based sources (original 1D)
-    fsps_components.py      # FSPS component spectra for SED plots (component_sed)
+    fsps_components.py      # FSPS age-bin / legacy component spectra for component_sed
   likelihood/
     likelihood.py           # compute_lnlike, compute_chi (thin wrappers on noise model)
     noise_model.py          # NoiseModel, NoiseModelCov, NoiseModelKDE

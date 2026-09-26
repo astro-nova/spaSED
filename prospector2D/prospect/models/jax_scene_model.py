@@ -16,7 +16,7 @@ from .image_geometry import (overlap_matrix_1d as _physical_overlap_matrix_1d,
                              circular_aperture_weights, pixel_center,
                              covering_size, resample_flux, resample_psf)
 from ..utils.jax_dtype import float_dtype as _float_dtype
-from ..spectral.base import SpectralModel
+from ..spectral.base import SpectralModel, OPTIONAL
 from ..spectral.speculator import LN_MAGGIES_10PC_OFFSET
 from ..spectral.dust_emission import _nu_weights
 from ..sources.constants import to_cgs_at_10pc
@@ -623,6 +623,23 @@ def _aperture_weights(shape, scale, grid_center, position, radius,
     if not np.any(w):
         raise ValueError(f"Aperture covers no {label} pixels")
     return w
+
+
+def _sedpy_phot(wave, spectra, filters):
+    """``(n_rows, n_filters)`` maggies of observed-frame f_nu ``spectra``.
+
+    sedpy expects f_lambda in erg/s/cm^2/Angstrom and returns maggies with
+    ``linear_flux=True``, as in ``SpecModel.predict_phot``.
+    """
+    from sedpy.observate import getSED
+    from ..sources.constants import lightspeed, jansky_cgs
+
+    wave = np.asarray(wave, dtype=float)
+    spectra = np.atleast_2d(np.asarray(spectra, dtype=float))
+    conversion = lightspeed / wave**2 * (3631.0 * jansky_cgs)
+    return np.asarray(getSED(wave, spectra * conversion, filters,
+                             linear_flux=True)).reshape(len(spectra),
+                                                        len(filters))
 
 
 class JaxSceneModel(ProspectorParams):
@@ -1830,22 +1847,235 @@ class JaxSceneModel(ProspectorParams):
             out["phot"] = phot_intrinsic
         return out
 
+    def _weighted_component_spectra(self, params, sm, flat_indices, weights,
+                                    chunk_size=256):
+        """Per-emitter :meth:`_weighted_spectral_model_spectrum`.
+
+        Channels are taken after every stage and summed per emitting
+        component, so the returned spectra add up to the total.
+
+        Returns
+        -------
+        wave : ndarray of shape ``(n_wave,)``
+            Observed-frame wavelength in Angstroms.
+        spectra : dict
+            Component name -> ``(n_rows, n_wave)`` maggies, in model order.
+        """
+        zred = _scene_zred(params)
+        ln_cont, _ = _spectral_distance_terms(zred)
+        norm = jnp.exp(ln_cont)
+        render = self._line_render_matrix(sm) if sm.has_lines else None
+        flat_indices = np.asarray(flat_indices, dtype=int)
+        weights = np.asarray(weights, dtype=float)
+        p = jax.lax.Precision.HIGHEST
+        sums = {}
+        for start in range(0, flat_indices.size, chunk_size):
+            idx = flat_indices[start:start + chunk_size]
+            out = sm.evaluate(self._pixel_subset_params(params, idx),
+                              n_pix=idx.size, xp=jnp, return_channels=True)
+            chunk_weights = jnp.asarray(
+                weights[..., start:start + chunk_size], dtype=_float_dtype())
+            for ch, value in out.channels.items():
+                owner, info = sm.channels.get(ch, (ch, None))
+                if info is not None and info.kind == "lines":
+                    if render is None:
+                        continue
+                    lum = jnp.matmul(value, sm.const_line_map(ch, jnp),
+                                     precision=p)
+                    lnu = jnp.matmul(lum, render, precision=p)
+                else:
+                    lnu = jnp.exp(value)
+                chunk = jnp.matmul(chunk_weights, lnu * norm, precision=p)
+                sums[owner] = chunk if owner not in sums else sums[owner] + chunk
+        wave = np.asarray(sm.wave, dtype=float) * (1.0 + float(zred))
+        order = [c.name for c in sm.components if c.name in sums]
+        order += [name for name in sums if name not in order]
+        return wave, {name: np.asarray(sums[name], dtype=float)
+                      for name in order}
+
+    def _spectral_component_sed(self, theta, sm, pixel, radius, observations,
+                                apply_psf, geometry, intrinsic_flat,
+                                band_weights, flat, age_ranges, age_model,
+                                max_pixels):
+        """:meth:`component_sed` for a SpectralModel: one spectrum per emitter."""
+        if observations is not None:
+            self.prepare_obs(observations, sm)
+        theta = np.asarray(theta, dtype=float)
+        self.set_parameters(theta)
+        params, _ = _unpack_scene_params(
+            jnp.asarray(theta, dtype=_float_dtype()), self._shared_param_names,
+            self._spatial_param_names, self.theta_index, self.config_dict)
+        zred = float(_scene_zred(params))
+        rows = ([*band_weights, intrinsic_flat] if apply_psf
+                else [intrinsic_flat])
+        weights = np.stack(rows)[:, flat]
+        wave, spectra = self._weighted_component_spectra(params, sm, flat,
+                                                         weights)
+        names = list(spectra)
+        reserved = {"total", "wavelength", "zred", "sed_kind", "apply_psf",
+                    "pixel", "radius", "n_pixels", "n_psf_pixels", "phot",
+                    "phot_intrinsic", "phot_model", "phot_obs", "phot_unc",
+                    "masked_fraction", "filters", "filter_names",
+                    "filter_wavelength", "components", "component_types",
+                    "component_phot", "component_phot_intrinsic",
+                    "band_components", "band_spectra", "age_bins",
+                    "age_wavelength", "agebins", "sfh_mass"}
+        clash = reserved.intersection(names)
+        if clash:
+            raise ValueError(f"Component names {sorted(clash)} clash with SED "
+                             "keys; rename those components")
+        total = sum(spectra.values())
+        out = {name: spectra[name][-1] for name in names}
+        out.update(
+            total=total[-1], wavelength=wave, zred=zred,
+            sed_kind="model_pixel" if radius is None else "aperture",
+            apply_psf=apply_psf, pixel=pixel,
+            radius=None if radius is None else float(radius),
+            n_pixels=int(np.count_nonzero(intrinsic_flat > 0)),
+            components=names,
+            component_types={name: type(sm._by_name[name]).__name__
+                             if name in sm._by_name else name
+                             for name in names})
+        keys = ["total", *names]
+        if apply_psf:
+            out["n_psf_pixels"] = int(flat.size)
+            out["band_components"] = {"total": total[:-1]}
+            out["band_components"].update(
+                {name: spectra[name][:-1] for name in names})
+            out["band_spectra"] = total[:-1]
+
+        if age_ranges is not None:
+            if age_model is None:
+                raise ValueError("age_ranges with a SpectralModel needs "
+                                 "age_model= (a ProspectorAlphaComponents)")
+            if flat.size > max_pixels:
+                raise ValueError(
+                    f"Aperture and PSF require {flat.size} model pixels "
+                    f"(> max_pixels={max_pixels}); each needs one FSPS call "
+                    "per age range. Use a smaller radius or raise max_pixels.")
+            self._add_fsps_age_bins(out, params, sm, age_model, age_ranges,
+                                    flat, weights, zred)
+
+        if observations is not None:
+            filters = [obs._filter for obs in observations]
+            out["filters"] = filters
+            out["filter_names"] = [obs.filter_name for obs in observations]
+            out["filter_wavelength"] = np.array(
+                [f.wave_effective for f in filters])
+            phot = self._spectrum_photometry(
+                np.stack([out[key] for key in keys]), zred)
+            out["component_phot_intrinsic"] = dict(zip(keys, phot))
+            if "age_bins" in out:
+                out["component_phot_intrinsic"]["age_bins"] = _sedpy_phot(
+                    out["age_wavelength"], out["age_bins"], filters)
+            if apply_psf:
+                out["component_phot"] = {
+                    key: np.diag(self._spectrum_photometry(
+                        out["band_components"][key], zred))
+                    for key in keys}
+                if "age_bins" in out:
+                    band_age = out["band_components"]["age_bins"]
+                    n_band, n_age = band_age.shape[:2]
+                    fluxes = _sedpy_phot(
+                        out["age_wavelength"],
+                        band_age.reshape(n_band * n_age, -1),
+                        filters).reshape(n_band, n_age, n_band)
+                    out["component_phot"]["age_bins"] = np.stack(
+                        [fluxes[b, :, b] for b in range(n_band)], axis=1)
+            else:
+                out["component_phot"] = out["component_phot_intrinsic"]
+            out["phot_intrinsic"] = out["component_phot_intrinsic"]["total"]
+            out["phot"] = out["component_phot"]["total"]
+            if apply_psf:
+                out["phot_model"] = out["phot"]
+            if radius is not None:
+                out["phot_obs"] = geometry["phot_obs"]
+                out["phot_unc"] = geometry["phot_unc"]
+                out["masked_fraction"] = geometry["masked_fraction"]
+                if not apply_psf:
+                    warnings.warn(
+                        "Intrinsic aperture model photometry and observed "
+                        "photometry have different spatial responses without "
+                        "the PSF.", UserWarning, stacklevel=3)
+        return out
+
+    def _add_fsps_age_bins(self, out, params, sm, age_model, age_ranges, flat,
+                           weights, zred):
+        """FSPS age-range spectra of the pixels ``flat`` into ``out``.
+
+        ``weights`` rows are the PSF band pullbacks (if any), then the
+        intrinsic aperture. Parameters absent from the scene take the
+        SpectralModel defaults, and ``param_ties`` are applied, so FSPS sees
+        what the SpectralModel evaluated.
+        """
+        params = {k: np.atleast_1d(np.asarray(v, dtype=float))
+                  for k, v in params.items()}
+        log_norms = np.broadcast_to(
+            np.asarray(_log_flux_normalization(params, zred), dtype=float),
+            (self._n_pix,))
+        if "logmass" in params:
+            masses = np.broadcast_to(10 ** params["logmass"], (self._n_pix,))
+        else:
+            masses = np.broadcast_to(params["mass"], (self._n_pix,))
+        age_bins = band_age = sfh_mass = 0.0
+        for j, k in enumerate(flat):
+            p = {}
+            for name in self._shared_param_names:
+                val = params[name]
+                p[name] = val[0] if val.size == 1 else val
+            for name in self._spatial_param_names:
+                npp = self._spatial_n_per_pixel[name]
+                p[name] = params[name].reshape(self._n_pix, npp)[k]
+            for name, spec in sm.parameters.items():
+                if (name not in p and spec.default is not None
+                        and spec.default is not OPTIONAL):
+                    p[name] = np.asarray(spec.default, dtype=float)
+            for name, src in sm.param_ties.items():
+                p[name] = np.asarray(p[src] if isinstance(src, str)
+                                     else src(p, np), dtype=float)
+            comps = age_model.age_components(p, zred, age_ranges=age_ranges)
+            spec = np.exp(log_norms[k]) * comps["age_bins"]
+            age_bins = age_bins + weights[-1, j] * spec
+            if weights.shape[0] > 1:
+                band_age = (band_age
+                            + weights[:-1, j, None, None] * spec[None])
+            sfh_mass = sfh_mass + weights[-1, j] * masses[k] * comps["mass"]
+            out["agebins"] = comps["agebins"]
+        out["age_bins"] = np.atleast_2d(age_bins)
+        out["age_wavelength"] = (np.asarray(age_model.wavelengths, dtype=float)
+                                 * (1.0 + zred))
+        out["sfh_mass"] = sfh_mass
+        if weights.shape[0] > 1:
+            out["band_components"]["age_bins"] = band_age
+
     def component_sed(self, theta, components, pixel, radius=None, sps=None,
                       oversample=16, nebular=True, max_pixels=100,
-                      observations=None, apply_psf=None, age_ranges=None):
-        """Physical-component SED of a pixel or aperture, recomputed with FSPS.
+                      observations=None, apply_psf=None, age_ranges=None,
+                      age_model=None):
+        """Physical-component SED of a pixel or aperture.
 
-        The emulator predicts only total spectra, so components come from
-        ``components`` (a :class:`~prospect.sources.fsps_components.ProspectorAlphaComponents`)
-        evaluated at each pixel's parameters, then normalized exactly like
-        the forward model. The named one-dimensional spectra retain intrinsic
+        With a :class:`~prospect.spectral.SpectralModel` as ``components``
+        (normally the fitted ``sps``), every emitter of the model
+        (``SpeculatorContinuum``, ``NebularLines``, ``AGNDisk``,
+        ``DustEmission``, ...) gets its own spectrum, after all stages (dust
+        attenuation, IGM), with lines drawn into their wavelength bins as in
+        :meth:`pixel_sed`. They sum to ``total``, which equals the
+        :meth:`pixel_sed`/:meth:`aperture_sed` spectrum; see Notes for
+        the output keys.
+
+        With a :class:`~prospect.sources.fsps_components.ProspectorAlphaComponents`
+        the components are recomputed with FSPS at each pixel's parameters
+        (for the emulator-only model, which predicts only the total), then
+        normalized exactly like the forward model.
+
+        Either way the named one-dimensional spectra retain intrinsic
         aperture sums. When requested, each band's component spectrum uses
         the same PSF and aperture pullback as :meth:`aperture_sed`.
 
         Parameters
         ----------
         theta : ndarray of shape ``(ndim,)``
-        components : ProspectorAlphaComponents
+        components : SpectralModel or ProspectorAlphaComponents
         pixel : (int, int)
             Model-grid ``(iy, ix)``.
         radius : float, optional
@@ -1878,6 +2108,10 @@ class JaxSceneModel(ProspectorParams):
             ``[(0, 1e8), (1e8, 14e9)]`` (clipped to the age of the universe).
             Each costs one FSPS call per pixel. Default: no age breakdown
             (``age_bins``, ``agebins`` and ``sfh_mass`` are omitted).
+        age_model : ProspectorAlphaComponents, optional
+            With a SpectralModel, the FSPS model that computes ``age_bins``
+            (the emulator cannot split the SFH); required with
+            ``age_ranges``. Ignored for the FSPS decomposition.
 
         Returns
         -------
@@ -1911,6 +2145,22 @@ class JaxSceneModel(ProspectorParams):
 
         Notes
         -----
+        With a SpectralModel, ``components`` lists the emitter names in model order and
+        ``component_types`` maps each to its class name; each name is a key
+        holding that emitter's spectrum (maggies), e.g. ``sed["agn_disk"]``.
+        ``total``, ``wavelength``, ``zred``, ``sed_kind``, ``apply_psf``,
+        ``pixel``, ``radius`` and ``n_pixels`` are as above, and
+        ``component_phot``, ``component_phot_intrinsic``, ``phot``,
+        ``phot_intrinsic``, ``band_components`` and the observed photometry
+        follow the same rules, using the fit's filter projection (as
+        :meth:`pixel_sed`). ``sps`` and ``nebular`` do not apply (nebular
+        emission is an emitter of the model). With ``age_ranges``,
+        ``age_bins`` are the attenuated stars (with their nebular emission)
+        formed in each range, from FSPS through ``age_model``, on their own
+        grid ``age_wavelength``; ``max_pixels`` limits only these FSPS calls.
+        They follow the FSPS dust model, so their sum only approximates the
+        attenuated stellar and nebular emitters.
+
         With ``sps``, ``emulator_normalization_ratio`` is the median
         FSPS/emulator flux ratio over the finite, overlapping wavelength
         samples. ``emulator_shape_mismatch`` is the median absolute log
@@ -1962,6 +2212,15 @@ class JaxSceneModel(ProspectorParams):
                 np.abs(all_weights) > 1e-7 * scale, axis=0))
         else:
             flat = np.flatnonzero(intrinsic_flat > 0)
+        if isinstance(components, SpectralModel):
+            if sps is not None:
+                raise ValueError(
+                    "sps= compares FSPS components with the emulator; with a "
+                    "SpectralModel the components are the model itself")
+            return self._spectral_component_sed(
+                theta, components, (iy, ix), radius, observations, apply_psf,
+                geometry, intrinsic_flat, band_weights, flat, age_ranges,
+                age_model, max_pixels)
         weights = intrinsic_flat[flat]
         if flat.size > max_pixels:
             raise ValueError(

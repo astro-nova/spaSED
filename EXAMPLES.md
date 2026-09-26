@@ -357,9 +357,19 @@ The scene model extracts observed-frame spectra and photometry directly, in magg
 sed = model.pixel_sed(theta_med, obs_list, sm, pixel=(20, 20))           # the model pixel itself
 ap = model.aperture_sed(theta_med, obs_list, sm, pixel=(20, 20), radius=0.3)
 print(ap["phot_model"], ap["phot_obs"], ap["phot_unc"])
+
+# one spectrum per emitter of sm, attenuated; stellar age ranges from FSPS
+from prospect.sources.fsps_components import ProspectorAlphaComponents
+from prospect.plotting.sed import plot_scene_components
+comp = model.component_sed(theta_med, sm, pixel=(20, 20), radius=0.3,
+                           observations=obs_list,
+                           age_ranges=[(0, 1e8), (1e8, 14e9)],
+                           age_model=ProspectorAlphaComponents())
+print(comp["components"])        # e.g. ['stellar', 'nebular_lines', 'agn_disk', ...]
+plot_scene_components(comp, components=["SpeculatorContinuum", "NebularLines", "AGNDisk"])
 ```
 
-`pixel_sed` gives the pixel's own spectrum before the PSF. `aperture_sed` gives the model and observed photometry in a circular aperture (radius in arcseconds), with the model seen through each band's PSF and pixel grid, so `phot_model` and `phot_obs` can be compared directly. `ap["spectrum"]` is the model's own spectrum summed over the aperture, and its filter projection is `ap["phot_intrinsic"]`; for an aperture that contains the PSF's spread the two photometries agree closely. Emission lines are drawn into the wavelength bins of the model, so the synthetic photometry of these spectra agrees with the fit's. `component_sed` splits the spectrum into physical components with FSPS (it needs python-fsps), and the plotting helpers in `prospect.plotting.sed` draw all three.
+`pixel_sed` gives the pixel's own spectrum before the PSF. `aperture_sed` gives the model and observed photometry in a circular aperture (radius in arcseconds), with the model seen through each band's PSF and pixel grid, so `phot_model` and `phot_obs` can be compared directly. `ap["spectrum"]` is the model's own spectrum summed over the aperture, and its filter projection is `ap["phot_intrinsic"]`; for an aperture that contains the PSF's spread the two photometries agree closely. Emission lines are drawn into the wavelength bins of the model, so the synthetic photometry of these spectra agrees with the fit's. `component_sed` splits the spectrum into the model's emitters, which add up to the total; the optional age ranges are recomputed with FSPS (python-fsps). `components=` of `plot_scene_components` takes component names or emitter classes. The plotting helpers in `prospect.plotting.sed` draw all three.
 
 ## 8. Speed
 

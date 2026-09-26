@@ -94,16 +94,26 @@ recorded by extraction. Requesting PSF-applied plots requires dictionaries
 with the corresponding per-band spectra; plotting cannot reconstruct the
 spatial information from an intrinsic aperture spectrum alone.
 
-The same posterior summaries are available for physical decompositions::
+The same posterior summaries are available for physical decompositions.
+With the fitted ``SpectralModel`` as ``components``, each emitter of the
+model gets its own (attenuated) spectrum, and ``components=`` of the plot
+selects which are drawn, by component name or emitter class::
 
     component_draws = [
-        model.component_sed(theta, components, pixel=(iy, ix),
+        model.component_sed(theta, sm, pixel=(iy, ix),
                             radius=1.0, observations=observations,
                             apply_psf=True)
         for theta in theta_draws
     ]
-    ax, ratio_ax = plot_scene_components(samples=component_draws,
-                                         N_samples=30)
+    ax, _ = plot_scene_components(
+        samples=component_draws, N_samples=30,
+        components=["SpeculatorContinuum", "NebularLines", "AGNDisk"])
+
+Stellar age ranges come from FSPS, since the emulator cannot split the
+SFH: pass ``age_ranges=[(0, 1e8), (1e8, 14e9)]`` together with
+``age_model=ProspectorAlphaComponents()``; ``show_age_bins`` toggles them
+in the plot. A ``ProspectorAlphaComponents`` as ``components`` instead
+gives the full FSPS decomposition (for the emulator-only model).
 
 Component aperture extraction applies each band's spatial projection to
 every physical component and age bin. ``band_components`` holds the
@@ -111,11 +121,11 @@ per-band spectra and ``component_phot`` holds their matched photometry.
 An aperture requires ``observations`` by default; a call without a radius
 still returns an intrinsic model-pixel decomposition.
 An intrinsic comparison uses ``apply_psf=False`` and produces the same
-warning when observations are supplied. Components are recomputed with
-FSPS; PSF wings can increase the number of contributing pixels, which is
-limited by ``max_pixels``. Limiting displayed draws with ``N_samples`` does
-not reduce the number of FSPS evaluations needed to generate their input
-dictionaries.
+warning when observations are supplied. FSPS evaluations (age ranges,
+or the FSPS decomposition) run per pixel; PSF wings can increase the
+number of contributing pixels, which is limited by ``max_pixels``.
+Limiting displayed draws with ``N_samples`` does not reduce the number of
+FSPS evaluations needed to generate their input dictionaries.
 
 Filter transmission curves appear below the SED, colored from blue to red
 by effective wavelength. Diagnostic line markers use rest wavelengths

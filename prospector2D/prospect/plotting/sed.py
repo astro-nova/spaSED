@@ -95,8 +95,15 @@ def _spectrum_values(sed, key):
     return _intrinsic(sed, key)
 
 
+def _source_wave(sed, field):
+    """Wavelengths of ``field``; FSPS age bins may have their own grid."""
+    if field == "age_bins" and "age_wavelength" in sed:
+        return np.asarray(sed["age_wavelength"], dtype=float)
+    return np.asarray(sed["wavelength"], dtype=float)
+
+
 def _on_wave(sed, field, wave):
-    source_wave = np.asarray(sed["wavelength"], dtype=float)
+    source_wave = _source_wave(sed, field)
     values = _spectrum_values(sed, field)
     if source_wave.shape == wave.shape and np.array_equal(source_wave, wave):
         return values
@@ -561,10 +568,79 @@ _COMPONENT_STYLES = (
     ("nebular", "C4", "-", 0.6, "nebular"),
 )
 
+# SpectralModel emitter class -> color, linestyle, linewidth
+_EMITTER_STYLES = {
+    "SpeculatorContinuum": ("C1", "-", 1.0),
+    "YoungStars": ("C0", "-", 0.8),
+    "NebularContinuum": ("C4", "--", 0.8),
+    "NebularLines": ("C4", "-", 0.6),
+    "AGNDisk": ("C2", "-", 1.0),
+    "AGNLines": ("C2", ":", 0.8),
+    "AGNTorus": ("darkgreen", "--", 1.0),
+    "DustEmission": ("darkred", "--", 1.2),
+}
+_FALLBACK_COLORS = ("C3", "C5", "C6", "C8", "C9", "C7", "C0")
+
+
+def _component_styles(sed, components, component_colors):
+    """``(key, color, ls, lw, label)`` of each component to draw.
+
+    SEDs from a SpectralModel list their emitters in ``components``; the
+    FSPS decomposition has the fixed keys of ``_COMPONENT_STYLES``.
+    ``components`` selects by key (component name) or emitter class, given
+    as a name or the class itself; None selects every component.
+    """
+    types = dict(sed.get("component_types", {}))
+    if "components" in sed:
+        names = list(sed["components"])
+        counts = {}
+        for name in names:
+            cls = types.get(name, name)
+            counts[cls] = counts.get(cls, 0) + 1
+        fallback = iter(_FALLBACK_COLORS * len(names))
+        styled, styles = set(), []
+        for name in names:
+            cls = types.get(name, name)
+            if cls in _EMITTER_STYLES and cls not in styled:
+                color, ls, lw = _EMITTER_STYLES[cls]
+            else:
+                color, ls, lw = next(fallback), "-", 1.0
+            styled.add(cls)
+            label = cls if counts[cls] == 1 else f"{cls} ({name})"
+            styles.append((name, color, ls, lw, label))
+    else:
+        styles = [style for style in _COMPONENT_STYLES
+                  if style[0] != "total"]
+
+    def matches(selector, key):
+        if isinstance(selector, type):
+            selector = selector.__name__
+        return selector == key or selector == types.get(key)
+
+    if components is not None:
+        selectors = ([components] if isinstance(components, (str, type))
+                     else list(components))
+        missing = [sel for sel in selectors
+                   if not any(matches(sel, style[0]) for style in styles)]
+        if missing:
+            available = [f"{key} ({types[key]})" if key in types else key
+                         for key, *_ in styles]
+            raise ValueError(f"components {missing} are not in this SED; "
+                             f"available: {available}")
+        styles = [style for style in styles
+                  if any(matches(sel, style[0]) for sel in selectors)]
+    if component_colors:
+        styles = [
+            (key, next((c for sel, c in component_colors.items()
+                        if matches(sel, key)), color), ls, lw, label)
+            for key, color, ls, lw, label in styles]
+    return [_COMPONENT_STYLES[0], *styles]
+
 
 def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
                           wave_range=(1e3, 3e5), dynamic_range=1e4,
-                          label=None, *, samples=None, best_fit=None,
+                          label=None, *, components=None,
+                          component_colors=None, samples=None, best_fit=None,
                           N_samples=None, seed=None, residual_ax=None,
                           psf_uncorrected=False, apply_psf=None,
                           show_component_phot=False, filters=None,
@@ -572,10 +648,14 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
                           show_lines=True):
     """Plot the physical decomposition of a pixel or aperture SED.
 
-    Every component (total, attenuated and dust-free stellar + nebular
-    light, dust emission, AGN torus, nebular, and each age range when
-    ``component_sed`` was given ``age_ranges``)
-    is drawn as a single spectrum over the full wavelength range: the best
+    For ``component_sed`` of a SpectralModel, the components are its
+    emitters (``SpeculatorContinuum``, ``NebularLines``, ``AGNDisk``,
+    ``DustEmission``, ...), each after dust attenuation; ``components``
+    chooses which are drawn. For the FSPS decomposition they are the
+    attenuated and dust-free stellar + nebular light, dust emission, AGN
+    torus and nebular emission. The total, and each stellar age range when
+    ``component_sed`` was given ``age_ranges``, are drawn as well.
+    Every curve is a single spectrum over the full wavelength range: the best
     fit or the pointwise posterior median, with its 16–84% band in the
     component's color. ``N_samples`` randomly chosen draws of the total are
     also shown. Spectra always retain their physical pixel or aperture
@@ -584,8 +664,9 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
     Observed photometry, model photometry of the total and a residual panel
     follow :func:`plot_scene_sed`, including the filter curves; each band's
     curve, observed point and model box share one color. The age ranges are
-    those chosen with ``component_sed(..., age_ranges=...)``; without them
-    the SED carries no age breakdown and none is drawn.
+    those chosen with ``component_sed(..., age_ranges=...)`` (plus
+    ``age_model=`` for a SpectralModel); without them the SED carries no
+    age breakdown and none is drawn.
 
     Parameters
     ----------
@@ -607,6 +688,15 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
         Lower flux limit is the total spectrum peak divided by this value.
     label : str, optional
         Plot title; defaults to pixel and aperture radius.
+    components : str, type or sequence of them, optional
+        Components to draw besides the total and age ranges: component
+        names (``"agn_disk"``, ``"stellar"``) or emitter classes, by name
+        (``"AGNDisk"``, ``"SpeculatorContinuum"``) or as the class itself.
+        A class selects every emitter of that class. For the FSPS
+        decomposition use its keys (``"attenuated"``, ``"agn"``, ...). None
+        (default) draws all; an empty list draws none.
+    component_colors : dict, optional
+        Colors overriding the defaults, keyed like ``components``.
     samples : sequence of dict, optional
         ``component_sed`` outputs at posterior draws, used for the 16/50/84
         percentiles of every component and of the photometry.
@@ -686,7 +776,8 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
                  "total", "0.5", "posterior draws (total)")
     limits = []
     total = None
-    for key, color, ls, lw, name in _COMPONENT_STYLES:
+    for key, color, ls, lw, name in _component_styles(
+            display_base, components, component_colors):
         if not all(_has_spectrum(s, key) for s in seds):
             continue
         center, low, high = _spectrum_summary(model, samples, best_fit, key,
@@ -710,8 +801,9 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
                                  f"{name} photometry", ".")
 
     if show_age_bins and all(_has_spectrum(s, "age_bins") for s in seds):
+        age_wave = _source_wave(model, "age_bins")
         center, low, high = _spectrum_summary(model, samples, best_fit,
-                                              "age_bins", wave)
+                                              "age_bins", age_wave)
         center = np.atleast_2d(center)
         if show_component_phot and fwave.size:
             age_phot = _phot_summary(
@@ -722,9 +814,9 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
         for i, edges in enumerate(model["agebins"][:n]):
             color = cmap(i / max(n - 1, 1) * 0.85)
             if low is not None:
-                ax.fill_between(wave, low[i], high[i], color=color, lw=0,
+                ax.fill_between(age_wave, low[i], high[i], color=color, lw=0,
                                 alpha=0.1)
-            ax.plot(wave, center[i], color=color, lw=0.6, alpha=0.9,
+            ax.plot(age_wave, center[i], color=color, lw=0.6, alpha=0.9,
                     label="stars " + _age_label(*edges))
             if show_component_phot and fwave.size and age_phot[0] is not None:
                 _plot_model_phot(
