@@ -156,31 +156,48 @@ and geometry.
          (= ``phot``) and the per-band spectra ``band_spectra``; plus the
          metadata of :py:meth:`pixel_sed` and ``radius``.
 
-   .. py:method:: component_sed(theta, components, pixel, radius=None, sps=None, oversample=16, nebular=True, max_pixels=100, observations=None, apply_psf=None, age_ranges=None)
+   .. py:method:: component_sed(theta, components, pixel, radius=None, sps=None, oversample=16, nebular=True, max_pixels=100, observations=None, apply_psf=None, age_ranges=None, age_model=None)
 
-      The spectrum of a pixel or aperture split into physical components,
-      recomputed with FSPS. Needs python-fsps.
+      The spectrum of a pixel or aperture split into physical components.
+      With a :py:class:`~prospect.spectral.SpectralModel`, these are its
+      emitters, each after dust attenuation and IGM absorption, and they add
+      up to the total. With a
+      :py:class:`~prospect.sources.fsps_components.ProspectorAlphaComponents`,
+      the whole split is recomputed with FSPS (needs python-fsps).
 
-      :param components: A
-         :py:class:`~prospect.sources.fsps_components.ProspectorAlphaComponents`.
+      :param components: The fitted
+         :py:class:`~prospect.spectral.SpectralModel`, or a
+         ``ProspectorAlphaComponents``.
       :param radius: Aperture radius in arcsec, or None for a single pixel.
-      :param sps: If given, the emulator total over the same pixels is
-         computed and compared with the FSPS total (warning above 5%).
-      :param int max_pixels: Refuse unions of pixels larger than this.
+      :param sps: FSPS decomposition only: the emulator total over the same
+         pixels is computed and compared with the FSPS total (warning above
+         5%).
+      :param bool nebular: FSPS decomposition only: also compute the nebular
+         contribution.
+      :param int max_pixels: Refuse unions of pixels larger than this for the
+         FSPS calls (the age ranges, or the FSPS decomposition).
       :param observations: Filters for synthetic photometry, and observed
          aperture photometry.
       :param apply_psf: PSF-matched aperture (default for apertures; needs
          ``observations``).
       :param age_ranges: Lookback-time ranges ``[(lo, hi), ...]`` in yr for an
-         age breakdown.
-      :returns: A dict of observed-frame spectra in maggies: ``total``,
+         age breakdown, computed with FSPS.
+      :param age_model: With a SpectralModel, the
+         ``ProspectorAlphaComponents`` that computes the age ranges; required
+         with ``age_ranges``.
+      :returns: A dict of observed-frame spectra in maggies. With a
+         SpectralModel: ``total`` and one spectrum per emitter under its
+         component name, listed in ``components``, with the class names in
+         ``component_types``. With the FSPS decomposition: ``total``,
          ``agn``, ``dust_emission``, ``attenuated``, ``intrinsic``,
-         ``dust_absorbed``, ``nebular`` and, with ``age_ranges``,
-         ``age_bins``, ``agebins`` and ``sfh_mass``; with ``observations``,
-         ``phot``, ``component_phot``, ``phot_obs`` and ``phot_unc``; with
-         ``sps``, ``emulator_spectrum``, ``emulator_log_ratio``,
+         ``dust_absorbed`` and ``nebular``, and with ``sps``,
+         ``emulator_spectrum``, ``emulator_log_ratio``,
          ``emulator_mismatch``, ``emulator_normalization_ratio`` and
-         ``emulator_shape_mismatch``.
+         ``emulator_shape_mismatch``. Either way, with ``age_ranges``,
+         ``age_bins``, ``agebins`` and ``sfh_mass`` (and ``age_wavelength``
+         for a SpectralModel); with ``observations``, ``phot``,
+         ``component_phot``, ``phot_obs`` and ``phot_unc``; with the PSF,
+         the per-band spectra ``band_components``.
 
 .. py:function:: rebin_to_pixel_scale(image, psf, new_pixel_scale, pixel_scale, renormalize_psf=True, psf_odd=True)
 

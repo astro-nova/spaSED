@@ -52,10 +52,10 @@ and ``$SPS_HOME``, through ``prospector2D/scripts/build_spectral_tables.py``
 Optional dependencies
 ---------------------
 
-* ``python-fsps`` is needed for
+* ``python-fsps`` is needed for the stellar age ranges and the FSPS
+  comparison of
   :py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.component_sed`,
-  which recomputes the spectrum of a pixel split into physical components, and
-  for rebuilding the data tables.
+  and for rebuilding the data tables.
 * ``tqdm`` gives a progress bar during sampling.
 * ``arviz`` is convenient for convergence statistics of the returned samples
   (see :doc:`results`).

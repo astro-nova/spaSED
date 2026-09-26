@@ -30,13 +30,24 @@ is described in :doc:`/tutorial/results` and :doc:`/tutorial/seds`.
    :returns: ``(ax, residual_ax)``; ``residual_ax`` is None without observed
       photometry.
 
-.. py:function:: plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True, wave_range=(1e3, 3e5), dynamic_range=1e4, label=None, *, samples=None, best_fit=None, N_samples=None, seed=None, residual_ax=None, psf_uncorrected=False, apply_psf=None, show_component_phot=False, filters=None, show_filters=True, filter_height=0.15, zred=None, show_lines=True)
+.. py:function:: plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True, wave_range=(1e3, 3e5), dynamic_range=1e4, label=None, *, components=None, component_colors=None, samples=None, best_fit=None, N_samples=None, seed=None, residual_ax=None, psf_uncorrected=False, apply_psf=None, show_component_phot=False, filters=None, show_filters=True, filter_height=0.15, zred=None, show_lines=True)
 
    Plot the physical decomposition from
    :py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.component_sed`:
-   total, attenuated and dust-free light, dust emission, AGN, nebular, and
-   each age range, with posterior bands if ``samples`` are given, the
-   photometry and residuals, and the ln(FSPS/emulator) ratio when available.
+   the total, each component (the spectral model's emitters, or the FSPS
+   split), and each age range, with posterior bands if ``samples`` are
+   given, the photometry and residuals, and the ln(FSPS/emulator) ratio when
+   available.
+
+   :param components: Components to draw besides the total and age ranges:
+      component names (``"agn_disk"``), or emitter classes by name
+      (``"AGNDisk"``, ``"SpeculatorContinuum"``) or as the class itself,
+      which select every emitter of that class; for the FSPS split, its keys
+      (``"attenuated"``, ``"agn"``, ...). None: all; ``[]``: none. An unknown
+      name raises and lists the available ones.
+   :param dict component_colors: Colours overriding the defaults, keyed like
+      ``components``.
+   :param bool show_age_bins: Draw the age ranges, when the SED has them.
 
    :returns: ``(ax, ratio_ax)``; ``ratio_ax`` is None without the emulator
       comparison. The residual axes are available as
@@ -81,6 +92,13 @@ in log10 yr, as returned by
    cloud, DL07, nebular emission, the torus), for component spectra. Needs
    python-fsps. Settings that the emulator does not take as inputs are
    constructor arguments.
+
+   .. py:method:: age_components(params, zred, age_ranges=None)
+
+      Only the age breakdown: ``age_bins``, ``agebins`` and ``mass``, one
+      FSPS call per range. This is what ``component_sed`` uses for a
+      SpectralModel. Reads ``dust1``, ``dust_ratio`` or ``dust1_fraction``
+      for the birth-cloud dust.
 
    .. py:method:: components(params, zred, nebular=True, age_ranges=None, age_bins=True)
 

@@ -120,49 +120,88 @@ and flux pair.
 Splitting the spectrum into physical components
 -----------------------------------------------
 
-The emulator predicts total spectra only, so the split into physical
-components (stars of different ages, attenuated and dust-free light, dust
-emission, the AGN and nebular emission) is recomputed with FSPS, at the
-parameters of each pixel, by
-:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.component_sed`. It
-needs python-fsps, and an FSPS set-up that mirrors the Prospector-α model the
-emulator was trained on,
-:py:class:`~prospect.sources.fsps_components.ProspectorAlphaComponents`:
+:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.component_sed`
+splits the spectrum of a pixel or aperture into the emitters of the spectral
+model: with the stock set-up, ``SpeculatorContinuum`` (the stars),
+``NebularLines``, ``DustEmission``, ``AGNTorus``, and ``AGNDisk`` or
+``AGNLines`` if the model has them. Each emitter's spectrum is taken after the
+stages (dust attenuation, IGM absorption), with lines drawn into the model's
+wavelength bins as in ``pixel_sed``, so the emitters add up to ``total``,
+which is the spectrum of ``pixel_sed`` or ``aperture_sed``. This uses the
+fitted model itself, so it is as fast as ``aperture_sed``.
+
+The emulator cannot split the star formation history, so the light of the
+stars formed in given ranges of lookback time is recomputed with FSPS, at the
+parameters of each pixel, when ``age_ranges`` is given. This needs
+python-fsps and an FSPS set-up that mirrors the Prospector-α model,
+:py:class:`~prospect.sources.fsps_components.ProspectorAlphaComponents`,
+passed as ``age_model``:
 
 .. code-block:: python
 
    from prospect.sources.fsps_components import ProspectorAlphaComponents
    from prospect.plotting.sed import plot_scene_components
 
-   comps = ProspectorAlphaComponents()
-   csed = model.component_sed(map_result["theta_map"], comps, pixel=(20, 20), radius=0.3,
-                              sps=sm, observations=obs_list,
-                              age_ranges=[(0, 1e8), (1e8, 1e9), (1e9, 14e9)])
-   ax, ratio_ax = plot_scene_components(best_fit=csed)
+   csed = model.component_sed(map_result["theta_map"], sm, pixel=(20, 20), radius=0.3,
+                              observations=obs_list,
+                              age_ranges=[(0, 1e8), (1e8, 1e9), (1e9, 14e9)],
+                              age_model=ProspectorAlphaComponents())
+   print(csed["components"])      # e.g. ['stellar', 'nebular_lines', 'dust_emission', 'agn_torus']
+   ax, _ = plot_scene_components(best_fit=csed,
+                                 components=["SpeculatorContinuum", "NebularLines", "AGNTorus"])
 
-The returned dictionary holds the spectra ``total``, ``attenuated`` (stars and
-nebular emission after dust), ``intrinsic`` (the same before dust),
-``dust_absorbed``, ``dust_emission``, ``agn`` and, if requested, ``nebular``,
-and with ``age_ranges`` the attenuated light of the stars formed in each range
-of lookback time (``age_bins``) and the mass formed in each (``sfh_mass``).
-By construction, ``total = attenuated + dust_emission + agn``.
+The returned dictionary holds ``total`` and one spectrum per emitter, under
+the component's name (``csed["agn_torus"]``); ``components`` lists the names
+in model order, and ``component_types`` gives each one's class. With
+``observations`` it also holds the photometry of every component
+(``component_phot``), through the PSF for an aperture. With ``age_ranges`` it
+holds the attenuated light of the stars (and their nebular emission) formed in
+each range (``age_bins``, on FSPS's own wavelength grid ``age_wavelength``)
+and the mass formed in each (``sfh_mass``). These follow FSPS's dust model,
+so their sum only approximates the attenuated stars and nebular emission of
+the spectral model.
 
-Passing the spectral model as ``sps=`` also computes the emulator's total over
-the same pixels and compares the two. The comparison is worth keeping on: a
-median difference of more than 5% in the UV, optical or infrared triggers a
-warning, and usually means the FSPS set-up does not match the emulator (for
-example different dust-emission parameters, which change only the infrared,
-or a different ``gas_logu``). ``plot_scene_components`` shows the ratio in its
-lower panel.
+``components=`` of ``plot_scene_components`` chooses what is drawn besides
+the total: component names (``"agn_torus"``), or emitter classes by name
+(``"AGNTorus"``) or as the class itself, which select every emitter of that
+class. None (the default) draws all of them; ``component_colors`` overrides
+their colours, and ``show_age_bins`` toggles the age ranges.
 
-Each pixel costs several FSPS calls (about ``6 + n_age``, at 0.1–1 s each), so
-this is meant for a handful of pixels or small apertures. With a PSF-matched
-aperture, every model pixel whose light reaches the aperture has to be
-computed, which can be many more than the pixels inside it; ``max_pixels``
-(default 100) refuses unexpectedly large unions. For a quick look, a single
-pixel (``radius=None``) is cheapest.
+Each pixel costs one FSPS call per age range (0.1–1 s each), so the age
+breakdown is meant for a handful of pixels or small apertures. With a
+PSF-matched aperture, every model pixel whose light reaches the aperture has
+to be computed, which can be many more than the pixels inside it;
+``max_pixels`` (default 100) refuses unexpectedly large unions. For a quick
+look, a single pixel (``radius=None``) is cheapest.
 ``plot_scene_components`` accepts ``samples=`` in the same way as
 ``plot_scene_sed`` for posterior bands.
+
+Comparing the emulator with FSPS
+--------------------------------
+
+Passing a ``ProspectorAlphaComponents`` itself as ``components`` instead
+recomputes the whole decomposition with FSPS (for the emulator-only model,
+whose spectral model is a single network): ``total``, ``attenuated`` (stars
+and nebular emission after dust), ``intrinsic`` (the same before dust),
+``dust_absorbed``, ``dust_emission``, ``agn``, ``nebular`` and the age
+ranges, with ``total = attenuated + dust_emission + agn``. Each pixel then
+costs about ``6 + n_age`` FSPS calls.
+
+.. code-block:: python
+
+   comps = ProspectorAlphaComponents()
+   csed = model.component_sed(map_result["theta_map"], comps, pixel=(20, 20), radius=0.3,
+                              sps=sm, observations=obs_list)
+   ax, ratio_ax = plot_scene_components(best_fit=csed)
+
+Passing the spectral model as ``sps=`` also computes the emulator's total over
+the same pixels and compares the two. This is worth doing for a few pixels,
+especially below :math:`z = 0.5`: a median difference of more than 5% in the
+UV, optical or infrared triggers a warning, and usually means the FSPS set-up
+does not match the emulator (for example different dust-emission parameters,
+which change only the infrared, or a different ``gas_logu``).
+``plot_scene_components`` shows the ratio in its lower panel, and
+``components=`` selects among the FSPS keys (``"attenuated"``, ``"agn"``, ...).
 
 Checking the emulator against FSPS for one pixel
 ------------------------------------------------

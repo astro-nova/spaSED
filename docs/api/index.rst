@@ -55,7 +55,7 @@ Where things live
    * - ``prospect.plotting.sed``, ``prospect.plotting.sfh``
      - SED plots and SFH summaries
    * - ``prospect.sources.fsps_components``
-     - FSPS component spectra for
+     - FSPS age ranges and comparison spectra for
        :py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.component_sed`
    * - ``prospect.utils.jax_dtype``
      - The float32/float64 switch
