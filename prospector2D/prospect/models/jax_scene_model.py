@@ -10,7 +10,7 @@ from jax.scipy.signal import fftconvolve
 
 from .parameters import ProspectorParams
 from .jax_priors import build_parameter_log_prior
-from .spatial_priors import (SpatialPriorSet, gmrf_dct_eigenvalues,
+from .spatial_priors import (SpatialPriorSet, GMRFPrior, gmrf_dct_eigenvalues,
                              gmrf_whiten_inverse, gmrf_whiten_forward)
 from .image_geometry import (overlap_matrix_1d as _physical_overlap_matrix_1d,
                              circular_aperture_weights, pixel_center,
@@ -1030,7 +1030,9 @@ class JaxSceneModel(ProspectorParams):
             Spatial priors (GMRF, radial AGN, etc.)
         barrier_k : ignored, kept for backward compatibility
         whiten_gmrf : dict {param_name: lam}, optional
-            Smoothing strengths for DCT-whitened spatial parameters.
+            Smoothing strengths for DCT-whitened spatial parameters: the same
+            dimensionless ``lambda`` as the parameter's :class:`GMRFPrior`
+            (converted with the same prior scale).
         mass_chol : ndarray of shape ``(n_pix, n_block, n_block)``, optional
             Lower-triangular Cholesky factors of per-pixel mass matrix
             blocks. If supplied, the spatial axes of the sampling
@@ -1223,8 +1225,13 @@ class JaxSceneModel(ProspectorParams):
                     "you want the full benefit of whitening.",
                     stacklevel=2)
 
-        # Items: (name, lam, n_per_pixel)
-        whiten_items = [(name, float(lam), int(spatial_npp[name]))
+        # Items: (name, per-component precision in the parameter's own units,
+        # n_per_pixel). whiten_gmrf holds GMRFPrior's dimensionless lambda,
+        # converted here with the same prior scale the GMRFPrior uses.
+        whiten_items = [(name,
+                         GMRFPrior({name: lam}).precision(
+                             name, config_dict, int(spatial_npp[name])),
+                         int(spatial_npp[name]))
                         for name, lam in whiten_gmrf.items()]
         mu_dct = gmrf_dct_eigenvalues(n_y, n_x) if whiten_items else None
         whiten_slices = {name: theta_index[name] for name, _, _ in whiten_items}

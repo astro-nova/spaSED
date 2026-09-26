@@ -50,7 +50,7 @@ prospector2D/prospect/
   models/
     jax_scene_model.py      # JaxSceneModel (JAX forward model, jit/grad; build_log_posterior_fn)
     pixel_grid.py           # PixelGrid (model spatial grid definition)
-    spatial_priors.py       # GMRFPrior, RadialAGNPrior, SpatialPriorSet, whitening helpers (JAX)
+    spatial_priors.py       # GMRFPrior, RadialAGNPrior (centre fixed or shared agn_yc/agn_xc), SpatialPriorSet, whitening helpers (JAX)
     initialization.py       # Sersic fitting and logmass initialization from images
     parameters.py           # ProspectorParams base class (theta <-> params, priors)
     sedmodel.py             # SpecModel (original 1D model)

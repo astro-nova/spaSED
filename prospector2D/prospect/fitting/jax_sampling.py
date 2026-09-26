@@ -905,23 +905,28 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
     nbr[:, :-1] += 1
     nbr_flat = nbr.reshape(-1)
 
-    # GMRF smoothing strengths (combine across multiple GMRFPriors if any).
-    gmrf_lam = {}
+    # GMRF precisions in each parameter's own units, per component (combine
+    # across multiple GMRFPriors if any).
+    gmrf_q = {}
     if spatial_priors is not None:
         for prior in spatial_priors.priors:
             if isinstance(prior, GMRFPrior):
-                for name, lam in prior.smoothing.items():
-                    gmrf_lam[name] = gmrf_lam.get(name, 0.0) + float(lam)
+                for name in prior.smoothing:
+                    if name not in theta_index:
+                        continue
+                    npp = model._spatial_n_per_pixel.get(name, 1)
+                    gmrf_q[name] = gmrf_q.get(name, 0.0) + prior.precision(
+                        name, model.config_dict, npp)
 
     gmrf_add = np.zeros((n_pix, n_block), dtype=np.float64)
     bij_add = np.zeros((n_pix, n_block), dtype=np.float64)
-    for k, (name, _c) in enumerate(layout):
+    for k, (name, c) in enumerate(layout):
         idx = pixel_block_indices[:, k]              # (n_pix,)
         fp2 = fprime[idx] ** 2
         # GMRF: chain-ruled per-pixel diagonal contribution.
-        lam = gmrf_lam.get(name, 0.0)
-        if lam > 0.0:
-            gmrf_add[:, k] += lam * nbr_flat * fp2
+        q = float(gmrf_q[name][c]) if name in gmrf_q else 0.0
+        if q > 0.0:
+            gmrf_add[:, k] += q * nbr_flat * fp2
         # Bijection log-Jacobian: per-dim diagonal Hessian (no chain rule needed
         # since it's already in u-space).
         bij_add[:, k] += neg_logjac_diag[idx]

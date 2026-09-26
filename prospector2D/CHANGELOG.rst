@@ -1,5 +1,23 @@
 .. :changelog:
 
+Unreleased (RadialAGNPrior centre, 2026-09-26)
+++++++++++++++++++++++++++++++++++++++++++++++
+- ``RadialAGNPrior`` takes ``center=(y, x)`` in model-grid pixels, either
+  numbers or the names of shared parameters (``("agn_yc", "agn_xc")``),
+  fixed or free. A free centre adds the per-pixel normalisation of the
+  truncated Gaussian (needs ``Uniform``/``TopHat`` priors on the amplitudes).
+  New helpers ``spatial_priors.agn_center_config`` and
+  ``image_geometry.observation_to_model_pixel``.
+- ``RadialAGNPrior`` pulls each parameter to its "no AGN" value, by default
+  the lower bound of its prior (``off_values`` overrides), instead of to
+  zero, so log amplitudes such as ``log_fagn_bbb`` work. **Behaviour
+  change:** the default ``param_names`` are now
+  ``["fagn", "fagn_bbb", "log_fagn_bbb"]`` (``agn_tau`` dropped, it is not an
+  amplitude).
+- Spatial priors with ``requires_config = True`` receive the model's
+  ``config_dict``; ``build_log_posterior_fn`` wraps a bare prior or list in a
+  ``SpatialPriorSet``.
+
 Unreleased (2D / float32 sampling improvements, 2026-06-10)
 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 - **float32 NUTS fixes** (the headline change — float32 sampling was

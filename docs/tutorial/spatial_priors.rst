@@ -99,12 +99,13 @@ The AGN at the centre: the radial prior
 
 :py:class:`~prospect.models.spatial_priors.RadialAGNPrior` expresses the
 expectation that AGN emission comes from the nucleus. At a distance :math:`r`
-(in model pixels) from the grid centre, it acts as a Gaussian on each listed
-parameter, centred on zero, whose width shrinks as :math:`r_{\rm scale}/r`:
+(in model pixels) from the AGN centre, it acts as a Gaussian on each listed
+parameter, centred on its "no AGN" value :math:`x_{\rm off}`, whose width
+shrinks as :math:`r_{\rm scale}/r`:
 
 .. math::
 
-   \ln p(x_i) = -\frac{1}{2}\,\frac{r_i^2}{r_{\rm scale}^2}\,x_i^2 .
+   \ln p(x_i) = -\frac{1}{2}\,\frac{r_i^2}{r_{\rm scale}^2}\,(x_i - x_{\rm off})^2 .
 
 .. code-block:: python
 
@@ -115,18 +116,45 @@ parameter, centred on zero, whose width shrinks as :math:`r_{\rm scale}/r`:
 
 A few things to keep in mind:
 
-* The prior pulls the amplitude towards zero away from the centre, so it suits
-  linear amplitudes where zero means "no AGN" (``fagn``, ``fagn_bbb``) and not
-  logarithmic parameters.
-* It is centred on the middle of the model grid, so centre the cutouts on the
-  nucleus.
+* :math:`x_{\rm off}` is the lower bound of the parameter's prior: 0 for
+  ``fagn`` or ``fagn_bbb`` with a ``TopHat(0, ...)`` prior, the floor of the
+  range for ``log_fagn_bbb``. Set it with ``off_values={name: value}``.
 * Choose ``r_scale`` close to the half-width of the PSF in model pixels: the
   AGN is a point source, spread out only by the PSF.
-* Its default ``param_names`` are ``["fagn", "agn_tau"]``. Applying it to
-  ``agn_tau`` rarely makes sense (a torus optical depth of zero is not "no
-  AGN"), so pass ``param_names`` explicitly, and leave ``agn_tau`` shared or
-  fixed.
+* Its default ``param_names`` are ``["fagn", "fagn_bbb", "log_fagn_bbb"]``.
+  ``agn_tau`` is not an amplitude; leave it shared or fixed.
 * It only affects parameters that are spatial and free.
+
+By default the prior is centred on the middle of the model grid. If the
+nucleus is elsewhere, pass ``center=(y, x)`` in model-grid pixels (0-based,
+pixel centres at integers). A peak measured on an observed image converts
+with :py:func:`~prospect.models.image_geometry.observation_to_model_pixel`:
+
+.. code-block:: python
+
+   from prospect.models.image_geometry import observation_to_model_pixel
+
+   yx = observation_to_model_pixel((41.2, 38.7), obs_f160w, grid)
+   RadialAGNPrior(r_scale=2.0, param_names=["fagn", "fagn_bbb"], center=yx)
+
+The centre can also be a pair of shared model parameters. Fixed, they simply
+keep the position with the model; free, it is fitted:
+
+.. code-block:: python
+
+   from prospect.models.spatial_priors import agn_center_config
+
+   shared, spatial = sm.scene_configs(
+       ..., extra_shared=agn_center_config(yx, half_width=2.0))  # free, +-2 pix
+   RadialAGNPrior(r_scale=2.0, param_names=["fagn", "fagn_bbb"],
+                  center=("agn_yc", "agn_xc"))
+
+A free centre is informed only through where the fit puts the AGN light (the
+likelihood does not see it directly), so a peak measured on a sharp image is
+usually more precise. When it is free, each pixel's Gaussian is normalised
+over the parameter's prior range; otherwise the prior alone would pull the
+centre towards the middle of the grid. That normalisation needs ``TopHat``
+(or ``Uniform``) priors on the penalised parameters.
 
 Combining spatial priors
 ------------------------

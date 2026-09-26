@@ -260,7 +260,7 @@ Spatial priors couple the pixels and are the main regularisation of a fit. Pass 
 | Prior | Class | Description |
 |-------|-------|-------------|
 | GMRF | `GMRFPrior(smoothing={name: λ})` | Penalises differences between 4-connected neighbouring pixels: `ln p = -λ/2 Σ (x_i - x_j)²`. For a parameter with several values per pixel (`logsfr_ratios`) each component is smoothed with the same λ. |
-| Radial AGN | `RadialAGNPrior(r_scale, param_names)` | Penalises a parameter away from the grid centre: `ln p = -½ Σ (r_i / r_scale)² x_i²`, with `r_i` in model pixels. Default `param_names=["fagn", "agn_tau"]`; only spatial parameters are affected. |
+| Radial AGN | `RadialAGNPrior(r_scale, param_names, center, off_values)` | Pulls an AGN amplitude to its "no AGN" value away from the AGN centre: `ln p = -½ Σ (r_i / r_scale)² (x_i - x_off)²`, with `r_i` in model pixels. `x_off` defaults to the lower bound of the parameter's prior; the centre defaults to the grid midpoint. Default `param_names=["fagn", "fagn_bbb", "log_fagn_bbb"]`; only spatial parameters are affected. |
 
 λ is a precision on neighbour differences: the step between adjacent pixels is roughly Gaussian with σ = 1/√λ, in the parameter's own units, so λ = 100 allows about 0.1 from one pixel to the next and λ ≈ 1 means almost no smoothing. `spatial_priors.lambda_from_pixel_sigma(sigma)` converts a target step into λ. Finer model grids have more similar neighbours and call for larger λ. Some starting points:
 
@@ -271,7 +271,9 @@ Spatial priors couple the pixels and are the main regularisation of a fit. Pass 
 | `logsfr_ratios` | ~50 | 0.14 | Spatially coherent, but localised star formation is possible |
 | `dust2` | 0–10 | | Dust is patchy and irregular |
 
-The radial AGN prior is a Gaussian on the parameter's value whose width shrinks as `r_scale / r` with radius, so it suits linear amplitudes where 0 means "no AGN", such as `fagn` or `fagn_bbb`, and not log quantities. Leave `agn_tau` shared or fixed, or pass `param_names` explicitly.
+The radial AGN prior is a Gaussian on the amplitude whose width shrinks as `r_scale / r` with radius, centred on the "no AGN" value: the lower bound of the parameter's prior (0 for `fagn`/`fagn_bbb` with a `TopHat(0, ...)` prior, the floor for `log_fagn_bbb`), or `off_values={name: value}`. Leave `agn_tau` shared or fixed.
+
+The AGN centre is `center=(y, x)` in model-grid pixels (0-based, pixel centres at integers). It can also name shared model parameters, `center=("agn_yc", "agn_xc")`: `agn_center_config((y, x))` builds their shared-config entries (fixed), and `agn_center_config((y, x), half_width=2)` makes them free with a `TopHat` of ±2 pixels. `image_geometry.observation_to_model_pixel((y, x), obs, grid)` converts a peak measured on an observed image. A free centre is informed only through where the fit puts the AGN light, so a peak measured on a sharp image is usually better; with a free centre the penalised parameters need `TopHat`/`Uniform` priors (the prior is then normalised per pixel, which a free centre requires).
 
 ## Multi-Resolution Images
 

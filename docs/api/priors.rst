@@ -20,7 +20,9 @@ Every spatial prior has a method
 evaluated in JAX on the physical parameter vector ``theta``, where
 ``theta_index`` maps names to slices, ``spatial_n_per_pixel`` gives the
 values per pixel of each spatial parameter, and ``(n_y, n_x)`` is the grid
-shape. A new spatial prior is any class with this method.
+shape. A new spatial prior is any class with this method. A prior that sets
+``requires_config = True`` is also passed the model's ``config_dict`` as a
+keyword argument (for fixed parameter values and prior bounds).
 
 .. py:class:: GMRFPrior(smoothing)
 
@@ -32,15 +34,31 @@ shape. A new spatial prior is any class with this method.
       a neighbour step :math:`\sigma` in the parameter's units. Unlisted
       parameters are not smoothed.
 
-.. py:class:: RadialAGNPrior(r_scale=2.0, param_names=None)
+.. py:class:: RadialAGNPrior(r_scale=2.0, param_names=None, center=None, off_values=None)
 
-   :math:`\ln p = -\tfrac12\sum_i (r_i/r_{\rm scale})^2 x_i^2`, with
-   :math:`r_i` the distance in model pixels from the grid centre.
+   :math:`\ln p = -\tfrac12\sum_i (r_i/r_{\rm scale})^2 (x_i - x_{\rm off})^2`,
+   with :math:`r_i` the distance in model pixels from the AGN centre. With a
+   free centre, :math:`-\sum_i \ln Z_i` is added, :math:`Z_i` being the
+   integral of pixel *i*'s Gaussian over the parameter's prior range.
 
    :param float r_scale: Scale radius in model pixels.
    :param list param_names: Parameters it applies to (default
-      ``["fagn", "agn_tau"]``; pass the linear AGN amplitudes you use).
-      Only free spatial parameters are affected.
+      ``["fagn", "fagn_bbb", "log_fagn_bbb"]``). Only free spatial
+      parameters are affected; absent names are skipped.
+   :param center: ``(y, x)`` in model-grid pixels (0-based, pixel centres at
+      integers), default the grid midpoint. Each entry is a number or the
+      name of a shared scalar parameter, e.g. ``("agn_yc", "agn_xc")``,
+      fixed or free. A free centre needs ``Uniform``/``TopHat`` priors on the
+      penalised parameters.
+   :param dict off_values: ``{name: value}``, the "no AGN" value each
+      parameter is pulled to. Default: the lower bound of its prior.
+
+.. py:function:: agn_center_config(center, half_width=None, names=("agn_yc", "agn_xc"))
+
+   Shared-config entries for the AGN centre, in model pixels, to pass as
+   ``extra_shared`` to ``SpectralModel.scene_configs``. Fixed at ``center``,
+   or free with ``TopHat(c - half_width, c + half_width)`` priors when
+   ``half_width`` is given.
 
 .. py:class:: SpatialPriorSet(priors=None)
 
@@ -51,9 +69,10 @@ shape. A new spatial prior is any class with this method.
 
       The list of priors.
 
-   .. py:method:: log_prior(theta, theta_index, spatial_param_names, spatial_n_per_pixel, n_y, n_x)
+   .. py:method:: log_prior(theta, theta_index, spatial_param_names, spatial_n_per_pixel, n_y, n_x, config_dict=None)
 
-      The sum of the priors' log-densities.
+      The sum of the priors' log-densities. ``config_dict`` is forwarded to
+      priors with ``requires_config``.
 
 .. py:function:: lambda_from_pixel_sigma(sigma)
 

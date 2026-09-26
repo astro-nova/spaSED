@@ -286,3 +286,10 @@ Host-side (numpy) geometry for aligned grids of integrated fluxes.
 .. py:function:: pixel_center(index, n, pixel_scale, center=0.0)
 
    Physical coordinate of the centre of a pixel.
+
+.. py:function:: observation_to_model_pixel(position, observation, pixel_grid)
+
+   Map a fractional ``(y, x)`` pixel position on an observed image to
+   model-grid pixel coordinates, using the observation's ``pixel_scale`` and
+   ``spatial_offset``. Used to centre a ``RadialAGNPrior`` on a measured
+   peak.
