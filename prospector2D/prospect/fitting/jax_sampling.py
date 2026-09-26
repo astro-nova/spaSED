@@ -453,6 +453,37 @@ def estimate_diag_inverse_mass_matrix(observations, model, sps,
     return np.asarray(inverse_mass), info
 
 
+def _describe_direction(model, direction, n_top=8):
+    """Where a bare-``u`` direction lives: share of ``|d|^2`` per parameter,
+    and its largest entries with their pixel coordinates."""
+    d2 = np.asarray(direction, dtype=np.float64) ** 2
+    total = float(d2.sum())
+    if not np.isfinite(total) or total <= 0:
+        return {}, []
+    d2 = d2 / total
+    by_param = {name: float(d2[inds].sum())
+                for name, inds in model.theta_index.items()}
+    by_param = dict(sorted(by_param.items(), key=lambda kv: -kv[1]))
+    spatial = set(model._spatial_param_names)
+    n_x = model.pixel_grid.n_x
+    entries = []
+    for i in np.argsort(d2)[::-1][:n_top]:
+        i = int(i)
+        name, inds = next((k, v) for k, v in model.theta_index.items()
+                          if v.start <= i < v.stop)
+        offset = i - inds.start
+        if name in spatial:
+            npp = model._spatial_n_per_pixel.get(name, 1)
+            pix, comp = divmod(offset, npp)
+            entries.append((name, (pix // n_x, pix % n_x),
+                            comp if npp > 1 else None, float(d2[i]), i))
+        else:
+            n = inds.stop - inds.start
+            entries.append((name, None, offset if n > 1 else None,
+                            float(d2[i]), i))
+    return by_param, entries
+
+
 def assess_inverse_mass_matrix(observations, model, sps,
                                inverse_mass_matrix,
                                u_map=None,
@@ -523,7 +554,12 @@ def assess_inverse_mass_matrix(observations, model, sps,
     -------
     info : dict
         ``diag_A_mean``, ``diag_A_std``, ``diag_A``, ``lambda_max``,
-        ``lambda_min``, ``cond``, ``implied_max_tree_depth``.
+        ``lambda_min``, ``cond``, ``implied_max_tree_depth``, and the
+        stiffest direction (the ``lambda_max`` eigenvector) mapped back to
+        bare-bijection ``u``: ``top_direction_u``, ``top_direction_by_param``
+        (share of ``|d|^2`` per parameter) and ``top_direction_entries``
+        (largest entries as ``(name, (y, x) or None, component or None,
+        share, theta_index)``).
     """
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
@@ -587,6 +623,10 @@ def assess_inverse_mass_matrix(observations, model, sps,
             lam_max = jnp.dot(v, w)
             nrm = jnp.linalg.norm(w)
             v = w / jnp.where(nrm > 0, nrm, 1.0)
+        # The stiffest direction, mapped back to bare-bijection u (where the
+        # axes are parameters x pixels): the sampling direction is s*v.
+        _, top_dir_u = jax.jvp(unconstrain_fn.z_to_u, (u_map,), (s * v,))
+        top_dir_u = np.asarray(top_dir_u, dtype=np.float64)
 
         # lambda_min(A) via power iteration on the shifted PSD operator
         # B = shift*I - A  (top eigenvalue of B = shift - lambda_min(A)).
@@ -669,6 +709,19 @@ def assess_inverse_mass_matrix(observations, model, sps,
         else:
             print("  -> acceptable: moderately conditioned.")
 
+    by_param, top_entries = _describe_direction(model, top_dir_u)
+    if verbose and by_param:
+        theta_np = np.asarray(model.theta, dtype=np.float64)
+        print("  stiffest direction (lambda_max), share of |d|^2 in bare u:")
+        print("    " + ", ".join(f"{k}: {v:.2f}" for k, v in by_param.items()
+                                 if v >= 0.01))
+        print("    largest entries:")
+        for name, pixel, comp, share, idx in top_entries:
+            where = f" pixel (y={pixel[0]}, x={pixel[1]})" if pixel else ""
+            part = f"[{comp}]" if comp is not None else ""
+            print(f"      {name}{part}{where}: share {share:.3f}, "
+                  f"value {theta_np[idx]:.4g}")
+
     return {
         "diag_A_mean": diag_mean,
         "diag_A_std": diag_std,
@@ -677,6 +730,9 @@ def assess_inverse_mass_matrix(observations, model, sps,
         "lambda_min": lam_min,
         "cond": cond,
         "implied_max_tree_depth": implied_depth,
+        "top_direction_u": top_dir_u,
+        "top_direction_by_param": by_param,
+        "top_direction_entries": top_entries,
     }
 
 
@@ -1334,7 +1390,13 @@ def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
     r = h - np.einsum("pfb,pbs->pfs", G, K)
     h_norm = np.linalg.norm(h.reshape(-1, n_s), axis=0)
     r_norm = np.linalg.norm(r.reshape(-1, n_s), axis=0)
-    residual_fraction = r_norm / np.where(h_norm > 0, h_norm, 1.0)
+    # Params without photometric dependence (e.g. an AGN centre that only
+    # enters a prior) have h = 0: no cancellation to report (NaN).
+    residual_fraction = np.where(h_norm > 0,
+                                 r_norm / np.where(h_norm > 0, h_norm, 1.0),
+                                 np.nan)
+    finite_res = residual_fraction[np.isfinite(residual_fraction)]
+    min_res = float(finite_res.min()) if finite_res.size else np.inf
 
     def weighted_images(x):
         """(n_pix, n_f, n_s) photometry tangents -> (n_s, n_data) sqrt(W) R x."""
@@ -1410,9 +1472,9 @@ def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
         print(f"    K regularized materially (>10%) in "
               f"{100 * frac_regularized:.1f}% of pixels; data block "
               f"rank-deficient in {100 * frac_rank_deficient:.1f}%")
-        print(f"    residual |h - G K| / |h|: min="
-              f"{residual_fraction.min():.2e}, median="
-              f"{np.median(residual_fraction):.2e}")
+        if finite_res.size:
+            print(f"    residual |h - G K| / |h|: min={min_res:.2e}, "
+                  f"median={float(np.median(finite_res)):.2e}")
         if prior_clipped > 0:
             print(f"    projected prior: clipped negative eigenvalues "
                   f"(sum {prior_clipped:.3e})")
@@ -1422,10 +1484,10 @@ def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
         for lab, g in zip(labels, step_gain):
             print(f"      {lab:>24s}: {g:8.2f}")
     if np.issubdtype(dtype, np.floating) and np.finfo(dtype).bits < 64 and \
-            residual_fraction.min() < 1e-4:
+            min_res < 1e-4:
         warnings.warn(
             "shared_coupling: the compensated photometry derivative cancels "
-            f"to {residual_fraction.min():.1e} of its size for some shared "
+            f"to {min_res:.1e} of its size for some shared "
             "parameter; float32 rounding of the derivatives may then limit "
             "S. Treat that parameter's step_gain as approximate (S itself "
             "stays PSD by construction).", stacklevel=3)
