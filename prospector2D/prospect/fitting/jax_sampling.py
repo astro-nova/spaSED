@@ -1361,17 +1361,30 @@ def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
         n_s, -1)
     grad_neg_prior = jax.grad(lambda u: -log_prior_u(u))
 
-    def hvp(v):
-        return jax.jvp(grad_neg_prior, (u_map,), (v,))[1]
+    def hvp(u, v):
+        return jax.jvp(grad_neg_prior, (u,), (v,))[1]
 
-    HV = np.asarray(jax.lax.map(hvp, jnp.asarray(V, dtype=dtype)),
-                    dtype=np.float64)
+    # The prior is cheap: run its HVPs on CPU, one jitted call per direction.
+    # (Wrapped in lax.map on GPU, this HVP aborted inside XLA's GPU fusion
+    # pass -- "Check failed: common_utilization <=
+    # producer_output_utilization" in GpuMultiOutputFusion.)
+    cpu = jax.devices("cpu")[0]
+    hvp_cpu = jax.jit(hvp, backend="cpu")
+    u_cpu = jax.device_put(u_map, cpu)
+
+    def prior_hvps(rows):
+        return np.stack([
+            np.asarray(hvp_cpu(u_cpu, jax.device_put(
+                np.asarray(r, dtype=dtype), cpu)), dtype=np.float64)
+            for r in rows])
+
+    HV = prior_hvps(V)
     # A PSD approximation is needed where the prior is not log-concave:
     # clip negative eigenvalues of the small projected matrix (inspectable
     # via prior_clipped_eigenvalue_sum). S_K >= S_true then holds for the
     # Gauss-Newton + clipped-prior curvature model, not the exact Hessian.
     S_prior, prior_clipped = _psd_clip(V @ HV.T)
-    HE = np.asarray(jax.lax.map(hvp, basis), dtype=np.float64)
+    HE = prior_hvps(np.asarray(basis))
     A_prior, _ = _psd_clip(HE[:, shared_idx])
 
     S = S_data + S_prior
