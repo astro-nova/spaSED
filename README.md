@@ -4,7 +4,7 @@ Spatially-resolved spectral energy distribution (SED) fitting.
 
 Prospector 2D extends the [Prospector](https://github.com/bd-j/prospector) SED fitting framework (Johnson et al., 2021) to fit all pixels in a multi-wavelength image simultaneously, recovering spatially-resolved maps of stellar population properties (stellar mass, star formation history, dust, metallicity, AGN) across a galaxy.
 
-For step-by-step set-ups of common cases, see [EXAMPLES.md](EXAMPLES.md). The per-pixel spectral model (components, unit conventions, validation against FSPS) is described in [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md), and the algorithms (geometry, resampling, reparameterisation, sampling) in the Sphinx documentation under [docs/](docs/index.rst).
+For step-by-step set-ups of common cases, see [EXAMPLES.md](EXAMPLES.md). The per-pixel spectral model (components, unit conventions, validation against FSPS) is described in [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md), and everything is covered in the Sphinx documentation under [docs/](docs/index.rst), which has three parts: a step-by-step [user's tutorial](docs/tutorial/index.rst), a [technical review](docs/review/index.rst) of how each part works, and an [API summary](docs/api/index.rst).
 
 ## Motivation
 
@@ -346,7 +346,7 @@ result, _ = run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
                          mass_chol=mass_chol, whiten_gmrf=whiten, num_samples=2000)
 ```
 
-These are changes of coordinates only: they affect how efficiently the sampler explores, not the posterior. `assess_inverse_mass_matrix` measures how well a given mass matrix (with or without `mass_chol` and whitening) conditions the posterior at the MAP, which is a quick way to compare choices before a long run. See [docs/algorithm/reparameterization.rst](docs/algorithm/reparameterization.rst) and [docs/algorithm/sampling.rst](docs/algorithm/sampling.rst) for the reasoning.
+These are changes of coordinates only: they affect how efficiently the sampler explores, not the posterior. `assess_inverse_mass_matrix` measures how well a given mass matrix (with or without `mass_chol` and whitening) conditions the posterior at the MAP, which is a quick way to compare choices before a long run. See [docs/review/preconditioning.rst](docs/review/preconditioning.rst) and [docs/review/sampling.rst](docs/review/sampling.rst) for the reasoning.
 
 ### Precision
 
@@ -454,7 +454,7 @@ speculator/
   trained_models/
     prospector_alpha/       # Pre-trained networks (UV, optical, IR)
 
-docs/                       # Sphinx documentation (algorithms, modules)
+docs/                       # Sphinx documentation (tutorial, technical review, API summary)
 EXAMPLES.md                 # worked examples of model set-ups
 MODULAR_SPECTRAL_MODEL.md   # the spectral model in detail
 ```

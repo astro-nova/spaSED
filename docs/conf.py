@@ -1,10 +1,14 @@
 # Configuration file for the Prospector 2D documentation portal.
 # Built with Sphinx + sphinx_rtd_theme.
+#
+# The API summary is written with explicit ``py:`` directives rather than
+# autodoc, so building the documentation does not need JAX, blackjax or the
+# emulator to be importable.
 
 import os
 import sys
 
-# Expose the package for autodoc if needed.
+# Expose the package in case autodoc is used somewhere in the future.
 sys.path.insert(0, os.path.abspath(os.path.join("..", "prospector2D")))
 
 project = "Prospector 2D"

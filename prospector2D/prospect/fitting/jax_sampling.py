@@ -1814,7 +1814,7 @@ def run_jax_nuts(observations, model, sps,
     # rather than mixing, and ESS/convergence will be poor no matter how long
     # you run. Typical fixes, in order of impact: enable float64
     # (jax.config.update("jax_enable_x64", True)), whiten GMRF params + use a
-    # block IMM (mass_chol), and start from a MAP. See docs/algorithm/sampling.
+    # block IMM (mass_chol), and start from a MAP. See docs/review/sampling.rst.
     max_steps = 2 ** max_tree_depth - 1
     frac_maxed = float(np.mean(num_steps >= max_steps))
 
