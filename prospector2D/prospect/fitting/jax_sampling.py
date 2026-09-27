@@ -81,6 +81,21 @@ def _tqdm_progress_bar_scan(num_samples):
 
 
 
+def _map_parameter_scales(model):
+    """Half the central 68% prior interval, in physical parameter units."""
+    scales = np.ones(model.ndim, dtype=np.float64)
+    for name, sl in model.theta_index.items():
+        prior = model.config_dict[name]["prior"]
+        n = sl.stop - sl.start
+        lo = np.asarray(prior.unit_transform(np.full(n, 0.15865525393145707)))
+        hi = np.asarray(prior.unit_transform(np.full(n, 0.8413447460685429)))
+        scale = np.broadcast_to(0.5 * (hi - lo), (n,))
+        if not np.all(np.isfinite(scale) & (scale > 0)):
+            raise ValueError(f"MAP prior scale must be finite and positive: {name}")
+        scales[sl] = scale
+    return scales
+
+
 def run_jax_optimize(observations, model, sps,
                      spatial_priors=None,
                      method="L-BFGS-B",
@@ -90,14 +105,16 @@ def run_jax_optimize(observations, model, sps,
                      n_recenter=1,
                      recenter_min_gain=1.0,
                      verbose=True,
+                     parameterization="auto",
                      **min_opts):
     """Find the MAP estimate via gradient-based optimization.
 
     Uses JAX autodiff for exact gradients and ``scipy.optimize.minimize``
     for the optimizer (no extra dependencies). Optimization is performed
-    in the same unconstrained space used by NUTS; the returned ``u_map``
-    is in **bare-bijection** coordinates regardless of ``center``, so it
-    feeds the IMM estimators and ``assess_inverse_mass_matrix`` unchanged.
+    in scaled physical coordinates with explicit prior bounds for L-BFGS-B
+    scene fits. This avoids false convergence caused by saturated sigmoid
+    derivatives. The returned ``u_map`` remains in **bare-bijection**
+    coordinates, for the IMM estimators and NUTS.
 
     Centering (``center=True``, default) optimizes the reference-centered
     log-posterior (see ``JaxSceneModel.build_log_posterior_fn``) and then
@@ -150,6 +167,13 @@ def run_jax_optimize(observations, model, sps,
     verbose : bool, optional
         Print progress every 10 iterations. Default True.
 
+    parameterization : {"auto", "physical", "unconstrained"}
+        ``auto`` uses scaled physical coordinates for L-BFGS-B when the
+        model exposes a physical posterior; otherwise uses the original
+        unconstrained coordinates. ``physical`` requires L-BFGS-B and that
+        interface. ``unconstrained`` explicitly selects the legacy path.
+        Physical scales are half the central 68% interval of each prior.
+
     **min_opts :
         Extra options forwarded to ``scipy.optimize.minimize`` ``options``.
 
@@ -167,14 +191,20 @@ def run_jax_optimize(observations, model, sps,
         - ``"lnp_offset"`` : float, the final stage's centering constant
         - ``"n_iter"`` : int, optimizer iterations summed over stages
         - ``"n_fev"`` : int, function evaluations summed over stages
-        - ``"success"`` : bool, scipy convergence flag (final stage)
-        - ``"message"`` : str, scipy termination message (final stage)
-        - ``"scipy_result"`` : final stage's ``OptimizeResult`` (NOTE:
-          ``res.x`` is in the final stage's *centered* coordinates; use
-          ``"u_map"`` for the bare-space optimum)
+        - ``"success"`` : for physical optimization, requires both SciPy
+          success and the projected-gradient stopping criterion; for the
+          legacy path, the SciPy flag alone
+        - ``"scipy_success"`` : original SciPy convergence flag (final stage)
+        - ``"projected_gradient_norm"``, ``gradient_converged`` : physical
+          optimization stationarity diagnostics (None for the legacy path)
+        - ``"parameterization"`` : actual coordinates used by the optimizer
+        - ``"message"`` : termination message, including a failed gradient check
+        - ``"scipy_result"`` : final stage's ``OptimizeResult``; ``res.x``
+          uses the reported parameterization and final stage's centering.
+          Use ``"u_map"`` for the bare-space optimum.
         - ``"history"`` : list of (iter, -lnP_absolute) tuples across stages
-        - ``"constrain_fn"`` : the final stage's bijection (input is the
-          centered coordinate when ``center=True``; carries ``.z_to_u``)
+        - ``"constrain_fn"`` : maps final-stage optimizer coordinates to
+          physical parameters; ``.z_to_u`` maps them to bare NUTS coordinates
 
     duration : float
         Wall time in seconds.
@@ -182,7 +212,12 @@ def run_jax_optimize(observations, model, sps,
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
+    if parameterization not in ("auto", "physical", "unconstrained"):
+        raise ValueError("parameterization must be auto, physical, or unconstrained")
+    if parameterization == "physical" and method.upper() != "L-BFGS-B":
+        raise ValueError("physical MAP coordinates require method='L-BFGS-B'")
     ndim = model.ndim
+    theta_best = np.asarray(model.theta, dtype=np.float64).copy()
     n_stages = 1 + max(0, int(n_recenter)) if center else 1
     if verbose:
         print(f"JAX MAP optimization: {ndim} free parameters, "
@@ -200,27 +235,63 @@ def run_jax_optimize(observations, model, sps,
             model.build_log_posterior_fn(
                 observations, sps, spatial_priors=spatial_priors, u_ref=u_ref,
                 include_transform_jacobian=False)
-        lnp_offset = float(getattr(log_posterior_fn, "lnp_offset", 0.0))
+        physical = (method.upper() == "L-BFGS-B"
+                    and parameterization != "unconstrained"
+                    and hasattr(log_posterior_fn, "physical"))
+        if parameterization == "physical" and not physical:
+            raise TypeError("model must expose log_posterior.physical")
+        optimizer_bounds = None
+        if physical:
+            posterior = log_posterior_fn.physical
+            lower, upper = posterior.bounds
+            if stage == 0:
+                scales = _map_parameter_scales(model)
+                theta_best = np.clip(theta_best, lower, upper)
+            origin = theta_best.copy() if center else np.zeros(ndim)
+            origin_j = jnp.asarray(origin, dtype=_float_dtype())
+            scales_j = jnp.asarray(scales, dtype=_float_dtype())
+            lower_j = jnp.asarray(lower, dtype=_float_dtype())
+            upper_j = jnp.asarray(upper, dtype=_float_dtype())
+
+            def optimizer_to_theta(x):
+                theta = origin_j + scales_j * x
+                # SciPy enforces bounds. Only correct endpoint round-off;
+                # preserve the one-sided physical gradient at the boundary.
+                correction = jnp.clip(theta, lower_j, upper_j) - theta
+                return theta + jax.lax.stop_gradient(correction)
+
+            def optimizer_to_u(x):
+                return constrain_fn.z_to_u(
+                    unconstrain_fn(optimizer_to_theta(x)))
+
+            optimizer_to_theta.z_to_u = optimizer_to_u
+            objective = lambda x: posterior(optimizer_to_theta(x))
+            optimizer_bounds = np.column_stack(
+                ((lower - origin) / scales, (upper - origin) / scales))
+            u0_np = (theta_best - origin) / scales
+            lnp_offset = float(posterior.lnp_offset)
+            if verbose and stage == 0:
+                print("  MAP coordinates: scaled physical parameters with explicit bounds")
+        else:
+            optimizer_to_theta = constrain_fn
+            objective = log_posterior_fn
+            lnp_offset = float(getattr(log_posterior_fn, "lnp_offset", 0.0))
+            if stage == 0:
+                u0 = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
+            else:
+                u0 = jnp.zeros(ndim, dtype=_float_dtype())
+            u0_np = np.asarray(u0, dtype=np.float64)
 
         # JIT a combined value+grad of -log_posterior (we minimize).
         # Recompiled per stage (the reference constants change).
         @jax.jit
         def neg_value_and_grad(u):
-            val, grad = jax.value_and_grad(log_posterior_fn)(u)
+            val, grad = jax.value_and_grad(objective)(u)
             return -val, -grad
-
-        # Initial position: stage 0 starts from model.theta (exactly the
-        # origin when centered); re-centered stages start at the previous
-        # optimum, which IS the origin of the new coordinates.
-        if stage == 0:
-            u0 = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
-        else:
-            u0 = jnp.zeros(ndim, dtype=_float_dtype())
-        u0_np = np.asarray(u0, dtype=np.float64)
 
         # Trigger compilation (separates compile time from optimize time)
         t_compile = time.time()
-        val0, _ = neg_value_and_grad(u0)
+        val0, _ = neg_value_and_grad(jnp.asarray(u0_np, dtype=_float_dtype()))
         val0.block_until_ready()
         t_compile = time.time() - t_compile
         if verbose:
@@ -253,16 +324,20 @@ def run_jax_optimize(observations, model, sps,
 
         res = minimize(
             scipy_objective, u0_np,
-            jac=True, method=method, tol=tol,
+            jac=True, method=method, tol=tol, bounds=optimizer_bounds,
             callback=callback, options=options,
         )
         total_nit += int(res.nit)
         total_nfev += int(res.nfev)
 
+        # A failed line search can report a non-finite trial value while
+        # res.x still holds a finite accepted iterate. Evaluate that point.
+        res.fun, res.jac = scipy_objective(res.x)
+        if not np.isfinite(res.fun) or not np.all(np.isfinite(res.jac)):
+            raise FloatingPointError("MAP optimizer returned a non-finite value or gradient")
         u_best = jnp.asarray(res.x, dtype=_float_dtype())
-        # Bare-bijection coordinates of the current best (identity when
-        # center=False).
-        u_map_bare = np.asarray(constrain_fn.z_to_u(u_best))
+        theta_best = np.asarray(optimizer_to_theta(u_best))
+        u_map_bare = np.asarray(optimizer_to_theta.z_to_u(u_best))
         # The gain in lnp this stage = the centered objective scipy actually
         # minimized (it starts each re-centered stage at ~0; the offset
         # cancels in the difference).
@@ -282,11 +357,26 @@ def run_jax_optimize(observations, model, sps,
 
     duration = time.time() - t_start
 
-    theta_map = np.asarray(constrain_fn(u_best))
+    theta_map = theta_best
     final_lnp = float(-res.fun) + lnp_offset
+    projected_gradient_norm = gradient_converged = None
+    success = bool(res.success)
+    message = str(res.message)
+    if physical:
+        # Projected gradient is zero for an outward gradient at a valid
+        # constrained optimum, but detects inward improvements at a bound.
+        projected = res.x - np.clip(res.x - res.jac,
+                                    optimizer_bounds[:, 0], optimizer_bounds[:, 1])
+        projected_gradient_norm = float(np.max(np.abs(projected)))
+        gtol = min_opts.get("gtol", tol if tol is not None else 1e-5)
+        gradient_converged = projected_gradient_norm <= gtol
+        success = success and gradient_converged
+        if not gradient_converged:
+            message += (f"; projected gradient {projected_gradient_norm:.3e} "
+                        f"exceeds gtol={gtol:g}")
 
     if verbose:
-        print(f"  Converged: {res.success} ({res.message})")
+        print(f"  Converged: {success} ({message})")
         print(f"  Final lnP = {final_lnp:.6e}, iters = {total_nit}, "
               f"fevals = {total_nfev}")
         print(f"  Wall time: {duration:.1f}s")
@@ -298,11 +388,15 @@ def run_jax_optimize(observations, model, sps,
         "lnp_offset": lnp_offset,
         "n_iter": total_nit,
         "n_fev": total_nfev,
-        "success": bool(res.success),
-        "message": str(res.message),
+        "success": success,
+        "scipy_success": bool(res.success),
+        "projected_gradient_norm": projected_gradient_norm,
+        "gradient_converged": gradient_converged,
+        "parameterization": "physical" if physical else "unconstrained",
+        "message": message,
         "scipy_result": res,
         "history": history,
-        "constrain_fn": constrain_fn,
+        "constrain_fn": optimizer_to_theta,
     }
     return result, duration
 

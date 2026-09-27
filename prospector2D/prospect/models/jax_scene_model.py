@@ -1102,7 +1102,10 @@ class JaxSceneModel(ProspectorParams):
         log_posterior_fn : callable
             ``f(u) -> float`` where ``u`` lives in (sampling) unconstrained
             space. When ``u_ref`` is set, carries an ``lnp_offset`` float
-            attribute (the dropped constant).
+            attribute (the dropped constant). Its ``physical`` callable
+            evaluates the posterior directly at ``theta``, without a
+            transform Jacobian. It carries its own ``lnp_offset`` and
+            ``bounds`` for bounded MAP optimization.
         constrain_fn : callable
             ``f(u) -> theta`` maps unconstrained to physical parameters.
         unconstrain_fn : callable
@@ -1472,22 +1475,9 @@ class JaxSceneModel(ProspectorParams):
                 a_ref_list.append(w * r)
                 chi2_ref += float(jnp.sum(w * r * r))
 
-        def log_posterior(u):
-            # Sampling space -> existing unconstrained space.
-            # Mass transform first, then spatial whitening. Pixel-dependent
-            # blocks generally do not commute with whitening; preserve order.
-            # The u_ref shift is outermost: the sampling variable is the
-            # offset from the reference point (O(posterior width), which is
-            # what keeps float32 leapfrog position updates from quantizing).
-            u_eff = apply_mass_transform(u)
-            u_eff = apply_whitening(u_eff)
-            if centered:
-                u_eff = u_ref_j + u_eff
-
-            # --- Transform to constrained (physical) space ---
-            theta = constrain(u_eff)
-            lnp_jacobian = (log_det_jacobian(u_eff) - ldj_ref
-                            if include_transform_jacobian else 0.0)
+        def physical_log_posterior(theta):
+            # Direct evaluation avoids saturated sigmoid derivatives during
+            # MAP optimization, including at an exact physical boundary.
             lnp_parameter = (parameter_log_prior(theta)
                              - lnp_parameter_ref)
 
@@ -1536,7 +1526,22 @@ class JaxSceneModel(ProspectorParams):
                     theta, theta_index, spatial_names, spatial_npp,
                     n_y, n_x, config_dict=config_dict) - lnp_spatial_ref
 
-            return lnp_parameter + lnp_jacobian + lnp_data + lnp_spatial
+            return lnp_parameter + lnp_data + lnp_spatial
+
+        def log_posterior(u):
+            # Mass transform first, then whitening, then reference shift.
+            u_eff = apply_whitening(apply_mass_transform(u))
+            if centered:
+                u_eff = u_ref_j + u_eff
+            lnp_jacobian = (log_det_jacobian(u_eff) - ldj_ref
+                            if include_transform_jacobian else 0.0)
+            return physical_log_posterior(constrain(u_eff)) + lnp_jacobian
+
+        physical_log_posterior.lnp_offset = (
+            -0.5 * chi2_ref + lnp_parameter_ref + lnp_spatial_ref
+            if centered else 0.0)
+        physical_log_posterior.bounds = (all_lo.copy(), all_hi.copy())
+        log_posterior.physical = physical_log_posterior
 
         # Constant dropped by the centering: raw lnp = returned lnp + offset.
         log_posterior.lnp_offset = (
