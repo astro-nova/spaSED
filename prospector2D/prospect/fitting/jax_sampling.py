@@ -185,7 +185,9 @@ def run_jax_optimize(observations, model, sps,
         - ``"theta_map"`` : ndarray, MAP estimate in physical parameter space
         - ``"u_map"`` : ndarray, MAP in **bare** unconstrained space (feed to
           the IMM estimators; ``run_jax_nuts`` recenters itself from
-          ``model.theta``)
+          ``model.theta``). Exact doubly bounded endpoints in ``theta_map``
+          map to a finite interior initialization, 1e-4 of the interval
+          inward; ``theta_map`` itself retains the optimizer's boundary value.
         - ``"log_posterior"`` : float, **absolute** log-posterior at MAP
           (centered value + offset; comparable across runs)
         - ``"lnp_offset"`` : float, the final stage's centering constant

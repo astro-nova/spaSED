@@ -1110,6 +1110,9 @@ class JaxSceneModel(ProspectorParams):
             ``f(u) -> theta`` maps unconstrained to physical parameters.
         unconstrain_fn : callable
             ``f(theta) -> u`` maps physical parameters to unconstrained.
+            For doubly bounded parameters, numerical endpoints are moved
+            inward by 1e-4 of the interval before conversion. Interior
+            values retain their inverse; the sampling transform is unchanged.
         """
         dependent = [name for name, info in self.config_dict.items()
                      if info.get("depends_on") is not None]
@@ -1205,11 +1208,21 @@ class JaxSceneModel(ProspectorParams):
             return theta
 
         def unconstrain(theta):
-            """Map constrained theta -> unconstrained u (per-element)."""
+            """Map theta -> u, using finite interior starts at endpoints."""
             # Normalized position in [0,1] for doubly-bounded dims
             t = (theta - lo_j) / w_j
             limits = jnp.finfo(theta.dtype)
             t_safe = jnp.clip(t, limits.tiny, 1.0 - limits.eps / 2)
+            # A boundary MAP has no finite logit. Using finfo.tiny at the
+            # lower bound gives u ~ -87 in float32, deep in a numerically
+            # saturated tail. Use a modest interior initialization on BOTH
+            # sides (|u| ~ 9.21), without clipping valid near-boundary values.
+            # This only chooses a start/reference for numerical endpoints;
+            # constrain() and the NUTS log-Jacobian still allow all real u.
+            boundary_fraction = 1e-4
+            t_safe = jnp.where(t <= 0.0, boundary_fraction,
+                              jnp.where(t >= 1.0, 1.0 - boundary_fraction,
+                                        t_safe))
             u = jnp.where(ttype_j == 1, jnp.log(t_safe) - jnp.log1p(-t_safe),
                 jnp.where(ttype_j == 2, jnp.log(jnp.maximum(theta - lo_j, 1e-30)),
                 jnp.where(ttype_j == 3, -jnp.log(jnp.maximum(hi_j - theta, 1e-30)),
