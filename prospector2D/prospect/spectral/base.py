@@ -656,6 +656,12 @@ class SpectralModel:
         for spec in extra:
             self._add_param(spec, "ties")
         self._tie_parameters()
+        # parameters computed by a Derived component are not free parameters
+        self.derived_parameters = OrderedDict()
+        for c in self.components:
+            for name in getattr(c, "outputs_params", ()):
+                if name in self.parameters:
+                    self.derived_parameters[name] = self.parameters.pop(name)
 
     def _tie_parameters(self):
         """Move ``param_ties`` targets out of the parameter list."""
@@ -822,7 +828,9 @@ class SpectralModel:
                 for orig, cur in comp._param_rename.items():
                     comp_p[orig] = p[cur]
             out = comp(comp_p, q, ctx, xp)
-            p.update(out.params)
+            for k, v in out.params.items():
+                spec = self.derived_parameters.get(k)
+                p[k] = v if spec is None else pixel_param({k: v}, spec, n_pix, xp)
             for k, v in out.quantities.items():
                 provided[(comp.name, k)] = v
             for ch, v in out.continuum.items():

@@ -489,6 +489,9 @@ DEFAULT_CHANNEL_SCREENS = {
     "agn": ("diffuse", "agn"),
     "agn_torus": ("diffuse",),         # FSPS: torus seen through dust2
     "agn_lines": (),          # Prospector adds AGN lines unattenuated
+    "agn_broad": ("diffuse", "agn"),     # broad-line region: seen like the disk
+    "agn_feii": ("diffuse", "agn"),
+    "agn_balmer": ("diffuse", "agn"),
 }
 
 #: screen name -> the L_absorbed_* bucket it feeds (task 3.1 split); screens

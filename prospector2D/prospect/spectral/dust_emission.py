@@ -31,7 +31,8 @@ from .base import Emitter, Parameter, ChannelInfo, Output, LN_FLOOR, LN10
 from ..sources.constants import lightspeed
 
 __all__ = ["DustEmission", "DEFAULT_DUST_EMISSION_TABLE", "ln_planck_nu",
-           "ModifiedBlackbody", "Casey12", "TwoComponentDust", "NDTemplateDust"]
+           "ModifiedBlackbody", "Casey12", "TwoComponentDust", "NDTemplateDust",
+           "nd_multilinear"]
 
 DEFAULT_DUST_EMISSION_TABLE = os.path.join(os.path.dirname(__file__), "data",
                                            "dust_emission_dl07.npz")
@@ -157,6 +158,38 @@ def ln_planck_nu(wave, T, xp):
 def _ln_one_minus_exp(tau, xp):
     """ln(1 - e^-tau), accurate for small and large tau."""
     return xp.log(-xp.expm1(-tau))
+
+
+def nd_multilinear(table, axes, xs, xp, mix=None):
+    """Multilinear, clamped interpolation of ``table`` (prod(len(axes)), F) -> (n_pix, F).
+
+    ``xs`` are per-pixel coordinates, one per axis.  The axis with index
+    ``mix`` (length 2) is instead mixed linearly with weight ``clip(x, 0, 1)``.
+    Cost 2**len(axes) row gathers.
+    """
+    shape = [len(a) for a in axes]
+    strides = np.cumprod([1] + shape[::-1])[::-1][1:]
+    idx, wts = [], []
+    for k, (ax, x) in enumerate(zip(axes, xs)):
+        if k == mix:
+            g = xp.clip(x, 0.0, 1.0)
+            idx.append((0, 1))
+            wts.append((1 - g, g))
+            continue
+        gx = xp.asarray(np.asarray(ax, dtype=float))
+        i = xp.clip(xp.searchsorted(gx, x, side="right") - 1, 0, len(ax) - 2)
+        f = xp.clip((x - gx[i]) / (gx[i + 1] - gx[i]), 0.0, 1.0)
+        idx.append((i, i + 1))
+        wts.append((1 - f, f))
+    out = 0.0
+    for corner in range(2**len(axes)):
+        flat_i, w = 0, 1.0
+        for k in range(len(axes)):
+            bit = (corner >> k) & 1
+            flat_i = flat_i + idx[k][bit] * int(strides[k])
+            w = w * wts[k][bit]
+        out = out + w[:, None] * table[flat_i]
+    return out
 
 
 class _EnergyBalanceEmitter(Emitter):
@@ -417,28 +450,6 @@ class NDTemplateDust(_EnergyBalanceEmitter):
         self._flat = on / self._scale
 
     def ln_shape(self, p, xp):
-        shape = [len(a) for a in self._axes]
-        strides = np.cumprod([1] + shape[::-1])[::-1][1:]
-        idx, wts = [], []
-        for k, (ax, pn) in enumerate(zip(self._axes, self._pnames)):
-            x = p[pn]
-            if k == self._mix:
-                g = xp.clip(x, 0.0, 1.0)
-                idx.append((xp.zeros_like(g, dtype=int), xp.ones_like(g, dtype=int)))
-                wts.append((1 - g, g))
-                continue
-            gx = xp.asarray(ax)
-            i = xp.clip(xp.searchsorted(gx, x, side="right") - 1, 0, len(ax) - 2)
-            f = xp.clip((x - gx[i]) / (gx[i + 1] - gx[i]), 0.0, 1.0)
-            idx.append((i, i + 1))
-            wts.append((1 - f, f))
-        table = self.const("_flat", xp)
-        out = 0.0
-        for corner in range(2**len(self._axes)):
-            flat_i, w = 0, 1.0
-            for k in range(len(self._axes)):
-                bit = (corner >> k) & 1
-                flat_i = flat_i + idx[k][bit] * int(strides[k])
-                w = w * wts[k][bit]
-            out = out + w[:, None] * table[flat_i]
+        xs = [p[pn] for pn in self._pnames]
+        out = nd_multilinear(self.const("_flat", xp), self._axes, xs, xp, mix=self._mix)
         return xp.log(xp.maximum(out, 1e-30))
