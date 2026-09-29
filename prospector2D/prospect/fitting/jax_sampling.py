@@ -21,7 +21,7 @@ try:
 except ImportError:
     HAS_TQDM = False
 
-from ..models.spatial_priors import SpatialPriorSet
+from ..priors import SpatialPriorSet
 # Canonical implementation lives next to the mass_chol transform it must
 # match (jax_scene_model); the block-IMM estimators share it.
 from ..models.jax_scene_model import _build_pixel_block_indices
@@ -1034,7 +1034,7 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
     bij_add : ndarray of shape ``(n_pix, n_block)``
         Per-(pixel, block-column) bijection log-Jacobian Hessian contribution.
     """
-    from ..models.spatial_priors import GMRFPrior, RadialAGNPrior  # avoid cycle
+    from ..priors import GMRFPrior, RadialAGNPrior
 
     n_pix = pixel_block_indices.shape[0]
     n_block = pixel_block_indices.shape[1]
@@ -1149,7 +1149,7 @@ def _gn_parameter_prior_blocks(model, constrain_fn, u_map,
     Prospector priors need not be Gaussian.  Differentiating the actual JAX
     prior also captures the chain rule through each parameter bijection.
     """
-    from ..models.jax_priors import build_parameter_log_prior
+    from ..priors.parameter_prior import build_parameter_log_prior
 
     log_prior_theta = build_parameter_log_prior(
         model.config_dict, model.theta_index)

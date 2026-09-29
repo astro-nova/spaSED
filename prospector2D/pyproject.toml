@@ -55,7 +55,7 @@ include = ["prospect*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"prospect.models.prior_data" = ["*.txt"]
+"prospect.priors.prior_data" = ["*.txt"]
 "prospect.sources.agn_data" = ["*.txt"]
 "prospect.spectral" = ["data/*.npz"]
 

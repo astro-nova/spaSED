@@ -23,7 +23,7 @@ try:
 except ImportError:
     HAS_TQDM = False
 
-from ..models.spatial_priors import SpatialPriorSet
+from ..priors import SpatialPriorSet
 from ..utils.jax_dtype import float_dtype as _float_dtype
 from .jax_sampling import _constrain_samples_on_cpu
 

@@ -7,7 +7,7 @@ from prospect.sources import AGNSSPBasis
 from prospect.models import SpecModel, templates, priors, sedmodel
 from prospect.observation import Spectrum, Photometry
 from prospect.models.templates import TemplateLibrary
-from prospect.models import priors_beta
+from prospect.priors import beta as priors_beta
 
 @pytest.fixture
 def build_sps(zcontinuous=1, compute_vega_mags=False, **extras):

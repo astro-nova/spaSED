@@ -8,8 +8,8 @@ that can be used as a starting point and then combined or altered.
 from copy import deepcopy
 import numpy as np
 import os
-from . import priors
-from . import priors_beta
+from ..priors import distributions as priors
+from ..priors import beta as priors_beta
 from . import transforms, hyperparam_transforms
 
 __all__ = ["TemplateLibrary",

@@ -10,7 +10,7 @@ from scipy.interpolate import interp1d
 from scipy.ndimage import gaussian_filter1d
 from scipy.stats import kstest
 from unittest.mock import patch, MagicMock
-from prospect.models import priors_beta
+from prospect.priors import beta as priors_beta
 
 
 class TestInstantiation:

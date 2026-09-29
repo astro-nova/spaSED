@@ -9,7 +9,7 @@ jnp = jax.numpy
 
 from sedpy.observate import Filter
 
-from prospect.models import priors
+from prospect import priors
 from prospect.models.jax_scene_model import (
     JaxSceneModel, _H0, _Om0, _c_km_s, _luminosity_distance_mpc,
     _project_image, jax_predict,

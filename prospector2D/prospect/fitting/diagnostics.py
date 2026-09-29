@@ -19,8 +19,8 @@ from ..models.jax_scene_model import (
     _rebin, _luminosity_distance_mpc, PreparedFilterProjection,
     _spectral_model_fluxes,
 )
-from ..models.jax_priors import build_parameter_log_prior
-from ..models.spatial_priors import SpatialPriorSet
+from ..priors.parameter_prior import build_parameter_log_prior
+from ..priors import SpatialPriorSet
 from ..spectral.base import SpectralModel
 from ..utils.jax_dtype import float_dtype as _float_dtype
 

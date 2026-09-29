@@ -649,7 +649,7 @@ def get_cmap(color, levels):
 
 
 def demo(ndim=3, nsample=int(1e4)):
-    from prospect.models.priors import Normal
+    from prospect.priors import Normal
     means = np.random.uniform(-3, 3, size=(ndim,))
     sigmas = np.random.uniform(1, 5, size=(ndim,))
     labels = ["x{}".format(i) for i in range(ndim)]

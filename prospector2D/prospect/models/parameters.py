@@ -11,7 +11,7 @@ from copy import deepcopy
 import inspect
 import warnings
 import numpy as np
-from . import priors
+from ..priors import distributions as priors
 from .templates import describe
 
 

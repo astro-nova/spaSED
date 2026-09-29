@@ -9,9 +9,9 @@ import jax.numpy as jnp
 from jax.scipy.signal import fftconvolve
 
 from .parameters import ProspectorParams
-from .jax_priors import build_parameter_log_prior
-from .spatial_priors import (SpatialPriorSet, GMRFPrior, gmrf_dct_eigenvalues,
-                             gmrf_whiten_inverse, gmrf_whiten_forward)
+from ..priors.parameter_prior import build_parameter_log_prior
+from ..priors import (SpatialPriorSet, GMRFPrior, gmrf_dct_eigenvalues,
+                      gmrf_whiten_inverse, gmrf_whiten_forward)
 from .image_geometry import (overlap_matrix_1d as _physical_overlap_matrix_1d,
                              circular_aperture_weights, pixel_center,
                              covering_size, resample_flux, resample_psf)

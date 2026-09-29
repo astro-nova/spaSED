@@ -31,7 +31,7 @@ def _nebular_paths(nebular, sps_kwargs, auto_build):
 
 
 def _default_free():
-    from ..models import priors
+    from .. import priors
     T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
     return {"logmass": T(6.0, 12.0),
             "logzsol": T(-1.98, 0.19),

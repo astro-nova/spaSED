@@ -9,7 +9,7 @@ SFR ratios of the stochastic SFH prior.
 
 import numpy as np
 import scipy
-from . import priors
+from ..priors import distributions as priors
 from . import hyperparam_transforms as transforms
 from .parameters import ProspectorParams
 

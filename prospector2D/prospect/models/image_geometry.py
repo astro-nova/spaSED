@@ -54,7 +54,7 @@ def observation_to_model_pixel(position, observation, pixel_grid):
     at integers. Uses the observation's ``pixel_scale`` and
     ``spatial_offset`` and the grid's ``pixel_scale``, exactly as the
     forward model aligns the two grids. Useful for placing a
-    :class:`~prospect.models.spatial_priors.RadialAGNPrior` centre on a peak
+    :class:`~prospect.priors.RadialAGNPrior` centre on a peak
     measured in an observed image.
     """
     shape = np.shape(observation.flux)
