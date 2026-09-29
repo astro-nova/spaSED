@@ -3,6 +3,26 @@
 Status: **plan only, nothing implemented.** Written 2026-09-29. Background and literature are in
 `SPASED_MODEL_IDEAS.md`. Section numbers there are referred to as "Ideas §n".
 
+## Session status (2026-09-29): implemented, not yet run
+
+- **Done:**
+  - Phase 0.1, 0.3 and 0.5
+  - Phase 1 (FSPS builders, `SSPStars`, SFH families, `presets.prospector_alpha`)
+  - Phase 2, except MW foreground and joint priors
+  - Phase 3.1–3.4, except the DL14/THEMIS/Dale14 *builders*: `NDTemplateDust` reads any
+    `nd_template` table, but the source-file parsers need the real files to write
+  - Phase 4, except photoionisation-grid narrow lines: grid availability is unknown, so
+    Richardson+14 stays the default
+  - Polar dust (as a documented recipe)
+  - `scripts/build_spased_data.py`
+- **Simplified:** FSPS nebular emission uses the existing FSPS Cloudy × Q(t, Z*) tables per
+  young window, driven by `sfr_young`. This is exact for bins; for parametric SFHs it assumes
+  constant SFR within each young window. The per-SSP-age table (`fsps_nebular_ssp` schema) is
+  not built.
+- **Parametric SFHs** use FSPS's interpolation rule but not its exact quadrature; bins are
+  FSPS-exact.
+- **Nothing has been executed.** Run the server checklist first.
+
 ## Current session scope (branch `modules_rework`), overrides the full plan below
 
 - **Stellar library: FSPS only.** SSP grids and the per-bin basis are built from python-fsps.

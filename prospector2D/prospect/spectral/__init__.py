@@ -16,6 +16,15 @@ or use the emulator for the dust-free stars only and model the rest::
                         NebularLines(), DustAttenuation("kc13"),
                         DustEmission(), AGNTorus("fagn")])
 
+or exact FSPS stellar spectra from precomputed tables, with a chosen SFH::
+
+    sm = SpectralModel([SSPStars("prospector_alpha_z0.3000", basis="bins"),
+                        NebularLines(), NebularContinuum(),
+                        DustAttenuation("salim18"), Casey12()])
+    sm = SpectralModel([SSPStars(basis="ssp", sfh=DelayedTauSFH()), ...])
+
+or a named configuration: ``presets.prospector_alpha(zred)``.
+
 See ``MODULAR_SPECTRAL_MODEL.md`` at the repository root for conventions.
 """
 
@@ -38,6 +47,10 @@ except ImportError:      # pragma: no cover
 
 from .young import *
 from .dust_emission import *
+from .data import (data_dir, table_path, save_table, load_table, SCHEMAS, validate,
+                   SchemaError, MetaMismatchError)
+from .ssp import *
+from . import presets
 
 
 def as_spectral_model(sps, backend=None):

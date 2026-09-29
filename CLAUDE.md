@@ -61,12 +61,20 @@ prospector2D/prospect/
   spectral/                 # modular per-pixel spectral model (xp-generic; used with JAX in the scene model)
     base.py                 # SpectralModel, Emitter/Stage/Derived, quantity resolution, ties, param_ties, scene_configs
     speculator.py           # SpeculatorContinuum (stock networks; intrinsic mode + young split; max_resolution)
+    ssp.py                  # SSPStars: exact FSPS stars from $SPASED_DATA tables (bins or SSP basis) + chosen SFH
+    presets.py              # named configurations, e.g. prospector_alpha(zred, backend="fsps_bins"|"speculator")
+    data.py                 # $SPASED_DATA registry (default ~/.spased): save/load/validate tables with meta pins
+    builders/               # offline table builders: fsps.py (SSP grid, FastStepBasis-exact bin basis, nebular), agn.py (FeII, SKIRTOR)
     young.py                # YoungStars (<10 Myr stars per unit SFR, FSPS table)
     nebular.py              # NebularLines / NebularContinuum (tied to sfr_young, logzsol)
-    dust_emission.py        # DustEmission (DL07, energy balance incl. self-absorption)
-    agn.py                  # AGNDisk (Temple+21, Wang+24), AGNLines (Richardson+14), AGNTorus (Nenkova+08)
-    attenuation.py          # DustAttenuation stage (FSPS curves), provides L_absorbed, tau_diffuse
-    igm.py, sfh.py, cosmology.py
+    dust_emission.py        # DustEmission (DL07), ModifiedBlackbody, Casey12, TwoComponentDust (MAGPHYS-like), NDTemplateDust; energy balance
+    agn.py                  # AGNDisk (Temple+21, Wang+24, broken power law), AGNLines (Richardson+14), AGNBroadLines (VdB01),
+                            # AGNBalmerContinuum, AGNFeII, AGNTorus (Nenkova+08; fagn/absolute/disk), AGNTorusTable (SKIRTOR)
+    attenuation.py          # DustAttenuation (kc13, calzetti, salim18, noll09, ccm89, f99, g03_*; f_unobscured screens),
+                            # provides L_absorbed (+ _birth/_diffuse/_agn split), tau_diffuse
+    sfh.py                  # continuity helpers; SFH families for SSPStars: ContinuityBins, DirichletBins,
+                            # Exponential/DelayedTau/Constant/Burst/DoublePowerLaw/LogNormal SFH
+    igm.py, cosmology.py
     build_tables.py         # builds all data tables from $SPS_HOME (needs python-fsps)
     data/                   # shipped .npz tables (nebular, young stars, DL07, torus)
   sources/
@@ -129,7 +137,7 @@ cd prospector2D && python -m pytest tests/
 ```
 
 Many tests don't require JAX (they exercise upstream 1D Prospector). 2D/JAX-specific tests `pytest.importorskip` JAX/blackjax/speculator or are skipped if JAX is unavailable.
-`tests/test_spectral_model.py` needs neither FSPS nor the emulator. The original Prospector tests need `$SPS_HOME` (FSPS data); `tests/test_spectral_fsps.py` also needs python-fsps, and `SPECULATOR_MODEL_DIR` for the emulator-convention check. `sedpy` on PyPI is a different package; install `astro-sedpy`.
+`tests/test_spectral_model.py` needs neither FSPS nor the emulator; nor do `test_ssp.py`, `test_attenuation.py`, `test_dust_emission.py`, `test_agn_modules.py`, `test_spectral_infra.py` (synthetic tables in a temporary `$SPASED_DATA`). `test_ssp_fsps.py` needs python-fsps and builds its own small tables. Built tables live in `$SPASED_DATA` (default `~/.spased`): `python scripts/build_spased_data.py prospector-alpha --zred <z>`. The original Prospector tests need `$SPS_HOME` (FSPS data); `tests/test_spectral_fsps.py` also needs python-fsps, and `SPECULATOR_MODEL_DIR` for the emulator-convention check. `sedpy` on PyPI is a different package; install `astro-sedpy`.
 
 ## Dependencies
 

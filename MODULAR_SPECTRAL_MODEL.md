@@ -209,6 +209,89 @@ stellar luminosities with a `Derived` component (`L_bol_star + L_bol_young`) and
 it. The tables are built with `scripts/build_spectral_tables.py`, so a different IMF or isochrone
 set means one rebuild.
 
+## Exact FSPS stars without an emulator (`SSPStars`)
+
+`SSPStars` computes the stellar continuum as `L_nu = sum W[pix, Z, age] S[Z, age, lambda]`, with
+the tables `S` built from python-fsps once (`scripts/build_spased_data.py`, stored in
+`$SPASED_DATA`, default `~/.spased`). It is one dense `(n_pix, n_cols) @ (n_cols, n_wave)` matmul
+per channel, so there is no emulator error and no per-pixel × per-age × wavelength array.
+
+- **`basis="bins"`**: FSPS's own `sfh=3` spectrum of unit mass in each fixed age bin, built
+  exactly like Prospector's `FastStepBasis` and split at `t_esc` (young/old channels). With FSPS's
+  metallicity rule (`zinterp="reference"`: linear in flux between nodes in log Z, index clamped,
+  weight not, as `ztinterp.f90`) this reproduces `FastStepBasis` spectra; `verify_bin_basis`
+  measures it. SFHs: `ContinuityBins` (bounded `logsfr_ratios`), `DirichletBins` (`z_fraction`).
+  Needs `zred` fixed at the table's value (the bins depend on it).
+- **`basis="ssp"`**: every FSPS SSP; parametric SFHs integrated on a fine time grid with FSPS's
+  linear-in-log-age SSP interpolation: `ExponentialSFH`, `DelayedTauSFH` (`tage`, `tau` in Gyr),
+  `ConstantSFH`, `BurstSFH` (`burst_logage`), `DoublePowerLawSFH` (`dpl_tau`, `dpl_alpha`,
+  `dpl_beta`, Bagpipes' form), `LogNormalSFH` (`lognorm_t0`, `lognorm_tau`). Works with a free
+  `zred` (SF is cut at the age of the universe). Not bit-level FSPS parity (FSPS's own
+  quadrature differs), unlike the bins.
+- `zinterp="mdf"` replaces single-metallicity interpolation with a Gaussian metallicity
+  distribution of width `logzsol_sigma`: a different physical model, opt-in.
+- Provides `sfr_young`, `logzsol`, `mass_formed`, `mass_surviving`, `L_bol_star` (FSPS L_bol),
+  `ln_L5500(_intrinsic)` and, for `ssp`, `Q_H`. Nebular emission: `NebularLines` /
+  `NebularContinuum` with the FSPS tables built by `build_fsps_nebular_tables` (FSPS's Cloudy
+  grids × Q(t, Z*) of the same SSPs), driven by `sfr_young`. For a continuity SFH the first bin
+  (0-30 Myr) has constant SFR, so this is exactly what FSPS adds; for parametric SFHs it assumes
+  constant SFR within each young window.
+
+```python
+# on the server, once per redshift:  python scripts/build_spased_data.py prospector-alpha --zred 0.3
+from prospect.spectral import presets
+sm, shared, spatial = presets.prospector_alpha(0.3)                   # fsps_bins backend
+sm, shared, spatial = presets.prospector_alpha(0.3, backend="speculator", speculator_dir=d)
+
+sm = SpectralModel([SSPStars(basis="ssp", sfh=DelayedTauSFH()),
+                    NebularLines(table=table_path("nebular", "fsps_default_lines")),
+                    NebularContinuum(table=table_path("nebular", "fsps_default_cont")),
+                    DustAttenuation("salim18"), Casey12()])
+```
+
+Tables and their `meta` (FSPS version, `libraries`, `imf_type`, every FSPS parameter, solar Z) are
+checked with `load_table(..., expect=...)`; presets pin what they need.
+
+## New dust and AGN modules
+
+- **Attenuation curves** (`DustAttenuation(curve=...)`): `salim18` and `noll09` (slope and
+  2175 Å bump as separate parameters `dust_index`, `dust_bump`), `ccm89` (FSPS `dust_type=1`,
+  `dust_R_V`, `dust_bump`), `f99`, `g03_smc`, `g03_lmc`; `Screen(f_unobscured=...)` (Lower+22
+  partly unobscured screen); `line_tau_scale`; `cf00_dust_derived` and `bagpipes_dust_derived`
+  (Bagpipes `eta`: young stars see `eta * Av` in total, so `dust_ratio = eta - 1`). The absorbed
+  luminosity is also split: `L_absorbed_birth`, `L_absorbed_diffuse`, `L_absorbed_agn` (peeled
+  birth → agn → diffuse; the parts sum to `L_absorbed`).
+- **Dust emission**, all energy-balanced to a chosen `energy=` source: `ModifiedBlackbody`
+  (`dust_temp`, `dust_beta`; optically thin or general opacity), `Casey12` (MBB + mid-IR power law,
+  `alpha_mir`; no PAHs), `TwoComponentDust` (MAGPHYS-like: birth-cloud warm + hot MIR + PAH from
+  `L_absorbed_birth`, ISM cold dust from `L_absorbed_diffuse`), `NDTemplateDust` (any
+  `nd_template` table). The Planck function is float32-safe (`ln_planck_nu`).
+- **AGN**: `AGNBroadLines` (Vanden Berk+01 ratios, `log_lhbeta_broad_to_l5500`, shared Gaussian
+  width `agn_blr_fwhm`, optional Baldwin effect; seen through the disk's screens, so `dust4`
+  hides it with the disk but not the narrow lines), `bl_nl_param()` to fit `log_bl_nl` instead,
+  `AGNBalmerContinuum`, `AGNFeII` (template built from a user-supplied file), `AGNDisk(template=
+  "broken_powerlaw")`, `AGNTorus("disk")` / `AGNTorusTable` (e.g. SKIRTOR) with
+  `L_torus = agn_cf × agn_lbol_disk`.
+- **Line widths**: `ChannelInfo(width=...)` (FWHM km/s, fixed or a shared parameter) makes lines
+  Gaussians in the filter projection (Gauss-Hermite); lines of different width never merge.
+- **Renaming**: `component.rename_params({"old": "new"})` breaks the by-name tie between two
+  instances, e.g. two `ModifiedBlackbody` components or separate UV/optical `AGNFeII` amplitudes.
+- **Derived parameters** (outputs of a `Derived`, e.g. `dust2` from `Av`) are no longer listed as
+  model parameters.
+
+Polar dust around the AGN needs no new component: an extra screen on the nuclear channels whose
+absorbed energy goes to the `agn` bucket, re-emitted by a blackbody::
+
+    DustAttenuation("kc13",
+        screens={"polar": Screen("tau_polar", "g03_smc")},
+        channel_screens={"agn": ("diffuse", "agn", "polar"),
+                         "agn_broad": ("diffuse", "agn", "polar")},
+        screen_buckets={"polar": "agn"})
+    ModifiedBlackbody(energy="L_absorbed_agn", channel="agn_polar", name="agn_polar") \
+        .rename_params({"dust_temp": "polar_temp", "dust_beta": "polar_beta"})
+
+(the `agn` bucket then also contains the `dust4` absorption.)
+
 ## Architecture
 
 ```
