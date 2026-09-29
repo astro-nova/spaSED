@@ -16,7 +16,7 @@ from .image_geometry import (overlap_matrix_1d as _physical_overlap_matrix_1d,
                              circular_aperture_weights, pixel_center,
                              covering_size, resample_flux, resample_psf)
 from ..utils.jax_dtype import float_dtype as _float_dtype
-from ..spectral.base import SpectralModel, OPTIONAL
+from ..spectral.base import SpectralModel, OPTIONAL, pixel_param
 from ..spectral.speculator import LN_MAGGIES_10PC_OFFSET
 from ..spectral.dust_emission import _nu_weights
 from ..sources.constants import to_cgs_at_10pc, ckms
@@ -428,7 +428,7 @@ def _line_sigma_wave_obs(sm, params, line_wave_obs):
         return None
     dtype = _float_dtype()
     fwhm_kms = jnp.stack([
-        jnp.reshape(params[w], ()).astype(dtype) if isinstance(w, str)
+        pixel_param(params, sm.parameters[w], 1, jnp).astype(dtype) if isinstance(w, str)
         else jnp.asarray(0.0 if w is None else float(w), dtype=dtype)
         for w in widths])
     return line_wave_obs * (fwhm_kms * (_FWHM_TO_SIGMA / ckms))

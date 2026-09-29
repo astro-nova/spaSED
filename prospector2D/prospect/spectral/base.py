@@ -576,16 +576,18 @@ class SpectralModel:
     # construction helpers
     # ------------------------------------------------------------------
     def _validate_line_width(self, ch, info):
-        """Check a line channel's ``ChannelInfo.width`` and return it unchanged.
+        """Check a line channel's ``ChannelInfo.width``.
 
         ``None`` or a float pass through. A str must name a shared parameter
         of this model (per-pixel widths would make the line filter matrix
-        per-pixel; see :class:`ChannelInfo`).
+        per-pixel; see :class:`ChannelInfo`); it is returned under its
+        external name if the emitter's parameters were renamed.
         """
         width = info.width
         if width is None or isinstance(width, (int, float)):
             return width
         if isinstance(width, str):
+            width = self._by_name[self.channels[ch][0]]._param_rename.get(width, width)
             spec = self.parameters.get(width)
             if spec is None:
                 raise ValueError(f"Channel '{ch}': line width parameter {width!r} "
@@ -899,8 +901,8 @@ class SpectralModel:
             for i, width in enumerate(self.line_width):
                 if width is None:
                     continue
-                fwhm = (float(np.atleast_1d(params[width])[0])
-                       if isinstance(width, str) else float(width))
+                fwhm = (float(pixel_param(params, self.parameters[width], 1, np))
+                        if isinstance(width, str) else float(width))
                 sigma_kms[i] = fwhm * fwhm_to_sigma
             sig = self.line_wave * sigma_kms / ckms
             g = (np.exp(-0.5 * ((w[:, None] - self.line_wave[None, :]) / sig)**2)
