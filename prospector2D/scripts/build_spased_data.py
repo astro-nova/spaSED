@@ -8,7 +8,10 @@ FSPS tables need python-fsps and $SPS_HOME.  Examples::
     # only the bin basis for another redshift
     python scripts/build_spased_data.py bins --zred 1.2
     # parity check of a built basis against direct FSPS spectra
-    python scripts/build_spased_data.py verify --name prospector_alpha_z0.3000
+    python scripts/build_spased_data.py verify --name prospector_alpha_z0.3000   # names: see `list`
+    # what is built, with its build parameters (also in $SPASED_DATA/index.json)
+    python scripts/build_spased_data.py list
+    python scripts/build_spased_data.py reindex      # after moving/deleting files by hand
     # AGN templates from downloaded files
     python scripts/build_spased_data.py feii --file fe_uv.txt --name feii_vw01
     python scripts/build_spased_data.py skirtor --dir /path/to/skirtor --column 4
@@ -25,7 +28,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("what", choices=["prospector-alpha", "ssp", "bins", "nebular", "verify",
-                                     "feii", "skirtor"])
+                                     "feii", "skirtor", "list", "reindex"])
     ap.add_argument("--zred", type=float)
     ap.add_argument("--nbins", type=int, default=7)
     ap.add_argument("--name")
@@ -37,6 +40,14 @@ if __name__ == "__main__":
     ap.add_argument("--intrinsic-fwhm", type=float, default=900.0)
     args = ap.parse_args()
     print(f"$SPASED_DATA = {data.data_dir()}")
+    if args.what in ("list", "reindex"):
+        if args.what == "reindex":
+            data.rebuild_index()
+        for e in data.list_tables():
+            libs = e.get("libraries") or {}
+            print(f"{e['kind']:>14s}/{e['name']:<40s} imf={e.get('imf_type')} "
+                  f"{libs.get('isochrones', '')}/{libs.get('spectra', '')} {e.get('created', '')}")
+        raise SystemExit
 
     if args.what in ("prospector-alpha", "ssp", "bins", "nebular", "verify"):
         from prospect.spectral.builders import fsps as bf
@@ -47,13 +58,12 @@ if __name__ == "__main__":
             print(bf.build_all_prospector_alpha(args.zred, args.nbins, sps_kwargs=kw,
                                                 overwrite=args.overwrite))
         elif args.what == "ssp":
-            print(bf.build_fsps_ssp_grid(args.name or "fsps_default", kw, args.overwrite))
+            print(bf.build_fsps_ssp_grid(args.name, kw, args.overwrite))
         elif args.what == "bins":
             print(bf.build_prospector_alpha_basis(args.zred, args.nbins, name=args.name,
                                                   sps_kwargs=kw, overwrite=args.overwrite))
         elif args.what == "nebular":
-            print(bf.build_fsps_nebular_tables(args.name or "fsps_default", kw,
-                                               overwrite=args.overwrite))
+            print(bf.build_fsps_nebular_tables(args.name, kw, overwrite=args.overwrite))
         else:
             if not args.name:
                 ap.error("--name is required")

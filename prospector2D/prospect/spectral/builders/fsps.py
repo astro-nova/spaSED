@@ -33,6 +33,7 @@ Meta keys (identical across the tables, so presets can pin them with
 """
 
 import os
+import json
 
 import numpy as np
 
@@ -45,7 +46,9 @@ from .. import data
 from ..sfh import zred_to_agebins
 from ..build_tables import build_nebular_table, _LSUN_FSPS, _HPLANCK_FSPS
 
-__all__ = ["PROSPECTOR_ALPHA_FSPS", "make_sps", "node_logzsol",
+__all__ = ["PROSPECTOR_ALPHA_FSPS", "fsps_kwargs", "make_sps", "node_logzsol",
+           "spec_ssp_grid", "spec_bin_basis", "spec_nebular",
+           "resolve_ssp_grid", "resolve_bin_basis", "resolve_nebular",
            "build_fsps_ssp_grid", "build_fsps_bin_basis",
            "build_prospector_alpha_basis", "build_fsps_nebular_tables",
            "build_all_prospector_alpha", "verify_bin_basis",
@@ -66,13 +69,80 @@ _ZSOL = {"mist": 0.0142, "parsec": 0.01524, "padova": 0.019,
          "basti": 0.020, "geneva": 0.020, "bpass": 0.020}
 
 
-def make_sps(sps_kwargs=None):
-    """A stellar-only ``fsps.StellarPopulation`` and the kwargs it was made with."""
-    import fsps
+def fsps_kwargs(sps_kwargs=None):
+    """The full ``StellarPopulation`` kwargs a table is built with (no FSPS import)."""
     kw = dict(PROSPECTOR_ALPHA_FSPS)
     kw.update(sps_kwargs or {})
     kw.update(_STELLAR_ONLY)
+    return kw
+
+
+def make_sps(sps_kwargs=None):
+    """A stellar-only ``fsps.StellarPopulation`` and the kwargs it was made with."""
+    import fsps
+    kw = fsps_kwargs(sps_kwargs)
     return fsps.StellarPopulation(zcontinuous=1, sfh=0, **kw), kw
+
+
+# ---------------------------------------------------------------------------
+# build specifications (what identifies a table in $SPASED_DATA/index.json)
+# ---------------------------------------------------------------------------
+
+def spec_ssp_grid(sps_kwargs=None):
+    return {"builder": "build_fsps_ssp_grid", "sps_kwargs": fsps_kwargs(sps_kwargs)}
+
+
+def spec_bin_basis(agebins, zred, t_esc_yr=1e7, sps_kwargs=None):
+    return {"builder": "build_fsps_bin_basis", "sps_kwargs": fsps_kwargs(sps_kwargs),
+            "agebins": np.round(np.asarray(agebins, dtype=float), 6).tolist(),
+            "zred": round(float(zred), 6), "t_esc_yr": float(t_esc_yr)}
+
+
+def spec_nebular(part, sps_kwargs=None):
+    return {"builder": "build_fsps_nebular_tables", "part": part,
+            "imf_type": int(fsps_kwargs(sps_kwargs).get("imf_type", 1))}
+
+
+def _auto_name(prefix, spec):
+    return f"{prefix}_{data.build_hash(spec)}"
+
+
+_HINT = "python scripts/build_spased_data.py {}  (needs python-fsps and $SPS_HOME)"
+
+
+def resolve_ssp_grid(sps_kwargs=None, auto_build=True):
+    """Path of the SSP grid built with ``sps_kwargs``; built and registered if missing."""
+    spec = spec_ssp_grid(sps_kwargs)
+    return data.resolve("fsps_ssp", spec, lambda: build_fsps_ssp_grid(sps_kwargs=sps_kwargs),
+                        auto_build, _HINT.format("ssp"))
+
+
+def resolve_bin_basis(agebins, zred, t_esc_yr=1e7, sps_kwargs=None, auto_build=True):
+    """Path of the bin basis for these bins/redshift; built and registered if missing."""
+    spec = spec_bin_basis(agebins, zred, t_esc_yr, sps_kwargs)
+    return data.resolve("fsps_bins", spec,
+                        lambda: build_fsps_bin_basis(agebins, zred, t_esc_yr,
+                                                     sps_kwargs=sps_kwargs),
+                        auto_build, _HINT.format(f"bins --zred {zred}"))
+
+
+def resolve_nebular(sps_kwargs=None, auto_build=True):
+    """``{"lines": path, "cont": path}`` of the FSPS nebular tables for this IMF."""
+    out = {}
+    for part in ("lines", "cont"):
+        path = data.find_table("nebular", spec_nebular(part, sps_kwargs))
+        if path is None:
+            if not auto_build:
+                raise FileNotFoundError(f"no FSPS nebular '{part}' table; build it with: "
+                                        + _HINT.format("nebular"))
+            try:
+                paths = build_fsps_nebular_tables(sps_kwargs=sps_kwargs, overwrite=True)
+            except ImportError as err:
+                raise FileNotFoundError("no FSPS nebular tables and automatic build failed "
+                                        f"({err}); " + _HINT.format("nebular")) from err
+            return paths
+        out[part] = path
+    return out
 
 
 def _libraries(sp):
@@ -134,13 +204,14 @@ def _check_new(path, overwrite):
 # SSP grid
 # ---------------------------------------------------------------------------
 
-def build_fsps_ssp_grid(name="fsps_default", sps_kwargs=None, overwrite=False):
+def build_fsps_ssp_grid(name=None, sps_kwargs=None, overwrite=False):
     """All FSPS SSPs at every metallicity node -> ``fsps_ssp/<name>.npz``.
 
     Runtime: one ``get_spectrum(tage=0)`` per node (seconds each).  Size:
     ~n_Z x n_age x n_wave x 8 B, e.g. 12 x 107 x 5994 -> ~60 MB compressed less.
     """
-    path = data.table_path("fsps_ssp", name)
+    spec = spec_ssp_grid(sps_kwargs)
+    path = data.table_path("fsps_ssp", name or _auto_name("fsps_ssp", spec))
     _check_new(path, overwrite)
     sp, kw = make_sps(sps_kwargs)
     logz = node_logzsol(sp)
@@ -163,6 +234,7 @@ def build_fsps_ssp_grid(name="fsps_default", sps_kwargs=None, overwrite=False):
                   lnu=lnu, mass_surviving=np.array(mass), lbol=np.array(lbol),
                   log_qh=np.log10(_q_ionizing(wave, lnu) + 1e-300))
     data.save_table(path, arrays, _meta(sp, kw, "fsps_ssp_grid", "build_fsps_ssp_grid",
+                                        build=spec,
                                         log_qh="integral of L_nu/(h nu) blueward of 912 AA"))
     return path
 
@@ -227,7 +299,8 @@ def build_fsps_bin_basis(agebins, zred, t_esc_yr=1e7, name=None, sps_kwargs=None
     Runtime: n_Z x n_bins x 2 FSPS CSP evaluations (a few minutes).
     """
     agebins = np.asarray(agebins, dtype=float)
-    name = name or f"bins{len(agebins)}_z{zred:.4f}"
+    spec = spec_bin_basis(agebins, zred, t_esc_yr, sps_kwargs)
+    name = name or _auto_name(f"bins{len(agebins)}_z{zred:.4f}", spec)
     path = data.table_path("fsps_bins", name)
     _check_new(path, overwrite)
     sp, kw = make_sps(sps_kwargs)
@@ -262,7 +335,7 @@ def build_fsps_bin_basis(agebins, zred, t_esc_yr=1e7, name=None, sps_kwargs=None
                   t_esc_yr=np.float64(t_esc_yr), lnu_young=young, lnu_old=old,
                   mass_surviving=mass, lbol=lbol)
     data.save_table(path, arrays, _meta(sp, kw, "fsps_bin_basis", "build_fsps_bin_basis",
-                                        zred=zred, t_esc_yr=t_esc_yr,
+                                        build=spec, zred=zred, t_esc_yr=t_esc_yr,
                                         agebins=agebins, epsilon=1e-4))
     return path
 
@@ -280,7 +353,7 @@ def build_prospector_alpha_basis(zred, nbins=7, t_esc_yr=1e7, name=None,
 # nebular tables
 # ---------------------------------------------------------------------------
 
-def build_fsps_nebular_tables(name="fsps_default", sps_kwargs=None, sps_home=None,
+def build_fsps_nebular_tables(name=None, sps_kwargs=None, sps_home=None,
                               continuum=True, overwrite=False):
     """FSPS nebular line (and continuum) tables -> ``nebular/<name>_lines|_cont.npz``.
 
@@ -296,16 +369,22 @@ def build_fsps_nebular_tables(name="fsps_default", sps_kwargs=None, sps_home=Non
     for kind, cont in (("lines", False), ("cont", True)):
         if kind == "cont" and not continuum:
             continue
-        path = data.table_path("nebular", f"{name}_{kind}")
+        spec = spec_nebular(kind, sps_kwargs)
+        path = data.table_path("nebular", f"{name}_{kind}" if name
+                               else _auto_name(f"fsps_{kind}", spec))
         _check_new(path, overwrite)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        build_nebular_table(path, sps_home=sps_home, isochrone=iso, continuum=cont,
-                            imf_type=int(kw.get("imf_type", 1)))
+        tab = build_nebular_table(path, sps_home=sps_home, isochrone=iso, continuum=cont,
+                                  imf_type=int(kw.get("imf_type", 1)))
+        meta = json.loads(str(tab["meta"]))
+        meta.update(build=spec, imf_type=int(kw.get("imf_type", 1)),
+                    libraries=_libraries(sp))
+        data.register(path, meta)
         paths[kind] = path
     return paths
 
 
-def build_all_prospector_alpha(zred, nbins=7, name="fsps_default", sps_kwargs=None,
+def build_all_prospector_alpha(zred, nbins=7, name=None, sps_kwargs=None,
                                overwrite=False):
     """SSP grid, Prospector-alpha bin basis at ``zred`` and nebular tables.
 

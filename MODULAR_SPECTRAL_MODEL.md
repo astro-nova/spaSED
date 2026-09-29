@@ -247,11 +247,27 @@ from prospect.spectral import presets
 sm, shared, spatial = presets.prospector_alpha(0.3)                   # fsps_bins backend
 sm, shared, spatial = presets.prospector_alpha(0.3, backend="speculator", speculator_dir=d)
 
-sm = SpectralModel([SSPStars(basis="ssp", sfh=DelayedTauSFH()),
-                    NebularLines(table=table_path("nebular", "fsps_default_lines")),
-                    NebularContinuum(table=table_path("nebular", "fsps_default_cont")),
+neb = resolve_nebular()            # prospect.spectral.builders.fsps; built on first use
+sm = SpectralModel([SSPStars(basis="ssp", sfh=DelayedTauSFH()),     # grid found or built
+                    NebularLines(table=neb["lines"]), NebularContinuum(table=neb["cont"]),
                     DustAttenuation("salim18"), Casey12()])
 ```
+
+**Where tables live.** `$SPASED_DATA` (default `~/.spased`) holds `<kind>/<name>.npz`, a
+human-readable `<kind>/<name>.json` sidecar with the full build record, and `index.json`
+listing every table with its build parameters (`meta["build"]`: builder, all FSPS kwargs, bins,
+redshift), libraries, IMF, creation time and content hash. Components look tables up **by build
+parameters**, not by name (`data.find_table`), and build + register them on a miss if
+python-fsps is importable (`auto_build=True`); otherwise the error gives the build command.
+Build once per FSPS setup on a machine with FSPS; fits only read the `.npz` (no FSPS needed).
+`scripts/build_spased_data.py list` prints the index; `reindex` rebuilds it from the sidecars.
+
+What a table depends on: the SSP grid only on the FSPS build (isochrones, spectral library) and
+the FSPS parameters that change the SSPs (IMF, ...). **Not** on the SFH (any SFH, including
+`BinnedSFH` with any bins or redshift, reuses it) and **not** on priors: `logzsol` is
+interpolated between FSPS's metallicity nodes, so any prior inside the node range works (outside
+it FSPS's rule extrapolates linearly; keep priors inside). Only `basis="bins"` has a table per
+(bins, redshift).
 
 Tables and their `meta` (FSPS version, `libraries`, `imf_type`, every FSPS parameter, solar Z) are
 checked with `load_table(..., expect=...)`; presets pin what they need.

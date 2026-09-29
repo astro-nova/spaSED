@@ -18,7 +18,7 @@ or use the emulator for the dust-free stars only and model the rest::
 
 or exact FSPS stellar spectra from precomputed tables, with a chosen SFH::
 
-    sm = SpectralModel([SSPStars("prospector_alpha_z0.3000", basis="bins"),
+    sm = SpectralModel([SSPStars(basis="bins", zred=0.3),       # found or built
                         NebularLines(), NebularContinuum(),
                         DustAttenuation("salim18"), Casey12()])
     sm = SpectralModel([SSPStars(basis="ssp", sfh=DelayedTauSFH()), ...])

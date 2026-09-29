@@ -29,7 +29,7 @@ from . import data
 from .base import Emitter, Parameter, ChannelInfo, Output, OPTIONAL, LN10, matmul
 from .cosmology import age_of_universe_yr
 from .sfh import (BinSFH, ContinuityBins, ParametricSFH, age_grid_weights,
-                  window_sfrs)
+                  window_sfrs, zred_to_agebins)
 
 __all__ = ["SSPStars", "zinterp_weights", "mdf_weights"]
 
@@ -73,11 +73,20 @@ class SSPStars(Emitter):
 
     Parameters
     ----------
-    table : str
+    table : str, optional
         Registry name (``$SPASED_DATA/fsps_bins/<table>.npz`` or
-        ``fsps_ssp/<table>.npz``) or a path to a ``.npz``.  Default for
-        ``basis="ssp"``: ``"fsps_default"``; ``basis="bins"`` needs one
-        (e.g. ``"prospector_alpha_z0.3000"``).
+        ``fsps_ssp/<table>.npz``) or a path to a ``.npz``.  If omitted, the
+        table built with ``sps_kwargs`` (and, for ``bins``, ``agebins`` /
+        ``zred``) is looked up in ``$SPASED_DATA/index.json`` and, if missing
+        and ``auto_build``, built with python-fsps and registered.
+    sps_kwargs : dict, optional
+        FSPS parameters of the table (default: Prospector-alpha, Chabrier
+        ``imf_type=1``; the FSPS build fixes isochrones and spectra).
+    agebins, zred : optional
+        ``bins`` without ``table``: the bin edges (default
+        ``zred_to_agebins(zred, sfh.nbins)``) and the redshift of the basis.
+    auto_build : bool
+        Build a missing table (needs python-fsps and ``$SPS_HOME``).
     basis : {"bins", "ssp"}
     sfh : BinSFH or ParametricSFH
         ``bins``: :class:`~prospect.spectral.sfh.ContinuityBins` (default,
@@ -114,7 +123,8 @@ class SSPStars(Emitter):
 
     def __init__(self, table=None, basis="bins", sfh=None, zinterp="reference",
                  max_resolution=None, t_esc_yr=1e7, mass_param="auto", expect=None,
-                 n_t=3000, name="stellar"):
+                 n_t=3000, sps_kwargs=None, agebins=None, zred=None, auto_build=True,
+                 name="stellar"):
         super().__init__(name=name)
         if basis not in ("bins", "ssp"):
             raise ValueError("basis must be 'bins' or 'ssp'")
@@ -124,11 +134,11 @@ class SSPStars(Emitter):
         kind, schema = (("fsps_bins", "fsps_bin_basis") if basis == "bins"
                         else ("fsps_ssp", "fsps_ssp_grid"))
         if table is None:
-            if basis == "bins":
-                raise ValueError("basis='bins' needs table= (see builders.fsps."
-                                 "build_prospector_alpha_basis)")
-            table = "fsps_default"
-        path = table if (table.endswith(".npz") or os.sep in table) else data.table_path(kind, table)
+            path = self._resolve(basis, sfh, sps_kwargs, agebins, zred, t_esc_yr, auto_build)
+        elif table.endswith(".npz") or os.sep in table:
+            path = table
+        else:
+            path = data.table_path(kind, table)
         arrays, self.meta = data.load_table(path, schema=schema, expect=expect)
         self.table_path = path
         wave = np.asarray(arrays["wave"], dtype=float)
@@ -201,6 +211,18 @@ class SSPStars(Emitter):
                          "ln_L5500_intrinsic", "mass_surviving"]
         if basis == "ssp":
             self.provides.append("Q_H")
+
+    @staticmethod
+    def _resolve(basis, sfh, sps_kwargs, agebins, zred, t_esc_yr, auto_build):
+        from .builders import fsps as bf
+        if basis == "ssp":
+            return bf.resolve_ssp_grid(sps_kwargs, auto_build)
+        if zred is None:
+            raise ValueError("basis='bins' needs table=, or zred= (and optionally agebins=) "
+                             "to find or build the basis")
+        if agebins is None:
+            agebins = np.asarray(zred_to_agebins(zred, getattr(sfh, "nbins", 7)))
+        return bf.resolve_bin_basis(agebins, zred, t_esc_yr, sps_kwargs, auto_build)
 
     def wavelength_grid(self):
         return self._wave

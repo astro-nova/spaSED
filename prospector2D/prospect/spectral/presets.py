@@ -20,6 +20,16 @@ PROSPECTOR_ALPHA_EXPECT = {"imf_type": 1}
 _DEFAULT_SPATIAL = ("logmass", "logzsol", "logsfr_ratios", "dust2", "dust_ratio")
 
 
+def _nebular_paths(nebular, sps_kwargs, auto_build):
+    if nebular == "shipped":
+        return {"lines": None, "cont": None}
+    if nebular == "auto":
+        from .builders.fsps import resolve_nebular
+        return resolve_nebular(sps_kwargs, auto_build)
+    return {"lines": data.table_path("nebular", f"{nebular}_lines"),
+            "cont": data.table_path("nebular", f"{nebular}_cont")}
+
+
 def _default_free():
     from ..models import priors
     T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
@@ -31,9 +41,10 @@ def _default_free():
             "dust_ratio": priors.ClippedNormal(mean=1.0, sigma=0.3, mini=0.0, maxi=2.0)}
 
 
-def prospector_alpha(zred, backend="fsps_bins", table=None, nebular="fsps_default",
+def prospector_alpha(zred, backend="fsps_bins", table=None, nebular="auto",
                      speculator_dir=None, max_resolution=500, agn=True,
-                     spatial=_DEFAULT_SPATIAL, free=None, init=None, expect=None):
+                     spatial=_DEFAULT_SPATIAL, free=None, init=None, expect=None,
+                     sps_kwargs=None, auto_build=True):
     """Prospector-alpha (Leja et al. 2019) physics on the spaSED forward model.
 
     7-bin continuity SFH on ``zred_to_agebins`` bins (bounded
@@ -53,10 +64,17 @@ def prospector_alpha(zred, backend="fsps_bins", table=None, nebular="fsps_defaul
         continuum.  ``speculator``: the stock networks in intrinsic mode
         (they include the nebular continuum) + FSPS nebular lines.
     table : str, optional
-        Bin-basis name; default ``"prospector_alpha_z{zred:.4f}"``.
+        Bin-basis name; default: the basis for Prospector-alpha bins at ``zred``
+        found in ``$SPASED_DATA/index.json`` (built on a miss if ``auto_build``).
     nebular : str
-        Stem of the nebular tables in ``$SPASED_DATA/nebular`` (``<stem>_lines``,
-        ``<stem>_cont``); ``None`` uses the tables shipped with the package.
+        ``"auto"``: the FSPS nebular tables for this IMF from the index (built on
+        a miss); ``"shipped"``: the tables shipped with the package; any other
+        string: the stem of tables in ``$SPASED_DATA/nebular``
+        (``<stem>_lines``, ``<stem>_cont``).
+    sps_kwargs : dict, optional
+        FSPS parameters of the tables (default Chabrier, ``imf_type=1``).
+    auto_build : bool
+        Build missing tables (needs python-fsps and ``$SPS_HOME``).
     speculator_dir : str
         Required for ``backend="speculator"``.
     max_resolution : float or None
@@ -67,24 +85,21 @@ def prospector_alpha(zred, backend="fsps_bins", table=None, nebular="fsps_defaul
     expect : dict, optional
         Required table meta; default :data:`PROSPECTOR_ALPHA_EXPECT`.
     """
+    neb_paths = _nebular_paths(nebular, sps_kwargs, auto_build)
     if backend == "fsps_bins":
         from .ssp import SSPStars
-        stars = SSPStars(table or f"prospector_alpha_z{zred:.4f}", basis="bins",
-                         max_resolution=max_resolution,
+        stars = SSPStars(table, basis="bins", zred=zred, sps_kwargs=sps_kwargs,
+                         auto_build=auto_build, max_resolution=max_resolution,
                          expect=PROSPECTOR_ALPHA_EXPECT if expect is None else expect)
-        if nebular is None:
-            neb = [NebularLines(), NebularContinuum()]
-        else:
-            neb = [NebularLines(table=data.table_path("nebular", f"{nebular}_lines")),
-                   NebularContinuum(table=data.table_path("nebular", f"{nebular}_cont"))]
+        neb = [NebularLines(table=neb_paths["lines"]),
+               NebularContinuum(table=neb_paths["cont"])]
     elif backend == "speculator":
         from .speculator import SpeculatorContinuum
         if speculator_dir is None:
             raise ValueError("backend='speculator' needs speculator_dir")
         stars = SpeculatorContinuum(speculator_dir, intrinsic=True,
                                     max_resolution=max_resolution)
-        neb = [NebularLines() if nebular is None
-               else NebularLines(table=data.table_path("nebular", f"{nebular}_lines"))]
+        neb = [NebularLines(table=neb_paths["lines"])]
     else:
         raise ValueError("backend must be 'fsps_bins' or 'speculator'")
 

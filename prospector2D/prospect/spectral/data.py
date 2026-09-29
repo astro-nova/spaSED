@@ -13,6 +13,11 @@ module is only the storage format and validation:
 * :data:`SCHEMAS` documents the concrete table layouts (required arrays,
   shapes, units) that wave-2 builders/readers code against, and
   :func:`validate` checks an ``arrays`` dict against one of them.
+* Every table under the data directory has a human-readable sidecar
+  ``<name>.json`` (its full ``meta``) and an entry in ``index.json`` at the
+  root (kind, name, build parameters, libraries, IMF, creation time, hash).
+  :func:`find_table` looks a table up by its build parameters (``meta["build"]``),
+  and :func:`resolve` does that and builds the table on a miss.
 
 Nothing here needs FSPS or JAX; tables are read back as plain numpy arrays.
 """
@@ -20,11 +25,14 @@ Nothing here needs FSPS or JAX; tables are read back as plain numpy arrays.
 import os
 import json
 import hashlib
+from datetime import datetime, timezone
 
 import numpy as np
 
 __all__ = ["data_dir", "table_path", "save_table", "load_table",
-           "SCHEMAS", "validate", "SchemaError", "MetaMismatchError"]
+           "SCHEMAS", "validate", "SchemaError", "MetaMismatchError",
+           "register", "read_index", "rebuild_index", "list_tables", "find_table",
+           "resolve", "canonical_build", "build_hash"]
 
 
 class SchemaError(ValueError):
@@ -95,6 +103,7 @@ def save_table(path, arrays, meta):
     out = dict(arrays)
     out["meta"] = np.array(json.dumps(meta))
     np.savez_compressed(path, **out)
+    register(path, meta)
     return meta["content_hash"]
 
 
@@ -134,6 +143,155 @@ def load_table(path, schema=None, expect=None):
     if schema is not None:
         validate(schema, arrays)
     return arrays, meta
+
+
+# ---------------------------------------------------------------------------
+# human-readable index of built tables
+# ---------------------------------------------------------------------------
+
+INDEX_FILE = "index.json"
+
+
+def _jsonable(v):
+    if isinstance(v, dict):
+        return {str(k): _jsonable(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_jsonable(x) for x in v]
+    if isinstance(v, np.ndarray):
+        return _jsonable(v.tolist())
+    if isinstance(v, np.generic):
+        v = v.item()
+    if isinstance(v, float):
+        return float(f"{v:.8g}")                  # stable across float noise
+    return v
+
+
+def canonical_build(build):
+    """Canonical JSON string of a build specification (sorted keys, rounded floats)."""
+    return json.dumps(_jsonable(build), sort_keys=True)
+
+
+def build_hash(build, n=8):
+    """Short hash of a build specification, for automatic table names."""
+    return hashlib.sha256(canonical_build(build).encode()).hexdigest()[:n]
+
+
+def _kind_name(path):
+    """(kind, name) of a table inside the data directory, else None."""
+    root = os.path.abspath(data_dir())
+    full = os.path.abspath(path)
+    if not full.startswith(root + os.sep):
+        return None
+    rel = os.path.relpath(full, root)
+    kind, fname = os.path.split(rel)
+    return kind, os.path.splitext(fname)[0]
+
+
+def _index_entry(kind, name, fname, meta, created):
+    return {"kind": kind, "name": name, "file": fname, "created": created,
+            "build": meta.get("build"), "libraries": meta.get("libraries"),
+            "imf_type": meta.get("imf_type"), "schema": meta.get("schema"),
+            "content_hash": meta.get("content_hash")}
+
+
+def read_index():
+    """The index dict ``{"version": 1, "tables": {"<kind>/<name>": entry}}``."""
+    path = os.path.join(data_dir(), INDEX_FILE)
+    if not os.path.exists(path):
+        return rebuild_index()
+    with open(path) as f:
+        return json.load(f)
+
+
+def _write_index(index):
+    os.makedirs(data_dir(), exist_ok=True)
+    path = os.path.join(data_dir(), INDEX_FILE)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(index, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def register(path, meta):
+    """Write ``<table>.json`` next to the table and add it to ``index.json``.
+
+    Called by :func:`save_table`; call it directly for tables written by other
+    means.  Tables outside the data directory get a sidecar but no index entry.
+    """
+    created = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    kn = _kind_name(path)
+    sidecar = os.path.splitext(path)[0] + ".json"
+    record = {"file": os.path.basename(path), "created": created, "meta": _jsonable(meta)}
+    if kn is not None:
+        record.update(kind=kn[0], name=kn[1])
+    with open(sidecar, "w") as f:
+        json.dump(record, f, indent=2, sort_keys=True)
+    if kn is not None:
+        index = read_index()
+        index["tables"][f"{kn[0]}/{kn[1]}"] = _index_entry(kn[0], kn[1], record["file"],
+                                                           record["meta"], created)
+        _write_index(index)
+
+
+def rebuild_index():
+    """Rebuild ``index.json`` from the sidecar files (drops tables that no longer exist)."""
+    index = {"version": 1, "tables": {}}
+    root = data_dir()
+    if os.path.isdir(root):
+        for kind in sorted(os.listdir(root)):
+            d = os.path.join(root, kind)
+            if not os.path.isdir(d):
+                continue
+            for fn in sorted(os.listdir(d)):
+                if not fn.endswith(".json"):
+                    continue
+                with open(os.path.join(d, fn)) as f:
+                    rec = json.load(f)
+                if not os.path.exists(os.path.join(d, rec.get("file", ""))):
+                    continue
+                name = os.path.splitext(rec["file"])[0]
+                index["tables"][f"{kind}/{name}"] = _index_entry(
+                    kind, name, rec["file"], rec.get("meta", {}), rec.get("created"))
+        _write_index(index)
+    return index
+
+
+def list_tables(kind=None):
+    """Index entries (optionally of one ``kind``), sorted by key."""
+    tables = read_index()["tables"]
+    return [tables[k] for k in sorted(tables) if kind is None or tables[k]["kind"] == kind]
+
+
+def find_table(kind, build):
+    """Path of a table of ``kind`` whose ``meta["build"]`` equals ``build``, else None."""
+    want = canonical_build(build)
+    for entry in list_tables(kind):
+        if entry.get("build") is not None and canonical_build(entry["build"]) == want:
+            path = os.path.join(data_dir(), kind, entry["file"])
+            if os.path.exists(path):
+                return path
+    return None
+
+
+def resolve(kind, build, builder, auto_build=True, hint=""):
+    """Path of the table matching ``build``; build it with ``builder()`` if missing.
+
+    ``builder`` is a zero-argument callable returning the new table's path (it
+    must record ``build`` in the table's ``meta["build"]``).  With
+    ``auto_build=False``, or if building fails for lack of the source library
+    (``ImportError``), raise ``FileNotFoundError`` with ``hint``.
+    """
+    path = find_table(kind, build)
+    if path is not None:
+        return path
+    msg = (f"no '{kind}' table in {data_dir()} matches build {canonical_build(build)}"
+           + (f"; build it with: {hint}" if hint else ""))
+    if not auto_build:
+        raise FileNotFoundError(msg)
+    try:
+        return builder()
+    except ImportError as err:
+        raise FileNotFoundError(f"{msg} (automatic build failed: {err})") from err
 
 
 def _check_expect(meta, expect, path):
