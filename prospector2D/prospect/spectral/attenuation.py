@@ -785,11 +785,13 @@ def bagpipes_dust_derived(type="Calzetti", av="Av", eta="eta", n="n", delta="del
 
     ``Av`` (mag) is Bagpipes' diffuse (ISM, i.e. > t_bc) attenuation;
     ``eta`` multiplies it for stars younger than ``t_bc`` (Bagpipes default
-    10 Myr, matching this framework's stellar young/old split), using the
-    *same* dust law for both components. Mapped here as::
+    10 Myr, matching this framework's stellar young/old split), i.e. young
+    stars see a *total* ``eta * Av``, using the *same* dust law for both
+    components. Young channels here see diffuse + birth screens, additive in
+    tau, so the birth screen carries the excess ``(eta - 1) * Av``::
 
         dust2 = Av / 1.0857          # tau_V, diffuse screen
-        dust_ratio = eta             # birth screen = dust_ratio * dust2 (birth="ratio")
+        dust_ratio = eta - 1         # birth screen = dust_ratio * dust2 (birth="ratio")
 
     This is only an *exact* reproduction of Bagpipes' eta scaling if the
     birth screen also uses the same curve (and shape parameters) as the
@@ -815,7 +817,7 @@ def bagpipes_dust_derived(type="Calzetti", av="Av", eta="eta", n="n", delta="del
     """
     def f(p, q, xp):
         tv = p[av] / 1.0857
-        res = {"dust2": tv, "dust_ratio": p[eta]}
+        res = {"dust2": tv, "dust_ratio": p[eta] - 1.0}
         if type == "CF00":
             res["dust_index"] = p[n]
         elif type == "Salim":
@@ -824,7 +826,7 @@ def bagpipes_dust_derived(type="Calzetti", av="Av", eta="eta", n="n", delta="del
         return res
 
     params = [Parameter(av, 1.0, "mag", "Bagpipes diffuse A_V"),
-             Parameter(eta, 1.0, "", "Bagpipes birth-cloud attenuation boost")]
+             Parameter(eta, 1.0, "", "Bagpipes young-star (< t_bc) A_V multiplier")]
     outputs = ["dust2", "dust_ratio"]
     if type == "CF00":
         params.append(Parameter(n, -0.7, "", "Bagpipes CF00 power-law slope"))

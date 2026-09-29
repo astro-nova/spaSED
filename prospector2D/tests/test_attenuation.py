@@ -490,7 +490,7 @@ def test_bagpipes_dust_derived_calzetti_matches_explicit():
     sm_direct = SpectralModel([FakeSED(), DustAttenuation(curve="calzetti")])
     Av, eta = 2.0, 1.5
     p_bp = dict(logmass=9.0, line_amp=1.0, Av=Av, eta=eta, dust4=0.0)
-    p_direct = dict(logmass=9.0, line_amp=1.0, dust2=Av / 1.0857, dust_ratio=eta, dust4=0.0)
+    p_direct = dict(logmass=9.0, line_amp=1.0, dust2=Av / 1.0857, dust_ratio=eta - 1, dust4=0.0)
     a = sm_bp.evaluate(p_bp, n_pix=1)
     b = sm_direct.evaluate(p_direct, n_pix=1)
     np.testing.assert_allclose(np.asarray(a.lnu), np.asarray(b.lnu), rtol=1e-8)
@@ -500,9 +500,9 @@ def test_bagpipes_dust_derived_salim_wires_index_and_bump():
     d = bagpipes_dust_derived(type="Salim")
     sm_bp = SpectralModel([FakeSED(), d, DustAttenuation(curve="salim18")])
     sm_direct = SpectralModel([FakeSED(), DustAttenuation(curve="salim18")])
-    Av, eta, delta, B = 1.4, 0.9, -0.2, 0.6
+    Av, eta, delta, B = 1.4, 1.9, -0.2, 0.6
     p_bp = dict(logmass=9.0, line_amp=1.0, Av=Av, eta=eta, delta=delta, B=B, dust4=0.0)
-    p_direct = dict(logmass=9.0, line_amp=1.0, dust2=Av / 1.0857, dust_ratio=eta,
+    p_direct = dict(logmass=9.0, line_amp=1.0, dust2=Av / 1.0857, dust_ratio=eta - 1,
                     dust_index=delta, dust_bump=B, dust4=0.0)
     a = sm_bp.evaluate(p_bp, n_pix=1)
     b = sm_direct.evaluate(p_direct, n_pix=1)
@@ -520,7 +520,7 @@ def test_bagpipes_eta_exact_with_matching_birth_curve():
     p = dict(logmass=9.0, line_amp=1.0, Av=1.8, eta=2.2, dust4=0.0)
     out = sm.evaluate(p, n_pix=1, return_channels=True)
 
-    tau_v_young = 2.2 * (1.8 / 1.0857) + (1.8 / 1.0857)     # birth (extra) + diffuse, additive in tau
+    tau_v_young = 2.2 * (1.8 / 1.0857)     # Bagpipes: young stars see eta * Av in total
     ref_tau = curve_tau("calzetti", sm.wave, np.array([tau_v_young]), None, np)[0]
     intrinsic = SpectralModel([FakeSED()]).evaluate(p, n_pix=1, return_channels=True)
     expect_young = np.exp(np.asarray(intrinsic.channels["stellar_young"])[0]) * np.exp(-ref_tau)
