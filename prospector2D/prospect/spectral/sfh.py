@@ -15,7 +15,10 @@ from .cosmology import age_of_universe_yr
 
 __all__ = ["YOUNG_WINDOWS_YR", "PROSPECTOR_ALPHA_AGEBINS",
            "zred_to_agebins", "continuity_ln_sfrs", "window_sfrs",
-           "continuity_sfr_young", "ContinuitySFH"]
+           "continuity_sfr_young", "ContinuitySFH",
+           "BinSFH", "ContinuityBins", "DirichletBins",
+           "ParametricSFH", "ExponentialSFH", "DelayedTauSFH", "ConstantSFH",
+           "BurstSFH", "DoublePowerLawSFH", "LogNormalSFH", "age_grid_weights"]
 
 YOUNG_WINDOWS_YR = np.array([[0.0, 1e7], [1e7, 2e7]])
 
@@ -125,3 +128,249 @@ class ContinuitySFH(Derived):
                         Parameter("logsfr_ratios", 0.0, "log10", "log10 SFR_j/SFR_j+1", n=nbins - 1),
                         Parameter("zred", 0.0, "", "redshift", shared=True)],
             outputs_quantities=["sfr_young", "mass_formed"])
+
+
+# ---------------------------------------------------------------------------
+# SFH families for SSPStars (plain helpers: SSPStars declares their parameters)
+# ---------------------------------------------------------------------------
+
+_LN_OFF = -1e4      # "log zero" that stays finite in float32 arithmetic
+
+
+class BinSFH:
+    """Base for SFHs on fixed age bins (``SSPStars(basis="bins")``).
+
+    Subclasses define ``parameters`` and ``fractions(p, agebins, xp)`` ->
+    ``(n_pix, n_bins)`` mass fractions (sum to 1).
+    """
+    kind = "bins"
+    parameters = []
+
+    def fractions(self, p, agebins, xp):
+        raise NotImplementedError
+
+
+class ContinuityBins(BinSFH):
+    """Continuity SFH (Leja+19): ``logsfr_ratios`` = log10 SFR_j / SFR_j+1, youngest first."""
+
+    def __init__(self, nbins=7):
+        self.nbins = nbins
+        self.parameters = [Parameter("logsfr_ratios", 0.0, "log10",
+                                     "log10 SFR_j/SFR_j+1", n=nbins - 1)]
+
+    def fractions(self, p, agebins, xp):
+        r = p["logsfr_ratios"]
+        r = r[:, None] if r.ndim == 1 else r
+        ln_sfr = continuity_ln_sfrs(xp.zeros_like(r[:, 0]), r, agebins, xp=xp)
+        dt = 10**agebins[:, 1] - 10**agebins[:, 0]
+        return xp.exp(ln_sfr) * dt[None, :]
+
+
+class DirichletBins(BinSFH):
+    """Dirichlet SFH (Leja+17): ``z_fraction`` in (0, 1), stick-breaking of SFR fractions.
+
+    Same transform as :func:`prospect.models.transforms.zfrac_to_masses`.
+    """
+
+    def __init__(self, nbins=7):
+        self.nbins = nbins
+        self.parameters = [Parameter("z_fraction", 0.5, "", "Dirichlet latent variables",
+                                     n=nbins - 1)]
+
+    def fractions(self, p, agebins, xp):
+        z = p["z_fraction"]
+        z = z[:, None] if z.ndim == 1 else z
+        ones = xp.ones_like(z[:, :1])
+        keep = xp.concatenate([ones, xp.cumprod(z, axis=1)], axis=1)      # prod_{j<i} z_j
+        sfr = keep * xp.concatenate([1 - z, ones], axis=1)
+        dt = 10**agebins[:, 1] - 10**agebins[:, 0]
+        m = sfr * dt[None, :]
+        return m / xp.sum(m, axis=1, keepdims=True)
+
+
+def age_grid_weights(ssp_logage, t_max_yr=None, n_t=3000, windows=YOUNG_WINDOWS_YR):
+    """Integration matrices for parametric SFHs on an SSP age grid.
+
+    A fine lookback-time grid ``t`` (0 and log-spaced from 1e4 yr) with
+    trapezoid weights, and each SSP's share of every time: linear
+    interpolation in log(age) between SSP ages, clamped to the first/last SSP
+    (as FSPS interpolates SSPs for tabular SFHs).
+
+    Returns
+    -------
+    t : (n_t,) lookback times [yr]
+    tw : (n_t,) trapezoid weights [yr]
+    H : (n_t, n_age) ``tw * share`` so that ``sfr(t) @ H`` is the mass per SSP
+    W : (n_t, n_windows) ``tw`` restricted to each young window, divided by its width
+    """
+    la = np.asarray(ssp_logage, dtype=float)
+    t_max = t_max_yr or 10**la[-1]
+    t = np.concatenate([[0.0], np.logspace(4.0, np.log10(t_max), n_t - 1)])
+    edges = np.unique(np.concatenate([t, np.ravel(windows)]))
+    t = edges[edges <= t_max]
+    tw = np.zeros_like(t)
+    d = np.diff(t)
+    tw[:-1] += d / 2
+    tw[1:] += d / 2
+    lt = np.log10(np.clip(t, 10**la[0], 10**la[-1]))
+    i = np.clip(np.searchsorted(la, lt, side="right") - 1, 0, len(la) - 2)
+    f = np.clip((lt - la[i]) / (la[i + 1] - la[i]), 0.0, 1.0)
+    share = np.zeros((len(t), len(la)))
+    share[np.arange(len(t)), i] += 1 - f
+    share[np.arange(len(t)), i + 1] += f
+    # trapezoid weights restricted to each window (its edges are grid points)
+    W = np.zeros((len(t), len(windows)))
+    for k, (w0, w1) in enumerate(windows):
+        idx = np.where((t >= w0) & (t <= w1))[0]
+        wk = np.zeros_like(t)
+        dk = np.diff(t[idx])
+        wk[idx[:-1]] += dk / 2
+        wk[idx[1:]] += dk / 2
+        W[:, k] = wk / (w1 - w0)
+    return t, tw, tw[:, None] * share, W
+
+
+class ParametricSFH:
+    """Base for SFHs defined by a formula (``SSPStars(basis="ssp")``).
+
+    Subclasses define ``parameters`` and ``ln_sfr(t_lb, p, t_univ, xp)``:
+    unnormalised ln SFR on the lookback-time grid ``t_lb`` [yr], shape
+    ``(n_pix, n_t)``; times with no star formation get a large negative value
+    (not ``-inf``, to stay finite in float32).  Mass fractions per SSP age and
+    ``sfr_young`` per unit mass follow from :func:`age_grid_weights`
+    (``integrator="native"``: trapezoid in time, linear in log age between
+    SSPs).  This is FSPS's interpolation rule but not its exact quadrature;
+    the parametric SFHs are not bit-level FSPS parity.
+    """
+    kind = "ssp"
+    parameters = []
+
+    def bind(self, ssp_logage):
+        """Called by ``SSPStars`` with the SSP age grid (log10 yr)."""
+        self._logage = np.asarray(ssp_logage, dtype=float)
+
+    def ln_sfr(self, t_lb, p, t_univ, xp):
+        raise NotImplementedError
+
+    def weights(self, p, t_lb, H, W, t_univ, xp):
+        """(age fractions (n_pix, n_age), sfr_young per unit mass (n_pix, n_win) [1/yr])."""
+        ln = self.ln_sfr(t_lb[None, :], p, t_univ, xp)
+        ln = ln - xp.max(ln, axis=1, keepdims=True)
+        s = xp.exp(ln)
+        per_age = matmul(s, H, xp)
+        tot = xp.maximum(xp.sum(per_age, axis=1, keepdims=True), 1e-30)
+        return per_age / tot, matmul(s, W, xp) / tot
+
+
+def _gyr(x):
+    return x * 1e9
+
+
+def _since_start(t_lb, tage_gyr, t_univ, xp):
+    """Time since the start of star formation [yr] and a mask of formed times."""
+    start = xp.minimum(_gyr(tage_gyr), t_univ)[:, None]
+    t = start - t_lb
+    return xp.maximum(t, 0.0), t >= 0
+
+
+class ExponentialSFH(ParametricSFH):
+    """SFR ~ exp(-t/tau), started ``tage`` ago (FSPS ``sfh=1`` without burst/constant)."""
+
+    def __init__(self):
+        self.parameters = [Parameter("tage", 5.0, "Gyr", "time since star formation began"),
+                           Parameter("tau", 1.0, "Gyr", "e-folding time")]
+
+    def ln_sfr(self, t_lb, p, t_univ, xp):
+        t, on = _since_start(t_lb, p["tage"], t_univ, xp)
+        return xp.where(on, -t / _gyr(p["tau"])[:, None], _LN_OFF)
+
+
+class DelayedTauSFH(ParametricSFH):
+    """SFR ~ t exp(-t/tau), started ``tage`` ago (FSPS ``sfh=4`` without extras)."""
+
+    def __init__(self):
+        self.parameters = [Parameter("tage", 5.0, "Gyr", "time since star formation began"),
+                           Parameter("tau", 1.0, "Gyr", "e-folding time")]
+
+    def ln_sfr(self, t_lb, p, t_univ, xp):
+        t, on = _since_start(t_lb, p["tage"], t_univ, xp)
+        tau = _gyr(p["tau"])[:, None]
+        return xp.where(on, xp.log(xp.maximum(t, 1.0) / tau) - t / tau, _LN_OFF)
+
+
+class ConstantSFH(ParametricSFH):
+    """Constant SFR since ``tage`` ago."""
+
+    def __init__(self):
+        self.parameters = [Parameter("tage", 5.0, "Gyr", "time since star formation began")]
+
+    def ln_sfr(self, t_lb, p, t_univ, xp):
+        _, on = _since_start(t_lb, p["tage"], t_univ, xp)
+        return xp.where(on, 0.0, _LN_OFF)
+
+
+class DoublePowerLawSFH(ParametricSFH):
+    """SFR ~ 1 / ((t/tau)^alpha + (t/tau)^-beta), t = time since the Big Bang.
+
+    The form used by Bagpipes (Carnall et al. 2018); ``dpl_tau`` is roughly the
+    time (after the Big Bang) of the peak, ``dpl_alpha`` the falling and
+    ``dpl_beta`` the rising slope.
+    """
+
+    def __init__(self):
+        self.parameters = [Parameter("dpl_tau", 3.0, "Gyr", "turnover time since the Big Bang"),
+                           Parameter("dpl_alpha", 2.0, "", "falling slope"),
+                           Parameter("dpl_beta", 2.0, "", "rising slope")]
+
+    def ln_sfr(self, t_lb, p, t_univ, xp):
+        t = t_univ - t_lb
+        on = t > 0
+        x = xp.log(xp.maximum(t, 1.0) / _gyr(p["dpl_tau"])[:, None])
+        a = p["dpl_alpha"][:, None] * x
+        b = -p["dpl_beta"][:, None] * x
+        m = xp.maximum(a, b)
+        ln = -(m + xp.log(xp.exp(a - m) + xp.exp(b - m)))
+        return xp.where(on, ln, _LN_OFF)
+
+
+class LogNormalSFH(ParametricSFH):
+    """SFR ~ exp(-(ln t - T0)^2 / 2 tau^2) / t, t = time since the Big Bang [Gyr].
+
+    Gladders et al. (2013) / Diemer et al. (2017) parameters: ``lognorm_t0``
+    (ln Gyr) and ``lognorm_tau``.
+    """
+
+    def __init__(self):
+        self.parameters = [Parameter("lognorm_t0", 1.5, "ln Gyr", "log-normal centre"),
+                           Parameter("lognorm_tau", 0.5, "", "log-normal width")]
+
+    def ln_sfr(self, t_lb, p, t_univ, xp):
+        t = (t_univ - t_lb) / 1e9
+        on = t > 0
+        lt = xp.log(xp.maximum(t, 1e-9))
+        ln = -lt - (lt - p["lognorm_t0"][:, None])**2 / (2 * p["lognorm_tau"][:, None]**2)
+        return xp.where(on, ln, _LN_OFF)
+
+
+class BurstSFH(ParametricSFH):
+    """All mass formed in one burst ``burst_logage`` (log10 yr) ago, i.e. one SSP.
+
+    Weights are the linear-in-log-age share of the two bracketing SSPs.
+    """
+
+    def __init__(self):
+        self.parameters = [Parameter("burst_logage", 8.0, "log10 yr", "age of the burst")]
+
+    def weights(self, p, t_lb, H, W, t_univ, xp):
+        la = self._logage
+        x = p["burst_logage"]
+        g = xp.asarray(la)
+        i = xp.clip(xp.searchsorted(g, x, side="right") - 1, 0, len(la) - 2)
+        f = xp.clip((x - g[i]) / (g[i + 1] - g[i]), 0.0, 1.0)
+        cols = xp.arange(len(la))
+        w = ((cols[None, :] == i[:, None]) * (1 - f)[:, None]
+             + (cols[None, :] == (i + 1)[:, None]) * f[:, None])
+        age = 10**x
+        win = xp.asarray(np.asarray(YOUNG_WINDOWS_YR, dtype=float))
+        inside = (age[:, None] >= win[None, :, 0]) & (age[:, None] < win[None, :, 1])
+        return w, xp.where(inside, 1.0 / (win[None, :, 1] - win[None, :, 0]), 0.0)

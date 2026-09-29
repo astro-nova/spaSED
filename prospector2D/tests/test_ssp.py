@@ -1,0 +1,199 @@
+"""SSPStars and the SFH families on small synthetic FSPS-format tables (no FSPS needed)."""
+
+import numpy as np
+import pytest
+
+from prospect.spectral import data
+from prospect.spectral.base import SpectralModel
+from prospect.spectral.ssp import SSPStars, zinterp_weights, mdf_weights
+from prospect.spectral.sfh import (ContinuityBins, DirichletBins, ConstantSFH,
+                                   DelayedTauSFH, ExponentialSFH, BurstSFH,
+                                   DoublePowerLawSFH, LogNormalSFH, age_grid_weights)
+from prospect.models.transforms import logsfr_ratios_to_masses, zfrac_to_masses
+
+NODES = np.array([-1.0, -0.5, 0.0])
+AGEBINS = np.array([[0.0, 7.4772], [7.4772, 8.5], [8.5, 9.9]])
+WAVE = np.logspace(2.5, 6, 120)
+LOGAGE = np.linspace(5.5, 10.1, 40)
+
+
+@pytest.fixture
+def tables(tmp_path, monkeypatch):
+    monkeypatch.setenv("SPASED_DATA", str(tmp_path))
+    rng = np.random.default_rng(1)
+    nz, nb, nw = len(NODES), len(AGEBINS), len(WAVE)
+    young = rng.uniform(0.5, 2.0, (nz, nb, nw)) * 1e-3
+    young[:, 1:] = 0.0                              # only the first bin straddles t_esc
+    old = rng.uniform(0.5, 2.0, (nz, nb, nw)) * 1e-3
+    data.save_table(data.table_path("fsps_bins", "toy"),
+                    dict(wave=WAVE, logzsol=NODES, agebins=AGEBINS, zred=np.float64(0.5),
+                         t_esc_yr=np.float64(1e7), lnu_young=young, lnu_old=old,
+                         mass_surviving=rng.uniform(0.5, 1.0, (nz, nb)),
+                         lbol=rng.uniform(1, 10, (nz, nb))),
+                    {"schema": {"name": "fsps_bin_basis", "version": 1}, "imf_type": 1})
+    na = len(LOGAGE)
+    data.save_table(data.table_path("fsps_ssp", "toy"),
+                    dict(wave=WAVE, logzsol=NODES, logage=LOGAGE,
+                         lnu=rng.uniform(0.5, 2.0, (nz, na, nw)) * 1e-3,
+                         mass_surviving=rng.uniform(0.5, 1.0, (nz, na)),
+                         lbol=rng.uniform(1, 10, (nz, na)),
+                         log_qh=rng.uniform(40, 47, (nz, na))),
+                    {"schema": {"name": "fsps_ssp_grid", "version": 1}, "imf_type": 1})
+    return {"young": young, "old": old}
+
+
+def _channels(sm, params, n_pix):
+    out = sm.evaluate(params, n_pix=n_pix, return_channels=True)
+    return {k: np.exp(np.asarray(v)) for k, v in out.channels.items()}, out
+
+
+def test_bins_matches_explicit_sum(tables):
+    sm = SpectralModel([SSPStars("toy", basis="bins")])
+    r = np.array([[0.3, -0.2], [-1.0, 0.8]])
+    logz = np.array([-0.5, -0.2])
+    params = dict(logmass=np.array([9.0, 10.0]), logzsol=logz, logsfr_ratios=r.ravel(),
+                  zred=0.5)
+    ch, out = _channels(sm, params, 2)
+    for k in range(2):
+        m = logsfr_ratios_to_masses(logmass=params["logmass"][k], logsfr_ratios=r[k],
+                                    agebins=AGEBINS)
+        w = zinterp_weights(logz[k:k + 1], NODES, np)[0]
+        for name, key in (("stellar_young", "young"), ("stellar_old", "old")):
+            ref = np.einsum("z,b,zbw->w", w, m, tables[key])
+            np.testing.assert_allclose(ch[name][k], ref, rtol=1e-5)
+    total = ch["stellar_young"] + ch["stellar_old"]
+    np.testing.assert_allclose(np.asarray(out.lnu), total, rtol=1e-5)
+
+
+def test_zinterp_is_fsps_rule():
+    w = zinterp_weights(np.array([-1.0, -0.75, 0.0, 0.25, -1.5]), NODES, np)
+    np.testing.assert_allclose(w[0], [1, 0, 0])
+    np.testing.assert_allclose(w[1], [0.5, 0.5, 0])
+    np.testing.assert_allclose(w[2], [0, 0, 1])
+    np.testing.assert_allclose(w[3], [0, -0.5, 1.5])      # extrapolates like ztinterp
+    np.testing.assert_allclose(w[4], [2.0, -1.0, 0])
+    np.testing.assert_allclose(w.sum(axis=1), 1.0)
+
+
+def test_mdf_tends_to_node():
+    w = mdf_weights(np.array([-0.5]), np.array([1e-3]), NODES, np)
+    np.testing.assert_allclose(w[0], [0, 1, 0], atol=1e-12)
+
+
+def test_dirichlet_matches_prospector():
+    sfh = DirichletBins(nbins=3)
+    z = np.array([[0.3, 0.7]])
+    frac = sfh.fractions({"z_fraction": z}, AGEBINS, np)[0]
+    ref = zfrac_to_masses(total_mass=1.0, z_fraction=z[0], agebins=AGEBINS)
+    np.testing.assert_allclose(frac, ref, rtol=1e-10)
+
+
+def test_continuity_fractions_sum_to_one():
+    frac = ContinuityBins(3).fractions({"logsfr_ratios": np.array([[1.0, -2.0]])}, AGEBINS, np)
+    np.testing.assert_allclose(frac.sum(), 1.0)
+
+
+def test_bins_zred_mismatch_raises(tables):
+    sm = SpectralModel([SSPStars("toy", basis="bins")])
+    with pytest.raises(ValueError, match="zred"):
+        sm.evaluate(dict(logmass=9.0, logzsol=0.0, logsfr_ratios=[0.0, 0.0], zred=0.7),
+                    n_pix=1)
+
+
+def test_parametric_needs_ssp_basis(tables):
+    with pytest.raises(ValueError, match="BinSFH"):
+        SSPStars("toy", basis="bins", sfh=DelayedTauSFH())
+    with pytest.raises(ValueError, match="ParametricSFH"):
+        SSPStars("toy", basis="ssp")
+
+
+def _brute_age_fractions(sfr, t_max):
+    """Mass per SSP age by brute-force integration on a very fine grid."""
+    t = np.concatenate([[0.0], np.logspace(3, np.log10(t_max), 200000)])
+    s = sfr(t)
+    lt = np.log10(np.clip(t, 10**LOGAGE[0], 10**LOGAGE[-1]))
+    i = np.clip(np.searchsorted(LOGAGE, lt, side="right") - 1, 0, len(LOGAGE) - 2)
+    f = np.clip((lt - LOGAGE[i]) / (LOGAGE[i + 1] - LOGAGE[i]), 0, 1)
+    dm = np.zeros_like(t)
+    dm[1:] = 0.5 * (s[1:] + s[:-1]) * np.diff(t)   # mass in (t_{k-1}, t_k], assigned to t_k
+    out = np.zeros(len(LOGAGE))
+    np.add.at(out, i, dm * (1 - f))
+    np.add.at(out, i + 1, dm * f)
+    return out / out.sum()
+
+
+@pytest.mark.parametrize("sfh, p, sfr", [
+    (ConstantSFH(), {"tage": np.array([2.0])}, lambda t: (t <= 2e9) * 1.0),
+    (DelayedTauSFH(), {"tage": np.array([5.0]), "tau": np.array([1.5])},
+     lambda t: np.clip(5e9 - t, 0, None) * np.exp(-np.clip(5e9 - t, 0, None) / 1.5e9) * (t <= 5e9)),
+    (ExponentialSFH(), {"tage": np.array([3.0]), "tau": np.array([0.5])},
+     lambda t: np.exp(-(3e9 - t) / 0.5e9) * (t <= 3e9)),
+])
+def test_parametric_age_fractions(sfh, p, sfr):
+    sfh.bind(LOGAGE)
+    t, tw, H, W = age_grid_weights(LOGAGE, n_t=6000)
+    frac, sfr_y = sfh.weights(p, t, H, W, 1.3e10, np)
+    ref = _brute_age_fractions(sfr, 10**LOGAGE[-1])
+    np.testing.assert_allclose(frac.sum(), 1.0, rtol=1e-6)
+    np.testing.assert_allclose(frac[0], ref, atol=2e-3)
+
+
+def test_constant_sfr_young():
+    sfh = ConstantSFH()
+    sfh.bind(LOGAGE)
+    t, tw, H, W = age_grid_weights(LOGAGE)
+    _, sfr_y = sfh.weights({"tage": np.array([1.0])}, t, H, W, 1.3e10, np)
+    # the step at tage costs ~half a grid interval (0.2% at 1 Gyr) in the normalisation
+    np.testing.assert_allclose(sfr_y[0], [1e-9, 1e-9], rtol=5e-3)
+
+
+def test_burst_weights_at_node():
+    sfh = BurstSFH()
+    sfh.bind(LOGAGE)
+    w, sfr_y = sfh.weights({"burst_logage": np.array([LOGAGE[5], 6.5])}, None, None, None,
+                           1.3e10, np)
+    assert w[0, 5] == pytest.approx(1.0)
+    assert sfr_y[1, 0] == pytest.approx(1e-7)
+    np.testing.assert_allclose(w.sum(axis=1), 1.0)
+
+
+@pytest.mark.parametrize("sfh, p", [
+    (DoublePowerLawSFH(), {"dpl_tau": np.array([4.0]), "dpl_alpha": np.array([3.0]),
+                           "dpl_beta": np.array([2.0])}),
+    (LogNormalSFH(), {"lognorm_t0": np.array([1.5]), "lognorm_tau": np.array([0.4])}),
+])
+def test_cosmic_time_sfhs_normalised(sfh, p):
+    sfh.bind(LOGAGE)
+    t, tw, H, W = age_grid_weights(LOGAGE)
+    frac, _ = sfh.weights(p, t, H, W, 1.0e10, np)
+    assert np.all(frac >= 0)
+    np.testing.assert_allclose(frac.sum(), 1.0, rtol=1e-6)
+    older = 10**LOGAGE > 1.0e10 * 1.02                 # nothing before the Big Bang
+    assert frac[0, older].sum() < 1e-6
+
+
+def test_ssp_mode_evaluates_and_splits(tables):
+    sm = SpectralModel([SSPStars("toy", basis="ssp", sfh=DelayedTauSFH())])
+    params = dict(logmass=10.0, logzsol=-0.3, tage=4.0, tau=1.0, zred=0.2)
+    ch, out = _channels(sm, params, 1)
+    assert np.all(ch["stellar_young"] >= 0) and np.all(ch["stellar_old"] > 0)
+    q = out.quantities
+    assert np.isfinite(np.asarray(q["stellar.Q_H"])).all()
+    assert np.asarray(q["stellar.sfr_young"]).shape == (1, 2)
+
+
+def test_numpy_jax_and_gradients(tables):
+    jax = pytest.importorskip("jax")
+    jnp = jax.numpy
+    sm = SpectralModel([SSPStars("toy", basis="ssp", sfh=DelayedTauSFH())])
+    params = dict(logmass=10.0, logzsol=-0.3, tage=4.0, tau=1.0, zred=0.2)
+    a = np.asarray(sm.evaluate(params, n_pix=1).lnu)
+    b = np.asarray(sm.evaluate({k: jnp.asarray(v) for k, v in params.items()},
+                               n_pix=1, xp=jnp).lnu)
+    np.testing.assert_allclose(a, b, rtol=2e-4)
+
+    def f(x):
+        p = dict(params, logzsol=x[0], tage=x[1], tau=x[2])
+        return jnp.sum(jnp.log(sm.evaluate(p, n_pix=1, xp=jnp).lnu))
+    g = jax.grad(f)(jnp.array([-0.3, 4.0, 1.0]))
+    assert np.all(np.isfinite(np.asarray(g)))
