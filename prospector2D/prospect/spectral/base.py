@@ -48,7 +48,7 @@ continuum : ln L_nu, L_nu in Lsun/Hz, absolute (mass already applied), rest fram
 lines     : L in Lsun, rest-frame vacuum wavelengths in Angstrom
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from collections import OrderedDict
 
 import numpy as np
@@ -151,9 +151,38 @@ class Parameter:
 
 @dataclass(frozen=True)
 class ChannelInfo:
-    """Static description of a channel produced by an emitter."""
+    """Static description of a channel produced by an emitter.
+
+    Parameters
+    ----------
+    kind : {"continuum", "lines"}
+    attenuated : bool
+        True if dust is already applied by the emitter.
+    width : None, float or str, optional
+        Meaningful only for ``kind="lines"``. Gaussian FWHM of every line in
+        this channel, **in km/s** (velocity width). The wavelength width used
+        in the filter projection is ``lambda_obs * FWHM_kms / c / (2 sqrt(2
+        ln2))``: Doppler broadening is the same fraction of lambda at rest or
+        observed wavelength, so a rest-frame FWHM applies unchanged to the
+        observed line center.
+
+        * ``None`` (default): delta function, as before.
+        * a float: fixed FWHM for every pixel.
+        * a str: the name of a **shared** parameter holding the FWHM (km/s),
+          declared by the emitter. Read inside the trace (like a free
+          ``zred``), so gradients w.r.t. it work. Per-pixel widths are not
+          supported -- they would make the line filter matrix per-pixel --
+          and :class:`SpectralModel` raises if the name is not a shared
+          parameter.
+
+        Lines from channels with *different* width specs are never merged in
+        the model's line union, even at the same wavelength -- e.g. a broad
+        and a narrow Hbeta channel stay separate entries so their amplitudes
+        (and widths) are independent.
+    """
     kind: str            # "continuum" or "lines"
     attenuated: bool     # True if dust is already applied by the emitter
+    width: object = None
 
 
 def pixel_param(params, spec, n_pix, xp):
@@ -266,6 +295,9 @@ class Component:
         self.optional_requires = []
         self.provides = []
         self._consts = {}
+        # original (hardcoded, as read in __call__) parameter name -> current
+        # external name; empty until rename_params() is used.
+        self._param_rename = {}
 
     # --- hooks -------------------------------------------------------------
     def wavelength_grid(self):
@@ -281,6 +313,48 @@ class Component:
 
     def describe(self):
         return ""
+
+    def rename_params(self, mapping):
+        """Expose this component's parameters to the model under new names.
+
+        Parameters are shared *by name*: two instances of the same class
+        declaring the same parameter are silently tied together (e.g. two
+        ``AGNLines`` both reading ``log_hbeta_to_l5500``). ``rename_params``
+        breaks that tie for one instance without touching its code::
+
+            broad = AGNLines(normalization="disk", name="agn_lines_broad")
+            broad.rename_params({"log_hbeta_to_l5500": "log_hbeta_broad_to_l5500"})
+
+        ``mapping`` keys are names currently visible on this component --
+        either its original (hardcoded) name, or an external name set by an
+        earlier ``rename_params`` call. ``__call__`` is completely unaffected:
+        it keeps reading ``p['<original name>']``; :class:`SpectralModel`
+        builds that alias from the external value before calling it, so
+        gradients and everything else work as if the parameter were never
+        renamed internally.
+
+        Renaming onto a name another component already declares re-ties the
+        two (same rule as any other same-name parameter: it is allowed if
+        the declarations agree, and raises if they don't) -- this is how
+        intentional sharing across renamed components still works.
+
+        Returns ``self``, for chaining onto the constructor.
+        """
+        current = {spec.name: spec for spec in self.parameters}
+        unknown = set(mapping) - set(current)
+        if unknown:
+            raise ValueError(
+                f"{self.name}: cannot rename unknown parameter(s) {sorted(unknown)}; "
+                f"has {sorted(current)}")
+        # resolve each mapping key (a *current* name) back to the original,
+        # hardcoded name, so repeated renames compose correctly.
+        reverse = {cur: orig for orig, cur in self._param_rename.items()}
+        resolved = {reverse.get(old, old): new for old, new in mapping.items()}
+        self.parameters = [
+            replace(spec, name=mapping[spec.name]) if spec.name in mapping else spec
+            for spec in self.parameters]
+        self._param_rename.update(resolved)
+        return self
 
     # --- helpers -----------------------------------------------------------
     def const(self, key, xp, builder=None):
@@ -476,6 +550,10 @@ class SpectralModel:
         for c in self.components:
             c.setup(self)
 
+        # --- parameters (union); collected before the line union so a
+        # str-valued ChannelInfo.width can be checked against it ---
+        self._collect_parameters()
+
         # --- line list (union over line channels) ---
         self.line_waves = OrderedDict()
         for ch, (cname, info) in self.channels.items():
@@ -484,8 +562,7 @@ class SpectralModel:
                     self._by_name[cname].line_wavelengths(ch), dtype=np.float64)
         self._build_line_union()
 
-        # --- parameters (union) and quantity resolution ---
-        self._collect_parameters()
+        # --- quantity resolution ---
         self._resolve_quantities()
         self._order = self._toposort()
         # tell providers which of their quantities are actually used
@@ -498,24 +575,56 @@ class SpectralModel:
     # ------------------------------------------------------------------
     # construction helpers
     # ------------------------------------------------------------------
+    def _validate_line_width(self, ch, info):
+        """Check a line channel's ``ChannelInfo.width`` and return it unchanged.
+
+        ``None`` or a float pass through. A str must name a shared parameter
+        of this model (per-pixel widths would make the line filter matrix
+        per-pixel; see :class:`ChannelInfo`).
+        """
+        width = info.width
+        if width is None or isinstance(width, (int, float)):
+            return width
+        if isinstance(width, str):
+            spec = self.parameters.get(width)
+            if spec is None:
+                raise ValueError(f"Channel '{ch}': line width parameter {width!r} "
+                                 f"is not a parameter of this model")
+            if not spec.shared:
+                raise ValueError(f"Channel '{ch}': line width parameter {width!r} "
+                                 f"must be shared (declared with shared=True); "
+                                 f"per-pixel line widths are not supported")
+            return width
+        raise TypeError(f"Channel '{ch}': width must be None, a float (FWHM km/s) "
+                        f"or a shared parameter name, got {width!r}")
+
     def _build_line_union(self, tol=0.5):
         """Union line list; lines of *different* channels within ``tol`` AA merge.
 
         Lines within one channel are never merged, so e.g. the full FSPS list
-        survives intact and AGN lines map onto its entries.
+        survives intact and AGN lines map onto its entries. Lines never merge
+        across channels with a different ``ChannelInfo.width`` spec either
+        (even at the same wavelength), so e.g. a broad and a narrow Hbeta
+        channel stay separate union entries with independent amplitudes.
+        Sets ``self.line_wave`` and ``self.line_width`` (parallel arrays/lists).
         """
         union = []
+        union_width = []
         assign = {}
         for ch, w in self.line_waves.items():
+            info = self.channels[ch][1]
+            width = self._validate_line_width(ch, info)
             taken = set()
             slots = []
             for lam in w:
                 cand = [j for j, u in enumerate(union)
-                        if abs(lam - u) < tol and j not in taken]
+                        if abs(lam - u) < tol and j not in taken
+                        and union_width[j] == width]
                 if cand:
                     j = min(cand, key=lambda j: abs(lam - union[j]))
                 else:
                     union.append(float(lam))
+                    union_width.append(width)
                     j = len(union) - 1
                 taken.add(j)
                 slots.append(j)
@@ -524,6 +633,7 @@ class SpectralModel:
         rank = np.empty(len(union), dtype=int)
         rank[order] = np.arange(len(union))
         self.line_wave = np.asarray(union, dtype=np.float64)[order]
+        self.line_width = [union_width[i] for i in order]
         self._line_maps = {}
         for ch, slots in assign.items():
             m = np.zeros((len(slots), len(self.line_wave)))
@@ -704,7 +814,12 @@ class SpectralModel:
                     q[qn] = p[what]
                 else:
                     q[qn] = what(p, xp)
-            out = comp(p, q, ctx, xp)
+            comp_p = p
+            if comp._param_rename:
+                comp_p = dict(p)
+                for orig, cur in comp._param_rename.items():
+                    comp_p[orig] = p[cur]
+            out = comp(comp_p, q, ctx, xp)
             p.update(out.params)
             for k, v in out.quantities.items():
                 provided[(comp.name, k)] = v
@@ -762,7 +877,10 @@ class SpectralModel:
 
         Numpy only; for plotting and 1D comparisons.  Line flux is spread as
         ``L_line * G(lambda) * lambda^2 / c`` so it integrates to ``L_line``
-        over frequency.
+        over frequency.  Lines from a channel with a declared
+        ``ChannelInfo.width`` (FWHM in km/s, fixed or a shared parameter) are
+        drawn at that width; every other line uses the flat display sigma
+        ``line_sigma_kms`` (km/s, *not* FWHM, as before).
 
         Returns
         -------
@@ -776,7 +894,15 @@ class SpectralModel:
         if wave is not None:
             lnu = np.array([np.interp(w, self.wave, row) for row in lnu])
         if out.line_lum is not None and self.has_lines:
-            sig = self.line_wave * line_sigma_kms / ckms
+            fwhm_to_sigma = 1.0 / (2.0 * np.sqrt(2.0 * np.log(2.0)))
+            sigma_kms = np.full(len(self.line_wave), float(line_sigma_kms))
+            for i, width in enumerate(self.line_width):
+                if width is None:
+                    continue
+                fwhm = (float(np.atleast_1d(params[width])[0])
+                       if isinstance(width, str) else float(width))
+                sigma_kms[i] = fwhm * fwhm_to_sigma
+            sig = self.line_wave * sigma_kms / ckms
             g = (np.exp(-0.5 * ((w[:, None] - self.line_wave[None, :]) / sig)**2)
                  / (np.sqrt(2 * np.pi) * sig))              # 1/AA
             g = g * (w[:, None]**2 / lightspeed)            # -> 1/Hz

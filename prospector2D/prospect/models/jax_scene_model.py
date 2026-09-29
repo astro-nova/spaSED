@@ -19,10 +19,19 @@ from ..utils.jax_dtype import float_dtype as _float_dtype
 from ..spectral.base import SpectralModel, OPTIONAL
 from ..spectral.speculator import LN_MAGGIES_10PC_OFFSET
 from ..spectral.dust_emission import _nu_weights
-from ..sources.constants import to_cgs_at_10pc
+from ..sources.constants import to_cgs_at_10pc, ckms
 
 # ln(Lsun / (4 pi (10 pc)^2)): line luminosity [Lsun] -> flux [erg/s/cm^2] at 10 pc
 _LN_TO_CGS = float(np.log(to_cgs_at_10pc))
+
+# FWHM (km/s) -> Gaussian sigma, for ChannelInfo.width (see spectral/base.py).
+_FWHM_TO_SIGMA = 1.0 / (2.0 * np.sqrt(2.0 * np.log(2.0)))
+
+# ~12-point Gauss-Hermite quadrature nodes/weights (physicist's convention,
+# weight function exp(-x^2)); normalized so they sum to 1, i.e. approximate
+# the standard Gaussian density under x -> x0 + sqrt(2) sigma * node.
+_GH_NODES_NP, _GH_WEIGHTS_NP = np.polynomial.hermite.hermgauss(12)
+_GH_NORM_NP = _GH_WEIGHTS_NP / np.sqrt(np.pi)
 
 
 # WMAP9 cosmology parameters for JAX-compatible luminosity distance
@@ -368,16 +377,61 @@ def _log_flux_normalization(params, zred, lumdist=None):
     return log_mass + jnp.log1p(zred) - 2.0 * jnp.log(lumdist * 1e5)
 
 
-def _line_filter_matrix(line_wave_obs, filters, ab_zero_counts):
+def _line_filter_matrix(line_wave_obs, filters, ab_zero_counts, sigma_wave_obs=None):
     """``(n_lines, n_filters)`` weights: line flux [erg/s/cm^2] -> maggies.
 
-    A line is a delta function in wavelength, so in sedpy's photon-counting
-    convention it contributes ``F T(lambda_obs) lambda_obs / ab_zero_counts``.
+    Delta-function line (``sigma_wave_obs=None``): sedpy's photon-counting
+    convention, ``F T(lambda_obs) lambda_obs / ab_zero_counts``. This is the
+    fast path used whenever no line in the model declares a width; it is
+    unconditionally cheap, and at fixed ``zred`` is a compile-time constant.
+
+    Finite Gaussian width (``sigma_wave_obs``, observed-frame Angstrom, one
+    per line): the same photon-counting weight, convolved with a Gaussian of
+    that sigma centered on ``line_wave_obs``, evaluated by ~12-point
+    Gauss-Hermite quadrature. The quadrature weights sum to 1, so
+    ``sigma_wave_obs = 0`` reproduces the delta-function result exactly.
     """
-    cols = [jnp.interp(line_wave_obs, wave, trans, left=0.0, right=0.0)
-            * line_wave_obs / abc
-            for (wave, trans), abc in zip(filters, ab_zero_counts)]
+    if sigma_wave_obs is None:
+        cols = [jnp.interp(line_wave_obs, wave, trans, left=0.0, right=0.0)
+                * line_wave_obs / abc
+                for (wave, trans), abc in zip(filters, ab_zero_counts)]
+        return jnp.stack(cols, axis=1)
+
+    nodes = jnp.asarray(_GH_NODES_NP * np.sqrt(2.0), dtype=_float_dtype())
+    gh_norm = jnp.asarray(_GH_NORM_NP, dtype=_float_dtype())
+    # (n_lines, n_nodes) quadrature abscissae around each line center.
+    lam = line_wave_obs[:, None] + sigma_wave_obs[:, None] * nodes[None, :]
+    cols = []
+    for (wave, trans), abc in zip(filters, ab_zero_counts):
+        t = jnp.interp(lam, wave, trans, left=0.0, right=0.0)   # (n_lines, n_nodes)
+        weight = (t * lam / abc) * gh_norm[None, :]
+        cols.append(jnp.sum(weight, axis=1))
     return jnp.stack(cols, axis=1)
+
+
+def _line_sigma_wave_obs(sm, params, line_wave_obs):
+    """Per-union-line Gaussian sigma in observed-frame Angstrom, or ``None``.
+
+    ``None`` when every line in the model is a delta function
+    (``ChannelInfo.width`` all ``None``), so callers can take the cheap path.
+    Otherwise returns a ``(n_lines,)`` array built from ``sm.line_width``:
+    ``None`` entries get sigma 0 (still exact, see :func:`_line_filter_matrix`),
+    a float entry is a fixed FWHM (km/s), and a str entry is read from
+    ``params`` inside the trace (a shared parameter, enforced by
+    :class:`~prospect.spectral.base.SpectralModel`), so gradients w.r.t. it
+    work. FWHM -> sigma in wavelength is rest/observed-frame invariant
+    (Delta lambda / lambda = FWHM_kms / c), so the observed-frame sigma is
+    ``line_wave_obs * FWHM_kms / c / (2 sqrt(2 ln2))``.
+    """
+    widths = sm.line_width
+    if not any(w is not None for w in widths):
+        return None
+    dtype = _float_dtype()
+    fwhm_kms = jnp.stack([
+        jnp.reshape(params[w], ()).astype(dtype) if isinstance(w, str)
+        else jnp.asarray(0.0 if w is None else float(w), dtype=dtype)
+        for w in widths])
+    return line_wave_obs * (fwhm_kms * (_FWHM_TO_SIGMA / ckms))
 
 
 def _spectral_distance_terms(zred, lumdist=None):
@@ -400,7 +454,11 @@ def _spectral_model_fluxes(params, sm, projection, n_pix):
     The spectral model returns absolute rest-frame ``L_nu`` (mass applied)
     and line luminosities. The continuum is projected with the normalized
     photon-counting weights and scaled afterwards, so the matmul stays in
-    float32-safe magnitudes; lines are delta functions in each filter.
+    float32-safe magnitudes. Lines are delta functions in each filter unless
+    a channel declares a width (``ChannelInfo.width``), in which case those
+    lines are Gauss-Hermite quadrature-integrated against a Gaussian of that
+    width (see :func:`_line_filter_matrix`); ``sm.line_width`` is static, so
+    this adds no cost when no line in the model has a width.
     """
     out = sm.evaluate(params, n_pix=n_pix, xp=jnp)
     zred = _scene_zred(params)
@@ -410,8 +468,9 @@ def _spectral_model_fluxes(params, sm, projection, n_pix):
                           precision=p) * jnp.exp(ln_cont)
     if out.line_lum is not None:
         line_obs = jnp.asarray(out.line_wave, dtype=_float_dtype()) * (1.0 + zred)
+        sigma_obs = _line_sigma_wave_obs(sm, params, line_obs)
         lmat = _line_filter_matrix(line_obs, projection.filters,
-                                   projection.ab_zero_counts)
+                                   projection.ab_zero_counts, sigma_obs)
         all_phot = all_phot + jnp.matmul(out.line_lum, lmat,
                                          precision=p) * jnp.exp(ln_line)
     return all_phot
