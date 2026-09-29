@@ -18,7 +18,8 @@ __all__ = ["YOUNG_WINDOWS_YR", "PROSPECTOR_ALPHA_AGEBINS",
            "continuity_sfr_young", "ContinuitySFH",
            "BinSFH", "ContinuityBins", "DirichletBins",
            "ParametricSFH", "ExponentialSFH", "DelayedTauSFH", "ConstantSFH",
-           "BurstSFH", "DoublePowerLawSFH", "LogNormalSFH", "age_grid_weights"]
+           "BurstSFH", "DoublePowerLawSFH", "LogNormalSFH", "BinnedSFH",
+           "age_grid_weights", "ssp_share"]
 
 YOUNG_WINDOWS_YR = np.array([[0.0, 1e7], [1e7, 2e7]])
 
@@ -188,6 +189,22 @@ class DirichletBins(BinSFH):
         return m / xp.sum(m, axis=1, keepdims=True)
 
 
+def ssp_share(t, ssp_logage):
+    """(n_t, n_age) share of each SSP at lookback times ``t`` [yr].
+
+    Linear interpolation in log(age) between SSP ages, clamped to the
+    first/last SSP (FSPS's rule for tabular SFHs); rows sum to 1.
+    """
+    la = np.asarray(ssp_logage, dtype=float)
+    lt = np.log10(np.clip(t, 10**la[0], 10**la[-1]))
+    i = np.clip(np.searchsorted(la, lt, side="right") - 1, 0, len(la) - 2)
+    f = np.clip((lt - la[i]) / (la[i + 1] - la[i]), 0.0, 1.0)
+    share = np.zeros((len(t), len(la)))
+    share[np.arange(len(t)), i] += 1 - f
+    share[np.arange(len(t)), i + 1] += f
+    return share
+
+
 def age_grid_weights(ssp_logage, t_max_yr=None, n_t=3000, windows=YOUNG_WINDOWS_YR):
     """Integration matrices for parametric SFHs on an SSP age grid.
 
@@ -212,12 +229,7 @@ def age_grid_weights(ssp_logage, t_max_yr=None, n_t=3000, windows=YOUNG_WINDOWS_
     d = np.diff(t)
     tw[:-1] += d / 2
     tw[1:] += d / 2
-    lt = np.log10(np.clip(t, 10**la[0], 10**la[-1]))
-    i = np.clip(np.searchsorted(la, lt, side="right") - 1, 0, len(la) - 2)
-    f = np.clip((lt - la[i]) / (la[i + 1] - la[i]), 0.0, 1.0)
-    share = np.zeros((len(t), len(la)))
-    share[np.arange(len(t)), i] += 1 - f
-    share[np.arange(len(t)), i + 1] += f
+    share = ssp_share(t, la)
     # trapezoid weights restricted to each window (its edges are grid points)
     W = np.zeros((len(t), len(windows)))
     for k, (w0, w1) in enumerate(windows):
@@ -374,3 +386,96 @@ class BurstSFH(ParametricSFH):
         win = xp.asarray(np.asarray(YOUNG_WINDOWS_YR, dtype=float))
         inside = (age[:, None] >= win[None, :, 0]) & (age[:, None] < win[None, :, 1])
         return w, xp.where(inside, 1.0 / (win[None, :, 1] - win[None, :, 0]), 0.0)
+
+
+class BinnedSFH(ParametricSFH):
+    """Piecewise-constant SFR in age bins, on the SSP basis (``SSPStars(basis="ssp")``).
+
+    Unlike ``SSPStars(basis="bins")`` no per-bin table is needed, so any bins
+    work without a rebuild, including bins that move with a free ``zred``.
+    Each bin's mass is spread over the SSPs by exact integration of the SSP
+    shares (linear in log age, FSPS's tabular-SFH rule) across the bin, via a
+    precomputed cumulative integral, so bin edges are exact and gradients
+    w.r.t. the edges exist.
+
+    Parameters
+    ----------
+    agebins : "zred", (n_bins, 2) array or callable
+        ``"zred"``: Prospector-alpha bins from :func:`zred_to_agebins` of the
+        scene's ``zred`` (``first_bins`` kept fixed).  An array: fixed
+        log10(yr) lookback edges, youngest first (a 0 edge means t = 0).  A
+        callable ``f(p, xp) -> (n_bins, 2)`` for anything else (e.g.
+        flexible edges driven by parameters).
+    bins : BinSFH, optional
+        How mass is distributed over the bins; default
+        ``ContinuityBins(nbins)`` (bounded ``logsfr_ratios``), or
+        ``DirichletBins(nbins)``.  Its parameters become the SFH's.
+    nbins : int
+        Number of bins when ``bins`` is not given.
+    """
+
+    def __init__(self, agebins="zred", bins=None, nbins=7, first_bins=PROSPECTOR_ALPHA_AGEBINS,
+                 n_t=6000):
+        self.bins = bins if bins is not None else ContinuityBins(nbins)
+        self.nbins = self.bins.nbins
+        self.first_bins = first_bins
+        self.n_t = n_t
+        if isinstance(agebins, str):
+            if agebins != "zred":
+                raise ValueError("agebins must be 'zred', an array or a callable")
+            self._fixed = None
+        elif callable(agebins):
+            self._fixed = None
+        else:
+            self._fixed = np.asarray(agebins, dtype=float)
+            if self._fixed.shape != (self.nbins, 2):
+                raise ValueError(f"agebins has shape {self._fixed.shape}, expected "
+                                 f"({self.nbins}, 2)")
+        self.agebins = agebins
+        self.parameters = list(self.bins.parameters)
+
+    def bind(self, ssp_logage):
+        super().bind(ssp_logage)
+        la = self._logage
+        t = np.unique(np.concatenate([[0.0], np.logspace(3.0, la[-1] + 0.1, self.n_t),
+                                      10**la]))
+        share = ssp_share(t, la)
+        cum = np.zeros_like(share)
+        cum[1:] = np.cumsum(0.5 * (share[1:] + share[:-1]) * np.diff(t)[:, None], axis=0)
+        self._tc, self._cum = t, cum
+        if self._fixed is not None:
+            self._D = self._bin_matrix(self._fixed, np)
+
+    @staticmethod
+    def _interp_rows(grid, table, x, xp):
+        g = xp.asarray(grid)
+        i = xp.clip(xp.searchsorted(g, x, side="right") - 1, 0, len(grid) - 2)
+        f = xp.clip((x - g[i]) / (g[i + 1] - g[i]), 0.0, 1.0)
+        return (1 - f)[:, None] * table[i] + f[:, None] * table[i + 1]
+
+    def _bin_matrix(self, agebins, xp):
+        """(n_bins, n_age): mass per SSP for unit mass formed at constant SFR in each bin."""
+        lo = xp.where(agebins[:, 0] <= 0.0, 0.0, 10**agebins[:, 0])
+        hi = 10**agebins[:, 1]
+        cum = xp.asarray(self._cum)
+        d = (self._interp_rows(self._tc, cum, hi, xp)
+             - self._interp_rows(self._tc, cum, lo, xp))
+        return d / (hi - lo)[:, None]
+
+    def edges(self, p, xp):
+        """The (n_bins, 2) log10(yr) bin edges for parameters ``p``."""
+        if self._fixed is not None:
+            return xp.asarray(self._fixed)
+        if callable(self.agebins):
+            return self.agebins(p, xp)
+        return zred_to_agebins(p["zred"], self.nbins, xp=xp, first_bins=self.first_bins)
+
+    def weights(self, p, t_lb, H, W, t_univ, xp):
+        ab = self.edges(p, xp)
+        frac = self.bins.fractions(p, ab, xp)                          # (n_pix, n_bins)
+        D = xp.asarray(self._D) if self._fixed is not None else self._bin_matrix(ab, xp)
+        per_age = matmul(frac, D, xp)
+        tot = xp.maximum(xp.sum(per_age, axis=1, keepdims=True), 1e-30)
+        dt = 10**ab[:, 1] - xp.where(ab[:, 0] <= 0.0, 0.0, 10**ab[:, 0])
+        sfr_young = window_sfrs(xp.log(xp.maximum(frac / dt[None, :], 1e-30)), ab, xp=xp)
+        return per_age / tot, sfr_young

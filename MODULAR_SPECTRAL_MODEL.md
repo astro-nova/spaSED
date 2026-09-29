@@ -225,9 +225,13 @@ per channel, so there is no emulator error and no per-pixel × per-age × wavele
 - **`basis="ssp"`**: every FSPS SSP; parametric SFHs integrated on a fine time grid with FSPS's
   linear-in-log-age SSP interpolation: `ExponentialSFH`, `DelayedTauSFH` (`tage`, `tau` in Gyr),
   `ConstantSFH`, `BurstSFH` (`burst_logage`), `DoublePowerLawSFH` (`dpl_tau`, `dpl_alpha`,
-  `dpl_beta`, Bagpipes' form), `LogNormalSFH` (`lognorm_t0`, `lognorm_tau`). Works with a free
+  `dpl_beta`, Bagpipes' form), `LogNormalSFH` (`lognorm_t0`, `lognorm_tau`), and `BinnedSFH`:
+  piecewise-constant SFR in **any** age bins (fixed edges, `"zred"` = Prospector-alpha bins that
+  follow a free redshift, or a callable of the parameters), with `ContinuityBins` or
+  `DirichletBins` for the bin masses. No per-bin table is needed; each bin's mass is spread over
+  the SSPs by exact integration (bin edges exact, differentiable in the edges). Works with a free
   `zred` (SF is cut at the age of the universe). Not bit-level FSPS parity (FSPS's own
-  quadrature differs), unlike the bins.
+  quadrature differs; `test_ssp_fsps.py` measures it), unlike `basis="bins"`.
 - `zinterp="mdf"` replaces single-metallicity interpolation with a Gaussian metallicity
   distribution of width `logzsol_sigma`: a different physical model, opt-in.
 - Provides `sfr_young`, `logzsol`, `mass_formed`, `mass_surviving`, `L_bol_star` (FSPS L_bol),

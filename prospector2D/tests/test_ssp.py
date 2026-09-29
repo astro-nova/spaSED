@@ -8,7 +8,8 @@ from prospect.spectral.base import SpectralModel
 from prospect.spectral.ssp import SSPStars, zinterp_weights, mdf_weights
 from prospect.spectral.sfh import (ContinuityBins, DirichletBins, ConstantSFH,
                                    DelayedTauSFH, ExponentialSFH, BurstSFH,
-                                   DoublePowerLawSFH, LogNormalSFH, age_grid_weights)
+                                   DoublePowerLawSFH, LogNormalSFH, BinnedSFH,
+                                   age_grid_weights, zred_to_agebins, window_sfrs)
 from prospect.models.transforms import logsfr_ratios_to_masses, zfrac_to_masses
 
 NODES = np.array([-1.0, -0.5, 0.0])
@@ -168,7 +169,7 @@ def test_cosmic_time_sfhs_normalised(sfh, p):
     frac, _ = sfh.weights(p, t, H, W, 1.0e10, np)
     assert np.all(frac >= 0)
     np.testing.assert_allclose(frac.sum(), 1.0, rtol=1e-6)
-    older = 10**LOGAGE > 1.0e10 * 1.02                 # nothing before the Big Bang
+    older = np.arange(len(LOGAGE)) > np.searchsorted(LOGAGE, 10.0)   # nothing before the Big Bang
     assert frac[0, older].sum() < 1e-6
 
 
@@ -197,3 +198,55 @@ def test_numpy_jax_and_gradients(tables):
         return jnp.sum(jnp.log(sm.evaluate(p, n_pix=1, xp=jnp).lnu))
     g = jax.grad(f)(jnp.array([-0.3, 4.0, 1.0]))
     assert np.all(np.isfinite(np.asarray(g)))
+
+
+def test_binned_fixed_bins_match_brute_force():
+    sfh = BinnedSFH(agebins=AGEBINS, bins=ContinuityBins(3))
+    sfh.bind(LOGAGE)
+    r = np.array([0.5, -0.3])
+    frac, sfr_y = sfh.weights({"logsfr_ratios": r[None, :]}, None, None, None, 1.3e10, np)
+    m = logsfr_ratios_to_masses(logmass=0.0, logsfr_ratios=r, agebins=AGEBINS)
+    lo = np.where(AGEBINS[:, 0] <= 0, 0.0, 10**AGEBINS[:, 0])
+    hi = 10**AGEBINS[:, 1]
+    sfr = m / (hi - lo)
+
+    def sfr_fn(t):
+        out = np.zeros_like(t)
+        for k in range(len(sfr)):
+            out = np.where((t >= lo[k]) & (t < hi[k]), sfr[k], out)
+        return out
+    ref = _brute_age_fractions(sfr_fn, 10**LOGAGE[-1])
+    np.testing.assert_allclose(frac[0], ref, atol=2e-4)
+    np.testing.assert_allclose(frac.sum(), 1.0, rtol=1e-10)
+    np.testing.assert_allclose(sfr_y[0], window_sfrs(np.log(sfr)[None, :], AGEBINS)[0],
+                               rtol=1e-3)
+
+
+def test_binned_zred_bins_and_dirichlet():
+    sfh = BinnedSFH("zred", bins=DirichletBins(4))
+    sfh.bind(LOGAGE)
+    p = {"z_fraction": np.array([[0.4, 0.6, 0.5]]), "zred": np.float64(1.0)}
+    np.testing.assert_allclose(sfh.edges(p, np), zred_to_agebins(1.0, 4))
+    frac, _ = sfh.weights(p, None, None, None, 5.9e9, np)
+    np.testing.assert_allclose(frac.sum(), 1.0, rtol=1e-10)
+    # SSPs beyond the node that brackets the oldest edge get nothing
+    older = np.arange(len(LOGAGE)) > np.searchsorted(LOGAGE, zred_to_agebins(1.0, 4)[-1, 1])
+    assert frac[0, older].sum() < 1e-10
+
+
+def test_binned_in_ssp_stars_free_zred(tables):
+    jax = pytest.importorskip("jax")
+    jnp = jax.numpy
+    sm = SpectralModel([SSPStars("toy", basis="ssp", sfh=BinnedSFH("zred", nbins=4))])
+    params = dict(logmass=10.0, logzsol=-0.3, logsfr_ratios=np.array([0.2, -0.1, 0.3]),
+                  zred=1.0)
+    a = np.asarray(sm.evaluate(params, n_pix=1).lnu)
+    b = np.asarray(sm.evaluate({k: jnp.asarray(v) for k, v in params.items()},
+                               n_pix=1, xp=jnp).lnu)
+    np.testing.assert_allclose(a, b, rtol=5e-4)
+
+    def f(x):
+        p = dict(params, zred=x[0], logsfr_ratios=x[1:])
+        return jnp.sum(jnp.log(sm.evaluate(p, n_pix=1, xp=jnp).lnu))
+    g = jax.grad(f)(jnp.array([1.0, 0.2, -0.1, 0.3]))
+    assert np.all(np.isfinite(np.asarray(g))) and float(g[0]) != 0.0

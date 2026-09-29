@@ -84,7 +84,9 @@ class SSPStars(Emitter):
         sized to the table) or :class:`~prospect.spectral.sfh.DirichletBins`.
         ``ssp``: required, e.g. ``DelayedTauSFH()``, ``ExponentialSFH()``,
         ``ConstantSFH()``, ``BurstSFH()``, ``DoublePowerLawSFH()``,
-        ``LogNormalSFH()``.
+        ``LogNormalSFH()``, or ``BinnedSFH(agebins)`` for any age bins
+        (fixed, from ``zred``, or a function of the parameters) without a
+        per-bin table.
     zinterp : {"reference", "mdf"}
         ``reference``: FSPS's single-metallicity interpolation.  ``mdf``: a
         Gaussian metallicity distribution of width ``logzsol_sigma`` (a
