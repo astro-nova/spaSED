@@ -112,8 +112,21 @@ model (Charlot & Fall 2000). A *screen* has an optical depth
 :math:`\tau(\lambda) = \tau_V\,k(\lambda)`, and a channel seen through several
 screens is multiplied by :math:`\exp(-\sum \tau)`.
 
-The curves are ports of FSPS's ``dust_type`` options, as in Prospector's
-``fake_fsps`` (and tested against it to machine precision):
+Screens can also cover only part of the light (``f_unobscured``, Lower et
+al. 2022), with transmission :math:`f + (1-f)e^{-\tau}`. The absorbed
+luminosity is split into ``L_absorbed_birth``, ``L_absorbed_agn`` and
+``L_absorbed_diffuse`` by following the light through the screens in that
+order (birth cloud first): for a young channel the birth cloud absorbs
+:math:`L(1 - T_b)` and the diffuse ISM :math:`L\,T_b(1 - T_d)`, so the parts
+sum to ``L_absorbed`` exactly. Dust emission models can re-emit any of the
+parts (``TwoComponentDust`` re-emits the birth-cloud part as warm dust and the
+diffuse part as cold dust).
+
+The FSPS curves are ports of FSPS's ``dust_type`` options, as in Prospector's
+``fake_fsps`` (and tested against it to machine precision). ``salim18`` and
+``noll09`` free the bump of the KC13 form, ``ccm89`` is FSPS's
+``dust_type=1``, and ``f99``, ``g03_smc`` and ``g03_lmc`` follow Fitzpatrick
+(1999) and Gordon et al. (2003). The original four are:
 
 ``power_law`` (FSPS ``dust_type=0``)
    :math:`k(\lambda) = (\lambda/5500\,\text{Å})^{\delta}`.

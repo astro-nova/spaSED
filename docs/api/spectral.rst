@@ -182,6 +182,108 @@ Stellar emission
    ``logmass``, ``logsfr_ratios`` and ``zred``, for emitters that do not
    provide them.
 
+Stars from FSPS tables
+----------------------
+
+.. py:class:: SSPStars(table=None, basis="bins", sfh=None, zinterp="reference", max_resolution=None, t_esc_yr=1e7, mass_param="auto", expect=None, n_t=3000, sps_kwargs=None, agebins=None, zred=None, auto_build=True, name="stellar")
+
+   The stellar continuum as a weighted sum of precomputed FSPS spectra
+   (emitter): one dense ``(n_pix, n_cols) @ (n_cols, n_wave)`` product per
+   channel. Channels ``stellar_young`` and ``stellar_old`` (split at
+   ``t_esc_yr``). Provides ``mass_formed``, ``logzsol``, ``sfr_young``,
+   ``L_bol_star``, ``ln_L5500``, ``ln_L5500_intrinsic``, ``mass_surviving``
+   and, for ``basis="ssp"``, ``Q_H`` (log10 photons/s).
+
+   :param str table: A table name in ``$SPASED_DATA`` or a path. If omitted,
+      the table built with ``sps_kwargs`` (and ``agebins``/``zred`` for
+      ``bins``) is looked up in the index and, with ``auto_build``, built.
+   :param basis: ``"bins"`` (FSPS spectra of unit mass in fixed age bins,
+      exact ``FastStepBasis`` parity, fixed ``zred``) or ``"ssp"`` (every FSPS
+      SSP, any SFH, free ``zred`` allowed).
+   :param sfh: A :py:class:`BinSFH` for ``bins`` (default
+      ``ContinuityBins``) or a :py:class:`ParametricSFH` for ``ssp``.
+   :param zinterp: ``"reference"`` (FSPS's ``zcontinuous=1`` rule: linear in
+      flux between nodes in log Z, extrapolating outside) or ``"mdf"`` (a
+      Gaussian metallicity distribution of width ``logzsol_sigma``).
+   :param max_resolution: Average the tables into bins of at least
+      :math:`\lambda/R`.
+   :param dict expect: Metadata the table must have, e.g. ``{"imf_type": 1}``.
+
+.. py:function:: zinterp_weights(logzsol, nodes, xp)
+
+   FSPS's metallicity interpolation weights, shape ``(n_pix, n_Z)``.
+
+.. py:function:: mdf_weights(logzsol, sigma, nodes, xp)
+
+   Gaussian metallicity-distribution weights on the nodes.
+
+Star formation histories (``prospect.spectral.sfh``) are plain objects passed
+to :py:class:`SSPStars`, which declares their parameters.
+
+.. py:class:: BinSFH
+
+   Base of bin SFHs: ``fractions(p, agebins, xp)`` returns the mass
+   fraction in each bin, shape ``(n_pix, n_bins)``.
+
+.. py:class:: ContinuityBins(nbins=7)
+
+   Continuity SFH, parameter ``logsfr_ratios`` (``nbins - 1`` per pixel).
+
+.. py:class:: DirichletBins(nbins=7)
+
+   Dirichlet SFH, parameter ``z_fraction``, Prospector's
+   ``zfrac_to_masses`` transform.
+
+.. py:class:: ParametricSFH
+
+   Base of SFHs on the SSP basis: ``ln_sfr(t_lb, p, t_univ, xp)`` on a
+   lookback-time grid, or ``weights(p, t_lb, H, W, t_univ, xp)`` returning the
+   mass fraction per SSP age and ``sfr_young`` per unit mass. ``bind(logage)``
+   is called by :py:class:`SSPStars`.
+
+.. py:class:: BinnedSFH(agebins="zred", bins=None, nbins=7, first_bins=PROSPECTOR_ALPHA_AGEBINS, n_t=6000)
+
+   A :py:class:`BinSFH` in any age bins on the SSP basis. ``agebins`` is
+   ``"zred"`` (the Prospector-α bins of the current redshift), a fixed
+   ``(n_bins, 2)`` array of log10-year edges, or a callable ``f(p, xp)``.
+   Each bin's mass is spread over the SSPs by exact integration.
+
+   .. py:method:: edges(p, xp)
+
+      The bin edges for parameters ``p``.
+
+.. py:class:: ExponentialSFH()
+.. py:class:: DelayedTauSFH()
+
+   :math:`e^{-t/\tau}` and :math:`t e^{-t/\tau}`, parameters ``tage`` and
+   ``tau`` (Gyr).
+
+.. py:class:: ConstantSFH()
+
+   Constant since ``tage`` (Gyr) ago.
+
+.. py:class:: BurstSFH()
+
+   One burst ``burst_logage`` (log10 yr) ago.
+
+.. py:class:: DoublePowerLawSFH()
+
+   :math:`[(t/\tau)^\alpha + (t/\tau)^{-\beta}]^{-1}` in time since the Big
+   Bang, parameters ``dpl_tau`` (Gyr), ``dpl_alpha``, ``dpl_beta``.
+
+.. py:class:: LogNormalSFH()
+
+   :math:`t^{-1} \exp[-(\ln t - T_0)^2 / 2\tau^2]` in time since the Big
+   Bang (Gyr), parameters ``lognorm_t0``, ``lognorm_tau``.
+
+.. py:function:: age_grid_weights(ssp_logage, t_max_yr=None, n_t=3000, windows=YOUNG_WINDOWS_YR)
+
+   Integration matrices of the parametric SFHs on a fine time grid.
+
+.. py:function:: ssp_share(t, ssp_logage)
+
+   Each SSP's share of lookback times ``t`` (linear in log age, FSPS's rule).
+
 Nebular emission
 ----------------
 
@@ -210,13 +312,22 @@ Nebular emission
 Dust
 ----
 
-.. py:class:: DustAttenuation(curve="kc13", birth="ratio", channel_screens=None, screens=None, energy_balance=None, name="dust")
+.. py:class:: DustAttenuation(curve="kc13", birth="ratio", channel_screens=None, screens=None, energy_balance=None, screen_buckets=None, bucket_order=("birth", "agn", "diffuse"), line_tau_scale=None, name="dust")
 
-   Attenuation by FSPS-style screens (stage). Provides ``L_absorbed`` and
-   ``tau_diffuse``.
+   Attenuation by FSPS-style screens (stage). Provides ``L_absorbed``, its
+   parts ``L_absorbed_birth``, ``L_absorbed_diffuse``, ``L_absorbed_agn``
+   (which sum to it; each computed only when used) and ``tau_diffuse``.
 
    :param curve: The diffuse curve, a key of ``CURVES``: ``"kc13"``,
-      ``"calzetti"``, ``"power_law"`` or ``"reddy"``.
+      ``"calzetti"``, ``"power_law"``, ``"reddy"``, ``"salim18"``,
+      ``"noll09"``, ``"ccm89"``, ``"f99"``, ``"g03_smc"`` or ``"g03_lmc"``.
+      Its shape parameters become ``dust_index`` or ``dust_<name>``.
+   :param dict screen_buckets: Screen → ``L_absorbed_*`` part, for custom
+      screens.
+   :param tuple bucket_order: The order in which light crosses the screens
+      when the absorbed energy is split.
+   :param line_tau_scale: ``True`` (parameter ``line_tau_scale``) or a
+      parameter name: scales the optical depth of line channels.
    :param birth: ``"ratio"`` (``dust1 = dust_ratio * dust2``) or ``"dust1"``.
    :param dict channel_screens: Overrides of ``DEFAULT_CHANNEL_SCREENS``,
       channel → tuple of screen names.
@@ -224,24 +335,40 @@ Dust
    :param energy_balance: Channels counted in ``L_absorbed`` (default: all
       attenuated channels).
 
-.. py:class:: Screen(tau, curve="power_law", index=None, params=())
+.. py:class:: Screen(tau, curve="power_law", index=None, params=(), shape={}, f_unobscured=None)
 
    One attenuating screen: ``tau`` is a parameter name or a callable
    ``f(p, xp)`` for :math:`\tau_V`, ``curve`` a key of ``CURVES``, ``index`` a
-   parameter name or constant, and ``params`` extra parameter declarations.
+   parameter name or constant, ``shape`` the curve's other shape parameters
+   (name → parameter name or constant), ``params`` extra parameter
+   declarations, and ``f_unobscured`` the fraction of light the screen does
+   not cover (transmission :math:`f + (1-f)e^{-\tau}`).
 
 .. py:data:: CURVES
 
-   ``{name: (k(wave, index, xp), uses_index)}`` for the attenuation curves.
+   ``{name: (k(wave, shape, xp), {shape_param: default})}`` for the
+   attenuation curves.
 
 .. py:data:: DEFAULT_CHANNEL_SCREENS
 
    The default channel → screens mapping.
 
-.. py:function:: curve_tau(curve, wave, tau_v, index, xp)
+.. py:function:: curve_tau(curve, wave, tau_v, index, xp, shape=None)
 
    :math:`\tau(\lambda)` for per-pixel :math:`\tau_V`, shape
    ``(n_pix, n_wave)``.
+
+.. py:function:: cf00_dust_derived(tau_v_total="tau_V_total", mu="mu", input="tau_v", name="cf00_mu")
+
+   A derived component: ``dust2 = mu * tau_V_total``,
+   ``dust1 = (1 - mu) * tau_V_total`` (use with ``birth="dust1"``).
+
+.. py:function:: bagpipes_dust_derived(type="Calzetti", av="Av", eta="eta", n="n", delta="delta", bump="B", name="bagpipes_dust")
+
+   A derived component mapping Bagpipes' dust parameters: ``dust2 = Av/1.0857``
+   and ``dust_ratio = eta - 1`` (young stars see ``eta * Av`` in total), plus
+   the slope and bump for ``"CF00"`` and ``"Salim"``. Exact when the birth
+   screen uses the diffuse curve.
 
 .. py:class:: DustEmission(table=None, channel="dust_emission", name="dust_emission")
 
@@ -250,22 +377,64 @@ Dust
    ``tau_diffuse``; provides ``log_dust_mass``. Parameters ``duste_umin``,
    ``duste_qpah``, ``duste_gamma``.
 
+The following models are also energy-balanced: ``energy`` names the
+absorbed luminosity they re-emit (one quantity or a tuple, summed), and
+``self_absorption=True`` applies the closed-form re-absorption by the diffuse
+screen.
+
+.. py:class:: ModifiedBlackbody(lambda0=None, energy="L_absorbed", self_absorption=False, lam_min=1e4, channel="dust_mbb", name="dust_mbb")
+
+   :math:`\nu^\beta B_\nu(T)` (optically thin) or
+   :math:`(1 - e^{-(\lambda_0/\lambda)^\beta}) B_\nu(T)` with ``lambda0`` in
+   µm. Parameters ``dust_temp`` (K), ``dust_beta``.
+
+.. py:class:: Casey12(lambda0=200.0, energy="L_absorbed", self_absorption=False, lam_min=1e4, channel="dust_casey", name="dust_casey")
+
+   Casey (2012): a modified blackbody plus a mid-IR power law joined at
+   :math:`\lambda_c(\alpha, T)`. Parameters ``dust_temp``, ``dust_beta``,
+   ``alpha_mir``.
+
+.. py:class:: TwoComponentDust(table=None, lam_min=1e4, channel="dust_2comp", name="dust_2comp")
+
+   MAGPHYS-like (da Cunha et al. 2008): ``L_absorbed_birth`` → PAH, hot
+   mid-IR and warm dust; ``L_absorbed_diffuse`` → cold dust with fixed PAH,
+   hot and warm shares. Parameters ``bc_xi_pah``, ``bc_xi_mir``,
+   ``bc_temp_warm``, ``ism_xi_cold``, ``ism_temp_cold``.
+
+.. py:class:: NDTemplateDust(table, params=None, prefix="duste_", defaults=None, mix_axis=None, mix_param="duste_gamma", energy="L_absorbed", self_absorption=True, channel="dust_emission", name="dust_emission")
+
+   Any ``nd_template`` table, interpolated multilinearly over its axes
+   (parameters ``prefix + axis``); ``mix_axis`` names a two-entry axis
+   mixed linearly with ``mix_param``.
+
+.. py:function:: ln_planck_nu(wave, T, xp)
+
+   :math:`\ln B_\nu(T)` up to a constant, safe in float32.
+
 AGN
 ---
 
 .. py:class:: AGNTorus(normalization="absolute", table=None, channel="agn_torus", name="agn_torus")
 
    The Nenkova et al. (2008) torus as in FSPS (emitter). ``normalization`` is
-   ``"absolute"`` (``log_ltorus``) or ``"fagn"`` (``fagn`` × ``L_bol_star``);
-   parameter ``agn_tau``.
+   ``"absolute"`` (``log_ltorus``), ``"fagn"`` (``fagn`` × ``L_bol_star``) or
+   ``"disk"`` (``agn_cf`` × ``agn_lbol_disk``); parameter ``agn_tau``.
 
-.. py:class:: AGNDisk(normalization="absolute", template="temple21", amplitude="linear", channel="agn", name="agn_disk")
+.. py:class:: AGNTorusTable(table, normalization="disk", axis_params=None, channel="agn_torus", name="agn_torus")
+
+   A torus from an ``nd_template`` table (e.g. SKIRTOR, built by
+   ``builders.agn.build_skirtor_table``), interpolated over its axes
+   (parameters ``agn_<axis>``); normalisations as :py:class:`AGNTorus`.
+
+.. py:class:: AGNDisk(normalization="absolute", template="temple21", amplitude="linear", break_wave=5000.0, channel="agn", name="agn_disk")
 
    Accretion-disk continuum (emitter). ``normalization`` is ``"absolute"``
    (``log_lagn_5500``) or ``"galaxy_5500"`` (``fagn_bbb``, or
    ``log_fagn_bbb`` with ``amplitude="log"``); ``template`` is
-   ``"temple21"`` or ``"powerlaw"`` (``agn_alpha_nu``). Provides
-   ``agn_log_l5500``.
+   ``"temple21"``, ``"powerlaw"`` (``agn_alpha_nu``) or
+   ``"broken_powerlaw"`` (``agn_alpha_lam_blue``, ``agn_alpha_lam_red``,
+   :math:`L_\lambda` slopes either side of ``break_wave``). Provides
+   ``agn_log_l5500`` and, when used, ``agn_lbol_disk``.
 
 .. py:class:: AGNLines(normalization="absolute", lines=None, channel="agn_lines", name="agn_lines")
 
@@ -276,6 +445,34 @@ AGN
 .. py:data:: RICHARDSON14_LINES
 
    The default line list: ``(FSPS name, vacuum wavelength, ratio to Hβ)``.
+
+.. py:class:: AGNBroadLines(normalization="disk", lines=None, baldwin=False, baldwin_pivot=10.0, width="agn_blr_fwhm", channel="agn_broad", name="agn_broad")
+
+   Broad lines with fixed ratios (emitter). ``normalization`` is ``"disk"``
+   (``log_lhbeta_broad_to_l5500``, requires ``agn_log_l5500``) or
+   ``"absolute"`` (``log_lhbeta_broad``); ``baldwin=True`` adds
+   ``agn_baldwin_beta``. ``width`` is a shared FWHM parameter (km/s) or a
+   fixed value. Channel ``agn_broad`` has the disk's screens by default.
+
+.. py:data:: VANDENBERK01_BROAD_LINES
+
+   ``(name, vacuum wavelength, ratio to broad Hβ)`` from the Vanden Berk et
+   al. (2001) composite.
+
+.. py:function:: bl_nl_param(normalization="disk", ratio="log_bl_nl", name="bl_nl")
+
+   A derived component that fits ``log_bl_nl``, the log ratio of broad to
+   narrow Hβ, in place of the broad normalisation.
+
+.. py:class:: AGNBalmerContinuum(T_e=15000.0, tau_be=1.0, channel="agn_balmer", name="agn_balmer")
+
+   The Balmer continuum below 3646 Å (Grandi 1982), parameter
+   ``log_balmer_to_l5500``.
+
+.. py:class:: AGNFeII(table, width="agn_blr_fwhm", channel="agn_feii", name="agn_feii")
+
+   An Fe II template (built by ``builders.agn.build_feii_template``)
+   broadened by ``agn_blr_fwhm``, parameter ``log_lfeii_to_l5500``.
 
 IGM
 ---
@@ -373,15 +570,23 @@ Writing components
    constants for the backend. Emitters with line channels implement
    ``line_wavelengths(channel)``.
 
+   .. py:method:: rename_params(mapping)
+
+      Expose this component's parameters under new names (``{old: new}``),
+      so two copies of a component do not share parameters. ``__call__`` is
+      unchanged. Returns the component.
+
 .. py:class:: Parameter(name, default=None, units="", doc="", n=1, shared=False)
 
    A parameter declaration; ``default=None`` means required and
    ``default=OPTIONAL`` that it may be absent.
 
-.. py:class:: ChannelInfo(kind, attenuated)
+.. py:class:: ChannelInfo(kind, attenuated, width=None)
 
    ``kind`` is ``"continuum"`` or ``"lines"``; ``attenuated`` says whether dust
-   is already applied.
+   is already applied. ``width`` (lines only) is ``None`` (delta functions), a
+   fixed FWHM in km/s, or the name of a shared parameter holding it; lines
+   with a width are Gaussians in the filter projection.
 
 .. py:class:: Output(continuum={}, lines={}, quantities={}, params={}, continuum_lin={})
 
@@ -417,3 +622,72 @@ builds the shipped tables: ``build_nebular_table``, ``build_young_star_table``,
 
    SPS_HOME=/path/to/fsps python scripts/build_spectral_tables.py            # all tables
    SPS_HOME=/path/to/fsps python scripts/build_spectral_tables.py --only dust torus
+
+``prospect.spectral.builders`` builds the larger tables into ``$SPASED_DATA``;
+``prospector2D/scripts/build_spased_data.py`` is its command line
+(``prospector-alpha``, ``ssp``, ``bins``, ``nebular``, ``verify``, ``feii``,
+``skirtor``, ``list``, ``reindex``).
+
+``builders.fsps``: ``build_fsps_ssp_grid``, ``build_fsps_bin_basis``,
+``build_prospector_alpha_basis``, ``build_fsps_nebular_tables``,
+``build_all_prospector_alpha``; ``resolve_ssp_grid``, ``resolve_bin_basis``,
+``resolve_nebular`` (find by build parameters, build on a miss); and the
+server checks ``verify_bin_basis`` and ``check_node_equivalence``.
+``builders.agn``: ``build_feii_template``, ``build_skirtor_table``.
+
+The data directory (``prospect.spectral.data``)
+-----------------------------------------------
+
+.. py:module:: prospect.spectral.data
+
+.. py:function:: data_dir()
+
+   ``$SPASED_DATA``, or ``~/.spased``.
+
+.. py:function:: table_path(kind, name)
+
+   ``<data_dir>/<kind>/<name>.npz``.
+
+.. py:function:: save_table(path, arrays, meta)
+
+   Write a table with its ``meta`` (and a content hash), its ``.json``
+   sidecar, and its ``index.json`` entry.
+
+.. py:function:: load_table(path, schema=None, expect=None)
+
+   Read a table; validate it against ``SCHEMAS[schema]`` and require the
+   ``meta`` fields in ``expect``.
+
+.. py:function:: find_table(kind, build)
+
+   The table whose ``meta["build"]`` matches ``build`` (floats compared to 8
+   significant digits), or ``None``.
+
+.. py:function:: resolve(kind, build, builder, auto_build=True, hint="")
+
+   :py:func:`find_table`, or ``builder()`` on a miss.
+
+.. py:function:: list_tables(kind=None)
+.. py:function:: rebuild_index()
+.. py:function:: register(path, meta)
+
+   The index: list its entries, rebuild it from the sidecars, or add a table
+   written by other means.
+
+.. py:data:: SCHEMAS
+
+   The table layouts (``fsps_ssp_grid``, ``fsps_bin_basis``,
+   ``fsps_nebular_ssp``, ``nd_template``, ``line_list``).
+
+Presets (``prospect.spectral.presets``)
+---------------------------------------
+
+.. py:module:: prospect.spectral.presets
+
+.. py:function:: prospector_alpha(zred, backend="fsps_bins", table=None, nebular="auto", speculator_dir=None, max_resolution=500, agn=True, spatial=..., free=None, init=None, expect=None, sps_kwargs=None, auto_build=True)
+
+   The Prospector-α model: ``(SpectralModel, shared_config, spatial_config)``.
+   ``backend`` is ``"fsps_bins"`` (FSPS tables) or ``"speculator"``;
+   ``nebular`` is ``"auto"`` (FSPS tables for this IMF), ``"shipped"`` or a
+   table stem.
+

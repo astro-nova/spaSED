@@ -55,8 +55,8 @@ Stars (``SpeculatorContinuum``)
      - log10 SFR\ :sub:`j`/SFR\ :sub:`j+1`, youngest first
      - 0 (constant SFH)
      - training −5 to 5
-     - free, spatial, with GMRF smoothing; ``TopHat(-5, 5)``, or Prospector-α's
-       ``StudentT(mean=0, scale=0.3, df=2)``
+     - free, spatial, with GMRF smoothing and a bounded ``TopHat(-5, 5)``
+       (the training range)
    * - ``gas_logz``
      - log10 Z\ :sub:`gas`/Z☉
      - 0
@@ -90,6 +90,74 @@ spaced logarithmically from 100 Myr to 0.85 of the age of the universe at
 the log10 ratio of the SFR in bin *j* to that in bin *j+1*, so all zeros is a
 constant SFR and positive values mean more recent star formation
 (:doc:`/review/stellar_emulator`).
+
+Stars (``SSPStars``) and star formation histories
+-------------------------------------------------
+
+With exact FSPS tables (:doc:`spectral_models`), the stellar parameters are
+``logmass``, ``logzsol`` and ``zred`` as above, plus those of the chosen star
+formation history. The metallicity range is the FSPS grid's (about −2.5 to
++0.5 for MIST); there is no training range.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 22 12 20 28
+
+   * - Parameter
+     - Units
+     - Default
+     - Range
+     - Suggestion
+   * - ``logzsol``
+     - log10 Z\ :sub:`*`/Z☉
+     - required
+     - grid (FSPS nodes)
+     - free, spatial; keep the prior inside the grid
+   * - ``logzsol_sigma``
+     - dex
+     - 0.2
+     - prior
+     - only with ``zinterp="mdf"``
+   * - ``zred``
+     -
+     - the table's
+     -
+     - shared, fixed with ``basis="bins"``
+   * - ``logsfr_ratios``
+     - log10 SFR ratio (``ContinuityBins``)
+     - 0
+     - prior −5 to 5
+     - free, spatial, bounded prior
+   * - ``z_fraction``
+     - (``DirichletBins``)
+     - 0.5
+     - 0 to 1
+     - free with Beta priors
+   * - ``tage``
+     - Gyr (exponential, delayed-τ, constant)
+     - 5
+     - up to the age of the universe
+     - free
+   * - ``tau``
+     - Gyr (exponential, delayed-τ)
+     - 1
+     - prior e.g. 0.1 to 10
+     - free
+   * - ``burst_logage``
+     - log10 yr (``BurstSFH``)
+     - 8
+     - the SSP ages
+     - free
+   * - ``dpl_tau``, ``dpl_alpha``, ``dpl_beta``
+     - Gyr, slopes (``DoublePowerLawSFH``)
+     - 3, 2, 2
+     - prior
+     - free
+   * - ``lognorm_t0``, ``lognorm_tau``
+     - ln Gyr, width (``LogNormalSFH``)
+     - 1.5, 0.5
+     - prior
+     - free
 
 Dust attenuation (``DustAttenuation``)
 --------------------------------------
@@ -133,6 +201,52 @@ Dust attenuation (``DustAttenuation``)
      - 0, −0.8
      -
      - fixed, unless you use ``AGNDisk``
+
+Additional attenuation shapes
+-----------------------------
+
+Curves other than KC13 add their shape parameters as ``dust_<name>``, and two
+options add parameters of their own:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 22 12 20 28
+
+   * - Parameter
+     - Units
+     - Default
+     - Range
+     - Suggestion
+   * - ``dust_bump``
+     - 2175 Å bump amplitude (``salim18``, ``noll09``, ``ccm89``)
+     - 0 (1 for ``ccm89``)
+     - prior
+     - shared, or fixed
+   * - ``dust_R_V``
+     - (``ccm89``, ``f99``)
+     - 3.1
+     - prior
+     - fixed
+   * - ``f_unobscured`` (your name)
+     - fraction of light behind no dust (``Screen(f_unobscured=...)``)
+     - 0
+     - 0 to 1
+     - spatial if the UV needs it
+   * - ``line_tau_scale``
+     - line optical depth / continuum optical depth
+     - 1
+     - prior
+     - shared
+   * - ``tau_V_total``, ``mu``
+     - (``cf00_dust_derived``)
+     - 1, 0.6
+     - prior
+     - replace ``dust2``/``dust1``
+   * - ``Av``, ``eta``
+     - mag, multiplier (``bagpipes_dust_derived``)
+     - 1, 1
+     - ``eta`` ≥ 1
+     - replace ``dust2``/``dust_ratio``
 
 Nebular emission (``NebularLines``, ``NebularContinuum``)
 ---------------------------------------------------------
@@ -195,6 +309,48 @@ near-IR photometry untouched. Fix them at the Prospector defaults unless you
 have at least two bands in the rest-frame mid- or far-IR (for example WISE W3
 and W4 or MIPS 24 µm); even then, fit them as shared parameters, since the
 mid-IR images have large PSFs and cover the galaxy with a handful of pixels.
+
+Other dust emission models
+--------------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 22 12 20 28
+
+   * - Parameter
+     - Units
+     - Default
+     - Range
+     - Suggestion
+   * - ``dust_temp``, ``dust_beta``
+     - K, emissivity index (``ModifiedBlackbody``, ``Casey12``)
+     - 35, 1.6
+     - prior
+     - shared
+   * - ``alpha_mir``
+     - mid-IR power-law slope (``Casey12``)
+     - 2.0
+     - prior
+     - shared or fixed
+   * - ``bc_xi_pah``, ``bc_xi_mir``
+     - fractions of birth-cloud dust luminosity (``TwoComponentDust``)
+     - 0.1, 0.2
+     - 0 to 1
+     - fixed
+   * - ``bc_temp_warm``
+     - K (``TwoComponentDust``)
+     - 45
+     - 30 to 60
+     - shared
+   * - ``ism_xi_cold``, ``ism_temp_cold``
+     - fraction, K (``TwoComponentDust``)
+     - 0.7, 20
+     - 0.5–1, 15–25
+     - shared
+
+``NDTemplateDust`` parameters are named after its table's axes
+(``duste_<axis>``). Rename any of these with ``rename_params`` to use two
+copies of a model.
 
 AGN (``AGNTorus``, ``AGNDisk``, ``AGNLines``)
 ---------------------------------------------
@@ -276,6 +432,73 @@ value that narrows with distance from the centre, so it suits linear
 amplitudes where zero means "no AGN", such as ``fagn`` and ``fagn_bbb``, and
 not logarithmic ones. The torus and disk components accept a value of 0 for
 these amplitudes, unlike the stock emulator's own ``fagn`` input.
+
+More AGN components
+-------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 22 12 20 28
+
+   * - Parameter
+     - Units
+     - Default
+     - Range
+     - Suggestion
+   * - ``log_lagn_5500``
+     - log10 λL\ :sub:`λ` (5500 Å) / L☉ (``AGNDisk``)
+     - −10
+     - prior
+     - free, spatial, with the radial prior
+   * - ``agn_alpha_lam_blue``, ``agn_alpha_lam_red``
+     - L\ :sub:`λ` slopes (``AGNDisk(template="broken_powerlaw")``)
+     - −1.5, −1.5
+     - prior
+     - shared
+   * - ``log_lhbeta_broad_to_l5500``
+     - log10 L(Hβ broad) / λL\ :sub:`λ` (5500 Å) (``AGNBroadLines``)
+     - −2.0
+     - prior
+     - shared
+   * - ``log_bl_nl``
+     - log10 broad / narrow Hβ (``bl_nl_param()``)
+     - 1.5
+     - prior
+     - instead of the above
+   * - ``agn_blr_fwhm``
+     - km/s, shared by broad lines and Fe II
+     - 4000
+     - prior
+     - shared or fixed
+   * - ``agn_baldwin_beta``
+     - Baldwin-effect slope (``baldwin=True``)
+     - 0.2
+     - prior
+     - fixed
+   * - ``log_balmer_to_l5500``
+     - log10 L\ :sub:`ν` (Balmer edge) / disk L\ :sub:`ν` (5500 Å)
+     - −0.5
+     - prior
+     - shared
+   * - ``log_lfeii_to_l5500``
+     - log10 L(Fe II) / λL\ :sub:`λ` (5500 Å) (``AGNFeII``)
+     - −1.0
+     - prior
+     - shared
+   * - ``agn_cf``
+     - torus covering factor (``AGNTorus("disk")``, ``AGNTorusTable``)
+     - 0.5
+     - 0 to 1
+     - shared
+   * - ``agn_tau97``, ``agn_incl``
+     - SKIRTOR optical depth, inclination (``AGNTorusTable``)
+     - table midpoints
+     - grid
+     - shared
+
+With the absolute ``log_lagn_5500`` as the spatial AGN amplitude, give the
+radial prior ``param_names=["log_lagn_5500"]`` and an ``off_values`` entry at
+a luminosity that is negligible in your images.
 
 Other parameters
 ----------------

@@ -74,7 +74,12 @@ Parameters
 ----------
 
 Parameters are shared by name: if two components declare ``gas_logz``, they
-see the same value. When a parameter is declared by several components, the
+see the same value. ``Component.rename_params({old: new})`` exposes one
+component's parameters under other names (its ``__call__`` still reads the
+old ones), which is how two copies of a component get separate parameters.
+Parameters computed by a ``Derived`` component (its ``outputs_params``) are
+not parameters of the model: they are set from the ``Derived`` output before
+any other component runs. When a parameter is declared by several components, the
 declarations must agree on the number of values per pixel and on whether it is
 shared, and a declaration without a default wins over one with a default.
 Each parameter is broadcast per pixel by ``pixel_param``: a scalar (or a

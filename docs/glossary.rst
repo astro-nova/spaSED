@@ -14,6 +14,12 @@ Glossary
       none), so that the optimiser and the sampler work on
       :math:`\mathbb{R}^n`. See :doc:`review/likelihood_priors`.
 
+   bin basis
+      A table of FSPS's own spectrum of one solar mass formed in each of a
+      fixed set of age bins, split at 10 Myr. Summed with the bin masses it
+      reproduces Prospector's continuity and Dirichlet SFHs exactly; one
+      table per set of bins and redshift. See :doc:`tutorial/spectral_models`.
+
    block mass matrix
       A mass matrix made of one small dense block per model pixel, capturing
       the correlations between that pixel's parameters. Applied through the
@@ -41,6 +47,13 @@ Glossary
       The non-parametric star formation history of Prospector-α: seven bins in
       lookback time, parameterised by the log10 ratios of the SFRs of
       adjacent bins (``logsfr_ratios``). See :doc:`review/stellar_emulator`.
+
+   data directory
+      ``$SPASED_DATA`` (``~/.spased`` by default): the precomputed tables,
+      each with a ``.json`` record of how it was built, listed in
+      ``index.json``. Components find tables by their build parameters and
+      build missing ones when FSPS is available. See
+      :doc:`tutorial/spectral_models`.
 
    divergence
       A NUTS trajectory whose energy error became very large, a sign that the
@@ -111,6 +124,11 @@ Glossary
       :math:`F_\nu` with weights :math:`T(\lambda)\,d\lambda/\lambda`, as in
       sedpy.
 
+   preset
+      A named model configuration, such as
+      :py:func:`~prospect.spectral.presets.prospector_alpha`, returning the
+      spectral model and the scene configuration together.
+
    Prospector-α
       The physical model of Leja et al. (2017, 2019) that the stock emulator
       was trained on: FSPS with MIST and C3K, a Chabrier IMF, the continuity
@@ -127,9 +145,22 @@ Glossary
       spatial parameters have one value per model pixel (``logmass``). See
       :doc:`tutorial/parameters`.
 
+   spatial prior
+      A log-density over whole parameter maps that links pixels, such as the
+      :term:`GMRF` or the radial AGN prior; a subclass of
+      :py:class:`~prospect.priors.SpatialPrior`. See
+      :doc:`tutorial/spatial_priors`.
+
    speculator
       The neural-network emulator of Alsing et al. (2020); its stock networks
       emulate Prospector-α.
+
+   SSP table
+      A table of every FSPS single stellar population (one age, one
+      metallicity, no dust) used by :py:class:`~prospect.spectral.SSPStars`
+      with ``basis="ssp"``; any star formation history is a weighted sum of
+      its columns. It depends only on the FSPS set-up (isochrones, spectral
+      library, IMF).
 
    tree-depth saturation
       The fraction of NUTS trajectories that reach the maximum number of

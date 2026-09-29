@@ -69,7 +69,7 @@ Priors on individual parameters
 
 Each free parameter has a prior in Prospector's form, expanded element-wise to
 all pixels of a spatial parameter. The log-posterior evaluates the full,
-normalised log-density of each (``prospect.models.jax_priors``), for an
+normalised log-density of each (``prospect.priors.parameter_prior``), for an
 allow-list of classes with JAX implementations:
 
 .. list-table::
@@ -168,17 +168,19 @@ parameters that pile up against a bound mix more slowly.
 Spatial priors
 --------------
 
-Spatial priors are functions of the whole parameter vector, evaluated on the
+Each spatial prior is a subclass of :py:class:`~prospect.priors.SpatialPrior`
+in its own module of :py:mod:`prospect.priors` (``gmrf_prior``,
+``agn_prior``). Spatial priors are functions of the whole parameter vector, evaluated on the
 physical :math:`\theta`, so that their scales have direct physical meaning.
 Several can be combined in a
-:py:class:`~prospect.models.spatial_priors.SpatialPriorSet`, which adds their
+:py:class:`~prospect.priors.SpatialPriorSet`, which adds their
 log-densities; the loop over priors is unrolled when the function is traced,
 so it adds no run-time overhead.
 
 The GMRF smoothness prior
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
-:py:class:`~prospect.models.spatial_priors.GMRFPrior` is a first-order
+:py:class:`~prospect.priors.GMRFPrior` is a first-order
 Gaussian Markov random field on the 4-connected pixel grid. For a map
 :math:`x` of one parameter,
 
@@ -231,7 +233,7 @@ express a gentle preference for smoothness.
 The radial AGN prior
 ~~~~~~~~~~~~~~~~~~~~
 
-:py:class:`~prospect.models.spatial_priors.RadialAGNPrior` encodes the
+:py:class:`~prospect.priors.RadialAGNPrior` encodes the
 expectation that AGN emission is nuclear. For each listed parameter,
 
 .. math::

@@ -101,7 +101,7 @@ and geometry.
       Build the log-posterior as a pure JAX function of the sampler's
       coordinates.
 
-      :param spatial_priors: A :py:class:`~prospect.models.spatial_priors.SpatialPriorSet`.
+      :param spatial_priors: A :py:class:`~prospect.priors.SpatialPriorSet`.
       :param dict whiten_gmrf: ``{name: lam}``; sample these spatial
          parameters in DCT-whitened coordinates. ``lam`` must match the GMRF
          prior (the same dimensionless value).

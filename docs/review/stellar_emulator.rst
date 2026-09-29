@@ -9,6 +9,15 @@ formation history and the quantities derived from it, the intrinsic mode that
 restricts the network to the dust-free stars, the split into young and old
 stars, and the binning of the output.
 
+The emulator is one of two interchangeable stellar sources. The other,
+:py:class:`~prospect.spectral.SSPStars`, sums precomputed FSPS spectra
+directly: the per-bin FSPS spectra of the Prospector-α bins (which reproduce
+Prospector's ``FastStepBasis`` exactly, including FSPS's metallicity
+interpolation) or every FSPS single stellar population with any star
+formation history. It has no emulator error, no training range, and none of
+the restrictions below on redshift, but needs the tables built once from
+python-fsps (:doc:`/tutorial/spectral_models`).
+
 The Prospector-α model
 ----------------------
 

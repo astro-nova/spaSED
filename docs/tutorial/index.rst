@@ -32,15 +32,18 @@ Every fit has the same ingredients, and each has its own page:
    holds the image, its uncertainty, mask, filter and PSF.
 2. **A spectral model** (:doc:`spectral_models`). A
    :py:class:`~prospect.spectral.SpectralModel` built from components (the
-   stellar emulator, nebular emission, dust, AGN) produces the spectrum of each
-   model pixel.
+   stars, from the speculator emulator or from exact FSPS tables with a star
+   formation history of your choice; nebular emission; dust; AGN) produces the
+   spectrum of each model pixel. Named set-ups such as Prospector-α are
+   available as presets.
 3. **A parameter configuration** (:doc:`parameters`). Each parameter is either
    *spatial* (one value per model pixel) or *shared* (one value for the whole
    galaxy), and either *free* (with a prior) or *fixed*. These choices, together
    with the grid, define a
    :py:class:`~prospect.models.jax_scene_model.JaxSceneModel`.
 4. **Spatial priors** (:doc:`spatial_priors`), which link neighbouring pixels
-   so that the maps are regularised.
+   so that the maps are regularised. They live, with the per-parameter
+   priors, in :py:mod:`prospect.priors`.
 5. **The fit itself** (:doc:`fitting`): a maximum a posteriori (MAP)
    optimisation, a per-pixel mass matrix estimated at the MAP, and a run of the
    No-U-Turn Sampler (NUTS) preconditioned with it.
@@ -55,8 +58,9 @@ images, which later pages take apart step by step:
 .. code-block:: python
 
    import numpy as np
-   from prospect.models import JaxSceneModel, PixelGrid, priors, initialize_logmass_from_image
-   from prospect.models.spatial_priors import GMRFPrior
+   from prospect import priors
+   from prospect.models import JaxSceneModel, PixelGrid, initialize_logmass_from_image
+   from prospect.priors import GMRFPrior
    from prospect.observation import ImageObservation
    from prospect.spectral import SpectralModel, SpeculatorContinuum, NebularLines, DustAttenuation
    from prospect.fitting import run_jax_optimize, run_jax_nuts
@@ -75,7 +79,8 @@ images, which later pages take apart step by step:
        # ... one per band
    ]
 
-   # 2. The per-pixel spectral model
+   # 2. The per-pixel spectral model (the emulator; SSPStars(basis="bins", zred=1.2)
+   #    would give exact FSPS stars instead, see "Choosing a spectral model")
    sm = SpectralModel(
        [SpeculatorContinuum(MODEL_DIR, intrinsic=True, max_resolution=500),
         NebularLines(),
@@ -129,17 +134,22 @@ from the start:
   spatial parameter's slice of the parameter vector reshapes directly to
   ``(n_y, n_x)``, or ``(n_y, n_x, N)`` for a parameter with ``N`` values per
   pixel.
+* **Precomputed tables live in** ``$SPASED_DATA`` (``~/.spased`` by default)
+  and are found by the parameters they were built with; see
+  :doc:`spectral_models`.
 
 The examples on the following pages assume these imports and helpers:
 
 .. code-block:: python
 
    import numpy as np
-   from prospect.models import JaxSceneModel, PixelGrid, priors, initialize_logmass_from_image
-   from prospect.models.spatial_priors import GMRFPrior, RadialAGNPrior
+   from prospect import priors
+   from prospect.priors import GMRFPrior, RadialAGNPrior
+   from prospect.models import JaxSceneModel, PixelGrid, initialize_logmass_from_image
    from prospect.observation import ImageObservation
-   from prospect.spectral import (SpectralModel, SpeculatorContinuum, NebularLines,
-                                  DustAttenuation, DustEmission, AGNTorus, AGNDisk, AGNLines)
+   from prospect.spectral import (SpectralModel, SpeculatorContinuum, SSPStars, presets,
+                                  NebularLines, NebularContinuum, DustAttenuation,
+                                  DustEmission, AGNTorus, AGNDisk, AGNLines, AGNBroadLines)
    from prospect.fitting import (run_jax_optimize, run_jax_nuts,
                                  profile_forward_model, diagnose_posterior)
    from prospect.fitting.jax_sampling import estimate_gn_block_diag_imm_fast

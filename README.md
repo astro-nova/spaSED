@@ -35,7 +35,7 @@ A single fit therefore handles multi-resolution data (e.g. HST at 0.1"/pix along
 
 ## Architecture
 
-Prospector 2D is built as a layer on top of Prospector: it reuses Prospector's parameter handling, prior classes and noise model, while the forward model and log-posterior are written in JAX so that the whole posterior is differentiable. That is what makes gradient-based optimisation and sampling of thousands of parameters practical. The 2D model is JAX-only; the old numpy scene model was removed.
+Prospector 2D is built as a layer on top of Prospector: it reuses Prospector's parameter handling, prior distributions (now in their own `prospect.priors` package, next to the spatial priors) and noise model, while the forward model and log-posterior are written in JAX so that the whole posterior is differentiable. The stellar spectrum comes either from the speculator emulator of Prospector-α or from exact FSPS tables with any star formation history. That is what makes gradient-based optimisation and sampling of thousands of parameters practical. The 2D model is JAX-only; the old numpy scene model was removed.
 
 ### Main components
 
@@ -43,11 +43,12 @@ Prospector 2D is built as a layer on top of Prospector: it reuses Prospector's p
 |--------|-------|---------|
 | `prospect.models.pixel_grid` | `PixelGrid` | The model's spatial grid (size, pixel scale, centre) |
 | `prospect.observation.image_observation` | `ImageObservation` | One image (flux, uncertainty, mask, PSF, filter) per band |
-| `prospect.spectral` | `SpectralModel` and its components | The per-pixel spectrum: stellar emulator, nebular emission, dust, AGN |
+| `prospect.spectral` | `SpectralModel` and its components | The per-pixel spectrum: stars (emulator or FSPS tables with a chosen SFH), nebular emission, dust, AGN |
+| `prospect.spectral.data`, `.builders`, `.presets` | `load_table`, `resolve_*`, `prospector_alpha` | The `$SPASED_DATA` table index and its builders; named model configurations |
 | `prospect.models.jax_scene_model` | `JaxSceneModel` | Parameters → model images, the log-posterior, SED extraction |
 | `prospect.models.initialization` | `initialize_logmass_from_image`, `fit_sersic_2d` | Starting `logmass` maps from a reference image |
-| `prospect.models.spatial_priors` | `GMRFPrior`, `RadialAGNPrior`, `SpatialPriorSet`, `lambda_from_pixel_sigma` | Priors that couple neighbouring pixels, and GMRF whitening |
-| `prospect.models.jax_priors` | `build_parameter_log_prior` | JAX log-densities of the parameter priors |
+| `prospect.priors` | `TopHat`, `Normal`, ...; `SpatialPrior`, `GMRFPrior`, `RadialAGNPrior`, `SpatialPriorSet` | All priors: the per-parameter distributions and the spatial priors (one module each: `gmrf_prior`, `agn_prior`), GMRF whitening |
+| `prospect.priors.parameter_prior` | `build_parameter_log_prior` | JAX log-densities of the parameter priors |
 | `prospect.models.image_geometry` | overlap matrices, `resample_flux`, `resample_psf` | Exact pixel geometry for resampling images and PSFs |
 | `prospect.fitting.jax_sampling` | `run_jax_optimize`, `estimate_gn_block_diag_imm_fast`, `run_jax_nuts`, ... | MAP, mass-matrix estimation and NUTS |
 | `prospect.fitting.diagnostics` | `profile_forward_model`, `diagnose_posterior` | Timing and posterior checks before a long run |
@@ -56,7 +57,7 @@ Prospector 2D is built as a layer on top of Prospector: it reuses Prospector's p
 
 - **Shared and spatial parameters.** Every parameter is either shared (one value for the galaxy, e.g. redshift) or spatial (one value per model pixel, e.g. stellar mass). The parameter vector is `[shared..., spatial...]`, with each spatial parameter stored pixel by pixel.
 - **All pixels at once.** The spectral model evaluates every pixel in one batched pass through the emulator and the modules.
-- **A modular spectrum.** The emulator provides only the dust-free stellar spectrum; dust attenuation and emission, nebular lines and AGN emission are separate modules that share parameters and physical quantities (for example, the nebular lines follow the emulator's recent SFR). See [The spectral model](#the-spectral-model).
+- **A modular spectrum.** The stellar component (the emulator, or FSPS tables) provides only the dust-free stellar spectrum; dust attenuation and emission, nebular lines and AGN emission are separate modules that share parameters and physical quantities (for example, the nebular lines follow the stars' recent SFR). See [The spectral model](#the-spectral-model).
 - **Mass in log space.** `logmass` (log10 M⊙ formed per pixel) enters the model directly, which keeps gradients well scaled.
 - **Unconstrained sampling.** The sampler and optimiser work in an unconstrained space: bounded parameters go through smooth bijections, and the full prior densities are evaluated in JAX (see [Priors](#priors)).
 - **float32 by default.** The fit runs in single precision, which is what fits on a GPU; the log-posterior is centred on a reference point to keep float32 arithmetic accurate (see [Precision](#precision)).
@@ -67,8 +68,9 @@ A fit of optical to near-IR images: MAP, a per-pixel mass matrix at the MAP, the
 
 ```python
 import numpy as np
-from prospect.models import JaxSceneModel, PixelGrid, priors, initialize_logmass_from_image
-from prospect.models.spatial_priors import GMRFPrior
+from prospect import priors
+from prospect.models import JaxSceneModel, PixelGrid, initialize_logmass_from_image
+from prospect.priors import GMRFPrior
 from prospect.observation import ImageObservation
 from prospect.spectral import SpectralModel, SpeculatorContinuum, NebularLines, DustAttenuation
 from prospect.fitting import run_jax_optimize, run_jax_nuts
@@ -90,7 +92,8 @@ obs_list = [
     # ... one per band
 ]
 
-# 3. The per-pixel spectral model
+# 3. The per-pixel spectral model (or exact FSPS stars: SSPStars(basis="bins", zred=zred);
+#    or the whole Prospector-alpha set-up: presets.prospector_alpha(zred))
 sm = SpectralModel(
     [SpeculatorContinuum("speculator/trained_models/prospector_alpha",
                          intrinsic=True, max_resolution=500),
@@ -140,9 +143,11 @@ print(np.median(logmass, axis=0))
 The spectrum at each model pixel comes from a `SpectralModel` (`prospect.spectral`), built from components:
 
 - **The stellar emulator**, `SpeculatorContinuum`: the [speculator](https://arxiv.org/abs/1911.11778) networks (Alsing et al., 2020) trained on the Prospector-α model, covering 1000 Å to 30 µm in three stitched sub-networks. The networks are read from their pickles without TensorFlow, and the forward pass runs in JAX. With `intrinsic=True` (recommended) they provide only the dust-free stars, split into stars younger and older than 10 Myr so that birth-cloud dust can be applied to the young ones, as in FSPS.
-- **Nebular emission**, `NebularLines` (and `NebularContinuum` for emulators without it): FSPS/Cloudy line luminosities per unit SFR, scaled by the emulator's SFR over the last 20 Myr.
-- **Dust**, `DustAttenuation` (birth cloud plus diffuse dust, KC13, Calzetti and other curves) and `DustEmission` (Draine & Li 2007 templates with energy balance).
-- **AGN**, `AGNTorus` (Nenkova et al. 2008 clumpy torus), `AGNDisk` and `AGNLines`.
+- **Exact FSPS stars**, `SSPStars`: a weighted sum of precomputed FSPS spectra, with no emulator error and a star formation history of your choice: continuity or Dirichlet bins (reproducing Prospector's `FastStepBasis` exactly), `BinnedSFH` in any age bins, or delayed-τ, exponential, constant, burst, double-power-law and log-normal SFHs. The tables live in `$SPASED_DATA` (default `~/.spased`), each with a readable `.json` record of how it was built and an entry in `index.json`; components find them by their build parameters and build missing ones when python-fsps is available (`scripts/build_spased_data.py` builds them explicitly).
+- **Presets**, `presets.prospector_alpha(zred)`: the spectral model and scene configuration of Prospector-α, on either stellar source.
+- **Nebular emission**, `NebularLines` (and `NebularContinuum` for stellar components without it): FSPS/Cloudy line luminosities per unit SFR, scaled by the stars' SFR over the last 20 Myr.
+- **Dust**, `DustAttenuation` (birth cloud plus diffuse dust; KC13, Calzetti, Salim+18/Noll+09 with a free UV bump, CCM89, F99, G03 SMC/LMC; partly unobscured screens; the absorbed energy split into birth-cloud, diffuse and AGN parts) and dust emission with energy balance: `DustEmission` (Draine & Li 2007), `Casey12`, `ModifiedBlackbody`, `TwoComponentDust` (MAGPHYS-like warm + cold) or any template grid.
+- **AGN**, `AGNDisk` (Temple+21, power law or broken power law), `AGNLines` (narrow), `AGNBroadLines` (Vanden Berk+01, with a common width, obscured with the disk), `AGNBalmerContinuum`, `AGNFeII`, and a torus (`AGNTorus`, Nenkova et al. 2008, or `AGNTorusTable`, e.g. SKIRTOR) normalised to the stars or to the disk.
 - **IGM absorption**, `IGMAbsorption` (Madau 1995).
 
 The stock networks were trained on FSPS spectra that include dust attenuation, dust emission, the AGN torus and the nebular *continuum*, but not nebular emission lines. `SpeculatorContinuum(model_dir)` without `intrinsic` uses the network as trained (dust, dust emission and torus included), in which case `NebularLines` and `DustAttenuation` only add the attenuated lines. A legacy `JaxSpeculatorBasis` passed as `sps` still works, through the original emulator-only path (no emission lines).
@@ -167,7 +172,7 @@ In the suggestion column, *spatial* means one value per pixel, *shared* means on
 |---|---|---|---|---|
 | `logmass` (or `mass`) | log10 M⊙ formed | required | no limit (a pure scale factor) | free, spatial. Initialise with `initialize_logmass_from_image` |
 | `logzsol` | log10 Z*/Z⊙ | required | training −1.98 to 0.19 | free, spatial; smooth it with the GMRF prior |
-| `logsfr_ratios` (6 values) | log10 SFR_j/SFR_j+1, youngest first | 0 (constant SFH) | training −5 to 5 | free, spatial, with GMRF smoothing. `TopHat(-5, 5)`, or Prospector-α's `StudentT(mean=0, scale=0.3, df=2)` (unbounded, so it can in principle leave the training range) |
+| `logsfr_ratios` (6 values) | log10 SFR_j/SFR_j+1, youngest first | 0 (constant SFH) | training −5 to 5 | free, spatial, with GMRF smoothing and a bounded prior, `TopHat(-5, 5)` (the training range) |
 | `gas_logz` | log10 Zgas/Z⊙ | 0 | training −2 to 0.5; nebular grid −1.98 to 0.2 | tie to `logzsol` (see [Tying parameters](#tying-parameters)) |
 | `gas_logu` | log10 U | −2 | nebular grid −4 to −1 | fixed. Used by the young/old split and by the nebular modules |
 | `zred` | | 0 | training 0.5 to 2.5 | fixed, shared (always shared). See the note below |
@@ -175,6 +180,10 @@ In the suggestion column, *spatial* means one value per pixel, *shared* means on
 In the recommended `intrinsic=True` mode the network's dust and torus inputs are pinned (`dust2 = 0`, torus at its floor), and the parameters below come from the other modules. Without `intrinsic`, the stock network reads `dust2`, `dust_index`, `dust_ratio`, `fagn` and `agn_tau` itself, and then their training ranges are hard limits: `dust2` 0 to 4, `dust_index` −1 to 0.4, `dust_ratio` 0 to 2, `fagn` 1e-5 to 3, `agn_tau` 5 to 150.
 
 A note on `zred`: in these networks redshift only sets the SFH age bins (the age of the universe), and the training normalisation puts the training set at 0.5 < z < 2.5. An earlier comparison with FSPS at z = 0.05 looked fine, but below z = 0.5 the oldest bin reaches ages the network never saw, so low-redshift fits deserve a check. `zred` can be free: the filter weights are then recomputed inside the model as it moves.
+
+### Stars from FSPS tables (`SSPStars`)
+
+The same `logmass`, `logzsol` and `zred`, with `logzsol` limited by the FSPS metallicity grid (about −2.5 to +0.5 for MIST) instead of a training range, plus the parameters of the chosen SFH: `logsfr_ratios` (`ContinuityBins`, `BinnedSFH`), `z_fraction` (`DirichletBins`), `tage` and `tau` in Gyr (exponential, delayed-τ; `tage` alone for constant), `burst_logage`, `dpl_tau`/`dpl_alpha`/`dpl_beta`, `lognorm_t0`/`lognorm_tau`. With `basis="bins"` the redshift must be fixed at the table's value; with `basis="ssp"` it can be free.
 
 ### Dust attenuation (`DustAttenuation`)
 
@@ -221,6 +230,10 @@ The total IR luminosity is set by energy balance (whatever the dust absorbs), so
 | `agn_elum` | `AGNLines("mass")` | L⊙(Hβ) per M⊙ formed | 0 | | Prospector's normalisation |
 | `log_hbeta_to_l5500` | `AGNLines("disk")` | log10 L(Hβ) / λL_λ(5500) | −2.5 | | ties the lines to the disk |
 
+### More dust and AGN parameters
+
+The other attenuation curves add their shape parameters as `dust_bump` and `dust_R_V`; partly unobscured screens add a covering fraction; `Casey12` and `ModifiedBlackbody` use `dust_temp`, `dust_beta` (and `alpha_mir`); `TwoComponentDust` uses `bc_temp_warm`, `ism_temp_cold` and three fractions; the broad-line region uses `log_lhbeta_broad_to_l5500` (or the broad-to-narrow ratio `log_bl_nl`), `agn_blr_fwhm`, `log_balmer_to_l5500` and `log_lfeii_to_l5500`; the disk-normalised torus uses `agn_cf`. The full tables are in [docs/tutorial/parameter_reference.rst](docs/tutorial/parameter_reference.rst).
+
 ### Other
 
 | Parameter | Module | Default | Suggestion |
@@ -247,7 +260,7 @@ A tied parameter stops being a parameter of the model. It disappears from `scene
 
 ### Parameter priors
 
-Priors are given in the usual Prospector form, and the log-posterior evaluates their full densities in JAX. The supported classes are `Uniform`, `TopHat`, `Normal`, `StudentT`, `ClippedNormal`, `LogUniform`, `LogNormal` and `Beta`; any other prior raises an error rather than being silently treated as flat. Every free parameter needs a prior.
+Priors are given in the usual Prospector form (`from prospect import priors`, then `priors.TopHat(...)`), and the log-posterior evaluates their full densities in JAX. The supported classes are `Uniform`, `TopHat`, `Normal`, `StudentT`, `ClippedNormal`, `LogUniform`, `LogNormal` and `Beta`; any other prior raises an error rather than being silently treated as flat. Every free parameter needs a prior.
 
 The optimiser and the sampler work in an unconstrained space. A parameter with two finite bounds is mapped through a sigmoid, one with a single bound through an exponential, and an unbounded one is left as it is; the Jacobian of the transform is included when sampling. Samples and the MAP are returned in physical units.
 
@@ -255,14 +268,14 @@ Bounded priors are the natural choice for parameters with physical or training l
 
 ### Spatial priors
 
-Spatial priors couple the pixels and are the main regularisation of a fit. Pass them as a list or a `SpatialPriorSet`.
+Spatial priors couple the pixels and are the main regularisation of a fit. Pass them as a list or a `SpatialPriorSet`. They live in `prospect.priors`, one module per prior (`gmrf_prior.py`, `agn_prior.py`), all subclasses of `SpatialPrior`.
 
 | Prior | Class | Description |
 |-------|-------|-------------|
 | GMRF | `GMRFPrior(smoothing={name: λ})` | Penalises differences between 4-connected neighbouring pixels, in units of the parameter's prior scale `s`: `ln p = -λ/2 Σ ((x_i - x_j) / s)²`. For a parameter with several values per pixel (`logsfr_ratios`) each component is smoothed with the same λ and its own `s`. |
 | Radial AGN | `RadialAGNPrior(r_scale, param_names, center, off_values)` | Pulls an AGN amplitude to its "no AGN" value away from the AGN centre: `ln p = -½ Σ (r_i / r_scale)² (x_i - x_off)²`, with `r_i` in model pixels. `x_off` defaults to the lower bound of the parameter's prior; the centre defaults to the grid midpoint. Default `param_names=["fagn", "fagn_bbb", "log_fagn_bbb"]`; only spatial parameters are affected. |
 
-λ is dimensionless: it is a precision on neighbour differences measured in units of `s`, the half-width of the parameter's prior's central 68% interval (σ for a `Normal`, 0.34 × the width of a `TopHat`; `spatial_priors.gmrf_prior_scale`). The same λ therefore means the same smoothness relative to the prior for every parameter. Each penalty term has width `s/√λ`, so λ = 100 allows steps of up to about 0.1 prior widths from one pixel to the next (under the prior alone the typical interior step is `s/√(2λ)`, since every pixel has four neighbours), and λ ≈ 1 means almost no smoothing. `spatial_priors.lambda_from_pixel_sigma(sigma, prior)` converts a step in the parameter's own units into λ, `(s/sigma)²`. Every pixel must have the same prior. Finer model grids have more similar neighbours and call for larger λ. Some starting points, for the priors in the example above (`s` = 2.73 dex for `logmass`, 0.74 dex for `logzsol`, 3.41 for `logsfr_ratios`, 1.37 for `dust2`):
+λ is dimensionless: it is a precision on neighbour differences measured in units of `s`, the half-width of the parameter's prior's central 68% interval (σ for a `Normal`, 0.34 × the width of a `TopHat`; `prospect.priors.gmrf_prior_scale`). The same λ therefore means the same smoothness relative to the prior for every parameter. Each penalty term has width `s/√λ`, so λ = 100 allows steps of up to about 0.1 prior widths from one pixel to the next (under the prior alone the typical interior step is `s/√(2λ)`, since every pixel has four neighbours), and λ ≈ 1 means almost no smoothing. `prospect.priors.lambda_from_pixel_sigma(sigma, prior)` converts a step in the parameter's own units into λ, `(s/sigma)²`. Every pixel must have the same prior. Finer model grids have more similar neighbours and call for larger λ. Some starting points, for the priors in the example above (`s` = 2.73 dex for `logmass`, 0.74 dex for `logzsol`, 3.41 for `logsfr_ratios`, 1.37 for `dust2`):
 
 | Parameter | λ | Neighbour step | Rationale |
 |-----------|---|-----------|-----------|
@@ -271,9 +284,11 @@ Spatial priors couple the pixels and are the main regularisation of a fit. Pass 
 | `logsfr_ratios` | ~600 | 0.14 | Spatially coherent, but localised star formation is possible |
 | `dust2` | 0–20 | | Dust is patchy and irregular |
 
-The radial AGN prior is a Gaussian on the amplitude whose width shrinks as `r_scale / r` with radius, centred on the "no AGN" value: the lower bound of the parameter's prior (0 for `fagn`/`fagn_bbb` with a `TopHat(0, ...)` prior, the floor for `log_fagn_bbb`), or `off_values={name: value}`. Leave `agn_tau` shared or fixed.
+The radial AGN prior is a Gaussian on the amplitude whose width shrinks as `r_scale / r` with radius, centred on the "no AGN" value: the lower bound of the parameter's prior (0 for `fagn`/`fagn_bbb` with a `TopHat(0, ...)` prior, the floor for `log_fagn_bbb`), or `off_values={name: value}`. For the absolute disk normalisation use `param_names=["log_lagn_5500"]` with an `off_values` entry at a negligible luminosity. Leave `agn_tau` and the broad-line and torus shape parameters shared or fixed.
 
 The AGN centre is `center=(y, x)` in model-grid pixels (0-based, pixel centres at integers). It can also name shared model parameters, `center=("agn_yc", "agn_xc")`: `agn_center_config((y, x))` builds their shared-config entries (fixed), and `agn_center_config((y, x), half_width=2)` makes them free with a `TopHat` of ±2 pixels. `image_geometry.observation_to_model_pixel((y, x), obs, grid)` converts a peak measured on an observed image. A free centre is informed only through where the fit puts the AGN light, so a peak measured on a sharp image is usually better; with a free centre the penalised parameters need `TopHat`/`Uniform` priors (the prior is then normalised per pixel, which a free centre requires).
+
+A new spatial prior is a subclass of `SpatialPrior` with one JAX method, `log_prior(theta, theta_index, spatial_param_names, spatial_n_per_pixel, n_y, n_x, config_dict=None)`; `self.field(theta, theta_index, name, n, n_y, n_x)` returns a parameter's map. Put it in its own module `prospect/priors/<name>_prior.py` and export it from `prospect/priors/__init__.py`. The old import paths (`prospect.models.priors`, `.spatial_priors`, `.jax_priors`, `.priors_beta`) still work. See [docs/tutorial/spatial_priors.rst](docs/tutorial/spatial_priors.rst) for an example.
 
 ## Multi-Resolution Images
 
@@ -403,7 +418,7 @@ From the repository root: `pip install -e "./prospector2D[jax]"`. This installs:
 - `astro-sedpy` for the filter curves (imported as `sedpy`; the package called `sedpy` on PyPI is a different one)
 - `jax` >= 0.4.30 and `blackjax` >= 1.2. For a GPU, install JAX following its accelerator-specific instructions.
 
-The stock emulator networks live in `speculator/trained_models/prospector_alpha/` and are read without TensorFlow; TensorFlow is only needed to train new networks (the `training` extra). The spectral data tables ship with the package in `prospect/spectral/data/`; rebuilding them (for another IMF or isochrone set) needs python-fsps and `$SPS_HOME`, through `scripts/build_spectral_tables.py`. `component_sed` needs python-fsps for age ranges and the FSPS decomposition.
+The stock emulator networks live in `speculator/trained_models/prospector_alpha/` and are read without TensorFlow; TensorFlow is only needed to train new networks (the `training` extra). The FSPS tables for `SSPStars` are built once into `$SPASED_DATA` (default `~/.spased`) on a machine with python-fsps and `$SPS_HOME` (`python scripts/build_spased_data.py ssp`, `nebular`, `bins --zred z`; `list` shows what is there); fits only read them. The spectral data tables ship with the package in `prospect/spectral/data/`; rebuilding them (for another IMF or isochrone set) needs python-fsps and `$SPS_HOME`, through `scripts/build_spectral_tables.py`. `component_sed` needs python-fsps for age ranges and the FSPS decomposition.
 
 ## Testing
 
@@ -411,7 +426,7 @@ The stock emulator networks live in `speculator/trained_models/prospector_alpha/
 cd prospector2D && python -m pytest tests/
 ```
 
-`tests/test_spectral_model.py` covers the spectral model and its use in the scene model and needs neither FSPS nor the emulator; the JAX tests are skipped if JAX is missing. `tests/test_spectral_fsps.py` compares the modules with python-fsps and is skipped without it; set `SPECULATOR_MODEL_DIR` to include the emulator checks. `tests/test_jax_scene_helpers.py` and `tests/test_whitening_blockimm.py` cover the geometry, whitening and block mass matrix. The original Prospector tests need `$SPS_HOME`.
+`tests/test_spectral_model.py` covers the spectral model and its use in the scene model and needs neither FSPS nor the emulator, like `test_ssp.py`, `test_attenuation.py`, `test_dust_emission.py`, `test_agn_modules.py`, `test_spectral_infra.py`, `test_data_index.py` and `test_priors_package.py`; `test_ssp_fsps.py` measures the FSPS parity of the tables and needs python-fsps; the JAX tests are skipped if JAX is missing. `tests/test_spectral_fsps.py` compares the modules with python-fsps and is skipped without it; set `SPECULATOR_MODEL_DIR` to include the emulator checks. `tests/test_jax_scene_helpers.py` and `tests/test_whitening_blockimm.py` cover the geometry, whitening and block mass matrix. The original Prospector tests need `$SPS_HOME`.
 
 ## Repository Structure
 
@@ -422,22 +437,31 @@ prospector2D/
       jax_scene_model.py    # JaxSceneModel - forward model, log-posterior, SED extraction
       image_geometry.py     # exact overlap matrices, image and PSF resampling
       pixel_grid.py         # PixelGrid - model spatial grid
-      spatial_priors.py     # GMRFPrior, RadialAGNPrior, SpatialPriorSet, GMRF whitening
-      jax_priors.py         # JAX log-densities of the parameter priors
       initialization.py     # Sersic fitting and logmass initialization
       parameters.py         # ProspectorParams base class
-      priors.py             # Prior distributions
+    priors/                 # all priors
+      distributions.py      # TopHat, Normal, ClippedNormal, LogUniform, StudentT, ...
+      parameter_prior.py    # JAX log-density of the parameter vector
+      base.py               # SpatialPrior (interface), SpatialPriorSet
+      gmrf_prior.py         # GMRFPrior, gmrf_prior_scale, lambda_from_pixel_sigma, GMRF whitening
+      agn_prior.py          # RadialAGNPrior, agn_center_config
+      beta.py               # Prospector-beta population priors
     observation/
       image_observation.py  # ImageObservation - one image per band
     spectral/               # per-pixel spectral model
       base.py               # SpectralModel, components, links, ties, scene_configs
       speculator.py         # SpeculatorContinuum (stock networks, intrinsic mode)
+      ssp.py                # SSPStars (exact FSPS tables, any SFH)
+      sfh.py                # SFH families: ContinuityBins, DirichletBins, BinnedSFH, parametric
       young.py              # YoungStars (< 10 Myr stars, FSPS table)
       nebular.py            # NebularLines, NebularContinuum
-      attenuation.py        # DustAttenuation
-      dust_emission.py      # DustEmission (DL07, energy balance)
-      agn.py                # AGNTorus, AGNDisk, AGNLines
-      igm.py, sfh.py, cosmology.py
+      attenuation.py        # DustAttenuation and its curves
+      dust_emission.py      # DustEmission, ModifiedBlackbody, Casey12, TwoComponentDust, NDTemplateDust
+      agn.py                # AGN disk, narrow and broad lines, Balmer/FeII, tori
+      presets.py            # named configurations (prospector_alpha)
+      data.py               # $SPASED_DATA registry: tables, .json records, index.json
+      builders/             # FSPS, FeII and SKIRTOR table builders
+      igm.py, cosmology.py
       data/                 # shipped tables (nebular, young stars, DL07, torus)
     sources/
       jax_speculator_basis.py # legacy emulator-only source (still accepted as sps)
@@ -449,7 +473,8 @@ prospector2D/
     plotting/               # SED and SFH plots
     utils/jax_dtype.py      # float32/float64 switch for the JAX path
   scripts/
-    build_spectral_tables.py
+    build_spectral_tables.py   # the shipped tables
+    build_spased_data.py       # the $SPASED_DATA tables (FSPS grids, nebular, FeII, SKIRTOR)
   tests/
 
 speculator/
@@ -466,7 +491,7 @@ MODULAR_SPECTRAL_MODEL.md   # the spectral model in detail
 - **Hierarchical smoothing**: sample GMRF smoothing strengths as hyperparameters, letting the data determine the regularisation per parameter
 - **Gaussian process spatial priors**: GP-based priors as an alternative to GMRF for non-stationary smoothing
 - **IFU support**: extend to spectroscopic data cubes (e.g., MaNGA, SAMI, GIRMOS)
-- **Parametric morphology**: Sersic or multi-component spatial models to reduce the number of free parameters
+- **Parametric morphology**: Sersic or multi-component spatial priors (a `sersic_prior.py` in `prospect.priors`) to reduce the effective number of free parameters
 
 ## References
 
@@ -476,4 +501,10 @@ MODULAR_SPECTRAL_MODEL.md   # the spectral model in detail
 - Leja, J., Carnall, A. C., Johnson, B. D., Conroy, C., & Speagle, J. S. (2019). How to Measure Galaxy Star Formation Histories. II. Nonparametric Models. *ApJ*, 876, 3.
 - Kriek, M., & Conroy, C. (2013). The Dust Attenuation Law in Distant Galaxies. *ApJL*, 775, L16.
 - Draine, B. T., & Li, A. (2007). Infrared Emission from Interstellar Dust. IV. *ApJ*, 657, 810.
+- Conroy, C., Gunn, J. E., & White, M. (2009). The Propagation of Uncertainties in Stellar Population Synthesis Modeling. I. *ApJ*, 699, 486.
+- Salim, S., Boquien, M., & Lee, J. C. (2018). Dust Attenuation Curves in the Local Universe. *ApJ*, 859, 11.
+- Casey, C. M. (2012). Far-infrared spectral energy distribution fitting for galaxies near and far. *MNRAS*, 425, 3094.
+- da Cunha, E., Charlot, S., & Elbaz, D. (2008). A simple model to interpret the ultraviolet, optical and infrared emission from galaxies. *MNRAS*, 388, 1595.
+- Vanden Berk, D. E., et al. (2001). Composite Quasar Spectra from the Sloan Digital Sky Survey. *AJ*, 122, 549.
+- Lower, S., Narayanan, D., Leja, J., et al. (2022). How Well Can We Measure Galaxy Dust Attenuation Curves? *ApJ*, 931, 14.
 - Nenkova, M., Sirocky, M. M., Nikutta, R., Ivezić, Ž., & Elitzur, M. (2008). AGN Dusty Tori. II. *ApJ*, 685, 160.

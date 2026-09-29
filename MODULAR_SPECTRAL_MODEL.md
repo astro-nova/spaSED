@@ -81,7 +81,8 @@ Canonical units inside the framework:
 ```python
 from prospect.spectral import (SpectralModel, SpeculatorContinuum, NebularLines, DustAttenuation,
                                DustEmission, AGNTorus)
-from prospect.models import JaxSceneModel, PixelGrid, priors
+from prospect import priors
+from prospect.models import JaxSceneModel, PixelGrid
 
 sm = SpectralModel([
     SpeculatorContinuum(model_dir, intrinsic=True,   # dust-free stars + nebular continuum

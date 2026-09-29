@@ -7,7 +7,7 @@ first three arguments: the list of
 :py:class:`~prospect.observation.image_observation.ImageObservation`, the
 :py:class:`~prospect.models.jax_scene_model.JaxSceneModel`, and the spectral
 model (``sps``). ``spatial_priors`` is a list of spatial priors or a
-:py:class:`~prospect.models.spatial_priors.SpatialPriorSet`, and must be the
+:py:class:`~prospect.priors.SpatialPriorSet`, and must be the
 same in every call of a fit.
 
 ``prospect.fitting.jax_sampling``

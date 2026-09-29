@@ -36,16 +36,22 @@ Where things live
      - Sérsic fitting and the starting mass map
    * - ``prospect.models.image_geometry``
      - Pixel-overlap matrices and image and PSF resampling
-   * - ``prospect.models.spatial_priors``
-     - :py:class:`~prospect.models.spatial_priors.GMRFPrior`,
-       :py:class:`~prospect.models.spatial_priors.RadialAGNPrior`,
-       :py:class:`~prospect.models.spatial_priors.SpatialPriorSet`, GMRF whitening
-   * - ``prospect.models.jax_priors``
-     - JAX log-densities of the parameter priors
+   * - ``prospect.priors``
+     - All priors: the distributions (``TopHat``, ``Normal``, ...), the
+       spatial priors (:py:class:`~prospect.priors.SpatialPrior`,
+       :py:class:`~prospect.priors.GMRFPrior` in ``gmrf_prior``,
+       :py:class:`~prospect.priors.RadialAGNPrior` in ``agn_prior``,
+       :py:class:`~prospect.priors.SpatialPriorSet`), GMRF whitening, and the
+       JAX parameter log-prior (``parameter_prior``)
    * - ``prospect.observation.image_observation``
      - :py:class:`~prospect.observation.image_observation.ImageObservation`
    * - ``prospect.spectral``
-     - :py:class:`~prospect.spectral.SpectralModel` and all spectral components
+     - :py:class:`~prospect.spectral.SpectralModel` and all spectral components,
+       including :py:class:`~prospect.spectral.SSPStars` and the SFH families
+   * - ``prospect.spectral.data``, ``prospect.spectral.builders``
+     - The ``$SPASED_DATA`` table registry and the builders of its tables
+   * - ``prospect.spectral.presets``
+     - Named model configurations (``prospector_alpha``)
    * - ``prospect.fitting.jax_sampling``
      - MAP optimisation, mass-matrix estimators, the preconditioning
        diagnostic, and NUTS
@@ -67,12 +73,15 @@ The most used names are re-exported by their packages:
 
 .. code-block:: python
 
-   from prospect.models import JaxSceneModel, PixelGrid, priors, initialize_logmass_from_image
+   from prospect import priors                            # priors.TopHat, ...
+   from prospect.priors import GMRFPrior, RadialAGNPrior
+   from prospect.models import JaxSceneModel, PixelGrid, initialize_logmass_from_image
    from prospect.observation import ImageObservation
-   from prospect.spectral import SpectralModel, SpeculatorContinuum, NebularLines, DustAttenuation  # ...
+   from prospect.spectral import SpectralModel, SSPStars, SpeculatorContinuum, presets  # ...
    from prospect.fitting import run_jax_optimize, run_jax_nuts, profile_forward_model, diagnose_posterior
 
 The mass-matrix estimators and the preconditioning diagnostic are imported
-from ``prospect.fitting.jax_sampling``, and the spatial priors from
-``prospect.models.spatial_priors``. The JAX-dependent names are only exported
+from ``prospect.fitting.jax_sampling``. The old prior modules
+(``prospect.models.priors``, ``.spatial_priors``, ``.jax_priors``,
+``.priors_beta``) still work as aliases. The JAX-dependent names are only exported
 when JAX is installed; the rest of the package imports without it.

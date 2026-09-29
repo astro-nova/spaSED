@@ -185,7 +185,7 @@ Every free parameter needs a prior, given in Prospector's usual form, and the
 log-posterior evaluates the full, normalised density of each. The supported
 classes are ``Uniform``, ``TopHat``, ``Normal``, ``StudentT``,
 ``ClippedNormal``, ``LogUniform``, ``LogNormal`` and ``Beta`` (all in
-``prospect.models.priors``). Any other prior class raises an error, rather than
+``prospect.priors``). Any other prior class raises an error, rather than
 being silently treated as flat.
 
 The optimiser and the sampler work in an unconstrained space: a parameter
@@ -206,10 +206,10 @@ keeping in mind:
 
 Unbounded priors (``Normal``, ``StudentT``) matter mainly when the GMRF prior
 of a parameter is whitened during sampling, which works best without a sigmoid
-in the way (see :doc:`fitting`). Prospector-α's prior on ``logsfr_ratios`` is
-``StudentT(mean=0, scale=0.3, df=2)``, which is unbounded; with it the ratios
-can in principle leave the emulator's training range of ±5, so ``TopHat(-5, 5)``
-is the safer choice unless you whiten them.
+in the way (see :doc:`fitting`). Keep ``logsfr_ratios`` bounded, though:
+Prospector-α's own ``StudentT(mean=0, scale=0.3, df=2)`` is unbounded and lets
+the ratios leave the emulator's training range of ±5, so use
+``TopHat(-5, 5)``.
 
 Starting values
 ---------------

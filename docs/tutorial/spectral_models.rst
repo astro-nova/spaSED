@@ -6,7 +6,14 @@ The spectrum of each model pixel comes from a
 components. Each component describes one piece of physics: the stellar
 population, nebular emission, dust attenuation, dust emission, an AGN, or
 absorption by the intergalactic medium. This page describes the available
-components and the set-ups that suit common kinds of data. How the components
+components and the set-ups that suit common kinds of data.
+
+The stellar light has two interchangeable sources: the **speculator emulator**
+of the Prospector-α model (:py:class:`~prospect.spectral.SpeculatorContinuum`),
+and **exact FSPS spectra from precomputed tables**
+(:py:class:`~prospect.spectral.SSPStars`), which works with any star
+formation history you choose. Everything else (nebular emission, dust, AGN)
+is the same for both. How the components
 work internally is described in :doc:`/review/spectral_model`,
 :doc:`/review/stellar_emulator` and :doc:`/review/emission`.
 
@@ -42,6 +49,23 @@ model has three components:
   most 500. Broadband photometry changes by less than 0.005 mag, and the model
   becomes several times cheaper. Leave it out if you want the full-resolution
   spectrum (for plotting spectra, not for fitting photometry).
+
+The same model with exact FSPS stars instead of the emulator (the tables are
+found in, or built into, ``$SPASED_DATA``; see `Exact FSPS stars from tables`_):
+
+.. code-block:: python
+
+   from prospect.spectral.builders.fsps import resolve_nebular
+
+   neb = resolve_nebular()
+   sm = SpectralModel(
+       [SSPStars(basis="bins", zred=1.2, max_resolution=500),   # Prospector-α bins
+        NebularLines(table=neb["lines"]), NebularContinuum(table=neb["cont"]),
+        DustAttenuation("kc13")],
+       param_ties={"gas_logz": "logzsol"})
+
+or, with the same components chosen for you,
+``sm, shared, spatial = presets.prospector_alpha(zred=1.2)``.
 
 :py:meth:`~prospect.spectral.SpectralModel.describe` prints how the
 components are linked and lists every parameter with its default. It is worth
@@ -99,6 +123,12 @@ The components
        model (Alsing et al. 2020), 1000 Å – 30 µm. Either the dust-free stars
        (``intrinsic=True``) or the full spectrum as the network was trained,
        with dust, dust emission and the AGN torus built in.
+   * - :py:class:`~prospect.spectral.SSPStars`
+     - emitter
+     - Exact FSPS stellar spectra (stars only) from precomputed tables, with a
+       star formation history of your choice (continuity, Dirichlet, any
+       age bins, delayed-τ, exponential, constant, burst, double power law,
+       log-normal).
    * - :py:class:`~prospect.spectral.NebularLines`
      - emitter
      - 166 nebular emission lines from the FSPS Cloudy grids, scaled by the
@@ -115,22 +145,43 @@ The components
    * - :py:class:`~prospect.spectral.DustAttenuation`
      - stage
      - Diffuse and birth-cloud dust screens with a choice of curve
-       (``kc13``, ``calzetti``, ``power_law``, ``reddy``); computes the
-       absorbed luminosity for energy balance.
+       (``kc13``, ``calzetti``, ``power_law``, ``reddy``, ``salim18``,
+       ``noll09``, ``ccm89``, ``f99``, ``g03_smc``, ``g03_lmc``), optionally
+       partly unobscured; computes the absorbed luminosity for energy
+       balance, in total and split into birth-cloud, diffuse and AGN parts.
    * - :py:class:`~prospect.spectral.DustEmission`
      - emitter
      - Draine & Li (2007) dust emission, normalised by energy balance to the
        luminosity the dust absorbs.
-   * - :py:class:`~prospect.spectral.AGNTorus`
+   * - :py:class:`~prospect.spectral.ModifiedBlackbody`,
+       :py:class:`~prospect.spectral.Casey12`,
+       :py:class:`~prospect.spectral.TwoComponentDust`,
+       :py:class:`~prospect.spectral.NDTemplateDust`
      - emitter
-     - The Nenkova et al. (2008) clumpy torus, as in FSPS.
+     - Other dust emission models, also energy-balanced: a modified
+       blackbody, Casey (2012) (blackbody + mid-IR power law), a MAGPHYS-like
+       warm birth-cloud + cold ISM model, and any template grid.
+   * - :py:class:`~prospect.spectral.AGNTorus`,
+       :py:class:`~prospect.spectral.AGNTorusTable`
+     - emitter
+     - The Nenkova et al. (2008) clumpy torus, as in FSPS, or a torus
+       template grid such as SKIRTOR; normalised absolutely, to the stars
+       (``fagn``) or to the disk (covering factor).
    * - :py:class:`~prospect.spectral.AGNDisk`
      - emitter
      - An accretion-disk continuum (the Temple et al. 2021 template used by
-       Prospector, or a power law).
+       Prospector, a power law, or a broken power law).
    * - :py:class:`~prospect.spectral.AGNLines`
      - emitter
      - AGN narrow emission lines with the Richardson et al. (2014) ratios.
+   * - :py:class:`~prospect.spectral.AGNBroadLines`
+     - emitter
+     - Broad emission lines (Vanden Berk et al. 2001 ratios) with a common
+       velocity width, seen through the same dust as the disk.
+   * - :py:class:`~prospect.spectral.AGNBalmerContinuum`,
+       :py:class:`~prospect.spectral.AGNFeII`
+     - emitter
+     - The broad-line region's Balmer continuum and Fe II pseudo-continuum.
    * - :py:class:`~prospect.spectral.IGMAbsorption`
      - stage
      - Madau (1995) absorption by the intergalactic medium.
@@ -147,7 +198,7 @@ quantities to each other, such as the recent SFR, the stellar metallicity or
 the luminosity absorbed by dust, and the model connects them automatically
 (see `Linking components`_ below). The order in which you list the components
 does not matter: the model works out the evaluation order from these links,
-and the wavelength grid comes from the stellar emulator wherever it is in the
+and the wavelength grid comes from the stellar component wherever it is in the
 list.
 
 The stellar emulator in its two modes
@@ -204,6 +255,138 @@ ages the network never saw, so low-redshift fits deserve a check, for example
 with :py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.component_sed`
 and its comparison against FSPS.
 
+Exact FSPS stars from tables
+----------------------------
+
+:py:class:`~prospect.spectral.SSPStars` computes the stellar continuum as a
+weighted sum of FSPS spectra stored in a table: one matrix product per pixel,
+with no emulator error. The weights come from the star formation history you
+pass in and from the metallicity. It has two modes:
+
+``basis="bins"``
+   The table holds FSPS's own spectrum of one solar mass formed in each of a
+   fixed set of age bins, built exactly like Prospector's ``FastStepBasis``.
+   The sum reproduces Prospector's continuity and Dirichlet SFHs spectrum for
+   spectrum. The bins, and therefore the table, belong to one redshift, which
+   must be fixed in the fit. Use ``ContinuityBins`` (the default, with
+   ``logsfr_ratios``) or ``DirichletBins`` (``z_fraction``).
+``basis="ssp"``
+   The table holds every FSPS single stellar population, and any star
+   formation history below can be used, including ones whose bins move with a
+   free redshift. The mass formed at each age is spread over the neighbouring
+   FSPS ages the way FSPS does for tabular star formation histories.
+
+.. code-block:: python
+
+   from prospect.spectral import (SSPStars, ContinuityBins, DirichletBins, BinnedSFH,
+                                  DelayedTauSFH, ExponentialSFH, ConstantSFH, BurstSFH,
+                                  DoublePowerLawSFH, LogNormalSFH)
+
+   SSPStars(basis="bins", zred=1.2)                                   # Prospector-α
+   SSPStars(basis="ssp", sfh=DelayedTauSFH())                         # tage, tau
+   SSPStars(basis="ssp", sfh=BinnedSFH("zred", nbins=7))              # bins follow a free zred
+   SSPStars(basis="ssp", sfh=BinnedSFH(my_agebins, bins=DirichletBins(5)))
+
+Choosing the star formation history
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 30 42
+
+   * - SFH
+     - Parameters
+     - Notes
+   * - ``ContinuityBins(nbins)``
+     - ``logsfr_ratios`` (``nbins - 1``)
+     - log10 SFR ratios of adjacent bins (Leja et al. 2019); keep the prior
+       bounded, e.g. ``TopHat(-5, 5)``.
+   * - ``DirichletBins(nbins)``
+     - ``z_fraction`` (``nbins - 1``)
+     - Mass fractions with a Dirichlet prior (Leja et al. 2017), Prospector's
+       transform.
+   * - ``BinnedSFH(agebins, bins=...)``
+     - those of ``bins``
+     - Either of the above in *any* age bins on the SSP table: fixed edges
+       (log10 years), ``"zred"`` for the Prospector-α bins of the current
+       redshift, or a function of the parameters. No table per bin set.
+   * - ``ExponentialSFH``, ``DelayedTauSFH``
+     - ``tage``, ``tau`` (Gyr)
+     - :math:`e^{-t/\tau}` and :math:`t\,e^{-t/\tau}`, started ``tage`` ago.
+   * - ``ConstantSFH``
+     - ``tage`` (Gyr)
+     - Constant since ``tage`` ago.
+   * - ``BurstSFH``
+     - ``burst_logage`` (log10 yr)
+     - All mass in one burst.
+   * - ``DoublePowerLawSFH``
+     - ``dpl_tau`` (Gyr), ``dpl_alpha``, ``dpl_beta``
+     - Bagpipes' form in time since the Big Bang.
+   * - ``LogNormalSFH``
+     - ``lognorm_t0`` (ln Gyr), ``lognorm_tau``
+     - Log-normal in time since the Big Bang.
+
+Like every parameter, the SFH parameters can be spatial or shared, fitted or
+fixed, and smoothed with the GMRF prior. The mass is always ``logmass``, the
+total mass formed.
+
+Metallicity is a single value per pixel (``logzsol``), interpolated between
+FSPS's metallicity grid points exactly as FSPS does it. Keep its prior inside
+the grid (about −2.5 to +0.5 for MIST); outside it FSPS's rule extrapolates.
+``zinterp="mdf"`` replaces the single metallicity by a Gaussian distribution
+of width ``logzsol_sigma``: a different physical model, not a smoothing trick.
+
+Nebular emission comes from the FSPS nebular tables built for the same FSPS
+set-up (``resolve_nebular`` above) and follows the recent star formation rate
+the SFH implies. For the continuity bins this is exactly FSPS's nebular
+emission; for other histories it assumes a constant SFR within the last
+10 Myr and 10–20 Myr.
+
+Where the tables come from
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Tables live in a data directory, ``$SPASED_DATA`` (``~/.spased`` if the
+variable is not set). Each table ``<kind>/<name>.npz`` has a readable
+``<name>.json`` next to it recording how it was built (the FSPS version,
+isochrones and spectral library, IMF, every FSPS parameter, and the bins and
+redshift for a bin table), and ``index.json`` lists them all. Components find
+their table **by these build parameters**, not by name. If none matches and
+python-fsps is installed, the table is built and registered on the spot; if
+it is not installed (say, on a GPU node), the error message gives the command
+to run elsewhere:
+
+.. code-block:: bash
+
+   export SPASED_DATA=/path/to/tables
+   python scripts/build_spased_data.py ssp            # the SSP table (once per FSPS set-up)
+   python scripts/build_spased_data.py nebular        # the nebular tables
+   python scripts/build_spased_data.py bins --zred 1.2   # a bin table, only for basis="bins"
+   python scripts/build_spased_data.py list           # what is there
+
+Build them once and keep them: a fit only reads them, and the fitting machine
+does not need FSPS. The SSP table depends only on the FSPS set-up (isochrones,
+spectral library, IMF, ...): not on the SFH, the redshift or the priors. Only
+``basis="bins"`` needs a table per set of bins and redshift. Pass
+``sps_kwargs={"imf_type": ...}`` to ``SSPStars`` (and ``resolve_nebular``) for
+another IMF, and ``auto_build=False`` to forbid building.
+
+Presets
+~~~~~~~
+
+:py:func:`~prospect.spectral.presets.prospector_alpha` returns the spectral
+model and the scene configuration of the Prospector-α model (continuity SFH
+with bounded ``logsfr_ratios``, Chabrier IMF, KC13 dust, DL07 dust emission,
+FSPS nebular emission, the Nenkova torus), on either stellar source:
+
+.. code-block:: python
+
+   from prospect.spectral import presets
+
+   sm, shared, spatial = presets.prospector_alpha(zred=1.2)                      # FSPS tables
+   sm, shared, spatial = presets.prospector_alpha(zred=1.2, backend="speculator",
+                                                  speculator_dir=MODEL_DIR)
+   model = JaxSceneModel(shared, spatial, grid)
+
 Common set-ups
 --------------
 
@@ -235,7 +418,26 @@ parameters; only the shape of the infrared spectrum depends on the
 
 The emulator's grid ends at 30 µm in the rest frame, so a band redward of
 :math:`30\,\mu{\rm m} \times (1+z)` sees no model flux at all. Leave such bands
-out.
+out, or use :py:class:`~prospect.spectral.SSPStars`, whose FSPS grid extends
+well beyond 30 µm.
+
+Other dust emission models replace ``DustEmission()`` in the same place and
+are energy-balanced in the same way:
+
+* ``Casey12()``: a modified blackbody (``dust_temp``, ``dust_beta``) plus a
+  mid-IR power law (``alpha_mir``). Few parameters and smooth, but no PAH
+  features, so it fits 8 µm bands poorly.
+* ``ModifiedBlackbody()``: a single blackbody; combine several with
+  ``rename_params`` (`Two copies of a component`_).
+* ``TwoComponentDust()``: MAGPHYS-like. The energy absorbed in birth clouds
+  heats warm dust (``bc_temp_warm``), hot mid-IR dust and PAHs; the energy
+  absorbed in the diffuse ISM heats mostly cold dust (``ism_temp_cold``).
+  The warm-to-cold balance therefore follows the attenuation.
+* ``NDTemplateDust(table)``: any template grid in ``$SPASED_DATA``.
+
+Each takes ``energy=`` to choose which absorbed luminosity it re-emits
+(``"L_absorbed"`` by default, or ``"L_absorbed_birth"``,
+``"L_absorbed_diffuse"``, ``"L_absorbed_agn"``).
 
 A galaxy with an AGN
 ~~~~~~~~~~~~~~~~~~~~
@@ -260,6 +462,35 @@ The AGN parameters are usually made spatial and kept near the nucleus with a
 radial prior (:doc:`spatial_priors`). For a galaxy without an AGN, leave the
 AGN modules out altogether: every continuum channel costs time in each
 gradient.
+
+A type-1 nucleus also shows broad lines and the broad-line region's
+pseudo-continuum. Normalising everything absolutely to the disk keeps the
+disk as the one spatial amplitude:
+
+.. code-block:: python
+
+   sm = SpectralModel(
+       [SpeculatorContinuum(MODEL_DIR, intrinsic=True, max_resolution=500),
+        NebularLines(),
+        AGNDisk(),                             # log_lagn_5500: lambda L_lambda(5500 A) [Lsun]
+        AGNLines(normalization="disk"),        # narrow: log_hbeta_to_l5500
+        AGNBroadLines(),                       # broad: log_lhbeta_broad_to_l5500, agn_blr_fwhm
+        AGNBalmerContinuum(),                  # log_balmer_to_l5500
+        AGNTorus("disk"),                      # L_torus = agn_cf x L_disk
+        DustAttenuation("kc13"),
+        DustEmission()],
+       param_ties={"gas_logz": "logzsol"})
+
+The broad and narrow lines have separate normalisations, so their ratio is
+fitted; to put a prior on the ratio itself, add ``bl_nl_param()``, which
+replaces ``log_lhbeta_broad_to_l5500`` by ``log_bl_nl``. The broad lines,
+Balmer continuum and Fe II are seen through the same screens as the disk, so
+a large ``dust4`` hides them together (a type-2 nucleus) while the narrow
+lines stay. Their width ``agn_blr_fwhm`` (km/s) matters for broadband
+photometry only where a line falls near a filter edge or in a medium band.
+Fe II needs a template built from a file you download
+(``build_spased_data.py feii``), and a SKIRTOR torus the SKIRTOR library
+(``build_spased_data.py skirtor``, then ``AGNTorusTable("skirtor")``).
 
 Reproducing a fit with the emulator's own dust
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -314,7 +545,47 @@ model of FSPS and Prospector. Each channel is seen through a set of *screens*:
    (``birth="ratio"``, the default and the Prospector-α choice) or a free
    ``dust1`` (``birth="dust1"``), and slope ``dust1_index`` (−1).
 ``agn``
-   Extra reddening of the AGN disk, ``dust4`` with slope ``dust4_index``.
+   Extra reddening of the AGN disk and broad-line region, ``dust4`` with
+   slope ``dust4_index``.
+
+The diffuse curve is chosen by name; curves with shape parameters add them
+as ``dust_<name>`` parameters:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 30 52
+
+   * - Curve
+     - Shape parameters
+     - Notes
+   * - ``kc13``
+     - ``dust_index``
+     - Kriek & Conroy (2013): Calzetti times a power law, with a 2175 Å bump
+       tied to the slope (Prospector-α).
+   * - ``salim18``, ``noll09``
+     - ``dust_index``, ``dust_bump``
+     - The same form with the bump strength free (Salim et al. 2018;
+       ``noll09`` can also free the bump's centre and width).
+   * - ``calzetti``, ``reddy``
+     - none
+     - Fixed shapes.
+   * - ``power_law``
+     - ``dust_index``
+     - :math:`(\lambda/5500\,\text{Å})^{\rm index}`.
+   * - ``ccm89``
+     - ``dust_R_V``, ``dust_bump``
+     - Cardelli et al. (1989) as FSPS's ``dust_type=1``.
+   * - ``f99``, ``g03_smc``, ``g03_lmc``
+     - ``dust_R_V`` (``f99``)
+     - Fitzpatrick (1999) and the Gordon et al. (2003) SMC and LMC curves.
+
+Two more options change how the screens act. A screen can cover only part of
+the light (``Screen(..., f_unobscured="name")``, Lower et al. 2022), which
+decouples the UV attenuation from the optical. ``line_tau_scale=True`` adds a
+parameter that scales the optical depth seen by emission lines relative to
+the continuum. For other conventions, ``cf00_dust_derived()`` fits the total
+young-star attenuation and the ISM fraction ``mu`` of Charlot & Fall (2000),
+and ``bagpipes_dust_derived()`` fits Bagpipes' ``Av`` and ``eta``.
 
 By default the young stellar and nebular channels get ``diffuse + birth``,
 the older ones and the torus get ``diffuse``, the disk gets ``diffuse + agn``,
@@ -387,6 +658,20 @@ spatial and free. A tie can also be scoped to one consumer, for example
 their own stellar-metallicity parameter while the emulator keeps ``logzsol``.
 Note that in intrinsic mode the emulator's young/old split uses its own
 ``sfr_young``, so untying the nebular SFR affects the lines only.
+
+Two copies of a component
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Parameters are shared by name, so two copies of the same component read the
+same parameters. ``rename_params`` gives one of them its own:
+
+.. code-block:: python
+
+   warm = ModifiedBlackbody(channel="warm_dust", name="warm_dust").rename_params(
+       {"dust_temp": "warm_temp", "dust_beta": "warm_beta"})
+   cold = ModifiedBlackbody(channel="cold_dust", name="cold_dust")
+
+Renaming onto an existing name ties the two again, deliberately.
 
 Looking at a spectral model on its own
 --------------------------------------
