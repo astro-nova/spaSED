@@ -1,7 +1,7 @@
 Validation and limitations
 ==========================
 
-This page summarises how the parts of Prospector 2D have been checked, against
+This page summarises how the parts of spaSED have been checked, against
 FSPS and against independent implementations, and collects the known
 limitations of the model and the method in one place.
 
@@ -67,7 +67,7 @@ why the young/old split is on by default.
 The test suite
 --------------
 
-The tests live in ``prospector2D/tests``. The ones specific to Prospector 2D
+The tests live in ``tests``. The ones specific to spaSED
 are:
 
 ``test_spectral_model.py`` (needs neither FSPS nor the emulator)

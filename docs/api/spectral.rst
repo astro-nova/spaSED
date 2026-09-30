@@ -618,7 +618,7 @@ Building the data tables
 builds the shipped tables: ``build_nebular_table``, ``build_young_star_table``,
 ``build_dust_emission_table``, ``build_torus_table`` and
 ``compress_nebular_continuum``. The script
-``prospector2D/scripts/build_spectral_tables.py`` runs them all:
+``scripts/build_spectral_tables.py`` runs them all:
 
 .. code-block:: bash
 
@@ -626,7 +626,7 @@ builds the shipped tables: ``build_nebular_table``, ``build_young_star_table``,
    SPS_HOME=/path/to/fsps python scripts/build_spectral_tables.py --only dust torus
 
 ``prospect.spectral.builders`` builds the larger tables into ``$SPASED_DATA``;
-``prospector2D/scripts/build_spased_data.py`` is its command line
+``scripts/build_spased_data.py`` is its command line
 (``prospector-alpha``, ``ssp``, ``bins``, ``nebular``, ``verify``, ``feii``,
 ``skirtor``, ``list``, ``reindex``).
 

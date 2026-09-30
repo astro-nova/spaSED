@@ -1,4 +1,4 @@
-# Prospector 2D
+# spaSED
 
 Spatially-resolved SED fitting: fit all pixels of multi-wavelength galaxy images simultaneously, recovering maps of stellar population properties.
 
@@ -43,10 +43,10 @@ the parameter/quantity registry and the verified unit conventions.
 
 ### Key Modules
 
-The package root is `prospector2D/prospect/` (note the doubled name).
+The package is `prospect/` at the repository root (a fork of Prospector, still imported as `prospect`).
 
 ```
-prospector2D/prospect/
+prospect/
   models/
     jax_scene_model.py      # JaxSceneModel (JAX forward model, jit/grad; build_log_posterior_fn)
     pixel_grid.py           # PixelGrid (model spatial grid definition)
@@ -139,7 +139,7 @@ This replaced the old physical-units `lambda` (2026-09-26): a value from an olde
 ## Testing
 
 ```bash
-cd prospector2D && python -m pytest tests/
+python -m pytest tests/
 ```
 
 Many tests don't require JAX (they exercise upstream 1D Prospector). 2D/JAX-specific tests `pytest.importorskip` JAX/blackjax/speculator or are skipped if JAX is unavailable.

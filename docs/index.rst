@@ -1,7 +1,7 @@
-Prospector 2D
-=============
+spaSED
+======
 
-Prospector 2D is a framework for spatially resolved fitting of spectral energy
+spaSED is a framework for spatially resolved fitting of spectral energy
 distributions. It extends `Prospector <https://github.com/bd-j/prospector>`_
 (Johnson et al. 2021) from one spectrum per galaxy to one spectrum per pixel,
 and fits every pixel of a set of multi-wavelength images at the same time. The

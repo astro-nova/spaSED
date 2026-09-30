@@ -23,8 +23,8 @@ dependencies:
 
   # Pure Python / pip installations
   - pip:
-    # Install speculator from the sibling directory
-    - -e ../speculator
-    # This installs Prospector 2D in editable mode and installs everything
+    # speculator is installed separately by conda_install.sh, from
+    # $SPECULATOR_DIR (default ~/software/speculator).
+    # This installs spaSED in editable mode and installs everything
     # listed in pyproject.toml that wasn't already installed by conda above.
     - -e .

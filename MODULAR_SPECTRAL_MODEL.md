@@ -1,6 +1,6 @@
 # Modular spectral model (`prospect.spectral`)
 
-This documents how the per-pixel spectrum is built in prospector2D: the component system, the unit
+This documents how the per-pixel spectrum is built in spaSED: the component system, the unit
 and log conventions that were tested along the way, and how to use and extend it. The main use
 case is emulating only the stellar templates and doing everything else (dust, nebular emission,
 IR re-emission, AGN) with separate modules.

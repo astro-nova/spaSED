@@ -11,7 +11,7 @@ jnp = jax.numpy
 
 def test_gmrf_whitening_roundtrip():
     """forward(inverse(z)) should recover z up to float32 noise."""
-    from prospector2D.prospect.models.spatial_priors import (
+    from prospect.models.spatial_priors import (
         gmrf_whiten_inverse, gmrf_whiten_forward)
 
     n_y, n_x = 8, 7
@@ -24,7 +24,7 @@ def test_gmrf_whitening_roundtrip():
 
 def test_gmrf_whitening_makes_prior_isotropic():
     """The GMRF log-prior on x = inverse_whiten(z) should equal -0.5 ||z||^2 + const."""
-    from prospector2D.prospect.models.spatial_priors import (
+    from prospect.models.spatial_priors import (
         gmrf_whiten_inverse, GMRFPrior)
 
     n_y, n_x = 6, 5
@@ -66,7 +66,7 @@ def test_block_imm_transform_shapes():
     pytest.importorskip("speculator", reason="full model build needs speculator")
     pytest.importorskip("blackjax")
 
-    from prospector2D.prospect.models.jax_scene_model import JaxSceneModel
+    from prospect.models.jax_scene_model import JaxSceneModel
     # If we get here, the import path is wired; deeper integration tests
     # require a real model + observations setup. Mark as a placeholder.
     assert hasattr(JaxSceneModel, "build_log_posterior_fn")

@@ -1,5 +1,5 @@
 """
-jax_chees.py -- Adaptive HMC via ChEES for Prospector 2D.
+jax_chees.py -- Adaptive HMC via ChEES for spaSED.
 
 ChEES (Hoffman+ 2021) adapts the HMC trajectory length and step size
 on the fly across a population of parallel chains, sidestepping the

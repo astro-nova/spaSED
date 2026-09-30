@@ -1,4 +1,4 @@
-# Configuration file for the Prospector 2D documentation portal.
+# Configuration file for the spaSED documentation portal.
 # Built with Sphinx + sphinx_rtd_theme.
 #
 # The API summary is written with explicit ``py:`` directives rather than
@@ -9,11 +9,11 @@ import os
 import sys
 
 # Expose the package in case autodoc is used somewhere in the future.
-sys.path.insert(0, os.path.abspath(os.path.join("..", "prospector2D")))
+sys.path.insert(0, os.path.abspath(".."))
 
-project = "Prospector 2D"
-author = "Prospector 2D developers"
-copyright = "2026, Prospector 2D developers"
+project = "spaSED"
+author = "spaSED developers"
+copyright = "2026, spaSED developers"
 release = "0.1"
 
 extensions = [
@@ -34,8 +34,8 @@ exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 
 html_theme = "sphinx_rtd_theme"
 html_static_path = ["_static"]
-html_title = "Prospector 2D"
-html_short_title = "Prospector 2D"
+html_title = "spaSED"
+html_short_title = "spaSED"
 html_theme_options = {
     "collapse_navigation": False,
     "navigation_depth": 4,

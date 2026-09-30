@@ -1,6 +1,15 @@
 # Notebooks
 *.ipynb
 
+# Data and scratch files (from the package folder's former .gitignore)
+*.fits
+*.h5
+demo/*/
+tests/misc/
+detritus/
+manual*
+*tex
+
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

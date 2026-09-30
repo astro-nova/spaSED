@@ -1,4 +1,4 @@
-<img src="doc/_static/logo_name_kh.png" height=75/>  <!-- . -->
+<img src="_static/logo_name_kh.png" height=75/>  <!-- . -->
 ==========
 
 Version 2.0! (in progress)

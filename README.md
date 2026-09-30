@@ -1,8 +1,8 @@
-# Prospector 2D
+# spaSED
 
 Spatially-resolved spectral energy distribution (SED) fitting.
 
-Prospector 2D extends the [Prospector](https://github.com/bd-j/prospector) SED fitting framework (Johnson et al., 2021) to fit all pixels in a multi-wavelength image simultaneously, recovering spatially-resolved maps of stellar population properties (stellar mass, star formation history, dust, metallicity, AGN) across a galaxy.
+spaSED extends the [Prospector](https://github.com/bd-j/prospector) SED fitting framework (Johnson et al., 2021) to fit all pixels in a multi-wavelength image simultaneously, recovering spatially-resolved maps of stellar population properties (stellar mass, star formation history, dust, metallicity, AGN) across a galaxy.
 
 For step-by-step set-ups of common cases, see [EXAMPLES.md](EXAMPLES.md). The per-pixel spectral model (components, unit conventions, validation against FSPS) is described in [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md), and everything is covered in the Sphinx documentation under [docs/](docs/index.rst), which has three parts: a step-by-step [user's tutorial](docs/tutorial/index.rst), a [technical review](docs/review/index.rst) of how each part works, and an [API summary](docs/api/index.rst).
 
@@ -13,7 +13,7 @@ Multi-wavelength surveys now cover the full UV-to-IR spectrum (GALEX, SDSS, Pan-
 1. **Requires degrading all images to the worst resolution** -- losing information from well-resolved bands
 2. **Ignores spatial information** -- adjacent pixels cannot inform each other, leading to noisy or unphysical maps
 
-Prospector 2D addresses both by fitting a single forward model of the galaxy: a model image is generated at fine resolution, convolved with each filter's PSF, and compared to each observation at its native pixel scale.
+spaSED addresses both by fitting a single forward model of the galaxy: a model image is generated at fine resolution, convolved with each filter's PSF, and compared to each observation at its native pixel scale.
 
 ## How It Works
 
@@ -35,7 +35,7 @@ A single fit therefore handles multi-resolution data (e.g. HST at 0.1"/pix along
 
 ## Architecture
 
-Prospector 2D is built as a layer on top of Prospector: it reuses Prospector's parameter handling, prior distributions (now in their own `prospect.priors` package, next to the spatial priors) and noise model, while the forward model and log-posterior are written in JAX so that the whole posterior is differentiable. The stellar spectrum comes either from the speculator emulator of Prospector-α or from exact FSPS tables with any star formation history. That is what makes gradient-based optimisation and sampling of thousands of parameters practical. The 2D model is JAX-only; the old numpy scene model was removed.
+spaSED is built as a layer on top of Prospector: it reuses Prospector's parameter handling, prior distributions (now in their own `prospect.priors` package, next to the spatial priors) and noise model, while the forward model and log-posterior are written in JAX so that the whole posterior is differentiable. The stellar spectrum comes either from the speculator emulator of Prospector-α or from exact FSPS tables with any star formation history. That is what makes gradient-based optimisation and sampling of thousands of parameters practical. The 2D model is JAX-only; the old numpy scene model was removed.
 
 ### Main components
 
@@ -95,7 +95,7 @@ obs_list = [
 # 3. The per-pixel spectral model (or exact FSPS stars: SSPStars(basis="bins", zred=zred);
 #    or the whole Prospector-alpha set-up: presets.prospector_alpha(zred))
 sm = SpectralModel(
-    [SpeculatorContinuum("speculator/trained_models/prospector_alpha",
+    [SpeculatorContinuum("/path/to/speculator/trained_models/prospector_alpha",
                          intrinsic=True, max_resolution=500),
      NebularLines(), DustAttenuation("kc13")],
     param_ties={"gas_logz": "logzsol"})
@@ -412,18 +412,18 @@ With a `SpectralModel`, emission lines appear in these spectra drawn into the mo
 
 ## Installation and Dependencies
 
-From the repository root: `pip install -e "./prospector2D[jax]"`. This installs:
+From the repository root: `pip install -e ".[jax]"`. This installs:
 
 - `numpy`, `scipy`, `astropy`, `matplotlib`, `scikit-image`
 - `astro-sedpy` for the filter curves (imported as `sedpy`; the package called `sedpy` on PyPI is a different one)
 - `jax` >= 0.4.30 and `blackjax` >= 1.2. For a GPU, install JAX following its accelerator-specific instructions.
 
-The stock emulator networks live in `speculator/trained_models/prospector_alpha/` and are read without TensorFlow; TensorFlow is only needed to train new networks (the `training` extra). The FSPS tables for `SSPStars` are built once into `$SPASED_DATA` (default `~/.spased`) on a machine with python-fsps and `$SPS_HOME` (`python scripts/build_spased_data.py ssp`, `nebular`, `bins --zred z`; `list` shows what is there); fits only read them. The spectral data tables ship with the package in `prospect/spectral/data/`; rebuilding them (for another IMF or isochrone set) needs python-fsps and `$SPS_HOME`, through `scripts/build_spectral_tables.py`. `component_sed` needs python-fsps for age ranges and the FSPS decomposition.
+The stock emulator networks live in `trained_models/prospector_alpha/` of the [speculator](https://github.com/justinalsing/speculator) repository, cloned separately (for example to `~/software/speculator`), and are read without TensorFlow; TensorFlow is only needed to train new networks (the `training` extra). The FSPS tables for `SSPStars` are built once into `$SPASED_DATA` (default `~/.spased`) on a machine with python-fsps and `$SPS_HOME` (`python scripts/build_spased_data.py ssp`, `nebular`, `bins --zred z`; `list` shows what is there); fits only read them. The spectral data tables ship with the package in `prospect/spectral/data/`; rebuilding them (for another IMF or isochrone set) needs python-fsps and `$SPS_HOME`, through `scripts/build_spectral_tables.py`. `component_sed` needs python-fsps for age ranges and the FSPS decomposition.
 
 ## Testing
 
 ```bash
-cd prospector2D && python -m pytest tests/
+python -m pytest tests/
 ```
 
 `tests/test_spectral_model.py` covers the spectral model and its use in the scene model and needs neither FSPS nor the emulator, like `test_ssp.py`, `test_attenuation.py`, `test_dust_emission.py`, `test_agn_modules.py`, `test_spectral_infra.py`, `test_data_index.py` and `test_priors_package.py`; `test_ssp_fsps.py` measures the FSPS parity of the tables and needs python-fsps; the JAX tests are skipped if JAX is missing. `tests/test_spectral_fsps.py` compares the modules with python-fsps and is skipped without it; set `SPECULATOR_MODEL_DIR` to include the emulator checks. `tests/test_jax_scene_helpers.py` and `tests/test_whitening_blockimm.py` cover the geometry, whitening and block mass matrix. The original Prospector tests need `$SPS_HOME`.
@@ -431,57 +431,52 @@ cd prospector2D && python -m pytest tests/
 ## Repository Structure
 
 ```
-prospector2D/
-  prospect/
-    models/
-      jax_scene_model.py    # JaxSceneModel - forward model, log-posterior, SED extraction
-      image_geometry.py     # exact overlap matrices, image and PSF resampling
-      pixel_grid.py         # PixelGrid - model spatial grid
-      initialization.py     # Sersic fitting and logmass initialization
-      parameters.py         # ProspectorParams base class
-    priors/                 # all priors
-      distributions.py      # TopHat, Normal, ClippedNormal, LogUniform, StudentT, ...
-      parameter_prior.py    # JAX log-density of the parameter vector
-      base.py               # SpatialPrior (interface), SpatialPriorSet
-      gmrf_prior.py         # GMRFPrior, gmrf_prior_scale, lambda_from_pixel_sigma, GMRF whitening
-      agn_prior.py          # RadialAGNPrior, agn_center_config
-      beta.py               # Prospector-beta population priors
-    observation/
-      image_observation.py  # ImageObservation - one image per band
-    spectral/               # per-pixel spectral model
-      base.py               # SpectralModel, components, links, ties, scene_configs
-      speculator.py         # SpeculatorContinuum (stock networks, intrinsic mode)
-      ssp.py                # SSPStars (exact FSPS tables, any SFH)
-      sfh.py                # SFH families: ContinuityBins, DirichletBins, BinnedSFH, parametric
-      young.py              # YoungStars (< 10 Myr stars, FSPS table)
-      nebular.py            # NebularLines, NebularContinuum
-      attenuation.py        # DustAttenuation and its curves
-      dust_emission.py      # DustEmission, ModifiedBlackbody, Casey12, TwoComponentDust, NDTemplateDust
-      agn.py                # AGN disk, narrow and broad lines, Balmer/FeII, tori
-      presets.py            # named configurations (prospector_alpha)
-      data.py               # $SPASED_DATA registry: tables, .json records, index.json
-      builders/             # FSPS, FeII and SKIRTOR table builders
-      igm.py, cosmology.py
-      data/                 # shipped tables (nebular, young stars, DL07, torus)
-    sources/
-      jax_speculator_basis.py # legacy emulator-only source (still accepted as sps)
-      fsps_components.py    # FSPS component spectra for component_sed
-    fitting/
-      jax_sampling.py       # run_jax_optimize, mass-matrix estimators, run_jax_nuts
-      diagnostics.py        # profile_forward_model, diagnose_posterior
-      jax_chees.py          # ChEES HMC (experimental, not maintained)
-    plotting/               # SED and SFH plots
-    utils/jax_dtype.py      # float32/float64 switch for the JAX path
-  scripts/
-    build_spectral_tables.py   # the shipped tables
-    build_spased_data.py       # the $SPASED_DATA tables (FSPS grids, nebular, FeII, SKIRTOR)
-  tests/
-
-speculator/
-  trained_models/
-    prospector_alpha/       # Pre-trained networks (UV, optical, IR)
-
+prospect/
+  models/
+    jax_scene_model.py      # JaxSceneModel - forward model, log-posterior, SED extraction
+    image_geometry.py       # exact overlap matrices, image and PSF resampling
+    pixel_grid.py           # PixelGrid - model spatial grid
+    initialization.py       # Sersic fitting and logmass initialization
+    parameters.py           # ProspectorParams base class
+  priors/                   # all priors
+    distributions.py        # TopHat, Normal, ClippedNormal, LogUniform, StudentT, ...
+    parameter_prior.py      # JAX log-density of the parameter vector
+    base.py                 # SpatialPrior (interface), SpatialPriorSet
+    gmrf_prior.py           # GMRFPrior, gmrf_prior_scale, lambda_from_pixel_sigma, GMRF whitening
+    agn_prior.py            # RadialAGNPrior, agn_center_config
+    beta.py                 # Prospector-beta population priors
+  observation/
+    image_observation.py    # ImageObservation - one image per band
+  spectral/                 # per-pixel spectral model
+    base.py                 # SpectralModel, components, links, ties, scene_configs
+    speculator.py           # SpeculatorContinuum (stock networks, intrinsic mode)
+    ssp.py                  # SSPStars (exact FSPS tables, any SFH)
+    sfh.py                  # SFH families: ContinuityBins, DirichletBins, BinnedSFH, parametric
+    young.py                # YoungStars (< 10 Myr stars, FSPS table)
+    nebular.py              # NebularLines, NebularContinuum
+    attenuation.py          # DustAttenuation and its curves
+    dust_emission.py        # DustEmission, ModifiedBlackbody, Casey12, TwoComponentDust, NDTemplateDust
+    agn.py                  # AGN disk, narrow and broad lines, Balmer/FeII, tori
+    presets.py              # named configurations (prospector_alpha)
+    data.py                 # $SPASED_DATA registry: tables, .json records, index.json
+    builders/               # FSPS, FeII and SKIRTOR table builders
+    igm.py, cosmology.py
+    data/                   # shipped tables (nebular, young stars, DL07, torus)
+  sources/
+    jax_speculator_basis.py   # legacy emulator-only source (still accepted as sps)
+    fsps_components.py      # FSPS component spectra for component_sed
+  fitting/
+    jax_sampling.py         # run_jax_optimize, mass-matrix estimators, run_jax_nuts
+    diagnostics.py          # profile_forward_model, diagnose_posterior
+    jax_chees.py            # ChEES HMC (experimental, not maintained)
+  plotting/                 # SED and SFH plots
+  utils/jax_dtype.py        # float32/float64 switch for the JAX path
+scripts/
+  build_spectral_tables.py     # the shipped tables
+  build_spased_data.py         # the $SPASED_DATA tables (FSPS grids, nebular, FeII, SKIRTOR)
+tests/
 docs/                       # Sphinx documentation (tutorial, technical review, API summary)
+doc/, demo/                 # upstream Prospector's documentation and demo
 EXAMPLES.md                 # worked examples of model set-ups
 MODULAR_SPECTRAL_MODEL.md   # the spectral model in detail
 ```

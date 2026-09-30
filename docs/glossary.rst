@@ -104,7 +104,7 @@ Glossary
 
    maggie
       A linear flux unit, 3631 Jy, such that :math:`m_{\rm AB} = -2.5
-      \log_{10}(f/\text{maggie})`. All fluxes in Prospector 2D are in maggies.
+      \log_{10}(f/\text{maggie})`. All fluxes in spaSED are in maggies.
 
    MAP
       The maximum a posteriori point, found by

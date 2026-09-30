@@ -1,7 +1,7 @@
 Technical review
 ================
 
-This part of the documentation describes how Prospector 2D works, one
+This part of the documentation describes how spaSED works, one
 subsystem at a time: what each part computes, how it is implemented, and why
 it was built that way. It is written as source material for a methods paper,
 so it gives the equations, the conventions and their verification, the
@@ -37,7 +37,7 @@ The bands may differ in pixel scale by an order of magnitude and in PSF width
 by more. We want the posterior distribution of the stellar population
 properties of every part of the galaxy.
 
-Prospector 2D describes the galaxy on a single *model grid* of
+spaSED describes the galaxy on a single *model grid* of
 :math:`n_{\rm pix} = n_y \times n_x` pixels, finer than every image. Each model
 pixel :math:`i` has its own set of *spatial* parameters :math:`\theta_i`
 (stellar mass, star formation history, metallicity, dust, AGN), and a few

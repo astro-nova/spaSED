@@ -1,7 +1,7 @@
 User's tutorial
 ===============
 
-This tutorial walks through a complete Prospector 2D fit, from a set of image
+This tutorial walks through a complete spaSED fit, from a set of image
 cutouts to posterior maps and fitted spectra. Each page covers one step and
 can be read on its own, but they are written in the order in which you would
 normally do things.
@@ -66,7 +66,7 @@ images, which later pages take apart step by step:
    from prospect.fitting import run_jax_optimize, run_jax_nuts
    from prospect.fitting.jax_sampling import estimate_gn_block_diag_imm_fast
 
-   MODEL_DIR = "speculator/trained_models/prospector_alpha"
+   MODEL_DIR = "/path/to/speculator/trained_models/prospector_alpha"   # in your speculator clone
    T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
 
    # 1. The model grid, and one observation per band covering the same field
@@ -154,7 +154,7 @@ The examples on the following pages assume these imports and helpers:
                                  profile_forward_model, diagnose_posterior)
    from prospect.fitting.jax_sampling import estimate_gn_block_diag_imm_fast
 
-   MODEL_DIR = "speculator/trained_models/prospector_alpha"
+   MODEL_DIR = "/path/to/speculator/trained_models/prospector_alpha"   # in your speculator clone
    T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
 
 ``T`` is only a short name for a top-hat prior, which suits the many

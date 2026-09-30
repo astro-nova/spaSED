@@ -1,7 +1,7 @@
 """Regenerate the spectral-physics figures from the checked-out library.
 
 Run with the library's Python dependencies plus matplotlib installed:
-    MPLCONFIGDIR=/tmp/prospector2d-mpl python docs/figures/generate_spectral_figures.py
+    MPLCONFIGDIR=/tmp/spased-mpl python docs/figures/generate_spectral_figures.py
 
 No FSPS runtime or neural-network weights are needed. Schematics are labeled
 as such; quantitative curves use prospect.spectral with its shipped tables.
@@ -20,7 +20,7 @@ from matplotlib.patches import FancyBboxPatch
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "prospector2D"))
+sys.path.insert(0, str(ROOT))
 from prospect.spectral import (
     AGNDisk, AGNTorus, Derived, DustEmission, SpectralModel,
     continuity_ln_sfrs, zred_to_agebins,
@@ -30,7 +30,7 @@ from prospect.spectral.igm import madau95_tau
 from prospect.sources.constants import lightspeed
 
 OUT = ROOT / "docs" / "_static" / "figures"
-PREVIEW = Path(tempfile.gettempdir()) / "prospector2d-figure-previews"
+PREVIEW = Path(tempfile.gettempdir()) / "spased-figure-previews"
 BLUE, ORANGE, GREEN, PURPLE = "#2369a1", "#bf5817", "#147c64", "#8054a5"
 plt.rcParams.update({
     "font.size": 11, "axes.titlesize": 12, "axes.labelsize": 11,

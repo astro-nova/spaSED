@@ -1,7 +1,7 @@
 Numerical precision
 ===================
 
-Prospector 2D runs in single precision (float32) by default. Realistic grids
+spaSED runs in single precision (float32) by default. Realistic grids
 only fit in GPU memory that way: double precision doubles every array of the
 forward and backward pass, and for grids of :math:`10^4` pixels with a few
 thousand wavelengths per continuum channel it does not fit on a typical GPU.

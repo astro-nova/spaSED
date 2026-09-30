@@ -1,7 +1,7 @@
 Summary of the design
 =====================
 
-This page gathers the main design decisions of Prospector 2D in one list, each
+This page gathers the main design decisions of spaSED in one list, each
 with a pointer to the page that develops it, followed by an outline for a
 methods section, the quantities a paper should report, and the references
 cited across the review.

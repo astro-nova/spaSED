@@ -2,7 +2,7 @@ Posterior geometry and preconditioning
 ======================================
 
 How quickly NUTS explores a posterior depends on the posterior's shape. This
-page describes the shape of the Prospector 2D posterior, the tools that reshape
+page describes the shape of the spaSED posterior, the tools that reshape
 it for the sampler (diagonal and block mass matrices, the per-pixel Cholesky
 reparameterisation, and the whitening of the GMRF prior), how the mass
 matrices are estimated, and the diagnostic that measures how well the result

@@ -1,5 +1,5 @@
 """
-jax_sampling.py -- BlackJAX NUTS sampling for Prospector 2D.
+jax_sampling.py -- BlackJAX NUTS sampling for spaSED.
 
 Provides gradient-based posterior sampling using the No-U-Turn Sampler
 (NUTS) from BlackJAX, with automatic step size and mass matrix adaptation.

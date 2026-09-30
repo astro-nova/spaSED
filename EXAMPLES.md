@@ -1,6 +1,6 @@
 # Worked examples
 
-These examples show how to set up Prospector 2D fits for a few common situations. The first one goes through a complete fit step by step; the later ones start from it and only show what changes. The [README](README.md) has the reference material they rely on: the [parameter tables](README.md#model-parameters), how [priors](README.md#priors) are treated, and the rules for [multi-resolution images](README.md#multi-resolution-images). The spectral components themselves are described in [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md).
+These examples show how to set up spaSED fits for a few common situations. The first one goes through a complete fit step by step; the later ones start from it and only show what changes. The [README](README.md) has the reference material they rely on: the [parameter tables](README.md#model-parameters), how [priors](README.md#priors) are treated, and the rules for [multi-resolution images](README.md#multi-resolution-images). The spectral components themselves are described in [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md).
 
 All examples use the JAX scene model, and assume these imports:
 
@@ -17,7 +17,7 @@ from prospect.fitting import (run_jax_optimize, run_jax_nuts,
                               profile_forward_model, diagnose_posterior)
 from prospect.fitting.jax_sampling import estimate_gn_block_diag_imm_fast
 
-MODEL_DIR = "speculator/trained_models/prospector_alpha"
+MODEL_DIR = "/path/to/speculator/trained_models/prospector_alpha"   # in your speculator clone
 T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
 ```
 
