@@ -25,6 +25,7 @@ Nothing here needs FSPS or JAX; tables are read back as plain numpy arrays.
 import os
 import json
 import hashlib
+import warnings
 from datetime import datetime, timezone
 
 import numpy as np
@@ -95,6 +96,8 @@ def save_table(path, arrays, meta):
     -------
     content_hash : str
     """
+    if not path.endswith(".npz"):
+        path = path + ".npz"                      # what np.savez_compressed writes
     directory = os.path.dirname(os.path.abspath(path))
     if directory:
         os.makedirs(directory, exist_ok=True)
@@ -102,7 +105,14 @@ def save_table(path, arrays, meta):
     meta["content_hash"] = _content_hash(arrays)
     out = dict(arrays)
     out["meta"] = np.array(json.dumps(meta))
-    np.savez_compressed(path, **out)
+    # write next to the target and rename, so a file at ``path`` is always complete
+    tmp = f"{path[:-4]}{_PARTIAL}{os.getpid()}.npz"
+    try:
+        np.savez_compressed(tmp, **out)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
     register(path, meta)
     return meta["content_hash"]
 
@@ -150,6 +160,7 @@ def load_table(path, schema=None, expect=None):
 # ---------------------------------------------------------------------------
 
 INDEX_FILE = "index.json"
+_PARTIAL = ".partial-"                           # save_table's temporary files
 
 
 def _jsonable(v):
@@ -263,13 +274,40 @@ def list_tables(kind=None):
 
 
 def find_table(kind, build):
-    """Path of a table of ``kind`` whose ``meta["build"]`` equals ``build``, else None."""
+    """Path of a table of ``kind`` whose ``meta["build"]`` equals ``build``, else None.
+
+    Looks in the index first, then at tables of ``kind`` on disk that are not
+    indexed (copied in by hand, or a build stopped before registering): one
+    whose stored ``meta["build"]`` matches is registered and returned.
+    """
     want = canonical_build(build)
-    for entry in list_tables(kind):
+    entries = list_tables(kind)
+    for entry in entries:
         if entry.get("build") is not None and canonical_build(entry["build"]) == want:
             path = os.path.join(data_dir(), kind, entry["file"])
             if os.path.exists(path):
                 return path
+    return _adopt_unindexed(kind, want, {e["file"] for e in entries})
+
+
+def _adopt_unindexed(kind, want, indexed):
+    d = os.path.join(data_dir(), kind)
+    if not os.path.isdir(d):
+        return None
+    for fn in sorted(os.listdir(d)):
+        if not fn.endswith(".npz") or fn in indexed or _PARTIAL in fn:
+            continue
+        path = os.path.join(d, fn)
+        try:
+            with np.load(path, allow_pickle=False) as npz:
+                meta = json.loads(str(npz["meta"])) if "meta" in npz.files else {}
+        except Exception as err:                  # truncated or not a table
+            warnings.warn(f"{path} is not a readable table ({err!r}); delete it, or "
+                          "rebuild it with overwrite=True")
+            continue
+        if meta.get("build") is not None and canonical_build(meta["build"]) == want:
+            register(path, meta)
+            return path
     return None
 
 

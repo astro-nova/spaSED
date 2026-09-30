@@ -34,6 +34,7 @@ Meta keys (identical across the tables, so presets can pin them with
 
 import os
 import json
+import time
 
 import numpy as np
 
@@ -197,17 +198,21 @@ def _q_ionizing(wave, lnu):
 
 def _check_new(path, overwrite):
     if os.path.exists(path) and not overwrite:
-        raise FileExistsError(f"{path} exists; pass overwrite=True")
+        raise FileExistsError(f"{path} exists but is not a registered table for this build "
+                              "(an interrupted or concurrent build?); delete it or pass "
+                              "overwrite=True")
 
 
 # ---------------------------------------------------------------------------
 # SSP grid
 # ---------------------------------------------------------------------------
 
-def build_fsps_ssp_grid(name=None, sps_kwargs=None, overwrite=False):
+def build_fsps_ssp_grid(name=None, sps_kwargs=None, overwrite=False, verbose=True):
     """All FSPS SSPs at every metallicity node -> ``fsps_ssp/<name>.npz``.
 
-    Runtime: one ``get_spectrum(tage=0)`` per node (seconds each).  Size:
+    Runtime: one ``get_spectrum(tage=0)`` per node (seconds to a minute each,
+    longer for C3K; the first also runs FSPS's setup).  ``verbose`` prints
+    one line per node.  Size:
     ~n_Z x n_age x n_wave x 8 B, e.g. 12 x 107 x 5994 -> ~60 MB compressed less.
     """
     spec = spec_ssp_grid(sps_kwargs)
@@ -215,10 +220,17 @@ def build_fsps_ssp_grid(name=None, sps_kwargs=None, overwrite=False):
     _check_new(path, overwrite)
     sp, kw = make_sps(sps_kwargs)
     logz = node_logzsol(sp)
+    if verbose:
+        print(f"building {path}: {len(logz)} metallicity nodes, libraries "
+              f"{_libraries(sp)}", flush=True)
     lnu, mass, lbol = [], [], []
-    for z in logz:
+    t0 = time.time()
+    for k, z in enumerate(logz):
         sp.params["logzsol"] = float(z)
         wave, spec = sp.get_spectrum(tage=0, peraa=False)
+        if verbose:
+            print(f"  node {k + 1}/{len(logz)}  logzsol={z:+.2f}  "
+                  f"{time.time() - t0:.0f} s", flush=True)
         spec = np.atleast_2d(spec)
         m = np.atleast_1d(np.asarray(sp.stellar_mass, dtype=float))
         lb = np.atleast_1d(np.asarray(sp.log_lbol, dtype=float))
