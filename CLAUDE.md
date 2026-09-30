@@ -147,5 +147,4 @@ Many tests don't require JAX (they exercise upstream 1D Prospector). 2D/JAX-spec
 
 ## Dependencies
 
-Core: numpy, scipy, astro-sedpy, scikit-image (used by `ImageObservation` PSF rescaling and `initialization`)
-JAX backend (required for 2D fitting): jax, jaxlib, blackjax >= 1.0
+Core (`pip install -e .`): numpy, scipy, astropy, matplotlib, astro-sedpy, tqdm, jax, blackjax — newest versions by default. Extras: `fsps`, `test`, `legacy` (emcee/dynesty/h5py), `speculator` (training only: TF 2.13.1 + TFP 0.21.0 pin Python 3.10, numpy 1.24.3, jax 0.4.30, blackjax 1.2.5 — a tested set). Fitting never needs TensorFlow or the speculator package. `conda_install.sh [--speculator] [--gpu cuda12|cuda13] [--fsps]` builds either environment.

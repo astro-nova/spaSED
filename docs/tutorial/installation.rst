@@ -8,31 +8,56 @@ name). The 2D model and its sampler are written in JAX.
 Installing the package
 ----------------------
 
-From the repository root, install the package in editable mode together with
-the JAX extra:
+From the repository root, install the package in editable mode:
 
 .. code-block:: bash
 
-   pip install -e ".[jax]"
+   pip install -e .
 
-This installs the core dependencies (``numpy``, ``scipy``, ``astropy``,
-``matplotlib``, ``scikit-image`` and ``astro-sedpy``) and the JAX stack
-(``jax`` >= 0.4.30 and ``blackjax`` >= 1.2). For a GPU, install JAX first
-following its own instructions for your accelerator, and then the package.
+This installs everything a fit needs: ``numpy``, ``scipy``, ``astropy``,
+``matplotlib``, ``astro-sedpy``, ``tqdm`` and the JAX stack (``jax`` and
+``blackjax``), at the newest versions available for your platform. For a GPU,
+add the CUDA build of the same JAX version, for example
+``pip install "jax[cuda12]==<installed version>"``.
 
 Two packages are easy to get wrong:
 
 * The filter library is ``astro-sedpy``, which is imported as ``sedpy``. The
   package called ``sedpy`` on PyPI is unrelated.
-* TensorFlow is not needed. The emulator networks are read from their pickle
-  files without it, and the forward pass runs in JAX. TensorFlow is only needed
-  to train new networks, through the ``training`` extra
-  (``pip install -e ".[training]"``).
+* TensorFlow is not needed to fit. The emulator networks are read from their
+  pickle files without it or the speculator package, and the forward pass runs
+  in JAX.
 
-Alternatively, ``environment.yml`` and ``conda_install.sh`` set up a conda
-environment. The script also installs the speculator package, for training,
-from ``$SPECULATOR_DIR`` (by default ``~/software/speculator``) if it is
-there.
+Optional extras add ``fsps`` (python-fsps, see below), ``test`` (pytest and
+the ``dust_extinction`` cross-checks) and ``legacy`` (emcee, dynesty and h5py
+for Prospector's original 1D fitting), for example
+``pip install -e ".[fsps,test]"``.
+
+Training new emulator networks
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Training needs the speculator package, which depends on TensorFlow 2.13.
+That version requires ``numpy`` <= 1.24.3, which in turn fixes the JAX stack.
+The ``speculator`` extra installs a tested combination on Python 3.10:
+TensorFlow 2.13.1, TensorFlow Probability 0.21.0, ``numpy`` 1.24.3, ``jax``
+0.4.30 and ``blackjax`` 1.2.5. Fits run the same in this environment, only
+with older libraries.
+
+The conda environment
+~~~~~~~~~~~~~~~~~~~~~
+
+``conda_install.sh`` creates a conda environment with either set of versions:
+
+.. code-block:: bash
+
+   bash conda_install.sh                           # newest versions, environment "spased"
+   bash conda_install.sh --gpu cuda12              # the same, with CUDA JAX (Linux)
+   bash conda_install.sh --speculator --gpu cuda12 # training set, "spased-speculator"
+   bash conda_install.sh --fsps                    # also python-fsps and the FSPS source
+
+With ``--speculator`` it installs the speculator package from
+``$SPECULATOR_DIR`` (by default ``~/software/speculator``). ``environment.yml``
+is the default environment for ``conda env create``.
 
 The emulator networks and data tables
 -------------------------------------
@@ -63,11 +88,10 @@ and ``$SPS_HOME``, through ``scripts/build_spectral_tables.py``
 Optional dependencies
 ---------------------
 
-* ``python-fsps`` is needed for the stellar age ranges and the FSPS
-  comparison of
+* ``python-fsps`` (the ``fsps`` extra, with ``$SPS_HOME`` pointing at the
+  FSPS source) is needed for the stellar age ranges and the FSPS comparison of
   :py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.component_sed`,
-  and for rebuilding the data tables.
-* ``tqdm`` gives a progress bar during sampling.
+  for the ``SSPStars`` tables and for rebuilding the data tables.
 * ``arviz`` is convenient for convergence statistics of the returned samples
   (see :doc:`results`).
 

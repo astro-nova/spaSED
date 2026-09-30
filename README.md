@@ -412,13 +412,17 @@ With a `SpectralModel`, emission lines appear in these spectra drawn into the mo
 
 ## Installation and Dependencies
 
-From the repository root: `pip install -e ".[jax]"`. This installs:
+From the repository root: `pip install -e .`. This installs everything a fit needs, at the newest versions available for your platform:
 
-- `numpy`, `scipy`, `astropy`, `matplotlib`, `scikit-image`
+- `numpy`, `scipy`, `astropy`, `matplotlib`, `tqdm`
 - `astro-sedpy` for the filter curves (imported as `sedpy`; the package called `sedpy` on PyPI is a different one)
-- `jax` >= 0.4.30 and `blackjax` >= 1.2. For a GPU, install JAX following its accelerator-specific instructions.
+- `jax` and `blackjax`. For a GPU, add the CUDA build of the same JAX version (`pip install "jax[cuda12]==<version>"`).
 
-The stock emulator networks live in `trained_models/prospector_alpha/` of the [speculator](https://github.com/justinalsing/speculator) repository, cloned separately (for example to `~/software/speculator`), and are read without TensorFlow; TensorFlow is only needed to train new networks (the `training` extra). The FSPS tables for `SSPStars` are built once into `$SPASED_DATA` (default `~/.spased`) on a machine with python-fsps and `$SPS_HOME` (`python scripts/build_spased_data.py ssp`, `nebular`, `bins --zred z`; `list` shows what is there); fits only read them. The spectral data tables ship with the package in `prospect/spectral/data/`; rebuilding them (for another IMF or isochrone set) needs python-fsps and `$SPS_HOME`, through `scripts/build_spectral_tables.py`. `component_sed` needs python-fsps for age ranges and the FSPS decomposition.
+Optional extras: `fsps` (python-fsps), `test` (pytest, `dust_extinction`), `legacy` (emcee, dynesty, h5py for Prospector's 1D fitting) and `speculator` (see below). `conda_install.sh` creates a conda environment with any of them: `bash conda_install.sh [--speculator] [--gpu cuda12|cuda13] [--fsps]`.
+
+Training new emulator networks needs the speculator package and TensorFlow 2.13, which requires `numpy` <= 1.24.3 and so fixes the JAX stack. The `speculator` extra (`bash conda_install.sh --speculator`) installs a tested set on Python 3.10: TensorFlow 2.13.1, TensorFlow Probability 0.21.0, `numpy` 1.24.3, `jax` 0.4.30, `blackjax` 1.2.5. Fitting works the same without it.
+
+The stock emulator networks live in `trained_models/prospector_alpha/` of the [speculator](https://github.com/justinalsing/speculator) repository, cloned separately (for example to `~/software/speculator`), and are read without TensorFlow or the speculator package. The FSPS tables for `SSPStars` are built once into `$SPASED_DATA` (default `~/.spased`) on a machine with python-fsps and `$SPS_HOME` (`python scripts/build_spased_data.py ssp`, `nebular`, `bins --zred z`; `list` shows what is there); fits only read them. The spectral data tables ship with the package in `prospect/spectral/data/`; rebuilding them (for another IMF or isochrone set) needs python-fsps and `$SPS_HOME`, through `scripts/build_spectral_tables.py`. `component_sed` needs python-fsps for age ranges and the FSPS decomposition.
 
 ## Testing
 
