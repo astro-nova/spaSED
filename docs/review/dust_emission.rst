@@ -1,7 +1,7 @@
 Infrared dust emission: DustEmission
 ====================================
 
-:py:class:`~prospect.spectral.DustEmission` re-emits ``L_absorbed`` from
+:py:class:`~spased.spectral.DustEmission` re-emits ``L_absorbed`` from
 :doc:`dust_attenuation` using Draine & Li (2007) templates. It mixes dust
 heated at a single radiation field ``duste_umin`` with a fraction
 ``duste_gamma`` heated by a power-law distribution extending to

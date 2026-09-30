@@ -65,7 +65,7 @@ uses give it for every sample and pixel at once:
 
 .. code-block:: python
 
-   from prospect.spectral import zred_to_agebins, continuity_ln_sfrs
+   from spased.spectral import zred_to_agebins, continuity_ln_sfrs
 
    agebins = zred_to_agebins(zred, 7)                        # (7, 2), log10(yr); bin 0 is 0-30 Myr
    ln_sfr = continuity_ln_sfrs(logmass.reshape(-1), sfr_ratios.reshape(-1, 6), agebins)
@@ -87,12 +87,12 @@ The first bin's lower edge is stored as 0 in log10(yr), that is 1 yr, which
 makes no practical difference to ``dt``.
 
 For other averaging times and for mass-weighted ages,
-``prospect.plotting.sfh`` has vectorised helpers that work on the flattened
+``spased.plotting.sfh`` has vectorised helpers that work on the flattened
 samples (the SFR period is in Gyr and the ages are returned in Gyr):
 
 .. code-block:: python
 
-   from prospect.plotting.sfh import nonpar_recent_sfr, nonpar_mwa
+   from spased.plotting.sfh import nonpar_recent_sfr, nonpar_mwa
 
    lm, rat = logmass.reshape(-1), sfr_ratios.reshape(-1, 6)
    sfr_1gyr = nonpar_recent_sfr(lm, rat, agebins, sfr_period=1.0).reshape(-1, ny, nx)
@@ -104,7 +104,7 @@ memory, or you can thin the samples first.
 Model images and residuals
 --------------------------
 
-:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.predict` returns the
+:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.predict` returns the
 model image of every band for a parameter vector, on each image's own pixel
 grid, after the PSF convolution and pixel integration:
 
@@ -123,7 +123,7 @@ across the image to a background or alignment problem; and a residual that is
 the same shape as the galaxy in one band only, to a zeropoint or filter
 issue.
 
-:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.predict_model_grid`
+:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.predict_model_grid`
 returns the images on the fine model grid, before the PSF and pixel
 integration. These are the model's view of what is physically there in each
 band, at the resolution of the model grid:

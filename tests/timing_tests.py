@@ -5,12 +5,12 @@ import time
 import numpy as np
 from sedpy import observate
 
-from prospect import prospect_args
-from prospect.utils.obsutils import fix_obs
-from prospect.models.templates import TemplateLibrary
-from prospect.models.sedmodel import SpecModel
+from spased import prospect_args
+from spased.utils.obsutils import fix_obs
+from spased.models.templates import TemplateLibrary
+from spased.models.sedmodel import SpecModel
 
-from prospect.sources import CSPSpecBasis, FastStepBasis
+from spased.sources import CSPSpecBasis, FastStepBasis
 
 
 def build_model(nebular=True):
@@ -35,7 +35,7 @@ def build_obs(spec=False):
     obs = fix_obs(obs)
 
     try:
-        from prospect.observation import from_oldstyle
+        from spased.observation import from_oldstyle
         obs = from_oldstyle(obs)
     except(ImportError):
         pass

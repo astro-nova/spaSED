@@ -10,8 +10,8 @@ import pytest
 
 fsps = pytest.importorskip("fsps")
 
-from prospect.spectral import data
-from prospect.spectral.builders import fsps as bf
+from spased.spectral import data
+from spased.spectral.builders import fsps as bf
 
 AGEBINS = np.array([[0.0, 7.4772], [7.4772, 8.5], [8.5, 9.5], [9.5, 10.0]])
 
@@ -48,9 +48,9 @@ def test_bin_basis_reproduces_fsps(basis, off_node):
 
 
 def test_ssp_stars_matches_fsps(basis):
-    from prospect.spectral.base import SpectralModel
-    from prospect.spectral.ssp import SSPStars
-    from prospect.models.transforms import logsfr_ratios_to_masses
+    from spased.spectral.base import SpectralModel
+    from spased.spectral.ssp import SSPStars
+    from spased.models.transforms import logsfr_ratios_to_masses
     sm = SpectralModel([SSPStars(basis, basis="bins")])
     r = np.array([0.4, -0.3, 0.2])
     out = sm.evaluate(dict(logmass=0.0, logzsol=-0.37, logsfr_ratios=r, zred=1.0), n_pix=1)
@@ -66,10 +66,10 @@ def test_ssp_stars_matches_fsps(basis):
 
 def test_binned_sfh_on_ssp_grid_vs_fsps(basis):
     """BinnedSFH on the SSP grid vs FSPS sfh=3: measures the quadrature difference."""
-    from prospect.spectral.base import SpectralModel
-    from prospect.spectral.ssp import SSPStars
-    from prospect.spectral.sfh import BinnedSFH
-    from prospect.models.transforms import logsfr_ratios_to_masses
+    from spased.spectral.base import SpectralModel
+    from spased.spectral.ssp import SSPStars
+    from spased.spectral.sfh import BinnedSFH
+    from spased.models.transforms import logsfr_ratios_to_masses
     bf.build_fsps_ssp_grid("parity_ssp")
     sm = SpectralModel([SSPStars("parity_ssp", basis="ssp",
                                  sfh=BinnedSFH(agebins=AGEBINS, nbins=len(AGEBINS)))])

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Compare the image-degradation pipeline used to GENERATE the low-res mock
 data (``nbs/03 TNG Data.ipynb``) against the JAX forward-model degradation
-applied during fitting (``prospect/models/jax_scene_model.py``).
+applied during fitting (``spased/models/jax_scene_model.py``).
 
 If these two pipelines disagree, the forward model is fitting data that was
 produced by a *different* operator than the one it applies, which biases the
@@ -44,8 +44,8 @@ genuinely differ and the point of this file is to measure by how much.
 """
 
 import numpy as np
-from prospect.models.jax_scene_model import (
-    _overlap_matrix_1d, _rebin as _production_rebin,
+from spased.models.jax_scene_model import (
+  _overlap_matrix_1d, _rebin as _production_rebin,
 )
 
 from scipy.ndimage import convolve as ndi_convolve
@@ -669,7 +669,7 @@ def run_all(img=None, n=240, factor=None, psf=None, plot=False, **kwargs):
     print("data-generation (notebook) vs forward model (jax_scene_model)")
     print("=" * 70)
     if not HAVE_JAX:
-        print(f"\n!! JAX / prospect import failed: {_JAX_ERR}")
+        print(f"\n!! JAX / spased import failed: {_JAX_ERR}")
         print("!! jax forward-model paths skipped.")
     if not HAVE_REPROJECT:
         print(f"!! reproject unavailable ({_REPROJECT_ERR}); "

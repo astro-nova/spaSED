@@ -1,7 +1,7 @@
 Parameter reference
 ===================
 
-These are all the parameters the components in ``prospect.spectral`` can
+These are all the parameters the components in ``spased.spectral`` can
 take, grouped by component. A parameter is only fitted if you give it a prior;
 everything else stays at its default. ``print(sm.describe())`` lists the
 parameters of the model you actually built, with the defaults it will use.
@@ -51,7 +51,7 @@ Stars (``SpeculatorContinuum``)
      - required
      - none (a pure scale factor)
      - free, spatial; start from
-       :py:func:`~prospect.models.initialization.initialize_logmass_from_image`
+       :py:func:`~spased.models.initialization.initialize_logmass_from_image`
    * - ``logzsol``
      - log10 Z\ :sub:`*`/Z☉
      - required

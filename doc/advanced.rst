@@ -4,7 +4,7 @@ Advanced Usage
 Spectral line marginalization
 ------------------------------
 Accurately predicting nebular line fluxes can be challenging. The
-:py:class:`prospect.models.sedmodel.SpecModel` class can be used to determine
+:py:class:`spased.models.sedmodel.SpecModel` class can be used to determine
 the maximum-likelihood line amplitudes for each predicition, and to compute a
 likelihood penalty for marginalizing over all possible line amplitudes. It is
 even possible to incorporate priors based on the FSPS nebular line model.  Note

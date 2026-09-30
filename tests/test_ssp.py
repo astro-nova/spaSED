@@ -3,14 +3,14 @@
 import numpy as np
 import pytest
 
-from prospect.spectral import data
-from prospect.spectral.base import SpectralModel
-from prospect.spectral.ssp import SSPStars, zinterp_weights, mdf_weights
-from prospect.spectral.sfh import (ContinuityBins, DirichletBins, ConstantSFH,
-                                   DelayedTauSFH, ExponentialSFH, BurstSFH,
-                                   DoublePowerLawSFH, LogNormalSFH, BinnedSFH,
-                                   age_grid_weights, zred_to_agebins, window_sfrs)
-from prospect.models.transforms import logsfr_ratios_to_masses, zfrac_to_masses
+from spased.spectral import data
+from spased.spectral.base import SpectralModel
+from spased.spectral.ssp import SSPStars, zinterp_weights, mdf_weights
+from spased.spectral.sfh import (ContinuityBins, DirichletBins, ConstantSFH,
+                                 DelayedTauSFH, ExponentialSFH, BurstSFH,
+                                 DoublePowerLawSFH, LogNormalSFH, BinnedSFH,
+                                 age_grid_weights, zred_to_agebins, window_sfrs)
+from spased.models.transforms import logsfr_ratios_to_masses, zfrac_to_masses
 
 NODES = np.array([-1.0, -0.5, 0.0])
 AGEBINS = np.array([[0.0, 7.4772], [7.4772, 8.5], [8.5, 9.9]])

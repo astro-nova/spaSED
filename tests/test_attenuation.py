@@ -1,4 +1,4 @@
-"""Tests for the generalised attenuation module (prospect.spectral.attenuation).
+"""Tests for the generalised attenuation module (spased.spectral.attenuation).
 
 numpy-only where possible; JAX/dust_extinction-dependent tests are skipped
 when those packages are missing (``pytest.importorskip``), per project
@@ -8,11 +8,11 @@ convention -- nothing here is executed locally, only on the server.
 import numpy as np
 import pytest
 
-from prospect.spectral import (SpectralModel, Emitter, Derived, Parameter,
-                               ChannelInfo, DustAttenuation, Screen,
-                               curve_tau, cf00_dust_derived, bagpipes_dust_derived,
-                               LN10)
-from prospect.spectral.base import Output
+from spased.spectral import (SpectralModel, Emitter, Derived, Parameter,
+                             ChannelInfo, DustAttenuation, Screen,
+                             curve_tau, cf00_dust_derived, bagpipes_dust_derived,
+                             LN10)
+from spased.spectral.base import Output
 
 try:
     import jax
@@ -123,7 +123,7 @@ def test_legacy_family_curves_approximately_normalised_at_5500():
 # ----------------------------------------------------------------------------
 
 def test_legacy_curves_match_fake_fsps():
-    from prospect.sources.fake_fsps import attenuate
+    from spased.sources.fake_fsps import attenuate
     w = np.logspace(3, 5, 300)
     for dt, name in [(0, "power_law"), (2, "calzetti"), (4, "kc13"), (6, "reddy")]:
         ref = -np.log(attenuate(None, w, dust_type=dt, dust_index=-0.4, dust2=0.7))
@@ -263,7 +263,7 @@ def test_split_absorbed_parts_sum_to_total_and_total_matches_old():
 def test_split_birth_diffuse_formula_for_young_channel():
     """Exact formula check: birth = L(1-T_b), diffuse = L*T_b*(1-T_d) for a
     channel with only (diffuse, birth) screens (task 3.1's physical order)."""
-    from prospect.spectral.dust_emission import _nu_weights
+    from spased.spectral.dust_emission import _nu_weights
     p = dict(logmass=9.0, line_amp=1.0, dust2=0.6, dust_index=-0.2, dust_ratio=0.8, dust4=0.3)
     sm = SpectralModel([FakeSED(), DustAttenuation("kc13", energy_balance=["stellar_young"]),
                         _probe("L_absorbed_birth", "L_absorbed_diffuse", "L_absorbed_agn")])

@@ -108,7 +108,7 @@ Glossary
 
    MAP
       The maximum a posteriori point, found by
-      :py:func:`~prospect.fitting.jax_sampling.run_jax_optimize`.
+      :py:func:`~spased.fitting.jax_sampling.run_jax_optimize`.
 
    mass matrix
       The matrix defining the kinetic energy in HMC; a good one approximates
@@ -116,7 +116,7 @@ Glossary
       The code usually speaks of its inverse (IMM).
 
    model grid
-      The fine pixel grid (:py:class:`~prospect.models.pixel_grid.PixelGrid`)
+      The fine pixel grid (:py:class:`~spased.models.pixel_grid.PixelGrid`)
       on which the scene is modelled, finer than every image.
 
    photon-counting convention
@@ -126,7 +126,7 @@ Glossary
 
    preset
       A named model configuration, such as
-      :py:func:`~prospect.spectral.presets.prospector_alpha`, returning the
+      :py:func:`~spased.spectral.presets.prospector_alpha`, returning the
       spectral model and the scene configuration together.
 
    Prospector-α
@@ -148,7 +148,7 @@ Glossary
    spatial prior
       A log-density over whole parameter maps that links pixels, such as the
       :term:`GMRF` or the radial AGN prior; a subclass of
-      :py:class:`~prospect.priors.SpatialPrior`. See
+      :py:class:`~spased.priors.SpatialPrior`. See
       :doc:`tutorial/spatial_priors`.
 
    speculator
@@ -157,7 +157,7 @@ Glossary
 
    SSP table
       A table of every FSPS single stellar population (one age, one
-      metallicity, no dust) used by :py:class:`~prospect.spectral.SSPStars`
+      metallicity, no dust) used by :py:class:`~spased.spectral.SSPStars`
       with ``basis="ssp"``; any star formation history is a weighted sum of
       its columns. It depends only on the FSPS set-up (isochrones, spectral
       library, IMF).

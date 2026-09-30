@@ -3,9 +3,9 @@ import numpy as np
 
 import pytest
 
-from prospect.sources import CSPSpecBasis
-from prospect.models import SpecModel, templates, priors
-from prospect.observation import Spectrum, Photometry
+from spased.sources import CSPSpecBasis
+from spased.models import SpecModel, templates, priors
+from spased.observation import Spectrum, Photometry
 
 
 @pytest.fixture

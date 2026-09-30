@@ -1,8 +1,8 @@
-prospect.utils
+spased.utils
 ==============
 
-prospect.utils.smoothing
+spased.utils.smoothing
 ------------------------
 
-.. automodule:: prospect.utils.smoothing
+.. automodule:: spased.utils.smoothing
    :members: smoothspec

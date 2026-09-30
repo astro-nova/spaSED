@@ -1,26 +1,26 @@
-prospect.plotting
+spased.plotting
 =================
 
-.. automodule:: prospect.plotting.figuremaker
+.. automodule:: spased.plotting.figuremaker
    :members: FigureMaker
 
 
-prospect.plotting.utils
+spased.plotting.utils
 -----------------------
 
-.. automodule:: prospect.plotting.utils
+.. automodule:: spased.plotting.utils
    :members: sample_prior, sample_posterior
 
-prospect.plotting.sfh
+spased.plotting.sfh
 ---------------------
 
-.. automodule:: prospect.plotting.sfh
+.. automodule:: spased.plotting.sfh
    :members: sfh_quantiles, parametric_sfr, nonpar_recent_sfr, parametric_mwa, nonpar_mwa
 
-prospect.plotting.corner
+spased.plotting.corner
 ------------------------
 
-.. automodule:: prospect.plotting.corner
+.. automodule:: spased.plotting.corner
    :members: quantile, marginal, corner
 
 
@@ -39,7 +39,7 @@ that dictionary's model instead of the posterior median.
 
 For example, using a circular aperture with a 1 arcsec radius::
 
-    from prospect.plotting.sed import plot_scene_sed, plot_scene_components
+    from spased.plotting.sed import plot_scene_sed, plot_scene_components
 
     draws = [model.aperture_sed(theta, observations, sps,
                                 pixel=(iy, ix), radius=1.0,
@@ -134,5 +134,5 @@ redshift are included in newly generated dictionaries; older dictionaries
 can supply them with the ``filters`` and ``zred`` plotting arguments.
 The bandpass axis is accessible as ``ax.scene_bandpass_ax``.
 
-.. automodule:: prospect.plotting.sed
+.. automodule:: spased.plotting.sed
    :members: plot_scene_sed, plot_scene_components

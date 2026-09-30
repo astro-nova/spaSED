@@ -7,10 +7,10 @@ import pytest
 
 from sedpy import observate
 
-from prospect.observation import from_oldstyle
-from prospect.models.templates import TemplateLibrary
-from prospect.models.sedmodel import SpecModel
-from prospect.sources import CSPSpecBasis
+from spased.observation import from_oldstyle
+from spased.models.templates import TemplateLibrary
+from spased.models.sedmodel import SpecModel
+from spased.sources import CSPSpecBasis
 
 try:
     # NumPy 2.0+

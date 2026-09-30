@@ -5,7 +5,7 @@ The optimiser starts from the ``init`` values of the parameters. For most
 parameters a single value is a good enough start, but the stellar mass varies
 by orders of magnitude across a galaxy, and a flat starting map leaves the
 optimiser a long, poorly conditioned path to travel.
-:py:func:`~prospect.models.initialization.initialize_logmass_from_image` builds
+:py:func:`~spased.models.initialization.initialize_logmass_from_image` builds
 a spatially varying starting ``logmass`` map from a single image and a
 mass-to-light ratio. This page describes the recipe and its limitations.
 
@@ -20,7 +20,7 @@ The recipe
                                                                                      │
                normalised Sérsic profile on the model grid  ×  total mass  ──►  mass per pixel
 
-**Morphology.** :py:func:`~prospect.models.initialization.fit_sersic_2d` fits a
+**Morphology.** :py:func:`~spased.models.initialization.fit_sersic_2d` fits a
 two-dimensional Sérsic profile,
 
 .. math::

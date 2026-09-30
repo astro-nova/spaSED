@@ -46,7 +46,7 @@ built. The supplied command line arguments are then parsed and placed in a
 building methods (described below), which return the required
 :py:class:`Observation` objects and necessary model objects. The data and model
 objects are passed to a function that runs the prospector fit
-(:py:func:`prospect.fitting.fit_model`). Finally, the fit results are written to
+(:py:func:`spased.fitting.fit_model`). Finally, the fit results are written to
 an output file.
 
 
@@ -77,7 +77,7 @@ screen. This parameter set can be inspected in any of the following ways
 
 .. code-block:: python
 
-		from prospect.models.templates import TemplateLibrary, describe
+		from spased.models.templates import TemplateLibrary, describe
 		# Show basic description of all pre-defined parameter sets
 		TemplateLibrary.show_contents()
 		# method 1: print the whole dictionary of dictionaries
@@ -110,7 +110,7 @@ object.
 
 .. code-block:: python
 
-		from prospect.models import SpecModel
+		from spased.models import SpecModel
 		model_params = TemplateLibrary["parametric_sfh"]
 		# Turn on nebular emission and add associated parameters
 		model_params.update(TemplateLibrary["nebular"])
@@ -225,11 +225,11 @@ output versions of this information in the less portable pickle format. We will
 read the HDF5 with python and make some plots using utilities in |Codename|
 
 To read the data back in from the output files that we've generated, use
-methods in ``prospect.io.read_results``.
+methods in ``spased.io.read_results``.
 
 .. code-block:: python
 
-		import prospect.io.read_results as reader
+		import spased.io.read_results as reader
 		res, obs, model = reader.results_from("demo_obj_<fitter>_<timestamp>_mcmc.h5")
 
 The ``res`` object is a dictionary containing various useful results. You can
@@ -276,7 +276,7 @@ that can be done as follows
             flatchain = res["chain"]
 
         # 16th, 50th, and 84th percentiles of the posterior
-        from prospect.plotting.corner import quantile
+        from spased.plotting.corner import quantile
         weights = res.get("weights", None)
         post_pcts = quantile(flatchain.T, q=[0.16, 0.50, 0.84], weights=weights)
 
@@ -335,7 +335,7 @@ chain.
             theta = res['chain'][iteration, :]
 
         # Or get a fair sample from the posterior
-        from prospect.plotting.utils import sample_posterior
+        from spased.plotting.utils import sample_posterior
         theta = sample_posterior(res["chain"], weights=res.get("weights", None), nsample=1)[0,:]
 
         # Get the modeled spectra and photometry.

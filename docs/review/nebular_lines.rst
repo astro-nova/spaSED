@@ -1,7 +1,7 @@
 Nebular emission lines: NebularLines
 ====================================
 
-:py:class:`~prospect.spectral.NebularLines` models H II-region emission with
+:py:class:`~spased.spectral.NebularLines` models H II-region emission with
 FSPS/Cloudy tables (Byler et al. 2017), using the shipped MIST/Chabrier stellar
 population. It scales tabulated line luminosities by the mean star formation
 rate in two windows: 0–10 Myr and 10–20 Myr. Only the first receives
@@ -53,7 +53,7 @@ Constructor settings
    ``None`` loads ``nebular_lines_fsps_mist.npz``; a path or ``NebularTable``
    supplies an alternative. It must retain the two canonical age windows.
    With ``SSPStars``, use the table built for the same FSPS set-up,
-   ``resolve_nebular()["lines"]`` from ``prospect.spectral.builders.fsps``
+   ``resolve_nebular()["lines"]`` from ``spased.spectral.builders.fsps``
    (:doc:`/tutorial/spectral_models`).
 ``lines``, ``exclude``
    Keep a list of exact FSPS line names, then remove names in ``exclude``.

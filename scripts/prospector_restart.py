@@ -4,11 +4,11 @@ import time, sys, os
 import numpy as np
 np.errstate(invalid='ignore')
 
-from prospect.models import model_setup
-from prospect.io import write_results
-from prospect.io import read_results as pr
-from prospect import fitting
-from prospect.likelihood import lnlike_spec, lnlike_phot, write_log, chi_spec, chi_phot
+from spased.models import model_setup
+from spased.io import write_results
+from spased.io import read_results as pr
+from spased import fitting
+from spased.likelihood import lnlike_spec, lnlike_phot, write_log, chi_spec, chi_phot
 
 
 # --------------
@@ -31,7 +31,7 @@ run_params = result["run_params"]
 run_params.update(clargs)
 
 # Noise model (this should be doable via read_results)
-from prospect.models.model_setup import import_module_from_string
+from spased.models.model_setup import import_module_from_string
 param_file = (result['run_params'].get('param_file', ''),
               result.get("paramfile_text", ''))
 path, filename = os.path.split(param_file[0])

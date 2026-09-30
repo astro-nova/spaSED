@@ -4,10 +4,10 @@ The scene model
 The model grid, the scene model, and the helpers that prepare starting values
 and geometry.
 
-``prospect.models.pixel_grid``
+``spased.models.pixel_grid``
 ------------------------------
 
-.. py:module:: prospect.models.pixel_grid
+.. py:module:: spased.models.pixel_grid
 
 .. py:class:: PixelGrid(n_x, n_y, pixel_scale, center=(0.0, 0.0))
 
@@ -45,17 +45,17 @@ and geometry.
       The shape of the smallest centred grid at ``obs_pixel_scale`` that
       covers the model footprint.
 
-``prospect.models.jax_scene_model``
+``spased.models.jax_scene_model``
 -----------------------------------
 
-.. py:module:: prospect.models.jax_scene_model
+.. py:module:: spased.models.jax_scene_model
 
 .. py:class:: JaxSceneModel(shared_config, spatial_config, pixel_grid, verbose=True, **kwargs)
 
    The differentiable scene model: parameter handling, the forward model,
    the log-posterior used by the optimiser and the sampler, and the
    extraction of spectra. Inherits
-   :py:class:`~prospect.models.parameters.ProspectorParams`.
+   :py:class:`~spased.models.parameters.ProspectorParams`.
 
    :param dict shared_config: Specifications of the shared parameters, in
       Prospector's format (``N``, ``isfree``, ``init``, ``prior``).
@@ -66,7 +66,7 @@ and geometry.
    :raises TypeError: if any parameter uses ``depends_on``.
 
    Usually built from a spectral model with
-   :py:meth:`~prospect.spectral.SpectralModel.scene_configs`. Inherited
+   :py:meth:`~spased.spectral.SpectralModel.scene_configs`. Inherited
    attributes include ``theta``, ``theta_index``, ``ndim``, ``params``,
    ``config_dict``, ``free_params``, ``fixed_params``, ``set_parameters(theta)``
    and ``theta_labels()``.
@@ -101,7 +101,7 @@ and geometry.
       Build the log-posterior as a pure JAX function of the sampler's
       coordinates.
 
-      :param spatial_priors: A :py:class:`~prospect.priors.SpatialPriorSet`.
+      :param spatial_priors: A :py:class:`~spased.priors.SpatialPriorSet`.
       :param dict whiten_gmrf: ``{name: lam}``; sample these spatial
          parameters in DCT-whitened coordinates. ``lam`` must match the GMRF
          prior (the same dimensionless value).
@@ -159,14 +159,14 @@ and geometry.
    .. py:method:: component_sed(theta, components, pixel, radius=None, sps=None, oversample=16, nebular=True, max_pixels=100, observations=None, apply_psf=None, age_ranges=None, age_model=None)
 
       The spectrum of a pixel or aperture split into physical components.
-      With a :py:class:`~prospect.spectral.SpectralModel`, these are its
+      With a :py:class:`~spased.spectral.SpectralModel`, these are its
       emitters, each after dust attenuation and IGM absorption, and they add
       up to the total. With a
-      :py:class:`~prospect.sources.fsps_components.ProspectorAlphaComponents`,
+      :py:class:`~spased.sources.fsps_components.ProspectorAlphaComponents`,
       the whole split is recomputed with FSPS (needs python-fsps).
 
       :param components: The fitted
-         :py:class:`~prospect.spectral.SpectralModel`, or a
+         :py:class:`~spased.spectral.SpectralModel`, or a
          ``ProspectorAlphaComponents``.
       :param radius: Aperture radius in arcsec, or None for a single pixel.
       :param sps: FSPS decomposition only: the emulator total over the same
@@ -207,10 +207,10 @@ and geometry.
    :returns: ``(image_out, psf_out, new_pixel_scale)`` as numpy arrays and a
       float. The output footprint covers the input, padded to whole pixels.
 
-``prospect.models.initialization``
+``spased.models.initialization``
 ----------------------------------
 
-.. py:module:: prospect.models.initialization
+.. py:module:: spased.models.initialization
 
 .. py:function:: initialize_logmass_from_image(observation, pixel_grid, band, zred, ml_ratio=None, logmass_floor=5.0)
 
@@ -218,8 +218,8 @@ and geometry.
    image's total flux and a mass-to-light ratio for the total mass. The image
    must be in maggies. Prints its intermediate results.
 
-   :param observation: An :py:class:`~prospect.observation.image_observation.ImageObservation`.
-   :param pixel_grid: The :py:class:`~prospect.models.pixel_grid.PixelGrid`.
+   :param observation: An :py:class:`~spased.observation.image_observation.ImageObservation`.
+   :param pixel_grid: The :py:class:`~spased.models.pixel_grid.PixelGrid`.
    :param str band: Rest-frame band traced by the image, a key of
       :py:data:`DEFAULT_ML_RATIOS`; ignored if ``ml_ratio`` is given.
    :param float zred: Redshift, for the distance modulus.
@@ -246,10 +246,10 @@ and geometry.
    Mass-to-light ratios (Chabrier IMF, Bell et al. 2003) for the rest-frame
    bands ``u, g, r, i, z, J, H, K``: 2.0, 1.8, 1.5, 1.2, 1.0, 0.8, 0.6, 0.5.
 
-``prospect.models.image_geometry``
+``spased.models.image_geometry``
 ----------------------------------
 
-.. py:module:: prospect.models.image_geometry
+.. py:module:: spased.models.image_geometry
 
 Host-side (numpy) geometry for aligned grids of integrated fluxes.
 

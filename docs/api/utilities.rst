@@ -4,10 +4,10 @@ Utilities and inherited classes
 The precision switch, the legacy emulator basis, and the classes the scene
 model inherits from Prospector.
 
-``prospect.utils.jax_dtype``
+``spased.utils.jax_dtype``
 ----------------------------
 
-.. py:module:: prospect.utils.jax_dtype
+.. py:module:: spased.utils.jax_dtype
 
 .. py:function:: float_dtype()
 
@@ -22,10 +22,10 @@ model inherits from Prospector.
    defers to the global setting). The mass-matrix estimators use it to
    compute in float32.
 
-``prospect.sources.jax_speculator_basis``
+``spased.sources.jax_speculator_basis``
 -----------------------------------------
 
-.. py:module:: prospect.sources.jax_speculator_basis
+.. py:module:: spased.sources.jax_speculator_basis
 
 .. py:class:: JaxSpeculatorBasis(model_dir=None, param_map=None, n_params=14, **kwargs)
 
@@ -36,7 +36,7 @@ model inherits from Prospector.
    filters at a fixed redshift). Its parameter map follows the verified
    conventions (metallicities in log10); note that it names the birth-cloud
    ratio ``dust1_fraction``, where the modular model uses ``dust_ratio``. New
-   fits should use :py:class:`~prospect.spectral.SpeculatorContinuum`.
+   fits should use :py:class:`~spased.spectral.SpeculatorContinuum`.
 
    .. py:method:: build_theta_batch(params)
 
@@ -54,18 +54,18 @@ model inherits from Prospector.
 Inherited from Prospector
 -------------------------
 
-.. py:module:: prospect.models.parameters
+.. py:module:: spased.models.parameters
 
 .. py:class:: ProspectorParams(configuration, verbose=True, param_order=None, **kwargs)
 
    Prospector's parameter handling, the base class of
-   :py:class:`~prospect.models.jax_scene_model.JaxSceneModel`. It keeps the
+   :py:class:`~spased.models.jax_scene_model.JaxSceneModel`. It keeps the
    configuration (``config_dict``), the free-parameter vector (``theta``) and
    its index (``theta_index``, ``ndim``), the dictionary of all parameter
    values (``params``), and methods such as ``set_parameters(theta)``,
    ``theta_labels()`` and ``theta_bounds()``.
 
-.. py:module:: prospect.likelihood.noise_model
+.. py:module:: spased.likelihood.noise_model
 
 .. py:class:: NoiseModel(frac_out_name="f_outlier", nsigma_out_name="nsigma_outlier")
 

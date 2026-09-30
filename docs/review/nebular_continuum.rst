@@ -1,7 +1,7 @@
 Nebular continuum: NebularContinuum
 ===================================
 
-:py:class:`~prospect.spectral.NebularContinuum` supplies free–free, free–bound
+:py:class:`~spased.spectral.NebularContinuum` supplies free–free, free–bound
 and two-photon emission from the same FSPS/Cloudy calculation as
 :doc:`nebular_lines`. It requires ``sfr_young`` and stellar ``logzsol`` and
 emits separate 0–10 and 10–20 Myr continua. Their default channels receive

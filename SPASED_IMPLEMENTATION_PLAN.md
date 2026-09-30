@@ -57,7 +57,7 @@ Status: **plan only, nothing implemented.** Written 2026-09-29. Background and l
 ## Ground rules (apply to every phase)
 
 - **Components, not special cases.** Every addition is an `Emitter`, `Stage` or `Derived` in
-  `prospect/spectral/`, written against `xp`, so it runs in numpy (tests, analysis) and inside the
+  `spased/spectral/`, written against `xp`, so it runs in numpy (tests, analysis) and inside the
   jitted scene model. Scene-level (neighbour-aware) physics is the one exception; it gets its own
   hook (Phase 5).
 - **float32 only.** No x64 fallbacks. Every new matmul goes through `matmul(..., xp)`

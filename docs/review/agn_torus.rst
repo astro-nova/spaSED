@@ -1,10 +1,10 @@
 AGN torus: AGNTorus
 ===================
 
-:py:class:`~prospect.spectral.AGNTorus` interpolates the Nenkova et al. (2008)
+:py:class:`~spased.spectral.AGNTorus` interpolates the Nenkova et al. (2008)
 clumpy-torus templates used by FSPS. The supplied family varies only the
 optical depth ``agn_tau``; it does not expose inclination or cloud geometry.
-:py:class:`~prospect.spectral.AGNTorusTable` (below) reads other template
+:py:class:`~spased.spectral.AGNTorusTable` (below) reads other template
 grids, such as SKIRTOR, whose axes can include them. See :doc:`emission` for
 the interpolation convention.
 

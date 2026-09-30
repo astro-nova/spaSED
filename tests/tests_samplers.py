@@ -6,14 +6,14 @@ import numpy as np
 
 #import pytest
 
-from prospect.utils.prospect_args import get_parser
-from prospect.sources import CSPSpecBasis
-from prospect.models import SpecModel, templates
-from prospect.observation import Photometry
-from prospect.fitting import fit_model
-from prospect.fitting.fitting import run_nested
-from prospect.io.write_results import write_hdf5
-from prospect.io.read_results import results_from
+from spased.utils.prospect_args import get_parser
+from spased.sources import CSPSpecBasis
+from spased.models import SpecModel, templates
+from spased.observation import Photometry
+from spased.fitting import fit_model
+from spased.fitting.fitting import run_nested
+from spased.io.write_results import write_hdf5
+from spased.io.read_results import results_from
 
 #@pytest.fixture
 def get_sps(**kwargs):
@@ -116,7 +116,7 @@ if __name__ == "__main__":
     # compare posteriors
     colors = ["royalblue", "darkorange", "firebrick"]
     import matplotlib.pyplot as pl
-    from prospect.plotting import corner
+    from spased.plotting import corner
     ndim = model.ndim
     cfig, axes = pl.subplots(ndim, ndim, figsize=(10,9))
     for sampler, color in zip(samplers, colors):

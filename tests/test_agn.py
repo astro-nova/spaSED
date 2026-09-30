@@ -3,11 +3,11 @@ import numpy as np
 
 import pytest
 
-from prospect.sources import AGNSSPBasis
-from prospect.models import SpecModel, templates, priors, sedmodel
-from prospect.observation import Spectrum, Photometry
-from prospect.models.templates import TemplateLibrary
-from prospect.priors import beta as priors_beta
+from spased.sources import AGNSSPBasis
+from spased.models import SpecModel, templates, priors, sedmodel
+from spased.observation import Spectrum, Photometry
+from spased.models.templates import TemplateLibrary
+from spased.priors import beta as priors_beta
 
 @pytest.fixture
 def build_sps(zcontinuous=1, compute_vega_mags=False, **extras):

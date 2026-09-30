@@ -6,12 +6,12 @@ import numpy as np
 
 import pytest
 
-from prospect.sources import CSPSpecBasis
-from prospect.models import SpecModel, templates
-from prospect.observation import Spectrum, Photometry
-from prospect.likelihood import NoiseModel
-from prospect.likelihood.likelihood import compute_lnlike
-from prospect.fitting import lnprobfn
+from spased.sources import CSPSpecBasis
+from spased.models import SpecModel, templates
+from spased.observation import Spectrum, Photometry
+from spased.likelihood import NoiseModel
+from spased.likelihood.likelihood import compute_lnlike
+from spased.fitting import lnprobfn
 
 
 @pytest.fixture

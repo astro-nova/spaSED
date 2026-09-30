@@ -26,7 +26,7 @@ A few settings make most of the difference:
   sample is the number of leapfrog steps, up to :math:`2^{d}-1`; with the block
   mass matrix, a depth of 8 (at most 255 steps) is usually enough.
 * **The fast mass-matrix estimator**,
-  :py:func:`~prospect.fitting.jax_sampling.estimate_gn_block_diag_imm_fast`,
+  :py:func:`~spased.fitting.jax_sampling.estimate_gn_block_diag_imm_fast`,
   which needs one backward pass per filter rather than one forward pass per
   parameter.
 
@@ -80,7 +80,7 @@ Fitting in GPU memory
   fit is in float64 (``estimation_dtype="float32"``). For the fast estimator,
   lower ``w_chunk`` if the one-time spatial-response step runs out of memory.
   For the reference estimator
-  :py:func:`~prospect.fitting.jax_sampling.estimate_gn_block_diag_imm`,
+  :py:func:`~spased.fitting.jax_sampling.estimate_gn_block_diag_imm`,
   ``low_memory=True`` with a moderate ``batch_size`` fills the GPU without
   running out.
 * **Samples** are moved to the CPU before being transformed back to physical
@@ -101,13 +101,13 @@ size, many leapfrog steps per sample, and a high tree-depth saturation. The
 usual remedies, roughly in order:
 
 1. **Make sure the MAP is converged.** Raise ``n_recenter`` and ``maxiter`` in
-   :py:func:`~prospect.fitting.jax_sampling.run_jax_optimize`, and check that
+   :py:func:`~spased.fitting.jax_sampling.run_jax_optimize`, and check that
    the last stages gain little. A mass matrix estimated away from the mode is
    poor, and ``assess_inverse_mass_matrix`` reports a negative smallest
    eigenvalue in that case.
 2. **Use the block mass matrix** (``mass_chol``) if you are not already.
 3. **Check the geometry** with
-   :py:func:`~prospect.fitting.jax_sampling.assess_inverse_mass_matrix`, which
+   :py:func:`~spased.fitting.jax_sampling.assess_inverse_mass_matrix`, which
    says whether the remaining ill-conditioning is within pixels (a better
    block would help) or across pixels (whitening would help).
 4. **Whiten the GMRF** for strongly smoothed parameters (``whiten_gmrf``), with

@@ -5,7 +5,7 @@ A fit is easier to judge, and to explain, by looking at the spectrum of a
 region next to its photometry. The scene model extracts spectra and
 photometry for a single model pixel or for a circular aperture, from any
 parameter vector (the MAP or a posterior sample), and the plotting helpers in
-``prospect.plotting.sed`` draw them with their posterior uncertainty. This page
+``spased.plotting.sed`` draw them with their posterior uncertainty. This page
 describes the three extraction methods and the two plotting functions.
 
 The luminosity-to-flux and PSF/pixel-integration conventions are derived in
@@ -19,7 +19,7 @@ model's parameters to the vector you pass.
 The spectrum of one model pixel
 -------------------------------
 
-:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.pixel_sed` gives the
+:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.pixel_sed` gives the
 spectrum of one model pixel and its synthetic photometry, before the PSF:
 
 .. code-block:: python
@@ -34,7 +34,7 @@ compared directly with the observed pixel values, because every observed
 pixel also contains light that the PSF has spread from its neighbours, and
 because the observed pixels are generally larger than the model's. Its
 photometry agrees with the fine-grid images of
-:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.predict_model_grid`
+:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.predict_model_grid`
 at that pixel.
 
 With a spectral model that includes emission lines, the lines are drawn into
@@ -45,7 +45,7 @@ fit used.
 The spectrum of an aperture
 ---------------------------
 
-:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.aperture_sed` gives
+:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.aperture_sed` gives
 the spectrum and photometry of a circular aperture, and the observed
 photometry in the same aperture, so that model and data can be compared
 directly:
@@ -115,7 +115,7 @@ PSF-matched photometric points distinct when interpreting such plots.
 Plotting a spectrum with its uncertainty
 ----------------------------------------
 
-:py:func:`~prospect.plotting.sed.plot_scene_sed` draws a pixel or aperture
+:py:func:`~spased.plotting.sed.plot_scene_sed` draws a pixel or aperture
 SED: the model spectrum, its model photometry, the observed photometry with
 error bars, the filter curves, markers for the main emission lines, and a
 panel of :math:`\chi` residuals. Given SEDs computed for a set of posterior
@@ -124,7 +124,7 @@ individual draws:
 
 .. code-block:: python
 
-   from prospect.plotting.sed import plot_scene_sed
+   from spased.plotting.sed import plot_scene_sed
 
    rng = np.random.default_rng(1)
    samples = result["samples"]
@@ -148,7 +148,7 @@ model photometry is PSF-matched; the two agree for apertures that contain the
 PSF's spread.
 
 To plot :math:`\nu f_\nu` in cgs units against microns instead of maggies
-against Ångströms, ``prospect.plotting.sed.to_nufnu`` converts a wavelength
+against Ångströms, ``spased.plotting.sed.to_nufnu`` converts a wavelength
 and flux pair.
 
 Useful display settings and exporting
@@ -215,7 +215,7 @@ gives the same split per emitter, in the observed frame and for an aperture.
 Splitting the spectrum into physical components
 -----------------------------------------------
 
-:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.component_sed`
+:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.component_sed`
 splits the spectrum of a pixel or aperture into the emitters of the spectral
 model: with the stock set-up, ``SpeculatorContinuum`` (the stars),
 ``NebularLines``, ``DustEmission``, ``AGNTorus``, and ``AGNDisk`` or
@@ -229,13 +229,13 @@ The emulator cannot split the star formation history, so the light of the
 stars formed in given ranges of lookback time is recomputed with FSPS, at the
 parameters of each pixel, when ``age_ranges`` is given. This needs
 python-fsps and an FSPS set-up that mirrors the Prospector-α model,
-:py:class:`~prospect.sources.fsps_components.ProspectorAlphaComponents`,
+:py:class:`~spased.sources.fsps_components.ProspectorAlphaComponents`,
 passed as ``age_model``:
 
 .. code-block:: python
 
-   from prospect.sources.fsps_components import ProspectorAlphaComponents
-   from prospect.plotting.sed import plot_scene_components
+   from spased.sources.fsps_components import ProspectorAlphaComponents
+   from spased.plotting.sed import plot_scene_components
 
    csed = model.component_sed(map_result["theta_map"], sm, pixel=(20, 20), radius=0.3,
                               observations=obs_list,
@@ -310,7 +310,7 @@ Checking the emulator against FSPS for one pixel
 ------------------------------------------------
 
 When the FSPS components and the emulator disagree,
-:py:func:`~prospect.utils.sed_diagnostics.diagnose_component_sed` prints a
+:py:func:`~spased.utils.sed_diagnostics.diagnose_component_sed` prints a
 detailed report for a single pixel: the FSPS switches and libraries in use,
 the requested and formed mass, the continuum ratios by wavelength range, and
 the effect of alternative input conventions. It compares predictions only and

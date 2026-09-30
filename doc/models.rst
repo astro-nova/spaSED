@@ -96,7 +96,7 @@ Priors
 ------
 
 All parameters that are free to vary must have an associated prior distribution.
-Prior objects can be found in the :py:mod:`prospect.models.priors` module. When
+Prior objects can be found in the :py:mod:`spased.models.priors` module. When
 specifying a prior using an object, you can and should specify the parameters of
 that prior on initialization, e.g.
 
@@ -142,7 +142,7 @@ of the timescale itself.  The follwing code
 
 
 could be used to set the value of ``tau`` using the free parameter ``logtau``
-(i.e., sample in the log of a parameter, though setting a :py:class:`prospect.models.priors.LogUniform`
+(i.e., sample in the log of a parameter, though setting a :py:class:`spased.models.priors.LogUniform`
 prior is equivalent in terms of the posterior).
 
 This dependency function must take optional extra keywords (``**extras``)
@@ -162,7 +162,7 @@ for complex dust attenuation models.
     It is important that any parameter with the ``"depends_on"`` key present is a
     fixed parameter. For portability and easy reconstruction of the model it is
     important that the ``depends_on`` function either be importable (e.g. one of the
-    functions supplied in :py:mod:`prospect.models.transforms`) or defined within
+    functions supplied in :py:mod:`spased.models.transforms`) or defined within
     the parameter file.
 
 
@@ -171,13 +171,13 @@ Parameter Set Templates
 
 A number of predefined sets of parameters (with priors) are available as
 dictionaries of model specifications from
-:py:class:`prospect.models.templates.TemplateLibrary`, these can be a good
+:py:class:`spased.models.templates.TemplateLibrary`, these can be a good
 starting place for building your model. To see the available parameter sets to
 inspect the free and fixed parameters in a given set, you can do something like
 
 .. code-block:: python
 
-		from prospect.models.templates import TemplateLibrary
+		from spased.models.templates import TemplateLibrary
 		# Show all pre-defined parameter sets
 		TemplateLibrary.show_contents()
 		# Show details on the "parameteric" set of parameters
@@ -189,7 +189,7 @@ inspect the free and fixed parameters in a given set, you can do something like
         # This dictionary can be updated or modified, to expand the model.
         model_params.update(TemplateLibrary["nebular"])
 		# Instantiate a model object
-		from prospect.models import SpecModel
+		from spased.models import SpecModel
 		model = SpecModel(model_params)
 
 
@@ -198,9 +198,9 @@ The ``build_model()`` Method
 
 This method in the **parameter file** should take the ``run_params`` dictionary
 as keyword arguments, and return an instance of a subclass of
-:py:class:`prospect.models.ProspectorParams`.
+:py:class:`spased.models.ProspectorParams`.
 
-The model object, a subclass of :py:class:`prospect.models.ProspectorParams`, is
+The model object, a subclass of :py:class:`spased.models.ProspectorParams`, is
 initialized with a list or dictionary (keyed by parameter name) of each of the
 model parameter specifications described above. If using a list, the order of
 the list sets the order of the free parameters in the parameter vector.  The
@@ -213,14 +213,14 @@ sampling phases (unless the ``"depends_on"`` key is present, see
 
 The ``run_params`` dictionary of arguments (including command line
 modifications) can be used to change how the model parameters are specified
-within this method before the :py:class:`prospect.models.ProspectorParams` model
+within this method before the :py:class:`spased.models.ProspectorParams` model
 object is instantiated. For example, the value of a fixed parameter like
 ``zred`` can be set based on values in ``run_params`` or additional parameters
 related to dust or nebular emission can be optionally added based on switches in
 ``run_params``.
 
-Useful model objects include :py:class:`prospect.models.SpecModel` and
-:py:class:`prospect.models.PolySpecModel`. The latter includes tools for
+Useful model objects include :py:class:`spased.models.SpecModel` and
+:py:class:`spased.models.PolySpecModel`. The latter includes tools for
 optimization of spectrophotometric calibration.
 
 

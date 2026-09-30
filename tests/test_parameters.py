@@ -20,8 +20,8 @@ It covers:
 
 import numpy as np
 import pytest
-from prospect.models import ProspectorParams, priors, transforms
-from prospect.models.templates import TemplateLibrary
+from spased.models import ProspectorParams, priors, transforms
+from spased.models.templates import TemplateLibrary
 from functools import partial
 
 
@@ -352,7 +352,7 @@ class TestParameterDependencies:
 
         # agebins depends on zred.
         # Verify agebins changed from default (zred=0.5 in init)
-        from prospect.models import transforms
+        from spased.models import transforms
 
         expected_agebins = transforms.zred_to_agebins_pbeta(
             np.atleast_1d(new_zred), np.zeros(7)

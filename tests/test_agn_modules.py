@@ -3,14 +3,14 @@
 import numpy as np
 import pytest
 
-from prospect.spectral import data
-from prospect.spectral.base import SpectralModel
-from prospect.spectral.agn import (AGNDisk, AGNLines, AGNTorus, AGNBroadLines, bl_nl_param,
-                                   AGNBalmerContinuum, AGNFeII, AGNTorusTable,
-                                   VANDENBERK01_BROAD_LINES)
-from prospect.spectral.attenuation import DustAttenuation
-from prospect.spectral.dust_emission import _nu_weights
-from prospect.spectral.builders.agn import build_feii_template
+from spased.spectral import data
+from spased.spectral.base import SpectralModel
+from spased.spectral.agn import (AGNDisk, AGNLines, AGNTorus, AGNBroadLines, bl_nl_param,
+                                 AGNBalmerContinuum, AGNFeII, AGNTorusTable,
+                                 VANDENBERK01_BROAD_LINES)
+from spased.spectral.attenuation import DustAttenuation
+from spased.spectral.dust_emission import _nu_weights
+from spased.spectral.builders.agn import build_feii_template
 
 WAVE = np.logspace(2.8, 6.5, 4000)
 W_NU = _nu_weights(WAVE)

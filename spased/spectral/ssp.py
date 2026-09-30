@@ -1,0 +1,312 @@
+"""Stellar continuum as a weighted sum of precomputed FSPS spectra (no emulator).
+
+``SSPStars`` reads the tables built by :mod:`spased.spectral.builders.fsps`
+and computes, per pixel, ``L_nu = sum_{Z, a} W[pix, Z, a] S[Z, a, lambda]``:
+
+``basis="bins"`` (``fsps_bin_basis``)
+    ``S`` is FSPS's own ``sfh=3`` spectrum of unit mass formed in each fixed
+    age bin, split at ``t_esc``; ``W`` = metallicity weights x bin masses from
+    a :class:`~spased.spectral.sfh.BinSFH` (continuity, Dirichlet).  With
+    FSPS's metallicity rule (``zinterp="reference"``) this reproduces
+    Prospector's ``FastStepBasis`` up to float32 rounding (see
+    ``builders.fsps.verify_bin_basis``).  Needs a fixed ``zred`` equal to the
+    table's.
+``basis="ssp"`` (``fsps_ssp_grid``)
+    ``S`` is every FSPS SSP; ``W`` comes from a
+    :class:`~spased.spectral.sfh.ParametricSFH` integrated on a fine time
+    grid.  Works with a free ``zred`` (the SFH is cut at the age of the
+    universe); young/old split by SSP age < ``t_esc``.
+
+The contraction is one dense ``(n_pix, n_cols) @ (n_cols, n_wave)`` matmul
+per channel: no per-pixel x per-age x wavelength array is ever formed.
+"""
+
+import os
+
+import numpy as np
+
+from . import data
+from .base import Emitter, Parameter, ChannelInfo, Output, OPTIONAL, LN10, matmul
+from .cosmology import age_of_universe_yr
+from .sfh import (BinSFH, ContinuityBins, ParametricSFH, age_grid_weights,
+                  window_sfrs, zred_to_agebins)
+
+__all__ = ["SSPStars", "zinterp_weights", "mdf_weights"]
+
+
+def zinterp_weights(logzsol, nodes, xp):
+    """FSPS ``zcontinuous=1`` metallicity weights ``(n_pix, n_Z)``.
+
+    Linear in flux between the two bracketing nodes in log Z; as in FSPS's
+    ``ztinterp.f90`` the node index is clamped but the weight is not, so
+    values outside the grid are linearly extrapolated.
+    """
+    g = xp.asarray(np.asarray(nodes, dtype=float))
+    n = len(nodes)
+    i = xp.clip(xp.searchsorted(g, logzsol, side="right") - 1, 0, n - 2)
+    dz = (logzsol - g[i]) / (g[i + 1] - g[i])
+    cols = xp.arange(n)
+    return (xp.where(cols[None, :] == i[:, None], 1 - dz[:, None], 0.0)
+            + xp.where(cols[None, :] == (i + 1)[:, None], dz[:, None], 0.0))
+
+
+def mdf_weights(logzsol, sigma, nodes, xp):
+    """Gaussian metallicity distribution (mean ``logzsol``, width ``sigma`` dex) on the nodes.
+
+    A different physical model from :func:`zinterp_weights` (a spread of
+    metallicities in the population), not a smoothed version of it.
+    """
+    g = xp.asarray(np.asarray(nodes, dtype=float))
+    d = (g[None, :] - logzsol[:, None]) / sigma[:, None]
+    w = xp.exp(-0.5 * d**2)
+    return w / xp.maximum(xp.sum(w, axis=1, keepdims=True), 1e-30)
+
+
+def _bin_average_matrix(w, R):
+    """dlambda-weighted averaging matrix (n_fine, n_coarse), bins >= lambda/R (linear L_nu)."""
+    from .speculator import SpeculatorContinuum
+    return SpeculatorContinuum._bin_matrix(np.asarray(w, dtype=float), float(R))
+
+
+class SSPStars(Emitter):
+    """Stellar continuum from FSPS tables, with a user-selected SFH.
+
+    Parameters
+    ----------
+    table : str, optional
+        Registry name (``$SPASED_DATA/fsps_bins/<table>.npz`` or
+        ``fsps_ssp/<table>.npz``) or a path to a ``.npz``.  If omitted, the
+        table built with ``sps_kwargs`` (and, for ``bins``, ``agebins`` /
+        ``zred``) is looked up in ``$SPASED_DATA/index.json`` and, if missing
+        and ``auto_build``, built with python-fsps and registered.
+    sps_kwargs : dict, optional
+        FSPS parameters of the table (default: Prospector-alpha, Chabrier
+        ``imf_type=1``; the FSPS build fixes isochrones and spectra).
+    agebins, zred : optional
+        ``bins`` without ``table``: the bin edges (default
+        ``zred_to_agebins(zred, sfh.nbins)``) and the redshift of the basis.
+    auto_build : bool
+        Build a missing table (needs python-fsps and ``$SPS_HOME``).
+    basis : {"bins", "ssp"}
+    sfh : BinSFH or ParametricSFH
+        ``bins``: :class:`~spased.spectral.sfh.ContinuityBins` (default,
+        sized to the table) or :class:`~spased.spectral.sfh.DirichletBins`.
+        ``ssp``: required, e.g. ``DelayedTauSFH()``, ``ExponentialSFH()``,
+        ``ConstantSFH()``, ``BurstSFH()``, ``DoublePowerLawSFH()``,
+        ``LogNormalSFH()``, or ``BinnedSFH(agebins)`` for any age bins
+        (fixed, from ``zred``, or a function of the parameters) without a
+        per-bin table.
+    zinterp : {"reference", "mdf"}
+        ``reference``: FSPS's single-metallicity interpolation.  ``mdf``: a
+        Gaussian metallicity distribution of width ``logzsol_sigma`` (a
+        different physical model; opt-in).
+    max_resolution : float, optional
+        Average L_nu into bins no narrower than lambda/R (photometry only).
+    t_esc_yr : float
+        Birth-cloud escape time.  ``bins``: must equal the table's split.
+    mass_param : {"auto", "logmass", "mass"}
+        As :class:`~spased.spectral.speculator.SpeculatorContinuum`.
+    expect : dict, optional
+        Meta fields the table must have (e.g. ``{"imf_type": 1}``); see
+        :func:`spased.spectral.data.load_table`.
+    n_t : int
+        Fine time-grid size for parametric SFHs.
+
+    Channels ``stellar_young`` / ``stellar_old`` (intrinsic, linear L_nu).
+    Provides ``mass_formed``, ``logzsol``, ``sfr_young``, ``L_bol_star``
+    (FSPS's stellar L_bol), ``ln_L5500``, ``ln_L5500_intrinsic``,
+    ``mass_surviving`` and, for ``basis="ssp"``, ``Q_H`` (log10 photons/s).
+    Nebular emission: add ``NebularLines`` / ``NebularContinuum`` with the
+    tables from ``builders.fsps.build_fsps_nebular_tables`` (same FSPS setup);
+    they follow ``sfr_young``.
+    """
+
+    def __init__(self, table=None, basis="bins", sfh=None, zinterp="reference",
+                 max_resolution=None, t_esc_yr=1e7, mass_param="auto", expect=None,
+                 n_t=3000, sps_kwargs=None, agebins=None, zred=None, auto_build=True,
+                 name="stellar"):
+        super().__init__(name=name)
+        if basis not in ("bins", "ssp"):
+            raise ValueError("basis must be 'bins' or 'ssp'")
+        if zinterp not in ("reference", "mdf"):
+            raise ValueError("zinterp must be 'reference' or 'mdf'")
+        self.basis, self.zinterp, self.max_resolution = basis, zinterp, max_resolution
+        kind, schema = (("fsps_bins", "fsps_bin_basis") if basis == "bins"
+                        else ("fsps_ssp", "fsps_ssp_grid"))
+        if table is None:
+            path = self._resolve(basis, sfh, sps_kwargs, agebins, zred, t_esc_yr, auto_build)
+        elif table.endswith(".npz") or os.sep in table:
+            path = table
+        else:
+            path = data.table_path(kind, table)
+        arrays, self.meta = data.load_table(path, schema=schema, expect=expect)
+        self.table_path = path
+        wave = np.asarray(arrays["wave"], dtype=float)
+        self._nodes = np.asarray(arrays["logzsol"], dtype=float)
+        n_z = len(self._nodes)
+
+        if basis == "bins":
+            self.agebins = np.asarray(arrays["agebins"], dtype=float)
+            self.table_zred = float(arrays["zred"])
+            t_tab = float(arrays["t_esc_yr"])
+            if not np.isclose(t_tab, t_esc_yr, rtol=1e-6):
+                raise ValueError(f"t_esc_yr={t_esc_yr:g} differs from the table's split "
+                                 f"({t_tab:g})")
+            n_b = len(self.agebins)
+            self.sfh = sfh if sfh is not None else ContinuityBins(n_b)
+            if not isinstance(self.sfh, BinSFH):
+                raise ValueError("basis='bins' needs a BinSFH (ContinuityBins, DirichletBins); "
+                                 "parametric SFHs need basis='ssp'")
+            if getattr(self.sfh, "nbins", n_b) != n_b:
+                raise ValueError(f"sfh has {self.sfh.nbins} bins, the table {n_b}")
+            young = np.asarray(arrays["lnu_young"], dtype=float).reshape(n_z * n_b, -1)
+            old = np.asarray(arrays["lnu_old"], dtype=float).reshape(n_z * n_b, -1)
+            self._agebins = self.agebins
+            self._dt = 10**self.agebins[:, 1] - 10**self.agebins[:, 0]
+        else:
+            self.table_zred = None
+            self.logage = np.asarray(arrays["logage"], dtype=float)
+            if not isinstance(sfh, ParametricSFH):
+                raise ValueError("basis='ssp' needs a ParametricSFH (DelayedTauSFH(), "
+                                 "ExponentialSFH(), ConstantSFH(), BurstSFH(), ...)")
+            self.sfh = sfh
+            sfh.bind(self.logage)
+            self._t, _, self._H, self._W = age_grid_weights(self.logage, n_t=n_t)
+            self._young_mask = (10**self.logage < t_esc_yr).astype(float)
+            young = np.asarray(arrays["lnu"], dtype=float).reshape(n_z * len(self.logage), -1)
+            old = None
+            lq = np.asarray(arrays["log_qh"], dtype=float).reshape(-1)
+            self._lq_max = float(lq.max())
+            self._qh_rel = 10**(lq - self._lq_max)
+        self.t_esc_yr = float(t_esc_yr)
+
+        if max_resolution is not None:
+            B = _bin_average_matrix(wave, max_resolution)
+            wave = wave @ B
+            young = young @ B
+            old = None if old is None else old @ B
+        self._wave = wave
+        self._basis_a = young.astype(np.float32)
+        self._basis_b = None if old is None else old.astype(np.float32)
+        self._mass_tab = np.asarray(arrays["mass_surviving"], dtype=float).reshape(-1)
+        self._lbol_tab = np.asarray(arrays["lbol"], dtype=float).reshape(-1)
+
+        self.channels = {"stellar_young": ChannelInfo("continuum", False),
+                         "stellar_old": ChannelInfo("continuum", False)}
+        params = {"logzsol": Parameter("logzsol", None, "log10 Z/Zsun", "stellar metallicity"),
+                  "zred": Parameter("zred", self.table_zred or 0.0, "", "redshift", shared=True)}
+        if zinterp == "mdf":
+            params["logzsol_sigma"] = Parameter("logzsol_sigma", 0.2, "dex",
+                                                "width of the metallicity distribution")
+        if mass_param in ("auto", "logmass"):
+            params["logmass"] = Parameter("logmass", OPTIONAL if mass_param == "auto" else None,
+                                          "log10 Msun", "total stellar mass formed")
+        if mass_param in ("auto", "mass"):
+            params["mass"] = Parameter("mass", OPTIONAL if mass_param == "auto" else None,
+                                       "Msun", "total stellar mass formed")
+        for spec in self.sfh.parameters:
+            params.setdefault(spec.name, spec)
+        self.parameters = list(params.values())
+        self.provides = ["mass_formed", "logzsol", "sfr_young", "L_bol_star", "ln_L5500",
+                         "ln_L5500_intrinsic", "mass_surviving"]
+        if basis == "ssp":
+            self.provides.append("Q_H")
+
+    @staticmethod
+    def _resolve(basis, sfh, sps_kwargs, agebins, zred, t_esc_yr, auto_build):
+        from .builders import fsps as bf
+        if basis == "ssp":
+            return bf.resolve_ssp_grid(sps_kwargs, auto_build)
+        if zred is None:
+            raise ValueError("basis='bins' needs table=, or zred= (and optionally agebins=) "
+                             "to find or build the basis")
+        if agebins is None:
+            agebins = np.asarray(zred_to_agebins(zred, getattr(sfh, "nbins", 7)))
+        return bf.resolve_bin_basis(agebins, zred, t_esc_yr, sps_kwargs, auto_build)
+
+    def wavelength_grid(self):
+        return self._wave
+
+    def setup(self, model):
+        wave = model.wave
+        if len(wave) != len(self._wave) or not np.allclose(wave, self._wave):
+            raise ValueError("SSPStars must define the model grid (put it first or do not "
+                             "pass wave=)")
+        i = int(np.clip(np.searchsorted(self._wave, 5500.0), 1, len(self._wave) - 1))
+        self._i5500 = i
+        self._f5500 = float((5500.0 - self._wave[i - 1]) / (self._wave[i] - self._wave[i - 1]))
+
+    def _mass(self, p, xp):
+        if "logmass" in p:
+            return xp.exp(p["logmass"] * LN10)
+        if "mass" in p:
+            return p["mass"]
+        raise KeyError(f"{self.name}: needs 'logmass' or 'mass'")
+
+    def _check_zred(self, p):
+        z = float(np.atleast_1d(np.asarray(p["zred"]))[0])
+        if abs(z - self.table_zred) > 1e-6:
+            raise ValueError(f"{self.name}: zred={z:.4f} but the bin basis was built for "
+                             f"zred={self.table_zred:.4f}; fix zred to the table's value or "
+                             f"use basis='ssp'")
+
+    def __call__(self, p, q, ctx, xp):
+        n_pix = ctx.n_pix
+        mass = self._mass(p, xp)
+        if self.zinterp == "reference":
+            zw = zinterp_weights(p["logzsol"], self._nodes, xp)
+        else:
+            zw = mdf_weights(p["logzsol"], p["logzsol_sigma"], self._nodes, xp)
+        out = Output()
+        qo = out.quantities
+
+        if self.basis == "bins":
+            if xp is np:
+                self._check_zred(p)
+            agebins = self.const("_agebins", xp)
+            m_bin = self.sfh.fractions(p, agebins, xp) * mass[:, None]      # (n_pix, n_b)
+            w = (zw[:, :, None] * m_bin[:, None, :]).reshape(n_pix, -1)
+            young = matmul(w, self.const("_basis_a", xp), xp)
+            old = matmul(w, self.const("_basis_b", xp), xp)
+            sfr_bins = m_bin / self.const("_dt", xp)[None, :]
+            qo["sfr_young"] = window_sfrs(xp.log(xp.maximum(sfr_bins, 1e-30)), agebins, xp=xp)
+        else:
+            t_univ = age_of_universe_yr(p["zred"], xp=xp)
+            frac, sfr_y = self.sfh.weights(p, self.const("_t", xp), self.const("_H", xp),
+                                           self.const("_W", xp), t_univ, xp)
+            ym = self.const("_young_mask", xp)[None, :]
+            wf = (zw[:, :, None] * frac[:, None, :]).reshape(n_pix, -1)
+            wy = (zw[:, :, None] * (frac * ym)[:, None, :]).reshape(n_pix, -1)
+            basis = self.const("_basis_a", xp)
+            young = matmul(wy * mass[:, None], basis, xp)
+            old = matmul((wf - wy) * mass[:, None], basis, xp)
+            w = wf * mass[:, None]
+            qh = xp.sum(wf * self.const("_qh_rel", xp)[None, :], axis=1)
+            qo["Q_H"] = (xp.log(xp.maximum(qh, 1e-30)) / LN10 + self._lq_max
+                         + xp.log(mass) / LN10)
+            qo["sfr_young"] = sfr_y * mass[:, None]
+
+        qo["mass_formed"] = mass
+        qo["logzsol"] = p["logzsol"]
+        qo["mass_surviving"] = xp.sum(w * self.const("_mass_tab", xp)[None, :], axis=1)
+        qo["L_bol_star"] = xp.sum(w * self.const("_lbol_tab", xp)[None, :], axis=1)
+        total = young + old
+        i, f = self._i5500, self._f5500
+        ln5500 = xp.log(xp.maximum(total[:, i - 1] * (1 - f) + total[:, i] * f, 1e-30))
+        qo["ln_L5500"] = ln5500
+        qo["ln_L5500_intrinsic"] = ln5500
+        out.continuum_lin["stellar_young"] = young
+        out.continuum_lin["stellar_old"] = old
+        return out
+
+    def describe(self):
+        src = self.meta.get("libraries", {})
+        txt = (f"FSPS {self.basis} basis {os.path.basename(self.table_path)} "
+               f"({src.get('isochrones', '?')}/{src.get('spectra', '?')}, "
+               f"imf_type={self.meta.get('imf_type', '?')}), {len(self._wave)} wavelengths, "
+               f"zinterp={self.zinterp}, sfh={type(self.sfh).__name__}")
+        if self.basis == "bins":
+            txt += f"\n{len(self.agebins)} bins at zred={self.table_zred:g}"
+        if self.max_resolution is not None:
+            txt += f", binned to R <= {self.max_resolution:g}"
+        return txt

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Build the data tables shipped in prospect/spectral/data from FSPS.
+"""Build the data tables shipped in spased/spectral/data from FSPS.
 
 Requires $SPS_HOME (FSPS data) and, for everything except the dust-emission and
 torus templates, python-fsps.  Example::
@@ -19,9 +19,9 @@ import argparse
 import os
 import tempfile
 
-from prospect.spectral import build_tables as bt
+from spased.spectral import build_tables as bt
 
-DATA = os.path.join(os.path.dirname(__file__), "..", "prospect", "spectral", "data")
+DATA = os.path.join(os.path.dirname(__file__), "..", "spased", "spectral", "data")
 ALL = ("nebular", "young", "dust", "torus")
 
 

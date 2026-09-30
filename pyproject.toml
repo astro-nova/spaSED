@@ -33,7 +33,7 @@ dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
     "astropy>=6.0",
-    "matplotlib>=3.8.4",    # plotting helpers (prospect.plotting)
+    "matplotlib>=3.8.4",    # plotting helpers (spased.plotting)
     "astro-sedpy>=0.4.1",   # filter curves; imports as sedpy
     "jax>=0.4.30",          # for a GPU, install jax[cuda12] or jax[cuda13] (see conda_install.sh)
     "blackjax>=1.2",
@@ -59,8 +59,8 @@ speculator = [
     "jaxlib==0.4.30",
     "blackjax==1.2.5",
 ]
-# Upstream Prospector's 1D fitting and HDF5 output (prospect.fitting.ensemble,
-# .nested, prospect.io). Not needed for the 2D scene model.
+# Upstream Prospector's 1D fitting and HDF5 output (spased.fitting.ensemble,
+# .nested, spased.io). Not needed for the 2D scene model.
 legacy = ["emcee", "dynesty", "h5py"]
 test = [
     "pytest",
@@ -74,17 +74,17 @@ test = [
 "Prospector" = "https://github.com/bd-j/prospector"
 
 [tool.setuptools_scm]
-write_to = "prospect/_version.py"
+write_to = "spased/_version.py"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["prospect*"]
+include = ["spased*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"prospect.priors.prior_data" = ["*.txt"]
-"prospect.sources.agn_data" = ["*.txt"]
-"prospect.spectral" = ["data/*.npz"]
+"spased.priors.prior_data" = ["*.txt"]
+"spased.sources.agn_data" = ["*.txt"]
+"spased.spectral" = ["data/*.npz"]
 
 [tool.pytest.ini_options]
 addopts = "--durations=0 --maxfail=1 -W ignore::DeprecationWarning -vs"

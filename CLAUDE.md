@@ -22,11 +22,11 @@ The JAX path runs in **float32 by default** (fast on GPU). Three things make flo
 2. **Reference centering** (`u_ref` in `build_log_posterior_fn`, `center_at_init=True` in `run_jax_nuts`/`run_jax_chees`): sampling coordinates become offsets from the MAP (so leapfrog positions are O(1) instead of O(|L^T u_map|) ~ 1e3-1e4 where float32 updates quantize), and the data term is computed in delta-chi2 form (each summand O(1) instead of an O(1e4-1e6) total). Posterior unchanged; `result["log_posterior"]` is relative to the reference, with the constant in `result["lnp_offset"]`. **Set `model.theta` to the MAP before sampling** so the reference is the mode. When resuming from `warmup_result`, the stored `u_ref` is reused automatically — don't reset `model.theta` between warmup and production (the stored reference wins anyway).
 3. The intrinsic float32 floor: predicted fluxes carry ~1e-5 relative rounding (`exp` of the log-spectrum + fp32 accumulation over the wavelength grid), i.e. ~1e-5·SNR per pixel in chi units. With max-pixel SNR ≲ few hundred this contributes ≪1 to the energy error and float32 mixes; for SNR ≳ few thousand the accumulated energy noise approaches O(1). Before reaching for float64, note that SNR ≳ 100 per pixel already exceeds the **speculator emulator's ~1% accuracy** — such data should carry an `error_floor` (~0.01–0.02, see `ImageObservation`) on statistical grounds anyway, which as a side effect caps SNR and keeps float32 comfortably inside budget.
 
-For float64, enable at the top of your script **before importing the model**: `import jax; jax.config.update("jax_enable_x64", True)`. All dtype-sensitive arrays go through `_float_dtype()` (in `jax_scene_model.py`, `jax_speculator_basis.py`, `priors/gmrf_prior.py`, `priors/agn_prior.py`, `jax_sampling.py`, `jax_chees.py`, `diagnostics.py`), which returns float64 when x64 is enabled and float32 otherwise. `prospect.spectral` does not use `_float_dtype()`: it builds its arrays at JAX's default float, which follows the same x64 switch (fine at float32; float64 runs of the full model don't fit on the GPU anyway). `run_jax_nuts` reports tree-depth saturation; if it's still high in a float32 run despite centering + `mass_chol`, fall back to x64.
+For float64, enable at the top of your script **before importing the model**: `import jax; jax.config.update("jax_enable_x64", True)`. All dtype-sensitive arrays go through `_float_dtype()` (in `jax_scene_model.py`, `jax_speculator_basis.py`, `priors/gmrf_prior.py`, `priors/agn_prior.py`, `jax_sampling.py`, `jax_chees.py`, `diagnostics.py`), which returns float64 when x64 is enabled and float32 otherwise. `spased.spectral` does not use `_float_dtype()`: it builds its arrays at JAX's default float, which follows the same x64 switch (fine at float32; float64 runs of the full model don't fit on the GPU anyway). `run_jax_nuts` reports tree-depth saturation; if it's still high in a float32 run despite centering + `mass_chol`, fall back to x64.
 
 ### Forward Model Pipeline (per likelihood call)
 
-1. Evaluate the per-pixel `SpectralModel` (`prospect/spectral/`): emitters (speculator
+1. Evaluate the per-pixel `SpectralModel` (`spased/spectral/`): emitters (speculator
    continuum, nebular lines, AGN disk/lines, ...) -> stages (dust, IGM) -> rest-frame
    ln L_nu [Lsun/Hz] continuum + line luminosities [Lsun]
 2. For each filter/observation:
@@ -43,17 +43,17 @@ the parameter/quantity registry and the verified unit conventions.
 
 ### Key Modules
 
-The package is `prospect/` at the repository root (a fork of Prospector, still imported as `prospect`).
+The package is `spased/` at the repository root, imported as `spased` (a fork of Prospector, renamed from `prospect` so the two can coexist).
 
 ```
-prospect/
+spased/
   models/
     jax_scene_model.py      # JaxSceneModel (JAX forward model, jit/grad; build_log_posterior_fn)
     pixel_grid.py           # PixelGrid (model spatial grid definition)
     initialization.py       # Sersic fitting and logmass initialization from images
     parameters.py           # ProspectorParams base class (theta <-> params, priors)
     sedmodel.py             # SpecModel (original 1D model)
-  priors/                   # own package (old prospect.models.{priors,priors_beta,jax_priors,spatial_priors} are shims)
+  priors/                   # own package (old spased.models.{priors,priors_beta,jax_priors,spatial_priors} are shims)
     distributions.py        # 1D prior distributions (TopHat, Normal, ClippedNormal, LogUniform, StudentT, ...)
     parameter_prior.py      # JAX log-prior of the parameter vector (build_parameter_log_prior)
     beta.py, prior_data/    # Prospector-beta population priors (import explicitly; needs astropy)

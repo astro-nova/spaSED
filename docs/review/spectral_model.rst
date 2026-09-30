@@ -2,8 +2,8 @@ The modular spectral model
 ==========================
 
 The spectrum of each model pixel is computed by a
-:py:class:`~prospect.spectral.SpectralModel` (package
-:py:mod:`prospect.spectral`). This page describes its design: the kinds of
+:py:class:`~spased.spectral.SpectralModel` (package
+:py:mod:`spased.spectral`). This page describes its design: the kinds of
 components, how they exchange information, how a model is assembled and
 evaluated, and the conventions that every component follows. The physics of
 the individual components is in :doc:`stellar_emulator` and :doc:`emission`.
@@ -54,7 +54,7 @@ that stands in for a quantity (``param_quantity``).
 Each component declares:
 
 * ``parameters``: the parameters it reads, as
-  :py:class:`~prospect.spectral.Parameter` declarations with a name, a default
+  :py:class:`~spased.spectral.Parameter` declarations with a name, a default
   (a value, ``None`` for required, or ``OPTIONAL``), units, the number of values
   per pixel, and whether the parameter must be shared by all pixels;
 * ``requires`` (and ``optional_requires``): the quantities it needs;
@@ -65,7 +65,7 @@ It implements ``__call__(p, q, ctx, xp)``, which receives the per-pixel
 parameters ``p``, the resolved quantities ``q``, an evaluation context ``ctx``
 (the wavelength grid, the number of pixels, and the channels produced so far),
 and the array namespace ``xp``, and returns an
-:py:class:`~prospect.spectral.Output` with continuum channels (as
+:py:class:`~spased.spectral.Output` with continuum channels (as
 :math:`\ln L_\nu` or linear :math:`L_\nu`), line channels, quantities and
 parameter overrides. A ``setup(model)`` hook, called once when the model is
 built, lets the component put its tables on the model's wavelength grid.
@@ -195,9 +195,9 @@ flagged as final and is not attenuated again.
 Evaluating the model
 --------------------
 
-:py:meth:`~prospect.spectral.SpectralModel.evaluate` takes a dictionary of
+:py:meth:`~spased.spectral.SpectralModel.evaluate` takes a dictionary of
 parameter values and returns a
-:py:class:`~prospect.spectral.SpectralOutput`. It broadcasts the parameters,
+:py:class:`~spased.spectral.SpectralOutput`. It broadcasts the parameters,
 applies the parameter ties, runs the components in order, and then:
 
 * **sums the continuum channels in linear space**, giving the total
@@ -252,13 +252,13 @@ their pickles and the network is evaluated with ``xp`` operations.
 Describing a model
 ------------------
 
-:py:meth:`~prospect.spectral.SpectralModel.describe` prints the evaluation
+:py:meth:`~spased.spectral.SpectralModel.describe` prints the evaluation
 order, each component's channels and whether they are pre-attenuated, the
 provider of every required quantity, the screens the dust stage applies to
 each channel, and every parameter with its default, its units and the
-components that use it. :py:meth:`~prospect.spectral.SpectralModel.scene_configs`
+components that use it. :py:meth:`~spased.spectral.SpectralModel.scene_configs`
 turns the parameter list into the configuration of the scene model, and
-:py:meth:`~prospect.spectral.SpectralModel.get_galaxy_spectrum` lets the same
+:py:meth:`~spased.spectral.SpectralModel.get_galaxy_spectrum` lets the same
 model serve as the ``sps`` object of an ordinary 1D Prospector fit.
 
 Extending the model
@@ -270,6 +270,6 @@ To use a population synthesis code other than FSPS, for example Bagpipes, one
 would train a network on its dust-free stellar spectra and load it with
 ``SpeculatorContinuum(model_dir, inputs=[...], output_units=..., sfh=fn,
 attenuated=False)``, map Bagpipes' dust parameters to the attenuation stage
-with a :py:class:`~prospect.spectral.Derived` component, add its dust curve to
+with a :py:class:`~spased.spectral.Derived` component, add its dust curve to
 ``CURVES``, and give ``NebularLines`` a table in the same format built from
 Bagpipes' Cloudy grids.

@@ -5,16 +5,16 @@ Tools for looking at a fit: SED plots, summaries of the star formation
 history, FSPS component spectra, and an emulator-versus-FSPS report. Their use
 is described in :doc:`/tutorial/results` and :doc:`/tutorial/seds`.
 
-``prospect.plotting.sed``
+``spased.plotting.sed``
 -------------------------
 
-.. py:module:: prospect.plotting.sed
+.. py:module:: spased.plotting.sed
 
 .. py:function:: plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None, pad=2.0, label=None, *, best_fit=None, N_samples=None, seed=None, psf_uncorrected=False, apply_psf=None, filters=None, show_filters=True, filter_height=0.15, zred=None, show_lines=True, dynamic_range=1e3)
 
    Plot a pixel or aperture SED (from
-   :py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.pixel_sed` or
-   :py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.aperture_sed`):
+   :py:meth:`~spased.models.jax_scene_model.JaxSceneModel.pixel_sed` or
+   :py:meth:`~spased.models.jax_scene_model.JaxSceneModel.aperture_sed`):
    the model spectrum, model and observed photometry, filter curves, line
    markers and a :math:`\chi` residual panel.
 
@@ -33,7 +33,7 @@ is described in :doc:`/tutorial/results` and :doc:`/tutorial/seds`.
 .. py:function:: plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True, wave_range=(1e3, 3e5), dynamic_range=1e4, label=None, *, components=None, component_colors=None, samples=None, best_fit=None, N_samples=None, seed=None, residual_ax=None, psf_uncorrected=False, apply_psf=None, show_component_phot=False, filters=None, show_filters=True, filter_height=0.15, zred=None, show_lines=True)
 
    Plot the physical decomposition from
-   :py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.component_sed`:
+   :py:meth:`~spased.models.jax_scene_model.JaxSceneModel.component_sed`:
    the total, each component (the spectral model's emitters, or the FSPS
    split), and each age range, with posterior bands if ``samples`` are
    given, the photometry and residuals, and the ln(FSPS/emulator) ratio when
@@ -61,14 +61,14 @@ is described in :doc:`/tutorial/results` and :doc:`/tutorial/seds`.
 
    Smooth spectra to resolution ``R`` on a log-wavelength grid, for display.
 
-``prospect.plotting.sfh``
+``spased.plotting.sfh``
 -------------------------
 
-.. py:module:: prospect.plotting.sfh
+.. py:module:: spased.plotting.sfh
 
 Vectorised summaries of continuity SFHs over many samples; ``agebins`` are
 in log10 yr, as returned by
-:py:func:`~prospect.spectral.zred_to_agebins`.
+:py:func:`~spased.spectral.zred_to_agebins`.
 
 .. py:function:: nonpar_recent_sfr(logmass, logsfr_ratios, agebins, sfr_period=0.1, chunksize=None, progress=False)
 
@@ -80,10 +80,10 @@ in log10 yr, as returned by
 
    The mass-weighted age in Gyr, per row.
 
-``prospect.sources.fsps_components``
+``spased.sources.fsps_components``
 ------------------------------------
 
-.. py:module:: prospect.sources.fsps_components
+.. py:module:: spased.sources.fsps_components
 
 .. py:class:: ProspectorAlphaComponents(nbins=7, duste_umin=1.0, duste_qpah=4.0, duste_gamma=1e-3, gas_logu=-2.0, dust1_index=-1.0, dust_tesc=7.0, **fsps_params)
 
@@ -125,10 +125,10 @@ in log10 yr, as returned by
    Divide a binned SFH among lookback-time ranges; returns the refined bins,
    the mass of each range in them, and the ranges used.
 
-``prospect.utils.sed_diagnostics``
+``spased.utils.sed_diagnostics``
 ----------------------------------
 
-.. py:module:: prospect.utils.sed_diagnostics
+.. py:module:: spased.utils.sed_diagnostics
 
 .. py:function:: diagnose_component_sed(model, theta, sps, components, pixel)
 

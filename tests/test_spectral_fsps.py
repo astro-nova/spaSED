@@ -1,4 +1,4 @@
-"""Cross-checks of prospect.spectral against python-fsps.
+"""Cross-checks of spased.spectral against python-fsps.
 
 Skipped unless python-fsps (and $SPS_HOME) are available.  The emulator
 convention test also needs ``SPECULATOR_MODEL_DIR`` pointing at the stock
@@ -14,12 +14,12 @@ fsps = pytest.importorskip("fsps")
 if os.getenv("SPS_HOME") is None:
     pytest.skip("SPS_HOME not set", allow_module_level=True)
 
-from prospect.sources import FastStepBasis
-from prospect.models.transforms import logsfr_ratios_to_masses, zred_to_agebins
-from prospect.models.templates import TemplateLibrary, adjust_continuity_agebins
-from prospect.spectral import (SpectralModel, NebularLines, ContinuitySFH,
-                               DustAttenuation, SpeculatorContinuum)
-from prospect.spectral.base import Emitter, ChannelInfo, Output
+from spased.sources import FastStepBasis
+from spased.models.transforms import logsfr_ratios_to_masses, zred_to_agebins
+from spased.models.templates import TemplateLibrary, adjust_continuity_agebins
+from spased.spectral import (SpectralModel, NebularLines, ContinuitySFH,
+                             DustAttenuation, SpeculatorContinuum)
+from spased.spectral.base import Emitter, ChannelInfo, Output
 
 
 class _Grid(Emitter):
@@ -92,7 +92,7 @@ def test_stock_emulator_conventions(sps):
         assert abs(d.mean()) < 0.15 and d.std() < 0.15, (d.mean(), d.std())
 
 
-from prospect.spectral import (ChannelInfo, DustEmission, AGNTorus, YoungStars)
+from spased.spectral import (ChannelInfo, DustEmission, AGNTorus, YoungStars)
 
 
 class _FSPSYoungOld(Emitter):

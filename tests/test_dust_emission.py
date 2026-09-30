@@ -3,10 +3,10 @@
 import numpy as np
 import pytest
 
-from prospect.spectral import data
-from prospect.spectral.base import SpectralModel, param_quantity
-from prospect.spectral.dust_emission import (ln_planck_nu, ModifiedBlackbody, Casey12,
-                                             TwoComponentDust, NDTemplateDust, _nu_weights)
+from spased.spectral import data
+from spased.spectral.base import SpectralModel, param_quantity
+from spased.spectral.dust_emission import (ln_planck_nu, ModifiedBlackbody, Casey12,
+                                           TwoComponentDust, NDTemplateDust, _nu_weights)
 
 WAVE = np.logspace(3, 7.5, 3000)      # 0.1 um - 3 cm
 W_NU = _nu_weights(WAVE)

@@ -2,16 +2,16 @@ Choosing a spectral model
 =========================
 
 The spectrum of each model pixel comes from a
-:py:class:`~prospect.spectral.SpectralModel`, which is built from a list of
+:py:class:`~spased.spectral.SpectralModel`, which is built from a list of
 components. Each component describes one piece of physics: the stellar
 population, nebular emission, dust attenuation, dust emission, an AGN, or
 absorption by the intergalactic medium. This page describes the available
 components and the set-ups that suit common kinds of data.
 
 The stellar light has two interchangeable sources: the **speculator emulator**
-of the Prospector-α model (:py:class:`~prospect.spectral.SpeculatorContinuum`),
+of the Prospector-α model (:py:class:`~spased.spectral.SpeculatorContinuum`),
 and **exact FSPS spectra from precomputed tables**
-(:py:class:`~prospect.spectral.SSPStars`), which works with any star
+(:py:class:`~spased.spectral.SSPStars`), which works with any star
 formation history you choose. Everything else (nebular emission, dust, AGN)
 is the same for both. How the components
 work internally is described in :doc:`/review/spectral_model`,
@@ -63,14 +63,14 @@ model has three components:
        param_ties={"gas_logz": "logzsol"})
    print(sm.describe())
 
-* :py:class:`~prospect.spectral.SpeculatorContinuum` is the stellar emulator.
+* :py:class:`~spased.spectral.SpeculatorContinuum` is the stellar emulator.
   With ``intrinsic=True`` it provides only the dust-free light of the stars
   (and their nebular continuum), split into stars younger and older than
   10 Myr so that birth-cloud dust can be applied to the young ones.
-* :py:class:`~prospect.spectral.NebularLines` adds the nebular emission lines,
+* :py:class:`~spased.spectral.NebularLines` adds the nebular emission lines,
   whose luminosities follow the star formation rate of the last 20 Myr implied
   by the stellar population.
-* :py:class:`~prospect.spectral.DustAttenuation` applies dust: a diffuse
+* :py:class:`~spased.spectral.DustAttenuation` applies dust: a diffuse
   screen (the Kriek & Conroy 2013 curve here) to everything, and an extra
   birth-cloud screen to the young stars and their lines.
 * ``param_ties`` makes the gas-phase metallicity equal to the stellar
@@ -86,7 +86,7 @@ found in, or built into, ``$SPASED_DATA``; see `Exact FSPS stars from tables`_):
 
 .. code-block:: python
 
-   from prospect.spectral.builders.fsps import resolve_nebular
+   from spased.spectral.builders.fsps import resolve_nebular
 
    neb = resolve_nebular()
    sm = SpectralModel(
@@ -98,7 +98,7 @@ found in, or built into, ``$SPASED_DATA``; see `Exact FSPS stars from tables`_):
 or, with the same components chosen for you,
 ``sm, shared, spatial = presets.prospector_alpha(zred=1.2)``.
 
-:py:meth:`~prospect.spectral.SpectralModel.describe` prints how the
+:py:meth:`~spased.spectral.SpectralModel.describe` prints how the
 components are linked and lists every parameter with its default. It is worth
 reading once for every new set-up. For the model above it looks like this
 (abridged):
@@ -154,7 +154,7 @@ The components
        model (Alsing et al. 2020), 1000 Å – 30 µm. Either the dust-free stars
        (``intrinsic=True``) or the full spectrum as the network was trained,
        with dust, dust emission and the AGN torus built in.
-   * - :py:class:`~prospect.spectral.SSPStars`
+   * - :py:class:`~spased.spectral.SSPStars`
      - emitter
      - Exact FSPS stellar spectra (stars only) from precomputed tables, with a
        star formation history of your choice (continuity, Dirichlet, any
@@ -184,16 +184,16 @@ The components
      - emitter
      - Draine & Li (2007) dust emission, normalised by energy balance to the
        luminosity the dust absorbs.
-   * - :py:class:`~prospect.spectral.ModifiedBlackbody`,
-       :py:class:`~prospect.spectral.Casey12`,
-       :py:class:`~prospect.spectral.TwoComponentDust`,
-       :py:class:`~prospect.spectral.NDTemplateDust`
+   * - :py:class:`~spased.spectral.ModifiedBlackbody`,
+       :py:class:`~spased.spectral.Casey12`,
+       :py:class:`~spased.spectral.TwoComponentDust`,
+       :py:class:`~spased.spectral.NDTemplateDust`
      - emitter
      - Other dust emission models, also energy-balanced: a modified
        blackbody, Casey (2012) (blackbody + mid-IR power law), a MAGPHYS-like
        warm birth-cloud + cold ISM model, and any template grid.
    * - :doc:`AGNTorus </review/agn_torus>`,
-       :py:class:`~prospect.spectral.AGNTorusTable`
+       :py:class:`~spased.spectral.AGNTorusTable`
      - emitter
      - The Nenkova et al. (2008) clumpy torus, as in FSPS, or a torus
        template grid such as SKIRTOR; normalised absolutely, to the stars
@@ -205,19 +205,19 @@ The components
    * - :doc:`AGNLines </review/agn_lines>`
      - emitter
      - AGN narrow emission lines with the Richardson et al. (2014) ratios.
-   * - :py:class:`~prospect.spectral.AGNBroadLines`
+   * - :py:class:`~spased.spectral.AGNBroadLines`
      - emitter
      - Broad emission lines (Vanden Berk et al. 2001 ratios) with a common
        velocity width, seen through the same dust as the disk.
-   * - :py:class:`~prospect.spectral.AGNBalmerContinuum`,
-       :py:class:`~prospect.spectral.AGNFeII`
+   * - :py:class:`~spased.spectral.AGNBalmerContinuum`,
+       :py:class:`~spased.spectral.AGNFeII`
      - emitter
      - The broad-line region's Balmer continuum and Fe II pseudo-continuum.
    * - :doc:`IGMAbsorption </review/igm_absorption>`
      - stage
      - Madau (1995) absorption by the intergalactic medium.
-   * - :py:func:`~prospect.spectral.param_quantity`,
-       :py:class:`~prospect.spectral.Derived`,
+   * - :py:func:`~spased.spectral.param_quantity`,
+       :py:class:`~spased.spectral.Derived`,
        :doc:`ContinuitySFH </review/continuity_sfh>`
      - derived
      - Small helpers that turn parameters into the physical quantities other
@@ -257,7 +257,7 @@ attenuated spectrum, including dust emission and the torus, from its own
 lines, with the same parameter values. This mode reproduces fits made before
 the modular model existed.
 
-A few options of :py:class:`~prospect.spectral.SpeculatorContinuum` are worth
+A few options of :py:class:`~spased.spectral.SpeculatorContinuum` are worth
 knowing:
 
 ``max_resolution``
@@ -269,7 +269,7 @@ knowing:
 ``wave_range=(lo, hi)``
    Keeps only rest-frame wavelengths in this range. It makes the network
    cheaper, but it should not be used together with
-   :py:class:`~prospect.spectral.DustEmission`, because the absorbed
+   :py:class:`~spased.spectral.DustEmission`, because the absorbed
    luminosity is integrated over the grid and trimming the UV would lose most
    of it.
 
@@ -283,13 +283,13 @@ A note on redshift: in these networks, redshift only sets the ages of the star
 formation history bins (through the age of the universe), and the training set
 covers :math:`0.5 < z < 2.5`. Below :math:`z = 0.5` the oldest bin reaches
 ages the network never saw, so low-redshift fits deserve a check, for example
-with :py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.component_sed`
+with :py:meth:`~spased.models.jax_scene_model.JaxSceneModel.component_sed`
 and its comparison against FSPS.
 
 Exact FSPS stars from tables
 ----------------------------
 
-:py:class:`~prospect.spectral.SSPStars` computes the stellar continuum as a
+:py:class:`~spased.spectral.SSPStars` computes the stellar continuum as a
 weighted sum of FSPS spectra stored in a table: one matrix product per pixel,
 with no emulator error. The weights come from the star formation history you
 pass in and from the metallicity. It has two modes:
@@ -309,9 +309,9 @@ pass in and from the metallicity. It has two modes:
 
 .. code-block:: python
 
-   from prospect.spectral import (SSPStars, ContinuityBins, DirichletBins, BinnedSFH,
-                                  DelayedTauSFH, ExponentialSFH, ConstantSFH, BurstSFH,
-                                  DoublePowerLawSFH, LogNormalSFH)
+   from spased.spectral import (SSPStars, ContinuityBins, DirichletBins, BinnedSFH,
+                                DelayedTauSFH, ExponentialSFH, ConstantSFH, BurstSFH,
+                                DoublePowerLawSFH, LogNormalSFH)
 
    SSPStars(basis="bins", zred=1.2)                                   # Prospector-α
    SSPStars(basis="ssp", sfh=DelayedTauSFH())                         # tage, tau
@@ -404,14 +404,14 @@ another IMF, and ``auto_build=False`` to forbid building.
 Presets
 ~~~~~~~
 
-:py:func:`~prospect.spectral.presets.prospector_alpha` returns the spectral
+:py:func:`~spased.spectral.presets.prospector_alpha` returns the spectral
 model and the scene configuration of the Prospector-α model (continuity SFH
 with bounded ``logsfr_ratios``, Chabrier IMF, KC13 dust, DL07 dust emission,
 FSPS nebular emission, the Nenkova torus), on either stellar source:
 
 .. code-block:: python
 
-   from prospect.spectral import presets
+   from spased.spectral import presets
 
    sm, shared, spatial = presets.prospector_alpha(zred=1.2)                      # FSPS tables
    sm, shared, spatial = presets.prospector_alpha(zred=1.2, backend="speculator",
@@ -451,7 +451,7 @@ Adding mid-IR bands
 
 With bands in the rest-frame mid-IR, such as WISE W3 and W4 or Spitzer MIPS
 24 µm, the dust emission becomes visible and
-:py:class:`~prospect.spectral.DustEmission` should be added. It re-emits the
+:py:class:`~spased.spectral.DustEmission` should be added. It re-emits the
 luminosity absorbed by the dust stage with Draine & Li (2007) templates, so
 the total infrared luminosity is set by energy balance and adds no free
 parameters; only the shape of the infrared spectrum depends on the
@@ -470,7 +470,7 @@ The emulator's grid ends at 30 µm in the rest frame. A wholly unsupported
 band is rejected during observation preparation, while a partly covered
 band can have missing flux. Check the full throughput, not just the band
 center, and leave unsupported bands out, or use
-:py:class:`~prospect.spectral.SSPStars`, whose FSPS grid extends well beyond
+:py:class:`~spased.spectral.SSPStars`, whose FSPS grid extends well beyond
 30 µm. See :doc:`/review/dust_emission`
 for the shape parameters and the distinction between bolometric energy
 balance and the truncated output spectrum.
@@ -578,7 +578,7 @@ a prior), and ``dust2``, ``dust_index``, ``dust_ratio``, ``fagn`` and
 The legacy emulator basis
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
-A :py:class:`~prospect.sources.jax_speculator_basis.JaxSpeculatorBasis` can
+A :py:class:`~spased.sources.jax_speculator_basis.JaxSpeculatorBasis` can
 still be passed wherever a spectral model is expected. It behaves like the
 previous set-up without ``NebularLines``: the network as trained, with no
 emission lines. Fits made with versions of this basis before the unit fixes
@@ -589,7 +589,7 @@ Blue bands at high redshift
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 When a band reaches below rest-frame Lyα, add
-:py:class:`~prospect.spectral.IGMAbsorption`. The nebular line list includes
+:py:class:`~spased.spectral.IGMAbsorption`. The nebular line list includes
 Lyα with Case B strength and no escape fraction, as in FSPS and Prospector;
 drop it with ``NebularLines(exclude=["Ly-alpha 1215"])`` if that is not
 wanted.
@@ -597,7 +597,7 @@ wanted.
 Dust attenuation options
 ------------------------
 
-:py:class:`~prospect.spectral.DustAttenuation` follows the two-component
+:py:class:`~spased.spectral.DustAttenuation` follows the two-component
 model of FSPS and Prospector. Each channel is seen through a set of *screens*:
 
 ``diffuse``
@@ -661,7 +661,7 @@ diffuse screen for the AGN:
 
 .. code-block:: python
 
-   from prospect.spectral import Screen
+   from spased.spectral import Screen
 
    dust = DustAttenuation(
        "kc13",
@@ -710,7 +710,7 @@ of its own:
 
 .. code-block:: python
 
-   from prospect.spectral import param_quantity
+   from spased.spectral import param_quantity
 
    sm = SpectralModel([SpeculatorContinuum(MODEL_DIR, intrinsic=True, max_resolution=500),
                        NebularLines(), DustAttenuation("kc13"),
@@ -768,7 +768,7 @@ scene model and is differentiable.
 
 .. code-block:: python
 
-   from prospect.spectral import Emitter, Parameter, ChannelInfo, Output, LN10
+   from spased.spectral import Emitter, Parameter, ChannelInfo, Output, LN10
 
    class PowerLawXRB(Emitter):
        channels = {"xrb": ChannelInfo("continuum", attenuated=False)}

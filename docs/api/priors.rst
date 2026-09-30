@@ -1,9 +1,9 @@
 Priors
 ======
 
-.. py:module:: prospect.priors
+.. py:module:: spased.priors
 
-Everything about priors lives in the :py:mod:`prospect.priors` package:
+Everything about priors lives in the :py:mod:`spased.priors` package:
 
 =========================  ===================================================================
 Module                     Contents
@@ -17,15 +17,15 @@ Module                     Contents
 ``gmrf_prior``             :py:class:`GMRFPrior` (smoothness) and the GMRF whitening helpers.
 ``agn_prior``              :py:class:`RadialAGNPrior` (AGN confined to the nucleus).
 ``beta``                   Prospector-beta population priors (import it explicitly:
-                           ``from prospect.priors import beta``; needs astropy).
+                           ``from spased.priors import beta``; needs astropy).
 =========================  ===================================================================
 
 The public names of all modules except ``beta`` are importable from the
-package itself (``from prospect.priors import TopHat, GMRFPrior``). The
+package itself (``from spased.priors import TopHat, GMRFPrior``). The
 spatial priors and ``parameter_prior`` need JAX; the distributions do not.
 
-The old locations, ``prospect.models.priors``, ``prospect.models.priors_beta``,
-``prospect.models.jax_priors`` and ``prospect.models.spatial_priors``, still
+The old locations, ``spased.models.priors``, ``spased.models.priors_beta``,
+``spased.models.jax_priors`` and ``spased.models.spatial_priors``, still
 import the same objects, and results pickled with them still load.
 
 Spatial priors
@@ -40,7 +40,7 @@ mathematics.
 
 .. py:class:: SpatialPrior
 
-   Base class (``prospect.priors.base``). A spatial prior implements one
+   Base class (``spased.priors.base``). A spatial prior implements one
    method, evaluated in JAX on the physical parameter vector:
 
    .. py:method:: log_prior(theta, theta_index, spatial_param_names, spatial_n_per_pixel, n_y, n_x, config_dict=None)
@@ -66,15 +66,15 @@ mathematics.
       The map of spatial parameter ``name``, shape ``(n_y, n_x, n_per_pixel)``.
 
    To add a spatial prior, subclass it in a new module
-   ``prospect/priors/<name>_prior.py`` and export it from
-   ``prospect/priors/__init__.py``. Anything with a ``log_prior`` of this
+   ``spased/priors/<name>_prior.py`` and export it from
+   ``spased/priors/__init__.py``. Anything with a ``log_prior`` of this
    signature also works in a :py:class:`SpatialPriorSet`, subclass or not; the
    samplers only use the class to recognise :py:class:`GMRFPrior` (for the
    whitening and mass-matrix estimators) and :py:class:`RadialAGNPrior`.
 
 .. py:class:: SpatialPriorSet(priors=None)
 
-   A sum of spatial priors (``prospect.priors.base``). A plain list passed to
+   A sum of spatial priors (``spased.priors.base``). A plain list passed to
    the fitting functions is wrapped in one automatically.
 
    .. py:attribute:: priors
@@ -86,7 +86,7 @@ mathematics.
       The sum of the priors' log-densities. ``config_dict`` is forwarded to
       priors with ``requires_config``.
 
-``prospect.priors.gmrf_prior``
+``spased.priors.gmrf_prior``
 ------------------------------
 
 .. py:class:: GMRFPrior(smoothing)
@@ -145,7 +145,7 @@ mathematics.
 
    The inverse of :py:func:`gmrf_whiten_inverse`.
 
-``prospect.priors.agn_prior``
+``spased.priors.agn_prior``
 -----------------------------
 
 .. py:class:: RadialAGNPrior(r_scale=2.0, param_names=None, center=None, off_values=None)
@@ -175,7 +175,7 @@ mathematics.
    or free with ``TopHat(c - half_width, c + half_width)`` priors when
    ``half_width`` is given.
 
-``prospect.priors.parameter_prior``
+``spased.priors.parameter_prior``
 -----------------------------------
 
 .. py:function:: build_log_prior(prior)

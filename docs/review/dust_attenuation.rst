@@ -1,7 +1,7 @@
 Dust screens: DustAttenuation
 =============================
 
-:py:class:`~prospect.spectral.DustAttenuation` applies multiplicative dust
+:py:class:`~spased.spectral.DustAttenuation` applies multiplicative dust
 screens to selected channels. For screens with optical depths
 :math:`\tau_s(\lambda)=\tau_{V,s} k_s(\lambda)`, transmission is
 :math:`\exp[-\sum_s\tau_s(\lambda)]`. Optical depths are dimensionless;
@@ -164,7 +164,7 @@ light passes without dust, so the transmission is
 
 .. code-block:: python
 
-   from prospect.spectral import Screen, Parameter
+   from spased.spectral import Screen, Parameter
 
    dust = DustAttenuation(
        screens={"nuclear": Screen(

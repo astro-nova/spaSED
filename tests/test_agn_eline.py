@@ -4,10 +4,10 @@
 import numpy as np
 
 from sedpy import observate
-from prospect.observation import Spectrum, Photometry
-from prospect.models.sedmodel import AGNSpecModel
-from prospect.models.templates import TemplateLibrary
-from prospect.sources import CSPSpecBasis
+from spased.observation import Spectrum, Photometry
+from spased.models.sedmodel import AGNSpecModel
+from spased.models.templates import TemplateLibrary
+from spased.sources import CSPSpecBasis
 
 
 def test_agn_elines():

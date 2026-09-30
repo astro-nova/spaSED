@@ -51,7 +51,7 @@ coordinates at the MAP can be of order :math:`|L^{\mathsf T}u_{\rm MAP}| \sim
 
 Both are solved by re-centring on a reference point :math:`u_{\rm ref}`, the
 MAP (``u_ref`` in
-:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`,
+:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`,
 ``center_at_init=True`` in the sampler, ``center=True`` in the optimiser).
 First, the sampler's variable becomes the offset from the reference,
 :math:`u = u_{\rm ref} + \mathcal{W}(\mathcal{B}s)`, so positions are of the
@@ -127,7 +127,7 @@ imported:
    jax.config.update("jax_enable_x64", True)
 
 Every precision-sensitive array in the JAX path is created with an explicit
-dtype from one helper, ``prospect.utils.jax_dtype.float_dtype()``, which
+dtype from one helper, ``spased.utils.jax_dtype.float_dtype()``, which
 returns float64 when x64 is enabled and float32 otherwise. The explicit tagging
 also prevents the opposite problem: under x64, an untagged ``jnp.array`` or
 ``jnp.linspace`` (the luminosity-distance grid, for example) defaults to
@@ -152,6 +152,6 @@ When float32 is not enough
 
 If a float32 run with centring, the block preconditioner and an error floor
 still shows high tree-depth saturation, while
-:py:func:`~prospect.fitting.jax_sampling.assess_inverse_mass_matrix` reports a
+:py:func:`~spased.fitting.jax_sampling.assess_inverse_mass_matrix` reports a
 well-conditioned geometry, precision becomes a suspect. A float64 run of a
 smaller grid or cutout, which fits in memory, is the direct test.

@@ -3,9 +3,9 @@ import time, sys
 import numpy as np
 from sedpy.observate import load_filters
 
-from prospect import prospect_args
-from prospect.fitting import fit_model
-from prospect.io import write_results as writer
+from spased import prospect_args
+from spased.fitting import fit_model
+from spased.io import write_results as writer
 
 
 # --------------
@@ -74,8 +74,8 @@ def build_model(object_redshift=0.0, fixed_metallicity=None, add_duste=False,
         distance, and fit, e.g., absolute magnitudes (by setting
         luminosity_distance to 1e-5 (10pc))
     """
-    from prospect.models.templates import TemplateLibrary
-    from prospect.models import priors, sedmodel
+    from spased.models.templates import TemplateLibrary
+    from spased.models import priors, sedmodel
 
     # --- Get a basic delay-tau SFH parameter set. ---
     # This has 5 free parameters:
@@ -188,7 +188,7 @@ def build_obs(objid=0, phottable='demo_photometry.dat',
     # import astropy.io.fits as pyfits
     # catalog = pyfits.getdata(phottable)
 
-    from prospect.utils.obsutils import fix_obs
+    from spased.utils.obsutils import fix_obs
 
     # Here we will read in an ascii catalog of magnitudes as a numpy structured
     # array
@@ -242,7 +242,7 @@ def build_obs(objid=0, phottable='demo_photometry.dat',
 # --------------
 
 def build_sps(zcontinuous=1, compute_vega_mags=False, **extras):
-    from prospect.sources import CSPSpecBasis
+    from spased.sources import CSPSpecBasis
     sps = CSPSpecBasis(zcontinuous=zcontinuous,
                        compute_vega_mags=compute_vega_mags)
     return sps
@@ -332,7 +332,7 @@ if __name__ == '__main__':
 
     # ensure that each processor runs its own version of FSPS
     # this ensures no cross-over memory usage
-    from prospect.fitting import lnprobfn
+    from spased.fitting import lnprobfn
     from functools import partial
     lnprobfn_fixed = partial(lnprobfn, sps=sps)
 

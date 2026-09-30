@@ -1,7 +1,7 @@
 Star formation history: ContinuitySFH
 ======================================
 
-:py:class:`~prospect.spectral.ContinuitySFH` is a derived-quantity provider,
+:py:class:`~spased.spectral.ContinuitySFH` is a derived-quantity provider,
 not an emitter. It converts formed mass and adjacent SFR ratios into
 piecewise-constant star formation, supplying ``mass_formed`` and
 ``sfr_young`` to other components. The stock stellar emulator already does
@@ -93,7 +93,7 @@ Other star formation histories
 
 ``ContinuitySFH`` serves the emulator, whose continuity history is fixed by
 its training. The table-based stellar source
-:py:class:`~prospect.spectral.SSPStars` instead takes its history as an
+:py:class:`~spased.spectral.SSPStars` instead takes its history as an
 argument and computes ``sfr_young`` and ``mass_formed`` itself, so it needs no
 separate provider. Its histories are ``ContinuityBins`` (the same
 ``logsfr_ratios`` as here), ``DirichletBins``, ``BinnedSFH`` for either on

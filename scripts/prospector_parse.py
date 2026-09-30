@@ -2,9 +2,9 @@ import sys
 from copy import deepcopy
 import numpy as np
 
-from prospect.utils import prospect_args
-from prospect.fitting import fit_model
-from prospect.io import write_results as writer
+from spased.utils import prospect_args
+from spased.fitting import fit_model
+from spased.io import write_results as writer
 
 
 def build_model(zred=0.0, add_neb=True, **extras):
@@ -24,8 +24,8 @@ def build_model(zred=0.0, add_neb=True, **extras):
         A SedModel instance
     """
     # --- Get a basic delay-tau SFH parameter set. ---
-    from prospect.models import SedModel
-    from prospect.models.templates import TemplateLibrary
+    from spased.models import SedModel
+    from spased.models.templates import TemplateLibrary
     model_params = TemplateLibrary["parametric_sfh"]
 
     # --- Augment the basic model ----
@@ -60,7 +60,7 @@ def build_sps(zcontinuous=1, **extras):
     :returns sps:
         An *sps* object.
     """
-    from prospect.sources import CSPSpecBasis
+    from spased.sources import CSPSpecBasis
     sps = CSPSpecBasis(zcontinuous=zcontinuous,
                        compute_vega_mags=False)
     return sps

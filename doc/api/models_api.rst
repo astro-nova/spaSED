@@ -1,20 +1,20 @@
-prospect.models
+spased.models
 ===============
 
-prospect.models
+spased.models
 ---------------
 
-.. automodule:: prospect.models
+.. automodule:: spased.models
    :members: ProspectorParams, SpecModel, PolySpecModel, SplineSpecModel
 
-prospect.models.priors
+spased.models.priors
 ----------------------
 
-.. automodule:: prospect.models.priors
+.. automodule:: spased.models.priors
    :members: Prior
 
-prospect.models.transforms
+spased.models.transforms
 --------------------------
 
-.. automodule:: prospect.models.transforms
+.. automodule:: spased.models.transforms
    :members:

@@ -38,9 +38,9 @@ writes output.
 
         if __name__ == "__main__":
             import time
-            from prospect.fitting import fit_model
-            from prospect.io import write_results as writer
-		    from prospect import prospect_args
+            from spased.fitting import fit_model
+            from spased.io import write_results as writer
+		    from spased import prospect_args
 
             # --- Get the default argument parser ---
             parser = prospect_args.get_parser()
@@ -94,7 +94,7 @@ You can inspect the default set of arguments and their default values as follows
 
 .. code-block:: python
 
-		from prospect import prospect_args
+		from spased import prospect_args
 		parser = prospect_args.get_parser()
 		parser.print_help()
 
@@ -157,9 +157,9 @@ the fit:
 
         if __name__ == "__main__":
             import time
-            from prospect.fitting import fit_model
-            from prospect.io import write_results as writer
-		    from prospect import prospect_args
+            from spased.fitting import fit_model
+            from spased.io import write_results as writer
+		    from spased import prospect_args
 
             # Get the default argument parser
             parser = prospect_args.get_parser()
@@ -208,7 +208,7 @@ the fit:
 
         # ensure that each processor runs its own version of FSPS
         # this ensures no cross-over memory usage
-        from prospect.fitting import lnprobfn
+        from spased.fitting import lnprobfn
         from functools import partial
         lnprobfn_fixed = partial(lnprobfn, sps=sps)
 

@@ -5,7 +5,7 @@ This page describes the terms of the log-posterior: the likelihood of the
 images, the priors on individual parameters, the transformation of bounded
 parameters to an unconstrained space and its Jacobian, and the spatial priors
 that link pixels. They are assembled by
-:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`
+:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`
 into one pure JAX function, which the optimiser, the mass-matrix estimators and
 the sampler all use. The reparameterisations and the re-centring that are
 layered on top for sampling are described in :doc:`preconditioning` and
@@ -37,7 +37,7 @@ keeps the log-posterior of order the number of pixels rather than of order
 :math:`10^6` for fluxes in maggies. A noise parameter that depended on
 :math:`\theta` would make this term informative again; none exists in the 2D
 path. For the same reason, the scene likelihood accepts only Prospector's
-base :py:class:`~prospect.likelihood.noise_model.NoiseModel`, and refuses noise
+base :py:class:`~spased.likelihood.noise_model.NoiseModel`, and refuses noise
 models with outlier fractions or covariance kernels rather than silently
 ignoring them.
 
@@ -69,7 +69,7 @@ Priors on individual parameters
 
 Each free parameter has a prior in Prospector's form, expanded element-wise to
 all pixels of a spatial parameter. The log-posterior evaluates the full,
-normalised log-density of each (``prospect.priors.parameter_prior``), for an
+normalised log-density of each (``spased.priors.parameter_prior``), for an
 allow-list of classes with JAX implementations:
 
 .. list-table::
@@ -168,19 +168,19 @@ parameters that pile up against a bound mix more slowly.
 Spatial priors
 --------------
 
-Each spatial prior is a subclass of :py:class:`~prospect.priors.SpatialPrior`
-in its own module of :py:mod:`prospect.priors` (``gmrf_prior``,
+Each spatial prior is a subclass of :py:class:`~spased.priors.SpatialPrior`
+in its own module of :py:mod:`spased.priors` (``gmrf_prior``,
 ``agn_prior``). Spatial priors are functions of the whole parameter vector, evaluated on the
 physical :math:`\theta`, so that their scales have direct physical meaning.
 Several can be combined in a
-:py:class:`~prospect.priors.SpatialPriorSet`, which adds their
+:py:class:`~spased.priors.SpatialPriorSet`, which adds their
 log-densities; the loop over priors is unrolled when the function is traced,
 so it adds no run-time overhead.
 
 The GMRF smoothness prior
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
-:py:class:`~prospect.priors.GMRFPrior` is a first-order
+:py:class:`~spased.priors.GMRFPrior` is a first-order
 Gaussian Markov random field on the 4-connected pixel grid. For a map
 :math:`x` of one parameter,
 
@@ -233,7 +233,7 @@ express a gentle preference for smoothness.
 The radial AGN prior
 ~~~~~~~~~~~~~~~~~~~~
 
-:py:class:`~prospect.priors.RadialAGNPrior` encodes the
+:py:class:`~spased.priors.RadialAGNPrior` encodes the
 expectation that AGN emission is nuclear. For each listed parameter,
 
 .. math::
@@ -266,7 +266,7 @@ The assembled log-posterior
 ---------------------------
 
 In the unconstrained coordinates the function built by
-:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`
+:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`
 evaluates
 
 .. math::

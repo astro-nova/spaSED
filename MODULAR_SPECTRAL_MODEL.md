@@ -1,4 +1,4 @@
-# Modular spectral model (`prospect.spectral`)
+# Modular spectral model (`spased.spectral`)
 
 This documents how the per-pixel spectrum is built in spaSED: the component system, the unit
 and log conventions that were tested along the way, and how to use and extend it. The main use
@@ -79,10 +79,10 @@ Canonical units inside the framework:
 ## Use case: speculator for the stellar templates, modules for the rest
 
 ```python
-from prospect.spectral import (SpectralModel, SpeculatorContinuum, NebularLines, DustAttenuation,
-                               DustEmission, AGNTorus)
-from prospect import priors
-from prospect.models import JaxSceneModel, PixelGrid
+from spased.spectral import (SpectralModel, SpeculatorContinuum, NebularLines, DustAttenuation,
+                             DustEmission, AGNTorus)
+from spased import priors
+from spased.models import JaxSceneModel, PixelGrid
 
 sm = SpectralModel([
     SpeculatorContinuum(model_dir, intrinsic=True,   # dust-free stars + nebular continuum
@@ -244,11 +244,11 @@ per channel, so there is no emulator error and no per-pixel × per-age × wavele
 
 ```python
 # on the server, once per redshift:  python scripts/build_spased_data.py prospector-alpha --zred 0.3
-from prospect.spectral import presets
+from spased.spectral import presets
 sm, shared, spatial = presets.prospector_alpha(0.3)                   # fsps_bins backend
 sm, shared, spatial = presets.prospector_alpha(0.3, backend="speculator", speculator_dir=d)
 
-neb = resolve_nebular()            # prospect.spectral.builders.fsps; built on first use
+neb = resolve_nebular()            # spased.spectral.builders.fsps; built on first use
 sm = SpectralModel([SSPStars(basis="ssp", sfh=DelayedTauSFH()),     # grid found or built
                     NebularLines(table=neb["lines"]), NebularContinuum(table=neb["cont"]),
                     DustAttenuation("salim18"), Casey12()])
@@ -407,7 +407,7 @@ sm = SpectralModel([SpeculatorContinuum(model_dir), NebularLines(),
 ### Untying a link
 
 ```python
-from prospect.spectral import param_quantity
+from spased.spectral import param_quantity
 sm = SpectralModel([SpeculatorContinuum(model_dir), NebularLines(),
                     param_quantity("sfr_young", "log_sfr_young", log=True)],
                    ties={"sfr_young": "from:log_sfr_young"})   # nebular SFR free per pixel
@@ -435,7 +435,7 @@ out of `scene_configs`, listed under "Tied parameters" by `describe()`, and sett
 
 ```python
 import numpy as np
-from prospect.spectral import Emitter, Parameter, ChannelInfo, Output, LN10
+from spased.spectral import Emitter, Parameter, ChannelInfo, Output, LN10
 
 class PowerLawXRB(Emitter):
     channels = {"xrb": ChannelInfo("continuum", attenuated=False)}
@@ -471,7 +471,7 @@ screen, with a warning.
 ### Data tables
 
 All are built from `$SPS_HOME` by `scripts/build_spectral_tables.py`, with MIST + Chabrier and
-FSPS's own constants, and shipped in `prospect/spectral/data`:
+FSPS's own constants, and shipped in `spased/spectral/data`:
 
 | file | content | size |
 |---|---|---|
@@ -547,7 +547,7 @@ the relative overheads should be smaller.
 5. Defaults for network inputs missing from the config differ from the legacy basis:
    `dust_ratio` = 1 (legacy `dust1_fraction` fell back to 0) and `agn_tau` = 20 (legacy 0 →
    floored to 5). With all inputs explicit the two paths are identical (tested).
-6. `import prospect` no longer needs `$SPS_HOME` (the Nenkova file loads lazily). `pyproject.toml`
+6. `import spased` no longer needs `$SPS_HOME` (the Nenkova file loads lazily). `pyproject.toml`
    had an unterminated string that stopped pytest from starting; fixed, and the data tables ship
    as package data.
 7. `profile_forward_model` in `fitting/diagnostics.py` profiles the new stages.
@@ -584,9 +584,9 @@ the relative overheads should be smaller.
 
 ## Files
 
-New: `prospect/spectral/{__init__,base,speculator,young,nebular,dust_emission,agn,attenuation,igm,sfh,cosmology,build_tables}.py`,
-`prospect/spectral/data/*.npz`, `scripts/build_spectral_tables.py`,
+New: `spased/spectral/{__init__,base,speculator,young,nebular,dust_emission,agn,attenuation,igm,sfh,cosmology,build_tables}.py`,
+`spased/spectral/data/*.npz`, `scripts/build_spectral_tables.py`,
 `tests/test_spectral_model.py`, `tests/test_spectral_fsps.py`.
 Modified: `models/scene_model.py`, `models/jax_scene_model.py`, `sources/speculator_basis.py`,
 `sources/jax_speculator_basis.py`, `sources/fake_fsps.py`, `fitting/diagnostics.py`,
-`fitting/jax_sampling.py` (docstring), `prospect/__init__.py`, `pyproject.toml`, `CLAUDE.md`.
+`fitting/jax_sampling.py` (docstring), `spased/__init__.py`, `pyproject.toml`, `CLAUDE.md`.

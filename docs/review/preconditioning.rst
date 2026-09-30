@@ -97,7 +97,7 @@ matrix.
 Estimating a diagonal mass matrix
 ---------------------------------
 
-:py:func:`~prospect.fitting.jax_sampling.estimate_diag_inverse_mass_matrix`
+:py:func:`~spased.fitting.jax_sampling.estimate_diag_inverse_mass_matrix`
 estimates the diagonal of :math:`H` at the MAP with Hutchinson's estimator
 (Hutchinson 1989): for random vectors :math:`v` with independent :math:`\pm1`
 entries,
@@ -127,7 +127,7 @@ inverse blocks :math:`H_p^{-1}`.
 Hutchinson blocks
 ~~~~~~~~~~~~~~~~~
 
-:py:func:`~prospect.fitting.jax_sampling.estimate_block_diag_inverse_mass_matrix`
+:py:func:`~spased.fitting.jax_sampling.estimate_block_diag_inverse_mass_matrix`
 extends Hutchinson's identity to blocks. With a random :math:`\pm1` vector
 :math:`v`, and :math:`v_p` its entries for pixel :math:`p`,
 
@@ -146,7 +146,7 @@ cheaper.
 Exact Gauss–Newton blocks
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
-:py:func:`~prospect.fitting.jax_sampling.estimate_gn_block_diag_imm` computes
+:py:func:`~spased.fitting.jax_sampling.estimate_gn_block_diag_imm` computes
 the Gauss–Newton data blocks deterministically. For each pixel :math:`p` and
 each of its :math:`k` parameter values, a Jacobian–vector product along the
 corresponding unit vector gives a column of :math:`J_p = \partial(\hat d/\sigma)/
@@ -163,7 +163,7 @@ memory. This estimator is the reference implementation.
 Fast exact Gauss–Newton blocks
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-:py:func:`~prospect.fitting.jax_sampling.estimate_gn_block_diag_imm_fast`
+:py:func:`~spased.fitting.jax_sampling.estimate_gn_block_diag_imm_fast`
 computes the same blocks at a small fraction of the cost by using the two
 structural properties of the forward model. Write :math:`\mathcal{A}_b` for the
 linear map of band :math:`b` and :math:`g_{p,b} = \partial m_{pb}/\partial u_p`
@@ -366,7 +366,7 @@ diagonal adapted on top).
 Measuring the conditioning
 --------------------------
 
-:py:func:`~prospect.fitting.jax_sampling.assess_inverse_mass_matrix` measures
+:py:func:`~spased.fitting.jax_sampling.assess_inverse_mass_matrix` measures
 how well a choice of preconditioner works, before a long run. It builds the
 log-posterior with the same reparameterisations as the sampler, maps the MAP
 into those coordinates, and studies the preconditioned Hessian
@@ -393,7 +393,7 @@ helps). A diagonal far below one with ``mass_chol`` and whitening usually means
 the GMRF was counted twice. A negative :math:`\lambda_{\min}` means the point
 is not a mode, and the MAP needs more optimisation. The gradient-ratio
 "condition" printed by
-:py:func:`~prospect.fitting.diagnostics.diagnose_posterior` is only a
+:py:func:`~spased.fitting.diagnostics.diagnose_posterior` is only a
 pre-preconditioning warning sign; this is the measurement of the geometry the
 sampler actually sees.
 

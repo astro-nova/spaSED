@@ -4,9 +4,9 @@
 import numpy as np
 import pytest
 
-from prospect.sources import CSPSpecBasis
-from prospect.models import SpecModel, templates
-from prospect.observation import Spectrum, Photometry, Lines
+from spased.sources import CSPSpecBasis
+from spased.models import SpecModel, templates
+from spased.observation import Spectrum, Photometry, Lines
 
 
 @pytest.fixture(scope="module")
@@ -124,8 +124,8 @@ def lnlike_testing(build_sps):
     model = build_model(add_neb=True)
     sps = build_sps
 
-    from prospect.likelihood.likelihood import compute_lnlike
-    from prospect.fitting import lnprobfn
+    from spased.likelihood.likelihood import compute_lnlike
+    from spased.fitting import lnprobfn
 
     predictions, x = model.predict(model.theta, observations, sps=sps)
     lnp_data = [compute_lnlike(pred, obs, vectors={}) for pred, obs

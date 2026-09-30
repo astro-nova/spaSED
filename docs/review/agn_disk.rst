@@ -1,7 +1,7 @@
 AGN accretion disk: AGNDisk
 ===========================
 
-:py:class:`~prospect.spectral.AGNDisk` supplies a phenomenological AGN
+:py:class:`~spased.spectral.AGNDisk` supplies a phenomenological AGN
 continuum. It describes a spectral shape and its luminosity; it does not
 solve an accretion-disk structure or infer black-hole mass, accretion rate,
 inclination or spin. It adds neither a torus nor emission lines.

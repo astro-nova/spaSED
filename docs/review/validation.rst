@@ -123,10 +123,10 @@ Some checks depend on the data and are best run on each new fit:
 
 * the fast Gauss–Newton blocks against the reference estimator on a small
   grid;
-* :py:func:`~prospect.fitting.jax_sampling.assess_inverse_mass_matrix` with the
+* :py:func:`~spased.fitting.jax_sampling.assess_inverse_mass_matrix` with the
   chosen preconditioner;
 * the FSPS comparison of
-  :py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.component_sed`
+  :py:meth:`~spased.models.jax_scene_model.JaxSceneModel.component_sed`
   (``sps=``) for a few pixels, especially below :math:`z = 0.5`;
 * the residual images at the MAP and after sampling;
 * convergence across chains with different seeds.

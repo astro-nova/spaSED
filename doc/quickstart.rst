@@ -45,7 +45,7 @@ include an empty Spectrum data set to force a prediction of the full spectrum.
 .. code:: python
 
     from sedpy.observate import load_filters
-    from prospect.observation import Photometry, Spectrum
+    from spased.observation import Photometry, Spectrum
 
     filters = load_filters([f"sdss_{b}0" for b in bands])
     maggies = np.array([10**(-0.4 * cat[0][f"cModelMag_{b}"]) for b in bands])
@@ -78,14 +78,14 @@ we'll just change the prior distribution for stellar mass, as an example.
 .. code:: python
 
     # Get a baseline set of model parameters
-    from prospect.models.templates import TemplateLibrary
-    from prospect.models import SpecModel
+    from spased.models.templates import TemplateLibrary
+    from spased.models import SpecModel
     model_params = TemplateLibrary["parametric_sfh"]
     model_params.update(TemplateLibrary["nebular"])
     model_params["zred"]["init"] = obs["redshift"]
 
     # Adjust the prior for mass, giving a wider range
-    from prospect.models import priors
+    from spased.models import priors
     model_params["mass"]["prior"] = priors.LogUniform(mini=1e6, maxi=1e13)
 
     # Instantiate the model using this parameter dictionary
@@ -104,7 +104,7 @@ spectral and isochrone libraries are being used.
 
 .. code:: python
 
-    from prospect.sources import CSPSpecBasis
+    from spased.sources import CSPSpecBasis
     sps = CSPSpecBasis(zcontinuous=1)
     print(sps.ssp.libraries)
 
@@ -141,7 +141,7 @@ it should still take of order tens of minutes.
 
 .. code:: python
 
-    from prospect.fitting import lnprobfn, fit_model
+    from spased.fitting import lnprobfn, fit_model
 
     # just the photometry
     obs = [observations[1]]
@@ -167,7 +167,7 @@ as follows:
 
 .. code:: python
 
-    from prospect.io import write_results as writer
+    from spased.io import write_results as writer
     writer.write_hdf5("./quickstart_dynesty_mcmc.h5",
                       config=fitting_kwargs,
                       model=model,
@@ -187,7 +187,7 @@ information we can use the built-in reader.
 
 .. code:: python
 
-    from prospect.io import read_results as reader
+    from spased.io import read_results as reader
     hfile = "./quickstart_dynesty_mcmc.h5"
     out, out_obs, out_model = reader.results_from(hfile)
 
@@ -203,12 +203,12 @@ probablity posterior sample as well.
 .. code:: python
 
     import matplotlib.pyplot as pl
-    from prospect.plotting import corner
+    from spased.plotting import corner
     nsamples, ndim = out["chain"].shape
     cfig, axes = pl.subplots(ndim, ndim, figsize=(10,9))
     #axes = corner.allcorner(out["chain"].T, out["theta_labels"], axes, weights=out["weights"], color="royalblue", show_titles=True)
 
-    from prospect.plotting.utils import best_sample
+    from spased.plotting.utils import best_sample
     pbest = best_sample(out)
     corner.scatter(pbest[:, None], axes, color="firebrick", marker="o")
 
@@ -252,7 +252,7 @@ previously.
 
 .. code:: python
 
-    from prospect.plotting.utils import sample_posterior
+    from spased.plotting.utils import sample_posterior
     # Here we fairly and randomly choose a posterior sample
     p = sample_posterior(out["chain"], weights=out["weights"], nsample=1)
     # show this sample in the corner plot

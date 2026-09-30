@@ -35,23 +35,23 @@ A single fit therefore handles multi-resolution data (e.g. HST at 0.1"/pix along
 
 ## Architecture
 
-spaSED is built as a layer on top of Prospector: it reuses Prospector's parameter handling, prior distributions (now in their own `prospect.priors` package, next to the spatial priors) and noise model, while the forward model and log-posterior are written in JAX so that the whole posterior is differentiable. The stellar spectrum comes either from the speculator emulator of Prospector-α or from exact FSPS tables with any star formation history. That is what makes gradient-based optimisation and sampling of thousands of parameters practical. The 2D model is JAX-only; the old numpy scene model was removed.
+spaSED is built as a layer on top of Prospector: it reuses Prospector's parameter handling, prior distributions (now in their own `spased.priors` package, next to the spatial priors) and noise model, while the forward model and log-posterior are written in JAX so that the whole posterior is differentiable. The stellar spectrum comes either from the speculator emulator of Prospector-α or from exact FSPS tables with any star formation history. That is what makes gradient-based optimisation and sampling of thousands of parameters practical. The 2D model is JAX-only; the old numpy scene model was removed.
 
 ### Main components
 
 | Module | Class / function | Purpose |
 |--------|-------|---------|
-| `prospect.models.pixel_grid` | `PixelGrid` | The model's spatial grid (size, pixel scale, centre) |
-| `prospect.observation.image_observation` | `ImageObservation` | One image (flux, uncertainty, mask, PSF, filter) per band |
-| `prospect.spectral` | `SpectralModel` and its components | The per-pixel spectrum: stars (emulator or FSPS tables with a chosen SFH), nebular emission, dust, AGN |
-| `prospect.spectral.data`, `.builders`, `.presets` | `load_table`, `resolve_*`, `prospector_alpha` | The `$SPASED_DATA` table index and its builders; named model configurations |
-| `prospect.models.jax_scene_model` | `JaxSceneModel` | Parameters → model images, the log-posterior, SED extraction |
-| `prospect.models.initialization` | `initialize_logmass_from_image`, `fit_sersic_2d` | Starting `logmass` maps from a reference image |
-| `prospect.priors` | `TopHat`, `Normal`, ...; `SpatialPrior`, `GMRFPrior`, `RadialAGNPrior`, `SpatialPriorSet` | All priors: the per-parameter distributions and the spatial priors (one module each: `gmrf_prior`, `agn_prior`), GMRF whitening |
-| `prospect.priors.parameter_prior` | `build_parameter_log_prior` | JAX log-densities of the parameter priors |
-| `prospect.models.image_geometry` | overlap matrices, `resample_flux`, `resample_psf` | Exact pixel geometry for resampling images and PSFs |
-| `prospect.fitting.jax_sampling` | `run_jax_optimize`, `estimate_gn_block_diag_imm_fast`, `run_jax_nuts`, ... | MAP, mass-matrix estimation and NUTS |
-| `prospect.fitting.diagnostics` | `profile_forward_model`, `diagnose_posterior` | Timing and posterior checks before a long run |
+| `spased.models.pixel_grid` | `PixelGrid` | The model's spatial grid (size, pixel scale, centre) |
+| `spased.observation.image_observation` | `ImageObservation` | One image (flux, uncertainty, mask, PSF, filter) per band |
+| `spased.spectral` | `SpectralModel` and its components | The per-pixel spectrum: stars (emulator or FSPS tables with a chosen SFH), nebular emission, dust, AGN |
+| `spased.spectral.data`, `.builders`, `.presets` | `load_table`, `resolve_*`, `prospector_alpha` | The `$SPASED_DATA` table index and its builders; named model configurations |
+| `spased.models.jax_scene_model` | `JaxSceneModel` | Parameters → model images, the log-posterior, SED extraction |
+| `spased.models.initialization` | `initialize_logmass_from_image`, `fit_sersic_2d` | Starting `logmass` maps from a reference image |
+| `spased.priors` | `TopHat`, `Normal`, ...; `SpatialPrior`, `GMRFPrior`, `RadialAGNPrior`, `SpatialPriorSet` | All priors: the per-parameter distributions and the spatial priors (one module each: `gmrf_prior`, `agn_prior`), GMRF whitening |
+| `spased.priors.parameter_prior` | `build_parameter_log_prior` | JAX log-densities of the parameter priors |
+| `spased.models.image_geometry` | overlap matrices, `resample_flux`, `resample_psf` | Exact pixel geometry for resampling images and PSFs |
+| `spased.fitting.jax_sampling` | `run_jax_optimize`, `estimate_gn_block_diag_imm_fast`, `run_jax_nuts`, ... | MAP, mass-matrix estimation and NUTS |
+| `spased.fitting.diagnostics` | `profile_forward_model`, `diagnose_posterior` | Timing and posterior checks before a long run |
 
 ### Design notes
 
@@ -68,13 +68,13 @@ A fit of optical to near-IR images: MAP, a per-pixel mass matrix at the MAP, the
 
 ```python
 import numpy as np
-from prospect import priors
-from prospect.models import JaxSceneModel, PixelGrid, initialize_logmass_from_image
-from prospect.priors import GMRFPrior
-from prospect.observation import ImageObservation
-from prospect.spectral import SpectralModel, SpeculatorContinuum, NebularLines, DustAttenuation
-from prospect.fitting import run_jax_optimize, run_jax_nuts
-from prospect.fitting.jax_sampling import estimate_gn_block_diag_imm_fast
+from spased import priors
+from spased.models import JaxSceneModel, PixelGrid, initialize_logmass_from_image
+from spased.priors import GMRFPrior
+from spased.observation import ImageObservation
+from spased.spectral import SpectralModel, SpeculatorContinuum, NebularLines, DustAttenuation
+from spased.fitting import run_jax_optimize, run_jax_nuts
+from spased.fitting.jax_sampling import estimate_gn_block_diag_imm_fast
 
 # 1. The model grid: 40 x 40 pixels of 0.05", a 2" x 2" field
 grid = PixelGrid(n_x=40, n_y=40, pixel_scale=0.05)
@@ -140,7 +140,7 @@ print(np.median(logmass, axis=0))
 
 ## The Spectral Model
 
-The spectrum at each model pixel comes from a `SpectralModel` (`prospect.spectral`), built from components:
+The spectrum at each model pixel comes from a `SpectralModel` (`spased.spectral`), built from components:
 
 - **The stellar emulator**, `SpeculatorContinuum`: the [speculator](https://arxiv.org/abs/1911.11778) networks (Alsing et al., 2020) trained on the Prospector-α model, covering 1000 Å to 30 µm in three stitched sub-networks. The networks are read from their pickles without TensorFlow, and the forward pass runs in JAX. With `intrinsic=True` (recommended) they provide only the dust-free stars, split into stars younger and older than 10 Myr so that birth-cloud dust can be applied to the young ones, as in FSPS.
 - **Exact FSPS stars**, `SSPStars`: a weighted sum of precomputed FSPS spectra, with no emulator error and a star formation history of your choice: continuity or Dirichlet bins (reproducing Prospector's `FastStepBasis` exactly), `BinnedSFH` in any age bins, or delayed-τ, exponential, constant, burst, double-power-law and log-normal SFHs. The tables live in `$SPASED_DATA` (default `~/.spased`), each with a readable `.json` record of how it was built and an entry in `index.json`; components find them by their build parameters and build missing ones when python-fsps is available (`scripts/build_spased_data.py` builds them explicitly).
@@ -156,7 +156,7 @@ The stock networks were trained on FSPS spectra that include dust attenuation, d
 
 ## Model Parameters
 
-These are all the parameters the spectral modules in `prospect.spectral` can take. A parameter is only fitted if you give it a prior (`free=` in `scene_configs`, or `isfree=True` in a hand-written config); everything else stays fixed at its default, so a longer list here does not mean more free parameters. `print(sm.describe())` lists the parameters of the model you actually built, with the defaults it will use.
+These are all the parameters the spectral modules in `spased.spectral` can take. A parameter is only fitted if you give it a prior (`free=` in `scene_configs`, or `isfree=True` in a hand-written config); everything else stays fixed at its default, so a longer list here does not mean more free parameters. `print(sm.describe())` lists the parameters of the model you actually built, with the defaults it will use.
 
 The *range* column means one of three things:
 
@@ -260,7 +260,7 @@ A tied parameter stops being a parameter of the model. It disappears from `scene
 
 ### Parameter priors
 
-Priors are given in the usual Prospector form (`from prospect import priors`, then `priors.TopHat(...)`), and the log-posterior evaluates their full densities in JAX. The supported classes are `Uniform`, `TopHat`, `Normal`, `StudentT`, `ClippedNormal`, `LogUniform`, `LogNormal` and `Beta`; any other prior raises an error rather than being silently treated as flat. Every free parameter needs a prior.
+Priors are given in the usual Prospector form (`from spased import priors`, then `priors.TopHat(...)`), and the log-posterior evaluates their full densities in JAX. The supported classes are `Uniform`, `TopHat`, `Normal`, `StudentT`, `ClippedNormal`, `LogUniform`, `LogNormal` and `Beta`; any other prior raises an error rather than being silently treated as flat. Every free parameter needs a prior.
 
 The optimiser and the sampler work in an unconstrained space. A parameter with two finite bounds is mapped through a sigmoid, one with a single bound through an exponential, and an unbounded one is left as it is; the Jacobian of the transform is included when sampling. Samples and the MAP are returned in physical units.
 
@@ -268,14 +268,14 @@ Bounded priors are the natural choice for parameters with physical or training l
 
 ### Spatial priors
 
-Spatial priors couple the pixels and are the main regularisation of a fit. Pass them as a list or a `SpatialPriorSet`. They live in `prospect.priors`, one module per prior (`gmrf_prior.py`, `agn_prior.py`), all subclasses of `SpatialPrior`.
+Spatial priors couple the pixels and are the main regularisation of a fit. Pass them as a list or a `SpatialPriorSet`. They live in `spased.priors`, one module per prior (`gmrf_prior.py`, `agn_prior.py`), all subclasses of `SpatialPrior`.
 
 | Prior | Class | Description |
 |-------|-------|-------------|
 | GMRF | `GMRFPrior(smoothing={name: λ})` | Penalises differences between 4-connected neighbouring pixels, in units of the parameter's prior scale `s`: `ln p = -λ/2 Σ ((x_i - x_j) / s)²`. For a parameter with several values per pixel (`logsfr_ratios`) each component is smoothed with the same λ and its own `s`. |
 | Radial AGN | `RadialAGNPrior(r_scale, param_names, center, off_values)` | Pulls an AGN amplitude to its "no AGN" value away from the AGN centre: `ln p = -½ Σ (r_i / r_scale)² (x_i - x_off)²`, with `r_i` in model pixels. `x_off` defaults to the lower bound of the parameter's prior; the centre defaults to the grid midpoint. Default `param_names=["fagn", "fagn_bbb", "log_fagn_bbb"]`; only spatial parameters are affected. |
 
-λ is dimensionless: it is a precision on neighbour differences measured in units of `s`, the half-width of the parameter's prior's central 68% interval (σ for a `Normal`, 0.34 × the width of a `TopHat`; `prospect.priors.gmrf_prior_scale`). The same λ therefore means the same smoothness relative to the prior for every parameter. Each penalty term has width `s/√λ`, so λ = 100 allows steps of up to about 0.1 prior widths from one pixel to the next (under the prior alone the typical interior step is `s/√(2λ)`, since every pixel has four neighbours), and λ ≈ 1 means almost no smoothing. `prospect.priors.lambda_from_pixel_sigma(sigma, prior)` converts a step in the parameter's own units into λ, `(s/sigma)²`. Every pixel must have the same prior. Finer model grids have more similar neighbours and call for larger λ. Some starting points, for the priors in the example above (`s` = 2.73 dex for `logmass`, 0.74 dex for `logzsol`, 3.41 for `logsfr_ratios`, 1.37 for `dust2`):
+λ is dimensionless: it is a precision on neighbour differences measured in units of `s`, the half-width of the parameter's prior's central 68% interval (σ for a `Normal`, 0.34 × the width of a `TopHat`; `spased.priors.gmrf_prior_scale`). The same λ therefore means the same smoothness relative to the prior for every parameter. Each penalty term has width `s/√λ`, so λ = 100 allows steps of up to about 0.1 prior widths from one pixel to the next (under the prior alone the typical interior step is `s/√(2λ)`, since every pixel has four neighbours), and λ ≈ 1 means almost no smoothing. `spased.priors.lambda_from_pixel_sigma(sigma, prior)` converts a step in the parameter's own units into λ, `(s/sigma)²`. Every pixel must have the same prior. Finer model grids have more similar neighbours and call for larger λ. Some starting points, for the priors in the example above (`s` = 2.73 dex for `logmass`, 0.74 dex for `logzsol`, 3.41 for `logsfr_ratios`, 1.37 for `dust2`):
 
 | Parameter | λ | Neighbour step | Rationale |
 |-----------|---|-----------|-----------|
@@ -288,7 +288,7 @@ The radial AGN prior is a Gaussian on the amplitude whose width shrinks as `r_sc
 
 The AGN centre is `center=(y, x)` in model-grid pixels (0-based, pixel centres at integers). It can also name shared model parameters, `center=("agn_yc", "agn_xc")`: `agn_center_config((y, x))` builds their shared-config entries (fixed), and `agn_center_config((y, x), half_width=2)` makes them free with a `TopHat` of ±2 pixels. `image_geometry.observation_to_model_pixel((y, x), obs, grid)` converts a peak measured on an observed image. A free centre is informed only through where the fit puts the AGN light, so a peak measured on a sharp image is usually better; with a free centre the penalised parameters need `TopHat`/`Uniform` priors (the prior is then normalised per pixel, which a free centre requires).
 
-A new spatial prior is a subclass of `SpatialPrior` with one JAX method, `log_prior(theta, theta_index, spatial_param_names, spatial_n_per_pixel, n_y, n_x, config_dict=None)`; `self.field(theta, theta_index, name, n, n_y, n_x)` returns a parameter's map. Put it in its own module `prospect/priors/<name>_prior.py` and export it from `prospect/priors/__init__.py`. The old import paths (`prospect.models.priors`, `.spatial_priors`, `.jax_priors`, `.priors_beta`) still work. See [docs/tutorial/spatial_priors.rst](docs/tutorial/spatial_priors.rst) for an example.
+A new spatial prior is a subclass of `SpatialPrior` with one JAX method, `log_prior(theta, theta_index, spatial_param_names, spatial_n_per_pixel, n_y, n_x, config_dict=None)`; `self.field(theta, theta_index, name, n, n_y, n_x)` returns a parameter's map. Put it in its own module `spased/priors/<name>_prior.py` and export it from `spased/priors/__init__.py`. The old import paths (`spased.models.priors`, `.spatial_priors`, `.jax_priors`, `.priors_beta`) still work. See [docs/tutorial/spatial_priors.rst](docs/tutorial/spatial_priors.rst) for an example.
 
 ## Multi-Resolution Images
 
@@ -406,9 +406,9 @@ Each NUTS sample needs many gradient evaluations of the full model, so even smal
 
 - `pixel_sed(theta, observations, sps, pixel)`: the model pixel's own spectrum and synthetic photometry, before the PSF.
 - `aperture_sed(theta, observations, sps, pixel, radius)`: the model and observed photometry in a circular aperture, with the model seen through each band's PSF and pixel grid, so the two are directly comparable.
-- `component_sed(theta, sm, pixel, radius=None, ...)`: the spectrum split into the emitters of the `SpectralModel` `sm` (`SpeculatorContinuum`, `NebularLines`, `AGNDisk`, `DustEmission`, ...), each after dust attenuation; they sum to the total. Stellar age ranges (`age_ranges=`) are recomputed with FSPS through `age_model=ProspectorAlphaComponents()` (`prospect.sources.fsps_components`, needs python-fsps). Passing a `ProspectorAlphaComponents` instead of `sm` gives the older all-FSPS decomposition. `plot_scene_components(..., components=["AGNDisk", ...])` chooses which components are drawn.
+- `component_sed(theta, sm, pixel, radius=None, ...)`: the spectrum split into the emitters of the `SpectralModel` `sm` (`SpeculatorContinuum`, `NebularLines`, `AGNDisk`, `DustEmission`, ...), each after dust attenuation; they sum to the total. Stellar age ranges (`age_ranges=`) are recomputed with FSPS through `age_model=ProspectorAlphaComponents()` (`spased.sources.fsps_components`, needs python-fsps). Passing a `ProspectorAlphaComponents` instead of `sm` gives the older all-FSPS decomposition. `plot_scene_components(..., components=["AGNDisk", ...])` chooses which components are drawn.
 
-With a `SpectralModel`, emission lines appear in these spectra drawn into the model's wavelength bins, so their synthetic photometry agrees with the fit's. The plotting helpers in `prospect.plotting.sed` show these outputs.
+With a `SpectralModel`, emission lines appear in these spectra drawn into the model's wavelength bins, so their synthetic photometry agrees with the fit's. The plotting helpers in `spased.plotting.sed` show these outputs.
 
 ## Installation and Dependencies
 
@@ -422,7 +422,7 @@ Optional extras: `fsps` (python-fsps), `test` (pytest, `dust_extinction`), `lega
 
 Training new emulator networks needs the speculator package and TensorFlow 2.13, which requires `numpy` <= 1.24.3 and so fixes the JAX stack. The `speculator` extra (`bash conda_install.sh --speculator`) installs a tested set on Python 3.10: TensorFlow 2.13.1, TensorFlow Probability 0.21.0, `numpy` 1.24.3, `jax` 0.4.30, `blackjax` 1.2.5. Fitting works the same without it.
 
-The stock emulator networks live in `trained_models/prospector_alpha/` of the [speculator](https://github.com/justinalsing/speculator) repository, cloned separately (for example to `~/software/speculator`), and are read without TensorFlow or the speculator package. The FSPS tables for `SSPStars` are built once into `$SPASED_DATA` (default `~/.spased`) on a machine with python-fsps and `$SPS_HOME` (`python scripts/build_spased_data.py ssp`, `nebular`, `bins --zred z`; `list` shows what is there); fits only read them. The spectral data tables ship with the package in `prospect/spectral/data/`; rebuilding them (for another IMF or isochrone set) needs python-fsps and `$SPS_HOME`, through `scripts/build_spectral_tables.py`. `component_sed` needs python-fsps for age ranges and the FSPS decomposition.
+The stock emulator networks live in `trained_models/prospector_alpha/` of the [speculator](https://github.com/justinalsing/speculator) repository, cloned separately (for example to `~/software/speculator`), and are read without TensorFlow or the speculator package. The FSPS tables for `SSPStars` are built once into `$SPASED_DATA` (default `~/.spased`) on a machine with python-fsps and `$SPS_HOME` (`python scripts/build_spased_data.py ssp`, `nebular`, `bins --zred z`; `list` shows what is there); fits only read them. The spectral data tables ship with the package in `spased/spectral/data/`; rebuilding them (for another IMF or isochrone set) needs python-fsps and `$SPS_HOME`, through `scripts/build_spectral_tables.py`. `component_sed` needs python-fsps for age ranges and the FSPS decomposition.
 
 ## Testing
 
@@ -435,7 +435,7 @@ python -m pytest tests/
 ## Repository Structure
 
 ```
-prospect/
+spased/
   models/
     jax_scene_model.py      # JaxSceneModel - forward model, log-posterior, SED extraction
     image_geometry.py       # exact overlap matrices, image and PSF resampling
@@ -490,7 +490,7 @@ MODULAR_SPECTRAL_MODEL.md   # the spectral model in detail
 - **Hierarchical smoothing**: sample GMRF smoothing strengths as hyperparameters, letting the data determine the regularisation per parameter
 - **Gaussian process spatial priors**: GP-based priors as an alternative to GMRF for non-stationary smoothing
 - **IFU support**: extend to spectroscopic data cubes (e.g., MaNGA, SAMI, GIRMOS)
-- **Parametric morphology**: Sersic or multi-component spatial priors (a `sersic_prior.py` in `prospect.priors`) to reduce the effective number of free parameters
+- **Parametric morphology**: Sersic or multi-component spatial priors (a `sersic_prior.py` in `spased.priors`) to reduce the effective number of free parameters
 
 ## References
 

@@ -16,7 +16,7 @@ Checks before fitting
 ---------------------
 
 Two functions are worth running whenever you set up a new fit.
-:py:func:`~prospect.fitting.diagnostics.profile_forward_model` times each
+:py:func:`~spased.fitting.diagnostics.profile_forward_model` times each
 stage of one model evaluation:
 
 .. code-block:: python
@@ -41,7 +41,7 @@ add up; the profile shows where the time goes (often the spectral model and
 the PSF convolutions of the largest images). :doc:`tips` lists what to do
 about it.
 
-:py:func:`~prospect.fitting.diagnostics.diagnose_posterior` evaluates the
+:py:func:`~spased.fitting.diagnostics.diagnose_posterior` evaluates the
 log-posterior and its gradient at a point (by default the starting point) and
 prints the prior, likelihood and spatial-prior terms, the gradient norm of
 each parameter, and the :math:`\chi^2` of each image:
@@ -80,7 +80,7 @@ but not absurd. Common problems and their usual causes:
 The MAP
 -------
 
-:py:func:`~prospect.fitting.jax_sampling.run_jax_optimize` finds the MAP with
+:py:func:`~spased.fitting.jax_sampling.run_jax_optimize` finds the MAP with
 L-BFGS-B on exact JAX gradients:
 
 .. code-block:: python
@@ -145,7 +145,7 @@ the MAP, captures them:
        obs_list, model, sm, u_map=map_result["u_map"], spatial_priors=spatial_priors)
    print("near-singular blocks:", gn_info["n_jittered"])
 
-:py:func:`~prospect.fitting.jax_sampling.estimate_gn_block_diag_imm_fast`
+:py:func:`~spased.fitting.jax_sampling.estimate_gn_block_diag_imm_fast`
 computes, for every pixel, the Gauss–Newton curvature of the posterior with
 respect to that pixel's parameters (exactly, for the data term), adds the
 curvature of the parameter priors and the GMRF, and returns the Cholesky
@@ -156,7 +156,7 @@ model per filter, so it is cheap even for large grids.
 ``gn_info["n_jittered"]`` counts blocks that were nearly singular and needed a
 small diagonal addition to factorise; it should be close to zero. The
 reference implementation
-:py:func:`~prospect.fitting.jax_sampling.estimate_gn_block_diag_imm` computes
+:py:func:`~spased.fitting.jax_sampling.estimate_gn_block_diag_imm` computes
 the same blocks by brute force; when you first use the fast estimator on a new
 kind of set-up, it is worth comparing the two once on a small grid
 (``np.allclose(chol_fast, chol_slow, rtol=1e-3)``). If the one-time
@@ -166,7 +166,7 @@ spatial-response step of the fast estimator runs out of memory, lower
 Checking the preconditioner
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-:py:func:`~prospect.fitting.jax_sampling.assess_inverse_mass_matrix` measures
+:py:func:`~spased.fitting.jax_sampling.assess_inverse_mass_matrix` measures
 how well a mass matrix conditions the posterior at the MAP, which is a quick
 way to compare choices before a long run. Pass exactly the reparameterisations
 you intend to sample with; with ``mass_chol``, the sampler's own mass matrix
@@ -174,7 +174,7 @@ is the identity:
 
 .. code-block:: python
 
-   from prospect.fitting.jax_sampling import assess_inverse_mass_matrix
+   from spased.fitting.jax_sampling import assess_inverse_mass_matrix
 
    check = assess_inverse_mass_matrix(obs_list, model, sm, np.ones(model.ndim),
                                       u_map=map_result["u_map"], spatial_priors=spatial_priors,
@@ -189,7 +189,7 @@ optimise further.
 Sampling
 --------
 
-:py:func:`~prospect.fitting.jax_sampling.run_jax_nuts` runs the sampler.
+:py:func:`~spased.fitting.jax_sampling.run_jax_nuts` runs the sampler.
 Warming up and sampling in two calls lets you check the adapted step size
 before the long run:
 
@@ -361,7 +361,7 @@ about twice the memory:
 
    import jax
    jax.config.update("jax_enable_x64", True)
-   # ... then import prospect
+   # ... then import spased
 
 Several chains and reusing warmup
 ---------------------------------
@@ -422,7 +422,7 @@ arrays. This archive is an analysis product, not a resumable sampler checkpoint.
 Other samplers
 --------------
 
-:py:func:`~prospect.fitting.fitting.fit_model` with ``jax_hmc=True`` forwards
+:py:func:`~spased.fitting.fitting.fit_model` with ``jax_hmc=True`` forwards
 to ``run_jax_nuts``, for compatibility with Prospector scripts; calling the
 functions above directly is clearer. The ensemble and nested samplers of
 Prospector (emcee, dynesty) do not work with the scene model, and scale poorly

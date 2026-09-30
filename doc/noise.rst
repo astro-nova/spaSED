@@ -25,8 +25,8 @@ parameter with each dataset as follows:
 
 .. code-block:: python
 
-    from prospect.data import Photometry, Spectrum
-    from prospect.likelihood import NoiseModel
+    from spased.data import Photometry, Spectrum
+    from spased.likelihood import NoiseModel
     filternames = [f"sdss_{b}0" for b in "ugriz"]
     N = len(fnames)
     pdat = Photometry(filters=filternames, flux=np.zeros(N), uncertainty=np.ones(N),

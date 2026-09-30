@@ -3,14 +3,14 @@ The stellar population and the emulator
 
 The stellar spectrum of each pixel comes from the speculator neural emulator
 (Alsing et al. 2020) of the Prospector-α model, wrapped as the emitter
-:py:class:`~prospect.spectral.SpeculatorContinuum`. This page describes the
+:py:class:`~spased.spectral.SpeculatorContinuum`. This page describes the
 underlying physical model, the network and its verified conventions, the star
 formation history and the quantities derived from it, the intrinsic mode that
 restricts the network to the dust-free stars, the split into young and old
 stars, and the binning of the output.
 
 The emulator is one of two interchangeable stellar sources. The other,
-:py:class:`~prospect.spectral.SSPStars`, sums precomputed FSPS spectra
+:py:class:`~spased.spectral.SSPStars`, sums precomputed FSPS spectra
 directly: the per-bin FSPS spectra of the Prospector-α bins (which reproduce
 Prospector's ``FastStepBasis`` exactly, including FSPS's metallicity
 interpolation) or every FSPS single stellar population with any star
@@ -265,7 +265,7 @@ parameters.
    2 µm), so masses came out about 2 dex low and colours were tilted to the
    red; the second fed the network metallicities 2.3 times more extreme than
    the parameters said. Both are fixed, in the modular emitter and in the
-   legacy :py:class:`~prospect.sources.jax_speculator_basis.JaxSpeculatorBasis`,
+   legacy :py:class:`~spased.sources.jax_speculator_basis.JaxSpeculatorBasis`,
    and fits made before the fixes are not directly comparable with new ones.
 
 The star formation history
@@ -330,9 +330,9 @@ network's dust emission also vanishes, and what remains is the stars and their
 nebular continuum. The last row of the table above is what makes this
 possible: at ``dust2 = 0`` the network is as accurate in the UV to near-IR as
 anywhere else in its training set. Dust, dust emission and the torus then come
-from :py:class:`~prospect.spectral.DustAttenuation`,
-:py:class:`~prospect.spectral.DustEmission` and
-:py:class:`~prospect.spectral.AGNTorus`, with their own parameters
+from :py:class:`~spased.spectral.DustAttenuation`,
+:py:class:`~spased.spectral.DustEmission` and
+:py:class:`~spased.spectral.AGNTorus`, with their own parameters
 (:doc:`emission`), and the emitter keeps only ``logmass``, ``logzsol``,
 ``logsfr_ratios``, ``gas_logz`` and ``zred`` (plus ``gas_logu`` for the split
 below).
@@ -429,12 +429,12 @@ specific note: since redshift sets the SFH bins, a galaxy at :math:`z < 0.5`
 has an oldest bin older than any in the training set. An early comparison
 with FSPS at :math:`z = 0.05` was fine, but low-redshift fits are worth
 checking with the FSPS comparison of
-:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.component_sed`.
+:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.component_sed`.
 
 Other networks
 --------------
 
-:py:class:`~prospect.spectral.SpeculatorContinuum` is not tied to the stock
+:py:class:`~spased.spectral.SpeculatorContinuum` is not tied to the stock
 networks. ``inputs`` maps parameters to network inputs with arbitrary
 transforms (``EmulatorInput`` entries), ``output_units`` accepts
 ``"ln_maggies_10pc"``, ``"ln_Lnu"`` or ``"ln_Llambda"`` per solar mass, ``sfh``
@@ -443,7 +443,7 @@ to constants, and ``attenuated`` says whether the network includes dust. The
 cleanest end point of the modular design is a network trained on dust-free
 stars older than 10 Myr only, without nebular emission, dust emission or a
 torus, whose inputs would be the metallicity, the SFH and the redshift. Young
-stars would then come from :py:class:`~prospect.spectral.YoungStars`, and
+stars would then come from :py:class:`~spased.spectral.YoungStars`, and
 everything else from exact tables and modules:
 
 .. code-block:: python
@@ -455,11 +455,11 @@ everything else from exact tables and modules:
        DustAttenuation("kc13"), DustEmission(), AGNTorus("absolute"),
    ])
 
-A legacy :py:class:`~prospect.sources.jax_speculator_basis.JaxSpeculatorBasis`
+A legacy :py:class:`~spased.sources.jax_speculator_basis.JaxSpeculatorBasis`
 passed to the scene model as ``sps`` is evaluated through the original
 emulator-only path (no emission lines, and only the wavelengths inside the
 filters at a fixed redshift). It can also be wrapped into a spectral model,
 with its own forward pass and parameter map, by
 ``SpeculatorContinuum.from_basis`` or
-:py:func:`~prospect.spectral.as_spectral_model`; the tests use this to check
+:py:func:`~spased.spectral.as_spectral_model`; the tests use this to check
 that the two paths agree.

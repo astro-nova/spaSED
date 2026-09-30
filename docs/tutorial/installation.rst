@@ -1,9 +1,10 @@
 Installation
 ============
 
-spaSED is installed from the root of its repository, as a package that is
-still imported as ``prospect`` (it is a fork of Prospector and keeps its
-name). The 2D model and its sampler are written in JAX.
+spaSED is installed from the root of its repository and imported as
+``spased``. It is a fork of Prospector (whose package is ``prospect``), so
+both can be installed side by side. The 2D model and its sampler are written
+in JAX.
 
 Installing the package
 ----------------------
@@ -75,11 +76,11 @@ from their pickle files, so the speculator package itself does not need to be
 installed to fit. That directory has three
 sub-directories, ``100_400/``, ``400_1100/`` and ``1100_30000/`` (the UV,
 optical and infrared networks), each holding a ``model.pkl`` file. The path you
-pass to :py:class:`~prospect.spectral.SpeculatorContinuum` is the parent
+pass to :py:class:`~spased.spectral.SpeculatorContinuum` is the parent
 directory, ``prospector_alpha``.
 
 The other spectral components use small data tables that ship with the
-package in ``prospect/spectral/data/`` (nebular emission, young stars, dust
+package in ``spased/spectral/data/`` (nebular emission, young stars, dust
 emission templates and the AGN torus), so they need nothing else. Rebuilding
 those tables, for example for another IMF or isochrone set, needs python-fsps
 and ``$SPS_HOME``, through ``scripts/build_spectral_tables.py``
@@ -90,7 +91,7 @@ Optional dependencies
 
 * ``python-fsps`` (the ``fsps`` extra, with ``$SPS_HOME`` pointing at the
   FSPS source) is needed for the stellar age ranges and the FSPS comparison of
-  :py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.component_sed`,
+  :py:meth:`~spased.models.jax_scene_model.JaxSceneModel.component_sed`,
   for the ``SSPStars`` tables and for rebuilding the data tables.
 * ``arviz`` is convenient for convergence statistics of the returned samples
   (see :doc:`results`).
@@ -118,7 +119,7 @@ one and print its description:
 .. code-block:: python
 
    import os
-   from prospect.spectral import SpectralModel, SpeculatorContinuum, NebularLines, DustAttenuation
+   from spased.spectral import SpectralModel, SpeculatorContinuum, NebularLines, DustAttenuation
 
    MODEL_DIR = os.path.expanduser("~/software/speculator/trained_models/prospector_alpha")
    sm = SpectralModel([SpeculatorContinuum(MODEL_DIR, intrinsic=True),

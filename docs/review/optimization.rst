@@ -2,7 +2,7 @@ Finding the MAP
 ===============
 
 The first stage of a fit is a maximum a posteriori (MAP) optimisation,
-:py:func:`~prospect.fitting.jax_sampling.run_jax_optimize`. The MAP serves
+:py:func:`~spased.fitting.jax_sampling.run_jax_optimize`. The MAP serves
 three purposes: it is the point where the per-pixel mass matrix is estimated
 (:doc:`preconditioning`), it is the reference point around which the sampler's
 coordinates and the likelihood are centred (:doc:`precision`), and it is the

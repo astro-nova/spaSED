@@ -7,22 +7,22 @@ regularisation of a fit: without them, faint pixels are fitted almost
 independently and the maps become noisy, while with them each pixel borrows
 information from its neighbours. Two spatial priors are available, and they
 are passed to the optimiser and the sampler as a list (or a
-:py:class:`~prospect.priors.SpatialPriorSet`). The review page
+:py:class:`~spased.priors.SpatialPriorSet`). The review page
 :doc:`/review/likelihood_priors` gives the mathematical details.
 
-All priors live in the :py:mod:`prospect.priors` package, one module per
+All priors live in the :py:mod:`spased.priors` package, one module per
 spatial prior (``gmrf_prior``, ``agn_prior``); the per-parameter
-distributions are in ``prospect.priors.distributions``. Everything you need
+distributions are in ``spased.priors.distributions``. Everything you need
 imports from the package:
 
 .. code-block:: python
 
-   from prospect.priors import TopHat, GMRFPrior, RadialAGNPrior, agn_center_config
+   from spased.priors import TopHat, GMRFPrior, RadialAGNPrior, agn_center_config
 
 Smoothness: the GMRF prior
 --------------------------
 
-:py:class:`~prospect.priors.GMRFPrior` penalises differences
+:py:class:`~spased.priors.GMRFPrior` penalises differences
 between neighbouring pixels (above, below, left and right) of each parameter
 you list, measured in units of the parameter's prior scale :math:`s`:
 
@@ -32,7 +32,7 @@ you list, measured in units of the parameter's prior scale :math:`s`:
    \left(\frac{x_i - x_j}{s}\right)^2 .
 
 :math:`s` is the half-width of the prior's central 68% interval
-(:py:func:`~prospect.priors.gmrf_prior_scale`): :math:`\sigma`
+(:py:func:`~spased.priors.gmrf_prior_scale`): :math:`\sigma`
 for a ``Normal`` prior, 0.34 times the width of a ``TopHat``. It is read from
 the model, so every pixel of a smoothed parameter must have the same prior.
 
@@ -60,7 +60,7 @@ decide how large a step between neighbouring pixels is plausible, and invert:
 
    \lambda = \left(\frac{s}{\sigma_{\rm step}}\right)^2 .
 
-:py:func:`~prospect.priors.lambda_from_pixel_sigma` does this
+:py:func:`~spased.priors.lambda_from_pixel_sigma` does this
 conversion (``lambda_from_pixel_sigma(0.1, prior)`` for a step of 0.1 in the
 parameter's units). :math:`\lambda = 100` allows steps of up to about 0.1
 prior widths, and :math:`\lambda \approx 1` is essentially no smoothing. Some
@@ -118,7 +118,7 @@ strong.
 The AGN at the centre: the radial prior
 ---------------------------------------
 
-:py:class:`~prospect.priors.RadialAGNPrior` expresses the
+:py:class:`~spased.priors.RadialAGNPrior` expresses the
 expectation that AGN emission comes from the nucleus. At a distance :math:`r`
 (in model pixels) from the AGN centre, it acts as a Gaussian on each listed
 parameter, centred on its "no AGN" value :math:`x_{\rm off}`, whose width
@@ -152,11 +152,11 @@ A few things to keep in mind:
 By default the prior is centred on the middle of the model grid. If the
 nucleus is elsewhere, pass ``center=(y, x)`` in model-grid pixels (0-based,
 pixel centres at integers). A peak measured on an observed image converts
-with :py:func:`~prospect.models.image_geometry.observation_to_model_pixel`:
+with :py:func:`~spased.models.image_geometry.observation_to_model_pixel`:
 
 .. code-block:: python
 
-   from prospect.models.image_geometry import observation_to_model_pixel
+   from spased.models.image_geometry import observation_to_model_pixel
 
    yx = observation_to_model_pixel((41.2, 38.7), obs_f160w, grid)
    RadialAGNPrior(r_scale=2.0, param_names=["fagn", "fagn_bbb"], center=yx)
@@ -166,7 +166,7 @@ keep the position with the model; free, it is fitted:
 
 .. code-block:: python
 
-   from prospect.priors import agn_center_config
+   from spased.priors import agn_center_config
 
    shared, spatial = sm.scene_configs(
        ..., extra_shared=agn_center_config(yx, half_width=2.0))  # free, +-2 pix
@@ -184,16 +184,16 @@ Combining spatial priors
 ------------------------
 
 Any number of spatial priors can be combined; their log-densities add. A list
-is wrapped in a :py:class:`~prospect.priors.SpatialPriorSet`
+is wrapped in a :py:class:`~spased.priors.SpatialPriorSet`
 automatically. The same list must be passed to every function that evaluates
-the posterior: :py:func:`~prospect.fitting.jax_sampling.run_jax_optimize`, the
-mass-matrix estimators, :py:func:`~prospect.fitting.jax_sampling.run_jax_nuts`
-and :py:func:`~prospect.fitting.diagnostics.diagnose_posterior`.
+the posterior: :py:func:`~spased.fitting.jax_sampling.run_jax_optimize`, the
+mass-matrix estimators, :py:func:`~spased.fitting.jax_sampling.run_jax_nuts`
+and :py:func:`~spased.fitting.diagnostics.diagnose_posterior`.
 
 Writing your own spatial prior
 ------------------------------
 
-A spatial prior is a subclass of :py:class:`~prospect.priors.SpatialPrior`
+A spatial prior is a subclass of :py:class:`~spased.priors.SpatialPrior`
 with one method, ``log_prior``, which receives the full parameter vector and
 returns a scalar log-density. It runs inside the JAX log-posterior, so it must
 use ``jax.numpy`` and no Python ``if`` on values computed from ``theta``
@@ -204,7 +204,7 @@ gradient, with some scatter:
 .. code-block:: python
 
    import jax.numpy as jnp
-   from prospect.priors import SpatialPrior
+   from spased.priors import SpatialPrior
 
    class MetallicityGradientPrior(SpatialPrior):
        """logzsol ~ Normal(z0 + slope * r, sigma), r in model pixels from the centre."""
@@ -227,9 +227,9 @@ gradient, with some scatter:
 It adds to the per-pixel ``logzsol`` prior rather than replacing it. Set
 ``requires_config = True`` on the class to also receive the model's
 ``config_dict`` (the parameters' priors and fixed values), as
-:py:class:`~prospect.priors.GMRFPrior` does to read each prior's width. To
+:py:class:`~spased.priors.GMRFPrior` does to read each prior's width. To
 make a prior part of the library, put it in its own module,
-``prospect/priors/<name>_prior.py``, and export it from
-``prospect/priors/__init__.py``.
+``spased/priors/<name>_prior.py``, and export it from
+``spased/priors/__init__.py``.
 
 With the priors chosen, everything is in place for the fit (:doc:`fitting`).

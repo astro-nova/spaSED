@@ -22,7 +22,7 @@ rebuild existing tables.
 
 import argparse
 
-from prospect.spectral import data
+from spased.spectral import data
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__,
@@ -50,7 +50,7 @@ if __name__ == "__main__":
         raise SystemExit
 
     if args.what in ("prospector-alpha", "ssp", "bins", "nebular", "verify"):
-        from prospect.spectral.builders import fsps as bf
+        from spased.spectral.builders import fsps as bf
         kw = {"imf_type": args.imf_type}
         if args.what in ("prospector-alpha", "bins") and args.zred is None:
             ap.error("--zred is required")
@@ -71,7 +71,7 @@ if __name__ == "__main__":
             print("max relative difference between nodes:", bf.verify_bin_basis(args.name))
             print("zcontinuous=1 vs 0 at nodes:", bf.check_node_equivalence(kw))
     else:
-        from prospect.spectral.builders import agn as ba
+        from spased.spectral.builders import agn as ba
         if args.what == "feii":
             if not (args.file and args.name):
                 ap.error("--file and --name are required")

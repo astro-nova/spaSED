@@ -22,7 +22,7 @@ the model stops changing (and its gradient vanishes) outside a table.
 Young stars
 -----------
 
-:py:class:`~prospect.spectral.YoungStars` provides the light of stars younger
+:py:class:`~spased.spectral.YoungStars` provides the light of stars younger
 than 10 Myr,
 
 .. math::
@@ -47,7 +47,7 @@ as a stand-alone emitter next to a network trained on old stars only.
 Nebular emission lines
 ----------------------
 
-:py:class:`~prospect.spectral.NebularLines` follows FSPS's nebular model
+:py:class:`~spased.spectral.NebularLines` follows FSPS's nebular model
 (Byler et al. 2017), in which Cloudy line luminosities per ionising photon are
 attached to the ionising output of young stellar populations. For each of
 the two young windows :math:`w`, :math:`[0,10)` and :math:`[10,20)` Myr, the
@@ -95,7 +95,7 @@ of the module.
 Nebular continuum
 -----------------
 
-:py:class:`~prospect.spectral.NebularContinuum` computes the free–free,
+:py:class:`~spased.spectral.NebularContinuum` computes the free–free,
 free–bound and two-photon continuum in the same way, from the FSPS Cloudy
 continuum grid, as :math:`L_\nu` per unit SFR for each window. The raw table
 would be large (1342 wavelengths from 900 Å to 100 µm at every node of the
@@ -111,7 +111,7 @@ split.
 Dust attenuation
 ----------------
 
-:py:class:`~prospect.spectral.DustAttenuation` is a stage that attenuates
+:py:class:`~spased.spectral.DustAttenuation` is a stage that attenuates
 every channel not already flagged as attenuated, with FSPS's two-component
 model (Charlot & Fall 2000). A *screen* has an optical depth
 :math:`\tau(\lambda) = \tau_V\,k(\lambda)`, and a channel seen through several
@@ -203,7 +203,7 @@ emission can evaluate it on its own template grid.
 Dust emission
 -------------
 
-:py:class:`~prospect.spectral.DustEmission` re-emits the absorbed luminosity
+:py:class:`~spased.spectral.DustEmission` re-emits the absorbed luminosity
 with the Draine & Li (2007) templates, as FSPS does. The template spectrum is a
 mixture of dust heated by a single radiation field :math:`U_{\rm min}` and dust
 heated by a power-law distribution of fields from :math:`U_{\rm min}` to
@@ -249,7 +249,7 @@ is included.
 AGN torus
 ---------
 
-:py:class:`~prospect.spectral.AGNTorus` implements FSPS's ``agn_dust``: the
+:py:class:`~spased.spectral.AGNTorus` implements FSPS's ``agn_dust``: the
 Nenkova et al. (2008) clumpy torus templates, tabulated at 9 optical depths
 from 5 to 150 and normalised so that :math:`\int f_\nu\,d\nu = 1`. They are
 interpolated onto the model grid in :math:`\log\lambda` and
@@ -264,7 +264,7 @@ mode, whose output already contains a torus.
 AGN accretion disk
 ------------------
 
-:py:class:`~prospect.spectral.AGNDisk` adds the continuum of an accretion
+:py:class:`~spased.spectral.AGNDisk` adds the continuum of an accretion
 disk, either with the template of Temple et al. (2021) used for Prospector's
 AGN continuum ([Wang2025]_, first released as a 2024 preprint), normalised
 by its mean over 5480–5520 Å, or
@@ -280,7 +280,7 @@ luminosity for the narrow lines.
 AGN narrow lines
 ----------------
 
-:py:class:`~prospect.spectral.AGNLines` adds 23 narrow lines with the ratios
+:py:class:`~spased.spectral.AGNLines` adds 23 narrow lines with the ratios
 to Hβ of Richardson et al. (2014, their model "a42"), as in Prospector's
 ``AGNSpecModel``. The Hβ luminosity is set absolutely (``log_lhbeta_agn``), per
 solar mass formed (``agn_elum``, Prospector's normalisation), or relative to
@@ -291,7 +291,7 @@ the model's union line list.
 IGM absorption
 --------------
 
-:py:class:`~prospect.spectral.IGMAbsorption` applies the mean
+:py:class:`~spased.spectral.IGMAbsorption` applies the mean
 intergalactic absorption of Madau (1995), as in FSPS and Prospector's
 ``fake_fsps.add_igm``: line blanketing by the first 17 Lyman-series lines,
 
@@ -313,7 +313,7 @@ The data tables
 All tables are built from ``$SPS_HOME`` with python-fsps by
 ``scripts/build_spectral_tables.py``, with MIST isochrones, a Chabrier IMF and
 FSPS's own physical constants, and ship with the package in
-``prospect/spectral/data``:
+``spased/spectral/data``:
 
 .. list-table::
    :header-rows: 1

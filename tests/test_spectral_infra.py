@@ -11,8 +11,8 @@ import json
 import numpy as np
 import pytest
 
-from prospect.spectral import SpectralModel, NebularLines, AGNDisk, AGNLines
-from prospect.spectral.base import Emitter, Parameter, ChannelInfo, Output
+from spased.spectral import SpectralModel, NebularLines, AGNDisk, AGNLines
+from spased.spectral.base import Emitter, Parameter, ChannelInfo, Output
 
 try:
     import jax
@@ -199,7 +199,7 @@ def test_line_width_shared_parameter_ok():
 
 @needs_jax
 def test_line_filter_matrix_zero_width_matches_delta():
-    from prospect.models.jax_scene_model import _line_filter_matrix
+    from spased.models.jax_scene_model import _line_filter_matrix
     wave = jnp.linspace(4000.0, 6000.0, 2000)
     trans = jnp.where((wave > 4800) & (wave < 5200), 1.0, 0.0)
     filters = ((wave, trans),)
@@ -216,7 +216,7 @@ def test_line_filter_matrix_zero_width_matches_delta():
 def test_line_filter_matrix_gauss_hermite_vs_bruteforce():
     """Gauss-Hermite quadrature vs a fine-grid brute-force Gaussian integral,
     for a line straddling a steep (but continuous) filter edge."""
-    from prospect.models.jax_scene_model import _line_filter_matrix
+    from spased.models.jax_scene_model import _line_filter_matrix
 
     edge, edge_width, sigma_wave = 5000.0, 50.0, 40.0
 
@@ -251,7 +251,7 @@ def test_line_filter_matrix_gauss_hermite_vs_bruteforce():
 
 @needs_jax
 def test_line_sigma_wave_obs_none_when_no_widths():
-    from prospect.models.jax_scene_model import _line_sigma_wave_obs
+    from spased.models.jax_scene_model import _line_sigma_wave_obs
 
     class FakeSM:
         line_width = [None, None]
@@ -262,7 +262,7 @@ def test_line_sigma_wave_obs_none_when_no_widths():
 
 @needs_jax
 def test_line_sigma_wave_obs_mixed_fixed_and_shared():
-    from prospect.models.jax_scene_model import _line_sigma_wave_obs, ckms, _FWHM_TO_SIGMA
+    from spased.models.jax_scene_model import _line_sigma_wave_obs, ckms, _FWHM_TO_SIGMA
 
     class FakeSM:
         line_width = [None, 3000.0, "agn_blr_fwhm"]
@@ -311,7 +311,7 @@ def test_spectrum_uses_channel_width_when_given():
 # ----------------------------------------------------------------------------
 
 def test_data_dir_default_and_env(monkeypatch, tmp_path):
-    from prospect.spectral.data import data_dir
+    from spased.spectral.data import data_dir
     monkeypatch.delenv("SPASED_DATA", raising=False)
     assert data_dir() == os.path.join(os.path.expanduser("~"), ".spased")
     monkeypatch.setenv("SPASED_DATA", str(tmp_path))
@@ -319,14 +319,14 @@ def test_data_dir_default_and_env(monkeypatch, tmp_path):
 
 
 def test_table_path(monkeypatch, tmp_path):
-    from prospect.spectral.data import table_path
+    from spased.spectral.data import table_path
     monkeypatch.setenv("SPASED_DATA", str(tmp_path))
     assert table_path("fsps_ssp", "demo") == os.path.join(str(tmp_path), "fsps_ssp", "demo.npz")
     assert table_path("fsps_ssp", "demo.npz") == os.path.join(str(tmp_path), "fsps_ssp", "demo.npz")
 
 
 def test_save_load_table_roundtrip(monkeypatch, tmp_path):
-    from prospect.spectral.data import table_path, save_table, load_table
+    from spased.spectral.data import table_path, save_table, load_table
     monkeypatch.setenv("SPASED_DATA", str(tmp_path))
     arrays = dict(wave=np.linspace(1000.0, 2000.0, 5),
                  values=np.arange(15.0).reshape(3, 5))
@@ -347,13 +347,13 @@ def test_save_load_table_roundtrip(monkeypatch, tmp_path):
 
 
 def test_load_table_missing_file_raises(tmp_path):
-    from prospect.spectral.data import load_table
+    from spased.spectral.data import load_table
     with pytest.raises(FileNotFoundError):
         load_table(str(tmp_path / "does_not_exist.npz"))
 
 
 def test_load_table_expect_mismatch_raises(tmp_path):
-    from prospect.spectral.data import save_table, load_table, MetaMismatchError
+    from spased.spectral.data import save_table, load_table, MetaMismatchError
     path = str(tmp_path / "t.npz")
     save_table(path, dict(x=np.arange(3.0)), dict(libraries={"fsps": "3.2"}))
 
@@ -379,7 +379,7 @@ def _ssp_grid_arrays():
 
 
 def test_schema_validation_catches_wrong_shapes():
-    from prospect.spectral.data import validate, SchemaError
+    from spased.spectral.data import validate, SchemaError
     arrays = _ssp_grid_arrays()
     assert validate("fsps_ssp_grid", arrays)
 
@@ -398,7 +398,7 @@ def test_schema_validation_catches_wrong_shapes():
 
 
 def test_schema_validation_bin_basis_literal_and_scalar_axes():
-    from prospect.spectral.data import validate, SchemaError
+    from spased.spectral.data import validate, SchemaError
     arrays = dict(
         wave=np.linspace(3000.0, 9000.0, 8),
         logzsol=np.array([-1.0, 0.0]),
@@ -417,7 +417,7 @@ def test_schema_validation_bin_basis_literal_and_scalar_axes():
 
 
 def test_schema_nd_template_and_line_list():
-    from prospect.spectral.data import validate, SchemaError
+    from spased.spectral.data import validate, SchemaError
     arrays = dict(axis_names=np.array(["umin", "qpah"]),
                  umin=np.array([0.1, 1.0, 25.0]),
                  qpah=np.array([0.5, 4.0]),
@@ -437,6 +437,6 @@ def test_schema_nd_template_and_line_list():
 
 
 def test_unknown_schema_raises():
-    from prospect.spectral.data import validate, SchemaError
+    from spased.spectral.data import validate, SchemaError
     with pytest.raises(SchemaError):
         validate("not_a_schema", {})

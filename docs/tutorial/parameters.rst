@@ -9,7 +9,7 @@ Once the spectral model is chosen, each of its parameters needs two decisions:
 * **free or fixed**: is it fitted, with a prior, or held at a fixed value?
 
 Together with the model grid, these decisions define the scene model,
-:py:class:`~prospect.models.jax_scene_model.JaxSceneModel`. This page shows
+:py:class:`~spased.models.jax_scene_model.JaxSceneModel`. This page shows
 how to make them and how to set starting values. Every parameter the spectral
 components can take is listed, with units, defaults and suggested ranges, in
 :doc:`parameter_reference`.
@@ -17,7 +17,7 @@ components can take is listed, with units, defaults and suggested ranges, in
 Building the configuration from the spectral model
 --------------------------------------------------
 
-:py:meth:`~prospect.spectral.SpectralModel.scene_configs` turns the spectral
+:py:meth:`~spased.spectral.SpectralModel.scene_configs` turns the spectral
 model's parameters into the two configuration dictionaries the scene model
 takes:
 
@@ -185,7 +185,7 @@ Every free parameter needs a prior, given in Prospector's usual form, and the
 log-posterior evaluates the full, normalised density of each. The supported
 classes are ``Uniform``, ``TopHat``, ``Normal``, ``StudentT``,
 ``ClippedNormal``, ``LogUniform``, ``LogNormal`` and ``Beta`` (all in
-``prospect.priors``). Any other prior class raises an error, rather than
+``spased.priors``). Any other prior class raises an error, rather than
 being silently treated as flat.
 
 The optimiser and the sampler work in an unconstrained space: a parameter
@@ -220,7 +220,7 @@ into the right region. Scalar values are fine for most parameters
 (``logzsol = -0.5``, ``dust2 = 0.3``, ``logsfr_ratios = 0``, which is a
 constant SFH). The stellar mass is different: it varies by orders of magnitude
 across the galaxy, and a flat starting value leaves the optimiser a long way
-to go. :py:func:`~prospect.models.initialization.initialize_logmass_from_image`
+to go. :py:func:`~spased.models.initialization.initialize_logmass_from_image`
 builds a starting mass map from one image:
 
 .. code-block:: python

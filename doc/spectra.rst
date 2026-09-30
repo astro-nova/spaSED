@@ -46,7 +46,7 @@ polynomial calibration vector at each likelihood call, use
 
 .. code-block:: python
 
-        from prospect.observation import Spectrum, PolyOptCal
+        from spased.observation import Spectrum, PolyOptCal
         class PolySpectrum(PolyOptCal, Spectrum):  # order matters
             pass
 

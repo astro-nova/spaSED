@@ -11,7 +11,7 @@ priors yields the expected means, variances, and covariances.
 
 import numpy as np
 from scipy.special import erf
-from prospect.models import ProspectorParams, priors
+from spased.models import ProspectorParams, priors
 
 # ------------------------------------------------------------------------------
 # 1. Math Helper Functions (Analytical Moments)

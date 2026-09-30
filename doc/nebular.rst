@@ -69,7 +69,7 @@ photometry).  These parameters are:
     luminosities.
 * ``"elines_to_ignore"`` A list of lines to ignore in the spectral and
     photometric models.  Thier luminosities are still computed, and can be
-    accessed through the :py:class:`prospect.models.sedmodel.SpecModel` object
+    accessed through the :py:class:`spased.models.sedmodel.SpecModel` object
     at each likelihood call.  This parameter takes effect regardless of the
     presence of spectral data or the value of ``"marginalize_elines"``
 
@@ -81,7 +81,7 @@ Nebular Parameter Templates
 ---------------------------
 
 Several default model parameter templates are available in
-:py:class:`prospect.models.templates.TemplateLibrary` to easily include
+:py:class:`spased.models.templates.TemplateLibrary` to easily include
 different emission line treatments in prospector modeling including properly
 setting the values of the various switches described above.
 

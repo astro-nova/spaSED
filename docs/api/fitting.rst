@@ -4,16 +4,16 @@ Fitting
 The MAP optimiser, the mass-matrix estimators, the preconditioning
 diagnostic, NUTS, and the pre-fit diagnostics. All functions take the same
 first three arguments: the list of
-:py:class:`~prospect.observation.image_observation.ImageObservation`, the
-:py:class:`~prospect.models.jax_scene_model.JaxSceneModel`, and the spectral
+:py:class:`~spased.observation.image_observation.ImageObservation`, the
+:py:class:`~spased.models.jax_scene_model.JaxSceneModel`, and the spectral
 model (``sps``). ``spatial_priors`` is a list of spatial priors or a
-:py:class:`~prospect.priors.SpatialPriorSet`, and must be the
+:py:class:`~spased.priors.SpatialPriorSet`, and must be the
 same in every call of a fit.
 
-``prospect.fitting.jax_sampling``
+``spased.fitting.jax_sampling``
 ---------------------------------
 
-.. py:module:: prospect.fitting.jax_sampling
+.. py:module:: spased.fitting.jax_sampling
 
 .. py:function:: run_jax_optimize(observations, model, sps, spatial_priors=None, method="L-BFGS-B", maxiter=500, tol=1e-4, center=True, n_recenter=1, recenter_min_gain=1.0, verbose=True, **min_opts)
 
@@ -138,10 +138,10 @@ same in every call of a fit.
       ``inverse_mass_matrix``, ``last_state``, ``warmup_info``, ``rng_key``,
       ``constrain_fn``, ``u_ref`` and ``lnp_offset``.
 
-``prospect.fitting.diagnostics``
+``spased.fitting.diagnostics``
 --------------------------------
 
-.. py:module:: prospect.fitting.diagnostics
+.. py:module:: spased.fitting.diagnostics
 
 .. py:function:: profile_forward_model(model, observations, sps, theta=None, n_repeat=3)
 
@@ -163,14 +163,14 @@ same in every call of a fit.
       ``lnp_total``, ``grad_norm``, ``n_nonfinite_grad``, the gradients, and
       per-parameter details under ``params``.
 
-``prospect.fitting.fitting``
+``spased.fitting.fitting``
 ----------------------------
 
-.. py:module:: prospect.fitting.fitting
+.. py:module:: spased.fitting.fitting
 
 .. py:function:: fit_model(observations, model, sps, lnprobfn=lnprobfn, optimize=False, emcee=False, nested_sampler="", jax_hmc=False, **kwargs)
 
    Prospector's dispatcher. With ``jax_hmc=True`` it forwards ``**kwargs`` to
-   :py:func:`~prospect.fitting.jax_sampling.run_jax_nuts` and returns
+   :py:func:`~spased.fitting.jax_sampling.run_jax_nuts` and returns
    ``{"optimization": ..., "sampling": (result, seconds)}``. The other
    options are for 1D models.

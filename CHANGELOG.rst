@@ -1,5 +1,19 @@
 .. :changelog:
 
+Unreleased (spaSED rename and packaging, 2026-09-30)
+++++++++++++++++++++++++++++++++++++++++++++++++++++
+- **Breaking:** the package is now ``spased`` (was ``prospect``) and the
+  distribution ``spased`` (was ``astro-prospector``), so it can be installed
+  next to upstream Prospector. Replace ``import prospect`` and
+  ``from prospect...`` with ``spased``. Results pickled with the old class
+  paths (``prospect.*``) need those paths remapped to load.
+- The repository is flattened: ``pyproject.toml``, ``spased/``, ``tests/`` and
+  ``scripts/`` are at the root. Reinstall editable installs from the root.
+- Dependencies: ``jax``, ``blackjax`` and ``tqdm`` are core; ``scikit-image``
+  is dropped. Extras ``fsps``, ``test``, ``legacy`` and ``speculator`` (the
+  TensorFlow 2.13.1 training set). ``conda_install.sh`` takes
+  ``--speculator``, ``--gpu`` and ``--fsps``.
+
 Unreleased (shared-spatial coupling, experimental, 2026-09-26)
 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 - New ``shared_coupling`` reparameterization (``build_log_posterior_fn``,

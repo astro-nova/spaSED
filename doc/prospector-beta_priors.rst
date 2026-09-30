@@ -34,11 +34,11 @@ Usage
 
 A set of Prospector parameters implementing the full set of priors is available
 as the ``"beta"`` entry of
-:py:class:`prospect.models.templates.TemplateLibrary`:
+:py:class:`spased.models.templates.TemplateLibrary`:
 
 .. code-block:: python
 
-    from prospect.models.templates import TemplateLibrary
+    from spased.models.templates import TemplateLibrary
     model_params = TemplateLibrary["beta"] # Uses the NzSFH priors
 
 Additionally, we provide different combinations of the priors for flexibility, depending
@@ -54,7 +54,7 @@ number density, or the cosmic star formation rate density (SFRD) prior (as descr
 * ``PhiSFHfixZred``  : same as ``PhiSFH``, but with fixed :math:`z`
 * ``NzSFH``          : Dynamic :math:`p(z)` + SMF + MZR + SFRD  (the full Prospector-:math:`\beta` prior).
 
-These priors can be accessed from :py:mod:`prospect.models.priors_beta`.
+These priors can be accessed from :py:mod:`spased.models.priors_beta`.
 
 -----
 
@@ -102,7 +102,7 @@ redshift and return the log stellar mass limit.
 .. code-block:: python
 
     import numpy as np
-    from prospect.models import priors_beta
+    from spased.models import priors_beta
 
     # Define a function approximating the mass limit of your survey
     # e.g., log10(M_lim(z)) ~ 8.0 + 1.0 * z

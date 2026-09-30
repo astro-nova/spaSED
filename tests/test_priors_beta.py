@@ -10,7 +10,7 @@ from scipy.interpolate import interp1d
 from scipy.ndimage import gaussian_filter1d
 from scipy.stats import kstest
 from unittest.mock import patch, MagicMock
-from prospect.priors import beta as priors_beta
+from spased.priors import beta as priors_beta
 
 
 class TestInstantiation:
@@ -842,7 +842,7 @@ class TestDynamicSFH:
         # 2. Mock the bin generation to return our fixed bins
         # We patch the function where it is defined/used in priors_beta
         with patch(
-            "prospect.models.priors_beta.z_to_agebins_rescale", return_value=fixed_bins
+            "spased.models.priors_beta.z_to_agebins_rescale", return_value=fixed_bins
         ):
             # 3. Call the function
             # Arguments for z, m, etc. trigger the shifting logic, but since
@@ -1730,7 +1730,7 @@ class TestCoverageGaps:
 
         # Case 1: z > 3.0 (e.g. 4.0)
         # We mock delta_t_dex to 0 to strictly control input age
-        with patch("prospect.models.priors_beta.delta_t_dex", return_value=0.0):
+        with patch("spased.models.priors_beta.delta_t_dex", return_value=0.0):
             ratios = priors_beta.expe_logsfr_ratios(
                 this_z=4.0,
                 this_m=10.0,
@@ -1742,7 +1742,7 @@ class TestCoverageGaps:
 
         # Case 2: z = 0.0 (Lookback time = 0)
         # This triggers the agelims[0] == 0 correction block
-        with patch("prospect.models.priors_beta.delta_t_dex", return_value=0.0):
+        with patch("spased.models.priors_beta.delta_t_dex", return_value=0.0):
             ratios = priors_beta.expe_logsfr_ratios(
                 this_z=0.0,
                 this_m=10.0,
@@ -1760,9 +1760,9 @@ class TestCoverageGaps:
         """
         mock_age_grid = np.array([8.0, 9.0, 10.0])  # Example log ages
 
-        with patch("prospect.models.priors_beta.AGE_GRID", mock_age_grid):
+        with patch("spased.models.priors_beta.AGE_GRID", mock_age_grid):
             # Scenario A: age_shifted < AGE_GRID[-1]
-            with patch("prospect.models.priors_beta.delta_t_dex", return_value=-50.0):
+            with patch("spased.models.priors_beta.delta_t_dex", return_value=-50.0):
                 priors_beta.expe_logsfr_ratios(
                     this_z=1.0,
                     this_m=10.0,
@@ -1773,7 +1773,7 @@ class TestCoverageGaps:
 
             # Scenario B: z_shifted > zmax_thres
             mock_f_age_z = MagicMock(return_value=15.0)
-            with patch("prospect.models.priors_beta.F_AGE_Z", mock_f_age_z):
+            with patch("spased.models.priors_beta.F_AGE_Z", mock_f_age_z):
                 priors_beta.expe_logsfr_ratios(
                     this_z=1.0,
                     this_m=10.0,
@@ -1820,13 +1820,13 @@ class TestCoverageGaps:
         mock_cosmo.age.return_value.value = 5.0e9
 
         # 3. Apply Patches
-        with patch("prospect.models.priors_beta.AGE_GRID", mock_age_grid):
-            with patch("prospect.models.priors_beta.F_AGE_Z", mock_f_age_z):
-                with patch("prospect.models.priors_beta.delta_t_dex", return_value=0.0):
-                    with patch("prospect.models.priors_beta.cosmo", mock_cosmo):
+        with patch("spased.models.priors_beta.AGE_GRID", mock_age_grid):
+            with patch("spased.models.priors_beta.F_AGE_Z", mock_f_age_z):
+                with patch("spased.models.priors_beta.delta_t_dex", return_value=0.0):
+                    with patch("spased.models.priors_beta.cosmo", mock_cosmo):
                         # 4. Patch the downstream function to spy on inputs
                         with patch(
-                            "prospect.models.priors_beta.z_to_agebins_rescale"
+                            "spased.models.priors_beta.z_to_agebins_rescale"
                         ) as mock_bins:
                             # Return valid-ish dummy bins to prevent division-by-zero errors
                             # in the subsequent integral calculation steps.

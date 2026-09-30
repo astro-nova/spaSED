@@ -1,9 +1,9 @@
 The spectral model
 ==================
 
-.. py:module:: prospect.spectral
+.. py:module:: spased.spectral
 
-Everything on this page is importable from ``prospect.spectral``. The
+Everything on this page is importable from ``spased.spectral``. The
 components are described in :doc:`/tutorial/spectral_models`, their physics
 in :doc:`/review/stellar_emulator` and :doc:`/review/emission`, and the
 framework in :doc:`/review/spectral_model`.
@@ -64,7 +64,7 @@ The model
    .. py:method:: scene_configs(spatial=(), free=None, init=None, extra_shared=None)
 
       Split the parameters into ``(shared_config, spatial_config)`` for
-      :py:class:`~prospect.models.jax_scene_model.JaxSceneModel`.
+      :py:class:`~spased.models.jax_scene_model.JaxSceneModel`.
 
       :param spatial: Names of parameters that vary per pixel.
       :param dict free: ``{name: prior}`` of parameters to fit.
@@ -219,7 +219,7 @@ Stars from FSPS tables
 
    Gaussian metallicity-distribution weights on the nodes.
 
-Star formation histories (``prospect.spectral.sfh``) are plain objects passed
+Star formation histories (``spased.spectral.sfh``) are plain objects passed
 to :py:class:`SSPStars`, which declares their parameters.
 
 .. py:class:: BinSFH
@@ -614,7 +614,7 @@ Writing components
 Building the data tables
 ------------------------
 
-``prospect.spectral.build_tables`` (python-fsps and ``$SPS_HOME`` required)
+``spased.spectral.build_tables`` (python-fsps and ``$SPS_HOME`` required)
 builds the shipped tables: ``build_nebular_table``, ``build_young_star_table``,
 ``build_dust_emission_table``, ``build_torus_table`` and
 ``compress_nebular_continuum``. The script
@@ -625,7 +625,7 @@ builds the shipped tables: ``build_nebular_table``, ``build_young_star_table``,
    SPS_HOME=/path/to/fsps python scripts/build_spectral_tables.py            # all tables
    SPS_HOME=/path/to/fsps python scripts/build_spectral_tables.py --only dust torus
 
-``prospect.spectral.builders`` builds the larger tables into ``$SPASED_DATA``;
+``spased.spectral.builders`` builds the larger tables into ``$SPASED_DATA``;
 ``scripts/build_spased_data.py`` is its command line
 (``prospector-alpha``, ``ssp``, ``bins``, ``nebular``, ``verify``, ``feii``,
 ``skirtor``, ``list``, ``reindex``).
@@ -637,10 +637,10 @@ builds the shipped tables: ``build_nebular_table``, ``build_young_star_table``,
 server checks ``verify_bin_basis`` and ``check_node_equivalence``.
 ``builders.agn``: ``build_feii_template``, ``build_skirtor_table``.
 
-The data directory (``prospect.spectral.data``)
+The data directory (``spased.spectral.data``)
 -----------------------------------------------
 
-.. py:module:: prospect.spectral.data
+.. py:module:: spased.spectral.data
 
 .. py:function:: data_dir()
 
@@ -681,10 +681,10 @@ The data directory (``prospect.spectral.data``)
    The table layouts (``fsps_ssp_grid``, ``fsps_bin_basis``,
    ``fsps_nebular_ssp``, ``nd_template``, ``line_list``).
 
-Presets (``prospect.spectral.presets``)
+Presets (``spased.spectral.presets``)
 ---------------------------------------
 
-.. py:module:: prospect.spectral.presets
+.. py:module:: spased.spectral.presets
 
 .. py:function:: prospector_alpha(zred, backend="fsps_bins", table=None, nebular="auto", speculator_dir=None, max_resolution=500, agn=True, spatial=..., free=None, init=None, expect=None, sps_kwargs=None, auto_build=True)
 

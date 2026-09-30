@@ -4,7 +4,7 @@ Run with the library's Python dependencies plus matplotlib installed:
     MPLCONFIGDIR=/tmp/spased-mpl python docs/figures/generate_spectral_figures.py
 
 No FSPS runtime or neural-network weights are needed. Schematics are labeled
-as such; quantitative curves use prospect.spectral with its shipped tables.
+as such; quantitative curves use spased.spectral with its shipped tables.
 SVGs are committed so a Sphinx build does not run this script. PNG previews
 go to a temporary directory for visual inspection, not into the documentation.
 """
@@ -21,13 +21,13 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from prospect.spectral import (
-    AGNDisk, AGNTorus, Derived, DustEmission, SpectralModel,
-    continuity_ln_sfrs, zred_to_agebins,
+from spased.spectral import (
+  AGNDisk, AGNTorus, Derived, DustEmission, SpectralModel,
+  continuity_ln_sfrs, zred_to_agebins,
 )
-from prospect.spectral.attenuation import curve_tau
-from prospect.spectral.igm import madau95_tau
-from prospect.sources.constants import lightspeed
+from spased.spectral.attenuation import curve_tau
+from spased.spectral.igm import madau95_tau
+from spased.sources.constants import lightspeed
 
 OUT = ROOT / "docs" / "_static" / "figures"
 PREVIEW = Path(tempfile.gettempdir()) / "spased-figure-previews"

@@ -19,16 +19,16 @@ jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
 pytest.importorskip("blackjax")
 
-import prospect.models.jax_scene_model as scene_module
-from prospect.fitting.jax_sampling import (
-    _psd_clip,
-    _resolve_resume_transforms,
-    estimate_gn_block_diag_imm_fast,
+import spased.models.jax_scene_model as scene_module
+from spased.fitting.jax_sampling import (
+  _psd_clip,
+  _resolve_resume_transforms,
+  estimate_gn_block_diag_imm_fast,
 )
-from prospect.likelihood.noise_model import NoiseModel
-from prospect.models import priors
-from prospect.models.jax_scene_model import JaxSceneModel, jax_predict
-from prospect.models.spatial_priors import GMRFPrior, SpatialPriorSet
+from spased.likelihood.noise_model import NoiseModel
+from spased.models import priors
+from spased.models.jax_scene_model import JaxSceneModel, jax_predict
+from spased.models.spatial_priors import GMRFPrior, SpatialPriorSet
 
 
 N_Y = N_X = 4

@@ -9,7 +9,7 @@ described in :doc:`/review/forward_model`.
 The model grid
 --------------
 
-A :py:class:`~prospect.models.pixel_grid.PixelGrid` defines the field that is
+A :py:class:`~spased.models.pixel_grid.PixelGrid` defines the field that is
 fitted and the resolution of the parameter maps:
 
 .. code-block:: python
@@ -46,7 +46,7 @@ One observation per band
 ------------------------
 
 Each band becomes one
-:py:class:`~prospect.observation.image_observation.ImageObservation`, holding
+:py:class:`~spased.observation.image_observation.ImageObservation`, holding
 the image, its uncertainty and mask, the filter, the PSF, and the pixel scale:
 
 .. code-block:: python
@@ -130,7 +130,7 @@ or regions outside the detector. Internally the mask is inverted, so that
 ``obs.mask`` is ``True`` for the pixels that enter the likelihood. Pixels with
 a non-finite flux or uncertainty, or a non-positive uncertainty, are masked
 automatically when the scene model first sees the observations (through
-:py:meth:`~prospect.observation.image_observation.ImageObservation.rectify`),
+:py:meth:`~spased.observation.image_observation.ImageObservation.rectify`),
 so NaNs in a masked region do no harm.
 
 Filters
@@ -236,13 +236,13 @@ Rebinning an image before the fit
 
 Sometimes it is convenient to fit an image at a coarser pixel scale than its
 native one, for example to make a very large, well-sampled image cheaper.
-:py:func:`~prospect.models.jax_scene_model.rebin_to_pixel_scale` rebins an
+:py:func:`~spased.models.jax_scene_model.rebin_to_pixel_scale` rebins an
 image and its PSF together, using the same exact area overlaps as the forward
 model for the image and a centred odd grid for the PSF:
 
 .. code-block:: python
 
-   from prospect.models.jax_scene_model import rebin_to_pixel_scale
+   from spased.models.jax_scene_model import rebin_to_pixel_scale
 
    img2, psf2, scale2 = rebin_to_pixel_scale(img, psf, new_pixel_scale=0.12, pixel_scale=0.03)
    err2 = np.sqrt(rebin_to_pixel_scale(err**2, psf, 0.12, 0.03)[0])   # variances add
@@ -263,7 +263,7 @@ What happens when the scene model sees the observations
 -------------------------------------------------------
 
 The first time a scene model is used with a list of observations (in
-:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.prepare_obs`, which is
+:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.prepare_obs`, which is
 called automatically), it:
 
 * runs ``rectify()`` on each observation, which checks the array shapes,

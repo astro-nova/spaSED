@@ -3,9 +3,9 @@ The forward model
 
 The forward model maps a parameter vector to one predicted image per band,
 equation :eq:`review-forward`. It is implemented in
-:py:mod:`prospect.models.jax_scene_model` as a set of pure JAX functions
+:py:mod:`spased.models.jax_scene_model` as a set of pure JAX functions
 (``jax_predict`` and its helpers) wrapped by the
-:py:class:`~prospect.models.jax_scene_model.JaxSceneModel` class, which holds
+:py:class:`~spased.models.jax_scene_model.JaxSceneModel` class, which holds
 the configuration and the precomputed constants. This page follows the
 computation from the parameter vector to the predicted images, and then
 describes the structure of the model that the optimiser, the preconditioners
@@ -20,7 +20,7 @@ entry to :math:`n_{\rm pix} N` values, where :math:`N` is the number of values
 per pixel (1 for most parameters, 6 for ``logsfr_ratios``): the ``init`` is
 tiled, and each numeric field of the prior (bounds, means, widths) is tiled so
 that the prior acts element by element. The combined configuration is handed
-to Prospector's :py:class:`~prospect.models.parameters.ProspectorParams`, which
+to Prospector's :py:class:`~spased.models.parameters.ProspectorParams`, which
 maintains the free-parameter vector and its index. The parameter order is all
 shared parameters first, then the spatial ones, so that
 
@@ -47,7 +47,7 @@ The spectrum of each pixel
 The parameter vector is unpacked into a dictionary with one array per
 parameter (free values from :math:`\theta`, fixed ones from the
 configuration) and passed to the spectral model's
-:py:meth:`~prospect.spectral.SpectralModel.evaluate`. The spectral model is
+:py:meth:`~spased.spectral.SpectralModel.evaluate`. The spectral model is
 described in :doc:`spectral_model`; for the forward model it returns, for all
 pixels at once,
 
@@ -185,7 +185,7 @@ PSF preparation
 
 The PSF of each band is given on that band's pixel scale, possibly
 supersampled, and is moved to the model grid once, when the observation is
-built (``resample_psf`` in :py:mod:`prospect.models.image_geometry`). A PSF is
+built (``resample_psf`` in :py:mod:`spased.models.image_geometry`). A PSF is
 a sampled kernel rather than an integrated image, so it is *interpolated*
 rather than area-resampled: it is evaluated with cubic-spline interpolation at
 the centres of the output pixels, whose physical coordinates are measured from
@@ -296,7 +296,7 @@ Preparation and caching
 
 Everything that depends only on the observations and the grid is prepared
 once, on the host, by
-:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.prepare_obs`: the
+:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.prepare_obs`: the
 validated observations, the PSFs and overlap matrices as device arrays, the
 filter matrix (or, for a free redshift, the filter curves), and the luminosity
 distance for a fixed redshift. These are gathered in an immutable
@@ -331,7 +331,7 @@ dominated by:
 4. the resampling, two small matrix products per band.
 
 In practice the spectral model dominates for small images and the
-convolutions for large ones; :py:func:`~prospect.fitting.diagnostics.profile_forward_model`
+convolutions for large ones; :py:func:`~spased.fitting.diagnostics.profile_forward_model`
 measures the split. Measured costs are in :doc:`/tutorial/tips`. The
 gradient costs a small multiple of the forward pass, as usual for
 reverse-mode differentiation.

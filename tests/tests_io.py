@@ -6,11 +6,11 @@ import pytest
 
 import h5py
 
-from prospect.models import SpecModel, templates
-from prospect.sources import CSPSpecBasis
-from prospect.observation import Photometry, Spectrum
-from prospect.io.write_results import write_obs_to_h5
-from prospect.io.read_results import obs_from_h5
+from spased.models import SpecModel, templates
+from spased.sources import CSPSpecBasis
+from spased.observation import Photometry, Spectrum
+from spased.io.write_results import write_obs_to_h5
+from spased.io.read_results import obs_from_h5
 
 
 @pytest.fixture(scope="module")

@@ -1,34 +1,34 @@
-"""The prospect.priors package: layout, old import paths, pickles, custom spatial priors."""
+"""The spased.priors package: layout, old import paths, pickles, custom spatial priors."""
 
 import pickle
 
 import numpy as np
 import pytest
 
-from prospect import priors
+from spased import priors
 
 
 def test_distributions_and_old_paths():
-    from prospect.models import priors as old
+    from spased.models import priors as old
     assert old.TopHat is priors.TopHat
     tophat = priors.TopHat(mini=0.0, maxi=2.0)
     restored = pickle.loads(pickle.dumps(tophat))
     assert restored.params == tophat.params
-    # a pickle made when the class lived in prospect.models.priors still loads
-    legacy = pickle.dumps(tophat, protocol=0).replace(b"prospect.priors.distributions", b"prospect.models.priors")
+    # a pickle made when the class lived in spased.models.priors still loads
+    legacy = pickle.dumps(tophat, protocol=0).replace(b"spased.priors.distributions", b"spased.models.priors")
     assert type(pickle.loads(legacy)) is priors.TopHat
 
 
 def test_spatial_priors_old_and_new_paths():
     pytest.importorskip("jax")
-    from prospect.models import spatial_priors as old
-    from prospect.priors import gmrf_prior, agn_prior
+    from spased.models import spatial_priors as old
+    from spased.priors import gmrf_prior, agn_prior
     assert old.GMRFPrior is gmrf_prior.GMRFPrior is priors.GMRFPrior
     assert old.RadialAGNPrior is agn_prior.RadialAGNPrior is priors.RadialAGNPrior
     assert old.SpatialPriorSet is priors.SpatialPriorSet
     assert issubclass(priors.GMRFPrior, priors.SpatialPrior)
     assert issubclass(priors.RadialAGNPrior, priors.SpatialPrior)
-    from prospect.models.jax_priors import build_parameter_log_prior
+    from spased.models.jax_priors import build_parameter_log_prior
     assert build_parameter_log_prior is priors.build_parameter_log_prior
 
 

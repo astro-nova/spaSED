@@ -1,4 +1,4 @@
-"""Tests for the modular spectral model (prospect.spectral).
+"""Tests for the modular spectral model (spased.spectral).
 
 None of these need trained emulators or FSPS; FSPS cross-checks live in
 ``test_spectral_fsps.py`` and are skipped when python-fsps is missing.
@@ -10,13 +10,13 @@ import pickle
 import numpy as np
 import pytest
 
-from prospect.spectral import (SpectralModel, Emitter, Stage, Derived, Parameter,
-                               ChannelInfo, NebularLines, AGNDisk, AGNLines,
-                               DustAttenuation, IGMAbsorption, SpeculatorContinuum,
-                               ContinuitySFH, EmulatorInput, pixel_param, LN10,
-                               continuity_ln_sfrs, zred_to_agebins, window_sfrs,
-                               curve_tau, madau95_tau, LN_MAGGIES_10PC_OFFSET)
-from prospect.spectral.base import Output
+from spased.spectral import (SpectralModel, Emitter, Stage, Derived, Parameter,
+                             ChannelInfo, NebularLines, AGNDisk, AGNLines,
+                             DustAttenuation, IGMAbsorption, SpeculatorContinuum,
+                             ContinuitySFH, EmulatorInput, pixel_param, LN10,
+                             continuity_ln_sfrs, zred_to_agebins, window_sfrs,
+                             curve_tau, madau95_tau, LN_MAGGIES_10PC_OFFSET)
+from spased.spectral.base import Output
 
 try:
     import jax
@@ -116,7 +116,7 @@ def test_ties_param_and_callable():
 
 
 def test_param_quantity_unties_sfr():
-    from prospect.spectral import param_quantity
+    from spased.spectral import param_quantity
     sm = SpectralModel([PowerLawStars(), NebularLines(),
                         param_quantity("sfr_young", "log_sfr_young", log=True)],
                        ties={"sfr_young": "from:log_sfr_young"})
@@ -171,7 +171,7 @@ def test_param_ties_validation():
 
 @needs_jax
 def test_jax_scene_model_rejects_depends_on():
-    from prospect.models import JaxSceneModel, PixelGrid, priors
+    from spased.models import JaxSceneModel, PixelGrid, priors
     shared = {"zred": {"N": 1, "isfree": True, "init": 0.1,
                        "prior": priors.TopHat(mini=0.0, maxi=1.0)},
               "gas_logz": {"N": 1, "isfree": False, "init": 0.0,
@@ -232,7 +232,7 @@ def test_config_template_and_parameter_table():
 
 
 def test_spectrum_integrates_lines():
-    from prospect.sources.constants import lightspeed
+    from spased.sources.constants import lightspeed
     sm = SpectralModel([PowerLawStars(), AGNLines()], wave=None)
     p = dict(logmass=-20.0, log_lhbeta_agn=6.0)
     w = np.linspace(4700, 5000, 30001)
@@ -247,7 +247,7 @@ def test_spectrum_integrates_lines():
 # ----------------------------------------------------------------------------
 
 def test_continuity_sfrs_match_prospector_transforms():
-    from prospect.models.transforms import logsfr_ratios_to_masses
+    from spased.models.transforms import logsfr_ratios_to_masses
     agebins = np.array([[0, 7.4772], [7.4772, 8.0], [8.0, 9.0], [9.0, 9.5], [9.5, 10.0]])
     r = np.array([[0.3, -0.5, 1.0, 0.2], [0.0, 0.0, 0.0, 0.0]])
     lnsfr = continuity_ln_sfrs(np.array([10.0, 8.5]), r, agebins)
@@ -258,7 +258,7 @@ def test_continuity_sfrs_match_prospector_transforms():
 
 
 def test_zred_to_agebins_matches_prospector():
-    from prospect.models.transforms import zred_to_agebins as zta
+    from spased.models.transforms import zred_to_agebins as zta
     base = np.array([[0, 7.4772], [7.4772, 8.0], [8, 8.5], [8.5, 9], [9, 9.5], [9.5, 9.8], [9.8, 10.1]])
     for z in (0.05, 1.0, 3.0):
         np.testing.assert_allclose(zred_to_agebins(z, 7), zta(zred=z, agebins=base), atol=2e-3)
@@ -272,7 +272,7 @@ def test_window_sfrs():
 
 
 def test_attenuation_curves_match_fake_fsps():
-    from prospect.sources.fake_fsps import attenuate
+    from spased.sources.fake_fsps import attenuate
     w = np.logspace(3, 5, 200)
     for dt, name in [(0, "power_law"), (2, "calzetti"), (4, "kc13"), (6, "reddy")]:
         ref = -np.log(attenuate(None, w, dust_type=dt, dust_index=-0.4, dust2=0.7))
@@ -281,7 +281,7 @@ def test_attenuation_curves_match_fake_fsps():
 
 
 def test_igm_matches_fake_fsps():
-    from prospect.sources.fake_fsps import add_igm
+    from spased.sources.fake_fsps import add_igm
     w = np.linspace(800, 1400, 500)
     ref = add_igm(w, np.ones_like(w), zred=3.0)
     np.testing.assert_allclose(np.exp(-madau95_tau(w, 3.0)), ref, rtol=1e-8, atol=1e-60)
@@ -299,7 +299,7 @@ def test_igm_stage_targets_intrinsic_channels():
 
 
 def test_agn_disk_normalizations():
-    from prospect.sources.constants import lightspeed
+    from spased.sources.constants import lightspeed
     sm = SpectralModel([PowerLawStars(), AGNDisk()])
     out = sm.evaluate(dict(logmass=9.0, log_lagn_5500=10.0), n_pix=1, return_channels=True)
     i = np.argmin(np.abs(sm.wave - 5500))
@@ -439,13 +439,13 @@ def test_numpy_jax_agree_and_grad_finite():
 @needs_jax
 def test_speculator_emitter_jax_matches_numpy_and_legacy(tmp_path):
     _write_fake_speculator(str(tmp_path))
-    from prospect.sources.jax_speculator_basis import JaxSpeculatorBasis
+    from spased.sources.jax_speculator_basis import JaxSpeculatorBasis
     sm = SpectralModel([SpeculatorContinuum(str(tmp_path))])
     a = sm.evaluate(SPEC_PARAMS, n_pix=2).ln_lnu
     b = np.asarray(sm.evaluate(SPEC_PARAMS, n_pix=2, xp=jnp).ln_lnu)
     np.testing.assert_allclose(b, a, atol=5e-4)
     leg = JaxSpeculatorBasis(model_dir=str(tmp_path))
-    from prospect.spectral import as_spectral_model
+    from spased.spectral import as_spectral_model
     sml = as_spectral_model(leg)
     p = dict(SPEC_PARAMS)
     p["dust1_fraction"] = p.pop("dust_ratio")
@@ -458,8 +458,8 @@ def test_speculator_emitter_jax_matches_numpy_and_legacy(tmp_path):
 # ----------------------------------------------------------------------------
 
 def _scene_setup(n_obs_pix=4):
-    from prospect.models import PixelGrid, priors
-    from prospect.observation.image_observation import ImageObservation
+    from spased.models import PixelGrid, priors
+    from spased.observation.image_observation import ImageObservation
     grid = PixelGrid(3, 3, 0.1)
     psf = np.zeros((3, 3))
     psf[1, 1] = 1.0
@@ -479,8 +479,8 @@ def _scene_setup(n_obs_pix=4):
 
 @needs_jax
 def test_scene_model_photometry_by_hand():
-    from prospect.models import JaxSceneModel
-    from prospect.sources.constants import to_cgs_at_10pc, lightspeed
+    from spased.models import JaxSceneModel
+    from spased.sources.constants import to_cgs_at_10pc, lightspeed
     from astropy.cosmology import WMAP9
     grid, obs, shared, spatial = _scene_setup()
     sm = full_model()
@@ -505,7 +505,7 @@ def test_scene_model_photometry_by_hand():
 
 @needs_jax
 def test_jax_scene_is_differentiable_with_ties():
-    from prospect.models import JaxSceneModel
+    from spased.models import JaxSceneModel
     grid, obs, shared, spatial = _scene_setup()
     sm = full_model(param_ties={"gas_logz": "logzsol"})
     model = JaxSceneModel(shared, spatial, grid, verbose=False)
@@ -522,7 +522,7 @@ def test_jax_scene_is_differentiable_with_ties():
 
 @needs_jax
 def test_spectral_pixel_sed_matches_model_grid():
-    from prospect.models import JaxSceneModel
+    from spased.models import JaxSceneModel
     grid, obs, shared, spatial = _scene_setup()
     sm = full_model()
     model = JaxSceneModel(shared, spatial, grid, verbose=False)
@@ -552,12 +552,12 @@ class WideStars(PowerLawStars):
 
 
 def _lbol(sm, lnu):
-    from prospect.spectral.dust_emission import _nu_weights
+    from spased.spectral.dust_emission import _nu_weights
     return lnu @ _nu_weights(sm.wave)
 
 
 def test_dust_emission_conserves_energy():
-    from prospect.spectral import DustEmission
+    from spased.spectral import DustEmission
     sm = SpectralModel([WideStars(), DustAttenuation("kc13"), DustEmission()])
     p = dict(logmass=9.0, dust2=np.array([0.2, 1.0, 3.0]), dust_index=-0.3,
              duste_umin=np.array([0.5, 2.0, 10.0]), duste_qpah=np.array([1.0, 3.0, 4.5]),
@@ -578,7 +578,7 @@ def test_absorbed_luminosity_only_when_consumed():
 
 
 def test_agn_torus_normalizations():
-    from prospect.spectral import AGNTorus, Parameter as P
+    from spased.spectral import AGNTorus, Parameter as P
     sm = SpectralModel([WideStars(), AGNTorus()])
     out = sm.evaluate(dict(logmass=9.0, log_ltorus=10.0, agn_tau=np.array([5.0, 33.0, 150.0])),
                       n_pix=3, return_channels=True)
@@ -592,7 +592,7 @@ def test_agn_torus_normalizations():
 
 
 def test_young_stars_scale_with_sfr_and_metallicity_axis():
-    from prospect.spectral import YoungStars
+    from spased.spectral import YoungStars
     sm = SpectralModel([PowerLawStars(), YoungStars()])
     a = sm.evaluate(dict(logmass=9.0, log_sfr=0.0, logzsol=-0.5), n_pix=1, return_channels=True)
     b = sm.evaluate(dict(logmass=9.0, log_sfr=1.0, logzsol=-0.5), n_pix=1, return_channels=True)
@@ -602,7 +602,7 @@ def test_young_stars_scale_with_sfr_and_metallicity_axis():
 
 
 def test_nebular_continuum_default_table():
-    from prospect.spectral import NebularContinuum
+    from spased.spectral import NebularContinuum
     sm = SpectralModel([PowerLawStars(), NebularContinuum()])
     out = sm.evaluate(dict(logmass=9.0, log_sfr=0.0, logzsol=-0.3), n_pix=1, return_channels=True)
     lnu = np.exp(out.channels["nebc_young"][0])
@@ -632,7 +632,7 @@ def test_speculator_intrinsic_mode(tmp_path):
 
 @needs_jax
 def test_scene_configs_roundtrip():
-    from prospect.models import JaxSceneModel, PixelGrid, priors
+    from spased.models import JaxSceneModel, PixelGrid, priors
     sm = full_model()
     shared, spatial = sm.scene_configs(
         spatial=["logmass", "dust2", "log_lagn_5500"],

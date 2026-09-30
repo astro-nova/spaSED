@@ -21,7 +21,7 @@ The HDF5 files can read back into python using
 
 .. code-block:: python
 
-		import prospect.io.read_results as reader
+		import spased.io.read_results as reader
 		filename = "<outfilestring>_<timestamp>_mcmc.h5"
 		results, obs, model = reader.results_from(filename)
 
@@ -49,14 +49,14 @@ altered easily when reconsitituting the model.
 
 Basic diagnostic plots
 -----------------------------
-For detailed plotting, see the :py:mod:`prospect.plotting` module.
-Several methods for basic visualization of the results are also included in the :py:mod:`prospect.io.read_results` module.
+For detailed plotting, see the :py:mod:`spased.plotting` module.
+Several methods for basic visualization of the results are also included in the :py:mod:`spased.io.read_results` module.
 
-First, the results file can be read into useful dictionaries and objects using :py:meth:prospect.io.read_results.results_from``
+First, the results file can be read into useful dictionaries and objects using :py:meth:spased.io.read_results.results_from``
 
 .. code-block:: python
 
-		import prospect.io.read_results as reader
+		import spased.io.read_results as reader
 		filename = "<outfilestring>_<timestamp>_mcmc"
 		results, obs, model = reader.results_from(filename)
 
@@ -78,7 +78,7 @@ If one has the `corner.py <https://github.com/dfm/corner.py>`_ package, then
 
 will return a corner plot of the first 5 free parameters of the model.
 If ``showpars`` is omitted then all free parameters will be plotted.
-There are numerous other options to the :py:meth:`prospect.io.read_results.subcorner` method, which is a thin wrapper on `corner.py`.
+There are numerous other options to the :py:meth:`spased.io.read_results.subcorner` method, which is a thin wrapper on `corner.py`.
 
 Finally, one often wants to look at posterior samples in the space of the data, or perhaps the maximum a posteriori parameter values.
 Taking the MAP as an example, this would be accomplished by

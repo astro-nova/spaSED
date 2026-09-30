@@ -3,10 +3,10 @@
 import numpy as np
 import pytest
 
-from prospect.models.initialization import (
-    sersic_2d, fit_sersic_2d, initialize_logmass_from_image
+from spased.models.initialization import (
+  sersic_2d, fit_sersic_2d, initialize_logmass_from_image
 )
-from prospect.models.pixel_grid import PixelGrid
+from spased.models.pixel_grid import PixelGrid
 
 
 class TestSersic2D:

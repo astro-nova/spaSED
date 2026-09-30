@@ -12,8 +12,8 @@ Then in Python
 
 .. code-block:: python
 
-        import prospect
-        print(prospect.__version__)
+        import spased
+        print(spased.__version__)
 
 However, several other packages are required for the code to model and fit SEDs
 (see below.)

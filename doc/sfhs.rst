@@ -13,9 +13,9 @@ the same age and metallicity.  That is, the SFh is a delta-function in both time
 in metallicity.
 
 Use of SSP SFHs requires an instance of
-:py:class:`prospect.sources.CSPSpecBasis` to be used as the ``sps`` object. A set
+:py:class:`spased.sources.CSPSpecBasis` to be used as the ``sps`` object. A set
 of propsector parameters implementing this treatment is available as the
-``"ssp"`` entry of :py:class:`prospect.models.templates.TemplateLibrary`.
+``"ssp"`` entry of :py:class:`spased.models.templates.TemplateLibrary`.
 
 Parametric SFH
 --------------
@@ -42,10 +42,10 @@ FSPS stellar population model (e.g. ``age``, ``tau``, and even ``dust2`` or
 be fit; relevant scalar parameters will be shared by all components.
 
 Use of parametric SFHs requires an instance of
-:py:class:`prospect.sources.CSPSpecBasis` to be used as the ``sps`` object. A set
+:py:class:`spased.sources.CSPSpecBasis` to be used as the ``sps`` object. A set
 of propsector parameters implementing this treatment (defaulting to a delay-tau
 form, ``sfh=4``) is available as the ``"parametric_sfh"`` entry of
-:py:class:`prospect.models.templates.TemplateLibrary`.
+:py:class:`spased.models.templates.TemplateLibrary`.
 
 Binned SFHs
 -----------
@@ -57,7 +57,7 @@ piece-wise constant SFH, where the SFR is constant within each of a user defined
 set of temporal bins.
 
 Use of these piece-wise constant SFHs requires an instance of
-:py:class:`prospect.sources.FastStepBasis` to be used as the ``sps`` object.
+:py:class:`spased.sources.FastStepBasis` to be used as the ``sps`` object.
 Fundamentally this class requires two vector parameters to generate a model:
 
 * ``agebins`` an array of shape ``(Nbin, 2)`` describing the lower and upper
@@ -70,7 +70,7 @@ The SFH treatments described below all differ in how they transform from the
 sampled SFH parameters to these fundamental binned SFH parameters, and in the
 priors placed on those sampled parameters.  The transformations between the
 sampling parameters and these fundamental parameters are given by methods within
-:py:mod:`prospect.models.transforms`
+:py:mod:`spased.models.transforms`
 
 
 Continuity SFH
@@ -79,7 +79,7 @@ See `leja19 <https://ui.adsabs.harvard.edu/abs/2019ApJ...876....3L/abstract>`_,
 `johnson21 <https://ui.adsabs.harvard.edu/abs/2021ApJS..254...22J/abstract>`_
 for more details. A basic set of prospector parameters implementing this
 treatment with 3 bins is available as the ``"continuity_sfh"`` entry of
-:py:class:`prospect.models.templates.TemplateLibrary`.
+:py:class:`spased.models.templates.TemplateLibrary`.
 
 In this parameterization, the SFR of each bin is derived from sampling a vector
 of parameters describing the *ratio* of SFRs in adjacent temporal bins.  By
@@ -100,7 +100,7 @@ where :math:`K` is a normalization constant. These are then converted to masses
 by multiplication with the bin widths and renormalization by the total mass.
 
 To change the number of bins see
-:py:meth:`prospect.models.templates.adjust_continuity_agebins`.  This method
+:py:meth:`spased.models.templates.adjust_continuity_agebins`.  This method
 produces 3 bins with defined edges at recent and very distant lookback times,
 and then divides the remaining time in to bins of equal intervals of
 :math:`\log(t_{\rm lookback})`
@@ -110,7 +110,7 @@ Continuity Flex SFH
 See `leja19 <https://ui.adsabs.harvard.edu/abs/2019ApJ...876....3L/abstract>`_
 for more details. A set of prospector parameters implementing this treatment is
 available as the ``"continuity_flex_sfh"`` entry of
-:py:class:`prospect.models.templates.TemplateLibrary`
+:py:class:`spased.models.templates.TemplateLibrary`
 
 In this parameterization, the edges of the temporal bins are adjusted such that
 for a given set of SFRs an equal amount of mass forms in each bin.  In other
@@ -139,7 +139,7 @@ large lookback times, combined with a number of flexible width bins between
 these fixed bins. These are designed to efficiently produce the flexibility
 required to model post-starburst SFHs. A set of prospector parameters
 implementing this treatment is available as the ``"continuity_psb_sfh"`` entry
-of :py:class:`prospect.models.templates.TemplateLibrary`
+of :py:class:`spased.models.templates.TemplateLibrary`
 
 
 'Stochastic' SFH
@@ -152,7 +152,7 @@ details.  This prior is adapted from the Extended Regulator model developed in
 conjunction with the GP implementation of `Iyer & Speagle et al. (2024) <https://ui.adsabs.harvard.edu/abs/2024ApJ...961...53I/abstract>`_ taken from `this module <https://github.com/kartheikiyer/GP-SFH>`_ .
 
 Use of this SFH prior requires that
-:py:class:`prospect.models.sedmodel.HyperSpecModel` be used as the model base
+:py:class:`spased.models.sedmodel.HyperSpecModel` be used as the model base
 class (instead of :py:class:`SpecModel`).
 
 Dirichlet SFH
@@ -161,7 +161,7 @@ See `leja17 <https://ui.adsabs.harvard.edu/abs/2017ApJ...837..170L/abstract>`_,
 `leja19 <https://ui.adsabs.harvard.edu/abs/2019ApJ...876....3L/abstract>`_ for
 more details.  A set of prospector parameters implementing this treatment is
 available as the ``"dirichlet_sfh"`` entry of
-:py:class:`prospect.models.templates.TemplateLibrary`
+:py:class:`spased.models.templates.TemplateLibrary`
 
 In this parameterization the sampling variables are related to the fraction of
 the total stellar mass formed in each bin.  Since these fractions must add up to
@@ -169,7 +169,7 @@ the total stellar mass formed in each bin.  Since these fractions must add up to
 numerical reasons this is best represented by sampling in a dimensionless vector
 variable ``z_fraction`` with a specific prior distribution. Transformations from
 these dimensionless variables to SFRs or masses in each bin are provided in
-:py:mod:`prospect.models.transforms`.
+:py:mod:`spased.models.transforms`.
 
 
 

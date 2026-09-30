@@ -6,8 +6,8 @@ import os
 import numpy as np
 import pytest
 
-from prospect.spectral import data
-from prospect.spectral.builders import fsps as bf
+from spased.spectral import data
+from spased.spectral.builders import fsps as bf
 
 
 @pytest.fixture
@@ -87,9 +87,9 @@ def test_resolve_errors(store):
 
 
 def test_ssp_stars_finds_registered_table(store):
-    from prospect.spectral.base import SpectralModel
-    from prospect.spectral.ssp import SSPStars
-    from prospect.spectral.sfh import DelayedTauSFH
+    from spased.spectral.base import SpectralModel
+    from spased.spectral.ssp import SSPStars
+    from spased.spectral.sfh import DelayedTauSFH
     arrays, meta = _toy_ssp(bf.spec_ssp_grid())
     data.save_table(data.table_path("fsps_ssp", "whatever_name"), arrays, meta)
     stars = SSPStars(basis="ssp", sfh=DelayedTauSFH(), auto_build=False)

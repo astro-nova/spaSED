@@ -9,13 +9,13 @@ jnp = jax.numpy
 
 from sedpy.observate import Filter
 
-from prospect import priors
-from prospect.models.jax_scene_model import (
-    JaxSceneModel, _H0, _Om0, _c_km_s, _luminosity_distance_mpc,
-    _project_image, jax_predict,
+from spased import priors
+from spased.models.jax_scene_model import (
+  JaxSceneModel, _H0, _Om0, _c_km_s, _luminosity_distance_mpc,
+  _project_image, jax_predict,
 )
-from prospect.models.pixel_grid import PixelGrid
-from prospect.observation.image_observation import ImageObservation
+from spased.models.pixel_grid import PixelGrid
+from spased.observation.image_observation import ImageObservation
 
 
 def _filter(name, center, width=900.0):
@@ -314,9 +314,9 @@ def test_component_sed_aperture_matches_emulator_normalization():
 
 
 def _toy_spectral_model():
-    from prospect.spectral import (SpectralModel, Emitter, Parameter,
-                                   ChannelInfo, LN10)
-    from prospect.spectral.base import Output
+    from spased.spectral import (SpectralModel, Emitter, Parameter,
+                                 ChannelInfo, LN10)
+    from spased.spectral.base import Output
 
     class _ToyStars(Emitter):
         def __init__(self):
@@ -381,7 +381,7 @@ def test_component_sed_spectral_model_sums_to_aperture_sed():
 
 
 def test_plot_components_selects_by_name_or_class():
-    from prospect.plotting.sed import _component_styles
+    from spased.plotting.sed import _component_styles
 
     sed = {"components": ["stars", "line", "agn_disk"],
            "component_types": {"stars": "SpeculatorContinuum",

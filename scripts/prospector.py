@@ -4,10 +4,10 @@ import time, sys, os
 import numpy as np
 np.errstate(invalid='ignore')
 
-from prospect.models import model_setup
-from prospect.io import write_results
-from prospect import fitting
-from prospect.likelihood import lnlike_spec, lnlike_phot, write_log, chi_spec, chi_phot
+from spased.models import model_setup
+from spased.io import write_results
+from spased import fitting
+from spased.likelihood import lnlike_spec, lnlike_phot, write_log, chi_spec, chi_phot
 
 
 # --------------
@@ -203,7 +203,7 @@ if __name__ == "__main__":
         nmin = max([nmin, pool.size])
 
     if bool(rp.get('do_powell', False)):
-        from prospect.fitting.fitting import run_minimize
+        from spased.fitting.fitting import run_minimize
         powell_opt = {'ftol': rp['ftol'], 'xtol': 1e-6, 'maxfev': rp['maxfev']}
         guesses, pdur, best = run_minimize(obsdat, model, sps, noise=None, lnprobfn=lnprobfn,
                                            min_method='powell', min_opts={"options": powell_opt},
@@ -216,7 +216,7 @@ if __name__ == "__main__":
             print('best Powell guess:{0}'.format(initial_center))
 
     elif bool(rp.get('do_levenberg', False)):
-        from prospect.fitting.fitting import run_minimize
+        from spased.fitting.fitting import run_minimize
         lm_opt = {"xtol": 5e-16, "ftol": 5e-16}
         guesses, pdur, best = run_minimize(obsdat, model, sps, noise=None, lnprobfn=lnprobfn,
                                            min_method='lm', min_opts=lm_opt,

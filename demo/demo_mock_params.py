@@ -3,9 +3,9 @@ from copy import deepcopy
 import numpy as np
 from sedpy.observate import load_filters
 
-from prospect import prospect_args
-from prospect.fitting import fit_model
-from prospect.io import write_results as writer
+from spased import prospect_args
+from spased.fitting import fit_model
+from spased.io import write_results as writer
 
 
 # Here we are going to put together some filter names
@@ -31,8 +31,8 @@ def build_model(zred=0.0, add_neb=True, **extras):
         If True, turn on nebular emission and add relevant parameters to the
         model.
     """
-    from prospect.models.templates import TemplateLibrary
-    from prospect.models import priors, sedmodel
+    from spased.models.templates import TemplateLibrary
+    from spased.models import priors, sedmodel
     # --- Get a basic delay-tau SFH parameter set. ---
     # This has 5 free parameters:
     #   "mass", "logzsol", "dust2", "tage", "tau"
@@ -92,7 +92,7 @@ def build_obs(snr=10.0, filterset=["sdss_g0", "sdss_r0"],
     :param add_noise: (optional, boolean, default: True)
         If True, add a realization of the noise to the mock spectrum
     """
-    from prospect.observation import Photometry, Spectrum
+    from spased.observation import Photometry, Spectrum
 
     # We'll put the mock data in this dictionary, just as we would for real
     # data.  But we need to know which bands (and wavelengths if doing
@@ -151,7 +151,7 @@ def build_sps(zcontinuous=1, **extras):
         * 2: convolve with a metallicity distribution function at each age.
              The MDF is controlled by the parameter "pmetals"
     """
-    from prospect.sources import CSPSpecBasis
+    from spased.sources import CSPSpecBasis
     sps = CSPSpecBasis(zcontinuous=zcontinuous,
                        compute_vega_mags=False)
     return sps

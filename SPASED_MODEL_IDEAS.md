@@ -4,7 +4,7 @@ Status: **ideas only, nothing implemented.** Compiled 2026-09-29 from a survey o
 Dense Basis, MAGPHYS, BEAGLE, GalaPy, Lightning, piXedfit, ProSpect, DSPS, and the new JAX codes
 Ceridwen, Tengri and jaxsedfit, plus the literature on the individual physical models. Every item
 below would fit the existing `Emitter` / `Stage` / `Derived` component system in
-`prospect/spectral/` (see `MODULAR_SPECTRAL_MODEL.md`), unless noted otherwise.
+`spased/spectral/` (see `MODULAR_SPECTRAL_MODEL.md`), unless noted otherwise.
 
 ## TL;DR: ranked shortlist
 
@@ -267,7 +267,7 @@ Current runtime dependencies on upstream Prospector in the 2D path:
 | Dependency | Where | Replacement |
 |---|---|---|
 | `ProspectorParams` (theta ↔ params) | `JaxSceneModel` base | Own lightweight parameter container. The `SpectralModel.scene_configs` machinery already holds most of the information |
-| `prospect.models.priors` | configs, `jax_priors.py` | Own JAX-native prior classes (TopHat, Normal, ClippedNormal, StudentT, LogUniform) with `log_prob`, `ppf` (for `gmrf_prior_scale`) and bijectors |
+| `spased.models.priors` | configs, `jax_priors.py` | Own JAX-native prior classes (TopHat, Normal, ClippedNormal, StudentT, LogUniform) with `log_prob`, `ppf` (for `gmrf_prior_scale`) and bijectors |
 | `sources/constants.py` | spectral modules, scene model | Copy the handful of constants into a spaSED `constants.py` |
 | `sources/agn_data` (Temple template) | `agn.py` | Ship in `spectral/data` like the other tables |
 | Speculator Prospector-α networks | `SpeculatorContinuum` | SSP-grid emitter (§1); keep speculator optional |

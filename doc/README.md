@@ -38,7 +38,7 @@ Migration from < v2.0
 
 For many users the primary difference from v1.X will be that the data to predict
 and fit a model to is now specified as a list of
-`prospect.observation.Observation()` instances, instead of a single 'obs'
+`spased.observation.Observation()` instances, instead of a single 'obs'
 dictionary.  There is a new convenience method to convert from the old 'obs'
 dictionary format to the new specification. This can be used with existing
 scripts as follows:
@@ -47,7 +47,7 @@ scripts as follows:
 # old build_obs function giving a dictionary
 obs_dict = build_obs(**run_params)
 # get convenience method
-from prospect.observation import from_oldstyle
+from spased.observation import from_oldstyle
 # make a new list of Observation instances from the dictionary
 observations = from_oldstyle(obs_dict)
 # verify and prepare for fitting; similar to 'obsutils.fix_obs()'
@@ -64,7 +64,7 @@ instantiated with names for the outlier model that correspond to fixed or free
 parameters of the model.
 
 ```py
-from prospect.fitting import fit_model
+from spased.fitting import fit_model
 output = fit_model(observations, model, sps, **config)
 ```
 
@@ -127,7 +127,7 @@ python -m pip install .
 
 Then, in Python
 ```python
-import prospect
+import spased
 ```
 
 

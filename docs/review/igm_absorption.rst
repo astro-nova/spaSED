@@ -1,7 +1,7 @@
 Intergalactic absorption: IGMAbsorption
 =======================================
 
-:py:class:`~prospect.spectral.IGMAbsorption` applies the mean Madau (1995)
+:py:class:`~spased.spectral.IGMAbsorption` applies the mean Madau (1995)
 intergalactic transmission, with the first 17 Lyman-series transitions and
 photoelectric absorption below the Lyman limit. It multiplies continua and
 line luminosities by :math:`\exp[-f_{\rm IGM}\tau(\lambda,z)]`.
@@ -71,7 +71,7 @@ Add this stage when filter throughput reaches below rest-frame Lyα:
 
 .. code-block:: python
 
-   from prospect.spectral import IGMAbsorption
+   from spased.spectral import IGMAbsorption
 
    sm = SpectralModel(
        [SpeculatorContinuum(MODEL_DIR, intrinsic=True, max_resolution=500),

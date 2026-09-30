@@ -4,9 +4,9 @@
 import numpy as np
 #import pytest
 
-from prospect.sources import CSPSpecBasis
-from prospect.models import SpecModel, templates
-from prospect.observation import Spectrum, UndersampledSpectrum
+from spased.sources import CSPSpecBasis
+from spased.models import SpecModel, templates
+from spased.observation import Spectrum, UndersampledSpectrum
 
 #@pytest.fixture(scope="module")
 def build_sps():

@@ -3,7 +3,7 @@ import timeit, time, sys
 import numpy as np
 
 import fsps
-from prospect.sources import FastStepBasis, CSPBasis
+from spased.sources import FastStepBasis, CSPBasis
 
 
 sps = fsps.StellarPopulation(zcontinuous=1)

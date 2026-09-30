@@ -1,7 +1,7 @@
 AGN lines: AGNLines and the broad-line region
 =============================================
 
-:py:class:`~prospect.spectral.AGNLines` adds 23 narrow lines with fixed
+:py:class:`~spased.spectral.AGNLines` adds 23 narrow lines with fixed
 luminosity ratios to Hβ from Richardson et al. (2014), model ``a42``, as in
 Prospector's ``AGNSpecModel``. Each line has
 :math:`L_\ell=r_\ell L_{\rm H\beta}`. There are no fitted widths, velocities,

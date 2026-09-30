@@ -6,22 +6,22 @@ All examples use the JAX scene model, and assume these imports:
 
 ```python
 import numpy as np
-from prospect import priors
-from prospect.models import JaxSceneModel, PixelGrid, initialize_logmass_from_image
-from prospect.priors import GMRFPrior, RadialAGNPrior
-from prospect.observation import ImageObservation
-from prospect.spectral import (SpectralModel, SpeculatorContinuum, SSPStars, presets,
-                               NebularLines, NebularContinuum, DustAttenuation, DustEmission,
-                               AGNTorus, AGNDisk, AGNLines, AGNBroadLines)
-from prospect.fitting import (run_jax_optimize, run_jax_nuts,
-                              profile_forward_model, diagnose_posterior)
-from prospect.fitting.jax_sampling import estimate_gn_block_diag_imm_fast
+from spased import priors
+from spased.models import JaxSceneModel, PixelGrid, initialize_logmass_from_image
+from spased.priors import GMRFPrior, RadialAGNPrior
+from spased.observation import ImageObservation
+from spased.spectral import (SpectralModel, SpeculatorContinuum, SSPStars, presets,
+                             NebularLines, NebularContinuum, DustAttenuation, DustEmission,
+                             AGNTorus, AGNDisk, AGNLines, AGNBroadLines)
+from spased.fitting import (run_jax_optimize, run_jax_nuts,
+                            profile_forward_model, diagnose_posterior)
+from spased.fitting.jax_sampling import estimate_gn_block_diag_imm_fast
 
 MODEL_DIR = "/path/to/speculator/trained_models/prospector_alpha"   # in your speculator clone
 T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
 ```
 
-`T` is only a short name for a top-hat prior, which suits parameters with physical or training limits. Other prior shapes (`Normal`, `StudentT`, `ClippedNormal`, `LogUniform`, `LogNormal`, `Beta`) work as well; the README's [priors section](README.md#priors) explains how they are handled. All priors, the per-parameter distributions and the spatial priors, live in the `prospect.priors` package.
+`T` is only a short name for a top-hat prior, which suits parameters with physical or training limits. Other prior shapes (`Normal`, `StudentT`, `ClippedNormal`, `LogUniform`, `LogNormal`, `Beta`) work as well; the README's [priors section](README.md#priors) explains how they are handled. All priors, the per-parameter distributions and the spatial priors, live in the `spased.priors` package.
 
 ## 1. Preparing the images
 
@@ -116,7 +116,7 @@ A few things about the choices here:
 
 ### Spatial priors
 
-The GMRF prior ties neighbouring pixels together. λ is measured against each parameter's prior: the difference between neighbours is penalised with width `s/√λ`, where `s` is the half-width of the prior's central 68% interval (0.34 × the width of a top-hat, so 2.73 dex for `logmass`, 0.74 dex for `logzsol` and 3.41 for the SFR ratios here). `prospect.priors.lambda_from_pixel_sigma(step, prior)` converts a step in the parameter's own units: here mass may change by about 0.1 dex from one pixel to the next, metallicity by about 0.05 dex, and each SFR ratio by about 0.14. Dust is left unsmoothed.
+The GMRF prior ties neighbouring pixels together. λ is measured against each parameter's prior: the difference between neighbours is penalised with width `s/√λ`, where `s` is the half-width of the prior's central 68% interval (0.34 × the width of a top-hat, so 2.73 dex for `logmass`, 0.74 dex for `logzsol` and 3.41 for the SFR ratios here). `spased.priors.lambda_from_pixel_sigma(step, prior)` converts a step in the parameter's own units: here mass may change by about 0.1 dex from one pixel to the next, metallicity by about 0.05 dex, and each SFR ratio by about 0.14. Dust is left unsmoothed.
 
 ```python
 smoothing = {"logmass": 750, "logzsol": 200, "logsfr_ratios": 600}
@@ -272,7 +272,7 @@ The function receives the per-pixel parameters in `p` and must use `xp` (numpy o
 The nebular emission normally follows the emulator's SFR over the last 20 Myr. To fit the nebular SFR separately, for example when narrow-band images of Hα are available, make it a parameter of its own:
 
 ```python
-from prospect.spectral import param_quantity
+from spased.spectral import param_quantity
 
 sm = SpectralModel([SpeculatorContinuum(MODEL_DIR, intrinsic=True, max_resolution=500),
                     NebularLines(), DustAttenuation("kc13"),
@@ -304,8 +304,8 @@ model = JaxSceneModel(shared, spatial, grid)
 Or choose the star formation history yourself:
 
 ```python
-from prospect.spectral import BinnedSFH, DirichletBins, DelayedTauSFH
-from prospect.spectral.builders.fsps import resolve_nebular
+from spased.spectral import BinnedSFH, DirichletBins, DelayedTauSFH
+from spased.spectral.builders.fsps import resolve_nebular
 
 neb = resolve_nebular()
 stars = SSPStars(basis="ssp", sfh=DelayedTauSFH())             # tage, tau (Gyr)
@@ -362,11 +362,11 @@ Two copies of any component can have separate parameters with `rename_params`, e
 
 ## 9. Your own spatial prior
 
-A spatial prior is a subclass of `prospect.priors.SpatialPrior` with a `log_prior` method written in JAX. For example, a linear radial metallicity gradient with scatter:
+A spatial prior is a subclass of `spased.priors.SpatialPrior` with a `log_prior` method written in JAX. For example, a linear radial metallicity gradient with scatter:
 
 ```python
 import jax.numpy as jnp
-from prospect.priors import SpatialPrior
+from spased.priors import SpatialPrior
 
 class MetallicityGradientPrior(SpatialPrior):
     def __init__(self, z0=0.0, slope=-0.02, sigma=0.3):
@@ -382,7 +382,7 @@ class MetallicityGradientPrior(SpatialPrior):
 spatial_priors = [GMRFPrior(smoothing=smoothing), MetallicityGradientPrior()]
 ```
 
-Pass the same list to every fitting function. To add it to the library, put it in `prospect/priors/<name>_prior.py` and export it from `prospect/priors/__init__.py`, next to `gmrf_prior.py` and `agn_prior.py`.
+Pass the same list to every fitting function. To add it to the library, put it in `spased/priors/<name>_prior.py` and export it from `spased/priors/__init__.py`, next to `gmrf_prior.py` and `agn_prior.py`.
 
 ## 10. Working with the results
 
@@ -411,7 +411,7 @@ dust_index = np.median(samples[:, idx["dust_index"]])     # a shared parameter
 The SFR in each age bin follows from `logmass` and `logsfr_ratios` through the continuity SFH. The same functions the model uses give it for every sample and pixel at once:
 
 ```python
-from prospect.spectral import zred_to_agebins, continuity_ln_sfrs
+from spased.spectral import zred_to_agebins, continuity_ln_sfrs
 
 agebins = zred_to_agebins(zred, 7)                        # (7, 2), log10(yr); bin 0 is 0-30 Myr
 ln_sfr = continuity_ln_sfrs(logmass.reshape(-1), sfr_ratios.reshape(-1, 6), agebins)
@@ -464,8 +464,8 @@ ap = model.aperture_sed(theta_med, obs_list, sm, pixel=(20, 20), radius=0.3)
 print(ap["phot_model"], ap["phot_obs"], ap["phot_unc"])
 
 # one spectrum per emitter of sm, attenuated; stellar age ranges from FSPS
-from prospect.sources.fsps_components import ProspectorAlphaComponents
-from prospect.plotting.sed import plot_scene_components
+from spased.sources.fsps_components import ProspectorAlphaComponents
+from spased.plotting.sed import plot_scene_components
 comp = model.component_sed(theta_med, sm, pixel=(20, 20), radius=0.3,
                            observations=obs_list,
                            age_ranges=[(0, 1e8), (1e8, 14e9)],
@@ -474,7 +474,7 @@ print(comp["components"])        # e.g. ['stellar', 'nebular_lines', 'agn_disk',
 plot_scene_components(comp, components=["SpeculatorContinuum", "NebularLines", "AGNDisk"])
 ```
 
-`pixel_sed` gives the pixel's own spectrum before the PSF. `aperture_sed` gives the model and observed photometry in a circular aperture (radius in arcseconds), with the model seen through each band's PSF and pixel grid, so `phot_model` and `phot_obs` can be compared directly. `ap["spectrum"]` is the model's own spectrum summed over the aperture, and its filter projection is `ap["phot_intrinsic"]`; for an aperture that contains the PSF's spread the two photometries agree closely. Emission lines are drawn into the wavelength bins of the model, so the synthetic photometry of these spectra agrees with the fit's. `component_sed` splits the spectrum into the model's emitters, which add up to the total; the optional age ranges are recomputed with FSPS (python-fsps). `components=` of `plot_scene_components` takes component names or emitter classes. The plotting helpers in `prospect.plotting.sed` draw all three.
+`pixel_sed` gives the pixel's own spectrum before the PSF. `aperture_sed` gives the model and observed photometry in a circular aperture (radius in arcseconds), with the model seen through each band's PSF and pixel grid, so `phot_model` and `phot_obs` can be compared directly. `ap["spectrum"]` is the model's own spectrum summed over the aperture, and its filter projection is `ap["phot_intrinsic"]`; for an aperture that contains the PSF's spread the two photometries agree closely. Emission lines are drawn into the wavelength bins of the model, so the synthetic photometry of these spectra agrees with the fit's. `component_sed` splits the spectrum into the model's emitters, which add up to the total; the optional age ranges are recomputed with FSPS (python-fsps). `components=` of `plot_scene_components` takes component names or emitter classes. The plotting helpers in `spased.plotting.sed` draw all three.
 
 ## 11. Speed
 

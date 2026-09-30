@@ -1,7 +1,7 @@
 Young stellar light: YoungStars
 ===============================
 
-:py:class:`~prospect.spectral.YoungStars` supplies stars younger than 10 Myr
+:py:class:`~spased.spectral.YoungStars` supplies stars younger than 10 Myr
 from FSPS SSPs integrated at constant SFR:
 
 .. math::

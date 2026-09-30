@@ -2,10 +2,10 @@ import time, sys, os
 import numpy as np
 np.errstate(invalid='ignore')
 
-from prospect.models import model_setup
-from prospect.io import write_results
-from prospect import fitting
-from prospect.likelihood import lnlike_spec, lnlike_phot, write_log
+from spased.models import model_setup
+from spased.io import write_results
+from spased import fitting
+from spased.likelihood import lnlike_spec, lnlike_phot, write_log
 from dynesty.dynamicsampler import stopping_function, weight_function, _kld_error
 from dynesty.utils import *
 

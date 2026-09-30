@@ -3,7 +3,7 @@ Sampling with NUTS
 
 The posterior is sampled with the No-U-Turn Sampler (NUTS; Hoffman & Gelman
 2014), as implemented in BlackJAX, by
-:py:func:`~prospect.fitting.jax_sampling.run_jax_nuts`. This page describes
+:py:func:`~spased.fitting.jax_sampling.run_jax_nuts`. This page describes
 the sampler's coordinates, the three ways warmup can adapt it, production
 sampling, and the diagnostics it reports. The preconditioners it uses are in
 :doc:`preconditioning`, and the numerical measures that make it work in single
@@ -31,7 +31,7 @@ The sampling coordinates
 ------------------------
 
 NUTS runs on the log-posterior returned by
-:py:meth:`~prospect.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`
+:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`
 in the sampler's coordinates :math:`s`,
 
 .. math::
@@ -152,7 +152,7 @@ Possible causes include a direction the preconditioner does not capture (a poorl
 MAP, missing blocks or whitening; :doc:`preconditioning`), a parameter that
 neither the data nor the prior constrains, and single-precision noise in the
 energy for very high signal-to-noise data (:doc:`precision`). The implied tree
-depth of :py:func:`~prospect.fitting.jax_sampling.assess_inverse_mass_matrix`
+depth of :py:func:`~spased.fitting.jax_sampling.assess_inverse_mass_matrix`
 estimates the local conditioning before sampling; posterior geometry away
 from the MAP can differ.
 

@@ -53,7 +53,7 @@ be constrained by the age of the universe at that redshift (e.g. ``"tage"``
 should always be less than ``t_univ(zred)``). If this is a concern, you can use
 parameter transformations (again, see :doc:`models`). Specifically for
 parametric SFHs one would make the ``"tage"`` parameter fixed but *depend on*
-:py:meth:`prospect.models.transforms.tage_from_tuniv` and add a new
+:py:meth:`spased.models.transforms.tage_from_tuniv` and add a new
 ``"tage_tuniv"`` parameter that corresponds to ``"tage"`` as a fraction of the
 age of the universe (with values from 0-1).
 
@@ -90,7 +90,7 @@ in detail in
 
 In order to use these models, select the appropriate *parameter set template* to
 use in the ``model_params`` dictionary.  You will also need to make sure to use
-the appropriate *source* object, :py:class:`prospect.sources.FastStepBasis`.
+the appropriate *source* object, :py:class:`spased.sources.FastStepBasis`.
 
 The parameter templates are set up to transform from the sampling parameters
 (e.g. ``logsfr_ratios``) to the fundamental parameters of the non-parametric
@@ -98,7 +98,7 @@ SFH, the temporal bins and  vector of masses formed in each bin.  To change the
 bin widths or number of bins, several related aspects of the parameter set
 including the length of several parameters and the priors must be changed
 simultaneously.  See
-:py:meth:`prospect.models.templates.adjust_continuity_agebins` for an example.
+:py:meth:`spased.models.templates.adjust_continuity_agebins` for an example.
 
 
 What bins should I use for the non-parametric SFH?
@@ -157,7 +157,7 @@ The list of options and their default values can be seen with
 
 .. code-block:: python
 
-        from prospect.utils import prospect_args
+        from spased.utils import prospect_args
         prospect_args.show_default_args()
 
 
@@ -225,7 +225,7 @@ How do I get the wavelength array for plotting spectra and/or photometry when fi
 ------------------------------------------------------------------------------------------------------
 When fitting only photometry, the *restframe* wavelength array for the predicted
 spectrum can be found in the ``wavelengths`` attribute of
-:py:class:`prospect.sources.SSPBasis`.  The wavelengths of the filters can be
+:py:class:`spased.sources.SSPBasis`.  The wavelengths of the filters can be
 obtained from the ``wave_effective`` attribute of each filter in the
 ``obs["filters"]`` list.
 
@@ -248,7 +248,7 @@ stellar mass. This is different than the 'current' or surviving stellar mass due
 to stellar mass loss during evolution (e.g. AGB winds, supernovae) in a way that
 depends on metallicity, SFH, and IMF.  The ratio between the surviving stellar
 stellar mass and the formed stellar mass (often referred to in the code as
-``mfrac`` is returned by by the :py:meth:`prospect.models.SpecModel.predict()`
+``mfrac`` is returned by by the :py:meth:`spased.models.SpecModel.predict()`
 method, and the surviving stellar mass can be obtained for any given parameter
 set as:
 
@@ -259,7 +259,7 @@ set as:
 
 
 When fitting parametric SFH models using
-:py:class:`prospect.sources.CSPSpecBasis` it may be possible to fit directly in
+:py:class:`spased.sources.CSPSpecBasis` it may be possible to fit directly in
 surviving stellar mass by adding the following fixed parameter to your model
 specification:
 

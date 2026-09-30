@@ -12,8 +12,8 @@ jnp = jax.numpy
 
 def test_build_pixel_block_indices_layout():
     """Index table must map (pixel, block-column) to the documented theta index."""
-    from prospect.models.jax_scene_model import (
-        _build_pixel_block_indices)
+    from spased.models.jax_scene_model import (
+      _build_pixel_block_indices)
 
     n_pix = 6
     spatial_names = ["logmass", "logsfr_ratios", "dust2"]
@@ -45,7 +45,7 @@ def test_build_pixel_block_indices_layout():
 def test_gmrf_prior_single_component_matches_manual():
     """The unified (n_y, n_x, n_per_pixel) GMRF path must reproduce the
     manual 2D neighbour-difference sum for n_per_pixel == 1."""
-    from prospect.models.spatial_priors import GMRFPrior
+    from spased.models.spatial_priors import GMRFPrior
 
     n_y, n_x = 5, 4
     n_pix = n_y * n_x

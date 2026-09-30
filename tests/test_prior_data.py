@@ -5,7 +5,7 @@ import numpy as np
 from scipy.interpolate import UnivariateSpline
 
 # We import the constants directly to verify they loaded correctly
-from prospect.models import prior_data
+from spased.models import prior_data
 
 
 def test_massmet_data_loaded():

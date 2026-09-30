@@ -1,10 +1,10 @@
 Observations
 ============
 
-``prospect.observation.image_observation``
+``spased.observation.image_observation``
 ------------------------------------------
 
-.. py:module:: prospect.observation.image_observation
+.. py:module:: spased.observation.image_observation
 
 .. py:class:: ImageObservation(flux, uncertainty, mask, filter_name, psf, pixel_scale, model_pixel_scale, psf_supersampling=1.0, zeropoint=None, error_floor=None, noise=None, name=None, spatial_offset=(0.0, 0.0), allow_partial_overlap=False)
 
@@ -23,7 +23,7 @@ Observations
       ``uncertainty`` are multiplied by :math:`10^{-0.4\,\mathrm{zp}}`.
    :param float error_floor: Fractional floor added in quadrature,
       :math:`\sigma^2 + (f\,|d|)^2`, after the zeropoint conversion.
-   :param noise: A :py:class:`~prospect.likelihood.noise_model.NoiseModel`;
+   :param noise: A :py:class:`~spased.likelihood.noise_model.NoiseModel`;
       the scene likelihood accepts only the base class without outliers or
       kernels.
    :param str name: A label (default ``"image-<filter>"``).
