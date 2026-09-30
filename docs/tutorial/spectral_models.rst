@@ -17,6 +17,37 @@ is the same for both. How the components
 work internally is described in :doc:`/review/spectral_model`,
 :doc:`/review/stellar_emulator` and :doc:`/review/emission`.
 
+The :doc:`/review/spectral_components` reference has a separate page for each
+component, covering every constructor setting, the parameters it exposes,
+supported ranges and starting choices. Constructor defaults do not make a
+parameter free: use :doc:`parameters` to choose what is fitted.
+
+The physical picture
+--------------------
+
+The observed spectrum combines light **produced** by stars, gas and possibly
+an AGN with light **removed and reprocessed** by dust and intergalactic gas.
+Stellar mass scales the population; the SFH determines which stellar ages
+contribute. Young massive stars provide ionizing photons, so their gas can
+add bright emission lines even when it contains little stellar mass.
+Dust usually suppresses the UV more than the optical and returns absorbed
+energy in the infrared. An AGN supplies a separate source of power.
+
+.. figure:: /_static/figures/spectral_energy_flow.svg
+   :alt: Stars emit continuum and ionize gas; dust attenuates stellar and gas light and reradiates absorbed energy in the infrared; escaping light passes through the IGM and the telescope response.
+   :width: 100%
+
+   A guide to the physics, not the software evaluation order. The dust
+   energy balance is local to each model pixel; IGM absorption is external
+   to the galaxy and does not heat its dust.
+
+Read :doc:`/review/stellar_emulator` for how stellar populations are added,
+:doc:`/review/nebular_lines` and :doc:`/review/nebular_continuum` for the gas,
+:doc:`/review/dust_attenuation` and :doc:`/review/dust_emission` for the dust,
+and :doc:`/review/agn_disk` for the AGN picture. These pages include diagrams,
+parameter-comparison plots and citations; :doc:`/review/references` collects
+the original papers with short reading notes.
+
 A first spectral model
 ----------------------
 
@@ -117,7 +148,7 @@ The components
    * - Component
      - Kind
      - What it adds
-   * - :py:class:`~prospect.spectral.SpeculatorContinuum`
+   * - :doc:`SpeculatorContinuum </review/stellar_emulator>`
      - emitter
      - The stellar continuum from the speculator emulator of the Prospector-α
        model (Alsing et al. 2020), 1000 Å – 30 µm. Either the dust-free stars
@@ -129,27 +160,27 @@ The components
        star formation history of your choice (continuity, Dirichlet, any
        age bins, delayed-τ, exponential, constant, burst, double power law,
        log-normal).
-   * - :py:class:`~prospect.spectral.NebularLines`
+   * - :doc:`NebularLines </review/nebular_lines>`
      - emitter
      - 166 nebular emission lines from the FSPS Cloudy grids, scaled by the
        recent star formation rate.
-   * - :py:class:`~prospect.spectral.NebularContinuum`
+   * - :doc:`NebularContinuum </review/nebular_continuum>`
      - emitter
      - The nebular continuum, for stellar emitters that do not already include
        it (the stock emulator does).
-   * - :py:class:`~prospect.spectral.YoungStars`
+   * - :doc:`YoungStars </review/young_stars>`
      - emitter
      - Stars younger than 10 Myr from exact FSPS tables. Used internally by
        the emulator's young/old split, and on its own next to an emulator of
        old stars only.
-   * - :py:class:`~prospect.spectral.DustAttenuation`
+   * - :doc:`DustAttenuation </review/dust_attenuation>`
      - stage
      - Diffuse and birth-cloud dust screens with a choice of curve
        (``kc13``, ``calzetti``, ``power_law``, ``reddy``, ``salim18``,
        ``noll09``, ``ccm89``, ``f99``, ``g03_smc``, ``g03_lmc``), optionally
        partly unobscured; computes the absorbed luminosity for energy
        balance, in total and split into birth-cloud, diffuse and AGN parts.
-   * - :py:class:`~prospect.spectral.DustEmission`
+   * - :doc:`DustEmission </review/dust_emission>`
      - emitter
      - Draine & Li (2007) dust emission, normalised by energy balance to the
        luminosity the dust absorbs.
@@ -161,17 +192,17 @@ The components
      - Other dust emission models, also energy-balanced: a modified
        blackbody, Casey (2012) (blackbody + mid-IR power law), a MAGPHYS-like
        warm birth-cloud + cold ISM model, and any template grid.
-   * - :py:class:`~prospect.spectral.AGNTorus`,
+   * - :doc:`AGNTorus </review/agn_torus>`,
        :py:class:`~prospect.spectral.AGNTorusTable`
      - emitter
      - The Nenkova et al. (2008) clumpy torus, as in FSPS, or a torus
        template grid such as SKIRTOR; normalised absolutely, to the stars
        (``fagn``) or to the disk (covering factor).
-   * - :py:class:`~prospect.spectral.AGNDisk`
+   * - :doc:`AGNDisk </review/agn_disk>`
      - emitter
      - An accretion-disk continuum (the Temple et al. 2021 template used by
        Prospector, a power law, or a broken power law).
-   * - :py:class:`~prospect.spectral.AGNLines`
+   * - :doc:`AGNLines </review/agn_lines>`
      - emitter
      - AGN narrow emission lines with the Richardson et al. (2014) ratios.
    * - :py:class:`~prospect.spectral.AGNBroadLines`
@@ -182,12 +213,12 @@ The components
        :py:class:`~prospect.spectral.AGNFeII`
      - emitter
      - The broad-line region's Balmer continuum and Fe II pseudo-continuum.
-   * - :py:class:`~prospect.spectral.IGMAbsorption`
+   * - :doc:`IGMAbsorption </review/igm_absorption>`
      - stage
      - Madau (1995) absorption by the intergalactic medium.
    * - :py:func:`~prospect.spectral.param_quantity`,
        :py:class:`~prospect.spectral.Derived`,
-       :py:class:`~prospect.spectral.ContinuitySFH`
+       :doc:`ContinuitySFH </review/continuity_sfh>`
      - derived
      - Small helpers that turn parameters into the physical quantities other
        components use, for example to make the nebular SFR a free parameter.
@@ -390,6 +421,25 @@ FSPS nebular emission, the Nenkova torus), on either stellar source:
 Common set-ups
 --------------
 
+Choose components from the *rest-frame* band coverage and the emission you
+need to explain. A useful sequence is to fit stars, nebular lines and dust
+first, examine residual images and aperture SEDs, then add the IR or nuclear
+components the data can constrain. Compare models using the same masks,
+uncertainties and priors on their shared parameters. More components can
+fit the same colors with different physical interpretations.
+
+Avoid counting the same emission twice:
+
+* In intrinsic mode the stock continuum still includes young stars and
+  nebular continuum. Do not add ``YoungStars`` or ``NebularContinuum``.
+* In as-trained mode it also includes dust emission and the torus. Do not
+  add ``DustEmission`` or ``AGNTorus`` to it.
+* Nebular lines and the AGN disk, lines and broad-line-region continua are
+  separate from the stock continuum in either mode.
+
+The component reference pages linked above explain these combinations and
+the quantities each component needs.
+
 Optical to near-IR imaging
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -416,10 +466,14 @@ parameters; only the shape of the infrared spectrum depends on the
         DustEmission()],
        param_ties={"gas_logz": "logzsol"})
 
-The emulator's grid ends at 30 µm in the rest frame, so a band redward of
-:math:`30\,\mu{\rm m} \times (1+z)` sees no model flux at all. Leave such bands
-out, or use :py:class:`~prospect.spectral.SSPStars`, whose FSPS grid extends
-well beyond 30 µm.
+The emulator's grid ends at 30 µm in the rest frame. A wholly unsupported
+band is rejected during observation preparation, while a partly covered
+band can have missing flux. Check the full throughput, not just the band
+center, and leave unsupported bands out, or use
+:py:class:`~prospect.spectral.SSPStars`, whose FSPS grid extends well beyond
+30 µm. See :doc:`/review/dust_emission`
+for the shape parameters and the distinction between bolometric energy
+balance and the truncated output spectrum.
 
 Other dust emission models replace ``DustEmission()`` in the same place and
 are energy-balanced in the same way:
@@ -435,15 +489,16 @@ are energy-balanced in the same way:
   The warm-to-cold balance therefore follows the attenuation.
 * ``NDTemplateDust(table)``: any template grid in ``$SPASED_DATA``.
 
-Each takes ``energy=`` to choose which absorbed luminosity it re-emits
-(``"L_absorbed"`` by default, or ``"L_absorbed_birth"``,
-``"L_absorbed_diffuse"``, ``"L_absorbed_agn"``).
+``ModifiedBlackbody``, ``Casey12`` and ``NDTemplateDust`` take ``energy=`` to
+choose which absorbed luminosity they re-emit (``"L_absorbed"`` by default, or
+``"L_absorbed_birth"``, ``"L_absorbed_diffuse"``, ``"L_absorbed_agn"``).
 
 A galaxy with an AGN
 ~~~~~~~~~~~~~~~~~~~~
 
-The torus adds mid-IR emission and the accretion disk a blue, point-like
-component. Normalising both relative to the galaxy keeps their parameters
+The torus adds mid-IR emission and the accretion disk a blue continuum.
+The scene's amplitude map determines its spatial extent; the disk emitter
+does not impose a point source. Normalising both relative to the galaxy keeps their parameters
 easy to interpret:
 
 .. code-block:: python
@@ -462,6 +517,16 @@ The AGN parameters are usually made spatial and kept near the nucleus with a
 radial prior (:doc:`spatial_priors`). For a galaxy without an AGN, leave the
 AGN modules out altogether: every continuum channel costs time in each
 gradient.
+
+The :doc:`disk </review/agn_disk>`, :doc:`torus </review/agn_torus>` and
+:doc:`line </review/agn_lines>` references explain all normalization options.
+``fagn`` is a torus/stellar *bolometric* ratio; ``fagn_bbb`` is a disk/galaxy
+ratio at 5500 Å. Neither is an observed AGN fraction, and they are not tied
+to each other. The radial prior pulls each amplitude to its "no AGN" value,
+by default the lower bound of its prior: 0 for a linear amplitude such as
+``fagn``, the lowest allowed value for a log amplitude such as
+``log_fagn_bbb``. Start with fixed template shapes and add amplitude freedom
+before fitting slopes, extinction or line ratios.
 
 A type-1 nucleus also shows broad lines and the broad-line region's
 pseudo-continuum. Normalising everything absolutely to the disk keeps the
@@ -504,7 +569,8 @@ Reproducing a fit with the emulator's own dust
 
 Here ``dust2`` has no default (the network needs it, so give it an ``init`` or
 a prior), and ``dust2``, ``dust_index``, ``dust_ratio``, ``fagn`` and
-``agn_tau`` go into the network. Their training ranges are then hard limits:
+``agn_tau`` go into the network. Their training ranges should bound the priors
+(the network does not enforce them):
 ``dust2`` 0–4, ``dust_index`` −1–0.4, ``dust_ratio`` 0–2, ``fagn`` 1e-5–3 and
 ``agn_tau`` 5–150, and starting values have to lie inside them (for example
 ``fagn`` at 1e-3 with a prior of ``T(1e-5, 3)``).

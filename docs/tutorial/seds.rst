@@ -8,6 +8,10 @@ parameter vector (the MAP or a posterior sample), and the plotting helpers in
 ``prospect.plotting.sed`` draw them with their posterior uncertainty. This page
 describes the three extraction methods and the two plotting functions.
 
+The luminosity-to-flux and PSF/pixel-integration conventions are derived in
+:doc:`/review/forward_model`. For the physical meaning of spectral components,
+see :doc:`/review/spectral_components`.
+
 All three methods return observed-frame spectra in maggies (:math:`f_\nu`)
 on the model's full wavelength grid, along with the filters, and update the
 model's parameters to the vector you pass.
@@ -79,6 +83,35 @@ With ``apply_psf=False`` the model photometry is simply the intrinsic one, and
 a warning reminds you that it then has a different spatial response from the
 observed photometry.
 
+Aperture settings and incomplete coverage
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``pixel=(y, x)`` uses zero-based model-grid indices. ``oversample=16``
+(default) estimates circular coverage using 16 subpixels per axis; increase
+it to check the stability of very small apertures. ``apply_psf=True`` is the
+default. The legacy ``psf`` argument is a Boolean alias that overrides it,
+not a replacement PSF kernel.
+
+For fractional good-pixel weights :math:`w_i`, the returned observed flux
+is :math:`\sum_i w_i d_i` and variance is
+:math:`\sum_i w_i^2\sigma_i^2`. A covariance-aware measurement would instead
+use :math:`\boldsymbol{w}^{\mathsf T}C\boldsymbol{w}`; the helper does not
+estimate that covariance. Error floors already present in ``obs.uncertainty``
+enter this sum as independent errors.
+
+No correction fills masked pixels. ``masked_fraction`` measures the masked
+fraction of the aperture area *inside each image*, so a small value does not
+guarantee the entire circle was observed. A circle crossing the model or
+image edge is truncated with a warning; one covering no pixels is rejected.
+Compare consistent footprints and check every band's mask before treating
+the points as one complete-aperture SED.
+
+``band_spectra[b]`` uses band ``b``'s PSF, mask and pixel integration. Only
+its projection through that same filter is ``phot_model[b]``. A single
+physical aperture spectrum cannot reproduce every different band response
+when PSFs or masks differ substantially. Keep the spectral curve and the
+PSF-matched photometric points distinct when interpreting such plots.
+
 Plotting a spectrum with its uncertainty
 ----------------------------------------
 
@@ -94,7 +127,8 @@ individual draws:
    from prospect.plotting.sed import plot_scene_sed
 
    rng = np.random.default_rng(1)
-   draws = samples[rng.choice(len(samples), 100, replace=False)]
+   samples = result["samples"]
+   draws = samples[rng.choice(len(samples), min(100, len(samples)), replace=False)]
    seds = [model.aperture_sed(t, obs_list, sm, pixel=(20, 20), radius=0.3) for t in draws]
    best = model.aperture_sed(map_result["theta_map"], obs_list, sm, pixel=(20, 20), radius=0.3)
 
@@ -116,6 +150,67 @@ PSF's spread.
 To plot :math:`\nu f_\nu` in cgs units against microns instead of maggies
 against Ångströms, ``prospect.plotting.sed.to_nufnu`` converts a wavelength
 and flux pair.
+
+Useful display settings and exporting
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``N_samples=0`` keeps the percentile band while hiding individual draws;
+``seed`` makes the displayed draw selection reproducible. ``show_filters``
+and ``show_lines`` toggle annotations. ``apply_psf`` selects the photometric
+points, not a different extracted spectrum; it cannot reconstruct missing
+PSF-matched photometry from an intrinsic-only extraction. ``dynamic_range``
+sets the displayed flux range, not a detection threshold.
+
+.. code-block:: python
+
+   ax, residual_ax = plot_scene_sed(
+       samples=seds, best_fit=best, N_samples=5, seed=3,
+       show_filters=True, show_lines=True)
+   ax.figure.savefig("aperture_sed.pdf", bbox_inches="tight")
+
+The axes are logarithmic. Non-positive measurements cannot appear normally
+on the main flux axis, so inspect the numerical photometry and residuals
+instead of treating an absent point as a masked datum or an upper limit.
+The shaded 16–84% band represents uncertainty in the model prediction; it
+does not include a new realization of observational noise. Residuals divide
+data minus model by the supplied observed uncertainty. Warmup and chain
+convergence must be checked before interpreting these bands (:doc:`results`).
+
+Plot annotations do not measure emission-line widths: the scene SED puts
+integrated line luminosities into wavelength bins for photometric consistency.
+By contrast, ``sm.spectrum(line_sigma_kms=...)`` draws Gaussian lines for
+display. Only lines whose component declares a width, such as the AGN broad
+lines with ``agn_blr_fwhm`` (:doc:`/review/agn_lines`), have one in the fit;
+``sm.spectrum`` draws those at that width and uses ``line_sigma_kms`` for the
+rest.
+
+Inspecting the actual modular channels
+--------------------------------------
+
+A modular model can expose its emitted channels without FSPS. For a single
+parameter vector on the model grid:
+
+.. code-block:: python
+
+   import matplotlib.pyplot as plt
+
+   model.set_parameters(map_result["theta_map"])
+   out = sm.evaluate(model.params, n_pix=grid.n_pix, return_channels=True)
+   i = 20 * grid.n_x + 20
+   fig, ax = plt.subplots()
+   for channel, (_, info) in sm.channels.items():
+       if info.kind == "continuum":
+           ax.loglog(out.wave, np.exp(out.channels[channel][i]), label=channel)
+   ax.set(xlabel="Rest wavelength [Angstrom]", ylabel="L_nu [Lsun/Hz]")
+   ax.legend()
+
+Continuum channel arrays contain **natural-log Lnu**, while line channel
+arrays contain **linear integrated Lsun** on each channel's own line list.
+All are after the configured stages. This is a rest-frame, pre-PSF physical
+decomposition, not a comparison to observed aperture photometry. It provides
+the components actually used in the fit, but cannot split an emulator's
+single output further into arbitrary stellar ages. ``component_sed`` below
+gives the same split per emitter, in the observed frame and for an aperture.
 
 Splitting the spectrum into physical components
 -----------------------------------------------
@@ -202,6 +297,14 @@ does not match the emulator (for example different dust-emission parameters,
 which change only the infrared, or a different ``gas_logu``).
 ``plot_scene_components`` shows the ratio in its lower panel, and
 ``components=`` selects among the FSPS keys (``"attenuated"``, ``"agn"``, ...).
+
+This is an FSPS reconstruction, not an exact decomposition of every modular
+model. In particular, ``ProspectorAlphaComponents`` does not reproduce all
+custom attenuation laws, AGN disk choices or independently normalized line
+components. Its ``agn`` output is the FSPS torus. Check the physics and
+normalization before interpreting a disagreement as an emulator error;
+pass the spectral model itself as ``components`` for the actual modular
+prediction.
 
 Checking the emulator against FSPS for one pixel
 ------------------------------------------------

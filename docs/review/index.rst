@@ -16,6 +16,8 @@ the same material is the :doc:`/tutorial/index`, and the
    spectral_model
    stellar_emulator
    emission
+   spectral_components
+   references
    likelihood_priors
    optimization
    preconditioning
@@ -102,6 +104,9 @@ The pages follow the path of a fit.
   lines, and IGM absorption, with the data tables behind them.
 * :doc:`likelihood_priors` describes the likelihood, the parameter priors and
   the transformation to unconstrained coordinates, and the spatial priors.
+* :doc:`spectral_components` provides one reference page per component,
+  including constructor options, parameter meanings, supported ranges,
+  starting choices, dependencies and limitations.
 * :doc:`optimization` describes how the MAP is found, and why the
   log-posterior is re-centred during the optimisation.
 * :doc:`preconditioning` describes the geometry of the posterior and the tools

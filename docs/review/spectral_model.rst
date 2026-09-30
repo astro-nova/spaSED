@@ -73,6 +73,11 @@ built, lets the component put its tables on the model's wavelength grid.
 Parameters
 ----------
 
+The :doc:`spectral_components` reference lists the options, parameters and
+limits of each built-in component. Constructor choices define which
+parameters exist; :doc:`/tutorial/parameters` explains how to fix, fit or
+share them in a scene.
+
 Parameters are shared by name: if two components declare ``gas_logz``, they
 see the same value. ``Component.rename_params({old: new})`` exposes one
 component's parameters under other names (its ``__call__`` still reads the

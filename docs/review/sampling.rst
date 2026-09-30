@@ -144,23 +144,26 @@ Diagnostics
 
 The sampler prints the mean acceptance, the number of divergences, the mean
 number of leapfrog steps per sample, and the tree-depth saturation, and warns
-when more than 20% of trajectories reach the maximum depth. Saturation is the
-most informative of these for this problem. A trajectory that never turns back
-within :math:`2^{d}-1` steps means that the step size is small compared with
-the scale of the widest directions: the chain is crawling rather than mixing,
-and a longer run does not help. Its usual causes, in order of how often they
-occur, are a direction the preconditioner does not capture (a poorly converged
+when more than 20% of trajectories reach the maximum depth. Saturation is an
+efficiency diagnostic: trajectories are stopped before NUTS finds a U-turn.
+It does not by itself prove bias or failure to move. Check ESS per unit time
+and convergence across chains before deciding whether deeper trees help.
+Possible causes include a direction the preconditioner does not capture (a poorly converged
 MAP, missing blocks or whitening; :doc:`preconditioning`), a parameter that
 neither the data nor the prior constrains, and single-precision noise in the
 energy for very high signal-to-noise data (:doc:`precision`). The implied tree
 depth of :py:func:`~prospect.fitting.jax_sampling.assess_inverse_mass_matrix`
-predicts it before sampling.
+estimates the local conditioning before sampling; posterior geometry away
+from the MAP can differ.
 
 Divergences signal a step size too large for part of the posterior, typically
 a region of high curvature near a bound or a sharp degeneracy; raising
 ``target_acceptance`` reduces the step size. There are no built-in convergence
 statistics; R-hat and the effective sample size are computed from several
-chains with standard tools (:doc:`/tutorial/results`).
+chains with standard tools (:doc:`/tutorial/results`). Investigate even a
+small number of production divergences; increasing draw count does not
+correct biased exploration. See the
+`HMC diagnostic reference <https://mc-stan.org/docs/cmdstan-guide/diagnose_utility.html>`_.
 
 Other samplers
 --------------

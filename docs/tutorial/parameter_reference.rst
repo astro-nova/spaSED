@@ -6,6 +6,12 @@ take, grouped by component. A parameter is only fitted if you give it a prior;
 everything else stays at its default. ``print(sm.describe())`` lists the
 parameters of the model you actually built, with the defaults it will use.
 
+For constructor options, physical assumptions and examples, see the
+:doc:`component reference </review/spectral_components>`, especially the
+separate :doc:`AGN disk </review/agn_disk>`, :doc:`torus </review/agn_torus>`
+and :doc:`AGN line </review/agn_lines>` pages. Suggested priors below are
+starting choices; they are not automatically assigned by the components.
+
 How to read the tables
 ----------------------
 
@@ -77,7 +83,7 @@ In the recommended intrinsic mode the network's dust and torus inputs are
 pinned (``dust2 = 0``, the torus at its floor), and the parameters below come
 from the other components. Without ``intrinsic``, the network reads
 ``dust2``, ``dust_index``, ``dust_ratio``, ``fagn`` and ``agn_tau`` itself, and
-their training ranges become hard limits: ``dust2`` 0 to 4, ``dust_index`` −1
+their training ranges should bound the priors: ``dust2`` 0 to 4, ``dust_index`` −1
 to 0.4, ``dust_ratio`` 0 to 2, ``fagn`` 1e-5 to 3 and ``agn_tau`` 5 to 150.
 
 In these networks redshift only sets the ages of the star formation history
@@ -303,9 +309,9 @@ Dust emission (``DustEmission``)
      - 0 to 1 (clipped)
      - fixed
 
-The total infrared luminosity is set by energy balance, so these three only
-change the *shape* of the spectrum redward of about 1 µm and leave UV to
-near-IR photometry untouched. Fix them at the Prospector defaults unless you
+The total infrared luminosity is set by energy balance, so these three change
+the *shape* of the dust spectrum redward of about 1 µm. Their near-IR effect
+depends on the bands and dust contribution. Fix them at the defaults unless you
 have at least two bands in the rest-frame mid- or far-IR (for example WISE W3
 and W4 or MIPS 24 µm); even then, fit them as shared parameters, since the
 mid-IR images have large PSFs and cover the galaxy with a handful of pixels.
@@ -427,11 +433,12 @@ AGN (``AGNTorus``, ``AGNDisk``, ``AGNLines``)
      -
      - ties the lines to the disk
 
-The radial AGN prior (:doc:`spatial_priors`) is a Gaussian on the parameter's
-value that narrows with distance from the centre, so it suits linear
-amplitudes where zero means "no AGN", such as ``fagn`` and ``fagn_bbb``, and
-not logarithmic ones. The torus and disk components accept a value of 0 for
-these amplitudes, unlike the stock emulator's own ``fagn`` input.
+The radial AGN prior (:doc:`spatial_priors`) is a Gaussian that narrows with
+distance from the centre, pulling each amplitude to its "no AGN" value: by
+default the lower bound of its prior, which is 0 for linear amplitudes such
+as ``fagn`` and ``fagn_bbb`` and the lowest allowed value for logarithmic ones
+such as ``log_fagn_bbb``. The torus and disk components accept a value of 0
+for the linear amplitudes, unlike the stock emulator's own ``fagn`` input.
 
 More AGN components
 -------------------

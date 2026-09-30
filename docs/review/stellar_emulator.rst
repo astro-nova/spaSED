@@ -18,6 +18,132 @@ formation history. It has no emulator error, no training range, and none of
 the restrictions below on redshift, but needs the tables built once from
 python-fsps (:doc:`/tutorial/spectral_models`).
 
+For an assembly recipe see :doc:`/tutorial/spectral_models`; the companion
+components are described in :doc:`spectral_components`.
+
+How a population of stars makes a spectrum
+------------------------------------------
+
+A simple stellar population (SSP) represents stars born together with one
+metallicity and an initial mass function (IMF). The IMF sets how many stars
+form at each mass; evolutionary tracks determine which stages those stars
+occupy at a given age; stellar spectral libraries supply their light.
+Integrating SSPs over the star formation history gives
+
+.. math::
+
+   L_\nu^*(\lambda) = \int_0^{t_{\rm age}}
+       \mathrm{SFR}(t)\,\ell_\nu^{\rm SSP}(\lambda,t,Z_*)\,dt,
+
+where :math:`t` is lookback time and :math:`\ell_\nu^{\rm SSP}` is luminosity
+per unit mass formed. FSPS carries out this population synthesis
+[Conroy2009]_ [Conroy2010]_. Hot, short-lived stars strongly affect UV light;
+longer-lived populations contribute more of the accumulated mass and red
+light. Metallicity affects stellar temperatures and spectral absorption,
+so mass, age and metallicity cannot be read from a single color.
+
+The neural network is a fast approximation to that synthesis calculation,
+not a different physical source of light [Alsing2020]_. The IMF, stellar
+tracks and training-time emission prescriptions remain assumptions even
+when evaluation is fast. Changing those assumptions generally requires
+new training spectra and compatible tables, not merely a different prior.
+
+.. figure:: /_static/figures/stellar_sfh.svg
+   :alt: Two seven-bin histories with the same formed mass but different recent SFR, plus the separate age windows used for birth-cloud dust and nebular emission.
+   :width: 100%
+
+   Stellar mass weights all ages, but different wavelengths weight them
+   differently. The age windows at right explain why splitting young light
+   for attenuation does not introduce finer fitted SFH time resolution.
+
+Constructor reference
+---------------------
+
+.. code-block:: python
+
+   SpeculatorContinuum(
+       model_dir=None, inputs=None, n_inputs=14,
+       output_units="ln_maggies_10pc",
+       submodels=("100_400", "400_1100", "1100_30000"),
+       wave_range=None, mass_param="auto", sfh="continuity_zred",
+       baked_dust_curve="kc13", attenuated=True, channel="stellar",
+       forward=None, wave=None, intrinsic=False, young_split=True,
+       young_table=None, nebular_continuum_table=None,
+       fixed_inputs=None, max_resolution=None, name="stellar")
+
+``model_dir``, ``submodels``
+   Directory and ordered subdirectories containing the trained ``model.pkl``
+   files. ``model_dir`` is required unless an external ``forward`` is given.
+   The three default submodels cover 1000 Å–30 µm.
+``intrinsic``, ``young_split``
+   ``intrinsic=False`` is the constructor default (the network as trained).
+   The tutorial explicitly selects ``True`` for separate dust and torus
+   models. With intrinsic mode, ``young_split=True`` uses young-star and
+   nebular-continuum tables to split out the light receiving birth-cloud
+   dust. With it off, the single intrinsic channel receives diffuse dust
+   only. Young stars remain in the total spectrum.
+``young_table``, ``nebular_continuum_table``
+   Alternative tables for that split, defaulting to the shipped ones.
+   They have no effect when the split is disabled. See :doc:`young_stars`
+   and :doc:`nebular_continuum` for their assumptions.
+``max_resolution``, ``wave_range``
+   ``None`` preserves full sampling and coverage. A positive resolution
+   such as 500 bins output for broadband fitting. ``wave_range=(lo, hi)``
+   selects rest-frame Å, while retaining the 5480–5520 Å normalization
+   window. Do not trim wavelengths required by the filters or dust-energy
+   integral. Resolution binning requires loaded networks, not ``forward``.
+``mass_param``
+   ``"auto"`` accepts ``logmass`` or ``mass``; ``"logmass"`` and ``"mass"``
+   declare the chosen scale explicitly. Supply one mass convention:
+   log10 Msun formed or linear Msun formed. If both reach evaluation,
+   ``logmass`` takes precedence. The scene helper normally uses ``logmass``.
+``sfh``
+   ``"continuity_zred"`` computes young-window SFRs from the stock ratios
+   and redshift. A callable ``f(p, xp)`` must return ``(n_pix, 2)`` in
+   Msun/yr. ``None`` disables the SFR quantity and is incompatible with the
+   young/old split. An alternative provider must match the population the
+   network actually predicts; changing ``sfh`` does not retrain it.
+``inputs``, ``n_inputs``
+   ``None`` selects ``PROSPECTOR_ALPHA_INPUTS``. A custom list contains
+   ``EmulatorInput(name, index, transform, default, units, doc)`` entries.
+   ``n_inputs`` is the number of scalar network inputs, including every
+   entry of a vector slice; it is not necessarily ``len(inputs)``.
+``output_units``
+   ``"ln_maggies_10pc"`` (stock), ``"ln_Lnu"`` or ``"ln_Llambda"``, all
+   per Msun formed. The latter two use Lsun/Hz and Lsun/Å respectively.
+   These options interpret the network output, not its plotted units.
+``fixed_inputs``
+   Dictionary of network input constants, removed from its exposed
+   parameters. Intrinsic mode fills in dust-free defaults and a torus floor,
+   but user entries take precedence. Overriding them with nonzero dust can
+   invalidate the intrinsic-light and energy-balance assumptions.
+``attenuated``, ``baked_dust_curve``
+   ``attenuated=True`` marks as-trained output as already dust-attenuated.
+   ``baked_dust_curve="kc13"`` specifies the diffuse law undone for the
+   5500 Å galaxy reference used by :doc:`agn_disk`. It does not change the
+   network's spectrum. Intrinsic mode forces ``attenuated=False``.
+``forward``, ``wave``
+   Advanced alternative to network files: a callable
+   ``forward(theta, xp)`` and its rest-frame Å array. Supply compatible
+   ``inputs``, ``n_inputs`` and ``output_units``. File-loading wavelength
+   trimming is not applied to this external forward function.
+``channel``, ``name``
+   Both default to ``"stellar"``. Intrinsic mode without splitting changes
+   the default channel to ``"stellar_nosplit"``; with splitting the channels
+   are always ``"stellar_young"`` and ``"stellar_old"``. ``name`` selects
+   the prefix for provided quantities, not parameter names.
+
+The parameter defaults, units and suggested spatial/shared choices are in
+:doc:`/tutorial/parameter_reference`. In particular, provide mass and
+``logzsol`` explicitly; ``logsfr_ratios`` defaults to six zeros, ``gas_logz``
+to 0, and ``zred`` to 0 (outside the stock training domain). Intrinsic
+splitting also declares ``gas_logu=-2``. As-trained mode requires ``dust2``
+and defaults to ``dust_index=0``, ``dust_ratio=1``, ``fagn=1e-5`` and
+``agn_tau=20``. A practical initial population is ``logzsol=-0.3`` and zero
+SFR ratios at the measured redshift, with mass initialized from the images.
+Bounds and training-density caveats are discussed below. They must be
+encoded in the fit configuration; the network does not enforce them.
+
 The Prospector-α model
 ----------------------
 
@@ -323,7 +449,7 @@ everything else from exact tables and modules:
 .. code-block:: python
 
    sm = SpectralModel([
-       SpeculatorContinuum(old_star_dir, inputs=MY_INPUTS, n_inputs=len(MY_INPUTS),
+       SpeculatorContinuum(old_star_dir, inputs=MY_INPUTS, n_inputs=N_NETWORK_INPUTS,
                            output_units="ln_Lnu", attenuated=False, channel="stellar_old"),
        YoungStars(), NebularContinuum(), NebularLines(),
        DustAttenuation("kc13"), DustEmission(), AGNTorus("absolute"),

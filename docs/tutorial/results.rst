@@ -132,6 +132,36 @@ band, at the resolution of the model grid:
 
    fine_images, _ = model.predict_model_grid(theta_med, obs_list, sm)   # one (ny, nx) per band
 
+For a data/model/residual display, share the flux scale of the first two
+panels and use a symmetric residual scale. For example, after ``predict``
+has prepared the internal good-pixel masks:
+
+.. code-block:: python
+
+   import matplotlib.pyplot as plt
+
+   b = 0
+   obs, prediction = obs_list[b], np.asarray(model_images[b])
+   good = obs.mask
+   vmin, vmax = np.percentile(obs.flux[good], [1, 99])
+   chi = np.where(good, (obs.flux - prediction) / obs.uncertainty, np.nan)
+   fig, axes = plt.subplots(1, 3, figsize=(10, 3), layout="constrained")
+   for ax, arr, title in zip(axes[:2], [obs.flux, prediction], ["Data", "Model"]):
+       im = ax.imshow(np.where(good, arr, np.nan), origin="lower",
+                      vmin=vmin, vmax=vmax)
+       ax.set_title(title)
+   fig.colorbar(im, ax=list(axes[:2]), label="maggies / observed pixel")
+   residual = axes[2].imshow(chi, origin="lower", cmap="RdBu_r", vmin=-5, vmax=5)
+   axes[2].set_title("(Data - model) / uncertainty")
+   fig.colorbar(residual, ax=axes[2], label="standardized residual")
+   fig.savefig("image_residuals.pdf", bbox_inches="tight")
+
+These axes are observed pixel indices, not sky coordinates. A display limit
+clips colors only, not data used in the fit. Use common angular extents when
+comparing bands with different pixel scales. Parameter maps belong to the
+model grid and should be labeled separately; a fine grid does not imply that
+each displayed pixel is independently resolved (:doc:`observations`).
+
 To see how well the posterior as a whole reproduces the data, compute the
 images for a few dozen random samples and look at the spread; both methods
 accept any parameter vector.
@@ -174,6 +204,25 @@ you care about, for example with `arviz <https://python.arviz.org>`_:
    sel = idx["logmass"]
    rhat = az.rhat(az.convert_to_dataset(chains[:, :, sel]))
    ess = az.ess(az.convert_to_dataset(chains[:, :, sel]))
+
+For named variables and distinct bulk/tail diagnostics, an explicit
+`ArviZ InferenceData <https://python.arviz.org/en/v0.22.0/api/generated/arviz.from_dict.html>`_
+keeps the chain and draw axes clear:
+
+.. code-block:: python
+
+   idata = az.from_dict(posterior={"logmass": chains[:, :, idx["logmass"]]})
+   rhat = az.rhat(idata, method="rank")
+   bulk_ess = az.ess(idata, method="bulk")
+   tail_ess = az.ess(idata, method="tail")
+
+Rank-normalized split R-hat near one (commonly below 1.01) is a useful
+screen, not proof of convergence. Assess ESS and Monte Carlo error for the
+quantities you will report, including integrated mass and SFR and faint
+pixels. Tail ESS matters for interval endpoints. Compare traces across
+chains and check for stuck or separated solutions; thinning does not repair
+poor mixing. See the
+`diagnostic discussion <https://mc-stan.org/learn-stan/diagnostics-warnings.html>`_.
 
 At tens of thousands of dimensions it is practical to look at the
 distributions of R-hat and ESS over pixels, and at a few trace plots of

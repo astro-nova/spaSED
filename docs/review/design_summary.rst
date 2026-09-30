@@ -144,6 +144,9 @@ Numbers to report
 References
 ----------
 
+The annotated :doc:`references` provides links to the original spectral
+physics papers and explains which parts of each model are implemented here.
+
 * Alsing, J., Peiris, H., Leja, J., et al. 2020, *ApJS*, 249, 5. SPECULATOR:
   Emulating Stellar Population Synthesis for Fast and Accurate Galaxy Spectra
   and Photometry.
@@ -184,5 +187,6 @@ References
 * Rue, H., & Held, L. 2005, *Gaussian Markov Random Fields: Theory and
   Applications*, Chapman & Hall/CRC.
 * Temple, M. J., Hewett, P. C., & Banerji, M. 2021, *MNRAS*, 508, 737.
-* Wang, B., Leja, J., de Graaff, A., et al. 2024, *ApJL*, 969, L13
-  (arXiv:2403.02304), the Prospector AGN continuum model.
+* Wang, B., de Graaff, A., Davies, R. L., et al. 2025, *ApJ*, 984, 121
+  ([Wang2025]_; arXiv:2403.02304, first posted in 2024), the joint Prospector
+  galaxy/AGN model.

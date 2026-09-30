@@ -75,7 +75,7 @@ but not absurd. Common problems and their usual causes:
      - check its zeropoint, PSF, filter and footprint
    * - one parameter dominates the gradient
      - that parameter will set the step size
-     - tighten its prior, smooth it, or fix it
+     - check units, scaling, bounds and preconditioning before changing priors
 
 The MAP
 -------
@@ -117,10 +117,19 @@ coordinates on the model's current parameters, and the MAP is the best
 reference point.
 
 The MAP is also a good moment to look at the fit before spending time on
-sampling. Run ``diagnose_posterior`` at ``theta=map_result["theta_map"]``: the
-reduced :math:`\chi^2` of each image should now be close to 1. Look at the
+sampling. Run ``diagnose_posterior`` at ``theta=map_result["theta_map"]``.
+Per-band mean squared standardized residuals near one are a useful check,
+not an exact degrees-of-freedom test for a regularized scene. Look at the
 residual images (:doc:`results`) for structure, such as a PSF mismatch around
 a bright nucleus or a misaligned band.
+
+Read ``success`` and ``message`` alongside objective gains and gradients;
+an iteration limit or tiny objective change is not proof of a good optimum.
+For a new model, try more than one plausible starting SFH, dust level and
+AGN amplitude. Compare posterior values only for the same likelihood and
+priors, and inspect whether different starts give different physical
+solutions. A better local MAP does not establish that MCMC will find every
+posterior mode.
 
 The mass matrix
 ---------------
@@ -270,18 +279,24 @@ What to check after sampling
          f"mean steps/sample {result['num_steps'].mean():.0f}")
 
 * **Acceptance** should be near the target.
-* **Divergences** should be rare. A few are usually harmless; clusters of them
-  mean the step size is too large for part of the posterior, or the geometry
-  has a feature the mass matrix does not capture.
-* **Tree-depth saturation** should be low. Above about 20% the sampler is doing
-  the maximum amount of work per sample and moving little; running longer will
-  not help. The usual causes are a direction the mass matrix misses (see
-  ``assess_inverse_mass_matrix``, whitening, or a better-converged MAP) and,
-  more rarely, numerical precision (:doc:`tips`).
+* **Divergences** warrant investigation, even if few. Examine where they
+  occur, try higher ``target_acceptance`` (for example 0.9) with a new warmup,
+  and check bounds and parameterization. More production draws do not fix
+  biased exploration.
+* **Tree-depth saturation** signals truncated trajectories and possible
+  inefficiency. At the library's 20% warning threshold, inspect the
+  preconditioner, whitening, and ESS per unit time. A larger depth can help
+  if otherwise healthy trajectories need more steps, but increases cost;
+  saturation alone does not prove bias or lack of movement.
 * **A very small adapted step size** (below about 1e-3) points the same way.
   ``diagnose_posterior`` shows which parameter group has the largest
-  gradients; tightening its prior, smoothing it, or fixing it are the usual
-  remedies.
+  gradients. Check scaling and preconditioning first; changing a prior or
+  fixing a parameter changes the scientific model and needs justification.
+
+These distinctions follow the general
+`HMC diagnostic guidance <https://mc-stan.org/docs/cmdstan-guide/diagnose_utility.html>`_.
+Acceptance, divergence counts and tree depth do not replace convergence
+checks across chains (:doc:`results`).
 
 Convergence statistics (R-hat, effective sample size) are not built in; they
 come from running several chains, as described in :doc:`results`.
@@ -348,8 +363,8 @@ about twice the memory:
    jax.config.update("jax_enable_x64", True)
    # ... then import prospect
 
-Several chains and continuing a run
------------------------------------
+Several chains and reusing warmup
+---------------------------------
 
 The production call takes its random key from ``warmup_result``, so two
 production runs from the same warmup give identical chains. For independent
@@ -361,6 +376,30 @@ them, and nothing checks that they still match. The centring point is stored
 in ``warmup_result`` and reused automatically, so do not change
 ``model.theta`` in between either (the stored point takes precedence anyway).
 
+For example, using the same MAP and preconditioner but separate adaptation:
+
+.. code-block:: python
+
+   results = []
+   for seed in (11, 22, 33, 44):
+       model.set_parameters(map_result["theta_map"])
+       chain, _ = run_jax_nuts(
+           obs_list, model, sm, spatial_priors=spatial_priors,
+           mass_chol=mass_chol, rng_seed=seed,
+           num_warmup=500, num_samples=2000, max_tree_depth=8)
+       results.append(chain)
+
+These runs test reproducibility around one starting solution. For possible
+multiple modes, also use distinct plausible starts with preconditioners
+appropriate to those starts. Do not flatten the chain axis before computing
+R-hat. Warmup samples are not included in ``result["samples"]``.
+
+Reusing a warmup is not continuation from the last production sample: the
+production result does not expose the final sampler state and random key
+required for exact continuation. Choose the production length accordingly;
+do not concatenate repeated production calls from the same warmup as though
+they were new draws.
+
 Saving the results
 ------------------
 
@@ -371,10 +410,14 @@ save the samples, diagnostics and MAP together with the parameter layout:
 
    np.savez("fit.npz", samples=result["samples"], log_posterior=result["log_posterior"],
             lnp_offset=result["lnp_offset"], divergences=result["divergences"],
+            acceptance_rate=result["acceptance_rate"], num_steps=result["num_steps"],
             theta_map=map_result["theta_map"], mass_chol=mass_chol)
 
 Rebuilding the same ``model`` (from the same script) then recovers
 ``theta_index`` for reading the samples back.
+Keep the configuration script, package revision, emulator/table versions,
+filter definitions, masks, PSFs, priors, seeds and sampling settings with the
+arrays. This archive is an analysis product, not a resumable sampler checkpoint.
 
 Other samplers
 --------------

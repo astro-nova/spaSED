@@ -56,8 +56,8 @@ the image, its uncertainty and mask, the filter, the PSF, and the pixel scale:
        uncertainty=f160w_err,          # 2D 1-sigma uncertainty, same units as flux
        mask=~np.isfinite(f160w_sci),   # True = bad pixel
        filter_name="wfc3_ir_f160w",    # a sedpy filter name, or a sedpy Filter
-       psf=f160w_psf,                  # PSF on the image's pixel scale
-       psf_supersampling=2,            # ... or supersampled by this factor
+       psf=f160w_psf,                  # here sampled at 0.05 arcsec/pixel
+       psf_supersampling=2,            # twice as fine as the 0.1 arcsec image
        pixel_scale=0.1,                # arcsec per image pixel
        model_pixel_scale=grid.pixel_scale,
        zeropoint=25.95,                # the image is in counts; omit if already in maggies
@@ -78,6 +78,31 @@ multiplied by :math:`10^{-0.4\,\mathrm{zp}}` when the observation is built. A
 wrong zeropoint is the most common reason for a very large :math:`\chi^2` at
 the start of a fit (see :doc:`fitting`), and it also biases the starting mass
 map, which is computed from the image flux.
+
+Use integrated flux **per pixel**, not surface brightness. For Jy/pixel,
+divide both flux and uncertainty by 3631; for µJy/pixel divide by 3.631e9.
+For MJy/sr, first multiply by ``1e6 * (pixel_scale / 206265)**2`` to obtain
+Jy/pixel for square pixels. Do not also supply a zeropoint after converting
+to maggies. A counts zeropoint must match the image convention (counts or
+counts/second, including any exposure-time normalization).
+
+Backgrounds and uncertainty maps
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Subtract the estimated sky background before constructing observations; the
+standard scene model has no fitted sky-offset term. Keep negative noisy
+fluxes: clipping them to zero biases faint outskirts. Neighboring sources
+must be masked or included in the modeled field, with enough room for their
+PSF wings if they affect the target.
+
+``uncertainty`` is a 1-sigma map, not a variance, inverse variance or weight
+map. For an inverse-variance image, use ``1 / np.sqrt(ivar)`` where positive
+and mask the remaining pixels. Include the relevant source and background
+noise contributions. The standard JAX likelihood assumes independent
+Gaussian image pixels (:doc:`/review/likelihood_priors`); drizzle and
+reprojection can introduce correlations that a diagonal uncertainty map
+does not represent. A fractional error floor also does not model correlated
+sky errors or a band-wide calibration uncertainty.
 
 The error floor
 ~~~~~~~~~~~~~~~
@@ -130,6 +155,13 @@ The stock emulator covers 1000 Å to 30 µm in the rest frame, so a band whose
 curve falls entirely outside :math:`(1+z)` times that range raises an error
 when the observations are prepared.
 
+That check detects no overlap, not necessarily incomplete overlap. Inspect
+the full transmission curve at the fixed redshift, or across the entire
+redshift prior if fitted. Missing UV or IR throughput can bias a partially
+covered band even when preparation succeeds. See
+:doc:`/review/stellar_emulator` for spectral support and
+:doc:`/review/igm_absorption` for blue-band absorption.
+
 The PSF
 ~~~~~~~
 
@@ -146,6 +178,12 @@ determined; a more finely supersampled PSF avoids this.
 
 The resampled PSF is available as ``obs.psf``; it is worth a quick look (for
 example its sum and its FWHM in model pixels) for each band.
+
+Use a centered, background-subtracted kernel with enough extent to retain
+the wings. Normalizing a truncated kernel does not restore those wings.
+Increase the PSF cutout and model margin until predictions in the fitted
+region are stable. A fine model grid cannot recover information lost to a
+broad PSF; compare maps through the forward model, as in :doc:`results`.
 
 How the images are placed on the model grid
 -------------------------------------------

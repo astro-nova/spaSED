@@ -7,6 +7,8 @@ Everything on this page is importable from ``prospect.spectral``. The
 components are described in :doc:`/tutorial/spectral_models`, their physics
 in :doc:`/review/stellar_emulator` and :doc:`/review/emission`, and the
 framework in :doc:`/review/spectral_model`.
+The :doc:`/review/spectral_components` pages describe constructor options,
+parameter ranges and fitting choices for each component.
 
 The model
 ---------

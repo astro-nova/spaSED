@@ -9,6 +9,11 @@ corresponding part of FSPS or Prospector, and most are driven by small tables
 computed once from FSPS, which ship with the package. The comparison of the
 modules with FSPS is summarised in :doc:`validation`.
 
+For settings and fitting choices, use the individual references:
+:doc:`young_stars`, :doc:`nebular_lines`, :doc:`nebular_continuum`,
+:doc:`dust_attenuation`, :doc:`dust_emission`, :doc:`agn_torus`,
+:doc:`agn_disk`, :doc:`agn_lines` and :doc:`igm_absorption`.
+
 All modules follow the conventions of :doc:`spectral_model`: continuum
 channels are rest-frame :math:`L_\nu` in L☉/Hz, lines are luminosities in L☉,
 and interpolation in every table is clamped at the grid edges, as in FSPS, so
@@ -261,11 +266,12 @@ AGN accretion disk
 
 :py:class:`~prospect.spectral.AGNDisk` adds the continuum of an accretion
 disk, either with the template of Temple et al. (2021) used for Prospector's
-AGN continuum (Wang et al. 2024), normalised by its mean over 5480–5520 Å, or
+AGN continuum ([Wang2025]_, first released as a 2024 preprint), normalised
+by its mean over 5480–5520 Å, or
 with a power law :math:`L_\nu \propto \nu^{\alpha}`. It is normalised either
 absolutely, by ``log_lagn_5500`` :math:`= \log_{10}(\lambda L_\lambda(5500\,
-\text{Å})/L_\odot)`, or relative to the galaxy (``"galaxy_5500"``, as in Wang
-et al. 2024), by ``fagn_bbb`` :math:`= L_{\nu,\rm AGN}/L_{\nu,\rm gal}` at 5500 Å,
+\text{Å})/L_\odot)`, or relative to the galaxy (``"galaxy_5500"``, as in
+[Wang2025]_), by ``fagn_bbb`` :math:`= L_{\nu,\rm AGN}/L_{\nu,\rm gal}` at 5500 Å,
 where the galaxy is de-reddened by ``dust2`` only, which is Prospector's
 treatment. The disk is attenuated by the diffuse screen and by the extra
 ``dust4`` screen (Prospector's ``dust4_type=1``), and provides its 5500 Å
