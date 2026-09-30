@@ -139,16 +139,21 @@ Anything you leave out (`gas_logz`, `duste_qpah`, `duste_gamma`, `agn_tau`, `dus
 is fixed at the default that `describe()` prints. To generate the dicts instead:
 
 ```python
-shared, spatial = sm.scene_configs(
-    spatial=["logmass", "logzsol", "logsfr_ratios", "dust2", "dust_ratio", "fagn"],
-    free={"logmass": T(6, 12), "logzsol": T(-1.9, 0.19), "logsfr_ratios": T(-5, 5),
-          "dust2": T(0, 4), "dust_ratio": T(0, 2), "fagn": T(1e-5, 3), "duste_umin": T(0.1, 25)},
-    init={"logmass": logmass_map.ravel(), "zred": 0.3})
+sp = lambda prior, **kw: {"spatial": True, "free": True, "prior": prior, **kw}
+shared, spatial = sm.scene_configs({
+    "logmass": sp(T(6, 12), init=logmass_map), "logzsol": sp(T(-1.9, 0.19)),
+    "logsfr_ratios": sp(T(-5, 5)), "dust2": sp(T(0, 4)), "dust_ratio": sp(T(0, 2)),
+    "fagn": sp(T(1e-5, 3)),
+    "duste_umin": {"free": True, "prior": T(0.1, 25)},     # shared, fitted
+    "zred": {"init": 0.3},                                 # shared, fixed
+})
 ```
 
-This lists every parameter of the model explicitly. Parameters in `spatial` get per-pixel
-entries, everything else is shared, parameters not in `free` are fixed, and it refuses to make a
-scene-wide parameter such as `zred` spatial.
+This lists every parameter of the model explicitly. Each entry may set `spatial` (per-pixel
+values; default shared), `free` (default: true if a `prior` is given), `prior` and `init`;
+parameters not listed are shared and fixed at their defaults. It refuses to make a scene-wide
+parameter such as `zred` spatial. The older list form (`spatial=[...]`, `free={name: prior}`,
+`init={name: value}`) is still accepted.
 
 ### What each piece does, and how it compares to FSPS
 

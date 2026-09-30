@@ -113,19 +113,21 @@ zred = 1.0
 tuniv = age_of_universe_yr(zred) / 1e9           # Gyr; star formation cannot start earlier
 _, logmass_init, _ = initialize_logmass_from_image(obs_list[0], grid, band="i", zred=zred)
 T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
-free = {"logmass": T(4, 12), "logzsol": T(-1.98, 0.19),
-        "tage": T(0.1, tuniv), "tau": T(0.1, 10), "dust2": T(0, 4)}
-shared, spatial = sm.scene_configs(
-    spatial=["logmass", "logzsol", "tage", "tau", "dust2"],
-    free=free,
-    init={"logmass": logmass_init, "zred": zred, "logzsol": -0.5,
-          "tage": 0.5 * tuniv, "tau": 1.0, "dust2": 0.3})
+params = {       # spatial: one value per pixel; free: fitted with this prior; init: start
+    "logmass": {"spatial": True, "free": True, "prior": T(4, 12), "init": logmass_init},
+    "logzsol": {"spatial": True, "free": True, "prior": T(-1.98, 0.19), "init": -0.5},
+    "tage":    {"spatial": True, "free": True, "prior": T(0.1, tuniv), "init": 0.5 * tuniv},
+    "tau":     {"spatial": True, "free": True, "prior": T(0.1, 10), "init": 1.0},
+    "dust2":   {"spatial": True, "free": True, "prior": T(0, 4), "init": 0.3},
+    "zred":    {"init": zred},                  # not spatial, not free: shared and fixed
+}
+shared, spatial = sm.scene_configs(params)
 model = JaxSceneModel(shared, spatial, grid)
 
 # 5. Smoothness priors (lambda = (s / step)^2, s = the prior's 68% half-width)
 smoothing = {"logmass": 750, "logzsol": 200,                    # 0.1 dex and 0.05 dex steps
-             "tage": lambda_from_pixel_sigma(0.2, free["tage"]),  # 0.2 Gyr steps
-             "tau": lambda_from_pixel_sigma(0.5, free["tau"])}    # 0.5 Gyr steps
+             "tage": lambda_from_pixel_sigma(0.2, params["tage"]["prior"]),  # 0.2 Gyr steps
+             "tau": lambda_from_pixel_sigma(0.5, params["tau"]["prior"])}    # 0.5 Gyr steps
 spatial_priors = [GMRFPrior(smoothing=smoothing)]
 
 # 6. MAP, then a per-pixel Gauss-Newton mass matrix at the MAP
@@ -258,7 +260,7 @@ With `intrinsic=True` (recommended) the network provides only the dust-free star
 
 ## Model Parameters
 
-These are all the parameters the spectral modules in `spased.spectral` can take. A parameter is only fitted if you give it a prior (`free=` in `scene_configs`, or `isfree=True` in a hand-written config); everything else stays fixed at its default, so a longer list here does not mean more free parameters. `print(sm.describe())` lists the parameters of the model you actually built, with the defaults it will use.
+These are all the parameters the spectral modules in `spased.spectral` can take. A parameter is only fitted if you make it free (`"free": True` with a `"prior"` in its `scene_configs` entry, or `isfree=True` in a hand-written config); everything else stays fixed at its default, so a longer list here does not mean more free parameters. `print(sm.describe())` lists the parameters of the model you actually built, with the defaults it will use.
 
 The *range* column means one of three things:
 

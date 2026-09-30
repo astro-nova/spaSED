@@ -453,6 +453,28 @@ def _prior_midpoint(prior):
         return None
 
 
+_PARAM_KEYS = ("spatial", "free", "prior", "init")
+
+
+def _param_setting(name, s):
+    """Validated ``scene_configs`` settings of one parameter (keys as ``_PARAM_KEYS``)."""
+    if not isinstance(s, dict):
+        raise TypeError(f"params[{name!r}] must be a dict with keys {_PARAM_KEYS}, "
+                        f"got {type(s).__name__}")
+    bad = set(s) - set(_PARAM_KEYS)
+    if bad:
+        raise KeyError(f"params[{name!r}]: unknown keys {sorted(bad)}; "
+                       f"allowed: {_PARAM_KEYS}")
+    prior = s.get("prior")
+    out = {"spatial": bool(s.get("spatial", False)),
+           "free": bool(s.get("free", prior is not None)), "prior": prior}
+    if out["free"] and prior is None:
+        raise ValueError(f"'{name}' is free but has no prior")
+    if s.get("init") is not None:
+        out["init"] = s["init"]
+    return out
+
+
 @dataclass
 class SpectralOutput:
     """Result of :meth:`SpectralModel.evaluate`.
@@ -944,35 +966,58 @@ class SpectralModel:
                          "units": spec.units}
         return cfg
 
-    def scene_configs(self, spatial=(), free=None, init=None, extra_shared=None):
+    def scene_configs(self, params=None, extra_shared=None, *, spatial=(), free=None,
+                      init=None):
         """Split all parameters into ``(shared_config, spatial_config)``.
 
-        The result goes straight into ``SceneModel`` / ``JaxSceneModel``
-        exactly as before (shared first, spatial per pixel)::
+        The result goes straight into ``JaxSceneModel`` (shared first, spatial
+        per pixel)::
 
-            shared, spatial = sm.scene_configs(
-                spatial=["logmass", "logzsol", "logsfr_ratios", "dust2"],
-                free={"logmass": priors.TopHat(mini=6, maxi=12), ...},
-                init={"logmass": logmass_map.ravel(), "zred": 0.3})
+            T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
+            shared, spatial = sm.scene_configs({
+                "logmass":    {"spatial": True, "free": True, "prior": T(6, 12),
+                               "init": logmass_map},
+                "dust2":      {"spatial": True, "free": True, "prior": T(0, 4), "init": 0.3},
+                "dust_index": {"free": True, "prior": T(-1, 0.4)},     # shared, fitted
+                "zred":       {"init": 0.3},                           # shared, fixed
+            })
             model = JaxSceneModel(shared, spatial, grid)
 
         Parameters
         ----------
-        spatial : list of str
-            Parameters that vary per pixel.  Everything else is shared.
-        free : dict name -> prior
-            Parameters to fit; all others are fixed at ``init`` or their default.
-            A free parameter without ``init`` or default starts at the middle
-            of its prior's bounds.
-        init : dict name -> value
-            Initial/fixed values (a spatial init can be per pixel).
+        params : dict name -> dict
+            Settings per parameter, all optional:
+
+            ``spatial`` : bool, default False
+                One value per pixel; otherwise one value for the whole scene.
+            ``free`` : bool, default True if a ``prior`` is given
+                Fitted; otherwise fixed at ``init`` or the default.
+            ``prior`` : a 1D prior (required if free)
+                Its parameters may be ``(n_y, n_x)`` grids for a prior that
+                varies over the image.
+            ``init`` : float or array
+                Starting value (free) or value (fixed); a map for a spatial
+                parameter.  A free parameter without ``init`` or a default
+                starts at the middle of its prior's bounds.
+
+            Parameters not listed are shared and fixed at their defaults.
         extra_shared : dict, optional
             Additional Prospector-style specs to merge into the shared config
             (e.g. ``lumdist``).
+        spatial, free, init : optional
+            The same as lists: names that vary per pixel, name -> prior of the
+            fitted ones, name -> initial/fixed value.  Not together with ``params``.
         """
-        free = dict(free or {})
-        init = dict(init or {})
-        unknown = (set(spatial) | set(free) | set(init)) - set(self.parameters)
+        if params is None:
+            params = self._params_from_lists(spatial, free or {}, init or {})
+        elif spatial or free or init:
+            raise TypeError("pass either params or spatial=/free=/init=, not both")
+        elif not isinstance(params, dict):
+            raise TypeError(f"params must be a dict name -> settings, got "
+                            f"{type(params).__name__} (for a list of spatial names use "
+                            f"spatial=)")
+        settings = {name: _param_setting(name, s) for name, s in params.items()}
+        unknown = set(settings) - set(self.parameters)
         tied = unknown & set(self.tied_parameters)
         if tied:
             raise KeyError(f"{sorted(tied)} tied through param_ties; they follow "
@@ -982,13 +1027,14 @@ class SpectralModel:
         shared, spat = OrderedDict(), OrderedDict()
         missing = []
         for name, spec in self.parameters.items():
-            used = name in spatial or name in free or name in init
-            if spec.default is OPTIONAL and not used:
+            st = settings.get(name)
+            if spec.default is OPTIONAL and st is None:
                 continue
-            if name in init:
-                val = init[name]
-            elif name in free and (spec.default is None or spec.default is OPTIONAL):
-                val = _prior_midpoint(free[name])
+            st = st or {"spatial": False, "free": False}
+            if "init" in st:
+                val = st["init"]
+            elif st["free"] and (spec.default is None or spec.default is OPTIONAL):
+                val = _prior_midpoint(st["prior"])
                 if val is None:
                     missing.append(name)
                     continue
@@ -997,12 +1043,12 @@ class SpectralModel:
                 continue
             else:
                 val = spec.default
-            entry = {"N": spec.n, "isfree": name in free,
+            entry = {"N": spec.n, "isfree": st["free"],
                      "init": np.atleast_1d(np.asarray(val, dtype=float)),
                      "units": spec.units}
-            if name in free:
-                entry["prior"] = free[name]
-            if name in spatial:
+            if st["free"]:
+                entry["prior"] = st["prior"]
+            if st["spatial"]:
                 if spec.shared:
                     raise ValueError(f"'{name}' must be shared across pixels")
                 spat[name] = entry
@@ -1010,9 +1056,21 @@ class SpectralModel:
                 shared[name] = entry
         if missing:
             raise ValueError(f"No default for required parameters {missing}; "
-                             f"pass them in init=")
+                             f"give them an init")
         shared.update(extra_shared or {})
         return shared, spat
+
+    @staticmethod
+    def _params_from_lists(spatial, free, init):
+        """``params`` dict equivalent to the ``spatial``/``free``/``init`` lists."""
+        params = {}
+        for name in list(spatial) + list(free) + list(init):
+            s = params.setdefault(name, {"spatial": name in spatial, "free": name in free})
+            if name in free:
+                s["prior"] = free[name]
+            if name in init:
+                s["init"] = init[name]
+        return params
 
     def describe(self):
         """Human-readable summary of components, channels, links and parameters."""

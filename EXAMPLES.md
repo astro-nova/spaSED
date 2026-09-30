@@ -100,7 +100,14 @@ print(sm.describe())
 
 ### Parameters
 
-`scene_configs` turns the spectral model's parameters into the two config dictionaries of the scene model. Parameters listed in `spatial` get one value per pixel, parameters in `free` are fitted with that prior, and everything else is fixed at its default or at the value in `init`.
+`scene_configs` turns the spectral model's parameters into the two config dictionaries of the scene model. It takes one entry per parameter you want to change, with up to four settings:
+
+- `spatial`: `True` for one value per pixel; otherwise (the default) one value for the whole galaxy.
+- `free`: `True` to fit it; otherwise it is fixed. It defaults to `True` when a `prior` is given.
+- `prior`: the prior of a free parameter.
+- `init`: its starting value, or its value if fixed; a map for a spatial parameter.
+
+Parameters you leave out are shared and fixed at their defaults.
 
 ```python
 zred = 1.2
@@ -109,17 +116,17 @@ tuniv = age_of_universe_yr(zred) / 1e9          # 5.19 Gyr
 # Starting logmass map from the band closest to rest-frame i
 _, logmass_init, _ = initialize_logmass_from_image(obs_f160w, grid, band="i", zred=zred)
 
-free = {"logmass": T(4, 12),
-        "logzsol": T(-1.98, 0.19),
-        "tage": T(0.1, tuniv),                  # Gyr since star formation began
-        "tau": T(0.1, 10),                      # Gyr
-        "dust2": T(0, 4),
-        "dust_index": T(-1, 0.4)}               # free, but one value for the galaxy
-init = {"logmass": logmass_init, "zred": zred, "logzsol": -0.5,
-        "tage": 0.5 * tuniv, "tau": 1.0, "dust2": 0.3, "dust_index": -0.3}
-
-shared, spatial = sm.scene_configs(
-    spatial=["logmass", "logzsol", "tage", "tau", "dust2"], free=free, init=init)
+params = {
+    "logmass":    {"spatial": True, "free": True, "prior": T(4, 12), "init": logmass_init},
+    "logzsol":    {"spatial": True, "free": True, "prior": T(-1.98, 0.19), "init": -0.5},
+    "tage":       {"spatial": True, "free": True, "prior": T(0.1, tuniv),   # Gyr since star
+                   "init": 0.5 * tuniv},                                    # formation began
+    "tau":        {"spatial": True, "free": True, "prior": T(0.1, 10), "init": 1.0},  # Gyr
+    "dust2":      {"spatial": True, "free": True, "prior": T(0, 4), "init": 0.3},
+    "dust_index": {"free": True, "prior": T(-1, 0.4), "init": -0.3},  # one value for the galaxy
+    "zred":       {"init": zred},                                     # shared and fixed
+}
+shared, spatial = sm.scene_configs(params)
 model = JaxSceneModel(shared, spatial, grid)
 print(model.ndim)          # 5 per pixel + 1 shared = 8001 for 40 x 40
 ```
@@ -140,8 +147,8 @@ The GMRF prior ties neighbouring pixels together. λ is measured against each pa
 ```python
 smoothing = {"logmass": 750,                                      # 0.1 dex
              "logzsol": 200,                                      # 0.05 dex
-             "tage": lambda_from_pixel_sigma(0.2, free["tage"]),  # 0.2 Gyr, lambda ~ 75
-             "tau": lambda_from_pixel_sigma(0.5, free["tau"])}    # 0.5 Gyr, lambda ~ 46
+             "tage": lambda_from_pixel_sigma(0.2, params["tage"]["prior"]),  # 0.2 Gyr, lambda ~ 75
+             "tau": lambda_from_pixel_sigma(0.5, params["tau"]["prior"])}    # 0.5 Gyr, lambda ~ 46
 spatial_priors = [GMRFPrior(smoothing=smoothing)]
 ```
 
@@ -213,16 +220,15 @@ With bands in the rest-frame mid-IR, for example WISE W3 and W4 or Spitzer MIPS 
 ```python
 sm = SpectralModel(
     [SSPStars(basis="ssp", sfh=DelayedTauSFH(), max_resolution=500),
-     NebularLines(table=neb["lines"]),
-     NebularContinuum(table=neb["cont"]),
+     NebularLines(),
+     NebularContinuum(),
      DustAttenuation("kc13"),
      DustEmission()],
     param_ties={"gas_logz": "logzsol"})
 
-shared, spatial = sm.scene_configs(
-    spatial=["logmass", "logzsol", "tage", "tau", "dust2"],
-    free=dict(free, duste_qpah=T(0.5, 4.5)),    # shared: one PAH fraction for the galaxy
-    init=dict(init, duste_qpah=2.5))
+shared, spatial = sm.scene_configs(dict(
+    params,
+    duste_qpah={"free": True, "prior": T(0.5, 4.5), "init": 2.5}))  # one PAH fraction for the galaxy
 ```
 
 `duste_qpah` is the first `duste_*` parameter worth freeing, because the PAH features dominate bands such as W3. With only one or two mid-IR bands, keep `duste_umin` and `duste_gamma` fixed; the mid-IR images have large PSFs and cover the galaxy with a handful of pixels, so they constrain galaxy-wide values rather than maps.
@@ -238,8 +244,8 @@ For an AGN, the torus (`AGNTorus`) adds mid-IR emission and the accretion disk (
 ```python
 sm = SpectralModel(
     [SSPStars(basis="ssp", sfh=DelayedTauSFH(), max_resolution=500),
-     NebularLines(table=neb["lines"]),
-     NebularContinuum(table=neb["cont"]),
+     NebularLines(),
+     NebularContinuum(),
      AGNTorus("fagn"),
      AGNDisk(normalization="galaxy_5500"),
      AGNLines(normalization="disk"),
@@ -247,10 +253,10 @@ sm = SpectralModel(
      DustEmission()],
     param_ties={"gas_logz": "logzsol"})
 
-shared, spatial = sm.scene_configs(
-    spatial=["logmass", "logzsol", "tage", "tau", "dust2", "fagn", "fagn_bbb"],
-    free=dict(free, fagn=T(0, 3), fagn_bbb=T(0, 2)),
-    init=dict(init, fagn=0.01, fagn_bbb=0.01))
+shared, spatial = sm.scene_configs(dict(
+    params,
+    fagn={"spatial": True, "free": True, "prior": T(0, 3), "init": 0.01},
+    fagn_bbb={"spatial": True, "free": True, "prior": T(0, 2), "init": 0.01}))
 
 spatial_priors = [
     GMRFPrior(smoothing=smoothing),
@@ -296,7 +302,7 @@ model = JaxSceneModel(shared, spatial, grid)
 # or by hand: stars = SSPStars(basis="bins", zred=1.2, max_resolution=500)
 ```
 
-The preset fits `logmass`, `logzsol`, `logsfr_ratios`, `dust2` and `dust_ratio` per pixel with the Prospector-α priors, `dust_index` as a shared parameter, and includes the torus (`agn=False` leaves it out); `spatial=`, `free=` and `init=` override its choices.
+The preset fits `logmass`, `logzsol`, `logsfr_ratios`, `dust2` and `dust_ratio` per pixel with the Prospector-α priors, `dust_index` as a shared parameter, and includes the torus (`agn=False` leaves it out); `spatial=`, `free=` and `init=` override its choices (a list of per-pixel names, name → prior, name → value).
 
 ### Parametric histories
 
@@ -344,12 +350,14 @@ sm = SpectralModel(
      DustAttenuation("kc13")],
     param_ties={"gas_logz": "logzsol"})
 
-shared, spatial = sm.scene_configs(
-    spatial=["logmass", "logzsol", "logsfr_ratios", "dust2"],
-    free={"logmass": T(4, 12), "logzsol": T(-1.98, 0.19), "logsfr_ratios": T(-5, 5),
-          "dust2": T(0, 4), "dust_index": T(-1, 0.4)},
-    init={"logmass": logmass_init, "zred": zred, "logzsol": -0.5, "dust2": 0.3,
-          "dust_index": -0.3})
+shared, spatial = sm.scene_configs({
+    "logmass":       {"spatial": True, "free": True, "prior": T(4, 12), "init": logmass_init},
+    "logzsol":       {"spatial": True, "free": True, "prior": T(-1.98, 0.19), "init": -0.5},
+    "logsfr_ratios": {"spatial": True, "free": True, "prior": T(-5, 5)},
+    "dust2":         {"spatial": True, "free": True, "prior": T(0, 4), "init": 0.3},
+    "dust_index":    {"free": True, "prior": T(-1, 0.4), "init": -0.3},
+    "zred":          {"init": zred},
+})
 spatial_priors = [GMRFPrior(smoothing={"logmass": 750, "logzsol": 200, "logsfr_ratios": 600})]
 ```
 
@@ -388,7 +396,7 @@ The nebular emission normally follows the stars' SFR over the last 20 Myr, as th
 from spased.spectral import param_quantity
 
 sm = SpectralModel([SSPStars(basis="ssp", sfh=DelayedTauSFH(), max_resolution=500),
-                    NebularLines(table=neb["lines"]), NebularContinuum(table=neb["cont"]),
+                    NebularLines(), NebularContinuum(),
                     DustAttenuation("kc13"),
                     param_quantity("sfr_young", "log_sfr_young", log=True)],
                    ties={"sfr_young": "from:log_sfr_young"},
@@ -404,8 +412,8 @@ A nucleus with broad lines also shows the broad-line region's Balmer continuum a
 ```python
 sm = SpectralModel(
     [SSPStars(basis="ssp", sfh=DelayedTauSFH(), max_resolution=500),
-     NebularLines(table=neb["lines"]),
-     NebularContinuum(table=neb["cont"]),
+     NebularLines(),
+     NebularContinuum(),
      AGNDisk(),                          # log_lagn_5500 = log10 lambda L_lambda(5500 A) / Lsun
      AGNLines(normalization="disk"),     # narrow lines: log_hbeta_to_l5500
      AGNBroadLines(),                    # broad lines: log_lhbeta_broad_to_l5500, width agn_blr_fwhm
@@ -414,12 +422,11 @@ sm = SpectralModel(
      DustEmission()],
     param_ties={"gas_logz": "logzsol"})
 
-shared, spatial = sm.scene_configs(
-    spatial=["logmass", "logzsol", "tage", "tau", "dust2", "log_lagn_5500"],
-    free=dict(free, log_lagn_5500=T(3, 12),
-              log_hbeta_to_l5500=T(-4, -1), log_lhbeta_broad_to_l5500=T(-3, -1)),
-    init=dict(init, log_lagn_5500=4.0,
-              log_hbeta_to_l5500=-2.5, log_lhbeta_broad_to_l5500=-2.0))
+shared, spatial = sm.scene_configs(dict(
+    params,
+    log_lagn_5500={"spatial": True, "free": True, "prior": T(3, 12), "init": 4.0},
+    log_hbeta_to_l5500={"free": True, "prior": T(-4, -1), "init": -2.5},
+    log_lhbeta_broad_to_l5500={"free": True, "prior": T(-3, -1), "init": -2.0}))
 
 spatial_priors = [
     GMRFPrior(smoothing=smoothing),
