@@ -22,9 +22,7 @@ except ImportError:
     HAS_TQDM = False
 
 from ..priors import SpatialPriorSet
-# Canonical implementation lives next to the mass_chol transform it must
-# match (jax_scene_model); the block-IMM estimators share it.
-from ..models.jax_scene_model import _build_pixel_block_indices
+from ..likelihood.image_noise import image_noise
 from ..utils.jax_dtype import float_dtype as _float_dtype, use_float_dtype
 
 
@@ -83,17 +81,7 @@ def _tqdm_progress_bar_scan(num_samples):
 
 def _map_parameter_scales(model):
     """Half the central 68% prior interval, in physical parameter units."""
-    scales = np.ones(model.ndim, dtype=np.float64)
-    for name, sl in model.theta_index.items():
-        prior = model.config_dict[name]["prior"]
-        n = sl.stop - sl.start
-        lo = np.asarray(prior.unit_transform(np.full(n, 0.15865525393145707)))
-        hi = np.asarray(prior.unit_transform(np.full(n, 0.8413447460685429)))
-        scale = np.broadcast_to(0.5 * (hi - lo), (n,))
-        if not np.all(np.isfinite(scale) & (scale > 0)):
-            raise ValueError(f"MAP prior scale must be finite and positive: {name}")
-        scales[sl] = scale
-    return scales
+    return model.layout.prior_scales()
 
 
 def run_jax_optimize(observations, model, sps,
@@ -561,23 +549,10 @@ def _describe_direction(model, direction, n_top=8):
     by_param = {name: float(d2[inds].sum())
                 for name, inds in model.theta_index.items()}
     by_param = dict(sorted(by_param.items(), key=lambda kv: -kv[1]))
-    spatial = set(model._spatial_param_names)
-    n_x = model.pixel_grid.n_x
     entries = []
     for i in np.argsort(d2)[::-1][:n_top]:
-        i = int(i)
-        name, inds = next((k, v) for k, v in model.theta_index.items()
-                          if v.start <= i < v.stop)
-        offset = i - inds.start
-        if name in spatial:
-            npp = model._spatial_n_per_pixel.get(name, 1)
-            pix, comp = divmod(offset, npp)
-            entries.append((name, (pix // n_x, pix % n_x),
-                            comp if npp > 1 else None, float(d2[i]), i))
-        else:
-            n = inds.stop - inds.start
-            entries.append((name, None, offset if n > 1 else None,
-                            float(d2[i]), i))
+        name, pixel, comp = model.layout.locate(int(i))
+        entries.append((name, pixel, comp, float(d2[i]), int(i)))
     return by_param, entries
 
 
@@ -1040,18 +1015,10 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
     n_block = pixel_block_indices.shape[1]
     u_np = np.asarray(u_map, dtype=np.float64)
     ndim = u_np.shape[0]
+    param_layout = model.layout
 
     # ---- Bijection types per dim (must mirror build_log_posterior_fn) ----
-    all_lo = np.full(ndim, -np.inf)
-    all_hi = np.full(ndim, np.inf)
-    for k, inds in theta_index.items():
-        prior = model.config_dict[k]["prior"]
-        try:
-            lo, hi = prior.bounds()
-            all_lo[inds] = np.atleast_1d(lo)
-            all_hi[inds] = np.atleast_1d(hi)
-        except (NotImplementedError, AttributeError):
-            pass
+    all_lo, all_hi = param_layout.bounds()
     fin_lo = np.isfinite(all_lo)
     fin_hi = np.isfinite(all_hi)
     ttype = np.zeros(ndim, dtype=np.int32)
@@ -1100,11 +1067,11 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
         for prior in spatial_priors.priors:
             if isinstance(prior, GMRFPrior):
                 for name in prior.smoothing:
-                    if name not in theta_index:
+                    if (name not in theta_index
+                            or name not in param_layout.spatial_names):
                         continue
-                    npp = model._spatial_n_per_pixel.get(name, 1)
                     gmrf_q[name] = gmrf_q.get(name, 0.0) + prior.precision(
-                        name, model.config_dict, npp)
+                        name, param_layout)
 
     # RadialAGNPrior: -0.5 * (r / r_scale)^2 * (x - off)^2 per pixel, so its
     # theta-space Hessian is diagonal with weight (r / r_scale)^2.
@@ -1112,16 +1079,15 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
     if spatial_priors is not None:
         yy, xx = np.meshgrid(np.arange(n_y, dtype=np.float64),
                              np.arange(n_x, dtype=np.float64), indexing="ij")
+        fields = param_layout.unpack(theta_np, xp=np)
         for prior in spatial_priors.priors:
             if not isinstance(prior, RadialAGNPrior):
                 continue
-            (cy, cx), _ = prior._resolve_center(
-                theta_np, theta_index, model._spatial_param_names,
-                model.config_dict, n_y, n_x)
+            (cy, cx), _ = prior._resolve_center(fields, param_layout)
             w_r = (((yy - float(cy)) ** 2 + (xx - float(cx)) ** 2)
                    / prior.r_scale ** 2).reshape(-1)
             for name in prior.param_names:
-                if name in theta_index and name in model._spatial_param_names:
+                if name in theta_index and name in param_layout.spatial_names:
                     radial_w[name] = radial_w.get(name, 0.0) + w_r
 
     gmrf_add = np.zeros((n_pix, n_block), dtype=np.float64)
@@ -1149,10 +1115,7 @@ def _gn_parameter_prior_blocks(model, constrain_fn, u_map,
     Prospector priors need not be Gaussian.  Differentiating the actual JAX
     prior also captures the chain rule through each parameter bijection.
     """
-    from ..priors.parameter_prior import build_parameter_log_prior
-
-    log_prior_theta = build_parameter_log_prior(
-        model.config_dict, model.theta_index)
+    log_prior_theta = model.layout.build_log_prior()
 
     def neg_log_prior_u(u):
         return -log_prior_theta(constrain_fn(u))
@@ -1261,15 +1224,12 @@ def estimate_gn_block_diag_imm(observations, model, sps,
         _, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
             observations, sps, spatial_priors=spatial_priors)
 
-        spatial_names = model._spatial_param_names
-        spatial_npp = model._spatial_n_per_pixel
-        theta_index = model.theta_index
-        n_pix = model._n_pix
-        n_y = model.pixel_grid.n_y
-        n_x = model.pixel_grid.n_x
+        param_layout = model.layout
+        theta_index = param_layout.theta_index
+        n_pix = param_layout.n_pix
+        n_y, n_x = param_layout.grid_shape
 
-        pixel_block_indices, layout = _build_pixel_block_indices(
-            spatial_names, spatial_npp, theta_index, n_pix)
+        pixel_block_indices, layout = param_layout.pixel_blocks()
         n_block = pixel_block_indices.shape[1]
 
         if u_map is None:
@@ -1283,29 +1243,20 @@ def estimate_gn_block_diag_imm(observations, model, sps,
         obs_data_list = model._obs_data_cache
         combined_filter_matrix = model._combined_filter_matrix
 
-        obs_unc_flat = []
-        obs_mask_flat = []
-        for obs in observations:
-            obs_unc_flat.append(np.asarray(obs.uncertainty).reshape(-1))
-            obs_mask_flat.append(np.asarray(obs.mask).reshape(-1))
-        obs_unc_concat = jnp.array(np.concatenate(obs_unc_flat), dtype=_float_dtype())
-        obs_mask_concat = jnp.array(np.concatenate(obs_mask_flat), dtype=bool)
-        sig_safe = jnp.where(obs_mask_concat, obs_unc_concat, 1.0)
+        # sqrt(w) = mask / sigma: the J of the whitened residuals.
+        sqrt_w = jnp.concatenate([
+            jnp.sqrt(image_noise(obs, param_layout).weight_image(obs)).reshape(-1)
+            for obs in observations])
 
         # Build a flat sigma-weighted predict in u-space.
         from ..models.jax_scene_model import jax_predict
-        shared_names = model._shared_param_names
-        config_dict = model.config_dict
 
         def predict_flat_u(u):
             theta = constrain_fn(u)
-            preds = jax_predict(
-                theta, sps, obs_data_list,
-                shared_names, spatial_names,
-                theta_index, config_dict, n_y, n_x,
-                combined_filter_matrix)
+            preds = jax_predict(theta, sps, obs_data_list, param_layout,
+                                combined_filter_matrix)
             flat = jnp.concatenate([p.reshape(-1) for p in preds])
-            return jnp.where(obs_mask_concat, flat / sig_safe, 0.0)
+            return jnp.where(sqrt_w > 0, flat * sqrt_w, 0.0)
 
         # Pad pixels to a multiple of batch_size so JIT compiles once.
         n_padded = ((n_pix + batch_size - 1) // batch_size) * batch_size
@@ -1418,9 +1369,7 @@ def estimate_gn_block_diag_imm(observations, model, sps,
 
 def _obs_weight_image(obs, dtype):
     """Noise weights ``mask / sigma^2`` of one observation (0 where masked)."""
-    mask = jnp.asarray(obs.mask, dtype=bool)
-    unc = jnp.asarray(obs.uncertainty, dtype=dtype)
-    return jnp.where(mask, 1.0 / jnp.where(mask, unc, 1.0) ** 2, 0.0)
+    return image_noise(obs).weight_image(obs, dtype)
 
 
 def _psd_clip(X):
@@ -1441,11 +1390,10 @@ def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
     float64 on the host; only the derivative passes and the imaging operator
     run on the device at the estimation dtype.
     """
-    from ..models.jax_scene_model import (_compute_filter_fluxes,
-                                          _project_image, _free_shared_indices)
+    from ..models.jax_scene_model import _compute_filter_fluxes, _project_image
 
-    shared_idx, shared_layout = _free_shared_indices(
-        model._shared_param_names, model.theta_index)
+    param_layout = model.layout
+    shared_idx, shared_layout = param_layout.shared_indices()
     n_s = int(shared_idx.size)
     if n_s == 0:
         raise ValueError("shared_coupling=True but the model has no free "
@@ -1455,14 +1403,13 @@ def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
     obs_data_list = model._obs_data_cache
     dtype = u_map.dtype
     ndim = u_map.shape[0]
-    labels = [f"{name}[{c}]" if model.config_dict[name].get("N", 1) > 1
+    labels = [f"{name}[{c}]" if param_layout.spec(name).n > 1
               else name for name, c in shared_layout]
 
     # --- h = d phot / d u_s: n_shared sequential forward-mode passes ---
     def photometry(u):
         return _compute_filter_fluxes(
-            constrain_fn(u), sps, model._shared_param_names,
-            model._spatial_param_names, model.theta_index, model.config_dict,
+            constrain_fn(u), sps, param_layout,
             model._combined_filter_matrix, n_pix=n_pix)
 
     if verbose:
@@ -1827,17 +1774,12 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
         bare_log_posterior, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
             observations, sps, spatial_priors=spatial_priors)
 
-        spatial_names = model._spatial_param_names
-        spatial_npp = model._spatial_n_per_pixel
-        shared_names = model._shared_param_names
-        theta_index = model.theta_index
-        config_dict = model.config_dict
-        n_pix = model._n_pix
-        n_y = model.pixel_grid.n_y
-        n_x = model.pixel_grid.n_x
+        param_layout = model.layout
+        theta_index = param_layout.theta_index
+        n_pix = param_layout.n_pix
+        n_y, n_x = param_layout.grid_shape
 
-        pixel_block_indices, layout = _build_pixel_block_indices(
-            spatial_names, spatial_npp, theta_index, n_pix)
+        pixel_block_indices, layout = param_layout.pixel_blocks()
         n_block = pixel_block_indices.shape[1]
         pbi_j = jnp.asarray(pixel_block_indices)
 
@@ -1856,8 +1798,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
         def summed_photometry(u):
             theta = constrain_fn(u)
             all_phot = _compute_filter_fluxes(
-                theta, sps, shared_names, spatial_names,
-                theta_index, config_dict, combined_filter_matrix, n_pix=n_pix)
+                theta, sps, param_layout, combined_filter_matrix, n_pix=n_pix)
             return jnp.sum(all_phot, axis=0)  # (n_filters,)
 
         if verbose:
@@ -1995,15 +1936,12 @@ def estimate_shared_block(observations, model, sps, u_map=None,
         ``H_shared`` (the exact symmetrized Hessian block), ``eigenvalues``
         and ``n_floored``.
     """
-    from ..models.jax_scene_model import _free_shared_indices
-
     if not np.isfinite(min_curvature) or min_curvature <= 0:
         raise ValueError("min_curvature must be finite and positive")
     if spatial_priors is not None and not isinstance(spatial_priors,
                                                      SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
-    shared_idx, shared_layout = _free_shared_indices(
-        model._shared_param_names, model.theta_index)
+    shared_idx, shared_layout = model.layout.shared_indices()
     n_s = int(shared_idx.size)
     if n_s == 0:
         raise ValueError("the model has no free shared parameters")
@@ -2038,12 +1976,10 @@ def estimate_shared_block(observations, model, sps, u_map=None,
     n_floored = int(np.sum(ev < min_curvature))
     L_S = np.linalg.cholesky((Q * np.maximum(ev, min_curvature)) @ Q.T)
 
-    _, layout = _build_pixel_block_indices(
-        model._spatial_param_names, model._spatial_n_per_pixel,
-        model.theta_index, model._n_pix)
+    _, layout = model.layout.pixel_blocks()
 
     if verbose:
-        labels = [f"{name}[{c}]" if model.config_dict[name].get("N", 1) > 1
+        labels = [f"{name}[{c}]" if model.layout.spec(name).n > 1
                   else name for name, c in shared_layout]
         print(f"  done in {time.time() - t0:.1f}s")
         print(f"  eigenvalues: [{ev[0]:.3e}, {ev[-1]:.3e}]; {n_floored} "

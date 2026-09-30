@@ -15,15 +15,12 @@ import jax.numpy as jnp
 from jax.scipy.fft import dct, idct
 
 from .base import SpatialPrior
+from .scales import prior_half_width
 from ..utils.jax_dtype import float_dtype as _float_dtype
 
 
 __all__ = ["GMRFPrior", "gmrf_dct_eigenvalues", "gmrf_whiten_inverse",
            "gmrf_whiten_forward", "gmrf_prior_scale", "lambda_from_pixel_sigma"]
-
-# CDF values at -1 and +1 sigma of a Gaussian: (ppf(hi) - ppf(lo)) / 2 is the
-# half-width of the central 68.3% interval, equal to sigma for a Normal.
-_SCALE_QUANTILES = (0.15865525393145707, 0.8413447460685429)
 
 
 def gmrf_prior_scale(prior, n_per_pixel=1):
@@ -39,9 +36,8 @@ def gmrf_prior_scale(prior, n_per_pixel=1):
     Parameters
     ----------
     prior : :class:`~spased.priors.Prior`
-        The parameter's prior, either as configured (scalar or one entry
-        per component) or as expanded by ``JaxSceneModel`` (one entry per
-        pixel and component).
+        The parameter's prior: scalar, one entry per component, or one entry
+        per pixel (and component), e.g. as stored by ``ParameterLayout``.
     n_per_pixel : int, optional
         Components per pixel (e.g. 6 for ``logsfr_ratios``).
 
@@ -51,10 +47,7 @@ def gmrf_prior_scale(prior, n_per_pixel=1):
     """
     if prior is None:
         raise ValueError("GMRF smoothing needs a prior to set its scale")
-    n = max(len(prior), 1)
-    lo, hi = (np.asarray(prior.unit_transform(np.full(n, q)), dtype=float)
-              for q in _SCALE_QUANTILES)
-    s = np.atleast_1d(0.5 * (hi - lo))
+    s = np.atleast_1d(prior_half_width(prior)).reshape(-1)
     if s.size == 1:
         s = np.full(n_per_pixel, float(s[0]))
     elif s.size % n_per_pixel == 0:
@@ -158,8 +151,8 @@ def gmrf_whiten_inverse(z, lam, n_y, n_x, n_per_pixel=1, mu=None,
     Parameters
     ----------
     z : jnp.ndarray of shape ``(n_y * n_x * n_per_pixel,)``
-        Whitened sampling-space variable. Layout matches the
-        ``ProspectorParams`` flattening: ``z.reshape(n_y, n_x, n_per_pixel)``.
+        Whitened sampling-space variable, in the flat ``theta`` layout of a
+        spatial parameter: ``z.reshape(n_y, n_x, n_per_pixel)``.
     lam : float or array of shape ``(n_per_pixel,)``
         Precision of the neighbour differences **in the parameter's own
         units**, per component: :meth:`GMRFPrior.precision` (``lambda / s^2``),
@@ -248,72 +241,58 @@ class GMRFPrior(SpatialPrior):
 
     Notes
     -----
-    ``s`` is read from the model's ``config_dict``, so the prior must be
-    evaluated through :class:`SpatialPriorSet` (as
-    ``JaxSceneModel.build_log_posterior_fn`` does) or be given
-    ``config_dict`` explicitly. Every pixel must share the same prior.
+    ``s`` is read from the parameter's prior in the model's
+    :class:`~spased.models.parameter_layout.ParameterLayout`. Every pixel
+    must share the same prior. Only free parameters are smoothed.
     """
-
-    requires_config = True
 
     def __init__(self, smoothing):
         self.smoothing = smoothing
 
-    def precision(self, name, config_dict, n_per_pixel=1):
+    def precision(self, name, layout):
         """Precision on neighbour differences in ``name``'s own units.
 
-        Returns ``lambda / s^2`` per component, shape ``(n_per_pixel,)``;
-        zeros if ``name`` is not smoothed. This is the value to use for GMRF
+        Returns ``lambda / s^2`` per component, shape ``(N,)``; zeros if
+        ``name`` is not smoothed. This is the value to use for GMRF
         whitening and for curvature estimates.
-        """
-        lam = float(self.smoothing.get(name, 0.0))
-        if lam == 0.0:
-            return np.zeros(n_per_pixel)
-        if not np.isfinite(lam) or lam < 0:
-            raise ValueError(f"GMRFPrior: smoothing for {name!r} must be "
-                             f"finite and non-negative, got {lam}")
-        s = gmrf_prior_scale(config_dict[name].get("prior"), n_per_pixel)
-        return lam / s**2
-
-    def log_prior(self, theta, theta_index, spatial_param_names,
-                  spatial_n_per_pixel, n_y, n_x, config_dict=None):
-        """Evaluate the GMRF log-prior for all configured spatial parameters.
 
         Parameters
         ----------
-        theta : jnp.ndarray of shape ``(ndim,)``
-        theta_index : dict of str -> slice
-        spatial_param_names : list of str
-        spatial_n_per_pixel : dict of str -> int
-        n_y, n_x : int
-            Model grid dimensions.
-        config_dict : dict
-            The model's ``config_dict``, for the prior scales.
+        name : str
+            A spatial parameter.
+        layout : ParameterLayout
+        """
+        spec = layout.spec(name)
+        lam = float(self.smoothing.get(name, 0.0))
+        if lam == 0.0:
+            return np.zeros(spec.n)
+        if not np.isfinite(lam) or lam < 0:
+            raise ValueError(f"GMRFPrior: smoothing for {name!r} must be "
+                             f"finite and non-negative, got {lam}")
+        return lam / gmrf_prior_scale(spec.prior, spec.n)**2
+
+    def log_prior(self, params, layout):
+        """Evaluate the GMRF log-prior of every smoothed free spatial parameter.
+
+        Parameters
+        ----------
+        params : dict of str -> array
+            Field-shaped parameters (see :meth:`SpatialPrior.log_prior`).
+        layout : ParameterLayout
 
         Returns
         -------
         lnp : float
         """
-        if config_dict is None:
-            raise ValueError(
-                "GMRFPrior needs the model config_dict to read each "
-                "parameter's prior scale; evaluate it through SpatialPriorSet "
-                "or pass config_dict=model.config_dict")
         lnp = 0.0
-        for name in spatial_param_names:
-            if self.smoothing.get(name, 0.0) == 0.0:
+        for name in layout.spatial_names:
+            if self.smoothing.get(name, 0.0) == 0.0 or not layout.is_free(name):
                 continue
-            if name not in theta_index:
-                continue
+            q = jnp.asarray(self.precision(name, layout), dtype=_float_dtype())
 
-            vals = theta[theta_index[name]]
-            n_per_pixel = spatial_n_per_pixel[name]
-            q = jnp.asarray(self.precision(name, config_dict, n_per_pixel),
-                            dtype=_float_dtype())
-
-            # Components (n_per_pixel >= 1) are smoothed independently; the
-            # trailing axis broadcasts through the spatial differences.
-            field = vals.reshape(n_y, n_x, n_per_pixel)
+            # Components are smoothed independently; the trailing axis
+            # broadcasts through the spatial differences.
+            field = self.components(params[name])
             diff_v = field[1:, :, :] - field[:-1, :, :]
             diff_h = field[:, 1:, :] - field[:, :-1, :]
             lnp = lnp - 0.5 * (jnp.sum(q * diff_v**2)

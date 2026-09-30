@@ -34,9 +34,7 @@ def diagnose_component_sed(model, theta, sps, components, pixel):
     iy, ix = model._check_pixel(pixel)
     k = iy * model.pixel_grid.n_x + ix
     theta = np.array(theta, dtype=float, copy=True)
-    params, pixel_params = _unpack_scene_params(
-        theta, model._shared_param_names, model._spatial_param_names,
-        model.theta_index, model.config_dict)
+    params, pixel_params = _unpack_scene_params(theta, model.layout)
     params = {name: np.atleast_1d(np.asarray(value, dtype=float))
               for name, value in params.items()}
     selected = {}

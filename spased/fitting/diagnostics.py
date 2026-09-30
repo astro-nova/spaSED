@@ -19,7 +19,7 @@ from ..models.jax_scene_model import (
     _rebin, _luminosity_distance_mpc, PreparedFilterProjection,
     _spectral_model_fluxes,
 )
-from ..priors.parameter_prior import build_parameter_log_prior
+from ..likelihood.image_noise import image_noise
 from ..priors import SpatialPriorSet
 from ..spectral.base import SpectralModel
 from ..utils.jax_dtype import float_dtype as _float_dtype
@@ -61,18 +61,12 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
     model.prepare_obs(observations, sps)
 
     obs_data_list = model._obs_data_cache
-    theta_index = model.theta_index
-    config_dict = model.config_dict
-    shared_names = model._shared_param_names
-    spatial_names = model._spatial_param_names
-    spatial_npp = model._spatial_n_per_pixel
-    n_pix = model._n_pix
-    n_y = model.pixel_grid.n_y
-    n_x = model.pixel_grid.n_x
+    layout = model.layout
+    n_pix = layout.n_pix
+    n_y, n_x = layout.grid_shape
 
     # --- Unpack parameters ---
-    params, pixel_params = _unpack_scene_params(
-        theta_jax, shared_names, spatial_names, theta_index, config_dict)
+    params, pixel_params = _unpack_scene_params(theta_jax, layout)
 
     timings = {}
 
@@ -171,11 +165,8 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
 
     # 7. Full forward model (for comparison)
     _time("full_forward_model",
-          lambda: jax_predict(
-              theta_jax, sps, obs_data_list,
-              shared_names, spatial_names,
-              theta_index, config_dict, n_y, n_x,
-              combined_filter_matrix))
+          lambda: jax_predict(theta_jax, sps, obs_data_list, layout,
+                              combined_filter_matrix))
 
     # Print results
     print("\n=== Forward Model Profile ===")
@@ -239,71 +230,39 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
                                  include_transform_jacobian=False)
 
     obs_data_list = model._obs_data_cache
-    theta_index = model.theta_index
-    config_dict = model.config_dict
-    shared_names = model._shared_param_names
-    spatial_names = model._spatial_param_names
-    spatial_npp = model._spatial_n_per_pixel
-    n_pix = model._n_pix
-    n_y = model.pixel_grid.n_y
-    n_x = model.pixel_grid.n_x
-    pix_scale = model.pixel_grid.pixel_scale
+    layout = model.layout
+    theta_index = layout.theta_index
 
-    # Precompute observation data
-    obs_flux_list = [jnp.asarray(np.where(obs.mask, obs.flux, 0.0), dtype=_float_dtype())
-                     for obs in observations]
-    obs_unc_list = [jnp.array(obs.uncertainty, dtype=_float_dtype())
-                    for obs in observations]
-    obs_mask_list = [jnp.array(obs.mask, dtype=bool) for obs in observations]
-
-    # Bounds
-    bounds = []
-    for k, inds in theta_index.items():
-        prior = config_dict[k]["prior"]
-        try:
-            lo, hi = prior.bounds()
-            lo = np.atleast_1d(lo)
-            hi = np.atleast_1d(hi)
-        except (NotImplementedError, AttributeError):
-            n = inds.stop - inds.start
-            lo = np.full(n, -np.inf)
-            hi = np.full(n, np.inf)
-        bounds.append((inds, jnp.array(lo), jnp.array(hi)))
+    # Precompute observation data (the scene likelihood's noise model)
+    noise_list = [image_noise(obs, layout) for obs in observations]
+    obs_flux_list = [noise.flux_image(obs)
+                     for noise, obs in zip(noise_list, observations)]
+    obs_w_list = [noise.weight_image(obs)
+                  for noise, obs in zip(noise_list, observations)]
 
     # --- Evaluate each component separately ---
 
     # Prior
-    log_prior_fn = build_parameter_log_prior(config_dict, theta_index)
+    log_prior_fn = layout.build_log_prior()
 
     # Likelihood
     def log_likelihood_fn(theta):
-        predictions = jax_predict(
-            theta, sps, obs_data_list,
-            shared_names, spatial_names,
-            theta_index, config_dict, n_y, n_x,
-            model._combined_filter_matrix,
-        )
+        predictions = jax_predict(theta, sps, obs_data_list, layout,
+                                  model._combined_filter_matrix)
         lnp = 0.0
-        for pred, flux, unc, mask in zip(predictions, obs_flux_list,
-                                         obs_unc_list, obs_mask_list):
-            residual = (pred - flux) * mask
-            var = unc**2
-            safe_var = jnp.where(mask, var, 1.0)
-            chi2 = jnp.sum(residual**2 / safe_var)
+        for pred, flux, w in zip(predictions, obs_flux_list, obs_w_list):
             # Theta-independent Gaussian normalization terms are omitted to match
             # JaxSceneModel.build_log_posterior_fn (see note there). This reports
             # the RAW (uncentered) lnp; a sampler run with centering reports
             # values offset by result["lnp_offset"].
-            lnp = lnp - 0.5 * chi2
+            lnp = lnp - 0.5 * jnp.sum(w * (pred - flux)**2)
         return lnp
 
     # Spatial prior
     def log_spatial_fn(theta):
         if spatial_priors is None:
             return 0.0
-        return spatial_priors.log_prior(theta, theta_index,
-                                        spatial_names, spatial_npp,
-                                        n_y, n_x, config_dict=config_dict)
+        return spatial_priors.log_prior(layout.unpack(theta), layout)
 
     # Full posterior
     def log_posterior_fn(theta):
@@ -357,14 +316,10 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
         print("  *** WARNING: log posterior is not finite! ***")
         if not np.isfinite(lnp_prior):
             print("    -> prior is -inf: theta is out of bounds")
+            all_lo, all_hi = layout.bounds()
             for k, inds in theta_index.items():
                 vals = np.array(theta_jax[inds])
-                prior = config_dict[k]["prior"]
-                try:
-                    lo, hi = prior.bounds()
-                except (NotImplementedError, AttributeError):
-                    continue
-                lo, hi = np.atleast_1d(lo), np.atleast_1d(hi)
+                lo, hi = all_lo[inds], all_hi[inds]
                 oob = (vals < lo) | (vals > hi)
                 if np.any(oob):
                     n_oob = int(oob.sum())
@@ -442,20 +397,13 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
             print("    (e.g., log-transform mass, or standardize parameters).\n")
 
     # Check per-observation residuals
-    predictions = jax_predict(
-        theta_jax, sps, obs_data_list,
-        shared_names, spatial_names,
-        theta_index, config_dict, n_y, n_x,
-        model._combined_filter_matrix,
-    )
+    predictions = jax_predict(theta_jax, sps, obs_data_list, layout,
+                              model._combined_filter_matrix)
     print("  Per-observation chi2:")
-    for i, (pred, flux, unc, mask) in enumerate(
-            zip(predictions, obs_flux_list, obs_unc_list, obs_mask_list)):
-        residual = np.array((pred - flux) * mask)
-        var = np.array(unc**2)
-        safe_var = np.where(np.array(mask), var, 1.0)
-        chi2 = float(np.sum(residual**2 / safe_var))
-        n_data = int(np.sum(np.array(mask)))
+    for i, (pred, flux, w, obs) in enumerate(
+            zip(predictions, obs_flux_list, obs_w_list, observations)):
+        chi2 = float(np.sum(np.asarray(w) * np.asarray(pred - flux)**2))
+        n_data = int(np.sum(np.asarray(obs.mask)))
         reduced_chi2 = chi2 / max(n_data, 1)
         pred_range = (float(np.array(pred).min()), float(np.array(pred).max()))
         flux_range = (float(np.array(flux).min()), float(np.array(flux).max()))

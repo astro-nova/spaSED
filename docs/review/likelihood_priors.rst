@@ -36,10 +36,13 @@ omitted. The uncertainties are fixed, so it is a constant, and dropping it
 keeps the log-posterior of order the number of pixels rather than of order
 :math:`10^6` for fluxes in maggies. A noise parameter that depended on
 :math:`\theta` would make this term informative again; none exists in the 2D
-path. For the same reason, the scene likelihood accepts only Prospector's
-base :py:class:`~spased.likelihood.noise_model.NoiseModel`, and refuses noise
-models with outlier fractions or covariance kernels rather than silently
-ignoring them.
+path. For the same reason, the scene likelihood has a single image noise
+model, :py:class:`~spased.likelihood.IndependentGaussian`, which prepares the
+masked flux and the weights :math:`1/\sigma^2` of each image; the chi-square
+itself is formed in the log-posterior, where it can be reference-centred. A
+plain Prospector ``NoiseModel`` without outliers or kernels (the old default)
+is accepted as the same model; noise models with outlier fractions or
+covariance kernels are refused rather than silently ignored.
 
 Correlations between pixels
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -258,9 +261,10 @@ depend on it. Its natural scale is the PSF: an AGN is a point source, and the
 model should be able to place its light within about a PSF half-width of the
 centre.
 
-A new spatial prior only needs a ``log_prior`` method, written in JAX, with the
-signature ``(theta, theta_index, spatial_param_names, spatial_n_per_pixel,
-n_y, n_x)``.
+A new spatial prior only needs a ``log_prior(params, layout)`` method, written
+in JAX: ``params`` maps each parameter to its field-shaped value (the
+``(n_y, n_x)`` or ``(n_y, n_x, N)`` maps), and ``layout`` gives the grid,
+which parameters are free, and their priors.
 
 The assembled log-posterior
 ---------------------------

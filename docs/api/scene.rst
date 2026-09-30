@@ -45,6 +45,75 @@ and geometry.
       The shape of the smallest centred grid at ``obs_pixel_scale`` that
       covers the model footprint.
 
+``spased.models.parameter_layout``
+------------------------------------
+
+.. py:module:: spased.models.parameter_layout
+
+.. py:class:: ParameterLayout(shared_config, spatial_config, grid_shape)
+
+   The scene's parameters in their field shapes (shared ``(N,)``, spatial
+   ``(n_y, n_x)`` or ``(n_y, n_x, N)``) and the flat vector ``theta`` of the
+   free ones. ``theta`` holds the free parameters in declaration order,
+   shared first, each field in C order (pixel-major, components last): the
+   same order as the earlier ``ProspectorParams``-based model. Immutable;
+   ``JaxSceneModel.layout`` is one.
+
+   .. py:attribute:: grid_shape
+                     n_pix
+                     ndim
+                     names
+                     shared_names
+                     spatial_names
+                     free_names
+                     theta_index
+                     n_per_pixel
+
+      Structure: the grid, the length of ``theta``, the parameter names, the
+      ``{name: slice}`` of the free ones, and ``{name: N}`` of the spatial ones.
+
+   .. py:method:: spec(name)
+
+      The :py:class:`ParameterSpec` (``scope``, ``n``, ``shape``, ``free``,
+      ``init``, ``prior``, ``units``, ``index``) of a parameter. ``prior`` is
+      the configured prior, with any per-pixel parameters reshaped to the
+      field so it broadcasts.
+
+   .. py:method:: unpack(theta, xp=None)
+
+      ``{name: field}`` for every parameter: free ones from ``theta``, fixed
+      ones from ``init``. ``xp=numpy`` returns host copies; the default
+      (``jax.numpy``) is traceable.
+
+   .. py:method:: pack(params)
+
+      The flat ``theta`` of the free parameters in ``params``.
+
+   .. py:method:: bounds()
+                  field_bounds(name)
+                  prior_scales()
+                  field_scale(name)
+
+      Prior support and the half-width of the central 68% prior interval,
+      flat over ``theta`` or field-shaped for one parameter.
+
+   .. py:method:: build_log_prior()
+
+      JAX ``theta -> sum of the parameter log-priors``, each evaluated on the
+      field-shaped value.
+
+   .. py:method:: pixel_blocks()
+                  shared_indices()
+
+      Index tables of the per-pixel preconditioning blocks and of the free
+      shared parameters.
+
+   .. py:method:: locate(i)
+                  labels()
+
+      Where flat index ``i`` lives, ``(name, (iy, ix) or None, component or
+      None)``, and one label per entry of ``theta``.
+
 ``spased.models.jax_scene_model``
 -----------------------------------
 
@@ -54,22 +123,25 @@ and geometry.
 
    The differentiable scene model: parameter handling, the forward model,
    the log-posterior used by the optimiser and the sampler, and the
-   extraction of spectra. Inherits
-   :py:class:`~spased.models.parameters.ProspectorParams`.
+   extraction of spectra.
 
    :param dict shared_config: Specifications of the shared parameters, in
       Prospector's format (``N``, ``isfree``, ``init``, ``prior``).
    :param dict spatial_config: Specifications of the spatial parameters;
-      ``N`` is per pixel, and ``init`` may be a scalar or have ``n_pix * N``
-      values. Each entry is expanded to ``n_pix * N`` values.
+      ``N`` is per pixel. ``init`` and the prior's parameters may be scalars,
+      have ``N`` values (one per component), or be maps of shape
+      ``(n_y, n_x)`` / ``(n_y, n_x, N)`` (or those values flattened).
    :param PixelGrid pixel_grid: The model grid.
+   :param kwargs: Initial values overriding ``init`` (``name=value``).
    :raises TypeError: if any parameter uses ``depends_on``.
 
    Usually built from a spectral model with
-   :py:meth:`~spased.spectral.SpectralModel.scene_configs`. Inherited
-   attributes include ``theta``, ``theta_index``, ``ndim``, ``params``,
-   ``config_dict``, ``free_params``, ``fixed_params``, ``set_parameters(theta)``
-   and ``theta_labels()``.
+   :py:meth:`~spased.spectral.SpectralModel.scene_configs`. Attributes:
+   ``layout`` (the :py:class:`~spased.models.parameter_layout.ParameterLayout`),
+   ``params`` (current values in field shape: ``(N,)`` shared,
+   ``(n_y, n_x[, N])`` spatial), ``theta``, ``theta_index``, ``ndim``,
+   ``free_params``, ``fixed_params``, ``set_parameters(theta)`` and
+   ``theta_labels()``.
 
    .. py:method:: prepare_obs(observations, sps)
 

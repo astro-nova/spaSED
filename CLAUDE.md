@@ -8,7 +8,7 @@ Extends the [Prospector](https://github.com/bd-j/prospector) framework to 2D. In
 
 ## Architecture
 
-Built as a layer on top of existing Prospector, reusing its prior system, parameter handling (`ProspectorParams`), noise model, and the 1D `SpecModel`. The 2D forward model and fitting are **JAX-only**:
+Built as a layer on top of existing Prospector, reusing its 1D prior distributions and the 1D `SpecModel`. The scene model has its own parameter bookkeeping (`ParameterLayout`, field-shaped parameters) and image noise model (`IndependentGaussian`); `ProspectorParams` and `NoiseModel` remain only for the upstream 1D models. The 2D forward model and fitting are **JAX-only**:
 
 - **JAX** (`JaxSceneModel` + `SpectralModel`): forward model is `jit`/`grad` compatible; sampling is BlackJAX NUTS via `run_jax_nuts`.
 
@@ -49,15 +49,17 @@ The package is `spased/` at the repository root, imported as `spased` (a fork of
 spased/
   models/
     jax_scene_model.py      # JaxSceneModel (JAX forward model, jit/grad; build_log_posterior_fn)
+    parameter_layout.py     # ParameterLayout: field-shaped params, flat theta contract, prior bounds/scales, block indices
     pixel_grid.py           # PixelGrid (model spatial grid definition)
     initialization.py       # Sersic fitting and logmass initialization from images
-    parameters.py           # ProspectorParams base class (theta <-> params, priors)
+    parameters.py           # ProspectorParams (1D models only; the scene model uses ParameterLayout)
     sedmodel.py             # SpecModel (original 1D model)
   priors/                   # own package (old spased.models.{priors,priors_beta,jax_priors,spatial_priors} are shims)
     distributions.py        # 1D prior distributions (TopHat, Normal, ClippedNormal, LogUniform, StudentT, ...)
-    parameter_prior.py      # JAX log-prior of the parameter vector (build_parameter_log_prior)
+    parameter_prior.py      # JAX densities of the 1D distributions (build_log_prior; allow-list)
+    scales.py               # prior_half_width: the prior scale for GMRF lambda and MAP coordinates
     beta.py, prior_data/    # Prospector-beta population priors (import explicitly; needs astropy)
-    base.py                 # SpatialPrior (interface: log_prior(theta, theta_index, names, n_per_pixel, n_y, n_x, config_dict=)), SpatialPriorSet
+    base.py                 # SpatialPrior (interface: log_prior(params, layout), params = field-shaped maps), SpatialPriorSet
     gmrf_prior.py           # GMRFPrior, gmrf_prior_scale, lambda_from_pixel_sigma, GMRF whitening helpers
     agn_prior.py            # RadialAGNPrior (centre fixed or shared agn_yc/agn_xc), agn_center_config
                             # new spatial priors: <name>_prior.py subclassing SpatialPrior, exported in priors/__init__
@@ -89,7 +91,8 @@ spased/
     fsps_components.py      # FSPS age-bin / legacy component spectra for component_sed
   likelihood/
     likelihood.py           # compute_lnlike, compute_chi (thin wrappers on noise model)
-    noise_model.py          # NoiseModel, NoiseModelCov, NoiseModelKDE
+    noise_model.py          # NoiseModel, NoiseModelCov, NoiseModelKDE (1D)
+    image_noise.py          # IndependentGaussian (the scene likelihood's image noise model), image_noise(obs)
   fitting/
     fitting.py              # lnprobfn, fit_model (dispatch; jax_hmc -> run_jax_nuts)
     jax_sampling.py         # run_jax_nuts, MAP optimize, IMM estimators (diag/block/GN)
@@ -98,7 +101,9 @@ spased/
 
 ### Parameter System
 
-Parameters split into **shared** (global, e.g., redshift) and **spatial** (per-pixel, e.g., logmass, dust). `JaxSceneModel.__init__` expands spatial params to `n_pix * N` and replicates priors. The theta vector is: `[shared_params..., spatial_params...]`.
+Parameters split into **shared** (global, e.g., redshift) and **spatial** (per-pixel, e.g., logmass, dust). `JaxSceneModel.layout` (a `ParameterLayout`) stores each in its **field shape**: shared `(N,)`, spatial `(n_y, n_x)`, or `(n_y, n_x, N)` with `N` components per pixel. `model.params` holds the current values in those shapes; `get_pixel_map` returns a copy. Priors are **not tiled**: a scalar or per-component prior broadcasts over the field, and a spatially varying prior may give its parameters as `(n_y, n_x[, N])` grids. Spatial priors receive the same field-shaped dict (`log_prior(params, layout)`).
+
+Flattening is confined to the numerical boundary, the free-parameter vector `theta` (`layout.pack`/`unpack`, `theta_index`). Its order is a storage contract: free params in declaration order, shared first, each a contiguous block holding its field in C order (pixel-major, row-major grid, components last). This is identical to the old `ProspectorParams`-tiled order, so saved samples, `mass_chol` blocks and `warmup_result`s stay valid; `tests/test_parameter_layout.py` checks it against `ProspectorParams`. Don't flatten a dict of fields with `jax.flatten_util.ravel_pytree` (it sorts keys). Prior bounds, prior scales and the JAX log prior come only from the layout (`bounds`, `prior_scales`, `build_log_prior`). Fixed params enter the forward model at their configured `init`.
 
 **`logmass` vs `mass`**: The model accepts `logmass` (log10 Msun) as a spatial parameter. When present, the forward model uses it directly (`logmass * ln10` instead of `log(10**logmass)`), producing exact gradients and equalizing parameter scales. Use `initialize_logmass_from_image()` to set spatially varying initial values from a reference-band Sersic fit.
 
@@ -118,17 +123,17 @@ The whitening and block transforms act on perpendicular axes of the spatial-para
 
 ### GMRF smoothing strength (`lambda`)
 
-`GMRFPrior` penalizes neighbour differences **in units of each parameter's prior scale** `s`: `ln p = -0.5 * lambda * Σ ((x_i − x_j) / s)²`, with `s = gmrf_prior_scale(prior)` the half-width of the prior's central 68% interval, `(ppf(0.841) − ppf(0.159)) / 2` (σ for a Normal, 0.34·(maxi − mini) for a TopHat, finite for StudentT). So `lambda` is **dimensionless** and means the same for every parameter: each penalty term has width `s / sqrt(lambda)`; the RMS neighbour step under the prior alone is ≈ `s / sqrt(2 lambda)` in the interior (each pixel has four neighbours). Multi-component params use one `lambda` and a per-component `s`. Every pixel must share the same prior. `s` comes from `config_dict`, so `GMRFPrior.log_prior` needs `config_dict=` (`SpatialPriorSet` passes it automatically).
+`GMRFPrior` penalizes neighbour differences **in units of each parameter's prior scale** `s`: `ln p = -0.5 * lambda * Σ ((x_i − x_j) / s)²`, with `s = gmrf_prior_scale(prior)` the half-width of the prior's central 68% interval, `(ppf(0.841) − ppf(0.159)) / 2` (σ for a Normal, 0.34·(maxi − mini) for a TopHat, finite for StudentT). So `lambda` is **dimensionless** and means the same for every parameter: each penalty term has width `s / sqrt(lambda)`; the RMS neighbour step under the prior alone is ≈ `s / sqrt(2 lambda)` in the interior (each pixel has four neighbours). Multi-component params use one `lambda` and a per-component `s`. Every pixel must share the same prior. `s` comes from the parameter's prior in the model's `ParameterLayout`.
 
 - `lambda = 100` → steps of ≲ 0.1 prior widths; `lambda ≈ 1` → essentially **no** smoothing.
 - For a step in the parameter's own units use `lambda_from_pixel_sigma(sigma, prior)` = `(s / sigma)²`; e.g. `logmass` with `TopHat(4, 12)` (s = 2.73 dex) and 0.1 dex steps → `lambda ≈ 750`.
-- `GMRFPrior.precision(name, config_dict, n_per_pixel)` gives the physical-units precision `lambda / s²` per component; the whitening and the GN/IMM curvature use it internally.
+- `GMRFPrior.precision(name, layout)` gives the physical-units precision `lambda / s²` per component; the whitening and the GN/IMM curvature use it internally.
 
 This replaced the old physical-units `lambda` (2026-09-26): a value from an older script corresponds to `lambda_old * s²` now. When `whiten_gmrf` is used, its `lam` per parameter **must match** the `GMRFPrior` smoothing for that parameter (the same dimensionless value; it is converted with the same `s`).
 
 ## Conventions
 
-- **Mask convention in `ImageObservation`**: User passes `True` = bad pixel. Stored internally as inverted (`True` = good) for consistency with the rest of Prospector (noise model indexes with `obs.mask`).
+- **Mask convention in `ImageObservation`**: User passes `True` = bad pixel. Stored internally as inverted (`True` = good) for consistency with the rest of Prospector (`obs.mask` selects the good pixels).
 - **Flux units**: maggies throughout. `ImageObservation` accepts an optional `zeropoint` to convert from counts.
 - **PSF**: Provided on observation pixel scale (optionally supersampled). Rescaled to model grid internally by `ImageObservation.__init__`.
 - **Resampling**: exact flux-conserving area-overlap matrices (`Wy @ image @ Wx.T`, built in `prepare_obs` from `image_geometry.py`), or a block sum when the ratio is an integer. Model and observation footprints must match unless `allow_partial_overlap=True`.

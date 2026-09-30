@@ -7,6 +7,9 @@ profile prior), subclass :class:`SpatialPrior` in its own module
 from :mod:`spased.priors`.  :class:`SpatialPriorSet` sums any number of them.
 """
 
+import inspect
+
+
 __all__ = ["SpatialPrior", "SpatialPriorSet"]
 
 
@@ -14,30 +17,23 @@ class SpatialPrior:
     """Base class of spatial priors.
 
     Subclasses implement :meth:`log_prior`, which must be JAX-traceable
-    (``jax.numpy`` only, no Python control flow on traced values).  Set
-    ``requires_config = True`` to receive the model's ``config_dict`` (e.g.
-    to read parameter priors or bounds).
+    (``jax.numpy`` only, no Python control flow on traced values).
     """
 
-    requires_config = False
-
-    def log_prior(self, theta, theta_index, spatial_param_names,
-                  spatial_n_per_pixel, n_y, n_x, config_dict=None):
-        """Log-prior of the parameter maps in ``theta``.
+    def log_prior(self, params, layout):
+        """Log-prior of the parameter maps.
 
         Parameters
         ----------
-        theta : jnp.ndarray (ndim,)
-            Full parameter vector (shared parameters first, then spatial).
-        theta_index : dict of str -> slice
-            Where each parameter lives in ``theta``.
-        spatial_param_names : list of str
-        spatial_n_per_pixel : dict of str -> int
-            Components per pixel (e.g. 6 for ``logsfr_ratios``).
-        n_y, n_x : int
-            Model grid shape.
-        config_dict : dict, optional
-            The model's ``config_dict`` (only if ``requires_config``).
+        params : dict of str -> array
+            Every scene parameter in its field shape: shared ``(N,)``,
+            spatial ``(n_y, n_x)``, or ``(n_y, n_x, N)`` with ``N > 1``
+            components per pixel. Free parameters are traced values; fixed
+            ones are constants.
+        layout : :class:`~spased.models.parameter_layout.ParameterLayout`
+            Grid shape, which parameters are free (``layout.is_free``), their
+            priors (``layout.spec(name).prior``), bounds
+            (``layout.field_bounds``) and scales.
 
         Returns
         -------
@@ -46,9 +42,25 @@ class SpatialPrior:
         raise NotImplementedError
 
     @staticmethod
-    def field(theta, theta_index, name, n_per_pixel, n_y, n_x):
-        """The map of spatial parameter ``name``, shape ``(n_y, n_x, n_per_pixel)``."""
-        return theta[theta_index[name]].reshape(n_y, n_x, n_per_pixel)
+    def components(field):
+        """A spatial field as ``(n_y, n_x, N)``, adding the component axis of
+        a single-component ``(n_y, n_x)`` map."""
+        return field[..., None] if field.ndim == 2 else field
+
+
+def _check_interface(prior):
+    """Reject spatial priors written for the old flat-theta interface."""
+    try:
+        parameters = inspect.signature(prior.log_prior).parameters
+    except (AttributeError, TypeError, ValueError):
+        raise TypeError(f"{type(prior).__name__} has no log_prior method") from None
+    if "theta_index" in parameters:
+        raise TypeError(
+            f"{type(prior).__name__}.log_prior uses the old flat interface "
+            "(theta, theta_index, ...). Spatial priors now receive field-shaped "
+            "parameters: implement log_prior(self, params, layout), where "
+            "params[name] is the (n_y, n_x[, N]) map; see "
+            "spased.priors.SpatialPrior.")
 
 
 class SpatialPriorSet:
@@ -56,12 +68,8 @@ class SpatialPriorSet:
 
     Parameters
     ----------
-    priors : list
-        List of spatial prior objects, each implementing a ``log_prior``
-        method with signature
-        ``(theta, theta_index, spatial_param_names, spatial_n_per_pixel, n_y, n_x) -> float``.
-        A prior with ``requires_config = True`` also receives the model's
-        ``config_dict`` as a keyword argument.
+    priors : SpatialPrior or list of SpatialPrior
+        Each implements ``log_prior(params, layout)``.
 
     Examples
     --------
@@ -72,33 +80,19 @@ class SpatialPriorSet:
     """
 
     def __init__(self, priors=None):
-        self.priors = priors or []
+        if priors is None:
+            priors = []
+        elif isinstance(priors, SpatialPriorSet):
+            priors = list(priors.priors)
+        elif not isinstance(priors, (list, tuple)):
+            priors = [priors]
+        for prior in priors:
+            _check_interface(prior)
+        self.priors = list(priors)
 
-    def log_prior(self, theta, theta_index, spatial_param_names,
-                  spatial_n_per_pixel, n_y, n_x, config_dict=None):
-        """Evaluate the combined spatial log-prior.
-
-        Parameters
-        ----------
-        theta : jnp.ndarray of shape ``(ndim,)``
-        theta_index : dict of str -> slice
-        spatial_param_names : list of str
-        spatial_n_per_pixel : dict of str -> int
-        n_y, n_x : int
-        config_dict : dict, optional
-            The model's ``config_dict``, passed on to priors that set
-            ``requires_config``.
-
-        Returns
-        -------
-        lnp : float
-        """
+    def log_prior(self, params, layout):
+        """Sum of the member log-priors (arguments as :meth:`SpatialPrior.log_prior`)."""
         lnp = 0.0
         for prior in self.priors:
-            kwargs = ({"config_dict": config_dict}
-                      if getattr(prior, "requires_config", False) else {})
-            lnp = lnp + prior.log_prior(theta, theta_index,
-                                         spatial_param_names,
-                                         spatial_n_per_pixel,
-                                         n_y, n_x, **kwargs)
+            lnp = lnp + prior.log_prior(params, layout)
         return lnp

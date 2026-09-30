@@ -1,5 +1,40 @@
 .. :changelog:
 
+Unreleased (field-shaped scene parameters, 2026-09-30)
+++++++++++++++++++++++++++++++++++++++++++++++++++++++
+- New ``spased.models.parameter_layout.ParameterLayout`` (``model.layout``):
+  the scene's parameters in their field shapes (shared ``(N,)``, spatial
+  ``(n_y, n_x)`` or ``(n_y, n_x, N)``), the flat ``theta`` of the free ones,
+  and the single definition of prior bounds, prior scales, the JAX log-prior
+  and the per-pixel/shared index tables. The flat order is unchanged, so
+  saved samples, ``mass_chol`` and warmup results remain valid.
+- **Breaking:** ``JaxSceneModel`` no longer inherits ``ProspectorParams``.
+  ``theta``, ``theta_index``, ``ndim``, ``params``, ``set_parameters``,
+  ``free_params``, ``fixed_params``, ``theta_labels`` and ``get_pixel_map``
+  remain; ``config_dict`` is gone (use ``model.layout``). ``model.params`` of
+  a spatial parameter is now an ``(n_y, n_x[, N])`` map, not a flat array.
+- Priors are no longer tiled per pixel: a scalar or per-component prior
+  broadcasts over the map; a spatially varying prior may give its parameters
+  as ``(n_y, n_x[, N])`` maps. A spatial ``init`` must be a scalar, one value
+  per component, or a full map (other sizes used to be tiled silently).
+- **Breaking:** spatial priors implement ``log_prior(params, layout)``, where
+  ``params`` holds the field-shaped values; ``requires_config`` and
+  ``SpatialPrior.field`` are gone (``SpatialPrior.components`` adds the
+  component axis). ``GMRFPrior.precision(name, layout)``. Priors written for
+  the old signature raise a ``TypeError`` naming the new one.
+- **Breaking (internal):** ``jax_predict(theta, sps, obs_data_list, layout,
+  combined_filter_matrix)``, ``jax_predict_on_grid(theta, sps, n_filters,
+  layout, combined_filter_matrix)``, ``_compute_filter_fluxes(theta, sps,
+  layout, combined_filter_matrix)`` and ``_unpack_scene_params(theta,
+  layout)`` take the layout instead of the name lists, ``theta_index``,
+  ``config_dict`` and grid size.
+- New ``spased.likelihood.IndependentGaussian``, the image noise model and
+  ``ImageObservation``'s default; ``image_noise(obs)`` validates. A plain
+  ``NoiseModel`` without outliers or kernels is still accepted. The
+  reference-centred delta-chi2 likelihood is unchanged.
+- New ``spased.priors.prior_half_width``; ``gmrf_prior_scale`` accepts
+  per-pixel priors given as maps.
+
 Unreleased (spaSED rename and packaging, 2026-09-30)
 ++++++++++++++++++++++++++++++++++++++++++++++++++++
 - **Breaking:** the package is now ``spased`` (was ``prospect``) and the

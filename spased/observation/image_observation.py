@@ -1,6 +1,6 @@
 import numpy as np
 from sedpy.observate import Filter, FilterSet
-from ..likelihood.noise_model import NoiseModel
+from ..likelihood.image_noise import IndependentGaussian
 from ..models.image_geometry import resample_psf
 
 
@@ -14,11 +14,9 @@ class ImageObservation:
     ImageObservation instances (one per filter) are passed to JaxSceneModel
     for spatially-resolved fitting.
 
-    The 2D arrays for flux, uncertainty, and mask are stored as-is. When
-    the likelihood code accesses ``obs.flux[obs.mask]``, numpy's advanced
-    boolean indexing automatically flattens the result to 1D, making this
-    class compatible with the existing ``NoiseModel.lnlike`` without
-    modification.
+    The 2D arrays for flux, uncertainty, and mask are stored as-is. The
+    scene likelihood reads them through the observation's noise model,
+    :class:`~spased.likelihood.IndependentGaussian`.
 
     Parameters
     ----------
@@ -73,8 +71,11 @@ class ImageObservation:
         float32 sampling inside its precision budget. Default None
         (no floor).
 
-    noise : NoiseModel, optional
-        Noise model instance for likelihood evaluation.
+    noise : IndependentGaussian, optional
+        Noise model of the image (the default, and the only one the scene
+        likelihood supports: independent Gaussian noise with the given
+        uncertainties). A plain ``NoiseModel`` without kernels or outliers
+        is still accepted and means the same.
 
     name : str, optional
         A name for this observation.
@@ -129,7 +130,7 @@ class ImageObservation:
                 or self.psf_supersampling <= 0):
             raise ValueError(
                 "pixel scales and psf_supersampling must be finite and positive")
-        self.noise = noise if noise is not None else NoiseModel()
+        self.noise = noise if noise is not None else IndependentGaussian()
         self.name = name or f"image-{filter_name}"
         if len(spatial_offset) != 2 or not np.all(np.isfinite(spatial_offset)):
             raise ValueError("spatial_offset must be a finite (y, x) pair")

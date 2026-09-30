@@ -1,15 +1,15 @@
 import warnings
 import hashlib
 import numpy as np
-from copy import deepcopy
 from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
 from jax.scipy.signal import fftconvolve
 
-from .parameters import ProspectorParams
-from ..priors.parameter_prior import build_parameter_log_prior
+from .parameter_layout import (ParameterLayout, pixel_block_indices,
+                               free_shared_indices)
+from ..likelihood.image_noise import image_noise
 from ..priors import (SpatialPriorSet, GMRFPrior, gmrf_dct_eigenvalues,
                       gmrf_whiten_inverse, gmrf_whiten_forward)
 from .image_geometry import (overlap_matrix_1d as _physical_overlap_matrix_1d,
@@ -313,36 +313,37 @@ def _filter_project_all(log_spec_normed, combined_filter_matrix):
                       precision=jax.lax.Precision.HIGHEST)
 
 
-def _unpack_scene_params(theta, shared_param_names, spatial_param_names,
-                         theta_index, config_dict):
-    """Split theta into a full parameter dict and the per-pixel SPS inputs.
+def _unpack_scene_params(theta, layout, xp=None):
+    """Split theta into the per-pixel parameter dicts of the spectral model.
+
+    The spectral model evaluates a batch of pixels, so the spatial fields
+    are flattened here (a free reshape of the ``(n_y, n_x[, N])`` field, in
+    pixel-major order).
+
+    Parameters
+    ----------
+    theta : array of shape ``(ndim,)``
+    layout : ParameterLayout
+    xp : module, optional
+        ``numpy`` or (default) ``jax.numpy``; see ``ParameterLayout.unpack``.
 
     Returns
     -------
     params : dict
-        Every configured parameter (free from ``theta``, fixed from its
-        ``init``), as 1D arrays.
+        Every parameter (free from ``theta``, fixed from its ``init``):
+        shared ones as ``(N,)`` arrays, spatial ones as flat
+        ``(n_pix * N,)`` arrays.
     pixel_params : dict
-        Shared parameters as scalars (or their vector) and spatial
-        parameters as flat ``(n_pix * N,)`` arrays, ready for
-        ``sps.build_theta_batch``.
+        The same, with single-valued shared parameters as scalars, ready for
+        a legacy ``sps.build_theta_batch``.
     """
-    params = {}
-    for k, inds in theta_index.items():
-        params[k] = theta[inds]
-
-    # Propagate fixed (non-free) parameters
-    for k, info in config_dict.items():
-        if k not in theta_index:
-            params[k] = jnp.atleast_1d(jnp.array(info["init"],
-                                                   dtype=_float_dtype()))
-
-    pixel_params = {}
-    for name in shared_param_names:
-        val = params[name]
-        pixel_params[name] = val[0] if val.size == 1 else val
-    for name in spatial_param_names:
-        pixel_params[name] = params[name]
+    fields = layout.unpack(theta, xp=xp)
+    params, pixel_params = {}, {}
+    for name in layout.names:
+        value = fields[name].reshape(-1)
+        params[name] = value
+        pixel_params[name] = (value[0] if name in layout.shared_names
+                              and value.size == 1 else value)
     return params, pixel_params
 
 
@@ -476,9 +477,8 @@ def _spectral_model_fluxes(params, sm, projection, n_pix):
     return all_phot
 
 
-def _compute_filter_fluxes(theta, sps, shared_param_names,
-                           spatial_param_names, theta_index,
-                           config_dict, combined_filter_matrix, n_pix=None):
+def _compute_filter_fluxes(theta, sps, layout, combined_filter_matrix,
+                           n_pix=None):
     """Evaluate SEDs and project through filters for all pixels.
 
     This is the shared first half of the forward model: theta unpacking,
@@ -489,26 +489,21 @@ def _compute_filter_fluxes(theta, sps, shared_param_names,
     ----------
     theta : jnp.ndarray of shape ``(ndim,)``
     sps : SpectralModel or JaxSpeculatorBasis
-    shared_param_names : list of str
-    spatial_param_names : list of str
-    theta_index : dict of str -> slice
-    config_dict : dict
+    layout : ParameterLayout
     combined_filter_matrix : PreparedFilterProjection or jnp.ndarray
     n_pix : int, optional
-        Number of model pixels (inferred from the parameters if omitted).
+        Number of model pixels (default ``layout.n_pix``).
 
     Returns
     -------
     all_phot : jnp.ndarray of shape ``(n_pix, n_filters)``
         Photometric flux for every pixel in every filter, in maggies.
     """
-    params, pixel_params = _unpack_scene_params(
-        theta, shared_param_names, spatial_param_names,
-        theta_index, config_dict)
+    params, pixel_params = _unpack_scene_params(theta, layout)
+    if n_pix is None:
+        n_pix = layout.n_pix
 
     if isinstance(sps, SpectralModel):
-        if n_pix is None:
-            n_pix = sps.infer_n_pix(params)
         return _spectral_model_fluxes(params, sps, combined_filter_matrix, n_pix)
 
     # Pure call: build_theta_batch reads only its argument, so no traced
@@ -549,9 +544,7 @@ def _project_image(model_image, obs_data):
     return convolved
 
 
-def jax_predict(theta, sps, obs_data_list, shared_param_names,
-                spatial_param_names, theta_index,
-                config_dict, n_y, n_x,
+def jax_predict(theta, sps, obs_data_list, layout,
                 combined_filter_matrix=None):
     """Pure-JAX forward model: theta -> list of predicted images.
 
@@ -570,21 +563,19 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
         Precomputed observation metadata. Each dict contains JAX arrays for
         ``psf``, ``filter_weights``, ``output_shape``.
 
-    shared_param_names : list of str
-    spatial_param_names : list of str
-    theta_index : dict of str -> slice
-    config_dict : dict
-    n_y, n_x : int
+    layout : ParameterLayout
+        The scene's parameters (``JaxSceneModel.layout``).
+
+    combined_filter_matrix : PreparedFilterProjection or jnp.ndarray
 
     Returns
     -------
     predictions : list of jnp.ndarray
         One predicted image per observation.
     """
-    all_phot = _compute_filter_fluxes(
-        theta, sps, shared_param_names, spatial_param_names,
-        theta_index, config_dict, combined_filter_matrix, n_pix=n_y * n_x,
-    )
+    n_y, n_x = layout.grid_shape
+    all_phot = _compute_filter_fluxes(theta, sps, layout,
+                                      combined_filter_matrix)
 
     # Per-observation PSF convolution and rebinning
     predictions = []
@@ -595,9 +586,7 @@ def jax_predict(theta, sps, obs_data_list, shared_param_names,
     return predictions
 
 
-def jax_predict_on_grid(theta, sps, n_filters, shared_param_names,
-                        spatial_param_names, theta_index,
-                        config_dict, n_y, n_x,
+def jax_predict_on_grid(theta, sps, n_filters, layout,
                         combined_filter_matrix):
     """Pure-JAX forward model on the fine model grid (no PSF or rebinning).
 
@@ -610,87 +599,24 @@ def jax_predict_on_grid(theta, sps, n_filters, shared_param_names,
     sps : SpectralModel or JaxSpeculatorBasis
     n_filters : int
         Number of filters/observations.
-    shared_param_names : list of str
-    spatial_param_names : list of str
-    theta_index : dict of str -> slice
-    config_dict : dict
-    n_y, n_x : int
-        Model grid dimensions.
-    combined_filter_matrix : jnp.ndarray of shape ``(n_wave, n_filters)``
+    layout : ParameterLayout
+    combined_filter_matrix : PreparedFilterProjection or jnp.ndarray
 
     Returns
     -------
     predictions : list of jnp.ndarray
         One ``(n_y, n_x)`` image per filter, in maggies on the model grid.
     """
-    all_phot = _compute_filter_fluxes(
-        theta, sps, shared_param_names, spatial_param_names,
-        theta_index, config_dict, combined_filter_matrix, n_pix=n_y * n_x,
-    )
-
+    n_y, n_x = layout.grid_shape
+    all_phot = _compute_filter_fluxes(theta, sps, layout,
+                                      combined_filter_matrix)
     return [all_phot[:, i].reshape(n_y, n_x) for i in range(n_filters)]
 
 
-def _build_pixel_block_indices(spatial_names, spatial_npp, theta_index, n_pix):
-    """Build the (n_pix, n_block) index table for per-pixel block transforms.
-
-    Single source of truth for the per-pixel block layout, shared by
-    ``JaxSceneModel.build_log_posterior_fn`` (the ``mass_chol`` transform)
-    and the block-IMM estimators in ``fitting.jax_sampling``.
-
-    Layout: spatial params in declaration order; each multi-component param
-    contributes its components in order. For pixel ``i`` and block column ``k``
-    corresponding to ``(name, c)``, the index into flat ``theta`` is
-
-    - ``theta_index[name].start + i``               if ``n_per_pixel == 1``
-    - ``theta_index[name].start + i * npp + c``     if ``n_per_pixel > 1``
-
-    Returns
-    -------
-    indices : ndarray of shape ``(n_pix, n_block)`` and dtype int32
-    layout : list of (name, component_index) of length n_block
-    """
-    cols = []
-    layout = []
-    for name in spatial_names:
-        if name not in theta_index:
-            continue
-        npp = spatial_npp[name]
-        start = int(theta_index[name].start)
-        if npp == 1:
-            cols.append(start + np.arange(n_pix, dtype=np.int32))
-            layout.append((name, 0))
-        else:
-            for c in range(npp):
-                cols.append(start + np.arange(n_pix, dtype=np.int32) * npp + c)
-                layout.append((name, c))
-    indices = (np.stack(cols, axis=1) if cols else
-               np.empty((n_pix, 0), dtype=np.int32))
-    return indices, layout
-
-
-def _free_shared_indices(shared_names, theta_index):
-    """Flat ``theta`` indices of the free shared parameters.
-
-    Single source of truth for the shared axis of the ``shared_coupling``
-    transform, shared with its estimator in ``fitting.jax_sampling``.
-
-    Returns
-    -------
-    indices : ndarray of shape ``(n_shared,)`` and dtype int32
-        Declaration order; multi-component params contribute their components
-        in order. Fixed shared params (no ``theta_index`` entry) are omitted.
-    layout : list of (name, component_index) of length n_shared
-    """
-    indices, layout = [], []
-    for name in shared_names:
-        if name not in theta_index:
-            continue
-        inds = theta_index[name]
-        for c, i in enumerate(range(inds.start, inds.stop)):
-            indices.append(i)
-            layout.append((name, c))
-    return np.asarray(indices, dtype=np.int32), layout
+# The per-pixel block and shared-axis index tables live with the parameter
+# layout (their single source of truth); these names are kept for importers.
+_build_pixel_block_indices = pixel_block_indices
+_free_shared_indices = free_shared_indices
 
 
 def _aperture_weights(shape, scale, grid_center, position, radius,
@@ -725,13 +651,15 @@ def _sedpy_phot(wave, spectra, filters):
                                                         len(filters))
 
 
-class JaxSceneModel(ProspectorParams):
+class JaxSceneModel:
     """JAX-differentiable 2D spatially-resolved SED model.
 
-    This is the JAX equivalent of ``SceneModel``. It inherits from
-    ``ProspectorParams`` for compatibility with the existing fitting
-    infrastructure, but its ``predict`` method uses pure JAX operations
-    that support ``jax.jit`` and ``jax.grad``.
+    Parameters are stored in their field shapes by a
+    :class:`~spased.models.parameter_layout.ParameterLayout`
+    (``model.layout``): shared ones as ``(N,)`` vectors, spatial ones as
+    ``(n_y, n_x)`` maps (``(n_y, n_x, N)`` with ``N`` components per pixel).
+    Flattening happens only at the numerical boundary, the free-parameter
+    vector ``theta`` that the samplers and optimizers work on.
 
     Parameters
     ----------
@@ -739,83 +667,102 @@ class JaxSceneModel(ProspectorParams):
         Shared (global) parameter specifications.
 
     spatial_config : dict
-        Per-pixel parameter specifications.
+        Per-pixel parameter specifications. ``init`` and prior parameters
+        may be scalars, one value per component, or one value per pixel
+        (an ``(n_y, n_x[, N])`` grid).
 
     pixel_grid : PixelGrid
         Model pixel grid.
+
+    **kwargs
+        Initial values overriding the configured ``init`` (``name=value``,
+        broadcast like ``init``).
+
+    Attributes
+    ----------
+    layout : ParameterLayout
+    params : dict of str -> ndarray
+        Current parameter values, field-shaped. :meth:`set_parameters` writes
+        the free ones; :attr:`theta` packs them. Fixed parameters always
+        enter the model at their configured ``init``.
     """
 
     def __init__(self, shared_config, spatial_config, pixel_grid,
                  verbose=True, **kwargs):
         self.pixel_grid = pixel_grid
-        self._shared_param_names = list(shared_config.keys())
-        self._spatial_param_names = list(spatial_config.keys())
-        self._n_pix = pixel_grid.n_pix
-
-        self._spatial_n_per_pixel = {}
-        for name, spec in spatial_config.items():
-            self._spatial_n_per_pixel[name] = spec.get("N", 1)
-
-        # Build combined config (same as SceneModel)
-        combined_config = {}
-        for name, spec in shared_config.items():
-            combined_config[name] = deepcopy(spec)
-
-        for name, spec in spatial_config.items():
-            expanded = deepcopy(spec)
-            n_per_pixel = spec.get("N", 1)
-            n_total = self._n_pix * n_per_pixel
-            expanded["N"] = n_total
-
-            init = np.atleast_1d(spec.get("init", 0.0))
-            if init.size < n_total:
-                expanded["init"] = np.tile(init,
-                                           n_total // init.size)[:n_total]
-            else:
-                expanded["init"] = init[:n_total]
-
-            prior = spec.get("prior", None)
-            if prior is not None:
-                expanded["prior"] = self._expand_prior(prior, n_total)
-
-            if "init_disp" in spec:
-                d = np.atleast_1d(spec["init_disp"])
-                if d.size < n_total:
-                    expanded["init_disp"] = np.tile(
-                        d, n_total // max(d.size, 1))[:n_total]
-
-            combined_config[name] = expanded
-
-        param_order = self._shared_param_names + self._spatial_param_names
-        super().__init__(combined_config, verbose=verbose,
-                         param_order=param_order, **kwargs)
-
-        # The pure-JAX forward model sets fixed parameters from "init" and
-        # never calls "depends_on", so such a tie would be silently ignored.
-        dependent = [k for k, v in self.config_dict.items()
-                     if v.get("depends_on") is not None]
-        if dependent:
-            raise TypeError(
-                f"JaxSceneModel does not support 'depends_on' (parameters "
-                f"{dependent}). Tie them in the spectral model instead, e.g. "
-                f"SpectralModel([...], param_ties={{'gas_logz': 'logzsol'}}), "
-                f"and leave them out of the config.")
+        self.verbose = verbose
+        self.layout = ParameterLayout(shared_config, spatial_config,
+                                      (pixel_grid.n_y, pixel_grid.n_x))
+        self.params = self.layout.initial_params()
+        for name, value in kwargs.items():
+            self.params[name] = self.layout.as_field(name, value)
+        self.initial_theta = self.theta.copy()
 
         # Cache for precomputed observation data (populated by prepare_obs)
         self._obs_data_cache = None
         self._combined_filter_matrix = None
         self._obs_cache_key = None
 
-    @staticmethod
-    def _expand_prior(prior, n_total):
-        """Expand a scalar prior to vector length n_total."""
-        new_prior = deepcopy(prior)
-        for k in new_prior.prior_params:
-            val = np.atleast_1d(new_prior.params.get(k, 0.0))
-            if val.size < n_total:
-                new_prior.params[k] = np.tile(
-                    val, n_total // max(val.size, 1))[:n_total]
-        return new_prior
+    # ------------------------------------------------------------------
+    # Parameter state
+    # ------------------------------------------------------------------
+
+    @property
+    def ndim(self):
+        """Number of free parameters (length of ``theta``)."""
+        return self.layout.ndim
+
+    @property
+    def theta_index(self):
+        """``{name: slice}`` of the free parameters in ``theta``."""
+        return self.layout.theta_index
+
+    @property
+    def theta(self):
+        """Current free parameters as the flat vector (see ``ParameterLayout``)."""
+        return self.layout.pack(self.params)
+
+    def set_parameters(self, theta):
+        """Write the free parameters in ``theta`` into :attr:`params`.
+
+        Parameters
+        ----------
+        theta : array of shape ``(ndim,)``
+        """
+        fields = self.layout.unpack(np.asarray(theta, dtype=float), xp=np)
+        for name in self.layout.free_names:
+            self.params[name] = fields[name]
+
+    @property
+    def free_params(self):
+        return list(self.layout.free_names)
+
+    @property
+    def fixed_params(self):
+        return [n for n in self.layout.names if not self.layout.is_free(n)]
+
+    def theta_labels(self):
+        """One label per ``theta`` entry (``name[iy,ix]`` for maps)."""
+        return self.layout.labels()
+
+    @property
+    def _shared_param_names(self):
+        return list(self.layout.shared_names)
+
+    @property
+    def _spatial_param_names(self):
+        return list(self.layout.spatial_names)
+
+    @property
+    def _spatial_n_per_pixel(self):
+        return self.layout.n_per_pixel
+
+    @property
+    def _n_pix(self):
+        return self.layout.n_pix
+
+    def __repr__(self):
+        return f"JaxSceneModel\n{self.layout.describe()}"
 
     def prepare_obs(self, observations, sps):
         """Validate physical grids and cache immutable projection constants.
@@ -831,17 +778,14 @@ class JaxSceneModel(ProspectorParams):
             raise ValueError("At least one image observation is required")
         if sps is None:
             raise ValueError("A spectral source is required to prepare observations")
-        if "zred" in self._spatial_param_names:
+        layout = self.layout
+        if "zred" in layout.spatial_names:
             raise ValueError("zred must be a shared scalar parameter")
-        for name, spec in self.config_dict.items():
-            if spec.get("depends_on") is not None:
-                raise TypeError("JAX scene models do not propagate `depends_on` "
-                                f"parameter transforms: {name}")
-        zred_init = float(np.atleast_1d(
-            self.config_dict.get("zred", {}).get("init", 0.0))[0])
+        zred_init = (float(layout.spec("zred").init[0]) if "zred" in layout
+                     else 0.0)
         if not np.isfinite(zred_init) or zred_init < 0:
             raise ValueError("zred must be finite and nonnegative")
-        free_zred = "zred" in self.theta_index
+        free_zred = layout.is_free("zred")
         spectral = isinstance(sps, SpectralModel)
         rest_wave = np.asarray(sps.wave if spectral else sps.wavelengths)
         if (rest_wave.ndim != 1 or rest_wave.size < 2
@@ -977,8 +921,9 @@ class JaxSceneModel(ProspectorParams):
         """Generate 2D model image predictions using JAX.
 
         This host-side adapter validates/caches observations and updates the
-        inherited parameter state. For JIT/autodiff use ``jax_predict`` with
-        prepared constants, or ``build_log_posterior_fn`` for inference.
+        parameter state (:attr:`params`). For JIT/autodiff use
+        ``jax_predict`` with prepared constants, or ``build_log_posterior_fn``
+        for inference.
 
         Parameters
         ----------
@@ -1000,13 +945,8 @@ class JaxSceneModel(ProspectorParams):
 
         theta_jax = jnp.array(theta, dtype=_float_dtype())
 
-        predictions = jax_predict(
-            theta_jax, sps, self._obs_data_cache,
-            self._shared_param_names, self._spatial_param_names,
-            self.theta_index, self.config_dict,
-            self.pixel_grid.n_y, self.pixel_grid.n_x,
-            self._combined_filter_matrix,
-        )
+        predictions = jax_predict(theta_jax, sps, self._obs_data_cache,
+                                  self.layout, self._combined_filter_matrix)
 
         return predictions, 1.0
 
@@ -1035,12 +975,8 @@ class JaxSceneModel(ProspectorParams):
         theta_jax = jnp.array(theta, dtype=_float_dtype())
 
         predictions = jax_predict_on_grid(
-            theta_jax, sps, len(observations),
-            self._shared_param_names, self._spatial_param_names,
-            self.theta_index, self.config_dict,
-            self.pixel_grid.n_y, self.pixel_grid.n_x,
-            self._combined_filter_matrix,
-        )
+            theta_jax, sps, len(observations), self.layout,
+            self._combined_filter_matrix)
 
         return predictions, 1.0
 
@@ -1173,55 +1109,21 @@ class JaxSceneModel(ProspectorParams):
             inward by 1e-4 of the interval before conversion. Interior
             values retain their inverse; the sampling transform is unchanged.
         """
-        dependent = [name for name, info in self.config_dict.items()
-                     if info.get("depends_on") is not None]
-        if dependent:
-            raise TypeError(
-                "JAX scene models do not propagate `depends_on` parameter "
-                "transforms; unsupported parameters: " + ", ".join(dependent))
-
         self.prepare_obs(observations, sps)
+        layout = self.layout
 
-        # This path implements independent Gaussian pixel noise directly.
-        # Custom NoiseModel subclasses may encode covariance, outliers, or
-        # parameter-dependent variance and cannot be silently ignored.
-        from ..likelihood.noise_model import NoiseModel
+        # Independent Gaussian pixel noise is the only image noise model;
+        # image_noise rejects anything it cannot represent (covariance,
+        # outliers, parameter-dependent variance) rather than ignoring it.
+        # Masked pixels get zero flux (masked NaNs removed) and zero weight.
+        obs_flux_list, obs_w_list = [], []
         for obs in observations:
-            if type(obs.noise) is not NoiseModel:
-                raise TypeError(
-                    "JAX scene likelihood supports only the base NoiseModel; "
-                    f"observation {obs.name!r} uses {type(obs.noise).__name__}")
-            outlier_name = obs.noise.frac_out_name
-            outlier_config = self.config_dict.get(outlier_name, {})
-            if (obs.noise.kernels or np.any(np.asarray(obs.noise.f_outlier) != 0)
-                    or outlier_config.get("isfree", False)
-                    or np.any(np.asarray(outlier_config.get("init", 0)) != 0)):
-                raise TypeError("JAX scene likelihood does not support outlier or kernel noise")
+            noise = image_noise(obs, layout)
+            obs_flux_list.append(noise.flux_image(obs))
+            obs_w_list.append(noise.weight_image(obs))
 
-        # Precompute observed data as JAX arrays
-        obs_flux_list = []
-        obs_unc_list = []
-        obs_mask_list = []
-        for obs in observations:
-            # Masked NaNs must be replaced before residual arithmetic: 0*NaN
-            # is still NaN in IEEE floating point.
-            obs_flux_list.append(jnp.where(
-                jnp.array(obs.mask, dtype=bool),
-                jnp.array(obs.flux, dtype=_float_dtype()), 0.0))
-            obs_unc_list.append(jnp.array(obs.uncertainty, dtype=_float_dtype()))
-            obs_mask_list.append(jnp.array(obs.mask, dtype=bool))
-
-        # Precompute prior bounds as single vectors over all of theta.
-        all_lo = np.full(self.ndim, -np.inf)
-        all_hi = np.full(self.ndim, np.inf)
-        for k, inds in self.theta_index.items():
-            prior = self.config_dict[k]["prior"]
-            try:
-                lo, hi = prior.bounds()
-                all_lo[inds] = np.atleast_1d(lo)
-                all_hi[inds] = np.atleast_1d(hi)
-            except (NotImplementedError, AttributeError):
-                pass
+        # Prior bounds over all of theta (the layout is their one definition).
+        all_lo, all_hi = layout.bounds()
 
         # ---- Build per-dimension transform type as an integer code ----
         # 0 = unbounded (identity), 1 = both bounds (sigmoid),
@@ -1232,7 +1134,7 @@ class JaxSceneModel(ProspectorParams):
         if np.any(invalid_bounds):
             bad = np.flatnonzero(invalid_bounds).tolist()
             raise ValueError(f"Prior upper bound must exceed lower bound at {bad}")
-        ttype = np.zeros(self.ndim, dtype=np.int32)
+        ttype = np.zeros(layout.ndim, dtype=np.int32)
         ttype[fin_lo & fin_hi] = 1
         ttype[fin_lo & ~fin_hi] = 2
         ttype[~fin_lo & fin_hi] = 3
@@ -1302,29 +1204,22 @@ class JaxSceneModel(ProspectorParams):
                             0.0)))
             return jnp.sum(ldj)
 
-        # Capture references for the closure
+        # Capture references for the closure. The layout is immutable, so a
+        # posterior already built cannot change under it.
         obs_data_list = self._obs_data_cache
         combined_filter_matrix = self._combined_filter_matrix
-        # Snapshot Python metadata captured by the JAX closure. Reconfiguring
-        # the mutable model later must not alter a posterior already built.
-        shared_names = tuple(self._shared_param_names)
-        spatial_names = tuple(self._spatial_param_names)
-        spatial_npp = dict(self._spatial_n_per_pixel)
-        theta_index = deepcopy(self.theta_index)
-        config_dict = deepcopy(self.config_dict)
-        parameter_log_prior = build_parameter_log_prior(config_dict,
-                                                         theta_index)
-        n_pix = self._n_pix
-        n_y = self.pixel_grid.n_y
-        n_x = self.pixel_grid.n_x
-        # A SpatialPriorSet hands the config snapshot to priors that need it
-        # (e.g. a RadialAGNPrior centred on shared parameters).
+        spatial_names = layout.spatial_names
+        spatial_npp = layout.n_per_pixel
+        theta_index = layout.theta_index
+        parameter_log_prior = layout.build_log_prior()
+        n_pix = layout.n_pix
+        n_y, n_x = layout.grid_shape
         if spatial_priors is not None and not isinstance(spatial_priors,
                                                          SpatialPriorSet):
-            spatial_priors = SpatialPriorSet(
-                list(spatial_priors)
-                if isinstance(spatial_priors, (list, tuple))
-                else [spatial_priors])
+            spatial_priors = SpatialPriorSet(spatial_priors)
+
+        def spatial_log_prior(theta):
+            return spatial_priors.log_prior(layout.unpack(theta), layout)
 
         # ---- Whitening reparameterization for GMRF-coupled spatial params ----
         whiten_gmrf = whiten_gmrf or {}
@@ -1352,8 +1247,7 @@ class JaxSceneModel(ProspectorParams):
         # n_per_pixel). whiten_gmrf holds GMRFPrior's dimensionless lambda,
         # converted here with the same prior scale the GMRFPrior uses.
         whiten_items = [(name,
-                         GMRFPrior({name: lam}).precision(
-                             name, config_dict, int(spatial_npp[name])),
+                         GMRFPrior({name: lam}).precision(name, layout),
                          int(spatial_npp[name]))
                         for name, lam in whiten_gmrf.items()]
         mu_dct = gmrf_dct_eigenvalues(n_y, n_x) if whiten_items else None
@@ -1367,8 +1261,7 @@ class JaxSceneModel(ProspectorParams):
         if mass_chol is not None:
             mass_chol = jnp.asarray(mass_chol, dtype=_float_dtype())
             n_block_received = int(mass_chol.shape[1])
-            indices_full, layout_full = _build_pixel_block_indices(
-                spatial_names, spatial_npp, theta_index, n_pix)
+            indices_full, layout_full = layout.pixel_blocks()
             single_cols = [k for k, (name, _c) in enumerate(layout_full)
                            if spatial_npp[name] == 1]
             n_block_full = len(layout_full)
@@ -1412,7 +1305,7 @@ class JaxSceneModel(ProspectorParams):
             if whiten_items:
                 raise ValueError("shared_coupling cannot be combined with "
                                  "whiten_gmrf (composition not implemented)")
-            sc_indices, _ = _free_shared_indices(shared_names, theta_index)
+            sc_indices, _ = layout.shared_indices()
             given = np.asarray(shared_coupling["shared_indices"])
             if given.shape != sc_indices.shape or not np.array_equal(
                     given, sc_indices):
@@ -1501,12 +1394,6 @@ class JaxSceneModel(ProspectorParams):
                 u = u.at[idx].set(z)
             return u
 
-        # ---- Per-obs noise weights, precomputed once: w = mask / sigma^2 ----
-        obs_w_list = []
-        for unc, mask in zip(obs_unc_list, obs_mask_list):
-            safe_var = jnp.where(mask, unc**2, 1.0)
-            obs_w_list.append(jnp.where(mask, 1.0 / safe_var, 0.0))
-
         # ---- Reference-point centering (u_ref) ----
         # Everything here is a constant shift / change of origin: the
         # posterior is identical, but float32 arithmetic sees small numbers.
@@ -1527,18 +1414,12 @@ class JaxSceneModel(ProspectorParams):
         if centered:
             u_ref_j = jnp.asarray(u_ref, dtype=_float_dtype())
             theta_ref = constrain(u_ref_j)
-            preds_ref = jax_predict(
-                theta_ref, sps, obs_data_list,
-                shared_names, spatial_names,
-                theta_index, config_dict, n_y, n_x,
-                combined_filter_matrix,
-            )
+            preds_ref = jax_predict(theta_ref, sps, obs_data_list, layout,
+                                    combined_filter_matrix)
             ldj_ref = float(log_det_jacobian(u_ref_j))
             lnp_parameter_ref = float(parameter_log_prior(theta_ref))
             if spatial_priors is not None:
-                lnp_spatial_ref = float(spatial_priors.log_prior(
-                    theta_ref, theta_index, spatial_names, spatial_npp,
-                    n_y, n_x, config_dict=config_dict))
+                lnp_spatial_ref = float(spatial_log_prior(theta_ref))
             # a_ref = w * (pred_ref - flux): linear coefficient of the
             # delta-chi2 expansion. chi2_ref is the dropped constant.
             a_ref_list = []
@@ -1554,12 +1435,8 @@ class JaxSceneModel(ProspectorParams):
                              - lnp_parameter_ref)
 
             # --- Forward model (operates on physical theta) ---
-            predictions = jax_predict(
-                theta, sps, obs_data_list,
-                shared_names, spatial_names,
-                theta_index, config_dict, n_y, n_x,
-                combined_filter_matrix,
-            )
+            predictions = jax_predict(theta, sps, obs_data_list, layout,
+                                      combined_filter_matrix)
 
             # --- Chi-squared likelihood ---
             # The Gaussian normalization terms -- n_data*log(2*pi) and
@@ -1594,9 +1471,7 @@ class JaxSceneModel(ProspectorParams):
             # --- Spatial priors (operate on physical theta) ---
             lnp_spatial = 0.0
             if spatial_priors is not None:
-                lnp_spatial = spatial_priors.log_prior(
-                    theta, theta_index, spatial_names, spatial_npp,
-                    n_y, n_x, config_dict=config_dict) - lnp_spatial_ref
+                lnp_spatial = spatial_log_prior(theta) - lnp_spatial_ref
 
             return lnp_parameter + lnp_data + lnp_spatial
 
@@ -1634,9 +1509,7 @@ class JaxSceneModel(ProspectorParams):
             theta = constrain(u)
             lnp = parameter_log_prior(theta) + log_det_jacobian(u)
             if spatial_priors is not None:
-                lnp = lnp + spatial_priors.log_prior(
-                    theta, theta_index, spatial_names, spatial_npp,
-                    n_y, n_x, config_dict=config_dict)
+                lnp = lnp + spatial_log_prior(theta)
             return lnp
 
         log_posterior.log_prior_u = log_prior_u
@@ -1698,18 +1571,11 @@ class JaxSceneModel(ProspectorParams):
         return log_posterior, constrain, unconstrain
 
     def get_pixel_map(self, param_name):
-        """Extract a 2D map of a spatial parameter's current values."""
-        if param_name not in self._spatial_param_names:
+        """Current map of a spatial parameter, ``(n_y, n_x[, N])`` (a copy)."""
+        if param_name not in self.layout.spatial_names:
             raise ValueError(f"{param_name} is not a spatial parameter")
-
-        vals = self.params[param_name]
-        n_per_pixel = self._spatial_n_per_pixel[param_name]
-
-        if n_per_pixel == 1:
-            return vals.reshape(self.pixel_grid.n_y, self.pixel_grid.n_x)
-        else:
-            return vals.reshape(self.pixel_grid.n_y, self.pixel_grid.n_x,
-                                n_per_pixel)
+        return np.array(self.params[param_name], dtype=float).reshape(
+            self.layout.field_shape(param_name))
 
     # ------------------------------------------------------------------
     # SED extraction
@@ -1747,9 +1613,7 @@ class JaxSceneModel(ProspectorParams):
             on device; only the summed spectrum is copied to NumPy.
         """
         theta_jax = jnp.asarray(theta, dtype=_float_dtype())
-        params, pixel_params = _unpack_scene_params(
-            theta_jax, self._shared_param_names, self._spatial_param_names,
-            self.theta_index, self.config_dict)
+        params, pixel_params = _unpack_scene_params(theta_jax, self.layout)
         if isinstance(sps, SpectralModel):
             return self._weighted_spectral_model_spectrum(
                 params, sps, flat_indices, weights, chunk_size)
@@ -2120,8 +1984,7 @@ class JaxSceneModel(ProspectorParams):
         theta = np.asarray(theta, dtype=float)
         self.set_parameters(theta)
         params, _ = _unpack_scene_params(
-            jnp.asarray(theta, dtype=_float_dtype()), self._shared_param_names,
-            self._spatial_param_names, self.theta_index, self.config_dict)
+            jnp.asarray(theta, dtype=_float_dtype()), self.layout)
         zred = float(_scene_zred(params))
         rows = ([*band_weights, intrinsic_flat] if apply_psf
                 else [intrinsic_flat])
@@ -2447,9 +2310,7 @@ class JaxSceneModel(ProspectorParams):
 
         theta = np.asarray(theta, dtype=float)
         self.set_parameters(theta)
-        params, _ = _unpack_scene_params(
-            theta, self._shared_param_names, self._spatial_param_names,
-            self.theta_index, self.config_dict)
+        params, _ = _unpack_scene_params(theta, self.layout, xp=np)
         params = {k: np.atleast_1d(np.asarray(v, dtype=float))
                   for k, v in params.items()}
         zred = float(_scene_zred(params))

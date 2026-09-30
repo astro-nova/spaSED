@@ -23,9 +23,9 @@ Observations
       ``uncertainty`` are multiplied by :math:`10^{-0.4\,\mathrm{zp}}`.
    :param float error_floor: Fractional floor added in quadrature,
       :math:`\sigma^2 + (f\,|d|)^2`, after the zeropoint conversion.
-   :param noise: A :py:class:`~spased.likelihood.noise_model.NoiseModel`;
-      the scene likelihood accepts only the base class without outliers or
-      kernels.
+   :param noise: The image noise model; default and only supported:
+      :py:class:`~spased.likelihood.IndependentGaussian`. A plain
+      ``NoiseModel`` without outliers or kernels is accepted as the same.
    :param str name: A label (default ``"image-<filter>"``).
    :param spatial_offset: ``(dy, dx)`` of the image centre from the model
       grid centre, in arcsec.

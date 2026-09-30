@@ -112,10 +112,6 @@ class RadialAGNPrior(SpatialPrior):
     and fixing the centre is usually both simpler and more precise.
     """
 
-    # SpatialPriorSet passes the model's config_dict to priors that set this:
-    # needed for fixed centre parameters and for the prior bounds.
-    requires_config = True
-
     def __init__(self, r_scale=2.0, param_names=None, center=None,
                  off_values=None):
         if not np.isfinite(r_scale) or r_scale <= 0:
@@ -133,9 +129,12 @@ class RadialAGNPrior(SpatialPrior):
         self.center = center
         self.off_values = dict(off_values or {})
 
-    def _resolve_center(self, theta, theta_index, spatial_param_names,
-                        config_dict, n_y, n_x):
-        """Return ``((cy, cx), free)``; ``free`` if any coordinate is sampled."""
+    def _resolve_center(self, params, layout):
+        """Return ``((cy, cx), free)``; ``free`` if any coordinate is sampled.
+
+        ``params`` holds the field-shaped parameters (JAX or NumPy).
+        """
+        n_y, n_x = layout.grid_shape
         if self.center is None:
             return ((n_y - 1) / 2.0, (n_x - 1) / 2.0), False
         coords, free = [], False
@@ -143,60 +142,38 @@ class RadialAGNPrior(SpatialPrior):
             if not isinstance(c, str):
                 coords.append(c)
                 continue
-            if c in spatial_param_names:
+            if c in layout.spatial_names:
                 raise ValueError(f"RadialAGNPrior: center parameter {c!r} "
                                  "must be shared, not spatial")
-            if c in theta_index:
-                inds = theta_index[c]
-                if inds.stop - inds.start != 1:
-                    raise ValueError(f"RadialAGNPrior: center parameter "
-                                     f"{c!r} must be a scalar")
-                coords.append(theta[inds][0])
-                free = True
-            elif config_dict is not None and c in config_dict:
-                coords.append(float(np.atleast_1d(config_dict[c]["init"])[0]))
-            else:
+            if c not in layout:
                 raise ValueError(
                     f"RadialAGNPrior: center parameter {c!r} is not in the "
                     "model. Add it to the shared config (see "
                     "agn_center_config) or pass a numeric center.")
+            if layout.spec(c).size != 1:
+                raise ValueError(f"RadialAGNPrior: center parameter "
+                                 f"{c!r} must be a scalar")
+            coords.append(params[c].reshape(()))
+            free = free or layout.is_free(c)
         return tuple(coords), free
 
-    @staticmethod
-    def _prior_bounds(name, config_dict, shape):
-        """Lower/upper bounds of ``name``'s prior, broadcast to ``shape``."""
-        prior = config_dict[name].get("prior")
-        try:
-            lo, hi = prior.bounds()
-        except (AttributeError, NotImplementedError):
-            lo, hi = -np.inf, np.inf
-        n = int(np.prod(shape))
-        lo = np.broadcast_to(np.asarray(lo, dtype=float), (n,)).reshape(shape)
-        hi = np.broadcast_to(np.asarray(hi, dtype=float), (n,)).reshape(shape)
-        return lo, hi
-
-    def log_prior(self, theta, theta_index, spatial_param_names,
-                  spatial_n_per_pixel, n_y, n_x, config_dict=None):
+    def log_prior(self, params, layout):
         """Evaluate the radial AGN log-prior.
 
         Parameters
         ----------
-        theta : jnp.ndarray of shape ``(ndim,)``
-        theta_index : dict of str -> slice
-        spatial_param_names : list of str
-        spatial_n_per_pixel : dict of str -> int
-        n_y, n_x : int
-        config_dict : dict, optional
-            The model's ``config_dict``. Needed for fixed named centre
-            parameters, for default ``off_values`` and for a free centre;
-            supplied automatically inside ``SpatialPriorSet``.
+        params : dict of str -> array
+            Field-shaped parameters (see :meth:`SpatialPrior.log_prior`).
+        layout : ParameterLayout
+            For the grid, the prior bounds (default ``off_values`` and the
+            free-centre normalisation) and which parameters are free.
 
         Returns
         -------
         lnp : float
         """
-        (cy, cx), center_free = self._resolve_center(
-            theta, theta_index, spatial_param_names, config_dict, n_y, n_x)
+        (cy, cx), center_free = self._resolve_center(params, layout)
+        n_y, n_x = layout.grid_shape
         dtype = _float_dtype()
         yy, xx = jnp.meshgrid(jnp.arange(n_y, dtype=dtype),
                               jnp.arange(n_x, dtype=dtype), indexing="ij")
@@ -205,23 +182,15 @@ class RadialAGNPrior(SpatialPrior):
 
         lnp = 0.0
         for name in self.param_names:
-            if name not in spatial_param_names:
-                continue
-            if name not in theta_index:
+            if name not in layout.spatial_names or not layout.is_free(name):
                 continue
 
-            n_per_pixel = spatial_n_per_pixel.get(name, 1)
-            shape = (n_y, n_x, n_per_pixel)
-            field = theta[theta_index[name]].reshape(shape)
+            spec = layout.spec(name)
+            shape = (n_y, n_x, spec.n)
+            field = self.components(params[name])
 
-            needs_bounds = center_free or name not in self.off_values
-            if needs_bounds and config_dict is None:
-                raise ValueError(
-                    f"RadialAGNPrior: {name!r} needs the model config_dict "
-                    "(evaluate through SpatialPriorSet) or an explicit "
-                    "off_values entry")
-            if needs_bounds:
-                lo, hi = self._prior_bounds(name, config_dict, shape)
+            if center_free or name not in self.off_values:
+                lo, hi = (b.reshape(shape) for b in layout.field_bounds(name))
             if name in self.off_values:
                 off = np.broadcast_to(
                     np.asarray(self.off_values[name], dtype=float), shape)
@@ -235,12 +204,11 @@ class RadialAGNPrior(SpatialPrior):
             lnp = lnp - 0.5 * jnp.sum(weight * delta**2)
 
             if center_free:
-                prior = config_dict[name].get("prior")
-                if type(prior) not in (_priors.Uniform, _priors.TopHat):
+                if type(spec.prior) not in (_priors.Uniform, _priors.TopHat):
                     raise NotImplementedError(
                         f"RadialAGNPrior with a free center needs a "
                         f"Uniform/TopHat prior on {name!r} (got "
-                        f"{type(prior).__name__}) to normalise the prior")
+                        f"{type(spec.prior).__name__}) to normalise the prior")
                 if np.any(off < lo) or np.any(off > hi):
                     raise ValueError(
                         f"RadialAGNPrior: off value of {name!r} must lie "

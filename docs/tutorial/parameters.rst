@@ -87,8 +87,11 @@ parameters:
    model = JaxSceneModel(shared, spatial, grid)
 
 Any parameter of the spectral model left out of both dictionaries takes its
-default. The scene model expands every spatial entry to ``n_pix * N`` values,
-tiling the ``init`` and the prior. It refuses configurations with
+default. A spatial ``init`` can be a scalar, one value per component (for
+``N > 1``), or a map of shape ``(n_y, n_x)`` (``(n_y, n_x, N)``). Priors are
+not copied per pixel: a scalar prior applies to the whole map. To let the
+prior vary across the grid, give its parameters as maps, e.g.
+``T(mini=floor_map, maxi=12)``. The scene model refuses configurations with
 ``depends_on``, because its compiled forward model would silently ignore them;
 use ``param_ties`` in the spectral model instead (see
 :doc:`spectral_models`).
@@ -96,20 +99,24 @@ use ``param_ties`` in the spectral model instead (see
 The parameter vector
 --------------------
 
-The free parameters are collected into one vector ``theta``, with the shared
-parameters first and then the spatial ones, each spatial parameter stored
-pixel by pixel in row-major order (and, for parameters with several values per
-pixel, all values of one pixel together). The scene model inherits Prospector's
-parameter handling, so the usual attributes are available:
+The model stores every parameter in its natural shape: a shared parameter as
+a vector of length ``N``, a spatial one as an ``(n_y, n_x)`` map, or
+``(n_y, n_x, N)`` with several values per pixel. The samplers need a single
+vector, so the free parameters are also collected into ``theta``, with the
+shared parameters first and then the spatial ones, each spatial parameter
+stored pixel by pixel in row-major order (and, for parameters with several
+values per pixel, all values of one pixel together):
 
 .. code-block:: python
 
    model.ndim                    # number of free parameters
    model.theta                   # current free-parameter vector
    model.theta_index             # {name: slice into theta}
-   model.params                  # all parameters (free and fixed) as arrays
+   model.params                  # all parameters (free and fixed), as maps/vectors
+   model.params["dust2"]         # (n_y, n_x) map of the current values
    model.set_parameters(theta)   # update from a new vector
-   model.get_pixel_map("dust2")  # (n_y, n_x) map of the current values
+   model.get_pixel_map("dust2")  # a copy of that map
+   model.layout                  # the ParameterLayout: shapes, priors, packing
 
 A spatial parameter's slice reshapes directly into a map:
 

@@ -157,9 +157,11 @@ Common errors
    example ``AGNTorus("fagn")`` without an intrinsic stellar emulator. Add a
    provider, use another normalisation, or tie the quantity
    (:doc:`spectral_models`).
-``JAX scene likelihood supports only the base NoiseModel``
-   The scene likelihood is an independent Gaussian per pixel; outlier and
-   covariance noise models are not supported. Mask outliers instead, and
-   inflate the uncertainties for correlated noise.
+``The scene likelihood supports only independent Gaussian image noise``
+   The scene likelihood is an independent Gaussian per pixel
+   (:py:class:`~spased.likelihood.IndependentGaussian`, the default noise of
+   an ``ImageObservation``); outlier and covariance noise models are not
+   supported. Mask outliers instead, and inflate the uncertainties for
+   correlated noise.
 ``zred must be a shared scalar parameter``
    Redshift cannot vary per pixel.

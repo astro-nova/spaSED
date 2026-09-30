@@ -58,8 +58,9 @@ Inherited from Prospector
 
 .. py:class:: ProspectorParams(configuration, verbose=True, param_order=None, **kwargs)
 
-   Prospector's parameter handling, the base class of
-   :py:class:`~spased.models.jax_scene_model.JaxSceneModel`. It keeps the
+   Prospector's parameter handling, used by the 1D models (the scene model
+   has its own
+   :py:class:`~spased.models.parameter_layout.ParameterLayout`). It keeps the
    configuration (``config_dict``), the free-parameter vector (``theta``) and
    its index (``theta_index``, ``ndim``), the dictionary of all parameter
    values (``params``), and methods such as ``set_parameters(theta)``,
@@ -69,6 +70,29 @@ Inherited from Prospector
 
 .. py:class:: NoiseModel(frac_out_name="f_outlier", nsigma_out_name="nsigma_outlier")
 
-   Prospector's noise model. The scene likelihood accepts only this base
-   class, with no outlier fraction and no covariance kernels, and computes
-   an independent Gaussian likelihood per pixel directly.
+   Prospector's noise model, for the 1D models. The scene likelihood uses
+   :py:class:`~spased.likelihood.IndependentGaussian`; a plain
+   ``NoiseModel`` with no outlier fraction and no covariance kernels (the old
+   image default) is accepted as equivalent.
+
+.. py:module:: spased.likelihood.image_noise
+
+.. py:class:: IndependentGaussian()
+
+   Independent Gaussian noise with fixed uncertainties on the unmasked image
+   pixels: the scene likelihood's noise model and the default of
+   ``ImageObservation``. It prepares the per-image constants; the
+   log-posterior forms the (reference-centred) chi-square.
+
+   .. py:method:: flux_image(obs, dtype=None)
+
+      The observed flux with masked pixels set to zero.
+
+   .. py:method:: weight_image(obs, dtype=None)
+
+      The weights :math:`1/\sigma^2` on good pixels, zero on masked ones.
+
+.. py:function:: image_noise(obs, layout=None)
+
+   The :py:class:`IndependentGaussian` of an image observation; raises
+   ``TypeError`` for a noise model the scene likelihood cannot represent.

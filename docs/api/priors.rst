@@ -41,50 +41,48 @@ mathematics.
 .. py:class:: SpatialPrior
 
    Base class (``spased.priors.base``). A spatial prior implements one
-   method, evaluated in JAX on the physical parameter vector:
+   method, evaluated in JAX on the physical parameters in their field shapes:
 
-   .. py:method:: log_prior(theta, theta_index, spatial_param_names, spatial_n_per_pixel, n_y, n_x, config_dict=None)
+   .. py:method:: log_prior(params, layout)
 
-      :param theta: the full parameter vector, shared parameters first,
-         then the spatial ones pixel by pixel.
-      :param dict theta_index: parameter name -> slice of ``theta``.
-      :param list spatial_param_names: names of the spatial parameters.
-      :param dict spatial_n_per_pixel: values per pixel of each spatial
-         parameter (6 for ``logsfr_ratios``).
-      :param int n_y, n_x: grid shape.
-      :param dict config_dict: the model's ``config_dict``, passed only if the
-         class sets ``requires_config = True`` (for priors and fixed values).
+      :param dict params: every scene parameter, field-shaped: shared
+         ``(N,)``, spatial ``(n_y, n_x)``, or ``(n_y, n_x, N)`` with ``N``
+         values per pixel (6 for ``logsfr_ratios``). Free parameters are
+         traced values, fixed ones constants.
+      :param layout: the model's
+         :py:class:`~spased.models.parameter_layout.ParameterLayout`: grid
+         shape, ``is_free(name)``, ``spec(name).prior``,
+         ``field_bounds(name)``.
       :returns: a scalar log-density. It must be JAX-traceable: ``jax.numpy``
-         only, and no Python control flow on values derived from ``theta``.
+         only, and no Python control flow on parameter values.
 
-   .. py:attribute:: requires_config
+   .. py:staticmethod:: components(field)
 
-      ``False`` by default.
-
-   .. py:staticmethod:: field(theta, theta_index, name, n_per_pixel, n_y, n_x)
-
-      The map of spatial parameter ``name``, shape ``(n_y, n_x, n_per_pixel)``.
+      A spatial field as ``(n_y, n_x, N)``, adding the component axis of a
+      single-component map.
 
    To add a spatial prior, subclass it in a new module
    ``spased/priors/<name>_prior.py`` and export it from
    ``spased/priors/__init__.py``. Anything with a ``log_prior`` of this
    signature also works in a :py:class:`SpatialPriorSet`, subclass or not; the
    samplers only use the class to recognise :py:class:`GMRFPrior` (for the
-   whitening and mass-matrix estimators) and :py:class:`RadialAGNPrior`.
+   whitening and mass-matrix estimators) and :py:class:`RadialAGNPrior`. A
+   prior written for the old flat interface (``log_prior(theta, theta_index,
+   ...)``) is rejected with a ``TypeError``.
 
 .. py:class:: SpatialPriorSet(priors=None)
 
-   A sum of spatial priors (``spased.priors.base``). A plain list passed to
-   the fitting functions is wrapped in one automatically.
+   A sum of spatial priors (``spased.priors.base``). A plain list (or a
+   single prior) passed to the fitting functions is wrapped in one
+   automatically.
 
    .. py:attribute:: priors
 
       The list of priors.
 
-   .. py:method:: log_prior(theta, theta_index, spatial_param_names, spatial_n_per_pixel, n_y, n_x, config_dict=None)
+   .. py:method:: log_prior(params, layout)
 
-      The sum of the priors' log-densities. ``config_dict`` is forwarded to
-      priors with ``requires_config``.
+      The sum of the priors' log-densities.
 
 ``spased.priors.gmrf_prior``
 ------------------------------
@@ -96,17 +94,17 @@ mathematics.
    for each listed parameter (component by component for multi-valued
    parameters), where :math:`s` is the parameter's prior scale
    (:py:func:`gmrf_prior_scale`). :math:`\lambda` is dimensionless and means
-   the same smoothness relative to the prior for every parameter. Sets
-   ``requires_config``; every pixel must share the same prior.
+   the same smoothness relative to the prior for every parameter. Every
+   pixel must share the same prior; only free parameters are smoothed.
 
    :param dict smoothing: ``{name: lambda}``; :math:`\lambda = (s/\sigma)^2`
       for a neighbour step :math:`\sigma` in the parameter's units
       (:py:func:`lambda_from_pixel_sigma`). Unlisted parameters are not
       smoothed.
 
-   .. py:method:: precision(name, config_dict, n_per_pixel=1)
+   .. py:method:: precision(name, layout)
 
-      :math:`\lambda/s^2` per component, shape ``(n_per_pixel,)``: the
+      :math:`\lambda/s^2` per component, shape ``(N,)``: the
       precision on neighbour differences in the parameter's own units, as
       used by the whitening and the mass-matrix estimators.
 
@@ -116,8 +114,8 @@ mathematics.
    half-width of the prior's central 68% interval: :math:`\sigma` for a
    ``Normal``, :math:`0.34\,(\mathrm{maxi} - \mathrm{mini})` for a
    ``TopHat``, finite for a ``StudentT``. Returns shape ``(n_per_pixel,)``;
-   accepts the configured prior or the per-pixel prior of the scene model,
-   and raises if the prior differs between pixels.
+   accepts a scalar, per-component or per-pixel prior, and raises if the
+   prior differs between pixels.
 
 .. py:function:: lambda_from_pixel_sigma(sigma, prior=None)
 
@@ -181,11 +179,23 @@ mathematics.
 .. py:function:: build_log_prior(prior)
 
    A JAX function returning the element-wise normalised log-density of a
-   prior distribution. Supported: ``Uniform``, ``TopHat``, ``Normal``,
+   prior distribution; its parameters broadcast against the value (a scalar
+   prior over a whole map). Supported: ``Uniform``, ``TopHat``, ``Normal``,
    ``StudentT``, ``ClippedNormal``, ``LogUniform``, ``LogNormal``, ``Beta``;
    anything else raises ``TypeError``.
 
 .. py:function:: build_parameter_log_prior(config_dict, theta_index)
 
    A JAX function ``theta -> log p(theta)`` summing the priors of all free
-   parameters. Raises ``ValueError`` for a free parameter without a prior.
+   parameters of a flat configuration. Raises ``ValueError`` for a free
+   parameter without a prior. The scene model uses
+   ``ParameterLayout.build_log_prior`` instead.
+
+``spased.priors.scales``
+--------------------------
+
+.. py:function:: prior_half_width(prior)
+
+   The half-width of the prior's central 68% interval, element-wise over its
+   (broadcast) parameters: the scale of the GMRF smoothing strength and of
+   the MAP optimiser's coordinates.

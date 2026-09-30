@@ -15,14 +15,17 @@ Parameterisation of the scene
 -----------------------------
 
 The model is configured with two dictionaries in Prospector's format, one for
-shared and one for spatial parameters. The constructor expands every spatial
-entry to :math:`n_{\rm pix} N` values, where :math:`N` is the number of values
-per pixel (1 for most parameters, 6 for ``logsfr_ratios``): the ``init`` is
-tiled, and each numeric field of the prior (bounds, means, widths) is tiled so
-that the prior acts element by element. The combined configuration is handed
-to Prospector's :py:class:`~spased.models.parameters.ProspectorParams`, which
-maintains the free-parameter vector and its index. The parameter order is all
-shared parameters first, then the spatial ones, so that
+shared and one for spatial parameters. A
+:py:class:`~spased.models.parameter_layout.ParameterLayout` stores each
+parameter in its field shape: a shared one as a vector of length :math:`N`, a
+spatial one as an ``(n_y, n_x)`` map, or ``(n_y, n_x, N)`` with :math:`N`
+values per pixel (1 for most parameters, 6 for ``logsfr_ratios``). Priors are
+not replicated per pixel: a scalar (or per-component) prior broadcasts over
+the map, and a spatially varying prior gives its parameters as maps. The
+spatial priors and the model state (``model.params``) use these field shapes;
+the samplers need one vector, so the layout also defines the free-parameter
+vector and its index. The parameter order is all shared parameters first,
+then the spatial ones, so that
 
 .. math::
 
@@ -31,8 +34,12 @@ shared parameters first, then the spatial ones, so that
 where each spatial parameter's block is stored pixel by pixel in row-major
 order, with the :math:`N` values of one pixel together. The block of a spatial
 parameter therefore reshapes to ``(n_y, n_x)`` or ``(n_y, n_x, N)`` without
-any permutation. Fixed parameters are not in :math:`\theta`; their values are
-taken from the configuration inside the compiled function.
+any permutation. This order is the same as that of the earlier
+``ProspectorParams``-based implementation, so stored samples and
+preconditioners remain valid. Fixed parameters are not in :math:`\theta`;
+their values are taken from the configuration inside the compiled function.
+Prior bounds, prior widths and the log-prior are all derived from the
+layout.
 
 Two configuration features of Prospector are refused. ``depends_on``
 transforms are arbitrary Python functions that the compiled forward model

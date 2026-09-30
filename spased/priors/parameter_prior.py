@@ -36,6 +36,8 @@ def build_log_prior(prior):
 
     Parameters are copied into JAX arrays when this function is built, so later
     mutation of a Prospector prior does not alter an already-compiled posterior.
+    They broadcast against the evaluated value: a scalar prior applies to a
+    whole parameter map, a per-component or per-pixel one to its axis.
     """
     # Check exact types: custom subclasses may have different density semantics.
     if type(prior) not in _SUPPORTED:
@@ -142,7 +144,12 @@ def build_log_prior(prior):
 
 
 def build_parameter_log_prior(config_dict, theta_index):
-    """Build ``theta -> scalar log p(theta)`` from a model configuration."""
+    """Build ``theta -> scalar log p(theta)`` from a flat model configuration.
+
+    ``theta[theta_index[name]]`` is evaluated with ``config_dict[name]
+    ["prior"]``. Scene models use ``ParameterLayout.build_log_prior``, which
+    evaluates each prior on the field-shaped value instead.
+    """
     terms = []
     for name, inds in theta_index.items():
         prior = config_dict[name].get("prior")
