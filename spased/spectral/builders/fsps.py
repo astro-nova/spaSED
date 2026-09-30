@@ -215,8 +215,8 @@ def build_fsps_ssp_grid(name=None, sps_kwargs=None, overwrite=False, verbose=Tru
     one line per node.  Size:
     ~n_Z x n_age x n_wave x 8 B, e.g. 12 x 107 x 5994 -> ~60 MB compressed less.
     """
-    spec = spec_ssp_grid(sps_kwargs)
-    path = data.table_path("fsps_ssp", name or _auto_name("fsps_ssp", spec))
+    build = spec_ssp_grid(sps_kwargs)
+    path = data.table_path("fsps_ssp", name or _auto_name("fsps_ssp", build))
     _check_new(path, overwrite)
     sp, kw = make_sps(sps_kwargs)
     logz = node_logzsol(sp)
@@ -246,7 +246,7 @@ def build_fsps_ssp_grid(name=None, sps_kwargs=None, overwrite=False, verbose=Tru
                   lnu=lnu, mass_surviving=np.array(mass), lbol=np.array(lbol),
                   log_qh=np.log10(_q_ionizing(wave, lnu) + 1e-300))
     data.save_table(path, arrays, _meta(sp, kw, "fsps_ssp_grid", "build_fsps_ssp_grid",
-                                        build=spec,
+                                        build=build,
                                         log_qh="integral of L_nu/(h nu) blueward of 912 AA"))
     return path
 
@@ -311,8 +311,8 @@ def build_fsps_bin_basis(agebins, zred, t_esc_yr=1e7, name=None, sps_kwargs=None
     Runtime: n_Z x n_bins x 2 FSPS CSP evaluations (a few minutes).
     """
     agebins = np.asarray(agebins, dtype=float)
-    spec = spec_bin_basis(agebins, zred, t_esc_yr, sps_kwargs)
-    name = name or _auto_name(f"bins{len(agebins)}_z{zred:.4f}", spec)
+    build = spec_bin_basis(agebins, zred, t_esc_yr, sps_kwargs)
+    name = name or _auto_name(f"bins{len(agebins)}_z{zred:.4f}", build)
     path = data.table_path("fsps_bins", name)
     _check_new(path, overwrite)
     sp, kw = make_sps(sps_kwargs)
@@ -347,7 +347,7 @@ def build_fsps_bin_basis(agebins, zred, t_esc_yr=1e7, name=None, sps_kwargs=None
                   t_esc_yr=np.float64(t_esc_yr), lnu_young=young, lnu_old=old,
                   mass_surviving=mass, lbol=lbol)
     data.save_table(path, arrays, _meta(sp, kw, "fsps_bin_basis", "build_fsps_bin_basis",
-                                        build=spec, zred=zred, t_esc_yr=t_esc_yr,
+                                        build=build, zred=zred, t_esc_yr=t_esc_yr,
                                         agebins=agebins, epsilon=1e-4))
     return path
 
