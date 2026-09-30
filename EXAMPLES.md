@@ -13,7 +13,6 @@ from spased.observation import ImageObservation
 from spased.spectral import (SpectralModel, SSPStars, DelayedTauSFH, SpeculatorContinuum, presets,
                              NebularLines, NebularContinuum, DustAttenuation, DustEmission,
                              AGNTorus, AGNDisk, AGNLines, AGNBroadLines, age_of_universe_yr)
-from spased.spectral.builders.fsps import resolve_nebular
 from spased.fitting import (run_jax_optimize, run_jax_nuts,
                             profile_forward_model, diagnose_posterior)
 from spased.fitting.jax_sampling import estimate_gn_block_diag_imm_fast
@@ -73,12 +72,11 @@ This is the basic set-up: HST-like imaging from the rest-frame UV to the near-IR
 
 ### The FSPS tables
 
-`SSPStars` reads a table of FSPS spectra, and the nebular modules read the matching FSPS nebular tables. They are built once, on a machine with python-fsps and `$SPS_HOME`, into `$SPASED_DATA` (default `~/.spased`):
+`SSPStars` reads a table of FSPS spectra (the nebular modules read tables shipped with the package, for the default Chabrier IMF). It is built once, on a machine with python-fsps and `$SPS_HOME`, into `$SPASED_DATA` (default `~/.spased`):
 
 ```bash
 export SPASED_DATA=/path/to/tables
 python scripts/build_spased_data.py ssp         # every FSPS SSP: serves any SFH, redshift and prior
-python scripts/build_spased_data.py nebular     # FSPS nebular lines and continuum for the same IMF
 python scripts/build_spased_data.py list
 ```
 
@@ -89,11 +87,10 @@ The fit only reads the tables, so the GPU machine needs neither FSPS nor `$SPS_H
 `SSPStars` provides the dust-free stars, `NebularLines` and `NebularContinuum` add the nebular emission (the FSPS tables are purely stellar), and `DustAttenuation` applies birth-cloud dust to the young stars and their nebular emission and diffuse dust to everything. Without mid-IR data there is no need for dust emission; the bands never see it.
 
 ```python
-neb = resolve_nebular()                  # the FSPS nebular tables for this IMF
 sm = SpectralModel(
     [SSPStars(basis="ssp", sfh=DelayedTauSFH(), max_resolution=500),
-     NebularLines(table=neb["lines"]),
-     NebularContinuum(table=neb["cont"]),
+     NebularLines(),                     # shipped FSPS nebular tables (Chabrier IMF)
+     NebularContinuum(),
      DustAttenuation("kc13")],
     param_ties={"gas_logz": "logzsol"})
 print(sm.describe())
@@ -314,7 +311,7 @@ stars = SSPStars(basis="ssp", sfh=DoublePowerLawSFH(), max_resolution=500)
 
 ### IMF and metallicity distribution
 
-The tables are built for the Prospector-α set-up, a Chabrier IMF. For another IMF, build the SSP and nebular tables for it and ask for them by the same FSPS parameters:
+The tables are built for the Prospector-α set-up, a Chabrier IMF, and so are the nebular tables shipped with the package. For another IMF, build the SSP and nebular tables for it and ask for them by the same FSPS parameters:
 
 ```bash
 python scripts/build_spased_data.py ssp --imf-type 2        # Kroupa
@@ -322,9 +319,12 @@ python scripts/build_spased_data.py nebular --imf-type 2
 ```
 
 ```python
+from spased.spectral.builders.fsps import resolve_nebular
+
 kw = {"imf_type": 2}
-neb = resolve_nebular(kw)
+neb = resolve_nebular(kw)                # the FSPS nebular tables for this IMF
 stars = SSPStars(basis="ssp", sfh=DelayedTauSFH(), sps_kwargs=kw, max_resolution=500)
+nebular = [NebularLines(table=neb["lines"]), NebularContinuum(table=neb["cont"])]
 ```
 
 `SSPStars(..., zinterp="mdf")` replaces the single metallicity of each pixel by a Gaussian distribution of metallicities of width `logzsol_sigma` (dex, default 0.2). It is a different physical model, not a smoothing trick; `logzsol_sigma` is best fixed or shared.

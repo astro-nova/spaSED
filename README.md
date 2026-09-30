@@ -71,7 +71,6 @@ The FSPS tables are built once, on a machine with python-fsps and `$SPS_HOME` (t
 
 ```bash
 python scripts/build_spased_data.py ssp        # every FSPS SSP, for any SFH and redshift
-python scripts/build_spased_data.py nebular    # FSPS nebular lines and continuum, same IMF
 ```
 
 ```python
@@ -82,7 +81,6 @@ from spased.priors import GMRFPrior, lambda_from_pixel_sigma
 from spased.observation import ImageObservation
 from spased.spectral import (SpectralModel, SSPStars, DelayedTauSFH, NebularLines,
                              NebularContinuum, DustAttenuation, age_of_universe_yr)
-from spased.spectral.builders.fsps import resolve_nebular
 from spased.fitting import run_jax_optimize, run_jax_nuts
 from spased.fitting.jax_sampling import estimate_gn_block_diag_imm_fast
 
@@ -103,11 +101,10 @@ obs_list = [
 ]
 
 # 3. The per-pixel spectral model: FSPS stars with a delayed-tau SFH (SFR ~ t exp(-t/tau)),
-#    FSPS nebular lines and continuum for the same IMF, and dust
-neb = resolve_nebular()
+#    FSPS nebular lines and continuum (the tables shipped with the package), and dust
 sm = SpectralModel(
     [SSPStars(basis="ssp", sfh=DelayedTauSFH(), max_resolution=500),
-     NebularLines(table=neb["lines"]), NebularContinuum(table=neb["cont"]),
+     NebularLines(), NebularContinuum(),
      DustAttenuation("kc13")],
     param_ties={"gas_logz": "logzsol"})
 
@@ -229,7 +226,7 @@ Parametric SFHs are integrated on a fine lookback-time grid (trapezoids, `n_t = 
 
 **What it passes to other components.** `sfr_young` (the mean SFR over 0–10 and 10–20 Myr, which drives the nebular emission), `mass_formed`, `mass_surviving` (the stellar mass still present, after mass loss), `logzsol`, `L_bol_star` (FSPS's stellar bolometric luminosity, which normalises `AGNTorus("fagn")`), `ln_L5500` (which normalises `AGNDisk("galaxy_5500")`) and, with `basis="ssp"`, `Q_H` (log10 of the H-ionising photon rate). All of them appear in `sm.evaluate(...).quantities` as `"stellar.<name>"`.
 
-**Nebular emission.** The tables are purely stellar (no nebular emission, dust or dust emission), so add both `NebularLines` and `NebularContinuum`, with the FSPS nebular tables built for the same FSPS set-up: `neb = resolve_nebular()` (from `spased.spectral.builders.fsps`, found in `$SPASED_DATA` or built on first use), then `NebularLines(table=neb["lines"])` and `NebularContinuum(table=neb["cont"])`. They follow `sfr_young`. For a continuity SFH, whose first bin (0–30 Myr) has a constant SFR, this is exactly FSPS's nebular emission; for other SFHs it assumes a constant SFR within each of the two young windows.
+**Nebular emission.** The tables are purely stellar (no nebular emission, dust or dust emission), so add both `NebularLines()` and `NebularContinuum()`. Without a `table` they read the tables shipped with the package: FSPS's Cloudy grids (Byler et al. 2017) weighted by the ionising photon rates of MIST SSPs with a Chabrier IMF, i.e. the default set-up. For another IMF, see **Tables** below. They follow `sfr_young`. For a continuity SFH, whose first bin (0–30 Myr) has a constant SFR, this is exactly FSPS's nebular emission; for other SFHs it assumes a constant SFR within each of the two young windows.
 
 **Speed.** The cost is the matrix product above, so it grows with the number of wavelengths: use `max_resolution=500`, which averages the table's L_ν into bins no narrower than λ/500 once, before the fit (fine for broadband photometry, not for spectra). The `ssp` basis has about 15 times more columns than a 7-bin `bins` basis. A parametric SFH also integrates each pixel's SFR on the time grid, whose size `n_t` can be reduced; `BinnedSFH` does not. `profile_forward_model` shows where the time goes.
 
@@ -238,13 +235,13 @@ Parametric SFHs are integrated on a fine lookback-time grid (trapezoids, `n_t = 
 ```bash
 export SPASED_DATA=/path/to/tables
 python scripts/build_spased_data.py ssp                 # the SSP table, once per FSPS set-up
-python scripts/build_spased_data.py nebular             # the matching nebular tables
+python scripts/build_spased_data.py nebular             # nebular tables, only for a non-default IMF
 python scripts/build_spased_data.py bins --zred 1.2     # a bin table, only for basis="bins"
 python scripts/build_spased_data.py prospector-alpha --zred 1.2   # all three, for the preset
 python scripts/build_spased_data.py list                # what is there
 ```
 
-The SSP table depends only on the FSPS set-up (isochrones, spectral library, IMF and the other SSP-level parameters): not on the SFH, the redshift or the priors. The default set-up is Prospector-α's (Chabrier IMF, `imf_type=1`, and the isochrones and spectra FSPS was compiled with). `sps_kwargs=` chooses another, e.g. `{"imf_type": 2}`, and must be passed to `resolve_nebular` as well.
+The SSP table depends only on the FSPS set-up (isochrones, spectral library, IMF and the other SSP-level parameters): not on the SFH, the redshift or the priors. The default set-up is Prospector-α's (Chabrier IMF, `imf_type=1`, and the isochrones and spectra FSPS was compiled with). `sps_kwargs=` chooses another, e.g. `{"imf_type": 2}`. The shipped nebular tables are for the default set-up only, so with another IMF pass the same `sps_kwargs` to `resolve_nebular` (`spased.spectral.builders.fsps`, found in `$SPASED_DATA` or built on first use): `neb = resolve_nebular(kw)`, then `NebularLines(table=neb["lines"])` and `NebularContinuum(table=neb["cont"])`.
 
 **Options.** `basis` (`"ssp"` or `"bins"`); `sfh`; `max_resolution`; `zinterp` (`"reference"` or `"mdf"`); `sps_kwargs`; `table` (a registry name or a path, instead of the lookup); `zred` and `agebins` (for `basis="bins"` without `table`); `t_esc_yr` (10 Myr; for `bins` it must equal the table's split); `mass_param` (`"auto"`, `"logmass"` or `"mass"`); `expect` (table meta the fit requires, e.g. `{"imf_type": 1}`, checked on load); `n_t` (time-grid size for parametric SFHs); `auto_build`; `name` (default `"stellar"`).
 
@@ -548,7 +545,7 @@ Optional extras: `fsps` (python-fsps), `test` (pytest, `dust_extinction`), `lega
 
 Training new emulator networks needs the speculator package and TensorFlow 2.13, which requires `numpy` <= 1.24.3 and so fixes the JAX stack. The `speculator` extra (`bash conda_install.sh --speculator`) installs a tested set on Python 3.10: TensorFlow 2.13.1, TensorFlow Probability 0.21.0, `numpy` 1.24.3, `jax` 0.4.30, `blackjax` 1.2.5. Fitting works the same without it.
 
-The FSPS tables for `SSPStars`, the default stellar source, are built once into `$SPASED_DATA` (default `~/.spased`) on a machine with python-fsps (the `fsps` extra) and `$SPS_HOME` (`python scripts/build_spased_data.py ssp`, `nebular`, and `bins --zred z` for `basis="bins"`; `list` shows what is there); fits only read them, so the GPU machine needs neither FSPS nor `$SPS_HOME` once the tables are copied there. The stock emulator networks, needed only for `SpeculatorContinuum`, live in `trained_models/prospector_alpha/` of the [speculator](https://github.com/justinalsing/speculator) repository, cloned separately (for example to `~/software/speculator`), and are read without TensorFlow or the speculator package. The spectral data tables ship with the package in `spased/spectral/data/`; rebuilding them (for another IMF or isochrone set) needs python-fsps and `$SPS_HOME`, through `scripts/build_spectral_tables.py`. `component_sed` needs python-fsps for age ranges and the FSPS decomposition.
+The FSPS tables for `SSPStars`, the default stellar source, are built once into `$SPASED_DATA` (default `~/.spased`) on a machine with python-fsps (the `fsps` extra) and `$SPS_HOME` (`python scripts/build_spased_data.py ssp`, `bins --zred z` for `basis="bins"`, and `nebular` for a non-default IMF; `list` shows what is there); fits only read them, so the GPU machine needs neither FSPS nor `$SPS_HOME` once the tables are copied there. The stock emulator networks, needed only for `SpeculatorContinuum`, live in `trained_models/prospector_alpha/` of the [speculator](https://github.com/justinalsing/speculator) repository, cloned separately (for example to `~/software/speculator`), and are read without TensorFlow or the speculator package. The spectral data tables ship with the package in `spased/spectral/data/`; rebuilding them (for another IMF or isochrone set) needs python-fsps and `$SPS_HOME`, through `scripts/build_spectral_tables.py`. `component_sed` needs python-fsps for age ranges and the FSPS decomposition.
 
 ## Testing
 

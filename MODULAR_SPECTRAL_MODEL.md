@@ -248,9 +248,8 @@ from spased.spectral import presets
 sm, shared, spatial = presets.prospector_alpha(0.3)                   # fsps_bins backend
 sm, shared, spatial = presets.prospector_alpha(0.3, backend="speculator", speculator_dir=d)
 
-neb = resolve_nebular()            # spased.spectral.builders.fsps; built on first use
 sm = SpectralModel([SSPStars(basis="ssp", sfh=DelayedTauSFH()),     # grid found or built
-                    NebularLines(table=neb["lines"]), NebularContinuum(table=neb["cont"]),
+                    NebularLines(), NebularContinuum(),   # shipped tables (Chabrier IMF)
                     DustAttenuation("salim18"), Casey12()])
 ```
 

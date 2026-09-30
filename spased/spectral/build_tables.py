@@ -66,6 +66,36 @@ def read_cloudy_grid(path):
     return wave, logz, age, logu, vals.reshape(shape + (len(wave),))
 
 
+def _cloudy_axes(path):
+    """Grid axes (logz, age_yr, logu) of a ``ZAU_*`` file, without reading the values."""
+    with open(path) as f:
+        rows = [r for r in f.read().split("\n")[2:] if r.strip()]
+    pars = np.array([r.split() for r in rows[0::2]], dtype=float)
+    return tuple(np.unique(pars[:, i]) for i in range(3))
+
+
+def _check_cloudy_axes(lines_path, cont_path):
+    """The line and continuum grids must share axes.
+
+    FSPS reads both files but keeps only the axes of the ``.lines`` file.
+    Before FSPS commit fc7db5a (2026-07-20) the MIST/Padova/PARSEC ``.lines``
+    files carried wrong logZ and age grid points (the values were right; the
+    ``.cont`` axes were always right), so tables built from them are mislabelled.
+    """
+    lax, cax = _cloudy_axes(lines_path), _cloudy_axes(cont_path)
+    bad = [name for name, a, b in zip(("gas logZ", "age", "logU"), lax, cax)
+           if a.shape != b.shape or not np.allclose(a, b)]
+    if bad:
+        detail = "; ".join(f"{n}: lines {np.round(a, 3).tolist()} vs cont {np.round(b, 3).tolist()}"
+                           for n, a, b in zip(("gas logZ", "age", "logU"), lax, cax)
+                           if n in bad)
+        raise ValueError(
+            f"{os.path.basename(lines_path)} and {os.path.basename(cont_path)} disagree on the "
+            f"grid axes ({detail}). This is the mislabelled .lines grid of FSPS before commit "
+            "fc7db5a (2026-07-20): update $SPS_HOME/nebular/*.lines from the current FSPS "
+            "repository (FSPS's own nebular emission uses these axes too).")
+
+
 def ssp_ionizing_rates(logzsol_grid, imf_type=1, **sp_kwargs):
     """H-ionising photon rate of FSPS SSPs (photons/s per Msun formed).
 
@@ -154,8 +184,10 @@ def build_nebular_table(out_path, sps_home=None, isochrone="mist",
         logzsol_grid = np.round(np.arange(-2.0, 0.51, 0.25), 3)
     windows = np.asarray(windows_yr, dtype=float)
 
-    lw, lz, lage, lu, lvals = read_cloudy_grid(
-        os.path.join(sps_home, "nebular", f"ZAU_ND_{isochrone}.lines"))
+    lines_path = os.path.join(sps_home, "nebular", f"ZAU_ND_{isochrone}.lines")
+    cont_path = os.path.join(sps_home, "nebular", f"ZAU_ND_{isochrone}.cont")
+    _check_cloudy_axes(lines_path, cont_path)
+    lw, lz, lage, lu, lvals = read_cloudy_grid(lines_path)
     names = _line_names(sps_home, lw)
     ssp_logage, q, info = ssp_ionizing_rates(logzsol_grid, imf_type=imf_type)
 
@@ -167,10 +199,8 @@ def build_nebular_table(out_path, sps_home=None, isochrone="mist",
                ln_line=np.log(lam + 1e-60).astype(np.float32),
                ssp_logage=ssp_logage, q_ssp=q)
     if continuum:
-        cw, cz, cage, cu, cvals = read_cloudy_grid(
-            os.path.join(sps_home, "nebular", f"ZAU_ND_{isochrone}.cont"))
-        assert np.allclose(cz, lz) and np.allclose(cu, lu) and np.allclose(cage, lage)
-        cl = _age_integrals(windows, ssp_logage, q, cage, np.log10(cvals + 1e-95))
+        cw, _, cage, _, cvals = read_cloudy_grid(cont_path)
+        cl =_age_integrals(windows, ssp_logage, q, cage, np.log10(cvals + 1e-95))
         tab.update(cont_wave=cw, ln_cont=np.log(cl + 1e-60).astype(np.float32))
     meta = dict(info, isochrone=isochrone, source="FSPS Cloudy grids (Byler+17)",
                 units_line="Lsun per (Msun/yr)", units_cont="Lsun/Hz per (Msun/yr)",
