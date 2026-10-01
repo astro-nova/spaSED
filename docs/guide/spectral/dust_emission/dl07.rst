@@ -80,5 +80,5 @@ The templates start at 1 µm. The normalisation uses the full template grid,
 while the returned spectrum covers only the model grid, so adding this
 component to the emulator does not extend its 30 µm limit.
 
-References: Draine & Li (2007, ApJ 657, 810); Leja et al. (2017, ApJ 837,
+References: [DraineLi2007]_; Leja et al. (2017, ApJ 837,
 170) for its use in Prospector.

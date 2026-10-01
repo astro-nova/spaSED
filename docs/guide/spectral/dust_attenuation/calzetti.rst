@@ -44,4 +44,4 @@ shape, only the amount of dust varies; a tilt or a bump can be added with
 The birth-cloud screen is a power law by default (:doc:`birth_cloud`), not
 the Calzetti curve.
 
-Reference: Calzetti et al. (2000, ApJ 533, 682).
+Reference: [Calzetti2000]_.

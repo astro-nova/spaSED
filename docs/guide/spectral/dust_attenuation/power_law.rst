@@ -45,4 +45,4 @@ the Kriek & Conroy curve at zero tilt. The Charlot & Fall (2000) model uses
 :math:`\delta = -0.7`, a useful starting value. The birth-cloud screen is a
 power law of its own index, ``dust1_index`` (:doc:`birth_cloud`).
 
-Reference: Charlot & Fall (2000, ApJ 539, 718).
+Reference: [CharlotFall2000]_.

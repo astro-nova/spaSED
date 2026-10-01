@@ -91,7 +91,7 @@ add this component to the emulator as trained, which includes the torus
 already. By default, torus light absorbed by the host's diffuse dust counts in
 ``L_absorbed``.
 
-References: Nenkova et al. (2008a, ApJ 685, 147; 2008b, ApJ 685, 160);
+References: [Nenkova2008a]_; [Nenkova2008b]_;
 Leja et al. (2018, ApJ 854, 62) for its use in Prospector.
 
 .. figure:: /_static/figures/agn_torus_shapes.svg

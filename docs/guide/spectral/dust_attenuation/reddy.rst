@@ -39,4 +39,4 @@ Reddy et al. (2015) measured the curve of MOSDEF galaxies at
 It is similar in shape to the Calzetti curve in the UV but lower in the
 optical, with :math:`R_V = 2.51`. The shape is fixed.
 
-Reference: Reddy et al. (2015, ApJ 806, 259).
+Reference: [Reddy2015]_.

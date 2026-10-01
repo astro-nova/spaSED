@@ -217,5 +217,5 @@ model's wavelength grid, so trimming the UV (for example with the emulator's
    Diffuse curves at ``dust2`` = 0.5 (left) and the extra birth-cloud screen
    for young stars (right, KC13 with ``dust_index`` = 0, ``dust_ratio`` = 1).
 
-References: Charlot & Fall (2000, ApJ 539, 718); Salim & Narayanan (2020,
+References: [CharlotFall2000]_; Salim & Narayanan (2020,
 ARA&A 58, 529) for a review of attenuation curves.

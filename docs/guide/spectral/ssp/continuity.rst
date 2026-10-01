@@ -70,7 +70,7 @@ own spectrum of each bin summed with these masses, which reproduces
 Prospector's ``FastStepBasis`` exactly. The SFR of the last 10 and 20 Myr,
 which sets the nebular emission, is the SFR of the first bin.
 
-References: Leja et al. (2019, ApJ 876, 3); Leja et al. (2017, ApJ 837, 170).
+References: [Leja2019]_; Leja et al. (2017, ApJ 837, 170).
 
 .. figure:: /_static/figures/stellar_sfh.svg
    :alt: Raising the youngest SFR ratio redistributes a fixed formed mass toward recent ages.

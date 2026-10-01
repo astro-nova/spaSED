@@ -74,8 +74,8 @@ provides ``L_bol_star``, so a torus can be normalised to the stars
 Do not add ``YoungStars`` or ``NebularContinuum`` to this component: both
 are already included.
 
-References: Alsing et al. (2020, ApJS 249, 5); Leja et al. (2019, ApJ 876, 3);
-Conroy et al. (2009, ApJ 699, 486).
+References: [Alsing2020]_; [Leja2019]_;
+[Conroy2009]_.
 
 .. note::
 

@@ -84,4 +84,4 @@ The lines enter the photometry as delta functions. AGN lines and
 rarely distinguish their origins, so fix or tie the AGN amplitude unless the
 data support the extra freedom.
 
-Reference: Richardson et al. (2014, MNRAS 437, 2376).
+Reference: [Richardson2014]_.

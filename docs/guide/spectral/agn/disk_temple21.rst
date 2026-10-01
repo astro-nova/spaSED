@@ -88,8 +88,7 @@ In ``"galaxy_5500"`` mode the reference is the stellar provider's dust-free
 continuum at 5500 Å in the same pixel, so ``fagn_bbb = 1`` means equal disk
 and stellar luminosity densities there; it is not limited to [0, 1].
 
-References: Shakura & Sunyaev (1973, A&A 24, 337); Temple et al. (2021, MNRAS
-508, 737); Wang et al. (2025, ApJ 984, 121).
+References: [ShakuraSunyaev1973]_; [Temple2021]_; [Wang2025]_.
 
 .. figure:: /_static/figures/agn_disk_shapes.svg
    :alt: The shipped Temple continuum and two power laws cross at their 5500 Angstrom normalization; a more positive frequency slope increases the relative UV light.

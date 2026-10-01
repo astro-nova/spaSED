@@ -72,5 +72,5 @@ attenuation in total. This matches Bagpipes exactly only if the birth-cloud
 screen uses the same curve as the diffuse one; by default it is a power law
 (:doc:`birth_cloud`).
 
-References: Charlot & Fall (2000, ApJ 539, 718); da Cunha, Charlot & Elbaz
+References: [CharlotFall2000]_; da Cunha, Charlot & Elbaz
 (2008, MNRAS 388, 1595); Carnall et al. (2018, MNRAS 480, 4379).

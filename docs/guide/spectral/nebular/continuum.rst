@@ -58,4 +58,4 @@ broadband colours, especially for very young populations.
 The table covers 900 Å–100 µm; it is compressed to 16 components per window,
 with a maximum log-spectrum error of 0.005 (:doc:`/technical/model/emission`).
 
-Reference: Byler et al. (2017, ApJ 840, 44).
+Reference: [Byler2017]_.

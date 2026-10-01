@@ -106,5 +106,5 @@ With the stock emulator, the first SFH bin spans 0–30 Myr, so the two windows
 have the same SFR; two line channels do not mean that the fitted history
 resolves those times.
 
-References: Byler et al. (2017, ApJ 840, 44); Ferland et al. (2013, RMxAA 49,
+References: [Byler2017]_; Ferland et al. (2013, RMxAA 49,
 137) for Cloudy.

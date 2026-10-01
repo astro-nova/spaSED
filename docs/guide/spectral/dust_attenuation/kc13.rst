@@ -53,5 +53,5 @@ found this correlation in stacked SEDs of galaxies at :math:`0.5 < z < 2`.
 At :math:`\delta = 0` it is the Calzetti curve plus a bump. Values far outside
 the suggested range give curves the relation was not calibrated for.
 
-References: Kriek & Conroy (2013, ApJ 775, L16); Noll et al. (2009, A&A 507,
+References: [KriekConroy2013]_; Noll et al. (2009, A&A 507,
 1793) for the functional form.

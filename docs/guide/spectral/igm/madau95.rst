@@ -58,7 +58,7 @@ Adding IGM absorption does not extend the emulator's redshift range
 (0.5–2.5). Whether the nebular model emits Lyα at all is a separate choice
 (:doc:`/guide/spectral/nebular/lines`).
 
-Reference: Madau (1995, ApJ 441, 18).
+Reference: [Madau1995]_.
 
 .. figure:: /_static/figures/igm_transmission.svg
    :alt: Mean Madau transmission decreases blueward of Ly alpha, with stronger suppression and redder observed breaks at increasing redshift.

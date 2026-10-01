@@ -59,4 +59,4 @@ curve. With ``birth="ratio"``, the screen vanishes when ``dust2 = 0``.
 The 10 Myr split is the FSPS ``dust_tesc``; with
 :doc:`/guide/spectral/ssp/index` it is ``t_esc_yr``.
 
-Reference: Charlot & Fall (2000, ApJ 539, 718).
+Reference: [CharlotFall2000]_.

@@ -60,5 +60,4 @@ on stars older than 10 Myr. Adding it next to the stock emulator counts the
 young stars twice. The table contains stellar light only; the nebular
 emission comes from :doc:`/guide/spectral/nebular/index`.
 
-References: Choi et al. (2016, ApJ 823, 102) for the MIST tracks; Charlot &
-Fall (2000, ApJ 539, 718).
+References: [Choi2016]_ for the MIST tracks; [CharlotFall2000]_.

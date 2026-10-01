@@ -67,7 +67,7 @@ the optimiser and the sampler use is zero in between. The delayed-τ SFR starts
 at zero, so its spectrum changes smoothly with ``tage``.
 
 References: Carnall et al. (2019, ApJ 873, 44) on what parametric histories can
-and cannot measure; Leja et al. (2019, ApJ 876, 3) on their biases relative to
+and cannot measure; [Leja2019]_ on their biases relative to
 non-parametric ones.
 
 .. note::
