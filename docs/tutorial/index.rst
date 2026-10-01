@@ -45,8 +45,10 @@ Every fit has the same ingredients, and each has its own page:
    so that the maps are regularised. They live, with the per-parameter
    priors, in :py:mod:`spased.priors`.
 5. **The fit itself** (:doc:`fitting`): a maximum a posteriori (MAP)
-   optimisation, a per-pixel mass matrix estimated at the MAP, and a run of the
-   No-U-Turn Sampler (NUTS) preconditioned with it.
+   optimisation from several starts, sampler coordinates built at a reference
+   point (per-pixel blocks plus a coarse-grid correction), a warmup of one
+   chain per start, and long runs of the No-U-Turn Sampler (NUTS) in each
+   posterior region the warmups found.
 6. **The results** (:doc:`results` and :doc:`seds`): maps of each parameter
    and their uncertainties, derived quantities such as star formation rates,
    model images and residuals, and the spectra and photometry of individual
@@ -63,8 +65,8 @@ images, which later pages take apart step by step:
    from spased.priors import GMRFPrior
    from spased.observation import ImageObservation
    from spased.spectral import SpectralModel, SpeculatorContinuum, NebularLines, DustAttenuation
-   from spased.fitting import run_jax_optimize, run_jax_nuts
-   from spased.fitting.jax_sampling import estimate_gn_block_diag_imm_fast
+   from spased.fitting import (run_multistart_optimize, prepare_sampling, run_jax_nuts,
+                               compare_chains)
 
    MODEL_DIR = "/path/to/speculator/trained_models/prospector_alpha"   # in your speculator clone
    T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
@@ -100,17 +102,22 @@ images, which later pages take apart step by step:
    # 4. Spatial priors
    spatial_priors = [GMRFPrior(smoothing={"logmass": 750, "logzsol": 200, "logsfr_ratios": 600})]
 
-   # 5. MAP, a per-pixel mass matrix at the MAP, then NUTS
-   map_result, _ = run_jax_optimize(obs_list, model, sm, spatial_priors=spatial_priors,
-                                    maxiter=10000, n_recenter=5)
-   model.set_parameters(map_result["theta_map"])
-   mass_chol, _, _ = estimate_gn_block_diag_imm_fast(
-       obs_list, model, sm, u_map=map_result["u_map"], spatial_priors=spatial_priors)
-   result, _ = run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
-                            mass_chol=mass_chol, num_warmup=500, num_samples=2000,
-                            max_tree_depth=8)
+   # 5. MAP from several starts (inspect ms), then the sampler coordinates
+   ms = run_multistart_optimize(obs_list, model, sm, spatial_priors=spatial_priors,
+                                maxiter=10000, tol=1e-6, maxcor=100)
+   prep = prepare_sampling(obs_list, model, sm, ms, spatial_priors=spatial_priors)
 
-   # 6. Posterior maps
+   # 6. Warm up one chain per start, look at the traces, then sample
+   warmups = [run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
+                           mass_chol=prep["mass_chol"],
+                           coarse_correction=prep["coarse_correction"], warmup_only=True,
+                           **{k: v for k, v in start.items() if k != "label"})[0]
+              for start in prep["chain_starts"]]
+   cmp = compare_chains([w["trace"][-300:] for w in warmups], model)
+   result, _ = run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
+                            warmup_result=warmups[cmp["groups"][0][0]], num_samples=2000)
+
+   # 7. Posterior maps (of the first region found)
    idx = model.theta_index
    logmass = result["samples"][:, idx["logmass"]].reshape(-1, grid.n_y, grid.n_x)
    logmass_median = np.median(logmass, axis=0)
@@ -150,9 +157,8 @@ The examples on the following pages assume these imports and helpers:
    from spased.spectral import (SpectralModel, SpeculatorContinuum, SSPStars, presets,
                                 NebularLines, NebularContinuum, DustAttenuation,
                                 DustEmission, AGNTorus, AGNDisk, AGNLines, AGNBroadLines)
-   from spased.fitting import (run_jax_optimize, run_jax_nuts,
-                               profile_forward_model, diagnose_posterior)
-   from spased.fitting.jax_sampling import estimate_gn_block_diag_imm_fast
+   from spased.fitting import (run_multistart_optimize, prepare_sampling, run_jax_nuts,
+                               compare_chains, profile_forward_model, diagnose_posterior)
 
    MODEL_DIR = "/path/to/speculator/trained_models/prospector_alpha"   # in your speculator clone
    T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)

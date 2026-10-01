@@ -98,7 +98,17 @@ first; the stored centring point takes precedence over the model's current
 parameters, so the two calls agree even if the model was changed in between.
 The random key comes from the warmup result, so repeated production runs from
 the same warmup are identical; independent chains need independent warmups
-(or a new key).
+(or a new key). The warmup result also holds the warmup positions
+(``trace``, mapped to physical units) and contains only NumPy arrays, so it
+can be pickled: the NUTS state is rebuilt from the stored position when
+production starts, at the cost of one gradient.
+
+A production result carries ``continue_from``: the final position, the
+advanced random key, the step size, the inverse mass matrix, the centring
+point and the transforms. Passing it back (``continue_from=``) extends the
+same chain with no new warmup, which is exact continuation of the Markov
+chain; this is how long chains are run in chunks that are saved as they
+finish.
 
 Production
 ----------
@@ -117,6 +127,34 @@ the sampler's working precision. Doing this on the CPU avoids allocating a
 second :math:`(n_{\rm samples}, n_{\rm dim})` array on the GPU, and keeping the
 precision avoids perturbing samples near tight bounds, where the sigmoid is
 steep.
+
+Collective slice moves
+----------------------
+
+By default (``slice_moves="auto"``, when the model has free spatial
+parameters) each NUTS iteration is followed by a sweep of one-dimensional
+slice updates (Neal 2003). A fixed set of directions :math:`b_k` in physical
+parameter space is built once (:py:func:`~spased.fitting.jax_sampling.make_slice_patterns`):
+for every free spatial parameter, a constant shift and radial hat functions
+around the logmass-weighted centre, in units of the prior scale. Each sweep
+draws ``slice_patterns_per_sweep`` of them without replacement and updates
+:math:`\theta \to \theta + a\, b_k` by slice sampling of the physical
+posterior along that line (randomized stepping-out of width ``slice_width``,
+then shrinkage), restricted to the prior box shrunk by :math:`10^{-6}` of each
+width. The feasible interval of :math:`a` is then the same from every point
+on the line, so each update leaves the posterior invariant, and so does the
+combined chain. The change is mapped back to the sampling coordinates as a
+difference (unmoved coordinates stay exactly as they were) and the NUTS
+state is rebuilt there. The sweep runs on the device inside the production
+scan.
+
+The directions are chosen because NUTS is slow along them: galaxy-wide
+patterns of a prior-dominated parameter, such as the age of the faint
+outskirts, which the per-pixel and coarse preconditioners leave soft. In
+matched comparisons on a 69×69 fit (both chains stationary in the same
+posterior region), they raised the effective samples per hour of the slowest
+regional summaries about twofold, for 7–18% more time per iteration. They do
+not move chains between well-separated posterior regions.
 
 The result
 ----------

@@ -3225,6 +3225,8 @@ def run_jax_nuts(observations, model, sps,
         warmup_keys = jax.random.split(warmup_rng, num_warmup)
 
         report_every = max(1, num_warmup // 20)
+        bar = (_tqdm(total=num_warmup, desc="NUTS warmup")
+               if verbose and HAS_TQDM and num_warmup > 0 else None)
         for i in range(num_warmup):
             # Run each warmup step at the running (non-averaged) step size; the
             # averaged value is only used for production. da_state.log_step_size is
@@ -3247,10 +3249,17 @@ def run_jax_nuts(observations, model, sps,
                 trace_lnp.append(float(state.logdensity))
                 trace_it.append(i)
 
-            if verbose and (i + 1) % report_every == 0:
+            if bar is not None:
+                bar.update(1)
+                bar.set_postfix(step=f"{float(step_size_j):.3g}", n_leap=n_leap,
+                                accept=f"{np.mean(accept_hist[-50:]):.2f}",
+                                div=int(np.sum(div_hist)), refresh=False)
+            elif verbose and (i + 1) % report_every == 0:
                 print(f"    warmup {i+1:4d}/{num_warmup}: "
                       f"accept={accept:.3f}, step={float(step_size_j):.3e}, "
                       f"n_leap={n_leap}, div={is_div}")
+        if bar is not None:
+            bar.close()
 
         # Polyak-averaged step size (final()), not the last running value.
         adapted_step_size = jnp.asarray(da_final(da_state), dtype=_float_dtype())

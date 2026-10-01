@@ -13,9 +13,8 @@ from spased.observation import ImageObservation
 from spased.spectral import (SpectralModel, SSPStars, DelayedTauSFH, SpeculatorContinuum, presets,
                              NebularLines, NebularContinuum, DustAttenuation, DustEmission,
                              AGNTorus, AGNDisk, AGNLines, AGNBroadLines, age_of_universe_yr)
-from spased.fitting import (run_jax_optimize, run_jax_nuts,
-                            profile_forward_model, diagnose_posterior)
-from spased.fitting.jax_sampling import estimate_gn_block_diag_imm_fast
+from spased.fitting import (run_multistart_optimize, prepare_sampling, run_jax_nuts,
+                            compare_chains, profile_forward_model, diagnose_posterior)
 
 T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
 MODEL_DIR = "/path/to/speculator/trained_models/prospector_alpha"   # only for the emulator (section 6)
@@ -164,54 +163,102 @@ The profile shows where the time goes in one evaluation (often the spectral mode
 ### The MAP
 
 ```python
-map_result, t_map = run_jax_optimize(obs_list, model, sm, spatial_priors=spatial_priors,
-                                     maxiter=10000, tol=1e-4)
-model.set_parameters(map_result["theta_map"])
+ms = run_multistart_optimize(obs_list, model, sm, spatial_priors=spatial_priors,
+                             maxiter=10000, tol=1e-6, maxcor=100)
+best = ms["best"]
 info = diagnose_posterior(model, obs_list, sm, spatial_priors=spatial_priors,
-                          theta=map_result["theta_map"])
+                          theta=best["theta_map"])
 ```
 
-The MAP is a good point to look at the fit before sampling: the reduced χ² of each image should now be close to 1, and the residual images (see [section 10](#10-working-with-the-results)) should show no strong structure. Setting the model's parameters to the MAP matters, because the sampler centres its coordinates on the model's current parameters.
+A single optimization from the starting values can stop in a local optimum far below the best one; in one test fit the difference was 1,760 in log-posterior. `run_multistart_optimize` therefore starts from the current parameters and four dispersed starts (`make_map_starts`), and optimizes each in two stages: first `logmass` alone, so that the mass matches the starting stellar populations, then everything. It prints one line per start with its log-posterior, the optimizer's termination message and the projected gradient, then a table of the distinct optima. In float32, L-BFGS often stops on a failed line search, so `success=False` is common at a usable optimum; a start whose log-posterior is far below the others is the thing to look for.
 
-### The mass matrix
+The best optimum is the place to look at the fit before sampling: the reduced χ² of each image should be close to 1, and the residual images (see [section 10](#10-working-with-the-results)) should show no strong structure. In the prior-dominated outskirts the MAP often puts parameters on their bounds, which is why the sampler is not centred on it (next step).
 
-Within one pixel, mass, age, dust and metallicity are strongly correlated, and so are `tage` and `tau`. A per-pixel block mass matrix, estimated from the Gauss-Newton curvature at the MAP, lets NUTS take long steps along those degeneracies:
+### Preparing the sampler
 
 ```python
-mass_chol, inv_blocks, gn_info = estimate_gn_block_diag_imm_fast(
-    obs_list, model, sm, u_map=map_result["u_map"], spatial_priors=spatial_priors)
-print("near-singular blocks:", gn_info["n_jittered"])      # should be ~0
+prep = prepare_sampling(obs_list, model, sm, ms, spatial_priors=spatial_priors)
+print("near-singular blocks:", prep["gn_info"]["n_jittered"])           # should be ~0
+print(f"condition number >= {prep['assessment']['cond']:.0f}")          # ~100 is good
+```
+
+`prepare_sampling` builds the coordinates NUTS samples in, all at one reference point:
+
+- **The reference.** Starting from the best optimum, it maximizes the posterior density in the sampler's own (unbounded) coordinates, `run_jax_optimize(..., jacobian=True)`. Unlike the MAP, this point is inside the bounds and the posterior's curvature there is well behaved. The model's parameters are left at it, because the sampler centres its coordinates on the model's current parameters.
+- **Per-pixel blocks** (`mass_chol`, from the Gauss-Newton curvature): within one pixel, mass, age, dust and metallicity are strongly correlated, and so are `tage` and `tau`.
+- **A coarse-grid correction** (`coarse_correction`): the per-pixel blocks miss curvature that adds up over many pixels, such as smooth patterns held by the GMRF in the faint outskirts and patterns coupled by the PSF. Without it NUTS trajectories can fail to turn around before the tree-depth limit; with it, the test fit's condition number dropped from about 4,800 to about 120.
+- **A check** (`assess_inverse_mass_matrix`): the condition number of the preconditioned curvature, from Lanczos iterations. Values around 100 are good; thousands mean the trajectories will be long.
+
+`prep["chain_starts"]` lists the chains to run: two from the reference with a random offset, and one from each distinct optimum.
+
+### Warmup
+
+```python
+import pickle
+from spased.fitting import compare_chains
+
+warmups = {}
+for k, start in enumerate(prep["chain_starts"]):
+    kw = {key: v for key, v in start.items() if key != "label"}
+    warmups[start["label"]], t = run_jax_nuts(
+        obs_list, model, sm, spatial_priors=spatial_priors,
+        mass_chol=prep["mass_chol"], coarse_correction=prep["coarse_correction"],
+        num_warmup=1000, warmup_only=True, **kw)
+    with open(f"warmup_{k}.pkl", "wb") as f:
+        pickle.dump(warmups[start["label"]], f)
+    print(f"{start['label']}: step size {warmups[start['label']]['step_size']:.3f}, "
+          f"{t / 60:.0f} min")
+
+labels = list(warmups)
+cmp = compare_chains([w["trace"][-300:] for w in warmups.values()], model)
+```
+
+With these preconditioners, warmup only tunes the step size, but it is also the time a chain needs to settle from its start; prior-dominated parameters in the outskirts can take several hundred iterations. Collective slice moves are on by default: every iteration, a few smooth patterns (a constant shift or a radial ramp of one parameter) get an exact one-dimensional slice update, which speeds up exactly these slow, galaxy-wide directions (about 2× more effective samples per hour in the test fit).
+
+`warmup["trace"]` holds the warmup positions in physical units. `compare_chains` reduces them to regional means (core, middle and outer annuli) of each parameter and reports, for the last 300 iterations:
+
+- **drift:** a chain whose regional means still move has not settled;
+- **groups:** chains that sit in clearly different places, which usually means separate posterior regions (for example young and dusty versus old and dust-free). NUTS does not move between them, so each region is sampled by the chains that settled in it, and the regions are reported separately; their relative weights are not known.
+
+To look at the traces themselves:
+
+```python
+import matplotlib.pyplot as plt
+full = compare_chains([w["trace"] for w in warmups.values()], model, verbose=False)
+for label, series in zip(labels, full["summaries"]["tage[outer]"]):
+    plt.plot(series, label=label)
+plt.legend()
 ```
 
 ### Sampling
 
 ```python
-warmup, t_warm = run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
-                              mass_chol=mass_chol, initial_step_size=0.1,
-                              num_warmup=500, max_tree_depth=8, warmup_only=True)
-print(f"step size {float(warmup['step_size']):.2e}, warmup took {t_warm / 60:.1f} min")
+keep = [labels[i] for group in cmp["groups"] for i in group[:2]]   # up to two chains per region
+draws = {label: [] for label in keep}
+state = {label: {"warmup_result": warmups[label]} for label in keep}
+for chunk in range(6):                                  # 6 x 500 draws per chain
+    for label in keep:
+        res, _ = run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
+                              num_samples=500, **state[label])
+        draws[label].append(res["samples"])
+        state[label] = {"continue_from": res["continue_from"]}
+        with open(f"chain_{keep.index(label)}_{chunk}.pkl", "wb") as f:
+            pickle.dump({"samples": res["samples"], "continue_from": res["continue_from"]}, f)
+        print(f"{label}: chunk {chunk}, saturation {res['tree_depth_saturation']:.0%}, "
+              f"{res['divergences'].sum()} divergences")
 
-result, t_prod = run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
-                              mass_chol=mass_chol, warmup_result=warmup,
-                              num_samples=2000, max_tree_depth=8)
-print(f"{result['divergences'].sum()} divergences, "
-      f"mean acceptance {result['acceptance_rate'].mean():.2f}")
+chains = [np.concatenate(draws[label]) for label in keep]
+final = compare_chains(chains, model, obs_list, sm, spatial_priors=spatial_priors)
+region_samples = [np.concatenate([chains[i] for i in group]) for group in final["groups"]]
 ```
 
-With `mass_chol`, warmup adapts only the step size, since the mass matrix is already in the right scale; that is why the initial step size can start at 0.1. A very small adapted step size (below about 1e-3) or many steps per sample usually points to a direction the mass matrix does not capture. `diagnose_posterior` shows which parameter group has the largest gradients; tightening its prior, smoothing it, or fixing it are the usual remedies.
+Production starts from each warmup and runs in chunks: `continue_from` extends a chain with no new warmup, so the chunks join into one chain, and each chunk is saved as soon as it finishes. Only one or two chains per region need to run long; the others have already done their job by showing which regions exist. Tree-depth saturation should stay near 0 and divergences near 0.
 
-With strong smoothing, the GMRF also couples each parameter across the whole grid. Whitening it (the README's [fitting section](README.md#whitening-the-gmrf) explains how) removes that coupling; the smoothing strengths given to `whiten_gmrf` must be the same as in the `GMRFPrior`, and the mass matrix is then estimated without the GMRF term:
+`final` repeats the checks on the production draws, now with R-hat. Within a region, R-hat should be close to 1 (below about 1.01–1.05) before the maps are used. `region_samples` holds the pooled draws of each region. The slowest quantities are usually the regional means of age, metallicity and mass, at a few effective samples per 100 draws, so about 3,000 draws per region give an effective sample size of about 100.
 
-```python
-mass_chol, _, _ = estimate_gn_block_diag_imm_fast(
-    obs_list, model, sm, u_map=map_result["u_map"], spatial_priors=spatial_priors,
-    add_prior_diag=False, add_bijection_diag=True)
-result, _ = run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
-                         mass_chol=mass_chol, whiten_gmrf=smoothing,
-                         num_warmup=500, num_samples=2000, max_tree_depth=8)
-```
+On one GPU the chains run one after another, since a single chain already keeps the GPU busy. In the 69×69 test fit (23,805 parameters) one iteration took about 2.7 s, so a 10-hour budget is about 13,000 iterations in total, warmups included.
 
-[Section 10](#10-working-with-the-results) shows what to do with `result`.
+[Section 10](#10-working-with-the-results) shows what to do with the samples.
 
 ## 3. Adding mid-IR bands
 
@@ -466,10 +513,10 @@ Pass the same list to every fitting function. To add it to the library, put it i
 
 ### Parameter maps from the samples
 
-`result["samples"]` has shape `(n_samples, ndim)`, in physical units, and `model.theta_index` gives each parameter's slice. Spatial parameters are stored pixel by pixel, so they reshape directly into maps:
+The pooled draws of one region (`region_samples` from [Sampling](#sampling)) have shape `(n_samples, ndim)`, in physical units, and `model.theta_index` gives each parameter's slice. Spatial parameters are stored pixel by pixel, so they reshape directly into maps:
 
 ```python
-samples = np.asarray(result["samples"], dtype=float)
+samples = np.asarray(region_samples[0], dtype=float)
 idx = model.theta_index
 ny, nx = grid.n_y, grid.n_x
 
@@ -588,6 +635,7 @@ A few settings make most of the difference:
 - Only the modules the data can see. Every continuum channel (young and old stars, nebular continuum, dust emission, torus, disk) is a full `n_pix × n_wave` array in the forward and backward pass; emission lines are cheap.
 - Small image cutouts. The PSF convolutions grow with the image size, and the largest images often dominate `profile_forward_model`.
 - For `SSPStars`: the `ssp` basis sums over every FSPS age (about 15 times more terms than a 7-bin `bins` basis), and a parametric SFH is integrated on a time grid of `n_t` points per pixel (3000 by default; fewer is cheaper). `BinnedSFH` needs no per-pixel time integration.
-- The fast mass-matrix estimator. `estimate_gn_block_diag_imm_fast` needs one backward pass per filter; its one-time spatial-response step can be made to use less memory with a smaller `w_chunk`.
+- The fast mass-matrix estimator. `estimate_gn_block_diag_imm_fast` (called by `prepare_sampling`) needs one backward pass per filter; its one-time spatial-response step can be made to use less memory with a smaller `w_chunk` (`prepare_sampling(..., gn_kwargs={"w_chunk": 128})`).
+- The number of long chains. Each NUTS iteration costs about as many gradients as the trajectory has steps (around 130 with the coarse correction), and chains run one after another on a GPU. Warm up every start, then run long chains only in the regions found (one or two each).
 
 Measured costs of the emulator set-ups are in [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md#speed); `profile_forward_model` measures your own.

@@ -78,10 +78,11 @@ The most used names are re-exported by their packages:
    from spased.models import JaxSceneModel, PixelGrid, initialize_logmass_from_image
    from spased.observation import ImageObservation
    from spased.spectral import SpectralModel, SSPStars, SpeculatorContinuum, presets  # ...
-   from spased.fitting import run_jax_optimize, run_jax_nuts, profile_forward_model, diagnose_posterior
+   from spased.fitting import (run_multistart_optimize, prepare_sampling, run_jax_nuts,
+                               compare_chains, profile_forward_model, diagnose_posterior)
 
-The mass-matrix estimators and the preconditioning diagnostic are imported
-from ``spased.fitting.jax_sampling``. The old prior modules
+The other mass-matrix estimators are imported from
+``spased.fitting.jax_sampling``. The old prior modules
 (``spased.models.priors``, ``.spatial_priors``, ``.jax_priors``,
 ``.priors_beta``) still work as aliases. The JAX-dependent names are only exported
 when JAX is installed; the rest of the package imports without it.

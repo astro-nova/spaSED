@@ -22,9 +22,13 @@ A few settings make most of the difference:
   the AGN modules.
 * **Small image cutouts.** The PSF convolutions grow with the size of the
   images, and the largest images often dominate the profile.
-* **A good mass matrix and a moderate** ``max_tree_depth``. The cost of a
-  sample is the number of leapfrog steps, up to :math:`2^{d}-1`; with the block
-  mass matrix, a depth of 8 (at most 255 steps) is usually enough.
+* **Good sampler coordinates** (``prepare_sampling``: per-pixel blocks plus
+  the coarse-grid correction). The cost of a sample is the number of leapfrog
+  steps, up to :math:`2^{d}-1`; with both, trajectories in a 69×69 test fit
+  turned around after about 130 steps.
+* **Long chains only where they are needed.** Warm up every chain start, then
+  run one or two long chains per posterior region found, extending them with
+  ``continue_from`` instead of starting new chains with new warmups.
 * **The fast mass-matrix estimator**,
   :py:func:`~spased.fitting.jax_sampling.estimate_gn_block_diag_imm_fast`,
   which needs one backward pass per filter rather than one forward pass per
@@ -100,18 +104,23 @@ The symptoms of a sampler that is not mixing are a very small adapted step
 size, many leapfrog steps per sample, and a high tree-depth saturation. The
 usual remedies, roughly in order:
 
-1. **Make sure the MAP is converged.** Raise ``n_recenter`` and ``maxiter`` in
-   :py:func:`~spased.fitting.jax_sampling.run_jax_optimize`, and check that
-   the last stages gain little. A mass matrix estimated away from the mode is
-   poor, and ``assess_inverse_mass_matrix`` reports a negative smallest
-   eigenvalue in that case.
-2. **Use the block mass matrix** (``mass_chol``) if you are not already.
+1. **Use the full preconditioner**: ``mass_chol`` and ``coarse_correction``
+   from :py:func:`~spased.fitting.jax_sampling.prepare_sampling`, built at the
+   Jacobian-adjusted reference rather than at the MAP. The per-pixel blocks
+   alone miss smooth patterns that span many pixels, and trajectories then
+   run into the tree-depth limit.
+2. **Make sure the reference is converged.** ``assess_inverse_mass_matrix``
+   reports a negative smallest eigenvalue when it is not; rerun
+   ``prepare_sampling`` with a larger ``maxiter`` in ``reference_kwargs``.
 3. **Check the geometry** with
    :py:func:`~spased.fitting.jax_sampling.assess_inverse_mass_matrix`, which
-   says whether the remaining ill-conditioning is within pixels (a better
-   block would help) or across pixels (whitening would help).
-4. **Whiten the GMRF** for strongly smoothed parameters (``whiten_gmrf``), with
-   the mass matrix estimated with ``add_gmrf_diag=False``.
+   lists the parameters and pixels of the stiffest and softest directions:
+   within pixels (a block problem) or spread over many pixels (try a smaller
+   coarse ``patch``).
+4. **Let the chain settle.** Prior-dominated parameters in faint regions can
+   take several hundred iterations to relax from the reference; a drifting
+   warmup trace (``compare_chains``) needs a longer warmup, not a different
+   sampler.
 5. **Look for a parameter the data cannot constrain.** ``diagnose_posterior``
    shows which parameter groups have the largest gradients. A shared parameter
    that couples every pixel, or a parameter with a very wide prior and no data
@@ -120,6 +129,11 @@ usual remedies, roughly in order:
    signal-to-noise in the thousands can make float32 rounding visible to the
    sampler. Adding the floor is the first step; double precision is the last
    resort, and needs the memory for it.
+
+Chains that settle in clearly different places (``compare_chains`` reports
+several groups) are not a mixing problem that a longer run fixes: NUTS does
+not cross between well-separated posterior regions. Report the regions
+separately.
 
 Divergences are a different symptom: the step size is too large for part of
 the posterior. Raising ``target_acceptance`` (to 0.9, say) makes the adapted

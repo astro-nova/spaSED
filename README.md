@@ -51,7 +51,7 @@ spaSED is built as a layer on top of Prospector: it reuses Prospector's paramete
 | `spased.priors` | `TopHat`, `Normal`, ...; `SpatialPrior`, `GMRFPrior`, `RadialAGNPrior`, `SpatialPriorSet` | All priors: the per-parameter distributions and the spatial priors (one module each: `gmrf_prior`, `agn_prior`), GMRF whitening |
 | `spased.priors.parameter_prior` | `build_parameter_log_prior` | JAX log-densities of the parameter priors |
 | `spased.models.image_geometry` | overlap matrices, `resample_flux`, `resample_psf` | Exact pixel geometry for resampling images and PSFs |
-| `spased.fitting.jax_sampling` | `run_jax_optimize`, `estimate_gn_block_diag_imm_fast`, `run_jax_nuts`, ... | MAP, mass-matrix estimation and NUTS |
+| `spased.fitting.jax_sampling` | `run_multistart_optimize`, `prepare_sampling`, `run_jax_nuts`, ... | MAP, sampler coordinates and NUTS |
 | `spased.fitting.diagnostics` | `profile_forward_model`, `diagnose_posterior` | Timing and posterior checks before a long run |
 
 ### Design notes
@@ -81,8 +81,8 @@ from spased.priors import GMRFPrior, lambda_from_pixel_sigma
 from spased.observation import ImageObservation
 from spased.spectral import (SpectralModel, SSPStars, DelayedTauSFH, NebularLines,
                              NebularContinuum, DustAttenuation, age_of_universe_yr)
-from spased.fitting import run_jax_optimize, run_jax_nuts
-from spased.fitting.jax_sampling import estimate_gn_block_diag_imm_fast
+from spased.fitting import (run_multistart_optimize, prepare_sampling, run_jax_nuts,
+                            compare_chains)
 
 # 1. The model grid: 40 x 40 pixels of 0.05", a 2" x 2" field
 grid = PixelGrid(n_x=40, n_y=40, pixel_scale=0.05)
@@ -130,17 +130,23 @@ smoothing = {"logmass": 750, "logzsol": 200,                    # 0.1 dex and 0.
              "tau": lambda_from_pixel_sigma(0.5, params["tau"]["prior"])}    # 0.5 Gyr steps
 spatial_priors = [GMRFPrior(smoothing=smoothing)]
 
-# 6. MAP, then a per-pixel Gauss-Newton mass matrix at the MAP
-map_result, _ = run_jax_optimize(obs_list, model, sm, spatial_priors=spatial_priors)
-model.set_parameters(map_result["theta_map"])
-mass_chol, _, _ = estimate_gn_block_diag_imm_fast(
-    obs_list, model, sm, u_map=map_result["u_map"], spatial_priors=spatial_priors)
+# 6. MAP from several starts (inspect ms before going on)
+ms = run_multistart_optimize(obs_list, model, sm, spatial_priors=spatial_priors)
 
-# 7. NUTS, preconditioned with the block mass matrix
+# 7. Sampler coordinates: reference point, per-pixel blocks, coarse-grid correction
+prep = prepare_sampling(obs_list, model, sm, ms, spatial_priors=spatial_priors)
+
+# 8. Warmup of every chain start, then compare the warmup traces
+warmups = [run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
+                        mass_chol=prep["mass_chol"],
+                        coarse_correction=prep["coarse_correction"], warmup_only=True,
+                        **{k: v for k, v in start.items() if k != "label"})[0]
+           for start in prep["chain_starts"]]
+cmp = compare_chains([w["trace"][-300:] for w in warmups], model)
+
+# 9. Production for one chain per region found, then posterior maps
 result, _ = run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
-                         mass_chol=mass_chol, num_warmup=500, num_samples=1000)
-
-# 8. Posterior maps
+                         warmup_result=warmups[cmp["groups"][0][0]], num_samples=2000)
 idx = model.theta_index
 logmass = result["samples"][:, idx["logmass"]].reshape(-1, grid.n_y, grid.n_x)
 print(np.median(logmass, axis=0))
@@ -445,39 +451,28 @@ For a 10x10 grid with a typical parameter set:
 | `dust_index` | shared | 1 |
 | **Total** | | **501** |
 
-A 7-bin continuity SFH in place of `tage` and `tau` has 6 `logsfr_ratios` per pixel, 901 in total. This is a high-dimensional problem, which is why the fitting relies on gradients, spatial priors and a good mass matrix. The count grows with the number of model pixels, so the grid should be no finer than the data need.
+A 7-bin continuity SFH in place of `tage` and `tau` has 6 `logsfr_ratios` per pixel, 901 in total. This is a high-dimensional problem, which is why the fitting relies on gradients, spatial priors and well-chosen sampling coordinates. The count grows with the number of model pixels, so the grid should be no finer than the data need.
 
 ## Fitting
 
-The recommended workflow has three stages: find the MAP, estimate a per-pixel mass matrix there, and run NUTS preconditioned with it.
+The recommended workflow has four stages, each a separate call so that its output can be checked before the next one: find the MAP, build the sampler's coordinates, warm up every chain, then sample. [EXAMPLES.md](EXAMPLES.md#the-map) goes through them on a full example.
 
-1. **MAP.** `run_jax_optimize(observations, model, sps, spatial_priors=...)` runs L-BFGS on exact JAX gradients. It returns a dict with `theta_map` (physical units), `u_map` (the unconstrained optimum, which the mass-matrix estimators take), the absolute `log_posterior` and the optimiser history. It maximises the density in physical parameter space (without the transform's Jacobian). Useful options are `maxiter`, `tol` and `n_recenter`.
-2. **Mass matrix.** Neighbouring parameters in one pixel (mass, age, dust, metallicity) are strongly correlated, which a diagonal mass matrix cannot capture. `estimate_gn_block_diag_imm_fast(observations, model, sps, u_map=..., spatial_priors=...)` builds a Gauss-Newton estimate of the posterior curvature for each pixel's block of parameters and returns `(mass_chol, inverse_mass_blocks, info)`, where `mass_chol` holds the per-pixel Cholesky factors. It is exact for the data term and much cheaper than the reference implementation `estimate_gn_block_diag_imm`, which is worth comparing against once on a small grid. `info["n_jittered"]` should be close to 0; a large value means many blocks are nearly singular.
-3. **NUTS.** `run_jax_nuts(observations, model, sps, spatial_priors=..., mass_chol=mass_chol)` samples in coordinates stretched by `mass_chol`, with step-size adaptation during warmup (`adapt_imm_with_mass_chol=True` also adapts a diagonal mass matrix on top). Without `mass_chol` it uses ordinary window adaptation of a diagonal mass matrix. Set `model.theta` to the MAP before sampling: the sampling coordinates are centred there (`center_at_init=True`).
+1. **MAP.** `run_multistart_optimize(observations, model, sps, spatial_priors=...)` runs L-BFGS on exact JAX gradients from the current parameters and several dispersed starts (`make_map_starts`). Each start is optimized in two stages, `logmass` first and then everything, and the distinct optima are listed (`ms["best"]`, `ms["distinct"]`, and per start the log-posterior, termination message and projected gradient). A single optimization (`run_jax_optimize`) can stop in a local optimum well below the best one. In float32, `success=False` is common at a usable optimum (the line search gives up first).
+2. **Sampler coordinates.** `prepare_sampling(observations, model, sps, ms, spatial_priors=...)`:
+   - finds the **reference point**: the posterior mode in the sampler's own unbounded coordinates (`run_jax_optimize(..., jacobian=True)`, started from the best optimum). The MAP often puts parameters on their bounds, where the geometry is poor; the reference is inside them. `model.theta` is left there, and the sampler centres its coordinates on it.
+   - builds **per-pixel blocks** `mass_chol` (`estimate_gn_block_diag_imm_fast`, Gauss-Newton curvature of each pixel's parameters; `prep["gn_info"]["n_jittered"]` should be close to 0) and the **coarse-grid correction** (`estimate_coarse_correction`), which adds the curvature of smooth patterns spanning many pixels that the blocks miss (GMRF-held patterns in faint regions, PSF-coupled ones).
+   - **checks** the result with `assess_inverse_mass_matrix` (Lanczos condition number; about 100 is good, thousands mean long trajectories).
+   - lists the **chain starts**: the reference with a random offset (twice) and each distinct optimum.
+3. **Warmup.** `run_jax_nuts(..., mass_chol=..., coarse_correction=..., warmup_only=True)` for each start. It tunes the step size (the coordinates already carry the mass matrix) and gives the chain time to settle (`num_warmup=1000` by default). `warmup["trace"]` holds the positions; `compare_chains` on the traces shows whether each chain has settled (drift) and which chains sit in different posterior regions (groups). NUTS does not move between separate regions, so each region is sampled by the chains that settled in it and reported on its own.
+4. **Sampling.** `run_jax_nuts(..., warmup_result=warmup, num_samples=...)` for one or two chains per region. `result["continue_from"]` extends a chain with no new warmup (`continue_from=...`), so a long chain can run in chunks that are saved as they finish. Warmup and continuation results contain only NumPy arrays and can be pickled.
 
-```python
-map_result, _ = run_jax_optimize(obs_list, model, sm, spatial_priors=spatial_priors,
-                                 maxiter=10000, tol=1e-4)
-model.set_parameters(map_result["theta_map"])
+Collective slice moves are on by default (`slice_moves="auto"`): every iteration, a few smooth patterns of one parameter (a constant shift, radial ramps) get an exact one-dimensional slice update. They speed up the slow galaxy-wide directions (about 2× more effective samples per hour in a 69×69 test fit, for 7–18% more time per iteration), but do not move chains between regions.
 
-mass_chol, _, gn_info = estimate_gn_block_diag_imm_fast(
-    obs_list, model, sm, u_map=map_result["u_map"], spatial_priors=spatial_priors)
-
-warmup, _ = run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
-                         mass_chol=mass_chol, initial_step_size=0.1,
-                         num_warmup=500, max_tree_depth=8, warmup_only=True)
-result, _ = run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
-                         mass_chol=mass_chol, warmup_result=warmup,
-                         num_samples=2000, max_tree_depth=8)
-print(f"divergences {result['divergences'].sum()}, "
-      f"mean acceptance {result['acceptance_rate'].mean():.2f}")
-```
-
-Warming up and sampling in two calls lets you check the adapted step size before a long run; a single call without `warmup_only` does both. The result holds `samples` `(num_samples, ndim)` in physical units, `log_posterior` (relative to the centring point; add `result["lnp_offset"]` for absolute values), `step_size`, `inverse_mass_matrix`, `acceptance_rate`, `num_steps` and `divergences`.
+The result holds `samples` `(num_samples, ndim)` in physical units, `log_posterior` (relative to the centring point; add `result["lnp_offset"]` for absolute values), `step_size`, `inverse_mass_matrix`, `acceptance_rate`, `num_steps`, `divergences`, `tree_depth_saturation` (should be near 0) and `continue_from`. After sampling, `compare_chains(chains, model, observations, sps, spatial_priors=...)` reports R-hat per regional summary; within a region it should be close to 1 before the maps are used.
 
 ### Whitening the GMRF
 
-With strong smoothing, the GMRF couples each parameter across the whole grid. `whiten_gmrf={name: λ}` (accepted by `run_jax_nuts` and `build_log_posterior_fn`) samples those parameters in a 2D-DCT basis in which the GMRF is diagonal. The λ values must match the `GMRFPrior`. It combines with `mass_chol`; in that case estimate the mass matrix with `add_gmrf_diag=False` (the whitening already accounts for the GMRF) and keep `add_bijection_diag=True`:
+Not part of the default set-up: with the coarse-grid correction it is not needed, and in the fit that motivated that correction, whitening all parameters made the geometry worse (it over-stretches the data-dominated patterns). With strong smoothing, the GMRF couples each parameter across the whole grid. `whiten_gmrf={name: λ}` (accepted by `run_jax_nuts` and `build_log_posterior_fn`) samples those parameters in a 2D-DCT basis in which the GMRF is diagonal. The λ values must match the `GMRFPrior`. It combines with `mass_chol`; in that case estimate the mass matrix with `add_gmrf_diag=False` (the whitening already accounts for the GMRF) and keep `add_bijection_diag=True`:
 
 ```python
 mass_chol, _, _ = estimate_gn_block_diag_imm_fast(
@@ -488,11 +483,11 @@ result, _ = run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
                          num_samples=2000)
 ```
 
-These are changes of coordinates only: they affect how efficiently the sampler explores, not the posterior. `assess_inverse_mass_matrix` measures how well a given mass matrix (with or without `mass_chol` and whitening) conditions the posterior at the MAP, which is a quick way to compare choices before a long run. See [docs/review/preconditioning.rst](docs/review/preconditioning.rst) and [docs/review/sampling.rst](docs/review/sampling.rst) for the reasoning.
+These are changes of coordinates only: they affect how efficiently the sampler explores, not the posterior. `assess_inverse_mass_matrix` measures how well a given mass matrix (with or without `mass_chol`, the coarse correction and whitening) conditions the posterior at the reference, which is a quick way to compare choices before a long run. See [docs/review/preconditioning.rst](docs/review/preconditioning.rst) and [docs/review/sampling.rst](docs/review/sampling.rst) for the reasoning.
 
 ### Precision
 
-The fit runs in float32, which is what fits in GPU memory for realistic grids. Three things keep float32 accurate enough for NUTS: the matrix products in the forward model use full float32 precision (not the TF32 mode of recent GPUs), the log-posterior is evaluated relative to a reference point (the MAP, via `center_at_init`), and an `error_floor` of 1–2% on the images caps the signal-to-noise of each pixel near the accuracy of the stellar population models themselves (and of the emulator, when it is used). float64 is available through `jax.config.update("jax_enable_x64", True)` before importing the model, at twice the memory.
+The fit runs in float32, which is what fits in GPU memory for realistic grids. Three things keep float32 accurate enough for NUTS: the matrix products in the forward model use full float32 precision (not the TF32 mode of recent GPUs), the log-posterior is evaluated relative to a reference point (the model's parameters when sampling starts, i.e. the reference from `prepare_sampling`, via `center_at_init`), and an `error_floor` of 1–2% on the images caps the signal-to-noise of each pixel near the accuracy of the stellar population models themselves (and of the emulator, when it is used). float64 is available through `jax.config.update("jax_enable_x64", True)` before importing the model, at twice the memory.
 
 ### Diagnostics
 
@@ -596,7 +591,7 @@ spased/
     jax_speculator_basis.py   # legacy emulator-only source (still accepted as sps)
     fsps_components.py      # FSPS component spectra for component_sed
   fitting/
-    jax_sampling.py         # run_jax_optimize, mass-matrix estimators, run_jax_nuts
+    jax_sampling.py         # MAP (multi-start), prepare_sampling, mass-matrix estimators, run_jax_nuts
     diagnostics.py          # profile_forward_model, diagnose_posterior
     jax_chees.py            # ChEES HMC (experimental, not maintained)
   plotting/                 # SED and SFH plots

@@ -19,7 +19,7 @@ The old numpy 2D backend (`SceneModel` + numpy `SpeculatorBasis`, for emcee/dyne
 The JAX path runs in **float32 by default** (fast on GPU). Three things make float32 NUTS viable; the first two are built in, the third is the default:
 
 1. **True-fp32 matmuls.** On **Ampere+ GPUs only**, JAX silently runs float32 matmuls on TF32 tensor cores (10-bit mantissa, ~1e-3 relative error). For high-SNR pixels that is O(1)·sigma of *prediction noise*, which makes the chi2/NUTS energy stochastic and collapses the step size. The speculator NN and the filter projection now pass `precision=jax.lax.Precision.HIGHEST` explicitly (negligible cost; these matmuls are small). Pre-Ampere GPUs (e.g. V100) were never affected — this fix changes nothing there.
-2. **Reference centering** (`u_ref` in `build_log_posterior_fn`, `center_at_init=True` in `run_jax_nuts`/`run_jax_chees`): sampling coordinates become offsets from the MAP (so leapfrog positions are O(1) instead of O(|L^T u_map|) ~ 1e3-1e4 where float32 updates quantize), and the data term is computed in delta-chi2 form (each summand O(1) instead of an O(1e4-1e6) total). Posterior unchanged; `result["log_posterior"]` is relative to the reference, with the constant in `result["lnp_offset"]`. **Set `model.theta` to the MAP before sampling** so the reference is the mode. When resuming from `warmup_result`, the stored `u_ref` is reused automatically — don't reset `model.theta` between warmup and production (the stored reference wins anyway).
+2. **Reference centering** (`u_ref` in `build_log_posterior_fn`, `center_at_init=True` in `run_jax_nuts`/`run_jax_chees`): sampling coordinates become offsets from the reference (so leapfrog positions are O(1) instead of O(|L^T u_map|) ~ 1e3-1e4 where float32 updates quantize), and the data term is computed in delta-chi2 form (each summand O(1) instead of an O(1e4-1e6) total). Posterior unchanged; `result["log_posterior"]` is relative to the reference, with the constant in `result["lnp_offset"]`. `model.theta` must be the reference before sampling (`prepare_sampling` leaves it at the Jacobian-adjusted mode). When resuming from `warmup_result` / `continue_from`, the stored `u_ref` and transforms are reused automatically (the stored reference wins over `model.theta`).
 3. The intrinsic float32 floor: predicted fluxes carry ~1e-5 relative rounding (`exp` of the log-spectrum + fp32 accumulation over the wavelength grid), i.e. ~1e-5·SNR per pixel in chi units. With max-pixel SNR ≲ few hundred this contributes ≪1 to the energy error and float32 mixes; for SNR ≳ few thousand the accumulated energy noise approaches O(1). Before reaching for float64, note that SNR ≳ 100 per pixel already exceeds the **speculator emulator's ~1% accuracy** — such data should carry an `error_floor` (~0.01–0.02, see `ImageObservation`) on statistical grounds anyway, which as a side effect caps SNR and keeps float32 comfortably inside budget.
 
 For float64, enable at the top of your script **before importing the model**: `import jax; jax.config.update("jax_enable_x64", True)`. All dtype-sensitive arrays go through `_float_dtype()` (in `jax_scene_model.py`, `jax_speculator_basis.py`, `priors/gmrf_prior.py`, `priors/agn_prior.py`, `jax_sampling.py`, `jax_chees.py`, `diagnostics.py`), which returns float64 when x64 is enabled and float32 otherwise. `spased.spectral` does not use `_float_dtype()`: it builds its arrays at JAX's default float, which follows the same x64 switch (fine at float32; float64 runs of the full model don't fit on the GPU anyway). `run_jax_nuts` reports tree-depth saturation; if it's still high despite centering + `mass_chol`, check the geometry with `assess_inverse_mass_matrix` (Lanczos) and add a `coarse_correction` (below).
@@ -95,7 +95,8 @@ spased/
     image_noise.py          # IndependentGaussian (the scene likelihood's image noise model), image_noise(obs)
   fitting/
     fitting.py              # lnprobfn, fit_model (dispatch; jax_hmc -> run_jax_nuts)
-    jax_sampling.py         # run_jax_nuts, MAP optimize, IMM estimators (diag/block/GN)
+    jax_sampling.py         # MAP (run_jax_optimize, run_multistart_optimize), prepare_sampling,
+                            # IMM estimators (diag/block/GN), coarse correction, assess, run_jax_nuts
     jax_chees.py            # ChEES adaptive HMC -- experimental, never worked reliably; not maintained
 ```
 
@@ -108,6 +109,17 @@ Flattening is confined to the numerical boundary, the free-parameter vector `the
 **`logmass` vs `mass`**: The model accepts `logmass` (log10 Msun) as a spatial parameter. When present, the forward model uses it directly (`logmass * ln10` instead of `log(10**logmass)`), producing exact gradients and equalizing parameter scales. Use `initialize_logmass_from_image()` to set spatially varying initial values from a reference-band Sersic fit.
 
 For a 10x10 grid, typical ndim ~900. JAX+NUTS is recommended for grids >= 10x10.
+
+### Default fitting pipeline
+
+Four separate calls, so each output can be inspected before the next (EXAMPLES.md section 2, docs/tutorial/fitting.rst):
+
+1. `run_multistart_optimize` — staged (logmass first) L-BFGS from the current theta + dispersed starts; lists distinct optima, termination messages, projected gradients (`success=False` is common in float32 at a usable optimum).
+2. `prepare_sampling(obs, model, sps, map_result)` — Jacobian-adjusted reference from the best optimum (left in `model.theta`), `mass_chol` + `coarse_correction` there, `assess_inverse_mass_matrix` (cond ~100 good), and `chain_starts` (reference + jitter ×2, one per distinct optimum).
+3. `run_jax_nuts(..., warmup_only=True)` per chain start (`num_warmup=1000` default: outskirt params need >750 iterations to settle from the reference) → picklable result with `trace`; `compare_chains` on the traces (drift + groups = posterior regions).
+4. `run_jax_nuts(..., warmup_result=w)` for 1–2 chains per region, extended in chunks with `continue_from=result["continue_from"]` (exact continuation, picklable). Regions are reported separately; their weights can't be computed cheaply (fitted-map/BAR and Laplace both fail by thousands of nats in ~24k dims).
+
+`slice_moves="auto"` (default): collective slice moves on whenever the model has free spatial params (~2× ESS/h on the slowest regional summaries, +7–18% per iteration; they don't cross regions). Budget: one chain saturates the GPU (no batching gain); 69×69 ≈ 2.7 s/iteration with T (~130 leapfrog steps). Background and numbers: `nuts_geometry_investigation.md`.
 
 ### Reparameterizations for HMC (optional)
 

@@ -24,7 +24,7 @@ spectrum of one model pixel and its synthetic photometry, before the PSF:
 
 .. code-block:: python
 
-   sed = model.pixel_sed(map_result["theta_map"], obs_list, sm, pixel=(20, 20))
+   sed = model.pixel_sed(ms["best"]["theta_map"], obs_list, sm, pixel=(20, 20))
    sed["wavelength"]          # observed frame, Angstrom
    sed["spectrum"]            # f_nu in maggies, continuum and lines
    sed["phot"]                # the spectrum projected through each filter
@@ -52,7 +52,7 @@ directly:
 
 .. code-block:: python
 
-   ap = model.aperture_sed(map_result["theta_map"], obs_list, sm, pixel=(20, 20), radius=0.3)
+   ap = model.aperture_sed(ms["best"]["theta_map"], obs_list, sm, pixel=(20, 20), radius=0.3)
    ap["phot_obs"], ap["phot_unc"]     # observed aperture photometry and its uncertainty
    ap["phot_model"]                   # model photometry, through each band's PSF and pixels
    ap["spectrum"]                     # the model spectrum summed over the aperture
@@ -130,7 +130,7 @@ individual draws:
    samples = result["samples"]
    draws = samples[rng.choice(len(samples), min(100, len(samples)), replace=False)]
    seds = [model.aperture_sed(t, obs_list, sm, pixel=(20, 20), radius=0.3) for t in draws]
-   best = model.aperture_sed(map_result["theta_map"], obs_list, sm, pixel=(20, 20), radius=0.3)
+   best = model.aperture_sed(ms["best"]["theta_map"], obs_list, sm, pixel=(20, 20), radius=0.3)
 
    ax, residual_ax = plot_scene_sed(samples=seds, best_fit=best, N_samples=10)
 
@@ -194,7 +194,7 @@ parameter vector on the model grid:
 
    import matplotlib.pyplot as plt
 
-   model.set_parameters(map_result["theta_map"])
+   model.set_parameters(ms["best"]["theta_map"])
    out = sm.evaluate(model.params, n_pix=grid.n_pix, return_channels=True)
    i = 20 * grid.n_x + 20
    fig, ax = plt.subplots()
@@ -237,7 +237,7 @@ passed as ``age_model``:
    from spased.sources.fsps_components import ProspectorAlphaComponents
    from spased.plotting.sed import plot_scene_components
 
-   csed = model.component_sed(map_result["theta_map"], sm, pixel=(20, 20), radius=0.3,
+   csed = model.component_sed(ms["best"]["theta_map"], sm, pixel=(20, 20), radius=0.3,
                               observations=obs_list,
                               age_ranges=[(0, 1e8), (1e8, 1e9), (1e9, 14e9)],
                               age_model=ProspectorAlphaComponents())
@@ -285,7 +285,7 @@ costs about ``6 + n_age`` FSPS calls.
 .. code-block:: python
 
    comps = ProspectorAlphaComponents()
-   csed = model.component_sed(map_result["theta_map"], comps, pixel=(20, 20), radius=0.3,
+   csed = model.component_sed(ms["best"]["theta_map"], comps, pixel=(20, 20), radius=0.3,
                               sps=sm, observations=obs_list)
    ax, ratio_ax = plot_scene_components(best_fit=csed)
 

@@ -4,6 +4,36 @@ Unreleased (NUTS geometry and pipeline tools, 2026-10-01)
 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 From the NUTS geometry investigation (``nuts_geometry_investigation.md``).
 
+- **New default fitting pipeline** (README, EXAMPLES.md section 2, tutorial):
+  ``run_multistart_optimize`` → ``prepare_sampling`` → ``run_jax_nuts(...,
+  warmup_only=True)`` per chain start → ``compare_chains`` on the warmup
+  traces → ``run_jax_nuts(..., warmup_result=...)`` and ``continue_from=``
+  for one or two chains per posterior region.
+- New ``prepare_sampling(observations, model, sps, map_result)``: the
+  Jacobian-adjusted reference from the best optimum, ``mass_chol`` and the
+  coarse correction there, ``assess_inverse_mass_matrix``, and the list of
+  chain starts (reference + jitter, one per distinct optimum).
+- ``run_jax_nuts``: **default changes** ``num_warmup=1000`` (was 500) and
+  ``slice_moves="auto"`` (was off: collective slice moves now run whenever
+  the model has free spatial parameters; pass ``None`` for the old
+  behaviour).
+- ``run_jax_nuts(continue_from=result["continue_from"])`` extends a finished
+  production run (same position, step size, transforms, advanced random key)
+  with no new warmup; ``continue_from["n_draws"]`` counts the draws.
+- ``run_jax_nuts(warmup_only=True)`` now returns the warmup trace (``trace``
+  in physical units, ``trace_log_posterior``, ``trace_iteration``;
+  ``warmup_trace_every``) and a picklable result: ``constrain_fn`` was
+  removed and ``last_state`` is None (the NUTS state is rebuilt from
+  ``position`` on resume). Older warmup results with ``last_state`` still
+  resume.
+- The step-size warmup of ``run_jax_nuts`` shows a tqdm progress bar (step
+  size, leapfrog steps, recent acceptance, divergences) instead of periodic
+  prints when tqdm is installed.
+- ``run_multistart_optimize`` reports each start's termination message,
+  projected gradient and iteration count.
+- ``prepare_sampling`` and ``estimate_gn_block_diag_imm_fast`` are exported
+  from ``spased.fitting``.
+
 - New coarse-grid correction: ``estimate_coarse_correction`` builds the
   coarse curvature ``S = V^T A V`` (piecewise-constant patches, one HVP per
   coarse unknown); ``run_jax_nuts`` / ``build_log_posterior_fn`` /
