@@ -866,9 +866,9 @@ def assess_inverse_mass_matrix(observations, model, sps,
     ``cond`` is a **lower bound**.
 
     Trajectory estimates are **heuristics**. The NUTS step size is set by the
-    stiff end and the dimension, ``eps ~ (1.4-2.1) d^{-1/4} / sqrt(lambda_max)``
-    (calibrated on one fit; pass the actual adapted ``step_size`` for a
-    better estimate); the softest direction then needs between a quarter and
+    stiff end and the dimension, ``eps ~ (1.4-3.4) d^{-1/4} / sqrt(lambda_max)``
+    (the range seen in one fit at different references; pass the actual
+    adapted ``step_size`` for a better estimate); the softest direction then needs between a quarter and
     a half period, ``pi / (2 eps sqrt(lambda_min))`` to
     ``pi / (eps sqrt(lambda_min))`` leapfrog steps.
 
@@ -986,7 +986,7 @@ def assess_inverse_mass_matrix(observations, model, sps,
         eps_kind = "given"
     elif lam_max > 0:
         c = ndim ** -0.25 / np.sqrt(lam_max)
-        eps = (1.4 * c, 2.1 * c)
+        eps = (1.4 * c, 3.4 * c)
         eps_kind = "heuristic"
     else:
         eps, eps_kind = (np.nan, np.nan), "unavailable"
