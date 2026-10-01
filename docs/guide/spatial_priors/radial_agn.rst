@@ -44,7 +44,7 @@ a Gaussian around :math:`x_{\rm off}` whose width shrinks as
 A few things to keep in mind:
 
 * :math:`x_{\rm off}` is the lower bound of the parameter's prior by default:
-  0 for ``fagn`` or ``fagn_bbb`` with a ``TopHat(0, ...)`` prior, the floor of
+  0 for ``fagn`` or ``fagn_bbb`` with a ``TopHat(mini=0, maxi=...)`` prior, the floor of
   the range for ``log_fagn_bbb``. With an absolute amplitude such as
   ``log_lagn_5500``, name it in ``param_names`` and set ``off_values`` to a
   luminosity that is negligible in your images.

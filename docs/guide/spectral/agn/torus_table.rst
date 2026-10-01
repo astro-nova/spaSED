@@ -66,9 +66,9 @@ parameter per table axis, with the axis midpoint as default. For SKIRTOR:
 Physics
 -------
 
-SKIRTOR (Stalevski et al. 2012, 2016) models the torus as a two-phase medium,
+SKIRTOR (`Stalevski et al. 2012 <Stalevski et al. (2012)_>`_, 2016) models the torus as a two-phase medium,
 clumps embedded in a smooth component, with 3D radiative transfer. The
 templates are interpolated multilinearly over every axis, clamped at the
 edges, and renormalised to unit luminosity on the model grid.
 
-References: Stalevski et al. (2012, MNRAS 420, 2756; 2016, MNRAS 458, 2288).
+References: `Stalevski et al. (2012)`_; `Stalevski et al. (2016)`_.

@@ -13,7 +13,11 @@ Create
 
    sm = SpectralModel([..., DustAttenuation("power_law", birth="dust1"),
                        cf00_dust_derived()])                  # tau_V_total, mu
-   sm = SpectralModel([..., DustAttenuation("calzetti"),
+   from spased.spectral import Screen, Parameter
+
+   same_curve = Screen(lambda p, xp: p["dust_ratio"] * p["dust2"], "calzetti",
+                       params=(Parameter("dust_ratio", 1.0),))
+   sm = SpectralModel([..., DustAttenuation("calzetti", screens={"birth": same_curve}),
                        bagpipes_dust_derived(type="Calzetti")])   # Av, eta
 
 Parameters
@@ -32,25 +36,25 @@ Parameters
    * - ``tau_V_total``
      - total :math:`\tau_V` seen by young stars (``cf00_dust_derived``)
      - 1
-     - ``T(0, 4)``
+     - ``TopHat(mini=0, maxi=4)``
      - 0.5
      - spatial
    * - ``mu``
      - fraction of it in the diffuse ISM
      - 0.6
-     - ``T(0.1, 1)``
+     - ``TopHat(mini=0.1, maxi=1)``
      - 0.3
      - shared
    * - ``Av``
      - diffuse attenuation, mag (``bagpipes_dust_derived``)
      - 1
-     - ``T(0, 4)``
+     - ``TopHat(mini=0, maxi=4)``
      - 0.3
      - spatial
    * - ``eta``
      - total / diffuse attenuation of young stars
      - 1
-     - ``T(1, 3)`` (:math:`\eta \geq 1`)
+     - ``TopHat(mini=1, maxi=3)`` (:math:`\eta \geq 1`)
      - 2
      - shared
 
@@ -63,14 +67,12 @@ Physics
 
 ``cf00_dust_derived`` sets ``dust2 = mu * tau_V_total`` and
 ``dust1 = (1 - mu) * tau_V_total`` (use it with ``birth="dust1"``), the
-parameterisation of Charlot & Fall (2000) and of MAGPHYS (da Cunha et al.
-2008).
+parameterisation of `Charlot & Fall (2000)`_ and of MAGPHYS (`da Cunha et al. 2008 <da Cunha et al. (2008)_>`_).
 
 ``bagpipes_dust_derived`` sets ``dust2 = Av / 1.0857`` and
 ``dust_ratio = eta - 1``, so that young stars see ``eta`` times the diffuse
-attenuation in total. This matches Bagpipes exactly only if the birth-cloud
-screen uses the same curve as the diffuse one; by default it is a power law
-(:doc:`birth_cloud`).
+attenuation in total. This matches Bagpipes only if the birth-cloud screen
+uses the same curve as the diffuse one, as in the example above; the default
+birth-cloud screen is a power law (:doc:`birth_cloud`).
 
-References: [CharlotFall2000]_; da Cunha, Charlot & Elbaz
-(2008, MNRAS 388, 1595); Carnall et al. (2018, MNRAS 480, 4379).
+References: `Charlot & Fall (2000)`_; `da Cunha et al. (2008)`_; `Carnall et al. (2018)`_.

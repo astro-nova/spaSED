@@ -29,7 +29,7 @@ Parameters
    * - ``burst_logage``
      - age of the burst, log10 yr
      - 8
-     - ``T(6, log10(t_univ_yr))``
+     - ``TopHat(mini=6, maxi=log10(t_univ_yr))``
      - 9
      - spatial
 

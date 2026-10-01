@@ -14,9 +14,14 @@ Create
 Parameters
 ----------
 
+The curve's own parameters come first, then the parameters of the birth-cloud and
+AGN screens, which every ``DustAttenuation`` has (:doc:`index`). The last
+column gives the values that reproduce the set-up the curve was designed for
+(below).
+
 .. list-table::
    :header-rows: 1
-   :widths: 15 25 10 20 15 15
+   :widths: 12 22 7 19 9 14 17
 
    * - Parameter
      - Meaning
@@ -24,27 +29,79 @@ Parameters
      - Suggested prior
      - Suggested start
      - Usually
+     - foreground screen
    * - ``dust2``
      - :math:`\tau_V` of the diffuse screen
      - 0
-     - ``T(0, 4)``
+     - ``TopHat(mini=0, maxi=4)``
      - 0.3
      - spatial
+     - free
    * - ``dust_R_V``
      - :math:`R_V`
      - 3.1
-     - illustrative ``T(2, 6)``
+     - illustrative ``TopHat(mini=2, maxi=6)``
      - 3.1
      - fixed
+     - 3.1 (Milky Way)
+   * - ``dust_ratio``
+     - birth-cloud :math:`\tau_V` / ``dust2`` (:doc:`birth_cloud`)
+     - 1
+     - ``ClippedNormal(mean=1, sigma=0.3, mini=0, maxi=2)`` (Prospector-α)
+     - 1
+     - fixed, or shared
+     - **0**
+   * - ``dust1_index``
+     - power-law index of the birth-cloud screen
+     - −1
+     - —
+     - −1
+     - fixed
+     - —
+   * - ``dust4``
+     - :math:`\tau_V` of the AGN screen (:doc:`agn_screen`); acts only on AGN components
+     - 0
+     - illustrative ``TopHat(mini=0, maxi=4)``
+     - 0.5
+     - fixed at 0 without an AGN
+     - 0
+   * - ``dust4_index``
+     - power-law index of the AGN screen
+     - −0.8
+     - —
+     - −0.8
+     - fixed
+     - —
+
+This curve has a fixed shape and **no** ``dust_index``; passing one to
+``scene_configs`` raises an error (``Not parameters of this model``). Use
+:doc:`salim18` or :doc:`power_law` for a free slope.
 
 Physics
 -------
 
-Fitzpatrick (1999) built the curve from the Fitzpatrick & Massa (1990) UV
+`Fitzpatrick (1999)`_ built the curve from the `Fitzpatrick & Massa (1990)`_ UV
 parameterisation joined to a cubic spline through optical and infrared anchor
 points, all depending on :math:`R_V`. Like :doc:`ccm89`, it is an extinction
 curve. It is valid from about 1000 Å to 3.3 µm and clamped outside;
 renormalised so that :math:`\tau(5500\,\text{Å})` equals ``dust2``. The
 coefficients were cross-checked against the ``dust_extinction`` package.
 
-Reference: Fitzpatrick (1999, PASP 111, 63).
+Original set-up and screens
+---------------------------
+
+This is an *extinction* curve, measured towards individual stars in the
+Milky Way: a screen of dust in front of a point source, with the light
+scattered out of the beam counted as lost. It suits dust in front of the
+light, rather than mixed with it.
+
+By default spaSED uses it as the diffuse screen, with the birth-cloud
+screen in front of young stars (:doc:`index`). For a pure foreground
+screen in front of all the light:
+
+.. code-block:: python
+
+   DustAttenuation("f99")
+   # in scene_configs: "dust_ratio": {"init": 0.0}   (fixed: no birth-cloud screen)
+
+Reference: `Fitzpatrick (1999)`_.

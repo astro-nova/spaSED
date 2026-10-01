@@ -726,6 +726,13 @@ class JaxSceneModel:
     pixel_grid : PixelGrid
         Model pixel grid.
 
+    verbose : int or bool, optional
+        Default output level of the fitting functions this model is passed
+        to (their ``verbose=None``): 0 / False silent, 1 / True (default)
+        progress bars and short summaries, 2 / ``"debug"`` full diagnostics.
+        Can be changed later (``model.verbose = 2``); an explicit ``verbose=``
+        in a call overrides it.
+
     **kwargs
         Initial values overriding the configured ``init`` (``name=value``,
         broadcast like ``init``).

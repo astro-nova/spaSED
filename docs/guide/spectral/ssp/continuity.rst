@@ -3,7 +3,7 @@ Continuity SFH
 
 A non-parametric history: a constant star formation rate in each of a fixed
 set of age bins, parameterised by the ratios of the SFRs of adjacent bins
-(Leja et al. 2019). The Prospector-α model.
+(`Leja et al. 2019 <Leja et al. (2019)_>`_). The Prospector-α model.
 
 Create
 ------
@@ -38,7 +38,7 @@ Parameters
      - ``nbins - 1`` values, :math:`\log_{10}(\mathrm{SFR}_j/\mathrm{SFR}_{j+1})`,
        youngest first
      - 0 (constant SFR)
-     - ``T(-5, 5)``, or ``ClippedNormal(mean=0, sigma=0.3, mini=-5, maxi=5)``
+     - ``TopHat(mini=-5, maxi=5)``, or ``ClippedNormal(mean=0, sigma=0.3, mini=-5, maxi=5)``
        to prefer smooth histories
      - 0
      - spatial, with GMRF smoothing
@@ -70,7 +70,7 @@ own spectrum of each bin summed with these masses, which reproduces
 Prospector's ``FastStepBasis`` exactly. The SFR of the last 10 and 20 Myr,
 which sets the nebular emission, is the SFR of the first bin.
 
-References: [Leja2019]_; Leja et al. (2017, ApJ 837, 170).
+References: `Leja et al. (2019)`_; `Leja et al. (2017)`_.
 
 .. figure:: /_static/figures/stellar_sfh.svg
    :alt: Raising the youngest SFR ratio redistributes a fixed formed mass toward recent ages.

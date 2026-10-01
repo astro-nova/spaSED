@@ -31,7 +31,7 @@ single bright pixel at the nucleus, at the floor elsewhere:
 
    agn_init = np.full((grid.n_y, grid.n_x), 3.0)   # "off" everywhere
    agn_init[yc, xc] = 9.0                           # on at the nucleus
-   params["log_lagn_5500"] = {"spatial": True, "prior": T(3, 12), "init": agn_init}
+   params["log_lagn_5500"] = {"spatial": True, "prior": TopHat(mini=3, maxi=12), "init": agn_init}
 
 Start strictly inside the bounds
 --------------------------------

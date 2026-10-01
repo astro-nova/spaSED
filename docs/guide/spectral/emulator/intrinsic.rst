@@ -36,7 +36,7 @@ The common stellar parameters of :doc:`index`, and:
    * - ``gas_logu``
      - ionisation parameter, log10 U, used by the young/old split
      - −2
-     - ``T(-4, -1)`` (table grid)
+     - ``TopHat(mini=-4, maxi=-1)`` (table grid)
      - −2
      - fixed
 
@@ -74,8 +74,8 @@ provides ``L_bol_star``, so a torus can be normalised to the stars
 Do not add ``YoungStars`` or ``NebularContinuum`` to this component: both
 are already included.
 
-References: [Alsing2020]_; [Leja2019]_;
-[Conroy2009]_.
+References: `Alsing et al. (2020)`_; `Leja et al. (2019)`_;
+`Conroy et al. (2009)`_.
 
 .. note::
 

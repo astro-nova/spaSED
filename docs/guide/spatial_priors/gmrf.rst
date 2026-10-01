@@ -42,7 +42,7 @@ which :py:func:`~spased.priors.lambda_from_pixel_sigma` does:
 
    from spased.priors import lambda_from_pixel_sigma
 
-   lam_tage = lambda_from_pixel_sigma(0.3, T(0.1, 5.2))   # 0.3 Gyr steps -> ~33
+   lam_tage = lambda_from_pixel_sigma(0.3, TopHat(mini=0.1, maxi=5.2))   # 0.3 Gyr steps -> ~33
 
 :math:`\lambda = 100` allows steps of up to about 0.1 prior widths, and
 :math:`\lambda \approx 1` is essentially no smoothing. Some starting points:
@@ -57,35 +57,35 @@ which :py:func:`~spased.priors.lambda_from_pixel_sigma` does:
      - Step between neighbours
      - Reasoning
    * - ``logmass``
-     - ``T(4, 12)``
+     - ``TopHat(mini=4, maxi=12)``
      - ~750
      - 0.1 dex
      - Mass distributions are smooth, but structure such as spiral arms and
        clumps should survive.
    * - ``logzsol``
-     - ``T(-1.98, 0.19)``
+     - ``TopHat(mini=-1.98, maxi=0.19)``
      - ~200
      - 0.05 dex
      - Metallicity gradients are usually gentle, and broadband data constrain
        metallicity only weakly.
    * - ``logsfr_ratios``
-     - ``T(-5, 5)``
+     - ``TopHat(mini=-5, maxi=5)``
      - ~600
      - 0.14
      - Star formation histories are spatially coherent, but localised star
        formation is possible.
    * - ``tage``
-     - ``T(0.1, 5.2)`` (z = 0.5)
+     - ``TopHat(mini=0.1, maxi=5.2)`` (z = 0.5)
      - ~33
      - 0.3 Gyr
      - As used in the :doc:`/guide/quickstart` fit.
    * - ``tau``
-     - ``T(0.1, 10)``
+     - ``TopHat(mini=0.1, maxi=10)``
      - ~46
      - 0.5 Gyr
      - As used in the :doc:`/guide/quickstart` fit.
    * - ``dust2``
-     - ``T(0, 4)``
+     - ``TopHat(mini=0, maxi=4)``
      - 0–20
      -
      - Dust is patchy and irregular.

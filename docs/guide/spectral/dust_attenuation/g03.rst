@@ -15,9 +15,14 @@ Create
 Parameters
 ----------
 
+The curve's own parameters come first, then the parameters of the birth-cloud and
+AGN screens, which every ``DustAttenuation`` has (:doc:`index`). The last
+column gives the values that reproduce the set-up the curve was designed for
+(below).
+
 .. list-table::
    :header-rows: 1
-   :widths: 15 25 10 20 15 15
+   :widths: 12 22 7 19 9 14 17
 
    * - Parameter
      - Meaning
@@ -25,12 +30,46 @@ Parameters
      - Suggested prior
      - Suggested start
      - Usually
+     - foreground screen
    * - ``dust2``
      - :math:`\tau_V` of the diffuse screen
      - 0
-     - ``T(0, 4)``
+     - ``TopHat(mini=0, maxi=4)``
      - 0.3
      - spatial
+     - free
+   * - ``dust_ratio``
+     - birth-cloud :math:`\tau_V` / ``dust2`` (:doc:`birth_cloud`)
+     - 1
+     - ``ClippedNormal(mean=1, sigma=0.3, mini=0, maxi=2)`` (Prospector-α)
+     - 1
+     - fixed, or shared
+     - **0**
+   * - ``dust1_index``
+     - power-law index of the birth-cloud screen
+     - −1
+     - —
+     - −1
+     - fixed
+     - —
+   * - ``dust4``
+     - :math:`\tau_V` of the AGN screen (:doc:`agn_screen`); acts only on AGN components
+     - 0
+     - illustrative ``TopHat(mini=0, maxi=4)``
+     - 0.5
+     - fixed at 0 without an AGN
+     - 0
+   * - ``dust4_index``
+     - power-law index of the AGN screen
+     - −0.8
+     - —
+     - −0.8
+     - fixed
+     - —
+
+This curve has a fixed shape and **no** ``dust_index``; passing one to
+``scene_configs`` raises an error (``Not parameters of this model``). Use
+:doc:`salim18` or :doc:`power_law` for a free slope.
 
 Physics
 -------
@@ -41,4 +80,29 @@ weaker bump than the Milky Way's. Both are extinction curves, built in the
 same Fitzpatrick & Massa form as :doc:`f99`, and renormalised so that
 :math:`\tau(5500\,\text{Å})` equals ``dust2``.
 
-Reference: Gordon et al. (2003, ApJ 594, 279).
+Original set-up and screens
+---------------------------
+
+These are *extinction* curves, measured towards individual stars in the
+Magellanic Clouds. The SMC curve is often adopted for the reddening of
+quasars and for young, metal-poor galaxies at high redshift.
+
+By default spaSED uses it as the diffuse screen, with the birth-cloud
+screen in front of young stars (:doc:`index`). For a pure foreground
+screen in front of all the light:
+
+.. code-block:: python
+
+   DustAttenuation("g03_smc")
+   # in scene_configs: "dust_ratio": {"init": 0.0}   (fixed: no birth-cloud screen)
+
+For an SMC-like reddening of the AGN alone, replace the AGN screen
+(:doc:`agn_screen`) instead:
+
+.. code-block:: python
+
+   from spased.spectral import Screen
+
+   DustAttenuation("kc13", screens={"agn": Screen("dust4", "g03_smc")})
+
+Reference: `Gordon et al. (2003)`_.

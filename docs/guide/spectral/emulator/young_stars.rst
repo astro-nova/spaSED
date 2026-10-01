@@ -49,7 +49,7 @@ the last 10 Myr. Massive stars are luminous and hot but short-lived, so a
 small recent mass can dominate the UV and the ionising photon budget even
 when most of the mass is old. Young stars also remain inside their natal
 dusty clouds; the 10 Myr split lets them receive an extra birth-cloud screen
-(Charlot & Fall 2000), an adopted population-level timescale rather than a
+(`Charlot & Fall 2000 <Charlot & Fall (2000)_>`_), an adopted population-level timescale rather than a
 claim that all clouds disperse at exactly that age.
 
 When to use it
@@ -60,4 +60,4 @@ on stars older than 10 Myr. Adding it next to the stock emulator counts the
 young stars twice. The table contains stellar light only; the nebular
 emission comes from :doc:`/guide/spectral/nebular/index`.
 
-References: [Choi2016]_ for the MIST tracks; [CharlotFall2000]_.
+References: `Choi et al. (2016)`_ for the MIST tracks; `Charlot & Fall (2000)`_.

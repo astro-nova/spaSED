@@ -9,7 +9,7 @@ builds a starting ``logmass`` map from one image:
    logmass_map, logmass_flat, sersic = initialize_logmass_from_image(
        obs_f158w, grid, band="J", zred=0.5)      # F158W at z = 0.5: rest-frame ~1.05 um
 
-   params["logmass"] = {"spatial": True, "prior": T(4, 11), "init": logmass_map}
+   params["logmass"] = {"spatial": True, "prior": TopHat(mini=4, maxi=11), "init": logmass_map}
 
 It fits a Sérsic profile to the image, converts the image's total flux into a
 total luminosity and then a total mass with a mass-to-light ratio, and spreads
@@ -21,7 +21,7 @@ Choosing the image and the band
 
 Use the image that best traces stellar mass: a red band with a good PSF.
 ``band`` names the *rest-frame* band that the image traces, which selects a
-default mass-to-light ratio (Chabrier IMF, Bell et al. 2003). For example, at
+default mass-to-light ratio (Chabrier IMF, `Bell et al. 2003 <Bell et al. (2003)_>`_). For example, at
 :math:`z = 0.5` the Roman F158W image traces rest-frame 1.58/1.5 ≈ 1.05 µm,
 the J band.
 
@@ -54,8 +54,10 @@ What to check
 -------------
 
 The image must be in maggies (give the observation a ``zeropoint`` if it is in
-counts). The function prints the Sérsic parameters, the total flux, luminosity
-and mass, which are worth comparing with any published mass of the galaxy.
+counts). The function prints the Sérsic parameters, the apparent magnitude,
+the total mass (worth comparing with any published mass of the galaxy) and the
+range of the per-pixel ``logmass``. ``verbose=2`` adds the flux, distance
+modulus, luminosity and profile statistics.
 
 Pixels far from the galaxy get a floor of :math:`10^5` M☉ per pixel
 (``logmass_floor=5``). The floor, and every value of the map, must lie inside

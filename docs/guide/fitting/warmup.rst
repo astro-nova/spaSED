@@ -33,6 +33,11 @@ Then ``compare_chains`` checks the chains against each other.
    labels = list(warmups)
    cmp = compare_chains([w["trace"][-300:] for w in warmups.values()], model)
 
+Each warm-up shows a progress bar and ends with a short summary: the step size,
+and over the last 100 iterations the acceptance rate, the average number of
+leapfrog steps and the divergences. A warning is printed if many trajectories
+reach ``max_tree_depth``.
+
 A warm-up result holds only NumPy arrays and plain values, so it can be
 pickled and sampled from in a later session.
 

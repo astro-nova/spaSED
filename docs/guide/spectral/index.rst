@@ -47,6 +47,68 @@ evaluation order from the quantities the components pass to each other.
    energy balance is local to each model pixel; IGM absorption is external
    to the galaxy and does not heat its dust.
 
+Available components
+--------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Section
+     - What it adds
+   * - :doc:`ssp/index`
+     - stars from exact FSPS spectra, with a choice of nine star formation
+       histories
+   * - :doc:`emulator/index`
+     - stars from the speculator neural-network emulator, with a continuity
+       star formation history
+   * - :doc:`nebular/index`
+     - emission lines and continuum of gas ionised by young stars
+   * - :doc:`dust_attenuation/index`
+     - the attenuation curve and the dust screens in front of each part of the
+       spectrum, and the luminosity the dust absorbs
+   * - :doc:`dust_emission/index`
+     - infrared emission of the dust that re-radiates that luminosity
+   * - :doc:`agn/index`
+     - accretion disk, torus, narrow and broad lines, Balmer continuum, Fe II
+   * - :doc:`igm/index`
+     - absorption by intergalactic hydrogen below rest-frame Lyα
+   * - :doc:`linking`
+     - tying parameters of different components to each other
+   * - :doc:`new_modules`
+     - writing your own component
+   * - :doc:`presets`
+     - ready-made set-ups that match other SED-fitting codes
+
+Every model has its own page with the same parts: how to create it, a table
+of its parameters, the physics with references, and a figure.
+
+.. note::
+
+   **The parameter tables.** *Default* is the value a parameter takes when it
+   is neither fitted nor set; it is a starting point of the computation, not a
+   prior. *Suggested prior* stays inside the range where the model is defined
+   (the emulator's training range, or the grid of a data table, outside which
+   the model stops changing and its gradient is zero); where neither applies
+   it is marked *illustrative*, to be adapted to your data. Absolute
+   luminosities are per model pixel and depend on the grid. *Usually* is the
+   common choice: *spatial* (one value per pixel), *shared* (one value for the
+   galaxy), *fixed*, or *tied* to another parameter.
+
+.. toctree::
+   :hidden:
+
+   ssp/index
+   emulator/index
+   nebular/index
+   dust_attenuation/index
+   dust_emission/index
+   agn/index
+   igm/index
+   linking
+   new_modules
+   presets
+
 Reading ``describe()``
 ----------------------
 
@@ -143,39 +205,6 @@ are broadcast to every pixel:
 ``out.lnu`` is the rest-frame continuum :math:`L_\nu` in L☉/Hz with the mass
 applied, ``out.line_lum`` the line luminosities in L☉, and ``out.quantities``
 every quantity the components provided, keyed ``"<component>.<quantity>"``.
-
-How to read the model pages
----------------------------
-
-Each model below has its own page with the same parts: how to create it and
-its arguments; a table of the parameters that control it; the physics, with
-references; and a figure. In the parameter tables:
-
-* **Default** is the value the parameter takes when it is not fitted and not
-  set. Defaults are starting points of the computation, not priors and not
-  evidence that a component is present.
-* **Suggested prior** stays inside the range where the model is defined:
-  the training range of the emulator, or the grid of a data table, outside
-  which interpolation is clamped and the model stops changing (its gradient is
-  zero). Where neither applies, it is an illustrative choice to adapt to your
-  data. Absolute luminosities are per model pixel and depend on the grid.
-* **Usually** is the common choice: *spatial* (one value per pixel),
-  *shared* (one value for the galaxy), *fixed* or *tied* to another
-  parameter.
-
-.. toctree::
-   :maxdepth: 2
-
-   ssp/index
-   emulator/index
-   nebular/index
-   dust_attenuation/index
-   dust_emission/index
-   agn/index
-   igm/index
-   linking
-   new_modules
-   presets
 
 How the components are connected and evaluated is described in
 :doc:`/technical/model/spectral_model`, the equations and data tables in

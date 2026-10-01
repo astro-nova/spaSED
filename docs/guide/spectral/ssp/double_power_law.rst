@@ -2,7 +2,7 @@ Double power-law SFH
 ====================
 
 A history that rises and falls as power laws of cosmic time, in the form used
-by Bagpipes (Carnall et al. 2018).
+by Bagpipes (`Carnall et al. 2018 <Carnall et al. (2018)_>`_).
 
 Create
 ------
@@ -30,13 +30,13 @@ Parameters
    * - ``dpl_tau``
      - roughly the time of the peak, Gyr after the Big Bang
      - 3
-     - ``T(0.1, t_univ)``
+     - ``TopHat(mini=0.1, maxi=t_univ)``
      - ``0.5 * t_univ``
      - spatial
    * - ``dpl_alpha``
      - falling slope
      - 2
-     - ``LogUniform(0.01, 1000)`` (Carnall et al. 2019)
+     - ``LogUniform(0.01, 1000)`` (`Carnall et al. 2019 <Carnall et al. (2019)_>`_)
      - 2
      - shared or spatial
    * - ``dpl_beta``
@@ -65,8 +65,7 @@ the Big Bang rather than at a fitted ``tage``.
 The slopes are often poorly constrained by broadband photometry; sharing them
 across the galaxy, with spatial ``dpl_tau``, is a common choice.
 
-References: Carnall et al. (2018, MNRAS 480, 4379); Carnall et al. (2019,
-ApJ 873, 44); Behroozi et al. (2013) for the form.
+References: `Carnall et al. (2018)`_; `Carnall et al. (2019)`_; `Behroozi et al. (2013)`_ for the form.
 
 .. note::
 

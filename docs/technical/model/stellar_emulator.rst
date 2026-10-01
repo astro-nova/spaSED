@@ -37,13 +37,13 @@ Integrating SSPs over the star formation history gives
 
 where :math:`t` is lookback time and :math:`\ell_\nu^{\rm SSP}` is luminosity
 per unit mass formed. FSPS carries out this population synthesis
-[Conroy2009]_ [Conroy2010]_. Hot, short-lived stars strongly affect UV light;
+`Conroy et al. (2009)`_ `Conroy & Gunn (2010)`_. Hot, short-lived stars strongly affect UV light;
 longer-lived populations contribute more of the accumulated mass and red
 light. Metallicity affects stellar temperatures and spectral absorption,
 so mass, age and metallicity cannot be read from a single color.
 
 The neural network is a fast approximation to that synthesis calculation,
-not a different physical source of light [Alsing2020]_. The IMF, stellar
+not a different physical source of light `Alsing et al. (2020)`_. The IMF, stellar
 tracks and training-time emission prescriptions remain assumptions even
 when evaluation is fast. Changing those assumptions generally requires
 new training spectra and compatible tables, not merely a different prior.

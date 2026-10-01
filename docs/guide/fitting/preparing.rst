@@ -32,8 +32,11 @@ change of coordinates in which they are similar. It has three parts:
 .. code-block:: python
 
    prep = prepare_sampling(obs_list, model, sm, ms, spatial_priors=spatial_priors)
-   print("near-singular blocks:", prep["gn_info"]["n_jittered"])        # ~0
-   print(f"condition number >= {prep['assessment']['cond']:.0f}")       # ~100 is good
+
+It prints one line per part: the log-posterior of the reference point, a
+warning if the corrections show a problem, and the condition number with the
+expected number of sampler steps per iteration and the ``max_tree_depth`` it
+needs. ``verbose=2`` prints the full output of each part.
 
 These are changes of coordinates only: they affect how fast the sampler
 moves, never the posterior itself.
@@ -43,8 +46,8 @@ What to look at
 
 * **The condition number**, the ratio of the widest to the narrowest direction
   of the posterior after the corrections. About 100 is good; thousands mean
-  long, slow sampler steps. The printout names the parameters and pixels of
-  the widest and narrowest directions.
+  long, slow sampler steps. With ``verbose=2`` the printout names the
+  parameters and pixels of the widest and narrowest directions.
 * **A negative smallest eigenvalue** means the reference is not a proper
   maximum; rerun with a larger ``maxiter`` in ``reference_kwargs``.
 * **Near-singular blocks** (``n_jittered``) should be close to zero.

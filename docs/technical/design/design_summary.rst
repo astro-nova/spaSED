@@ -188,5 +188,5 @@ physics papers and explains which parts of each model are implemented here.
   Applications*, Chapman & Hall/CRC.
 * Temple, M. J., Hewett, P. C., & Banerji, M. 2021, *MNRAS*, 508, 737.
 * Wang, B., de Graaff, A., Davies, R. L., et al. 2025, *ApJ*, 984, 121
-  ([Wang2025]_; arXiv:2403.02304, first posted in 2024), the joint Prospector
+  (`Wang et al. (2025)`_; arXiv:2403.02304, first posted in 2024), the joint Prospector
   galaxy/AGN model.

@@ -37,9 +37,12 @@ separately from here on.
 What to look at
 ---------------
 
-The printout ends with the number of distinct solutions and, for each, its
-log-posterior, the number of starts that reached it, and its average
-parameters in the core, middle and outer regions. A solution reached by
+A progress bar counts the starts. The printout then gives the number of
+distinct solutions and, for each, its log-posterior relative to the best one,
+the number of starts that reached it, and the regional averages (core, middle,
+outskirts) that differ most between the solutions. ``verbose=2`` adds one line
+per start (with the optimiser's termination message) and all regional
+averages; all of them are also in ``ms["distinct"][k]["regional_means"]``. A solution reached by
 several starts and clearly better than the others is the common case. Two or
 more solutions with similar log-posteriors mean the data allow two
 interpretations of part of the galaxy; both will be sampled.

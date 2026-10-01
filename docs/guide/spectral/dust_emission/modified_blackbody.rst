@@ -48,13 +48,13 @@ Parameters
    * - ``dust_temp``
      - dust temperature, K
      - 35
-     - illustrative ``T(15, 80)``
+     - illustrative ``TopHat(mini=15, maxi=80)``
      - 35
      - shared
    * - ``dust_beta``
      - emissivity index :math:`\beta`
      - 1.6
-     - illustrative ``T(1, 2.5)``
+     - illustrative ``TopHat(mini=1, maxi=2.5)``
      - 1.6
      - shared or fixed
 

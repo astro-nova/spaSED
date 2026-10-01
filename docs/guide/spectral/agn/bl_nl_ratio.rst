@@ -34,7 +34,7 @@ Parameters
    * - ``log_bl_nl``
      - log10 L(Hβ broad) / L(Hβ narrow)
      - 1.5
-     - illustrative ``T(0, 2)`` (ratios of 1–100, typical of quasars)
+     - illustrative ``TopHat(mini=0, maxi=2)`` (ratios of 1–100, typical of quasars)
      - 1.5
      - shared
 

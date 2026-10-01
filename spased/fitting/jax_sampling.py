@@ -25,6 +25,7 @@ except ImportError:
 from ..priors import SpatialPriorSet
 from ..likelihood.image_noise import image_noise
 from ..utils.jax_dtype import float_dtype as _float_dtype, use_float_dtype
+from ..utils.verbosity import verbosity
 
 
 def _resolve_estimation_dtype(estimation_dtype):
@@ -96,7 +97,7 @@ def run_jax_optimize(observations, model, sps,
                      center=True,
                      n_recenter=1,
                      recenter_min_gain=1.0,
-                     verbose=True,
+                     verbose=None,
                      parameterization="auto",
                      jacobian=False,
                      freeze=None,
@@ -226,6 +227,7 @@ def run_jax_optimize(observations, model, sps,
     duration : float
         Wall time in seconds.
     """
+    verbose = verbosity(verbose, model)
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
@@ -510,13 +512,49 @@ def make_map_starts(model, n_starts=10, keep=("logmass",), include_current=True,
     return starts
 
 
+def _print_optima_summary(reps, entries, region_items, item_scales, n_show=4):
+    """Short summary of the distinct optima: lnP and the most different summaries."""
+    best = reps[0]["log_posterior"]
+    n = len(reps)
+    if n == 1:
+        print(f"All {len(entries)} starts reached the same optimum "
+              f"(lnP = {best:.1f}): 1 candidate region.")
+        return
+    # Rank the summaries by how much the optima differ, in prior scales; keep
+    # the most different summary of each parameter, then the n_show most
+    # different parameters.
+    means = np.array([r["regional_means"] for r in reps])            # (n, n_items)
+    unit = np.asarray(item_scales, dtype=np.float64)
+    spread = (means.max(axis=0) - means.min(axis=0)) / np.where(unit > 0, unit, 1.0)
+    best_item = {}
+    for i, (label, name, *_rest) in enumerate(region_items):
+        if name not in best_item or spread[i] > spread[best_item[name]]:
+            best_item[name] = i
+    shown = sorted(best_item.values(), key=lambda i: -spread[i])[:n_show]
+    labels = [region_items[i][0] for i in shown]
+    width = max([len(lab) for lab in labels] + [len("starts")])
+    col = 11
+    print(f"{n} distinct optima from {len(entries)} starts "
+          f"(best lnP = {best:.1f}):")
+    print(f"  {'':<{width}s}" + "".join(f"{'optimum ' + str(r['optimum']):>{col}s}" for r in reps))
+    print(f"  {'dlnP':<{width}s}" + "".join(f"{r['log_posterior'] - best:>{col}.1f}" for r in reps))
+    print(f"  {'starts':<{width}s}" + "".join(f"{r['n_starts']:>{col}d}" for r in reps))
+    for i in shown:
+        print(f"  {region_items[i][0]:<{width}s}"
+              + "".join(f"{r['regional_means'][i]:>{col}.3g}" for r in reps))
+    print(f"  (the {len(shown)} regional means that differ most; all of them are in "
+          "ms['distinct'][k]['regional_means'], labels in ms['region_labels'])")
+    print(f"{n} candidate regions: prepare_sampling starts one chain from each, "
+          "and the warmup shows which of them lead to the same posterior region.")
+
+
 def run_multistart_optimize(observations, model, sps, starts=None,
                             spatial_priors=None, n_starts=10,
                             stage1_free=("logmass",),
                             group_by="regions", region_tol=0.2,
                             merge_connected=True, barrier_tol=50.0, n_path=11,
                             lnp_tol=10.0, theta_tol=0.1,
-                            set_best=True, verbose=True,
+                            set_best=True, verbose=None,
                             **optimize_kwargs):
     """Staged MAP optimization from several starts, with distinct optima listed.
 
@@ -586,6 +624,12 @@ def run_multistart_optimize(observations, model, sps, starts=None,
     set_best : bool, optional
         Leave ``model.theta`` at the best optimum (default); otherwise
         restore the original ``theta``.
+    verbose : int or bool, optional
+        0: silent; 1 (default): a progress bar over the starts, then the
+        number of distinct optima with their log-posteriors and the regional
+        means that differ most between them; 2 or ``"debug"``: also one line
+        per start (termination message, projected gradient), the path-check
+        table and all regional means.
     **optimize_kwargs :
         Passed to both stages of :func:`run_jax_optimize` (e.g.
         ``n_recenter``, ``maxiter``, ``jacobian``).
@@ -614,6 +658,7 @@ def run_multistart_optimize(observations, model, sps, starts=None,
     to build the reference, not as estimates; the messages and gradient norms
     are reported so that a start that stopped early is visible.
     """
+    lvl = verbosity(verbose, model)
     optimize_kwargs.pop("freeze", None)
     optimize_kwargs.setdefault("verbose", False)
     optimize_kwargs.setdefault("tol", 1e-4)
@@ -666,6 +711,9 @@ def run_multistart_optimize(observations, model, sps, starts=None,
     freeze1 = [n for n in layout.free_names if n not in stage1] if stage1 else []
 
     entries = []
+    bar = (_tqdm(total=len(starts), desc="MAP starts")
+           if lvl >= 1 and HAS_TQDM else None)
+    say = bar.write if bar is not None else print
     for k, (label, theta0) in enumerate(starts):
         t0 = time.time()
         model.set_parameters(np.asarray(theta0, dtype=np.float64))
@@ -690,13 +738,21 @@ def run_multistart_optimize(observations, model, sps, starts=None,
                  "duration": time.time() - t0,
                  "result": res}
         entries.append(entry)
-        if verbose:
+        if bar is not None:
+            bar.update(1)
+            bar.set_postfix(best_lnP=f"{max(e['log_posterior'] for e in entries):.1f}")
+        if lvl >= 2:
             pg = entry["projected_gradient_norm"]
-            print(f"[{k + 1}/{len(starts)}] {label}: lnP = "
-                  f"{entry['log_posterior']:.1f} ({entry['duration']:.0f} s, "
-                  f"{entry['n_iter']} iterations"
-                  + ("" if pg is None else f", projected gradient {pg:.2e}")
-                  + f"): {entry['message']}")
+            say(f"[{k + 1}/{len(starts)}] {label}: lnP = "
+                f"{entry['log_posterior']:.1f} ({entry['duration']:.0f} s, "
+                f"{entry['n_iter']} iterations"
+                + ("" if pg is None else f", projected gradient {pg:.2e}")
+                + f"): {entry['message']}")
+        elif lvl == 1 and bar is None:
+            say(f"[{k + 1}/{len(starts)}] lnP = {entry['log_posterior']:.1f} "
+                f"({entry['duration']:.0f} s)")
+    if bar is not None:
+        bar.close()
 
     entries.sort(key=lambda e: -e["log_posterior"])
     scales = layout.prior_scales()
@@ -763,7 +819,7 @@ def run_multistart_optimize(observations, model, sps, starts=None,
             r = reps[min(grp)]
             r["merged"] = sorted(grp)
             merged_reps.append(r)
-        if verbose:
+        if lvl >= 2:
             print(f"\nPath check: largest lnP dip on the straight line between optima "
                   f"(<= {barrier_tol:g}: same basin)")
             print("        " + "".join(f"{j:>8d}" for j in range(nr)))
@@ -777,7 +833,7 @@ def run_multistart_optimize(observations, model, sps, starts=None,
     for r in reps:
         r["n_starts"] = sum(e["optimum"] == r["optimum"] for e in entries)
 
-    if verbose:
+    if lvl >= 2:
         best = entries[0]["log_posterior"]
         print(f"\n{'optimum':>7s} {'dlnP':>10s} {'dist':>6s}  start")
         for e in entries:
@@ -802,6 +858,11 @@ def run_multistart_optimize(observations, model, sps, starts=None,
                   "lead to the same posterior region.")
         else:
             print("All starts reached the same optimum: 1 candidate region.")
+    elif lvl == 1:
+        item_scales = [float(np.ravel(np.asarray(scales)[model.theta_index[name]])
+                             .reshape(-1, n_comp)[:, c].mean())
+                       for _, name, _m, c, n_comp in region_items]
+        _print_optima_summary(reps, entries, region_items, item_scales)
 
     model.set_parameters(entries[0]["theta_map"] if set_best else theta_orig)
     return {"results": entries, "best": entries[0],
@@ -818,7 +879,7 @@ def estimate_diag_inverse_mass_matrix(observations, model, sps,
                                       floor_factor=1e-3,
                                       rng_seed=0,
                                       estimation_dtype="float32",
-                                      verbose=True):
+                                      verbose=None):
     """Estimate a diagonal inverse mass matrix from the Hessian at MAP.
 
     Uses the Hutchinson trace estimator: for Rademacher random vectors v,
@@ -874,6 +935,7 @@ def estimate_diag_inverse_mass_matrix(observations, model, sps,
         - ``"floor"``: floor value used
         - ``"n_negatives"``: count of negative entries (clipped)
     """
+    verbose = verbosity(verbose, model)
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
@@ -1037,7 +1099,7 @@ def assess_inverse_mass_matrix(observations, model, sps,
                                n_power_iter=None,
                                rng_seed=0,
                                estimation_dtype="float32",
-                               verbose=True):
+                               verbose=None):
     """Curvature-based check of the geometry NUTS will see.
 
     Measures the Hessian of the negative log posterior at a reference point
@@ -1103,6 +1165,7 @@ def assess_inverse_mass_matrix(observations, model, sps,
         ``soft_direction_entries`` (entries as ``(name, (y, x) or None,
         component or None, share, theta_index)``).
     """
+    verbose = verbosity(verbose, model)
     if n_power_iter is not None:
         warnings.warn("assess_inverse_mass_matrix: n_power_iter is ignored "
                       "(Lanczos replaced power iteration; see n_lanczos)",
@@ -1298,7 +1361,7 @@ def estimate_block_diag_inverse_mass_matrix(observations, model, sps,
                                             jitter=1e-3,
                                             rng_seed=0,
                                             estimation_dtype="float32",
-                                            verbose=True):
+                                            verbose=None):
     """Estimate per-pixel block-diagonal inverse mass matrix from the Hessian.
 
     Captures intra-pixel parameter correlations (e.g. mass↔dust↔age at the
@@ -1345,6 +1408,7 @@ def estimate_block_diag_inverse_mass_matrix(observations, model, sps,
         Diagnostics. Keys: ``"hessian_blocks"``, ``"block_param_names"``,
         ``"n_jittered"``.
     """
+    verbose = verbosity(verbose, model)
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
@@ -1608,7 +1672,7 @@ def estimate_gn_block_diag_imm(observations, model, sps,
                                 add_bijection_diag=None,
                                 estimation_dtype="float32",
                                 low_memory=False,
-                                verbose=True):
+                                verbose=None):
     """Deterministic Gauss-Newton per-pixel block IMM via batched JVPs.
 
     For Gaussian likelihood, the data Hessian is exactly
@@ -1673,6 +1737,7 @@ def estimate_gn_block_diag_imm(observations, model, sps,
         Diagnostics: ``hessian_blocks``, ``pixel_block_indices``,
         ``block_param_layout``, ``n_jittered``.
     """
+    verbose = verbosity(verbose, model)
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
@@ -2120,7 +2185,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
                                     shared_coupling=False,
                                     coupling_weights="coherent",
                                     coupling_rcond=1e-6,
-                                    verbose=True):
+                                    verbose=None):
     """Fast EXACT Gauss-Newton per-pixel block IMM via factorization.
 
     Same result as :func:`estimate_gn_block_diag_imm` but ~100-1000x cheaper
@@ -2219,6 +2284,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
         (``|h - G K| / |h|``), ``k_regularized_fraction``,
         ``k_rank_deficient_fraction`` and ``prior_clipped_eigenvalue_sum``.
     """
+    verbose = verbosity(verbose, model)
     from ..models.jax_scene_model import _compute_filter_fluxes, _project_image
 
     if coupling_weights not in ("coherent", "diagonal"):
@@ -2354,7 +2420,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
 
 def estimate_shared_block(observations, model, sps, u_map=None,
                           spatial_priors=None, min_curvature=1.0,
-                          estimation_dtype="float32", verbose=True):
+                          estimation_dtype="float32", verbose=None):
     """Dense preconditioning block for the free shared parameters.
 
     The per-pixel ``mass_chol`` blocks never include shared parameters, so
@@ -2397,6 +2463,7 @@ def estimate_shared_block(observations, model, sps, u_map=None,
         ``H_shared`` (the exact symmetrized Hessian block), ``eigenvalues``
         and ``n_floored``.
     """
+    verbose = verbosity(verbose, model)
     if not np.isfinite(min_curvature) or min_curvature <= 0:
         raise ValueError("min_curvature must be finite and positive")
     if spatial_priors is not None and not isinstance(spatial_priors,
@@ -2475,7 +2542,7 @@ def estimate_coarse_correction(observations, model, sps,
                                patch=5,
                                eig_floor=1e-6,
                                estimation_dtype="float32",
-                               verbose=True):
+                               verbose=None):
     """Coarse curvature ``S = V^T A V`` for the coarse-grid correction.
 
     ``A`` is the Hessian of the negative log posterior in the sampling
@@ -2521,6 +2588,7 @@ def estimate_coarse_correction(observations, model, sps,
         ``n_negative``, ``n_floored``, ``mass_chol_fingerprint``, ``u_ref``
         and ``duration`` (seconds, excluding compilation).
     """
+    verbose = verbosity(verbose, model)
     from ..models.jax_scene_model import coarse_patch_basis, array_fingerprint
 
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
@@ -2824,10 +2892,33 @@ def _resolve_resume_transforms(warmup_result, whiten_gmrf, mass_chol,
     return whiten_gmrf, mass_chol, shared_coupling
 
 
+def _print_assessment_summary(a, seconds, max_tree_depth=10):
+    """One or two lines from assess_inverse_mass_matrix for verbose=1."""
+    cond = a["cond"]
+    traj = a["trajectory_steps"]
+    depth = a["implied_max_tree_depth"]
+    line = f"[3/3] Geometry checked ({seconds / 60:.1f} min): condition number "
+    line += (f">= {cond:.0f}" if np.isfinite(cond) else "undefined")
+    if depth is not None and np.all(np.isfinite(traj)):
+        line += (f"; expected ~{traj[0]:.0f}-{traj[1]:.0f} leapfrog steps per "
+                 f"iteration -> max_tree_depth >= {depth}")
+        line += (f" (the default {max_tree_depth} is enough)" if depth <= max_tree_depth
+                 else f": pass max_tree_depth={depth} to run_jax_nuts")
+    print(line)
+    if a["indefinite"]:
+        print("      WARNING: negative curvature at the reference: it is not a mode "
+              "of the sampler density. Rerun with a larger "
+              "reference_kwargs['maxiter'] before sampling.")
+    elif np.isfinite(cond) and cond > 1000:
+        print(f"      WARNING: condition number {cond:.0f} (about 100 is good): "
+              "expect long trajectories. Rerun with verbose=2 to see the "
+              "stiffest and softest directions.")
+
+
 def prepare_sampling(observations, model, sps, map_result,
                      spatial_priors=None, patch=5, n_reference_chains=0,
                      assess=True, reference_kwargs=None, gn_kwargs=None,
-                     verbose=True):
+                     verbose=None):
     """Build the NUTS preconditioner from a MAP result, up to warmup.
 
     Run the MAP first (:func:`run_multistart_optimize`) and inspect it; this
@@ -2875,6 +2966,11 @@ def prepare_sampling(observations, model, sps, map_result,
         Extra arguments for the reference optimization (defaults
         ``tol=1e-12, gtol=1e-4, maxiter=5000, maxcor=50, n_recenter=2``) and
         for :func:`estimate_gn_block_diag_imm_fast`.
+    verbose : int or bool, optional
+        0: silent; 1 (default): one line per stage (the reference lnP;
+        warnings only if the preconditioner shows problems; the condition
+        number, expected trajectory length and the ``max_tree_depth`` it
+        needs); 2 or ``"debug"``: the full output of each step.
 
     Returns
     -------
@@ -2894,46 +2990,101 @@ def prepare_sampling(observations, model, sps, map_result,
         optima = [("MAP", theta_best)]
     reference_kwargs = {"tol": 1e-12, "gtol": 1e-4, "maxiter": 5000, "maxcor": 50,
                         "n_recenter": 2, **(reference_kwargs or {})}
+    lvl = verbosity(verbose, model)
+    full = lvl >= 2
     t0 = time.time()
-    if verbose:
+    if full:
         print("[prepare_sampling] 1/3 Jacobian-adjusted reference from the best optimum")
     model.set_parameters(theta_best)
-    ref, _ = run_jax_optimize(observations, model, sps,
-                              spatial_priors=spatial_priors, jacobian=True,
-                              verbose=verbose, **reference_kwargs)
+    ref, t_ref = run_jax_optimize(observations, model, sps,
+                                  spatial_priors=spatial_priors, jacobian=True,
+                                  verbose=full, **reference_kwargs)
     model.set_parameters(ref["theta_map"])
-    if verbose:
+    if lvl == 1:
+        print(f"[1/3] Reference point: lnP = {ref['physical_log_posterior']:.1f} "
+              f"({t_ref / 60:.1f} min)")
+    if full:
         print("[prepare_sampling] 2/3 mass_chol and coarse correction at the reference")
+    t1 = time.time()
     mass_chol, _, gn_info = estimate_gn_block_diag_imm_fast(
         observations, model, sps, u_map=ref["u_map"],
-        spatial_priors=spatial_priors, verbose=verbose, **(gn_kwargs or {}))
+        spatial_priors=spatial_priors, verbose=full, **(gn_kwargs or {}))
     coarse = estimate_coarse_correction(
         observations, model, sps, mass_chol=mass_chol,
         spatial_priors=spatial_priors, u_ref=ref["u_map"], patch=patch,
-        verbose=verbose)
+        verbose=full)
+    if lvl == 1:
+        print(f"[2/3] Preconditioner built: per-pixel blocks and coarse "
+              f"correction ({(time.time() - t1) / 60:.1f} min)")
+        n_pix = mass_chol.shape[0]
+        if gn_info["n_jittered"] > 0.01 * n_pix:
+            print(f"      WARNING: {gn_info['n_jittered']} of {n_pix} pixel blocks "
+                  "were not positive definite and needed jitter: the reference may "
+                  "not be converged (rerun with a larger reference_kwargs['maxiter']).")
+        if coarse["n_negative"]:
+            print(f"      WARNING: {coarse['n_negative']} negative coarse-curvature "
+                  "eigenvalues: the reference is not a clean optimum of the sampler "
+                  "density; rerun with a larger reference_kwargs['maxiter'].")
     assessment = None
     if assess:
-        if verbose:
+        if full:
             print("[prepare_sampling] 3/3 preconditioned geometry")
+        t2 = time.time()
         assessment = assess_inverse_mass_matrix(
             observations, model, sps, u_map=ref["u_map"],
             spatial_priors=spatial_priors, mass_chol=mass_chol,
-            coarse_correction=coarse, verbose=verbose)
+            coarse_correction=coarse, verbose=full)
+        if lvl == 1:
+            _print_assessment_summary(assessment, time.time() - t2)
     model.set_parameters(ref["theta_map"])
 
     chain_starts = [{"label": label, "init_theta": np.asarray(theta, dtype=np.float64),
                      "rng_seed": 101 + k} for k, (label, theta) in enumerate(optima)]
     chain_starts += [{"label": f"reference + jitter {k + 1}", "init_jitter": 1.0,
                       "rng_seed": k + 1} for k in range(int(n_reference_chains))]
-    if verbose:
+    if full:
         print(f"[prepare_sampling] done in {(time.time() - t0) / 60:.1f} min. "
               f"Reference physical lnP {ref['physical_log_posterior']:.1f}; "
               f"{len(chain_starts)} chain starts:")
         for c in chain_starts:
             print(f"    {c['label']}")
+    elif lvl == 1:
+        print(f"Done in {(time.time() - t0) / 60:.1f} min; {len(chain_starts)} "
+              f"chain start{'s' if len(chain_starts) != 1 else ''} in "
+              "prep['chain_starts'].")
     return {"reference": ref, "mass_chol": mass_chol, "gn_info": gn_info,
             "coarse_correction": coarse, "assessment": assessment,
             "chain_starts": chain_starts}
+
+
+def _fmt_duration(seconds):
+    if seconds < 120:
+        return f"{seconds:.0f} s"
+    if seconds < 7200:
+        return f"{seconds / 60:.1f} min"
+    return f"{seconds / 3600:.1f} h"
+
+
+def _print_warmup_summary(warmup_info, step_size, seconds, max_tree_depth, n_last=100):
+    """One or two lines summarising a warmup, for verbose=1."""
+    inner = warmup_info.info if hasattr(warmup_info, "info") else warmup_info
+    try:
+        acc = np.asarray(inner.acceptance_rate)
+        div = np.asarray(inner.is_divergent)
+        steps = np.asarray(inner.num_integration_steps)
+    except (AttributeError, TypeError):
+        print(f"Warmup done in {_fmt_duration(seconds)}: step size {step_size:.3g}")
+        return
+    k = min(n_last, len(acc))
+    print(f"Warmup done in {_fmt_duration(seconds)}: step size {step_size:.3g}; "
+          f"last {k} iterations: acceptance {float(acc[-k:].mean()):.2f}, "
+          f"{float(steps[-k:].mean()):.0f} leapfrog steps on average; "
+          f"{int(div.sum())} divergences ({int(div[-k:].sum())} in the last {k})")
+    saturated = float(np.mean(steps[-k:] >= 2 ** max_tree_depth - 1))
+    if saturated > 0.2:
+        print(f"  WARNING: {100 * saturated:.0f}% of the last {k} iterations hit "
+              f"max_tree_depth={max_tree_depth}: check the geometry "
+              "(prepare_sampling(..., verbose=2)).")
 
 
 def run_jax_nuts(observations, model, sps,
@@ -2959,7 +3110,7 @@ def run_jax_nuts(observations, model, sps,
                  slice_width=0.1,
                  slice_max_steps=8,
                  rng_seed=0,
-                 verbose=True,
+                 verbose=None,
                  warmup_only=False,
                  warmup_trace_every=1,
                  warmup_result=None,
@@ -3117,8 +3268,12 @@ def run_jax_nuts(observations, model, sps,
     rng_seed : int, optional
         Random seed. Default: 0.
 
-    verbose : bool, optional
-        Print progress. Default: True.
+    verbose : int or bool, optional
+        0: silent; 1 (default): progress bars and a one- or two-line summary
+        after warmup and after sampling (step size, acceptance, leapfrog
+        steps, divergences, wall time); 2 or ``"debug"``: also the setup
+        (transforms, slice patterns), the mass-matrix statistics and the
+        slice-move statistics.
 
     warmup_only : bool, optional
         If True, run only the warmup and return the tuned sampler parameters,
@@ -3172,6 +3327,7 @@ def run_jax_nuts(observations, model, sps,
     duration : float
         Wall time in seconds.
     """
+    lvl = verbosity(verbose, model)
     # Wrap list of priors in a SpatialPriorSet if needed
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
@@ -3209,7 +3365,7 @@ def run_jax_nuts(observations, model, sps,
     lnp_offset = float(getattr(log_posterior_fn, "lnp_offset", 0.0))
     has_reparam = (bool(whiten_gmrf) or (mass_chol is not None)
                    or (coarse_correction is not None) or (u_ref is not None))
-    if has_reparam and verbose:
+    if has_reparam and lvl >= 2:
         bits = []
         if whiten_gmrf:
             bits.append(f"GMRF whitening on {list(whiten_gmrf)}")
@@ -3240,7 +3396,7 @@ def run_jax_nuts(observations, model, sps,
                   "identity unless overridden)")
 
     ndim = model.ndim
-    if verbose:
+    if lvl >= 2:
         if continue_from is not None:
             print(f"JAX NUTS: {ndim} free parameters, continuing a chain "
                   f"({n_draws_before} draws so far) for {num_samples} samples")
@@ -3255,7 +3411,7 @@ def run_jax_nuts(observations, model, sps,
         raise ValueError(f"init_theta must have shape ({ndim},)")
     initial_position = unconstrain_fn(
         jnp.array(start_theta, dtype=_float_dtype()))
-    if init_theta is not None and verbose and warmup_result is None:
+    if init_theta is not None and lvl >= 2 and warmup_result is None:
         print("  Starting from init_theta (reference and transforms unchanged)")
 
     # ---- Collective slice moves (experimental) ----
@@ -3312,7 +3468,7 @@ def run_jax_nuts(observations, model, sps,
             return _match(new_state, state), a, idx.astype(jnp.int32)
 
         slice_update = jax.jit(_slice_state)
-        if verbose:
+        if lvl >= 2:
             print(f"  Slice moves: {slice_P.shape[0]} patterns, "
                   f"{n_per_sweep} per sweep, every {int(slice_every)} "
                   f"iteration(s), width {float(slice_width):g}")
@@ -3322,7 +3478,7 @@ def run_jax_nuts(observations, model, sps,
         rng_key, jitter_key = jax.random.split(rng_key)
         initial_position = initial_position + float(init_jitter) * jax.random.normal(
             jitter_key, initial_position.shape, dtype=initial_position.dtype)
-        if verbose:
+        if lvl >= 2:
             print(f"  Starting at reference + {float(init_jitter):g} x N(0, I) "
                   "in sampling coordinates (experimental)")
 
@@ -3338,12 +3494,12 @@ def run_jax_nuts(observations, model, sps,
     if (preconditioned and initial_inverse_mass_matrix is None
             and warmup_result is None and not adapt_imm_with_mass_chol):
         initial_inverse_mass_matrix = np.ones(ndim, dtype=np.float32)
-        if verbose:
+        if lvl >= 2:
             print("  Defaulting sampler IMM to identity (mass_chol / "
                   "coarse_correction active).")
     elif (mass_chol is not None and adapt_imm_with_mass_chol
             and initial_inverse_mass_matrix is None and warmup_result is None
-            and verbose):
+            and lvl >= 2):
         print("  mass_chol active + adapt_imm_with_mass_chol=True: running "
               "window adaptation for a diagonal IMM on top of the block "
               "reparam.")
@@ -3367,7 +3523,7 @@ def run_jax_nuts(observations, model, sps,
 
     elif initial_inverse_mass_matrix is not None:
         # --- Step-size-only adaptation with user-supplied IMM ---
-        if verbose:
+        if lvl >= 2:
             print(f"Using provided inverse mass matrix; "
                   f"running step-size-only adaptation ({num_warmup} steps)...")
 
@@ -3404,7 +3560,7 @@ def run_jax_nuts(observations, model, sps,
 
         report_every = max(1, num_warmup // 20)
         bar = (_tqdm(total=num_warmup, desc="NUTS warmup")
-               if verbose and HAS_TQDM and num_warmup > 0 else None)
+               if lvl >= 1 and HAS_TQDM and num_warmup > 0 else None)
         for i in range(num_warmup):
             # Run each warmup step at the running (non-averaged) step size; the
             # averaged value is only used for production. da_state.log_step_size is
@@ -3432,7 +3588,7 @@ def run_jax_nuts(observations, model, sps,
                 bar.set_postfix(step=f"{float(step_size_j):.3g}", n_leap=n_leap,
                                 accept=f"{np.mean(accept_hist[-50:]):.2f}",
                                 div=int(np.sum(div_hist)), refresh=False)
-            elif verbose and (i + 1) % report_every == 0:
+            elif lvl >= 2 and (i + 1) % report_every == 0:
                 print(f"    warmup {i+1:4d}/{num_warmup}: "
                       f"accept={accept:.3f}, step={float(step_size_j):.3e}, "
                       f"n_leap={n_leap}, div={is_div}")
@@ -3454,7 +3610,7 @@ def run_jax_nuts(observations, model, sps,
 
     else:
         # --- Warmup with window adaptation (BlackJAX default) ---
-        if verbose:
+        if lvl >= 2:
             print("Running window adaptation...")
 
         warmup_kwargs = dict(
@@ -3465,9 +3621,9 @@ def run_jax_nuts(observations, model, sps,
         )
         sig = inspect.signature(blackjax.window_adaptation)
         if "progress_bar" in sig.parameters:
-            warmup_kwargs["progress_bar"] = verbose
+            warmup_kwargs["progress_bar"] = lvl >= 1
 
-        if slice_update is not None and verbose:
+        if slice_update is not None and lvl >= 2:
             print("  (slice moves run in production only with window "
                   "adaptation)")
         warmup = blackjax.window_adaptation(
@@ -3491,7 +3647,7 @@ def run_jax_nuts(observations, model, sps,
                                   pos.shape[0] - 1])
             warmup_trace = (pos[sel], lnp[sel], sel)
 
-    if verbose:
+    if lvl >= 2:
         print(f"  Adapted step size: {float(adapted_step_size):.3e}")
         print(f"  Inverse mass matrix shape: {inverse_mass_matrix.shape}")
         imm = np.array(inverse_mass_matrix)
@@ -3512,9 +3668,13 @@ def run_jax_nuts(observations, model, sps,
                 fields = [f for f in dir(warmup_info) if not f.startswith('_')]
                 print(f"  Warmup info fields: {fields}")
 
+    if lvl == 1 and warmup_result is None and warmup_info is not None:
+        _print_warmup_summary(warmup_info, float(adapted_step_size),
+                              time.time() - t_start, max_tree_depth)
+
     if warmup_only:
         warmup_duration = time.time() - t_start
-        if verbose:
+        if lvl >= 2:
             print(f"  Warmup wall time: {warmup_duration:.1f}s")
         if hasattr(warmup_info, "info"):          # BlackJAX AdaptationInfo
             inner = warmup_info.info
@@ -3547,13 +3707,13 @@ def run_jax_nuts(observations, model, sps,
             # relative to the centering reference, like result["log_posterior"]
             result["trace_log_posterior"] = lnp
             result["trace_iteration"] = its
-        if verbose and warmup_trace is not None:
+        if lvl >= 2 and warmup_trace is not None:
             print(f"  Warmup trace: {len(warmup_trace[2])} positions kept "
                   "(result['trace'], physical units)")
         return result, warmup_duration
 
     # --- Production sampling ---
-    if verbose:
+    if lvl >= 2:
         print("Running production sampling...")
 
     kernel = blackjax.nuts(
@@ -3591,7 +3751,7 @@ def run_jax_nuts(observations, model, sps,
                        info.is_divergent, info.acceptance_rate, slice_a, slice_idx)
 
     sample_xs = (jnp.arange(num_samples), keys)
-    if verbose and HAS_TQDM:
+    if lvl >= 1 and HAS_TQDM:
         wrapped_scan_fn = _tqdm_progress_bar_scan(num_samples)(scan_fn)
         final_state, (positions, log_densities, num_steps,
                       divergences, acceptance_rates, slice_a, slice_idx) = jax.lax.scan(
@@ -3625,7 +3785,7 @@ def run_jax_nuts(observations, model, sps,
     max_steps = 2 ** max_tree_depth - 1
     frac_maxed = float(np.mean(num_steps >= max_steps))
 
-    if verbose:
+    if lvl >= 2:
         mean_accept = float(np.mean(acceptance_rates))
         n_divergent = int(np.sum(divergences))
         print(f"  Mean acceptance rate: {mean_accept:.3f}")
@@ -3655,11 +3815,23 @@ def run_jax_nuts(observations, model, sps,
             for mean_a, lab, cnt in sorted(stats, reverse=True)[:8]:
                 print(f"    {lab:>24s}: {mean_a:.3g} ({cnt} updates)")
         print(f"  Wall time: {duration:.1f}s")
+    elif lvl == 1:
+        line = (f"Sampling done in {_fmt_duration(duration)}: acceptance "
+                f"{float(np.mean(acceptance_rates)):.2f}, "
+                f"{float(np.mean(num_steps)):.0f} leapfrog steps on average, "
+                f"{int(np.sum(divergences))} divergences")
+        if continue_from is not None or n_draws_before:
+            line += f"; {n_draws_before + int(num_samples)} draws in this chain so far"
+        print(line)
+        if frac_maxed > 0.2:
+            print(f"  WARNING: {100 * frac_maxed:.0f}% of iterations hit "
+                  f"max_tree_depth={max_tree_depth}: the chain is crawling. Check "
+                  "the geometry (prepare_sampling(..., verbose=2)).")
 
     # Map samples from unconstrained back to physical parameter space.
     # Run on CPU: a vmapped (num_samples, ndim) allocation can OOM the GPU,
     # and the constrain bijection is cheap element-wise math.
-    if verbose:
+    if lvl >= 2:
         print("Constraining samples to physical space (on CPU)...")
 
     # Preserve the sampling precision through the nonlinear constraint map.

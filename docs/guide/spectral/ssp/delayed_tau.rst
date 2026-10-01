@@ -32,13 +32,13 @@ Parameters
    * - ``tage``
      - time since star formation began, Gyr
      - 5
-     - ``T(0.1, t_univ)``, with ``t_univ`` the age of the universe at ``zred``
+     - ``TopHat(mini=0.1, maxi=t_univ)``, with ``t_univ`` the age of the universe at ``zred``
      - ``0.5 * t_univ``
      - spatial
    * - ``tau``
      - e-folding time, Gyr
      - 1
-     - ``T(0.1, 10)``
+     - ``TopHat(mini=0.1, maxi=10)``
      - 1
      - spatial
 
@@ -66,8 +66,8 @@ changes with ``tage`` only in steps between SSP ages, and the gradient that
 the optimiser and the sampler use is zero in between. The delayed-τ SFR starts
 at zero, so its spectrum changes smoothly with ``tage``.
 
-References: Carnall et al. (2019, ApJ 873, 44) on what parametric histories can
-and cannot measure; [Leja2019]_ on their biases relative to
+References: `Carnall et al. (2019)`_ on what parametric histories can
+and cannot measure; `Leja et al. (2019)`_ on their biases relative to
 non-parametric ones.
 
 .. note::

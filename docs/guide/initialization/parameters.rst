@@ -15,9 +15,9 @@ configuration dictionaries of the scene model:
 .. code-block:: python
 
    shared, spatial = sm.scene_configs({
-       "logmass":    {"spatial": True, "prior": T(4, 12), "init": logmass_map},
-       "dust2":      {"spatial": True, "prior": T(0, 4), "init": 0.3},
-       "dust_index": {"prior": T(-1, 0.4), "init": -0.3},     # shared, fitted
+       "logmass":    {"spatial": True, "prior": TopHat(mini=4, maxi=12), "init": logmass_map},
+       "dust2":      {"spatial": True, "prior": TopHat(mini=0, maxi=4), "init": 0.3},
+       "dust_index": {"prior": TopHat(mini=-1, maxi=0.4), "init": -0.3},     # shared, fitted
        "zred":       {"init": 1.2},                           # shared, fixed
    })
    model = JaxSceneModel(shared, spatial, grid)
@@ -67,8 +67,8 @@ error rather than being treated as flat. The model pages of
   the model stops changing. Keep priors inside those ranges.
 * **A prior is not copied per pixel**: a scalar prior applies to the whole
   map. To let it vary across the grid, give its parameters as maps, for
-  example ``T(mini=floor_map, maxi=12)``.
-* **Keep** ``logsfr_ratios`` **bounded**, ``TopHat(-5, 5)``, rather than
+  example ``TopHat(mini=floor_map, maxi=12)``.
+* **Keep** ``logsfr_ratios`` **bounded**, ``TopHat(mini=-5, maxi=5)``, rather than
   Prospector-α's unbounded ``StudentT``.
 
 The optimiser and the sampler work in unbounded coordinates: a parameter with

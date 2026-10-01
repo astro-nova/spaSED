@@ -31,13 +31,13 @@ The amplitude of :doc:`disk_temple21`, and:
    * - ``agn_alpha_lam_blue``
      - :math:`L_\lambda` slope blueward of the break
      - −1.5
-     - illustrative ``T(-3, 0)``
+     - illustrative ``TopHat(mini=-3, maxi=0)``
      - −1.5
      - fixed, or shared
    * - ``agn_alpha_lam_red``
      - :math:`L_\lambda` slope redward of the break
      - −1.5
-     - illustrative ``T(-3, 0)``
+     - illustrative ``TopHat(mini=-3, maxi=0)``
      - −1.5
      - fixed, or shared
 

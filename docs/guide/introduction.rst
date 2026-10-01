@@ -43,8 +43,11 @@ as ``spased``, so the two can be installed side by side.
 The steps of a fit
 ------------------
 
-Every fit has the same ingredients, and each has its own section of this
-guide:
+This guide walks through a complete fit, from a set of image cutouts to
+posterior maps and fitted spectra. Each section covers one step, explains
+what it does and why it is needed, and gives a recommendation for every
+choice it involves. The sections are in the order in which you would
+normally work, and the :doc:`quickstart` shows all of them on one galaxy:
 
 1. **Observations** (:doc:`observations/index`): a model grid, and one image
    per band with its uncertainty, mask, filter and PSF.
@@ -59,6 +62,10 @@ guide:
    starts, the set-up of the sampler, a warm-up, and the production run.
 6. **The results** (:doc:`results/index`): maps, derived quantities, model
    images and residuals, and the spectra of pixels and apertures.
+
+Installation comes first (:doc:`installation/index`), and
+:doc:`tips/index` collects advice on speed, memory and problems. How each part
+works is described, in the same order, in the :doc:`/technical/index`.
 
 Conventions used throughout
 ---------------------------
@@ -87,8 +94,7 @@ The examples in this guide assume these imports and helpers:
 .. code-block:: python
 
    import numpy as np
-   from spased import priors
-   from spased.priors import GMRFPrior, RadialAGNPrior
+   from spased.priors import TopHat, ClippedNormal, GMRFPrior, RadialAGNPrior
    from spased.models import JaxSceneModel, PixelGrid, initialize_logmass_from_image
    from spased.observation import ImageObservation
    from spased.spectral import (SpectralModel, SSPStars, DelayedTauSFH, age_of_universe_yr,
@@ -99,7 +105,7 @@ The examples in this guide assume these imports and helpers:
                                compare_chains, profile_forward_model, diagnose_posterior)
 
    MODEL_DIR = "/path/to/speculator/trained_models/prospector_alpha"   # emulator only
-   T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
 
-``T`` is only a short name for a top-hat prior, which suits the many
-parameters that have physical or training limits.
+Most suggested priors are top-hats (``TopHat(mini=..., maxi=...)``), which
+suit the many parameters that have physical limits, training ranges or table
+edges.

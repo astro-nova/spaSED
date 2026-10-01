@@ -43,6 +43,31 @@ can be looked at before the next, and each output can be saved:
 The methods behind each step are described in
 :doc:`/technical/fitting/index`.
 
+How much is printed
+-------------------
+
+The fitting functions take a ``verbose`` argument with three levels:
+
+* ``verbose=1`` (the default, also ``True``): progress bars and a short
+  summary of each step;
+* ``verbose=2`` (or ``"debug"``): the full diagnostics, such as one line per
+  optimisation start, the internal estimates of ``prepare_sampling`` and the
+  mass-matrix statistics of the sampler;
+* ``verbose=0`` (or ``False``): nothing.
+
+By default (``verbose=None``) each function uses the model's level, so it can
+be set once for the whole fit:
+
+.. code-block:: python
+
+   model.verbose = 2          # or JaxSceneModel(..., verbose=2)
+   ms = run_multistart_optimize(obs_list, model, sm, spatial_priors=spatial_priors)
+   prep = prepare_sampling(obs_list, model, sm, ms, spatial_priors=spatial_priors,
+                           verbose=1)        # an explicit argument overrides it
+
+``initialize_logmass_from_image`` runs before the model exists and takes its
+own ``verbose`` (default 1).
+
 Checks before fitting
 ---------------------
 

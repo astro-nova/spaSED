@@ -140,20 +140,20 @@ the stars, ``mass_formed`` and ``mass_surviving``.
    * - ``logmass``
      - log10 total mass formed, M☉ per model pixel
      - required
-     - ``T(4, 12)``
+     - ``TopHat(mini=4, maxi=12)``
      - a map from :doc:`/guide/initialization/mass_map`
      - spatial
    * - ``logzsol``
      - stellar metallicity, log10 Z/Z☉
      - required
-     - inside the FSPS grid (MIST: −2.5 to 0.5); ``T(-1.98, 0.19)`` is the
+     - inside the FSPS grid (MIST: −2.5 to 0.5); ``TopHat(mini=-1.98, maxi=0.19)`` is the
        Prospector-α range
      - −0.3
      - spatial
    * - ``logzsol_sigma``
      - width of the metallicity distribution (``zinterp="mdf"``), dex
      - 0.2
-     - illustrative ``T(0.05, 0.5)``
+     - illustrative ``TopHat(mini=0.05, maxi=0.5)``
      - 0.2
      - fixed or shared
    * - ``zred``

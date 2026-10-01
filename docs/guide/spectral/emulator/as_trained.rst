@@ -39,13 +39,13 @@ torus inputs:
    * - ``dust2``
      - :math:`\tau_V` of the diffuse dust
      - required
-     - ``T(0, 4)`` (training)
+     - ``TopHat(mini=0, maxi=4)`` (training)
      - 0.3
      - spatial
    * - ``dust_index``
      - slope of the Kriek & Conroy curve
      - 0
-     - ``T(-1, 0.4)`` (training)
+     - ``TopHat(mini=-1, maxi=0.4)`` (training)
      - −0.3
      - shared
    * - ``dust_ratio``
@@ -57,13 +57,13 @@ torus inputs:
    * - ``fagn``
      - torus / stellar bolometric luminosity
      - :math:`10^{-5}`
-     - ``T(1e-5, 3)`` (training)
+     - ``TopHat(mini=1e-5, maxi=3)`` (training)
      - :math:`10^{-3}`
      - fixed, or spatial with the radial prior
    * - ``agn_tau``
      - torus optical depth
      - 20
-     - ``T(5, 150)`` (training)
+     - ``TopHat(mini=5, maxi=150)`` (training)
      - 20
      - fixed
 
@@ -74,8 +74,8 @@ not 0).
 Physics
 -------
 
-As in Prospector-α (Leja et al. 2019): Kriek & Conroy (2013) dust with a
-birth-cloud screen, Draine & Li (2007) dust emission, and the Nenkova et al.
+As in Prospector-α (`Leja et al. 2019 <Leja et al. (2019)_>`_): `Kriek & Conroy (2013)`_ dust with a
+birth-cloud screen, `Draine & Li (2007)`_ dust emission, and the Nenkova et al.
 (2008) torus normalised to the stellar luminosity. Their descriptions are on
 the pages of the matching components: :doc:`/guide/spectral/dust_attenuation/kc13`,
 :doc:`/guide/spectral/dust_emission/dl07` and

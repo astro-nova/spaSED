@@ -2,7 +2,7 @@ Stellar populations: emulators
 ==============================
 
 :py:class:`~spased.spectral.SpeculatorContinuum` computes the stellar
-continuum with the speculator neural-network emulator (Alsing et al. 2020) of
+continuum with the speculator neural-network emulator (`Alsing et al. 2020 <Alsing et al. (2020)_>`_) of
 the Prospector-α model: FSPS with MIST isochrones, the C3K spectral library, a
 Chabrier IMF and a seven-bin continuity star formation history. The networks
 reproduce FSPS to a few per cent at a fraction of the cost, but their physics
@@ -147,20 +147,20 @@ The common stellar parameters
    * - ``logmass``
      - log10 total mass formed, M☉ per model pixel
      - required
-     - ``T(4, 12)``
+     - ``TopHat(mini=4, maxi=12)``
      - a map from :doc:`/guide/initialization/mass_map`
      - spatial
    * - ``logzsol``
      - stellar metallicity, log10 Z/Z☉
      - required
-     - ``T(-1.98, 0.19)`` (training)
+     - ``TopHat(mini=-1.98, maxi=0.19)`` (training)
      - −0.3
      - spatial, smoothed
    * - ``logsfr_ratios``
      - 6 values, :math:`\log_{10}(\mathrm{SFR}_j/\mathrm{SFR}_{j+1})`, youngest
        first (:doc:`/guide/spectral/ssp/continuity`)
      - 0
-     - ``T(-5, 5)`` (training)
+     - ``TopHat(mini=-5, maxi=5)`` (training)
      - 0
      - spatial, smoothed
    * - ``gas_logz``

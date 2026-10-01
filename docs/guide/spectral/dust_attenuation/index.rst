@@ -2,15 +2,13 @@ Dust attenuation
 ================
 
 :py:class:`~spased.spectral.DustAttenuation` dims and reddens the light of
-the other components with *screens*: each channel is seen through one or more
-screens, each with an optical depth :math:`\tau_V` at 5500 Å and a curve
-:math:`k(\lambda)`, and the transmission is
-:math:`\exp[-\sum_s \tau_{V,s}\,k_s(\lambda)]`. It follows the two-component
-model of FSPS and Prospector (Charlot & Fall 2000): a *diffuse* screen in
-front of all the stars, and an extra *birth-cloud* screen in front of stars
-younger than 10 Myr and their nebular emission. It also computes the
-luminosity the dust absorbs, which :doc:`/guide/spectral/dust_emission/index`
-re-emits.
+the other components with *screens*. Each part of the spectrum (a *channel*:
+young stars, old stars, nebular lines, the AGN disk, ...) is seen through one
+or more screens. Each screen has an optical depth :math:`\tau_V` at 5500 Å and
+a curve :math:`k(\lambda)`, and the transmission of a channel is
+:math:`\exp[-\sum_s \tau_{V,s}\,k_s(\lambda)]` over its screens. The stage also
+computes the luminosity the dust absorbs, which
+:doc:`/guide/spectral/dust_emission/index` re-emits.
 
 These are effective attenuation laws, not a radiative-transfer calculation:
 the attenuation of an unresolved population depends on how stars and dust are
@@ -18,58 +16,144 @@ mixed, not only on the grain properties, and the model does not move
 scattered light between pixels. For a V-band screen,
 :math:`A_V \simeq 1.086\,\tau_V` magnitudes.
 
-The curve of the diffuse screen
--------------------------------
+Two separate choices
+--------------------
 
-The curve is chosen by name, ``DustAttenuation(curve)``; its shape
-parameters become parameters ``dust_index`` (the slope) and ``dust_<name>``
-(the others).
+Setting up the dust involves two choices that do not depend on each other:
+
+1. **The curve of the diffuse screen**, the shape of :math:`k(\lambda)` in
+   front of all the light, chosen by name: ``DustAttenuation("calzetti")``.
+   This is what the model pages below describe.
+2. **Which screens there are, and which light passes through each**: the
+   geometry. This is the same for every curve unless you change it.
+
+A curve published for one geometry can be used with another. The Calzetti
+curve, for example, was measured as a single screen in front of all the stars
+(see below), but it can serve as the diffuse screen of the two-screen model
+of `Charlot & Fall (2000)`_, as Bagpipes does.
+
+The default screens
+-------------------
+
+Every ``DustAttenuation``, whatever its curve, creates the same three screens:
 
 .. list-table::
    :header-rows: 1
-   :widths: 28 34 38
+   :widths: 14 30 26 30
 
-   * - Model
-     - Create with
-     - Free parameters
-   * - :doc:`kc13` (Prospector-α)
-     - ``DustAttenuation("kc13")``
+   * - Screen
+     - Optical depth :math:`\tau_V`
+     - Curve
+     - In front of
+   * - diffuse
+     - ``dust2``
+     - the chosen curve
+     - all stars, nebular emission, the AGN disk, broad lines and torus
+   * - birth
+     - ``dust_ratio * dust2`` (default ``dust_ratio`` = 1), or a free
+       ``dust1`` with ``birth="dust1"``
+     - power law :math:`(\lambda/5500\,\text{Å})^{-1}` (``dust1_index``)
+     - stars younger than 10 Myr and their nebular emission, *in addition* to
+       the diffuse screen
+   * - agn
+     - ``dust4`` (default 0, so off)
+     - power law :math:`(\lambda/5500\,\text{Å})^{-0.8}` (``dust4_index``)
+     - the AGN disk, broad lines, Balmer continuum and Fe II, in addition to
+       the diffuse screen
+
+This is the two-component model of FSPS and Prospector-α. Two consequences
+are easy to miss:
+
+* **The birth-cloud screen is on by default**, with the same :math:`\tau_V`
+  as the diffuse screen. With the defaults, young stars and their emission
+  lines see roughly twice the optical depth of older stars, whichever curve
+  you choose. For a single screen in front of all the light, as in the
+  original Calzetti, Reddy, Salim and Milky Way set-ups, fix
+  ``dust_ratio`` at 0.
+* **The birth-cloud screen keeps its power-law shape** when you change the
+  diffuse curve. Bagpipes, for example, uses the same curve for both; that
+  set-up is on :doc:`other_conventions`.
+
+Each curve page ends with the set-up the curve was designed for and how to
+reproduce it.
+
+.. figure:: /_static/figures/dust_transmission.svg
+   :alt: Four diffuse dust laws remove more short-wavelength light at dust2 equal to 0.5; adding a birth-cloud screen reduces transmission further for young stars.
+   :width: 100%
+
+   Diffuse curves at ``dust2`` = 0.5 (left) and the extra birth-cloud screen
+   for young stars (right, KC13 with ``dust_index`` = 0, ``dust_ratio`` = 1).
+
+.. note::
+
+   Figure to add: the channel → screen mapping as a diagram.
+
+The curves
+----------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 34 44
+
+   * - Curve
+     - Curve parameters (besides the screens')
+     - Designed for
+   * - :doc:`kc13`
      - ``dust2``, ``dust_index``
+     - galaxies at :math:`0.5 < z < 2`, as one screen; the diffuse screen of
+       Prospector-α
    * - :doc:`calzetti`
-     - ``DustAttenuation("calzetti")``
      - ``dust2``
+     - local starburst galaxies, as one screen in front of all the stars
    * - :doc:`power_law`
-     - ``DustAttenuation("power_law")``
      - ``dust2``, ``dust_index``
+     - the two-screen model of `Charlot & Fall (2000)`_ and MAGPHYS
    * - :doc:`reddy`
-     - ``DustAttenuation("reddy")``
      - ``dust2``
+     - star-forming galaxies at :math:`z \sim 2`, as one screen
    * - :doc:`salim18`
-     - ``DustAttenuation("salim18")``
      - ``dust2``, ``dust_index``, ``dust_bump``
+     - local star-forming galaxies, one screen with a free slope and bump
    * - :doc:`noll09`
-     - ``DustAttenuation("noll09")``
-     - ``dust2``, ``dust_index``, ``dust_bump``, ``dust_lam0``, ``dust_fwhm``
+     - as ``salim18``, plus ``dust_lam0``, ``dust_fwhm``
+     - CIGALE: a free slope and a free bump shape
    * - :doc:`ccm89`
-     - ``DustAttenuation("ccm89")``
      - ``dust2``, ``dust_R_V``, ``dust_bump``
+     - extinction along single Milky Way sightlines
    * - :doc:`f99`
-     - ``DustAttenuation("f99")``
      - ``dust2``, ``dust_R_V``
+     - extinction along single Milky Way sightlines
    * - :doc:`g03`
-     - ``DustAttenuation("g03_smc")``, ``("g03_lmc")``
      - ``dust2``
+     - extinction along sightlines in the SMC and LMC
 
-The other screens and options
------------------------------
+How the Calzetti-based curves relate
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Four curves are the Calzetti curve multiplied by a power law of slope
+:math:`\delta` (``dust_index``), plus a 2175 Å bump of amplitude :math:`B`:
+
+* :doc:`calzetti`: :math:`\delta = 0`, :math:`B = 0`;
+* :doc:`kc13`: :math:`\delta` free, :math:`B = 0.85 - 1.9\,\delta` tied to it;
+* :doc:`salim18`: :math:`\delta` and :math:`B` free;
+* :doc:`noll09`: as ``salim18``, with the bump's centre and width free.
+
+The birth-cloud screen does not enter this: it is a separate screen in front
+of young stars only. ``DustAttenuation("calzetti")`` and
+``DustAttenuation("kc13")`` have the same birth-cloud screen by default and
+differ only in the diffuse curve. Even at :math:`\delta = 0`, KC13 is the
+Calzetti curve *plus a bump*, not the Calzetti curve.
+
+The screens and options
+-----------------------
 
 .. list-table::
    :header-rows: 1
    :widths: 28 34 38
 
-   * - Model
+   * - Page
      - Create with
-     - Free parameters
+     - Parameters
    * - :doc:`birth_cloud`
      - ``birth="ratio"`` (default) or ``birth="dust1"``
      - ``dust_ratio`` or ``dust1``; ``dust1_index``
@@ -176,29 +260,17 @@ Which light passes through which screen
 A channel of a new component without an entry gets the diffuse screen, with a
 warning.
 
-.. note::
+Parameters
+----------
 
-   Figure to add: the channel → screen mapping as a diagram.
-
-The parameter of every curve
-----------------------------
-
-.. list-table::
-   :header-rows: 1
-   :widths: 15 25 10 20 15 15
-
-   * - Parameter
-     - Meaning
-     - Default
-     - Suggested prior
-     - Suggested start
-     - Usually
-   * - ``dust2``
-     - :math:`\tau_V` of the diffuse screen
-     - 0
-     - ``T(0, 4)``
-     - 0.3 (inside the bounds, not 0)
-     - spatial; little or no GMRF smoothing (dust is patchy)
+Every curve has ``dust2``, the :math:`\tau_V` of the diffuse screen, usually
+spatial with ``TopHat(mini=0, maxi=4)``, started at 0.3 rather than on the
+bound, and with little or no GMRF smoothing (dust is patchy). Every curve also
+has the birth-cloud and AGN screen parameters, ``dust_ratio`` (or ``dust1``),
+``dust1_index``, ``dust4`` and ``dust4_index``. Only the curves with a slope
+have ``dust_index``, and only some have a bump or :math:`R_V`. Each curve page
+lists all of them, with the values that reproduce the curve's original
+set-up.
 
 Energy accounting
 -----------------
@@ -210,12 +282,5 @@ emission models re-emit one of these. ``L_absorbed`` is integrated over the
 model's wavelength grid, so trimming the UV (for example with the emulator's
 ``wave_range``) loses absorbed energy.
 
-.. figure:: /_static/figures/dust_transmission.svg
-   :alt: Four diffuse dust laws remove more short-wavelength light at dust2 equal to 0.5; adding a birth-cloud screen reduces transmission further for young stars.
-   :width: 100%
-
-   Diffuse curves at ``dust2`` = 0.5 (left) and the extra birth-cloud screen
-   for young stars (right, KC13 with ``dust_index`` = 0, ``dust_ratio`` = 1).
-
-References: [CharlotFall2000]_; Salim & Narayanan (2020,
-ARA&A 58, 529) for a review of attenuation curves.
+References: `Charlot & Fall (2000)`_; `Salim & Narayanan (2020)`_ for a review
+of attenuation curves.

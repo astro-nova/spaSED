@@ -2,7 +2,7 @@ Technical summary
 =================
 
 This part describes how spaSED works, in the same order as the
-:doc:`/guide/index`: what each part computes, how it is implemented, and why
+:doc:`user guide </guide/introduction>`: what each part computes, how it is implemented, and why
 it was built that way. It gives the equations, the conventions and their
 verification, the reasoning behind numerical choices, and references, and is
 written as source material for a methods paper. The :doc:`/api/index` lists

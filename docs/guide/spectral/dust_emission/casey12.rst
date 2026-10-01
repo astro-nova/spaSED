@@ -31,29 +31,29 @@ Parameters
    * - ``dust_temp``
      - temperature of the far-infrared component, K
      - 35
-     - illustrative ``T(15, 80)``
+     - illustrative ``TopHat(mini=15, maxi=80)``
      - 35
      - shared
    * - ``dust_beta``
      - emissivity index
      - 1.6
-     - illustrative ``T(1, 2.5)``
+     - illustrative ``TopHat(mini=1, maxi=2.5)``
      - 1.6
      - shared or fixed
    * - ``alpha_mir``
      - mid-infrared power-law slope
      - 2.0
-     - illustrative ``T(1, 4)``
+     - illustrative ``TopHat(mini=1, maxi=4)``
      - 2.0
      - shared or fixed
 
 Physics
 -------
 
-Casey (2012) joins a modified blackbody to a mid-infrared power law
+`Casey (2012)`_ joins a modified blackbody to a mid-infrared power law
 :math:`S_\nu \propto \lambda^{\alpha}` at the wavelength where the slope of the
 blackbody equals :math:`\alpha`, which represents the warm dust that a single
 temperature misses. It has few parameters and a smooth shape, but no PAH
 features, so it describes bands near 8 µm poorly; use :doc:`dl07` there.
 
-Reference: Casey (2012, MNRAS 425, 3094).
+Reference: `Casey (2012)`_.

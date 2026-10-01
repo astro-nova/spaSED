@@ -1,8 +1,7 @@
 Nebular emission lines
 ======================
 
-166 emission lines of H II regions from the FSPS Cloudy grids (Byler et al.
-2017), scaled by the star formation rate of the last 20 Myr.
+166 emission lines of H II regions from the FSPS Cloudy grids (`Byler et al. 2017 <Byler et al. (2017)_>`_), scaled by the star formation rate of the last 20 Myr.
 
 Create
 ------
@@ -66,7 +65,7 @@ Parameters
    * - ``gas_logu``
      - ionisation parameter, log10 U
      - −2
-     - ``T(-4, -1)`` (table grid)
+     - ``TopHat(mini=-4, maxi=-1)`` (table grid)
      - −2
      - fixed; free and shared only with line-sensitive bands
 
@@ -106,5 +105,4 @@ With the stock emulator, the first SFH bin spans 0–30 Myr, so the two windows
 have the same SFR; two line channels do not mean that the fitted history
 resolves those times.
 
-References: [Byler2017]_; Ferland et al. (2013, RMxAA 49,
-137) for Cloudy.
+References: `Byler et al. (2017)`_; `Ferland et al. (2013)`_ for Cloudy.

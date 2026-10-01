@@ -2,7 +2,7 @@ Dirichlet SFH
 =============
 
 A non-parametric history in fixed age bins, in which the fractions of star
-formation in the bins follow a Dirichlet prior (Leja et al. 2017).
+formation in the bins follow a Dirichlet prior (`Leja et al. 2017 <Leja et al. (2017)_>`_).
 
 Create
 ------
@@ -53,7 +53,7 @@ Compared with the :doc:`continuity` parameterisation, the Dirichlet prior
 does not prefer smooth histories: neighbouring bins are independent apart from
 the normalisation.
 
-Reference: Leja et al. (2017, ApJ 837, 170).
+Reference: `Leja et al. (2017)`_.
 
 .. note::
 

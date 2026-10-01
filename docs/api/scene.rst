@@ -132,6 +132,8 @@ and geometry.
       have ``N`` values (one per component), or be maps of shape
       ``(n_y, n_x)`` / ``(n_y, n_x, N)`` (or those values flattened).
    :param PixelGrid pixel_grid: The model grid.
+   :param verbose: Default output level of the fitting functions the model is
+      passed to (0 silent, 1 short, 2 full); their ``verbose=None`` uses it.
    :param kwargs: Initial values overriding ``init`` (``name=value``).
    :raises TypeError: if any parameter uses ``depends_on``.
 
@@ -284,7 +286,7 @@ and geometry.
 
 .. py:module:: spased.models.initialization
 
-.. py:function:: initialize_logmass_from_image(observation, pixel_grid, band, zred, ml_ratio=None, logmass_floor=5.0)
+.. py:function:: initialize_logmass_from_image(observation, pixel_grid, band, zred, ml_ratio=None, logmass_floor=5.0, verbose=1)
 
    A starting ``logmass`` map from one image: a Sérsic fit for the shape, the
    image's total flux and a mass-to-light ratio for the total mass. The image

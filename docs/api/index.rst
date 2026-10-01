@@ -3,7 +3,7 @@ API summary
 
 This part lists the public classes and functions of the 2D path, with their
 signatures, arguments and return values. It is a summary: the docstrings in
-the code hold the full details, and the :doc:`/guide/index` and
+the code hold the full details, and the :doc:`user guide </guide/introduction>` and
 :doc:`/technical/index` explain how the pieces are used and how they work.
 
 .. toctree::

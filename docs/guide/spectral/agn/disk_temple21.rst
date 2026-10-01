@@ -57,19 +57,19 @@ Parameters
        (``"absolute"``)
      - −10 (off)
      - bounded, from the expected nuclear luminosity and the pixel size, e.g.
-       ``T(3, 12)``
+       ``TopHat(mini=3, maxi=12)``
      - a point at the nucleus (:doc:`/guide/initialization/starting_values`)
      - spatial, with the radial prior
    * - ``fagn_bbb``
      - :math:`L_{\nu,\rm AGN}/L_{\nu,\rm gal}` at 5500 Å (``"galaxy_5500"``)
      - 0
-     - ``T(0, 3)``; AGN-dominated sources may need more
+     - ``TopHat(mini=0, maxi=3)``; AGN-dominated sources may need more
      - 0.01
      - spatial, with the radial prior
    * - ``log_fagn_bbb``
      - log10 of the above (``amplitude="log"``)
      - −5
-     - ``T(-5, 1)``
+     - ``TopHat(mini=-5, maxi=1)``
      - −2
      - spatial, with the radial prior
 
@@ -80,7 +80,7 @@ Gas spiralling towards a black hole releases gravitational energy; in a thin
 disk, different radii radiate at different temperatures
 (:math:`T \propto R^{-3/4}`), and their sum makes a broad continuum. The
 template replaces that calculation with an empirical quasar continuum
-(Temple et al. 2021, as used in Prospector; Wang et al. 2025), normalised by
+(`Temple et al. 2021 <Temple et al. (2021)_>`_, as used in Prospector; `Wang et al. 2025 <Wang et al. (2025)_>`_), normalised by
 its mean over 5480–5520 Å. It has a fixed shape and does not infer black-hole
 mass, accretion rate, inclination or spin.
 
@@ -88,7 +88,7 @@ In ``"galaxy_5500"`` mode the reference is the stellar provider's dust-free
 continuum at 5500 Å in the same pixel, so ``fagn_bbb = 1`` means equal disk
 and stellar luminosity densities there; it is not limited to [0, 1].
 
-References: [ShakuraSunyaev1973]_; [Temple2021]_; [Wang2025]_.
+References: `Shakura & Sunyaev (1973)`_; `Temple et al. (2021)`_; `Wang et al. (2025)`_.
 
 .. figure:: /_static/figures/agn_disk_shapes.svg
    :alt: The shipped Temple continuum and two power laws cross at their 5500 Angstrom normalization; a more positive frequency slope increases the relative UV light.

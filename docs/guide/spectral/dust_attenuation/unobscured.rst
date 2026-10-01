@@ -36,7 +36,7 @@ Parameters
    * - (your name)
      - fraction of the light behind no dust
      - 0
-     - ``T(0, 1)``
+     - ``TopHat(mini=0, maxi=1)``
      - 0.1
      - spatial, if the UV needs it
 
@@ -46,8 +46,8 @@ Physics
 The transmission becomes :math:`f + (1-f)\,e^{-\tau(\lambda)}` instead of
 :math:`e^{-\tau(\lambda)}`. With :math:`f = 0` it is the uniform screen. A
 small unobscured fraction lets the UV escape while the optical is strongly
-attenuated, which decouples the UV attenuation from the optical: Lower et al.
-(2022) showed that this describes the attenuation of simulated galaxies better
+attenuated, which decouples the UV attenuation from the optical: `Lower et al.
+(2022)`_ showed that this describes the attenuation of simulated galaxies better
 than a uniform screen.
 
-Reference: Lower et al. (2022, ApJ 931, 14).
+Reference: `Lower et al. (2022)`_.

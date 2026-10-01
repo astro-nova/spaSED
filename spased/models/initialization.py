@@ -233,7 +233,7 @@ def _flux_to_luminosity(flux_density_maggies, zred, pixel_scale_arcsec):
 
 
 def initialize_logmass_from_image(observation, pixel_grid, band, zred,
-                                  ml_ratio=None, logmass_floor=5.0):
+                                  ml_ratio=None, logmass_floor=5.0, verbose=1):
     """Initialize a per-pixel ``logmass`` map from a reference-band image.
 
     Fits a 2D Sersic profile to the observation image to determine its
@@ -275,6 +275,11 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
         Minimum ``logmass`` per pixel, to avoid -inf in empty regions.
         Default is 5.0 (i.e., 10^5 Msun floor per pixel).
 
+    verbose : int or bool, optional
+        0: silent; 1 (default): the fitted Sersic parameters, apparent
+        magnitude, total mass and the per-pixel ``logmass`` range; 2 or
+        ``"debug"``: also the luminosity conversion and profile statistics.
+
     Returns
     -------
     logmass_map : ndarray of shape ``(n_y_model, n_x_model)``
@@ -301,14 +306,23 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
     sersic_params, sersic_obs = fit_sersic_2d(
         observation.flux, mask=observation.mask)
 
+    from ..utils.verbosity import verbosity
+    lvl = verbosity(verbose)
+
     # Print fitted Sersic parameters (morphology only; I_e will be normalized)
-    print("Fitted Sersic morphology:")
-    print(f"  n (Sersic index): {sersic_params['n']:.3f}")
-    print(f"  r_e (effective radius, pix): {sersic_params['r_e']:.3f}")
-    print(f"  x0, y0 (center, pix): ({sersic_params['x0']:.2f}, {sersic_params['y0']:.2f})")
-    print(f"  ellip (ellipticity): {sersic_params['ellip']:.3f}")
-    print(f"  theta (position angle, rad): {sersic_params['theta']:.3f}")
-    print("  (I_e will be normalized to 1.0 for the spatial profile)")
+    if lvl >= 2:
+        print("Fitted Sersic morphology:")
+        print(f"  n (Sersic index): {sersic_params['n']:.3f}")
+        print(f"  r_e (effective radius, pix): {sersic_params['r_e']:.3f}")
+        print(f"  x0, y0 (center, pix): ({sersic_params['x0']:.2f}, {sersic_params['y0']:.2f})")
+        print(f"  ellip (ellipticity): {sersic_params['ellip']:.3f}")
+        print(f"  theta (position angle, rad): {sersic_params['theta']:.3f}")
+        print("  (I_e will be normalized to 1.0 for the spatial profile)")
+    elif lvl == 1:
+        print("Fitted Sersic parameters (observation pixels):")
+        print(f"  n: {sersic_params['n']:.2f}   Re: {sersic_params['r_e']:.2f}   "
+              f"(x0, y0): ({sersic_params['x0']:.1f}, {sersic_params['y0']:.1f})   "
+              f"e: {sersic_params['ellip']:.2f}   PA: {sersic_params['theta']:.2f} rad")
 
     # Evaluate the normalized Sersic (I_e = 1) on the model grid
     n_y = pixel_grid.n_y
@@ -361,31 +375,41 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
     # Convert total luminosity to total mass
     total_mass = total_lum_lsun * ml_ratio
 
-    print(f"Image statistics:")
-    print(f"  Total flux (sum of masked pixels): {total_flux:.6e} maggies")
-    print(f"  Apparent magnitude: {total_mag_app:.3f}")
-    print(f"  Distance modulus (z={zred}): {distance_modulus:.3f}")
-    print(f"  Absolute magnitude: {total_mag_abs:.3f}")
-    print(f"  Total luminosity: {total_lum_lsun:.6e} L_sun")
-    print(f"  Total mass: {total_mass:.6e} M_sun")
+    if lvl >= 2:
+        print(f"Image statistics:")
+        print(f"  Total flux (sum of masked pixels): {total_flux:.6e} maggies")
+        print(f"  Apparent magnitude: {total_mag_app:.3f}")
+        print(f"  Distance modulus (z={zred}): {distance_modulus:.3f}")
+        print(f"  Absolute magnitude: {total_mag_abs:.3f}")
+        print(f"  Total luminosity: {total_lum_lsun:.6e} L_sun")
+        print(f"  Total mass: {total_mass:.6e} M_sun")
 
     # Normalize the Sersic profile to sum to 1, then scale by total mass
     profile_sum = np.sum(sersic_profile)
-    print(f"Profile statistics:")
-    print(f"  Profile min, max, mean: {np.min(sersic_profile):.6e}, {np.max(sersic_profile):.6e}, {np.mean(sersic_profile):.6e}")
-    print(f"  Profile sum: {profile_sum:.6e}")
+    if lvl >= 2:
+        print(f"Profile statistics:")
+        print(f"  Profile min, max, mean: {np.min(sersic_profile):.6e}, {np.max(sersic_profile):.6e}, {np.mean(sersic_profile):.6e}")
+        print(f"  Profile sum: {profile_sum:.6e}")
 
     if profile_sum > 0:
         normalized_profile = sersic_profile / profile_sum
-        print(f"  Normalized profile min, max, mean: {np.min(normalized_profile):.6e}, {np.max(normalized_profile):.6e}, {np.mean(normalized_profile):.6e}")
+        if lvl >= 2:
+            print(f"  Normalized profile min, max, mean: {np.min(normalized_profile):.6e}, {np.max(normalized_profile):.6e}, {np.mean(normalized_profile):.6e}")
         mass_map = normalized_profile * total_mass
     else:
         mass_map = np.maximum(sersic_profile, 0.0)
 
-    print(f"  Mass map min, max, mean: {np.min(mass_map):.6e}, {np.max(mass_map):.6e}, {np.mean(mass_map):.6e}")
+    if lvl >= 2:
+        print(f"  Mass map min, max, mean: {np.min(mass_map):.6e}, {np.max(mass_map):.6e}, {np.mean(mass_map):.6e}")
 
     # Apply floor and convert to log10
     mass_map = np.maximum(mass_map, 10.0 ** logmass_floor)
     logmass_map = np.log10(mass_map)
+
+    if lvl == 1:
+        print("Image statistics:")
+        print(f"  Apparent magnitude: {total_mag_app:.3f}")
+        print(f"  Total mass: log M = {np.log10(max(total_mass, 1e-30)):.2f}")
+        print(f"  Per-pixel log M range: {logmass_map.min():.2f} to {logmass_map.max():.2f}")
 
     return logmass_map, logmass_map.ravel(), sersic_params

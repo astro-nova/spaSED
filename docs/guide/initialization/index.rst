@@ -17,11 +17,11 @@ starts from them.
 
    shared, spatial = sm.scene_configs({
        "zred":    {"init": zred},                                       # shared, fixed
-       "logmass": {"spatial": True, "prior": T(4, 11), "init": logmass_map},
-       "logzsol": {"spatial": True, "prior": T(-1.98, 0.19), "init": -0.3},
-       "tage":    {"spatial": True, "prior": T(0.1, t_univ), "init": 0.5 * t_univ},
-       "tau":     {"spatial": True, "prior": T(0.1, 10), "init": 1.0},
-       "dust2":   {"spatial": True, "prior": T(0, 4), "init": 0.1},
+       "logmass": {"spatial": True, "prior": TopHat(mini=4, maxi=11), "init": logmass_map},
+       "logzsol": {"spatial": True, "prior": TopHat(mini=-1.98, maxi=0.19), "init": -0.3},
+       "tage":    {"spatial": True, "prior": TopHat(mini=0.1, maxi=t_univ), "init": 0.5 * t_univ},
+       "tau":     {"spatial": True, "prior": TopHat(mini=0.1, maxi=10), "init": 1.0},
+       "dust2":   {"spatial": True, "prior": TopHat(mini=0, maxi=4), "init": 0.1},
    })
    model = JaxSceneModel(shared, spatial, grid)
    print(model.ndim)          # 5 per pixel x 69 x 69 pixels = 23805

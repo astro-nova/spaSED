@@ -31,13 +31,13 @@ Parameters
    * - ``tage``
      - time since star formation began, Gyr
      - 5
-     - ``T(0.1, t_univ)``
+     - ``TopHat(mini=0.1, maxi=t_univ)``
      - ``0.5 * t_univ``
      - spatial, or fixed
    * - ``tau``
      - e-folding time, Gyr
      - 1
-     - ``T(0.1, 10)``
+     - ``TopHat(mini=0.1, maxi=10)``
      - 1
      - spatial
 
@@ -56,7 +56,7 @@ then zero almost everywhere, which stalls the optimiser and the sampler. Fix
 whose SFR starts at zero.
 
 Exponentially declining histories cannot describe a rising SFR, which biases
-the ages and masses of star-forming galaxies (Carnall et al. 2019; Leja et
+the ages and masses of star-forming galaxies (`Carnall et al. 2019 <Carnall et al. (2019)_>`_; Leja et
 al. 2019).
 
 .. note::

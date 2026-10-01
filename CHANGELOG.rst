@@ -9,6 +9,22 @@ From the NUTS geometry investigation (``nuts_geometry_investigation.md``).
   warmup_only=True)`` per chain start → ``compare_chains`` on the warmup
   traces → ``run_jax_nuts(..., warmup_result=...)`` and ``continue_from=``
   for one chain per posterior region.
+- **Shorter output by default.** ``verbose`` now has levels (helper
+  ``spased.utils.verbosity``): 1 / ``True`` (default) prints progress bars
+  and short summaries, 2 / ``"debug"`` the previous full diagnostics, 0 /
+  ``False`` nothing. ``initialize_logmass_from_image`` (new ``verbose``
+  argument): Sersic parameters, apparent magnitude, total and per-pixel log
+  mass. ``run_multistart_optimize``: a progress bar over the starts, then the
+  distinct optima with ΔlnP, start counts and the regional means that differ
+  most. ``prepare_sampling``: one line per stage (reference lnP; warnings for
+  jittered blocks or negative curvature; condition number, expected
+  trajectory length and the ``max_tree_depth`` it needs). ``run_jax_nuts``:
+  progress bars plus a one- or two-line summary after warmup and after
+  sampling. Sub-steps called from these functions print only at level 2.
+- ``JaxSceneModel(..., verbose=...)`` / ``model.verbose`` now sets the
+  default level of every fitting function the model is passed to: their
+  ``verbose`` defaults to None, meaning ``model.verbose``; an explicit
+  argument overrides it.
 - New ``prepare_sampling(observations, model, sps, map_result)``: the
   Jacobian-adjusted reference from the best optimum, ``mass_chol`` and the
   coarse correction there, ``assess_inverse_mass_matrix``, and the list of

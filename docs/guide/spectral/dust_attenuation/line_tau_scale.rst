@@ -28,7 +28,7 @@ Parameters
    * - ``line_tau_scale``
      - line / continuum optical depth
      - 1
-     - illustrative ``T(0.5, 3)``
+     - illustrative ``TopHat(mini=0.5, maxi=3)``
      - 1
      - shared
 

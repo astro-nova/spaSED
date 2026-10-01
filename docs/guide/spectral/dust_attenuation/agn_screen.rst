@@ -28,7 +28,7 @@ Parameters
    * - ``dust4``
      - :math:`\tau_V` of the AGN screen
      - 0
-     - illustrative ``T(0, 4)``
+     - illustrative ``TopHat(mini=0, maxi=4)``
      - 0.5
      - fixed at 0, or shared when the nuclear colours constrain it
    * - ``dust4_index``

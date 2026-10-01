@@ -14,14 +14,19 @@ first three arguments: the list of
 :py:class:`~spased.models.jax_scene_model.JaxSceneModel`, and the spectral
 model (``sps``). ``spatial_priors`` is a list of spatial priors or a
 :py:class:`~spased.priors.SpatialPriorSet`, and must be the
-same in every call of a fit.
+same in every call of a fit. ``verbose`` takes three levels in
+:py:func:`run_multistart_optimize`, :py:func:`prepare_sampling` and
+:py:func:`run_jax_nuts`: 1 or ``True`` (progress bars and a short summary),
+2 or ``"debug"`` (full diagnostics) and 0 or ``False`` (silent). In every
+function that takes the model, ``verbose`` defaults to None, which uses
+``model.verbose`` (default 1); an explicit argument overrides it.
 
 ``spased.fitting.jax_sampling``
 ---------------------------------
 
 .. py:module:: spased.fitting.jax_sampling
 
-.. py:function:: run_jax_optimize(observations, model, sps, spatial_priors=None, method="L-BFGS-B", maxiter=500, tol=1e-4, center=True, n_recenter=1, recenter_min_gain=1.0, verbose=True, parameterization="auto", jacobian=False, freeze=None, **min_opts)
+.. py:function:: run_jax_optimize(observations, model, sps, spatial_priors=None, method="L-BFGS-B", maxiter=500, tol=1e-4, center=True, n_recenter=1, recenter_min_gain=1.0, verbose=None, parameterization="auto", jacobian=False, freeze=None, **min_opts)
 
    The MAP, by ``scipy.optimize.minimize`` on exact JAX gradients of the
    physical-space log-posterior, moving in unconstrained coordinates.
@@ -60,7 +65,7 @@ same in every call of a fit.
 
    :returns: A list of ``(label, theta)``.
 
-.. py:function:: run_multistart_optimize(observations, model, sps, starts=None, spatial_priors=None, n_starts=10, stage1_free=("logmass",), group_by="regions", region_tol=0.2, merge_connected=True, barrier_tol=50.0, n_path=11, lnp_tol=10.0, theta_tol=0.1, set_best=True, verbose=True, **optimize_kwargs)
+.. py:function:: run_multistart_optimize(observations, model, sps, starts=None, spatial_priors=None, n_starts=10, stage1_free=("logmass",), group_by="regions", region_tol=0.2, merge_connected=True, barrier_tol=50.0, n_path=11, lnp_tol=10.0, theta_tol=0.1, set_best=True, verbose=None, **optimize_kwargs)
 
    Staged MAP from several starts (``stage1_free`` alone, then everything),
    sorted and grouped into distinct optima. A single optimization from the
@@ -87,7 +92,7 @@ same in every call of a fit.
       often False at a usable optimum (the line search stops first); compare
       log-posteriors across starts instead.
 
-.. py:function:: prepare_sampling(observations, model, sps, map_result, spatial_priors=None, patch=5, n_reference_chains=0, assess=True, reference_kwargs=None, gn_kwargs=None, verbose=True)
+.. py:function:: prepare_sampling(observations, model, sps, map_result, spatial_priors=None, patch=5, n_reference_chains=0, assess=True, reference_kwargs=None, gn_kwargs=None, verbose=None)
 
    Everything between the MAP and warmup: the Jacobian-adjusted reference
    (``run_jax_optimize(..., jacobian=True)`` from the best optimum),
@@ -119,7 +124,7 @@ same in every call of a fit.
 
    :returns: ``{"labels": [...], "patterns": (n, ndim) array}``.
 
-.. py:function:: estimate_coarse_correction(observations, model, sps, mass_chol=None, spatial_priors=None, whiten_gmrf=None, shared_coupling=None, u_ref=None, patch=5, eig_floor=1e-6, estimation_dtype="float32", verbose=True)
+.. py:function:: estimate_coarse_correction(observations, model, sps, mass_chol=None, spatial_priors=None, whiten_gmrf=None, shared_coupling=None, u_ref=None, patch=5, eig_floor=1e-6, estimation_dtype="float32", verbose=None)
 
    The coarse curvature :math:`S = V^T A V` for the coarse-grid correction
    :math:`T = I + V(S^{-1/2} - I)V^T`, with :math:`V` piecewise constant over
@@ -131,7 +136,7 @@ same in every call of a fit.
       ``eigenvalues``, ``n_negative``, ``n_floored`` and
       ``mass_chol_fingerprint``.
 
-.. py:function:: estimate_gn_block_diag_imm_fast(observations, model, sps, u_map=None, spatial_priors=None, jitter_factor=1e-6, add_prior_diag=True, add_gmrf_diag=None, add_bijection_diag=None, w_chunk=512, estimation_dtype="float32", verbose=True)
+.. py:function:: estimate_gn_block_diag_imm_fast(observations, model, sps, u_map=None, spatial_priors=None, jitter_factor=1e-6, add_prior_diag=True, add_gmrf_diag=None, add_bijection_diag=None, w_chunk=512, estimation_dtype="float32", verbose=None)
 
    The exact Gauss–Newton per-pixel blocks of the posterior curvature, by the
    factorisation into per-pixel SED gradients (one backward pass per band)
@@ -156,7 +161,7 @@ same in every call of a fit.
       with ``hessian_blocks``, ``pixel_block_indices``, ``block_param_layout``,
       ``n_jittered`` and ``w_spatial_response``.
 
-.. py:function:: estimate_gn_block_diag_imm(observations, model, sps, u_map=None, spatial_priors=None, batch_size=8, jitter_factor=1e-6, add_prior_diag=True, add_gmrf_diag=None, add_bijection_diag=None, estimation_dtype="float32", low_memory=False, verbose=True)
+.. py:function:: estimate_gn_block_diag_imm(observations, model, sps, u_map=None, spatial_priors=None, batch_size=8, jitter_factor=1e-6, add_prior_diag=True, add_gmrf_diag=None, add_bijection_diag=None, estimation_dtype="float32", low_memory=False, verbose=None)
 
    The same blocks by one Jacobian–vector product per pixel and parameter.
    The reference implementation, for validating the fast estimator on small
@@ -168,7 +173,7 @@ same in every call of a fit.
    :returns: As :py:func:`estimate_gn_block_diag_imm_fast`, without
       ``w_spatial_response``.
 
-.. py:function:: estimate_block_diag_inverse_mass_matrix(observations, model, sps, u_map=None, spatial_priors=None, n_samples=64, jitter=1e-3, rng_seed=0, estimation_dtype="float32", verbose=True)
+.. py:function:: estimate_block_diag_inverse_mass_matrix(observations, model, sps, u_map=None, spatial_priors=None, n_samples=64, jitter=1e-3, rng_seed=0, estimation_dtype="float32", verbose=None)
 
    Per-pixel blocks of the full Hessian by a block Hutchinson estimator,
    for single-component spatial parameters only. Noisier than the
@@ -177,7 +182,7 @@ same in every call of a fit.
    :returns: ``(mass_chol, inverse_mass_blocks, info)``, with ``info``
       holding ``hessian_blocks``, ``block_param_names`` and ``n_jittered``.
 
-.. py:function:: estimate_diag_inverse_mass_matrix(observations, model, sps, u_map=None, spatial_priors=None, whiten_gmrf=None, n_samples=64, floor_factor=1e-3, rng_seed=0, estimation_dtype="float32", verbose=True)
+.. py:function:: estimate_diag_inverse_mass_matrix(observations, model, sps, u_map=None, spatial_priors=None, whiten_gmrf=None, n_samples=64, floor_factor=1e-3, rng_seed=0, estimation_dtype="float32", verbose=None)
 
    A diagonal inverse mass matrix, :math:`1/\operatorname{diag}(H)`, by
    Hutchinson's estimator, with small entries floored at ``floor_factor``
@@ -187,7 +192,7 @@ same in every call of a fit.
       ``run_jax_nuts(initial_inverse_mass_matrix=...)``. ``info`` holds
       ``hessian_diag``, ``floor`` and ``n_negatives``.
 
-.. py:function:: assess_inverse_mass_matrix(observations, model, sps, inverse_mass_matrix=None, u_map=None, spatial_priors=None, whiten_gmrf=None, mass_chol=None, shared_coupling=None, coarse_correction=None, step_size=None, n_lanczos=120, n_diag_samples=64, rng_seed=0, estimation_dtype="float32", verbose=True)
+.. py:function:: assess_inverse_mass_matrix(observations, model, sps, inverse_mass_matrix=None, u_map=None, spatial_priors=None, whiten_gmrf=None, mass_chol=None, shared_coupling=None, coarse_correction=None, step_size=None, n_lanczos=120, n_diag_samples=64, rng_seed=0, estimation_dtype="float32", verbose=None)
 
    The conditioning of the posterior at ``u_map`` after preconditioning,
    :math:`A = \sqrt{m}\odot H\odot\sqrt{m}`, in the coordinates defined by
@@ -204,7 +209,7 @@ same in every call of a fit.
       ``implied_max_tree_depth``, ``diag_A`` and the stiffest and softest
       directions (``top_direction_*``, ``soft_direction_*``).
 
-.. py:function:: run_jax_nuts(observations, model, sps, spatial_priors=None, num_warmup=1000, num_samples=1000, initial_step_size=0.01, max_tree_depth=10, target_acceptance=0.80, is_mass_matrix_diagonal=True, initial_inverse_mass_matrix=None, whiten_gmrf=None, mass_chol=None, shared_coupling=None, coarse_correction=None, adapt_imm_with_mass_chol=False, center_at_init=True, init_theta=None, init_jitter=0.0, slice_moves="auto", slice_every=1, slice_patterns_per_sweep=5, slice_width=0.1, slice_max_steps=8, rng_seed=0, verbose=True, warmup_only=False, warmup_trace_every=1, warmup_result=None, continue_from=None, **kwargs)
+.. py:function:: run_jax_nuts(observations, model, sps, spatial_priors=None, num_warmup=1000, num_samples=1000, initial_step_size=0.01, max_tree_depth=10, target_acceptance=0.80, is_mass_matrix_diagonal=True, initial_inverse_mass_matrix=None, whiten_gmrf=None, mass_chol=None, shared_coupling=None, coarse_correction=None, adapt_imm_with_mass_chol=False, center_at_init=True, init_theta=None, init_jitter=0.0, slice_moves="auto", slice_every=1, slice_patterns_per_sweep=5, slice_width=0.1, slice_max_steps=8, rng_seed=0, verbose=None, warmup_only=False, warmup_trace_every=1, warmup_result=None, continue_from=None, **kwargs)
 
    NUTS (BlackJAX), centred on the model's current parameters.
 
@@ -291,7 +296,7 @@ same in every call of a fit.
       ``lnp_total``, ``grad_norm``, ``n_nonfinite_grad``, the gradients, and
       per-parameter details under ``params``.
 
-.. py:function:: compare_chains(chains, model, observations=None, sps=None, spatial_priors=None, regions=None, n_eval=50, separation=5.0, rhat_threshold=1.05, n_show=12, verbose=True)
+.. py:function:: compare_chains(chains, model, observations=None, sps=None, spatial_priors=None, regions=None, n_eval=50, separation=5.0, rhat_threshold=1.05, n_show=12, verbose=None)
 
    Detect chains that settled in different posterior regions. Per chain:
    every free shared parameter, regional means of every free spatial

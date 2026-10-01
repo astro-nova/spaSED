@@ -47,7 +47,7 @@ Parameters
    * - ``fagn``
      - :math:`L_{\rm torus}/L_{\rm bol,*}` (``"fagn"``)
      - :math:`10^{-5}`
-     - ``T(0, 3)``
+     - ``TopHat(mini=0, maxi=3)``
      - 0.01
      - spatial, with the radial prior; or fixed at :math:`10^{-5}` for no AGN
    * - ``log_ltorus``
@@ -59,13 +59,13 @@ Parameters
    * - ``agn_cf``
      - covering factor, :math:`L_{\rm torus}/L_{\rm disk}` (``"disk"``)
      - 0.5
-     - ``T(0, 1)``
+     - ``TopHat(mini=0, maxi=1)``
      - 0.5
      - shared
    * - ``agn_tau``
      - optical depth of the clouds
      - 20
-     - ``T(5, 150)`` (table grid)
+     - ``TopHat(mini=5, maxi=150)`` (table grid)
      - 20
      - fixed; shared with mid-IR data
 
@@ -76,7 +76,7 @@ Dust near the nucleus absorbs part of the accretion-powered UV and optical
 light and re-emits it thermally. The closest grains are hottest, and a cloud's
 illuminated and shaded sides differ in temperature, so the torus does not emit
 as a single blackbody; the mixture gives a broad infrared continuum with
-silicate features near 10 and 18 µm (Nenkova et al. 2008a, b). ``agn_tau``
+silicate features near 10 and 18 µm (`Nenkova et al. 2008a <Nenkova et al. (2008a)_>`_, b). ``agn_tau``
 selects the template; it is not the host's ``dust2``.
 
 .. math::
@@ -91,8 +91,8 @@ add this component to the emulator as trained, which includes the torus
 already. By default, torus light absorbed by the host's diffuse dust counts in
 ``L_absorbed``.
 
-References: [Nenkova2008a]_; [Nenkova2008b]_;
-Leja et al. (2018, ApJ 854, 62) for its use in Prospector.
+References: `Nenkova et al. (2008a)`_; `Nenkova et al. (2008b)`_;
+`Leja et al. (2018)`_ for its use in Prospector.
 
 .. figure:: /_static/figures/agn_torus_shapes.svg
    :alt: Three shipped torus spectra with optical depths 5, 20 and 100, normalized to equal bolometric luminosity, show different infrared shapes.

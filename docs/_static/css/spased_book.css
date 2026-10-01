@@ -1,0 +1,183 @@
+/* spaSED palette for sphinx-book-theme.
+ *
+ *   warm white  #F5F4F2   page background
+ *   plum        #48233C   headings, dark surfaces
+ *   orange      #FF8811   highlights: rules, active items, notes (never body text)
+ *   violet      #40376E   inline code, link hover
+ *   blue        #36558F   links
+ *
+ * Light mode is the default. The sidebar is a shade darker than the page.
+ */
+
+html[data-theme="light"] {
+  --spased-white: #F5F4F2;
+  --spased-sidebar: #EBE7E3;
+  --spased-plum: #48233C;
+  --spased-orange: #FF8811;
+  --spased-orange-text: #B85A00;        /* orange dark enough to read as text */
+  --spased-orange-tint: #FFE9D3;
+  --spased-violet: #40376E;
+  --spased-violet-tint: #E7E4F0;
+  --spased-blue: #36558F;
+  --spased-blue-tint: #E2E8F2;
+
+  --pst-color-background: var(--spased-white);
+  --pst-color-on-background: #FFFFFF;
+  --pst-color-surface: #ECE9E5;
+  --pst-color-on-surface: #E4E0DB;
+  --pst-color-border: #DCD6D0;
+  --pst-color-text-base: #2B2229;
+  --pst-color-text-muted: #6E6168;
+  --pst-color-heading: var(--spased-plum);
+  --pst-color-primary: var(--spased-blue);
+  --pst-color-primary-bg: var(--spased-blue-tint);
+  --pst-color-secondary: var(--spased-orange-text);
+  --pst-color-secondary-bg: var(--spased-orange-tint);
+  --pst-color-accent: var(--spased-orange);
+  --pst-color-link: var(--spased-blue);
+  --pst-color-link-hover: var(--spased-violet);
+  --pst-color-inline-code: var(--spased-violet);
+  --pst-color-inline-code-links: var(--spased-blue);
+  --pst-color-target: var(--spased-orange-tint);
+  --pst-color-table-row-hover-bg: var(--spased-orange-tint);
+}
+
+html[data-theme="dark"] {
+  --spased-white: #1E191D;
+  --spased-sidebar: #251E24;
+  --spased-plum: #E9C6DC;
+  --spased-orange: #FF8811;
+  --spased-orange-text: #FFA54D;
+  --spased-orange-tint: #3D2A1A;
+  --spased-violet: #B7AEE8;
+  --spased-violet-tint: #2C2840;
+  --spased-blue: #8FAAE0;
+  --spased-blue-tint: #243048;
+
+  --pst-color-background: var(--spased-white);
+  --pst-color-on-background: #251E24;
+  --pst-color-surface: #2A2229;
+  --pst-color-on-surface: #33292F;
+  --pst-color-heading: var(--spased-plum);
+  --pst-color-primary: var(--spased-blue);
+  --pst-color-primary-bg: var(--spased-blue-tint);
+  --pst-color-secondary: var(--spased-orange-text);
+  --pst-color-secondary-bg: var(--spased-orange-tint);
+  --pst-color-accent: var(--spased-orange);
+  --pst-color-link: var(--spased-blue);
+  --pst-color-link-hover: var(--spased-violet);
+  --pst-color-inline-code: var(--spased-violet);
+  --pst-color-inline-code-links: var(--spased-blue);
+  --pst-color-target: var(--spased-orange-tint);
+  --pst-color-table-row-hover-bg: var(--spased-orange-tint);
+}
+
+/* Sidebar: its own shade, a rule between it and the page. */
+.bd-sidebar-primary {
+  background-color: var(--spased-sidebar);
+  border-right: 1px solid var(--pst-color-border);
+}
+.bd-sidebar-primary nav.bd-links li > a {
+  color: var(--pst-color-text-base);
+}
+.bd-sidebar-primary nav.bd-links li > a:hover {
+  color: var(--spased-blue);
+  background-color: transparent;
+}
+.bd-sidebar-primary nav.bd-links li.current > a {
+  color: var(--spased-plum);
+  font-weight: 600;
+}
+/* the page itself (not its parent sections) gets the orange bar */
+.bd-sidebar-primary nav.bd-links a.current {
+  box-shadow: inset 3px 0 0 var(--spased-orange);
+}
+.bd-sidebar-primary nav.bd-links p.caption,
+.bd-sidebar-primary nav.bd-links .caption-text {
+  color: var(--spased-orange-text);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-size: 0.8rem;
+}
+
+/* Headings: orange rule under the page title, a fine rule under sections. */
+.bd-article h1 {
+  border-bottom: 3px solid var(--spased-orange);
+  padding-bottom: 0.25em;
+}
+.bd-article h2 {
+  border-bottom: 1px solid var(--pst-color-border);
+  padding-bottom: 0.2em;
+  margin-top: 2em;
+}
+.bd-article h3 {
+  color: var(--spased-violet);
+}
+
+/* Inline code: violet on a violet tint. */
+.bd-article code.literal {
+  background-color: var(--spased-violet-tint);
+  border: none;
+  padding: 0.05em 0.3em;
+  border-radius: 3px;
+}
+.bd-article a code.literal {
+  color: var(--spased-blue);
+}
+
+/* Code blocks: white cards on the warm page. */
+.bd-article div.highlight,
+.bd-article div.highlight pre {
+  background-color: #FFFFFF;
+}
+html[data-theme="dark"] .bd-article div.highlight,
+html[data-theme="dark"] .bd-article div.highlight pre {
+  background-color: #151114;
+}
+.bd-article div.highlight {
+  border: 1px solid var(--pst-color-border);
+  border-left: 3px solid var(--spased-violet);
+  border-radius: 4px;
+}
+
+/* Tables: plum header, wrapping cells, white rows. */
+.bd-article table {
+  background-color: var(--pst-color-on-background);
+}
+.bd-article table thead th {
+  background-color: var(--spased-plum);
+  color: #FFFFFF;
+  border-bottom: 2px solid var(--spased-orange);
+}
+html[data-theme="dark"] .bd-article table thead th {
+  background-color: #48233C;
+}
+.bd-article table td,
+.bd-article table th {
+  white-space: normal;
+  vertical-align: top;
+}
+
+/* Admonitions: notes orange, tips blue. */
+.admonition.note, div.admonition.note {
+  border-color: var(--spased-orange);
+}
+.admonition.note > .admonition-title,
+div.admonition.note > .admonition-title {
+  background-color: var(--spased-orange-tint);
+}
+.admonition.note > .admonition-title::after,
+div.admonition.note > .admonition-title::after {
+  color: var(--spased-orange);
+}
+.admonition.tip, div.admonition.tip {
+  border-color: var(--spased-blue);
+}
+.admonition.tip > .admonition-title,
+div.admonition.tip > .admonition-title {
+  background-color: var(--spased-blue-tint);
+}
+.admonition.tip > .admonition-title::after,
+div.admonition.tip > .admonition-title::after {
+  color: var(--spased-blue);
+}

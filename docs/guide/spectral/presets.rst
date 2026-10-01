@@ -11,8 +11,7 @@ Prospector-α
 ------------
 
 :py:func:`~spased.spectral.presets.prospector_alpha` returns the spectral
-model and the scene configuration of the Prospector-α model (Leja et al.
-2017, 2019): a seven-bin continuity SFH with bounded ``logsfr_ratios``,
+model and the scene configuration of the Prospector-α model (`Leja et al. 2017 <Leja et al. (2017)_>`_, 2019): a seven-bin continuity SFH with bounded ``logsfr_ratios``,
 Chabrier IMF, Kriek & Conroy dust with a birth-cloud screen, Draine & Li dust
 emission, FSPS nebular emission with ``gas_logz`` tied to ``logzsol``, and the
 Nenkova torus (``agn=False`` leaves it out). It works on either stellar
@@ -44,5 +43,5 @@ hand: its parametric star formation histories on
 :doc:`ssp/constant`), its dust parameters with
 :doc:`dust_attenuation/other_conventions`, and the Calzetti or
 :doc:`Salim <dust_attenuation/salim18>` curves. Not matched: the BC03 stellar
-library of Bagpipes' default set-up, its Inoue et al. (2014) IGM, and its own
+library of Bagpipes' default set-up, its `Inoue et al. (2014)`_ IGM, and its own
 nebular grid.

@@ -37,7 +37,7 @@ Parameters
      - log10 L(Fe II, whole template) / :math:`\lambda L_\lambda(5500)` of the
        disk
      - −1.0
-     - illustrative ``T(-2, 0)``
+     - illustrative ``TopHat(mini=-2, maxi=0)``
      - −1.0
      - shared
    * - ``agn_blr_fwhm``
@@ -56,5 +56,5 @@ into a pseudo-continuum, strongest between 2000 and 3000 Å and around
 one of the main axes of quasar diversity. The template is interpolated
 linearly in FWHM.
 
-Reference: Boroson & Green (1992, ApJS 80, 109) for the role of Fe II in
+Reference: `Boroson & Green (1992)`_ for the role of Fe II in
 quasar spectra.

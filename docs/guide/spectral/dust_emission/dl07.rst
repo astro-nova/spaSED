@@ -1,7 +1,7 @@
 Draine & Li (2007)
 ==================
 
-The dust emission of the Prospector-α model: Draine & Li (2007) templates of
+The dust emission of the Prospector-α model: `Draine & Li (2007)`_ templates of
 silicate and graphite grains and PAHs heated by starlight, as in FSPS.
 
 Create
@@ -32,19 +32,19 @@ Parameters
      - minimum starlight intensity, in units of the local interstellar
        radiation field
      - 1
-     - ``T(0.1, 25)`` (table grid)
+     - ``TopHat(mini=0.1, maxi=25)`` (table grid)
      - 1
      - fixed; shared when freed
    * - ``duste_qpah``
      - PAH mass fraction, **per cent**
      - 4
-     - ``T(0.47, 4.58)`` (table grid)
+     - ``TopHat(mini=0.47, maxi=4.58)`` (table grid)
      - 2
      - fixed; the first to free, as shared, with W3-like bands
    * - ``duste_gamma``
      - fraction of dust heated by the power-law distribution of intensities
      - 0.001
-     - ``T(0, 1)``
+     - ``TopHat(mini=0, maxi=1)``
      - 0.01
      - fixed
 
@@ -80,5 +80,4 @@ The templates start at 1 µm. The normalisation uses the full template grid,
 while the returned spectrum covers only the model grid, so adding this
 component to the emulator does not extend its 30 µm limit.
 
-References: [DraineLi2007]_; Leja et al. (2017, ApJ 837,
-170) for its use in Prospector.
+References: `Draine & Li (2007)`_; `Leja et al. (2017)`_ for its use in Prospector.

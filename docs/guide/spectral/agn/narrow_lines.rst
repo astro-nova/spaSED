@@ -51,7 +51,7 @@ Only the amplitude of the chosen normalisation:
    * - ``log_hbeta_to_l5500``
      - log10 L(Hβ) / :math:`\lambda L_\lambda(5500)` of the disk (``"disk"``)
      - −2.5
-     - illustrative ``T(-4, -1)``
+     - illustrative ``TopHat(mini=-4, maxi=-1)``
      - −2.5
      - shared or fixed
    * - ``log_lhbeta_agn``
@@ -63,7 +63,7 @@ Only the amplitude of the chosen normalisation:
    * - ``agn_elum``
      - L(Hβ) in L☉ per M☉ formed (``"mass"``)
      - 0
-     - non-negative, e.g. ``T(0, 0.1)``
+     - non-negative, e.g. ``TopHat(mini=0, maxi=0.1)``
      - 0.01
      - spatial, with the radial prior
 
@@ -74,7 +74,7 @@ An AGN's ionising spectrum is harder than that of young stars, and maintains
 highly ionised gas and extended partially ionised zones. Recombination gives
 the hydrogen lines; electron collisions excite ions such as O\ :sup:`++`,
 which radiate forbidden lines such as [O III]. The locally optimally emitting
-cloud models of Richardson et al. (2014) combine a range of cloud conditions
+cloud models of `Richardson et al. (2014)`_ combine a range of cloud conditions
 to explain AGN narrow-line spectra; this component uses one ratio set (their
 model ``a42``), so the amplitude brightens all lines together and cannot
 change their ratios.
@@ -84,4 +84,4 @@ The lines enter the photometry as delta functions. AGN lines and
 rarely distinguish their origins, so fix or tie the AGN amplitude unless the
 data support the extra freedom.
 
-Reference: [Richardson2014]_.
+Reference: `Richardson et al. (2014)`_.

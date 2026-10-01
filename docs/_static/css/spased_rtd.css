@@ -1,0 +1,125 @@
+/* spaSED palette for sphinx_rtd_theme.
+ *
+ *   warm white  #F5F4F2   page background
+ *   plum        #48233C   sidebar, headings
+ *   orange      #FF8811   highlights: rules, active items, notes (never body text)
+ *   violet      #40376E   inline code, link hover, search box
+ *   blue        #36558F   links
+ */
+
+:root {
+  --spased-white: #F5F4F2;
+  --spased-plum: #48233C;
+  --spased-plum-light: #5A2E4C;
+  --spased-orange: #FF8811;
+  --spased-orange-tint: #FFE9D3;
+  --spased-violet: #40376E;
+  --spased-violet-tint: #E7E4F0;
+  --spased-blue: #36558F;
+  --spased-blue-tint: #E2E8F2;
+  --spased-border: #DCD6D0;
+  --spased-side-text: #EFE4EB;
+  --spased-nav-width: 340px;
+}
+
+/* A wider sidebar on desktop (the theme's default is 300px). */
+@media screen and (min-width: 769px) {
+  .wy-nav-side,
+  .wy-side-scroll,
+  .wy-side-nav-search,
+  .wy-menu-vertical { width: var(--spased-nav-width); }
+  .wy-nav-content-wrap { margin-left: var(--spased-nav-width); }
+  .rst-versions { width: var(--spased-nav-width); }
+}
+/* A wider text column, so the parameter tables fit. */
+.wy-nav-content { max-width: 960px; }
+
+/* Page */
+body, .wy-body-for-nav, .wy-nav-content-wrap, .wy-nav-content { background: var(--spased-white); }
+body { color: #2B2229; }
+
+/* Sidebar */
+.wy-nav-side { background: var(--spased-plum); }
+.wy-side-nav-search { background-color: var(--spased-violet); }
+.wy-side-nav-search > a, .wy-side-nav-search .wy-dropdown > a { color: #FFFFFF; }
+.wy-side-nav-search input[type="text"] { border-color: var(--spased-violet); }
+.wy-menu-vertical header, .wy-menu-vertical p.caption {
+  color: var(--spased-orange);
+  letter-spacing: 0.05em;
+}
+.wy-menu-vertical a { color: var(--spased-side-text); }
+.wy-menu-vertical a:hover { background-color: var(--spased-plum-light); }
+.wy-menu-vertical li.current { background: var(--spased-white); }
+.wy-menu-vertical li.current > a,
+.wy-menu-vertical li.toctree-l1.current > a { border-left: 3px solid var(--spased-orange); }
+.wy-menu-vertical li.current a { color: #2B2229; border-right: none; }
+.wy-menu-vertical li.current a:hover { background-color: var(--spased-orange-tint); }
+.wy-menu-vertical li.toctree-l2.current > a,
+.wy-menu-vertical li.toctree-l2.current li.toctree-l3 > a,
+.wy-menu-vertical li.toctree-l3.current > a,
+.wy-menu-vertical li.toctree-l3.current li.toctree-l4 > a,
+.wy-menu-vertical li.toctree-l4.current > a { background: #ECE8E3; }
+.wy-menu-vertical li.current > a.current,
+.wy-menu-vertical a.current { color: var(--spased-plum); font-weight: 700; }
+.wy-nav-top { background-color: var(--spased-plum); }
+
+/* Links and headings */
+a, a:visited { color: var(--spased-blue); }
+a:hover { color: var(--spased-violet); }
+.rst-content h1 {
+  color: var(--spased-plum);
+  border-bottom: 3px solid var(--spased-orange);
+  padding-bottom: 0.25em;
+}
+.rst-content h2 {
+  color: var(--spased-plum);
+  border-bottom: 1px solid var(--spased-border);
+  padding-bottom: 0.2em;
+}
+.rst-content h3 { color: var(--spased-violet); }
+
+/* Inline code */
+.rst-content code.literal, .rst-content tt.literal {
+  color: var(--spased-violet);
+  background: var(--spased-violet-tint);
+  border: none;
+  border-radius: 3px;
+}
+.rst-content a code.literal { color: var(--spased-blue); }
+
+/* Code blocks: white cards */
+.rst-content div[class^="highlight"] {
+  background: #FFFFFF;
+  border: 1px solid var(--spased-border);
+  border-left: 3px solid var(--spased-violet);
+  border-radius: 4px;
+}
+.rst-content div[class^="highlight"] pre, .highlight { background: #FFFFFF; }
+
+/* Tables: plum header, wrapping cells */
+.rst-content table.docutils { background: #FFFFFF; border-color: var(--spased-border); }
+.rst-content table.docutils thead th {
+  background: var(--spased-plum);
+  color: #FFFFFF;
+  border-bottom: 2px solid var(--spased-orange);
+}
+.rst-content table.docutils td, .rst-content table.docutils th,
+.wy-table-responsive table td, .wy-table-responsive table th {
+  white-space: normal;
+  vertical-align: top;
+  border-color: var(--spased-border);
+}
+.rst-content table.docutils:not(.field-list) tr:nth-child(2n-1) td { background-color: #FAF8F6; }
+
+/* Admonitions: notes orange, tips blue */
+.rst-content .note { background: var(--spased-orange-tint); }
+.rst-content .note .admonition-title { background: var(--spased-orange); }
+.rst-content .tip { background: var(--spased-blue-tint); }
+.rst-content .tip .admonition-title { background: var(--spased-blue); }
+
+/* Previous / next buttons */
+.btn-neutral {
+  background-color: #FFFFFF !important;
+  color: var(--spased-plum) !important;
+  border: 1px solid var(--spased-border);
+}

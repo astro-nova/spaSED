@@ -2,7 +2,7 @@ Tutorials
 =========
 
 Worked use cases, each a notebook rendered with its outputs. Each one links
-back to the sections of the :doc:`/guide/index` it relies on.
+back to the sections of the :doc:`user guide </guide/introduction>` it relies on.
 
 .. note::
 

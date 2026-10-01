@@ -31,7 +31,7 @@ Parameters
    * - ``log_balmer_to_l5500``
      - log10 :math:`L_\nu` just blueward of the edge / disk :math:`L_\nu(5500)`
      - −0.5
-     - illustrative ``T(-1.5, 0.5)``
+     - illustrative ``TopHat(mini=-1.5, maxi=0.5)``
      - −0.5
      - shared
 
@@ -44,7 +44,7 @@ Physics
    \qquad \lambda \leq 3646\,\text{Å},
 
 and zero redward of the edge: free–bound emission of partially optically thick
-gas (Grandi 1982). Together with the blended high-order Balmer lines and Fe II
+gas (`Grandi 1982 <Grandi (1982)_>`_). Together with the blended high-order Balmer lines and Fe II
 it forms the "small blue bump" of quasar spectra.
 
-References: Grandi (1982, ApJ 255, 25); Dietrich et al. (2002, ApJ 564, 581).
+References: `Grandi (1982)`_; `Dietrich et al. (2002)`_.

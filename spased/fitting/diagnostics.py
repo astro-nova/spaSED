@@ -23,6 +23,7 @@ from ..likelihood.image_noise import image_noise
 from ..priors import SpatialPriorSet
 from ..spectral.base import SpectralModel
 from ..utils.jax_dtype import float_dtype as _float_dtype
+from ..utils.verbosity import verbosity
 
 
 __all__ = ["profile_forward_model", "diagnose_posterior", "compare_chains",
@@ -493,7 +494,7 @@ def _default_regions(model, n_regions=3):
 def compare_chains(chains, model, observations=None, sps=None,
                    spatial_priors=None, regions=None, n_eval=50,
                    separation=5.0, rhat_threshold=1.05, n_show=12,
-                   verbose=True):
+                   verbose=None):
     """Check whether chains settled in different posterior regions.
 
     NUTS does not cross between well-separated posterior regions, so chains
@@ -557,6 +558,7 @@ def compare_chains(chains, model, observations=None, sps=None,
         any summary: they moved during the run, e.g. crossed between regions,
         and their group assignment is unreliable).
     """
+    verbose = verbosity(verbose, model)
     if isinstance(chains, (dict, np.ndarray)):
         chains = [chains]
     samples = []

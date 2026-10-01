@@ -29,7 +29,7 @@ Parameters
    * - ``tage``
      - time since star formation began, Gyr
      - 5
-     - ``T(0.1, t_univ)``
+     - ``TopHat(mini=0.1, maxi=t_univ)``
      - ``0.5 * t_univ``
      - fixed, or spatial with care (below)
 

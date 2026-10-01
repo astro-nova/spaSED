@@ -32,7 +32,7 @@ The amplitude of :doc:`disk_temple21` (``log_lagn_5500``, ``fagn_bbb`` or
    * - ``agn_alpha_nu``
      - frequency slope :math:`\alpha_\nu`
      - −0.44
-     - illustrative ``T(-1.5, 0.5)``
+     - illustrative ``TopHat(mini=-1.5, maxi=0.5)``
      - −0.44
      - fixed, or shared
 
@@ -45,11 +45,11 @@ Physics
        \left(\frac{\lambda}{5500\,\text{Å}}\right)^{-\alpha_\nu} .
 
 ``agn_alpha_nu`` is the slope in *frequency*; the default −0.44 is the
-optical slope of the Vanden Berk et al. (2001) quasar composite. The power law
+optical slope of the `Vanden Berk et al. (2001)`_ quasar composite. The power law
 extends over the whole model grid with no UV or IR cutoff, so its bolometric
 integral, and any absorbed energy assigned to dust emission, depend on the
 grid. An ideal thin disk approaches :math:`\alpha_\nu = 1/3` over a limited
 range; this is an empirical slope, not a measurement of the disk's
 temperature profile.
 
-Reference: Vanden Berk et al. (2001, AJ 122, 549).
+Reference: `Vanden Berk et al. (2001)`_.

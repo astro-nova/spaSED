@@ -53,7 +53,7 @@ Parameters
    * - ``log_lhbeta_broad_to_l5500``
      - log10 L(Hβ broad) / :math:`\lambda L_\lambda(5500)` of the disk
      - −2.0
-     - illustrative ``T(-3, -1)``
+     - illustrative ``TopHat(mini=-3, maxi=-1)``
      - −2.0
      - shared
    * - ``log_lhbeta_broad``
@@ -65,7 +65,7 @@ Parameters
    * - ``agn_blr_fwhm``
      - FWHM, km/s (shared with :doc:`feii`)
      - 4000
-     - illustrative ``T(1000, 10000)``
+     - illustrative ``TopHat(mini=1000, maxi=10000)``
      - 4000
      - shared or fixed
    * - ``agn_baldwin_beta``
@@ -89,5 +89,4 @@ together with the disk, while the narrow lines remain.
 The broad and narrow normalisations are independent, so their ratio is free;
 :doc:`bl_nl_ratio` fits the ratio directly.
 
-Reference: Vanden Berk et al. (2001, AJ 122, 549); Baldwin (1977, ApJ 214,
-679).
+Reference: `Vanden Berk et al. (2001)`_; `Baldwin (1977)`_.
