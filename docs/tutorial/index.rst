@@ -103,8 +103,7 @@ images, which later pages take apart step by step:
    spatial_priors = [GMRFPrior(smoothing={"logmass": 750, "logzsol": 200, "logsfr_ratios": 600})]
 
    # 5. MAP from several starts (inspect ms), then the sampler coordinates
-   ms = run_multistart_optimize(obs_list, model, sm, spatial_priors=spatial_priors,
-                                maxiter=10000, tol=1e-6, maxcor=100)
+   ms = run_multistart_optimize(obs_list, model, sm, spatial_priors=spatial_priors)
    prep = prepare_sampling(obs_list, model, sm, ms, spatial_priors=spatial_priors)
 
    # 6. Warm up one chain per start, look at the traces, then sample

@@ -88,21 +88,50 @@ with L-BFGS-B on exact JAX gradients, from several starts:
 .. code-block:: python
 
    ms = run_multistart_optimize(obs_list, model, sm, spatial_priors=spatial_priors,
-                                maxiter=10000, tol=1e-6, maxcor=100)
+                                maxcor=100)
 
 A single optimization from the starting values can stop in a local optimum far
 below the best one (in one test fit, 1,760 lower in log-posterior). The starts
 are the current parameters plus dispersed ones from
 :py:func:`~spased.fitting.jax_sampling.make_map_starts` (prior quantiles for
-every spatial parameter except ``logmass``). Each start is optimized in two
+every free parameter except ``logmass``: one value across the galaxy for a
+spatial parameter, and shared parameters are spread too). Nothing is
+specific to particular parameters, so whatever degeneracies the model has
+(age and dust, or AGN luminosity and stellar mass) are covered by the
+spread of the parameters involved. Each start is optimized in two
 stages: first ``logmass`` alone, so the mass matches the starting stellar
-populations, then everything. The optima are sorted and grouped into distinct
-ones.
+populations, then everything. There are ten starts by default (``n_starts``).
+The defaults are ``tol=1e-6``, ``maxiter=5000`` and no re-centering:
+re-centering only polishes the last few units of lnP, which chain starts
+don't need, and ``prepare_sampling`` refines the reference with its own
+settings. Don't loosen ``tol`` much: L-BFGS-B stops when one iteration
+improves the objective by less than ``tol`` times its size, and at
+``tol=1e-3`` the runs stopped after a few dozen iterations, next to their
+starting points, so that every start looks like a distinct optimum.
+
+The optima are sorted and grouped. Two optima count as the same when every
+free shared parameter and every regional mean (each spatial parameter over
+core, middle and outer annuli)
+agrees to within ``region_tol=0.2`` prior widths; this stays robust when
+loosely converged runs end at slightly different points of one optimum
+(``group_by="pixels"`` restores the stricter lnP and pixel-distance
+criterion). Optima that still differ are then checked for a barrier: the
+physical log-posterior is evaluated at ``n_path`` points on the straight line
+between each pair, and optima whose path never dips more than
+``barrier_tol=50`` below the lower endpoint are merged, since they lie in one
+basin. This catches flat degeneracies along which runs stop at different
+points, for example ``tage`` and ``tau`` of a delayed-τ history once ``tau``
+is much longer than ``tage``, or AGN luminosity against stellar mass. A dip
+on the straight line does not prove that no other path avoids it, so the
+check errs on the side of keeping optima apart. The table of dips is
+printed (``ms["barriers"]``). The printout ends with the number of distinct optima found and,
+for each, its log-posterior, the number of starts that reached it and its
+regional means. Each distinct optimum is a candidate posterior region.
 
 Each optimization (:py:func:`~spased.fitting.jax_sampling.run_jax_optimize`)
-works on a log-posterior that is re-centred on its current best point and
-restarts from each new best point up to ``n_recenter`` times. This is what
-lets it reach the mode: L-BFGS-B's stopping rule is relative to the size of
+can also re-centre the log-posterior on its current best point and restart
+from there up to ``n_recenter`` times (default 0 in the multi-start, 2 for the
+reference). This is what lets it converge tightly: L-BFGS-B's stopping rule is relative to the size of
 the objective, and near the mode the re-centred objective is of order one, so
 ``tol`` becomes an effective absolute tolerance (:doc:`/review/optimization`
 explains why).
@@ -117,7 +146,10 @@ The result is a dictionary with:
 ``best``
    The best entry.
 ``distinct``, ``n_distinct``
-   One entry per distinct optimum.
+   One entry per distinct optimum (with ``n_starts``, the number of starts
+   that reached it).
+``region_labels``
+   The names of each entry's ``regional_means``.
 
 In float32, L-BFGS often stops on a failed line search before its gradient
 tolerance, so ``success`` can be False at a usable optimum. Look instead for

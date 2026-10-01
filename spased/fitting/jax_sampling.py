@@ -445,16 +445,20 @@ def run_jax_optimize(observations, model, sps,
     return result, duration
 
 
-def make_map_starts(model, n_starts=5, keep=("logmass",), include_current=True,
-                    margin=0.05, rng_seed=0):
+def make_map_starts(model, n_starts=10, keep=("logmass",), include_current=True,
+                    shared=True, margin=0.05, rng_seed=0):
     """Dispersed starting points for :func:`run_multistart_optimize`.
 
-    Each new start sets every free **spatial** parameter not in ``keep`` to
-    a spatially constant value at a prior quantile, stratified across starts
-    (Latin hypercube over the central ``1 - 2 * margin`` of each prior), so
-    the starts cover e.g. young/old and dusty/dust-free combinations.
-    Parameters in ``keep`` (default ``logmass``, which the first optimization
-    stage refits anyway) and shared parameters stay at their current values.
+    Each new start sets every free parameter not in ``keep`` to a value at a
+    prior quantile, stratified across starts (Latin hypercube over the
+    central ``1 - 2 * margin`` of each prior): spatial parameters get one
+    value across the whole galaxy, shared parameters (if ``shared``) their
+    own quantile. Nothing is specific to particular parameters: whichever
+    are free in the model (ages, dust, metallicity, AGN amplitude, ...) are
+    spread, so the starts cover combinations along whatever degeneracies the
+    model has. Parameters in ``keep`` stay at their current values (default
+    ``logmass``, which the first optimization stage refits, so degeneracies
+    of mass with anything else are explored through the other parameter).
     Multi-component parameters get the same quantile for every component;
     put them in ``keep`` (e.g. ``logsfr_ratios``) to leave them alone.
 
@@ -462,11 +466,13 @@ def make_map_starts(model, n_starts=5, keep=("logmass",), include_current=True,
     ----------
     model : JaxSceneModel
     n_starts : int, optional
-        Total number of starts, including the current point. Default 5.
+        Total number of starts, including the current point. Default 10.
     keep : sequence of str, optional
     include_current : bool, optional
         Make the model's current ``theta`` (the pipeline initialization) the
         first start. Default True.
+    shared : bool, optional
+        Also spread the free shared parameters not in ``keep``. Default True.
     margin : float, optional
         Prior-quantile margin kept from each end. Default 0.05.
     rng_seed : int, optional
@@ -483,7 +489,7 @@ def make_map_starts(model, n_starts=5, keep=("logmass",), include_current=True,
     if n_new <= 0:
         return starts
     names = [n for n in layout.free_names
-             if n not in keep and layout.spec(n).spatial
+             if n not in keep and (shared or layout.spec(n).spatial)
              and layout.spec(n).prior is not None]
     quantiles = {}
     for name in names:
@@ -508,6 +514,7 @@ def run_multistart_optimize(observations, model, sps, starts=None,
                             spatial_priors=None, n_starts=10,
                             stage1_free=("logmass",),
                             group_by="regions", region_tol=0.2,
+                            merge_connected=True, barrier_tol=50.0, n_path=11,
                             lnp_tol=10.0, theta_tol=0.1,
                             set_best=True, verbose=True,
                             **optimize_kwargs):
@@ -522,11 +529,14 @@ def run_multistart_optimize(observations, model, sps, starts=None,
     sorted and grouped, and the number of distinct optima is printed with
     their regional means.
 
-    The defaults favour finding optima over converging each one tightly:
-    many starts, ``tol=1e-4``, ``maxiter=2000`` and no re-centering per
-    optimization. The optima serve as chain starts, which leave them during
-    warmup anyway, and :func:`prepare_sampling` refines the reference with its
-    own tight settings.
+    Defaults: ``tol=1e-6``, ``maxiter=5000``, no re-centering per
+    optimization (re-centering only polishes the last few lnP, which chain
+    starts don't need; :func:`prepare_sampling` refines the reference with
+    its own settings). Don't loosen ``tol`` much: L-BFGS-B stops when one
+    iteration improves the objective by less than ``tol`` times its size, and
+    with ``tol=1e-3`` the optimizations stopped after 30-100 iterations, still
+    next to their starting points, so every start looked like a distinct
+    optimum.
 
     Parameters
     ----------
@@ -541,8 +551,8 @@ def run_multistart_optimize(observations, model, sps, starts=None,
         Parameters free in the first stage. ``None`` or empty skips it.
     group_by : {"regions", "pixels"}, optional
         How optima are grouped. ``"regions"`` (default): the same optimum if
-        every regional mean (each free spatial parameter and component over
-        core / mid / outer annuli, see
+        every free shared parameter and every regional mean (each free
+        spatial parameter and component over core / mid / outer annuli, see
         :func:`spased.fitting.diagnostics.compare_chains`) differs by less
         than ``region_tol`` prior scales. This is robust to loose
         convergence, which leaves endpoints in one basin with different
@@ -553,6 +563,22 @@ def run_multistart_optimize(observations, model, sps, starts=None,
     region_tol : float, optional
         Default 0.2. (The two posterior regions of the fit that motivated this
         differed by 1-2 prior scales in outer-annulus age and dust.)
+    merge_connected : bool, optional
+        After grouping, evaluate the physical log-posterior at ``n_path``
+        points on the straight line (in physical parameters, which stays
+        inside the prior box) between every pair of optima, and merge optima
+        whose path never dips more than ``barrier_tol`` below the lower
+        endpoint: they lie in one basin, e.g. along a flat degeneracy where
+        the optimizer stopped at different points (a delayed-tau tage-tau
+        ridge, an AGN-luminosity-mass trade-off). A dip only shows that this
+        straight path has a barrier, not that no path avoids it, so merging
+        errs on the side of keeping optima apart. Default True.
+    barrier_tol : float, optional
+        Default 50 (lnP units). In the fit that motivated this, points on one
+        flat tage-tau ridge differed by tens in lnP, while separate posterior
+        regions differed by hundreds to thousands.
+    n_path : int, optional
+        Points per path, including the endpoints. Default 11.
     lnp_tol, theta_tol : float, optional
         For ``group_by="pixels"``. Defaults 10 and 0.1.
     set_best : bool, optional
@@ -572,8 +598,11 @@ def run_multistart_optimize(observations, model, sps, starts=None,
         termination message), ``projected_gradient_norm``, ``n_iter``,
         ``duration`` and the full ``result``), ``best`` (the first entry),
         ``n_distinct``, ``distinct`` (one representative entry per group,
-        best first) and ``region_labels`` (the names of the entries'
-        ``regional_means``, physical units).
+        best first, with ``n_starts`` and ``merged``: the optima of the
+        grouping step it absorbed), ``region_labels`` (the names of the
+        entries' ``regional_means``, physical units) and ``barriers`` (the
+        largest lnP dip on the path between each pair of grouped optima, or
+        None).
 
     Notes
     -----
@@ -585,8 +614,8 @@ def run_multistart_optimize(observations, model, sps, starts=None,
     """
     optimize_kwargs.pop("freeze", None)
     optimize_kwargs.setdefault("verbose", False)
-    optimize_kwargs.setdefault("tol", 1e-4)
-    optimize_kwargs.setdefault("maxiter", 2000)
+    optimize_kwargs.setdefault("tol", 1e-6)
+    optimize_kwargs.setdefault("maxiter", 5000)
     optimize_kwargs.setdefault("n_recenter", 0)
     if group_by not in ("regions", "pixels"):
         raise ValueError(f"group_by must be 'regions' or 'pixels', got {group_by!r}")
@@ -600,6 +629,12 @@ def run_multistart_optimize(observations, model, sps, starts=None,
     n_y, n_x = layout.grid_shape
     scales = np.asarray(layout.prior_scales(), dtype=np.float64)
     region_items = []
+    for name in layout.shared_names:
+        if name not in model.theta_index:
+            continue
+        n_comp = int(np.size(np.arange(model.ndim)[model.theta_index[name]]))
+        for c in range(n_comp):
+            region_items.append((name if n_comp == 1 else f"{name}_{c}", name, None, c, n_comp))
     for name in layout.spatial_names:
         if name not in model.theta_index:
             continue
@@ -614,6 +649,9 @@ def run_multistart_optimize(observations, model, sps, starts=None,
         x = theta / scales if scaled else theta
         out = []
         for _, name, mask, c, n_comp in region_items:
+            if mask is None:                              # shared parameter
+                out.append(float(np.ravel(x[model.theta_index[name]])[c]))
+                continue
             f = x[model.theta_index[name]].reshape(n_y, n_x, n_comp)
             out.append(float(f[mask, c].mean()))
         return np.asarray(out)
@@ -679,6 +717,61 @@ def run_multistart_optimize(observations, model, sps, starts=None,
         if e["optimum"] is None:
             e["optimum"] = len(reps)
             reps.append(e)
+    for gid, r in enumerate(reps):
+        r["merged"] = [gid]
+
+    # Merge optima connected by a straight path without a barrier.
+    barriers = None
+    if merge_connected and len(reps) > 1:
+        model.set_parameters(reps[0]["theta_map"])
+        log_post, _, _ = model.build_log_posterior_fn(
+            observations, sps, spatial_priors=spatial_priors, u_ref="init")
+        phys = jax.jit(log_post.physical)
+        dt = _float_dtype()
+        ts = np.linspace(0.0, 1.0, max(int(n_path), 3))
+        nr = len(reps)
+        barriers = np.zeros((nr, nr))
+        for i in range(nr):
+            for j in range(i + 1, nr):
+                a, b = reps[i]["theta_map"], reps[j]["theta_map"]
+                vals = np.array([float(phys(jnp.asarray((1 - t) * a + t * b, dtype=dt)))
+                                 for t in ts])
+                barriers[i, j] = barriers[j, i] = min(vals[0], vals[-1]) - np.min(vals)
+        parent = list(range(nr))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for i in range(nr):
+            for j in range(i + 1, nr):
+                if barriers[i, j] <= barrier_tol:
+                    parent[find(j)] = find(i)
+        members = {}
+        for i in range(nr):                       # reps are sorted best first
+            members.setdefault(find(i), []).append(i)
+        groups_new = sorted(members.values(), key=min)
+        old_to_new = {old: new for new, grp in enumerate(groups_new) for old in grp}
+        for e in entries:
+            e["optimum"] = old_to_new[e["optimum"]]
+        merged_reps = []
+        for new, grp in enumerate(groups_new):
+            r = reps[min(grp)]
+            r["merged"] = sorted(grp)
+            merged_reps.append(r)
+        if verbose:
+            print(f"\nPath check: largest lnP dip on the straight line between optima "
+                  f"(<= {barrier_tol:g}: same basin)")
+            print("        " + "".join(f"{j:>8d}" for j in range(nr)))
+            for i in range(nr):
+                print(f"  {i:>4d}  " + "".join(
+                    "       -" if i == j else f"{barriers[i, j]:8.0f}" for j in range(nr)))
+            for new, grp in enumerate(groups_new):
+                if len(grp) > 1:
+                    print(f"  grouped optima {grp} are connected: merged into optimum {new}")
+        reps = merged_reps
     for r in reps:
         r["n_starts"] = sum(e["optimum"] == r["optimum"] for e in entries)
 
@@ -690,7 +783,8 @@ def run_multistart_optimize(observations, model, sps, starts=None,
                   f"{e['distance_to_best']:6.3f}  {e['label']}")
         print(f"\n=== {len(reps)} distinct optim{'a' if len(reps) > 1 else 'um'} "
               f"from {len(entries)} starts (grouped by "
-              f"{'regional means' if group_by == 'regions' else 'lnP and pixel distance'}) ===")
+              f"{'regional means' if group_by == 'regions' else 'lnP and pixel distance'}"
+              f"{', then merged along barrier-free paths' if barriers is not None else ''}) ===")
         labels = [it[0] for it in region_items]
         shown = range(len(labels))
         width = max([len(lab) for lab in labels] + [6])
@@ -710,7 +804,8 @@ def run_multistart_optimize(observations, model, sps, starts=None,
     model.set_parameters(entries[0]["theta_map"] if set_best else theta_orig)
     return {"results": entries, "best": entries[0],
             "n_distinct": len(reps), "distinct": reps,
-            "region_labels": [it[0] for it in region_items]}
+            "region_labels": [it[0] for it in region_items],
+            "barriers": barriers}
 
 
 def estimate_diag_inverse_mass_matrix(observations, model, sps,

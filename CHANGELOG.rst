@@ -29,10 +29,21 @@ From the NUTS geometry investigation (``nuts_geometry_investigation.md``).
 - The step-size warmup of ``run_jax_nuts`` shows a tqdm progress bar (step
   size, leapfrog steps, recent acceptance, divergences) instead of periodic
   prints when tqdm is installed.
-- ``run_multistart_optimize`` reports each start's termination message,
-  projected gradient and iteration count.
+- ``run_multistart_optimize``: **default changes** ``n_starts=10`` (was 5
+  via ``make_map_starts``), ``tol=1e-6``, ``maxiter=5000`` and
+  ``n_recenter=0`` (re-centering only polishes the last few lnP). Optima are grouped by regional means (``group_by="regions"``,
+  ``region_tol=0.2`` prior scales; ``"pixels"`` gives the old lnP + RMS
+  criterion; shared parameters are compared directly), then merged when the
+  straight path between them has no lnP dip above ``barrier_tol=50``
+  (``merge_connected``; dips in ``ms["barriers"]``), and it prints the
+  number of distinct optima with their
+  log-posteriors, start counts and regional means. It also reports each
+  start's termination message, projected gradient and iteration count.
 - ``prepare_sampling`` and ``estimate_gn_block_diag_imm_fast`` are exported
   from ``spased.fitting``.
+- ``make_map_starts`` spreads free shared parameters as well (``shared=True``)
+  and defaults to ``n_starts=10``; ``compare_chains`` includes free shared
+  parameters among its summaries.
 - ``compare_chains`` accepts a single chain (or a warmup result, read from
   its ``trace``) and reports R-hat and bulk ESS within each group
   (``group_rhat``, ``group_ess``, per-chain ``ess``); ``flagged`` now uses the

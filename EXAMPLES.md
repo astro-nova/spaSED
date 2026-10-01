@@ -163,14 +163,15 @@ The profile shows where the time goes in one evaluation (often the spectral mode
 ### The MAP
 
 ```python
-ms = run_multistart_optimize(obs_list, model, sm, spatial_priors=spatial_priors,
-                             maxiter=10000, tol=1e-6, maxcor=100)
+ms = run_multistart_optimize(obs_list, model, sm, spatial_priors=spatial_priors, maxcor=100)
 best = ms["best"]
 info = diagnose_posterior(model, obs_list, sm, spatial_priors=spatial_priors,
                           theta=best["theta_map"])
 ```
 
-A single optimization from the starting values can stop in a local optimum far below the best one; in one test fit the difference was 1,760 in log-posterior. `run_multistart_optimize` therefore starts from the current parameters and four dispersed starts (`make_map_starts`), and optimizes each in two stages: first `logmass` alone, so that the mass matches the starting stellar populations, then everything. It prints one line per start with its log-posterior, the optimizer's termination message and the projected gradient, then a table of the distinct optima. In float32, L-BFGS often stops on a failed line search, so `success=False` is common at a usable optimum; a start whose log-posterior is far below the others is the thing to look for.
+A single optimization from the starting values can stop in a local optimum far below the best one; in one test fit the difference was 1,760 in log-posterior. `run_multistart_optimize` therefore starts from the current parameters and nine dispersed starts (`make_map_starts`: each sets every free parameter except `logmass` to a prior quantile, one value across the galaxy for a spatial parameter, with the quantiles spread over the starts), and optimizes each in two stages: first `logmass` alone, so that the mass matches the starting stellar populations, then everything. The defaults (`tol=1e-6`, `maxiter=5000`, no re-centering) take a few hundred to a few thousand iterations per start; `n_starts` sets the number of starts. Don't loosen `tol` much: at `tol=1e-3` the optimizations stopped after a few dozen iterations, close to their starting points, and every start then looks like a distinct optimum.
+
+It prints one line per start (log-posterior, termination message, projected gradient), then how many distinct optima it found, with the log-posterior, the number of starts that reached each, and the regional means (core, middle and outer annuli) of every spatial parameter. Two optima count as the same when all their regional means agree to within 0.2 prior widths (`region_tol`). Optima that still differ are then checked for a barrier: the log-posterior is evaluated along the straight line between them, and if it never dips more than 50 below the lower end (`barrier_tol`), they lie in one basin and are merged. This catches flat degeneracies along which the runs stopped at different points, such as `tage` and `tau` of a delayed-τ history once `tau` is much longer than `tage`. Each distinct optimum is a candidate posterior region: a chain is started from each, and the warmup shows which of them lead to the same region. In float32, L-BFGS often stops on a failed line search, so `success=False` is common at a usable optimum.
 
 The best optimum is the place to look at the fit before sampling: the reduced χ² of each image should be close to 1, and the residual images (see [section 10](#10-working-with-the-results)) should show no strong structure. In the prior-dominated outskirts the MAP often puts parameters on their bounds, which is why the sampler is not centred on it (next step).
 

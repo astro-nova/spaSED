@@ -500,9 +500,9 @@ def compare_chains(chains, model, observations=None, sps=None,
     started in different places can each look converged while sampling
     different parts of the posterior. This compares per-chain summaries:
 
-    - the mean of every free spatial parameter (each component) over spatial
-      regions (default: core / mid / outer annuli of equal pixel count around
-      the logmass-weighted centre);
+    - every free shared parameter, and the mean of every free spatial
+      parameter (each component) over spatial regions (default: core / mid /
+      outer annuli of equal pixel count around the logmass-weighted centre);
     - if ``observations`` and ``sps`` are given, the physical log posterior
       and the bijection log-Jacobian on ``n_eval`` evenly spaced draws per
       chain (the two terms whose balance decided between the regions in the
@@ -574,6 +574,13 @@ def compare_chains(chains, model, observations=None, sps=None,
         regions = _default_regions(model)
 
     summaries = {}
+    for name in layout.shared_names:                 # free shared parameters
+        if name not in model.theta_index:
+            continue
+        cols = np.arange(model.ndim)[model.theta_index[name]].reshape(-1)
+        for c, col in enumerate(cols):
+            label = name if len(cols) == 1 else f"{name}_{c}"
+            summaries[label] = np.stack([s_[:, col] for s_ in samples])
     for name in layout.spatial_names:
         if name not in model.theta_index:
             continue

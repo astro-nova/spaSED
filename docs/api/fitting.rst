@@ -50,25 +50,39 @@ same in every call of a fit.
       ``success``, ``message``, ``history``, ``scipy_result`` (its ``x`` is in
       centred coordinates) and ``constrain_fn``.
 
-.. py:function:: make_map_starts(model, n_starts=5, keep=("logmass",), include_current=True, margin=0.05, rng_seed=0)
+.. py:function:: make_map_starts(model, n_starts=10, keep=("logmass",), include_current=True, shared=True, margin=0.05, rng_seed=0)
 
    Dispersed starts: the current parameters, plus starts in which every free
-   spatial parameter not in ``keep`` is set to a spatially constant value at
-   a prior quantile, stratified across starts.
+   parameter not in ``keep`` is set to a prior quantile, stratified across
+   starts (spatial parameters: one value across the galaxy; shared
+   parameters too if ``shared``). Generic: whichever parameters are free
+   are spread.
 
    :returns: A list of ``(label, theta)``.
 
-.. py:function:: run_multistart_optimize(observations, model, sps, starts=None, spatial_priors=None, stage1_free=("logmass",), lnp_tol=10.0, theta_tol=0.1, set_best=True, verbose=True, **optimize_kwargs)
+.. py:function:: run_multistart_optimize(observations, model, sps, starts=None, spatial_priors=None, n_starts=10, stage1_free=("logmass",), group_by="regions", region_tol=0.2, merge_connected=True, barrier_tol=50.0, n_path=11, lnp_tol=10.0, theta_tol=0.1, set_best=True, verbose=True, **optimize_kwargs)
 
    Staged MAP from several starts (``stage1_free`` alone, then everything),
    sorted and grouped into distinct optima. A single optimization from the
-   pipeline's initialization can stop in a narrow local optimum.
+   pipeline's initialization can stop in a narrow local optimum. Defaults
+   ``tol=1e-6``, ``maxiter=5000``, ``n_recenter=0`` (overridable through
+   ``optimize_kwargs``; a much looser ``tol`` stops the runs next to their
+   starts). Optima are grouped by their regional means
+   (``group_by="regions"``: all within ``region_tol`` prior scales) or by lnP
+   and RMS pixel distance (``group_by="pixels"``: ``lnp_tol``,
+   ``theta_tol``). With ``merge_connected``, optima whose straight
+   connecting path (``n_path`` points, physical parameters) never dips more
+   than ``barrier_tol`` below the lower endpoint are merged. Prints the
+   number of distinct optima with their log-posteriors, start counts and
+   regional means.
 
    :returns: A dict with ``results`` (best first; each with ``label``,
       ``log_posterior``, ``physical_log_posterior``, ``theta_map``, ``u_map``,
       ``optimum``, ``distance_to_best``, ``success``, ``message``,
-      ``projected_gradient_norm``, ``n_iter``, ``duration``, ``result``),
-      ``best``, ``n_distinct`` and ``distinct``. Leaves ``model.theta`` at
+      ``projected_gradient_norm``, ``n_iter``, ``regional_means``,
+      ``duration``, ``result``), ``best``, ``n_distinct``, ``distinct`` (one
+      entry per optimum, with ``n_starts`` and ``merged``),
+      ``region_labels`` and ``barriers``. Leaves ``model.theta`` at
       the best optimum unless ``set_best=False``. In float32, ``success`` is
       often False at a usable optimum (the line search stops first); compare
       log-posteriors across starts instead.
@@ -280,7 +294,8 @@ same in every call of a fit.
 .. py:function:: compare_chains(chains, model, observations=None, sps=None, spatial_priors=None, regions=None, n_eval=50, separation=5.0, rhat_threshold=1.05, n_show=12, verbose=True)
 
    Detect chains that settled in different posterior regions. Per chain:
-   regional means of every free spatial parameter (default core / mid / outer
+   every free shared parameter, regional means of every free spatial
+   parameter (default core / mid / outer
    annuli), and with ``observations`` and ``sps`` the physical log-posterior
    and the bijection log-Jacobian on ``n_eval`` draws. Chains separated by
    more than ``separation`` pooled standard deviations on any summary fall
