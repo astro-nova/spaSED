@@ -1,5 +1,40 @@
 .. :changelog:
 
+Unreleased (NUTS geometry and pipeline tools, 2026-10-01)
++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+From the NUTS geometry investigation (``nuts_geometry_investigation.md``).
+
+- New coarse-grid correction: ``estimate_coarse_correction`` builds the
+  coarse curvature ``S = V^T A V`` (piecewise-constant patches, one HVP per
+  coarse unknown); ``run_jax_nuts`` / ``build_log_posterior_fn`` /
+  ``assess_inverse_mass_matrix`` take ``coarse_correction=`` and apply
+  ``T = I + V (S^-1/2 - I) V^T`` before ``mass_chol``. It fixes tree-depth
+  saturation from smooth, extended directions that per-pixel blocks miss.
+  Stored in and validated against ``warmup_result``. The sampler IMM
+  defaults to identity with it.
+- ``run_jax_optimize(jacobian=True)``: optimum of the sampler-coordinate
+  density (with the bijection log-Jacobian), an interior reference when the
+  physical MAP has parameters on prior bounds. ``freeze=`` holds parameters
+  fixed. Results now include ``physical_log_posterior``.
+- New ``make_map_starts`` and ``run_multistart_optimize``: staged
+  (``logmass`` first) MAP from dispersed starts, with distinct optima listed.
+- ``assess_inverse_mass_matrix`` uses Lanczos with full reorthogonalization
+  for both spectral ends (with residuals; ``n_power_iter`` is ignored), takes
+  ``coarse_correction``, ``shared_coupling`` and ``step_size``, defaults the
+  inverse mass matrix to identity, centres on the reference, reports both
+  extreme directions and heuristic trajectory lengths from the step size.
+- New ``spased.fitting.diagnostics.compare_chains`` (multimodality
+  detection across chains) and ``split_rhat``.
+- ``run_jax_nuts(init_theta=...)``: start a chain elsewhere (e.g. another
+  optimum) while keeping the reference and transforms;
+  ``init_jitter=...`` (experimental): start at the reference plus Gaussian
+  jitter in sampling coordinates.
+- ``SSPStars(basis="ssp")``: the young and old spectra multiply only their
+  own SSP ages (one full basis product instead of two; identical results,
+  about 1.35x faster gradients in the investigated fit).
+- The tree-depth saturation warning now points to the geometry diagnostic
+  and the coarse correction.
+
 Unreleased (field-shaped scene parameters, 2026-09-30)
 ++++++++++++++++++++++++++++++++++++++++++++++++++++++
 - New ``spased.models.parameter_layout.ParameterLayout`` (``model.layout``):

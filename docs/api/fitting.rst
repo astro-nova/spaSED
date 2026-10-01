@@ -15,7 +15,7 @@ same in every call of a fit.
 
 .. py:module:: spased.fitting.jax_sampling
 
-.. py:function:: run_jax_optimize(observations, model, sps, spatial_priors=None, method="L-BFGS-B", maxiter=500, tol=1e-4, center=True, n_recenter=1, recenter_min_gain=1.0, verbose=True, **min_opts)
+.. py:function:: run_jax_optimize(observations, model, sps, spatial_priors=None, method="L-BFGS-B", maxiter=500, tol=1e-4, center=True, n_recenter=1, recenter_min_gain=1.0, verbose=True, parameterization="auto", jacobian=False, freeze=None, **min_opts)
 
    The MAP, by ``scipy.optimize.minimize`` on exact JAX gradients of the
    physical-space log-posterior, moving in unconstrained coordinates.
@@ -28,12 +28,53 @@ same in every call of a fit.
    :param int n_recenter: Maximum number of re-centred stages after the first.
    :param float recenter_min_gain: Stop re-centring when a stage gains less
       than this in log-posterior.
+   :param bool jacobian: Maximize the density of the sampler's bare
+      unconstrained coordinates (physical posterior plus the bijection's
+      log-Jacobian) instead of the physical posterior. Its optimum is interior
+      even when the physical MAP has parameters on prior bounds, which makes
+      it the better reference for ``mass_chol``, the coarse correction and
+      centring. Start it from the physical MAP.
+   :param freeze: Parameter names held at their current values (staged
+      optimization).
    :param min_opts: Extra options for ``scipy.optimize.minimize``.
    :returns: ``(result, seconds)``. ``result`` holds ``theta_map`` (physical),
       ``u_map`` (bare unconstrained, for the estimators), ``log_posterior``
-      (absolute), ``lnp_offset``, ``n_iter``, ``n_fev``, ``success``,
-      ``message``, ``history``, ``scipy_result`` (its ``x`` is in centred
-      coordinates) and ``constrain_fn``.
+      (absolute; the sampler-coordinate density with ``jacobian=True``),
+      ``physical_log_posterior``, ``lnp_offset``, ``n_iter``, ``n_fev``,
+      ``success``, ``message``, ``history``, ``scipy_result`` (its ``x`` is in
+      centred coordinates) and ``constrain_fn``.
+
+.. py:function:: make_map_starts(model, n_starts=5, keep=("logmass",), include_current=True, margin=0.05, rng_seed=0)
+
+   Dispersed starts: the current parameters, plus starts in which every free
+   spatial parameter not in ``keep`` is set to a spatially constant value at
+   a prior quantile, stratified across starts.
+
+   :returns: A list of ``(label, theta)``.
+
+.. py:function:: run_multistart_optimize(observations, model, sps, starts=None, spatial_priors=None, stage1_free=("logmass",), lnp_tol=10.0, theta_tol=0.1, set_best=True, verbose=True, **optimize_kwargs)
+
+   Staged MAP from several starts (``stage1_free`` alone, then everything),
+   sorted and grouped into distinct optima. A single optimization from the
+   pipeline's initialization can stop in a narrow local optimum.
+
+   :returns: A dict with ``results`` (best first; each with ``label``,
+      ``log_posterior``, ``physical_log_posterior``, ``theta_map``, ``u_map``,
+      ``optimum``, ``distance_to_best``), ``best``, ``n_distinct`` and
+      ``distinct``. Leaves ``model.theta`` at the best optimum unless
+      ``set_best=False``.
+
+.. py:function:: estimate_coarse_correction(observations, model, sps, mass_chol=None, spatial_priors=None, whiten_gmrf=None, shared_coupling=None, u_ref=None, patch=5, eig_floor=1e-6, estimation_dtype="float32", verbose=True)
+
+   The coarse curvature :math:`S = V^T A V` for the coarse-grid correction
+   :math:`T = I + V(S^{-1/2} - I)V^T`, with :math:`V` piecewise constant over
+   ``patch x patch`` cells, one HVP per coarse unknown. It targets the
+   smooth, spatially extended directions that per-pixel blocks miss.
+
+   :returns: A dict for ``run_jax_nuts(coarse_correction=...)``, with ``S``,
+      ``patch``, ``grid_shape``, ``block_param_layout``, ``eig_floor``,
+      ``eigenvalues``, ``n_negative``, ``n_floored`` and
+      ``mass_chol_fingerprint``.
 
 .. py:function:: estimate_gn_block_diag_imm_fast(observations, model, sps, u_map=None, spatial_priors=None, jitter_factor=1e-6, add_prior_diag=True, add_gmrf_diag=None, add_bijection_diag=None, w_chunk=512, estimation_dtype="float32", verbose=True)
 
@@ -91,19 +132,24 @@ same in every call of a fit.
       ``run_jax_nuts(initial_inverse_mass_matrix=...)``. ``info`` holds
       ``hessian_diag``, ``floor`` and ``n_negatives``.
 
-.. py:function:: assess_inverse_mass_matrix(observations, model, sps, inverse_mass_matrix, u_map=None, spatial_priors=None, whiten_gmrf=None, mass_chol=None, n_power_iter=24, n_diag_samples=64, rng_seed=0, estimation_dtype="float32", verbose=True)
+.. py:function:: assess_inverse_mass_matrix(observations, model, sps, inverse_mass_matrix=None, u_map=None, spatial_priors=None, whiten_gmrf=None, mass_chol=None, shared_coupling=None, coarse_correction=None, step_size=None, n_lanczos=120, n_diag_samples=64, rng_seed=0, estimation_dtype="float32", verbose=True)
 
    The conditioning of the posterior at ``u_map`` after preconditioning,
    :math:`A = \sqrt{m}\odot H\odot\sqrt{m}`, in the coordinates defined by
-   ``whiten_gmrf`` and ``mass_chol`` (pass the same as to the sampler, and
-   ``np.ones(ndim)`` as the inverse mass matrix with ``mass_chol``). Prints an
-   interpretation.
+   the sampling transforms (pass the same as to the sampler; the inverse mass
+   matrix defaults to the identity). Both ends of the spectrum come from
+   Lanczos with full reorthogonalization, with residuals; ``cond`` is a lower
+   bound. Trajectory lengths are heuristic estimates from the step size
+   (``step_size`` if given). Prints an interpretation and both extreme
+   directions.
 
-   :returns: A dict with ``diag_A_mean``, ``diag_A_std``, ``diag_A``,
-      ``lambda_max``, ``lambda_min``, ``cond`` and
-      ``implied_max_tree_depth``.
+   :returns: A dict with ``lambda_min``, ``lambda_max``, ``cond``,
+      ``ritz_values``, ``ritz_residuals``, ``n_below``, ``n_above_10``,
+      ``indefinite``, ``step_size``, ``trajectory_steps``,
+      ``implied_max_tree_depth``, ``diag_A`` and the stiffest and softest
+      directions (``top_direction_*``, ``soft_direction_*``).
 
-.. py:function:: run_jax_nuts(observations, model, sps, spatial_priors=None, num_warmup=500, num_samples=1000, initial_step_size=0.01, max_tree_depth=10, target_acceptance=0.80, is_mass_matrix_diagonal=True, initial_inverse_mass_matrix=None, whiten_gmrf=None, mass_chol=None, adapt_imm_with_mass_chol=False, center_at_init=True, rng_seed=0, verbose=True, warmup_only=False, warmup_result=None, **kwargs)
+.. py:function:: run_jax_nuts(observations, model, sps, spatial_priors=None, num_warmup=500, num_samples=1000, initial_step_size=0.01, max_tree_depth=10, target_acceptance=0.80, is_mass_matrix_diagonal=True, initial_inverse_mass_matrix=None, whiten_gmrf=None, mass_chol=None, shared_coupling=None, coarse_correction=None, adapt_imm_with_mass_chol=False, center_at_init=True, init_theta=None, init_jitter=0.0, rng_seed=0, verbose=True, warmup_only=False, warmup_result=None, **kwargs)
 
    NUTS (BlackJAX), starting from the model's current parameters.
 
@@ -122,8 +168,15 @@ same in every call of a fit.
    :param mass_chol: Per-pixel Cholesky factors; the sampler's own inverse
       mass matrix is then the identity and only the step size is adapted,
       unless ``adapt_imm_with_mass_chol``.
+   :param dict coarse_correction: From
+      :py:func:`estimate_coarse_correction`, built with the same
+      ``mass_chol`` at the same reference.
    :param bool adapt_imm_with_mass_chol: Run window adaptation of a diagonal
       on top of ``mass_chol``.
+   :param init_theta: Start the chain at these physical parameters; the
+      centring reference and the transforms stay at the model's parameters.
+   :param float init_jitter: Experimental: start at the reference plus this
+      times a standard normal in the sampling coordinates.
    :param bool center_at_init: Centre the coordinates and the likelihood on
       the model's current parameters (set them to the MAP first).
    :param bool warmup_only: Return after warmup.
@@ -136,7 +189,9 @@ same in every call of a fit.
       ``divergences``, ``tree_depth_saturation``, ``u_ref`` and
       ``lnp_offset``. After warmup only, it holds ``step_size``,
       ``inverse_mass_matrix``, ``last_state``, ``warmup_info``, ``rng_key``,
-      ``constrain_fn``, ``u_ref`` and ``lnp_offset``.
+      ``constrain_fn``, ``u_ref``, ``lnp_offset`` and the sampling transforms
+      (``whiten_gmrf``, ``mass_chol``, ``shared_coupling``,
+      ``coarse_correction``).
 
 ``spased.fitting.diagnostics``
 --------------------------------
@@ -162,6 +217,25 @@ same in every call of a fit.
    :returns: A dict with ``lnp_prior``, ``lnp_likelihood``, ``lnp_spatial``,
       ``lnp_total``, ``grad_norm``, ``n_nonfinite_grad``, the gradients, and
       per-parameter details under ``params``.
+
+.. py:function:: compare_chains(chains, model, observations=None, sps=None, spatial_priors=None, regions=None, n_eval=50, separation=5.0, rhat_threshold=1.05, n_show=12, verbose=True)
+
+   Detect chains that settled in different posterior regions. Per chain:
+   regional means of every free spatial parameter (default core / mid / outer
+   annuli), and with ``observations`` and ``sps`` the physical log-posterior
+   and the bijection log-Jacobian on ``n_eval`` draws. Chains separated by
+   more than ``separation`` pooled standard deviations on any summary fall
+   into different groups; more than one group means the pooled draws are not
+   a posterior sample.
+
+   :returns: A dict with ``summaries``, ``chain_means``, ``chain_sds``,
+      ``max_separation``, ``rhat``, ``groups``, ``multimodal`` and
+      ``flagged``.
+
+.. py:function:: split_rhat(draws)
+
+   Rank-normalized split :math:`\hat R` (bulk and tail, maximum) of a scalar
+   summary, ``draws`` of shape ``(n_chains, n_draws)``.
 
 ``spased.fitting.fitting``
 ----------------------------

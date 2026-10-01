@@ -41,6 +41,8 @@ def _resolve_estimation_dtype(estimation_dtype):
 
 
 __all__ = ["run_jax_nuts", "run_jax_optimize",
+           "make_map_starts", "run_multistart_optimize",
+           "estimate_coarse_correction",
            "estimate_diag_inverse_mass_matrix",
            "estimate_block_diag_inverse_mass_matrix",
            "estimate_gn_block_diag_imm",
@@ -94,6 +96,8 @@ def run_jax_optimize(observations, model, sps,
                      recenter_min_gain=1.0,
                      verbose=True,
                      parameterization="auto",
+                     jacobian=False,
+                     freeze=None,
                      **min_opts):
     """Find the MAP estimate via gradient-based optimization.
 
@@ -162,6 +166,24 @@ def run_jax_optimize(observations, model, sps,
         interface. ``unconstrained`` explicitly selects the legacy path.
         Physical scales are half the central 68% interval of each prior.
 
+    jacobian : bool, optional
+        If True, maximize the density of the sampler's bare unconstrained
+        coordinates, ``log p(theta(u)) + log|d theta / d u|``, instead of the
+        physical posterior (uses the unconstrained parameterization). When
+        the physical MAP puts parameters on prior bounds, that optimum has no
+        finite sigmoid coordinate; this one is interior and is the better
+        reference for ``mass_chol``, :func:`estimate_coarse_correction` and
+        centering: set ``model.theta = result["theta_map"]`` and pass
+        ``u_map=result["u_map"]`` to the estimators. It is a reference point
+        for the sampler's coordinates, not a summary of the posterior. Start
+        it from the physical MAP; it typically needs more iterations, e.g.
+        ``n_recenter=5, maxiter=2000, maxcor=50``. Default False.
+
+    freeze : list of str, optional
+        Parameter names held at their current values (their gradient is
+        zeroed, so L-BFGS never moves them). Used for staged optimization,
+        e.g. ``logmass`` alone first, see :func:`run_multistart_optimize`.
+
     **min_opts :
         Extra options forwarded to ``scipy.optimize.minimize`` ``options``.
 
@@ -177,7 +199,10 @@ def run_jax_optimize(observations, model, sps,
           map to a finite interior initialization, 1e-4 of the interval
           inward; ``theta_map`` itself retains the optimizer's boundary value.
         - ``"log_posterior"`` : float, **absolute** log-posterior at MAP
-          (centered value + offset; comparable across runs)
+          (centered value + offset; comparable across runs). With
+          ``jacobian=True`` this is the sampler-coordinate density.
+        - ``"physical_log_posterior"`` : float, absolute physical
+          log-posterior (no transform Jacobian) at ``theta_map``
         - ``"lnp_offset"`` : float, the final stage's centering constant
         - ``"n_iter"`` : int, optimizer iterations summed over stages
         - ``"n_fev"`` : int, function evaluations summed over stages
@@ -206,13 +231,30 @@ def run_jax_optimize(observations, model, sps,
         raise ValueError("parameterization must be auto, physical, or unconstrained")
     if parameterization == "physical" and method.upper() != "L-BFGS-B":
         raise ValueError("physical MAP coordinates require method='L-BFGS-B'")
+    if jacobian:
+        if parameterization == "physical":
+            raise ValueError("jacobian=True optimizes in unconstrained "
+                             "coordinates; parameterization='physical' is not "
+                             "available")
+        parameterization = "unconstrained"
     ndim = model.ndim
+    free_mask = np.ones(ndim, dtype=bool)
+    for name in (freeze or ()):
+        if name not in model.theta_index:
+            raise ValueError(f"freeze: '{name}' is not a free parameter")
+        free_mask[model.theta_index[name]] = False
+    if not free_mask.any():
+        raise ValueError("freeze: every free parameter is frozen")
     theta_best = np.asarray(model.theta, dtype=np.float64).copy()
     n_stages = 1 + max(0, int(n_recenter)) if center else 1
     if verbose:
         print(f"JAX MAP optimization: {ndim} free parameters, "
               f"method={method}, maxiter={maxiter}/stage"
               + (f", centered ({n_stages} stages)" if center else ""))
+        if jacobian:
+            print("  objective: sampler-coordinate density (with log-Jacobian)")
+        if freeze:
+            print(f"  frozen: {list(freeze)} ({int((~free_mask).sum())} entries)")
 
     history = []
     u_ref = "init" if center else None
@@ -224,7 +266,7 @@ def run_jax_optimize(observations, model, sps,
         log_posterior_fn, constrain_fn, unconstrain_fn = \
             model.build_log_posterior_fn(
                 observations, sps, spatial_priors=spatial_priors, u_ref=u_ref,
-                include_transform_jacobian=False)
+                include_transform_jacobian=bool(jacobian))
         physical = (method.upper() == "L-BFGS-B"
                     and parameterization != "unconstrained"
                     and hasattr(log_posterior_fn, "physical"))
@@ -273,11 +315,14 @@ def run_jax_optimize(observations, model, sps,
             u0_np = np.asarray(u0, dtype=np.float64)
 
         # JIT a combined value+grad of -log_posterior (we minimize).
-        # Recompiled per stage (the reference constants change).
+        # Recompiled per stage (the reference constants change). Frozen
+        # entries get zero gradient; L-BFGS's steps then never move them.
+        mask_j = jnp.asarray(free_mask, dtype=_float_dtype())
+
         @jax.jit
         def neg_value_and_grad(u):
             val, grad = jax.value_and_grad(objective)(u)
-            return -val, -grad
+            return -val, -grad * mask_j
 
         # Trigger compilation (separates compile time from optimize time)
         t_compile = time.time()
@@ -349,6 +394,9 @@ def run_jax_optimize(observations, model, sps,
 
     theta_map = theta_best
     final_lnp = float(-res.fun) + lnp_offset
+    physical_fn = log_posterior_fn.physical
+    physical_lnp = (float(physical_fn(jnp.asarray(theta_best, dtype=_float_dtype())))
+                    + float(physical_fn.lnp_offset))
     projected_gradient_norm = gradient_converged = None
     success = bool(res.success)
     message = str(res.message)
@@ -369,12 +417,16 @@ def run_jax_optimize(observations, model, sps,
         print(f"  Converged: {success} ({message})")
         print(f"  Final lnP = {final_lnp:.6e}, iters = {total_nit}, "
               f"fevals = {total_nfev}")
+        if jacobian:
+            print(f"  Physical lnP at this point = {physical_lnp:.6e}")
         print(f"  Wall time: {duration:.1f}s")
 
     result = {
         "theta_map": theta_map,
         "u_map": u_map_bare,
         "log_posterior": final_lnp,
+        "physical_log_posterior": physical_lnp,
+        "jacobian": bool(jacobian),
         "lnp_offset": lnp_offset,
         "n_iter": total_nit,
         "n_fev": total_nfev,
@@ -389,6 +441,181 @@ def run_jax_optimize(observations, model, sps,
         "constrain_fn": optimizer_to_theta,
     }
     return result, duration
+
+
+def make_map_starts(model, n_starts=5, keep=("logmass",), include_current=True,
+                    margin=0.05, rng_seed=0):
+    """Dispersed starting points for :func:`run_multistart_optimize`.
+
+    Each new start sets every free **spatial** parameter not in ``keep`` to
+    a spatially constant value at a prior quantile, stratified across starts
+    (Latin hypercube over the central ``1 - 2 * margin`` of each prior), so
+    the starts cover e.g. young/old and dusty/dust-free combinations.
+    Parameters in ``keep`` (default ``logmass``, which the first optimization
+    stage refits anyway) and shared parameters stay at their current values.
+    Multi-component parameters get the same quantile for every component;
+    put them in ``keep`` (e.g. ``logsfr_ratios``) to leave them alone.
+
+    Parameters
+    ----------
+    model : JaxSceneModel
+    n_starts : int, optional
+        Total number of starts, including the current point. Default 5.
+    keep : sequence of str, optional
+    include_current : bool, optional
+        Make the model's current ``theta`` (the pipeline initialization) the
+        first start. Default True.
+    margin : float, optional
+        Prior-quantile margin kept from each end. Default 0.05.
+    rng_seed : int, optional
+
+    Returns
+    -------
+    starts : list of (label, theta)
+    """
+    layout = model.layout
+    rng = np.random.default_rng(rng_seed)
+    base = np.asarray(model.theta, dtype=np.float64)
+    starts = [("current", base.copy())] if include_current else []
+    n_new = int(n_starts) - len(starts)
+    if n_new <= 0:
+        return starts
+    names = [n for n in layout.free_names
+             if n not in keep and layout.spec(n).spatial
+             and layout.spec(n).prior is not None]
+    quantiles = {}
+    for name in names:
+        strata = (rng.permutation(n_new) + rng.uniform(size=n_new)) / n_new
+        quantiles[name] = margin + (1.0 - 2.0 * margin) * strata
+    for k in range(n_new):
+        theta = base.copy()
+        parts = []
+        for name in names:
+            spec = layout.spec(name)
+            q = quantiles[name][k]
+            value = np.asarray(spec.prior.unit_transform(np.full(spec.shape, q)),
+                               dtype=np.float64)
+            theta[model.theta_index[name]] = np.broadcast_to(
+                value, spec.shape).reshape(-1)
+            parts.append(f"{name}@q{q:.2f}")
+        starts.append((", ".join(parts) or f"start {k + 1}", theta))
+    return starts
+
+
+def run_multistart_optimize(observations, model, sps, starts=None,
+                            spatial_priors=None,
+                            stage1_free=("logmass",),
+                            lnp_tol=10.0, theta_tol=0.1,
+                            set_best=True, verbose=True,
+                            **optimize_kwargs):
+    """Staged MAP optimization from several starts, with distinct optima listed.
+
+    A single optimization can stop in a narrow local optimum far from the
+    best one (in the investigation that motivated this, the pipeline's
+    initialization led to an optimum 1750 lnP below the one reached from
+    every other start). Each start is optimized in two stages: first only
+    ``stage1_free`` (default ``logmass``, so the normalization matches the
+    starting stellar populations), then everything. The optima are then
+    sorted and grouped.
+
+    Parameters
+    ----------
+    observations, model, sps, spatial_priors :
+        As for :func:`run_jax_optimize`.
+    starts : list of (label, theta) or list of theta, optional
+        Default :func:`make_map_starts(model) <make_map_starts>`.
+    stage1_free : sequence of str or None, optional
+        Parameters free in the first stage. ``None`` or empty skips it.
+    lnp_tol, theta_tol : float, optional
+        Two optima are the same if their log-posteriors differ by less than
+        ``lnp_tol`` **and** their RMS difference in prior-scale units is
+        below ``theta_tol``. Defaults 10 and 0.1.
+    set_best : bool, optional
+        Leave ``model.theta`` at the best optimum (default); otherwise
+        restore the original ``theta``.
+    **optimize_kwargs :
+        Passed to both stages of :func:`run_jax_optimize` (e.g.
+        ``n_recenter``, ``maxiter``, ``jacobian``).
+
+    Returns
+    -------
+    out : dict
+        ``results`` (list sorted by ``log_posterior``, best first, each a dict
+        with ``label``, ``log_posterior``, ``physical_log_posterior``,
+        ``theta_map``, ``u_map``, ``optimum`` (group id), ``distance_to_best``
+        (prior-scale RMS), ``success``, ``duration`` and the full
+        ``result``), ``best`` (the first entry), ``n_distinct`` and
+        ``distinct`` (one representative entry per group, best first).
+    """
+    optimize_kwargs.pop("freeze", None)
+    optimize_kwargs.setdefault("verbose", False)
+    layout = model.layout
+    theta_orig = np.asarray(model.theta, dtype=np.float64).copy()
+    if starts is None:
+        starts = make_map_starts(model)
+    starts = [s if isinstance(s, tuple) else (f"start {i}", s)
+              for i, s in enumerate(starts)]
+    stage1 = [n for n in (stage1_free or ()) if n in model.theta_index]
+    freeze1 = [n for n in layout.free_names if n not in stage1] if stage1 else []
+
+    entries = []
+    for k, (label, theta0) in enumerate(starts):
+        t0 = time.time()
+        model.set_parameters(np.asarray(theta0, dtype=np.float64))
+        if stage1 and freeze1:
+            res1, _ = run_jax_optimize(observations, model, sps,
+                                       spatial_priors=spatial_priors,
+                                       freeze=freeze1, **optimize_kwargs)
+            model.set_parameters(res1["theta_map"])
+        res, _ = run_jax_optimize(observations, model, sps,
+                                  spatial_priors=spatial_priors,
+                                  **optimize_kwargs)
+        entry = {"label": label,
+                 "log_posterior": float(res["log_posterior"]),
+                 "physical_log_posterior": float(res["physical_log_posterior"]),
+                 "theta_map": np.asarray(res["theta_map"], dtype=np.float64),
+                 "u_map": res["u_map"],
+                 "success": bool(res["success"]),
+                 "duration": time.time() - t0,
+                 "result": res}
+        entries.append(entry)
+        if verbose:
+            print(f"[{k + 1}/{len(starts)}] {label}: lnP = "
+                  f"{entry['log_posterior']:.1f} ({entry['duration']:.0f} s, "
+                  f"success={entry['success']})")
+
+    entries.sort(key=lambda e: -e["log_posterior"])
+    scales = layout.prior_scales()
+    reps = []
+    for e in entries:
+        e["distance_to_best"] = float(np.sqrt(np.mean(
+            ((e["theta_map"] - entries[0]["theta_map"]) / scales) ** 2)))
+        e["optimum"] = None
+        for gid, r in enumerate(reps):
+            d = np.sqrt(np.mean(((e["theta_map"] - r["theta_map"]) / scales) ** 2))
+            if abs(e["log_posterior"] - r["log_posterior"]) < lnp_tol and d < theta_tol:
+                e["optimum"] = gid
+                break
+        if e["optimum"] is None:
+            e["optimum"] = len(reps)
+            reps.append(e)
+
+    if verbose:
+        best = entries[0]["log_posterior"]
+        print(f"\n{'optimum':>7s} {'dlnP':>10s} {'dist':>6s}  start")
+        for e in entries:
+            print(f"{e['optimum']:7d} {e['log_posterior'] - best:10.1f} "
+                  f"{e['distance_to_best']:6.3f}  {e['label']}")
+        if len(reps) > 1:
+            print(f"{len(reps)} distinct optima. Start a sampling chain from each "
+                  "(and compare them with compare_chains) before trusting a "
+                  "single-region posterior.")
+        else:
+            print("All starts reached the same optimum.")
+
+    model.set_parameters(entries[0]["theta_map"] if set_best else theta_orig)
+    return {"results": entries, "best": entries[0],
+            "n_distinct": len(reps), "distinct": reps}
 
 
 def estimate_diag_inverse_mass_matrix(observations, model, sps,
@@ -556,83 +783,138 @@ def _describe_direction(model, direction, n_top=8):
     return by_param, entries
 
 
+def _lanczos(matvec, n, k, rng_seed=0):
+    """Lanczos with full reorthogonalization (host-side float64 basis).
+
+    Returns the Ritz values (ascending), their residual norms
+    ``|beta_m s_{m,i}|`` (``||A v_i - theta_i v_i||`` for unit Ritz vectors),
+    the tridiagonal eigenvectors ``S`` and the Lanczos basis ``Q`` (``m x n``);
+    Ritz vector ``i`` is ``S[:, i] @ Q``. Extreme Ritz values converge first:
+    ``theta_max`` is a lower bound on ``lambda_max`` and ``theta_min`` an
+    upper bound on ``lambda_min``, so the ratio is a lower bound on cond.
+    """
+    rng = np.random.default_rng(rng_seed)
+    q = rng.standard_normal(n)
+    q /= np.linalg.norm(q)
+    k = int(min(k, n))
+    Q = np.zeros((k, n))
+    alpha = np.zeros(k)
+    beta = np.zeros(k)
+    m = 0
+    for j in range(k):
+        Q[j] = q
+        w = np.asarray(matvec(q), dtype=np.float64)
+        alpha[j] = q @ w
+        for _ in range(2):
+            w -= Q[:j + 1].T @ (Q[:j + 1] @ w)
+        beta[j] = np.linalg.norm(w)
+        m = j + 1
+        if not np.isfinite(beta[j]):
+            raise FloatingPointError("Lanczos: non-finite Hessian-vector product")
+        if beta[j] <= 1e-10 * max(np.abs(alpha[:m]).max(), 1e-30):
+            break                                   # invariant subspace found
+        q = w / beta[j]
+    tri = (np.diag(alpha[:m]) + np.diag(beta[:m - 1], 1)
+           + np.diag(beta[:m - 1], -1))
+    ritz, S = np.linalg.eigh(tri)
+    resid = np.abs(beta[m - 1] * S[-1, :])
+    return ritz, resid, S, Q[:m]
+
+
+def _participation(direction):
+    """Effective number of entries a direction occupies, 1 / sum(share^2)."""
+    d2 = np.asarray(direction, dtype=np.float64) ** 2
+    total = d2.sum()
+    if not np.isfinite(total) or total <= 0:
+        return 0.0
+    share = d2 / total
+    return float(1.0 / np.sum(share ** 2))
+
+
 def assess_inverse_mass_matrix(observations, model, sps,
-                               inverse_mass_matrix,
+                               inverse_mass_matrix=None,
                                u_map=None,
                                spatial_priors=None,
                                whiten_gmrf=None,
                                mass_chol=None,
                                shared_coupling=None,
-                               n_power_iter=24,
+                               coarse_correction=None,
+                               step_size=None,
+                               n_lanczos=120,
                                n_diag_samples=64,
+                               n_power_iter=None,
                                rng_seed=0,
                                estimation_dtype="float32",
                                verbose=True):
-    """Curvature-based quality check for a diagonal inverse mass matrix.
+    """Curvature-based check of the geometry NUTS will see.
 
-    The "condition ~ratio" printed by :func:`diagnose_posterior` is computed
-    from raw gradients at a near-mode, where flat directions carry only
-    numerical noise — it is a *pre-preconditioning* red flag, not the geometry
-    NUTS sees. This function measures the geometry **after** your
-    ``inverse_mass_matrix`` is applied, in the same unconstrained (and
-    optionally whitened / ``mass_chol``-transformed) coordinates the IMM was
-    estimated in.
+    Measures the Hessian of the negative log posterior at a reference point
+    **after** all preconditioning: the sampling transforms (``mass_chol``,
+    ``coarse_correction``, ``whiten_gmrf``, ``shared_coupling``) and the
+    sampler's diagonal ``inverse_mass_matrix`` (identity if None, the
+    default with ``mass_chol``). With ``M = diag(1/imm)`` the sampler works
+    in the metric
 
-    With mass matrix ``M = diag(1/imm)``, HMC effectively works in the metric
+        ``A = M^{-1/2} H M^{-1/2} = sqrt(imm) ⊙ H ⊙ sqrt(imm)``.
 
-        ``A = M^{-1/2} H M^{-1/2} = sqrt(imm) ⊙ H ⊙ sqrt(imm)``
+    Both ends of the spectrum of ``A`` come from **Lanczos with full
+    reorthogonalization** (exact HVPs, ``n_lanczos`` of them), reported with
+    their residuals. Power iteration (used previously) badly underestimated
+    the soft end: isolated wide directions in a high-dimensional space are
+    nearly invisible to it (it reported cond ~58 for a geometry Lanczos put
+    at >= 3.8e3). Ritz values bound the true extremes from inside, so
+    ``cond`` is a **lower bound**.
 
-    where ``H`` is the Hessian of the negative log posterior at ``u_map``. A
-    perfect diagonal preconditioner gives ``diag(A) = 1``; the *remaining*
-    condition number of ``A`` is what sets NUTS trajectory length and whether
-    it saturates ``max_tree_depth``. Both quantities are estimated with the
-    forward model's exact Hessian-vector product (no finite differences):
-    ``diag(A)`` by Hutchinson, ``lambda_max``/``lambda_min`` by power
-    iteration (the latter via a shifted operator).
-
-    Interpretation:
-
-    - ``diag(A)`` mean ≈ 1 and tight spread, **and** ``cond(A)`` small (≲ ~30):
-      the IMM is good; NUTS should mix.
-    - ``diag(A)`` mean ≈ 1 but ``cond(A) >> 1``: the leftover ill-conditioning
-      is **off-diagonal** (intra-pixel mass–dust–age correlation). A better
-      *diagonal* cannot fix this — add ``mass_chol`` (per-pixel block, via
-      :func:`estimate_gn_block_diag_imm`) and/or more ``whiten_gmrf``.
-    - ``diag(A)`` far from 1 / wide spread: the diagonal estimate itself is
-      off — increase ``n_samples`` in the estimator, or re-estimate at a
-      better-converged ``u_map``.
+    Trajectory estimates are **heuristics**. The NUTS step size is set by the
+    stiff end and the dimension, ``eps ~ (1.4-2.1) d^{-1/4} / sqrt(lambda_max)``
+    (calibrated on one fit; pass the actual adapted ``step_size`` for a
+    better estimate); the softest direction then needs between a quarter and
+    a half period, ``pi / (2 eps sqrt(lambda_min))`` to
+    ``pi / (eps sqrt(lambda_min))`` leapfrog steps.
 
     Parameters
     ----------
-    observations, model, sps, spatial_priors, whiten_gmrf, mass_chol, shared_coupling :
-        Must match what you pass to :func:`run_jax_nuts` (the IMM lives in
-        those coordinates). ``mass_chol`` defaults to None to match a
-        diagonal-only setup.
-    inverse_mass_matrix : ndarray of shape ``(ndim,)``
-        The diagonal IMM to assess (e.g. from
-        :func:`estimate_diag_inverse_mass_matrix`).
+    observations, model, sps, spatial_priors, whiten_gmrf, mass_chol,
+    shared_coupling, coarse_correction :
+        Must match what you pass to :func:`run_jax_nuts`.
+    inverse_mass_matrix : ndarray of shape ``(ndim,)``, optional
+        Diagonal sampler IMM in the sampling coordinates. Default identity.
     u_map : ndarray, optional
-        Point to evaluate curvature at (unconstrained space). Use the same
-        ``u_map`` you estimated the IMM at. Defaults to ``model.theta``.
-    n_power_iter : int, optional
-        Power-iteration steps for each extreme eigenvalue. Default 24.
+        Reference point in **bare-bijection** coordinates (e.g. the
+        ``u_map`` the transforms were estimated at). Defaults to
+        ``model.theta``. The posterior is centered there (float32 accuracy).
+    step_size : float, optional
+        The adapted NUTS step size, if known; replaces the heuristic one.
+    n_lanczos : int, optional
+        Lanczos steps (= HVPs). Default 120. Check the residuals: an end with
+        a large residual is not converged; increase it.
     n_diag_samples : int, optional
-        Hutchinson samples for ``diag(A)``. Default 64.
+        Hutchinson samples for ``diag(A)``. Default 64; 0 skips it.
+    n_power_iter : ignored
+        Deprecated (power iteration was replaced by Lanczos).
     estimation_dtype : {"float32", "float64", None}, optional
-        Precision of the HVPs. Default ``"float32"`` (low memory; plenty for
-        a diagnostic).
+        Precision of the HVPs. Default ``"float32"``.
 
     Returns
     -------
     info : dict
-        ``diag_A_mean``, ``diag_A_std``, ``diag_A``, ``lambda_max``,
-        ``lambda_min``, ``cond``, ``implied_max_tree_depth``, and the
-        stiffest direction (the ``lambda_max`` eigenvector) mapped back to
-        bare-bijection ``u``: ``top_direction_u``, ``top_direction_by_param``
-        (share of ``|d|^2`` per parameter) and ``top_direction_entries``
-        (largest entries as ``(name, (y, x) or None, component or None,
-        share, theta_index)``).
+        ``lambda_min``, ``lambda_max``, ``cond`` (lower bound),
+        ``ritz_values`` / ``ritz_residuals`` (all, ascending),
+        ``n_below`` (counts of Ritz values below 0.01, 0.03, 0.1, 0.3; lower
+        bounds on the true counts), ``n_above_10``, ``indefinite``,
+        ``step_size`` (given or heuristic range), ``trajectory_steps``
+        (heuristic range), ``implied_max_tree_depth``, ``diag_A``,
+        ``diag_A_mean``, ``diag_A_std``, and for the stiffest and softest
+        directions mapped to bare ``u``: ``top_direction_u``,
+        ``top_direction_by_param``, ``top_direction_entries``,
+        ``soft_direction_u``, ``soft_direction_by_param``,
+        ``soft_direction_entries`` (entries as ``(name, (y, x) or None,
+        component or None, share, theta_index)``).
     """
+    if n_power_iter is not None:
+        warnings.warn("assess_inverse_mass_matrix: n_power_iter is ignored "
+                      "(Lanczos replaced power iteration; see n_lanczos)",
+                      DeprecationWarning, stacklevel=2)
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
@@ -643,190 +925,177 @@ def assess_inverse_mass_matrix(observations, model, sps,
             observations, sps, spatial_priors=spatial_priors,
             whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
             shared_coupling=shared_coupling,
-        )
+            coarse_correction=coarse_correction,
+            u_ref="init" if u_map is None else u_map)
+        dtype = _float_dtype()
+        # Centered on the reference, which is therefore the sampling origin.
+        z_ref = jnp.zeros(model.ndim, dtype=dtype)
+        ndim = model.ndim
 
-        if u_map is None:
-            # unconstrain_fn returns sampler-space (z) when reparam is active.
-            u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
+        if inverse_mass_matrix is None:
+            s = jnp.ones(ndim, dtype=dtype)
         else:
-            u_map = jnp.asarray(u_map, dtype=_float_dtype())
-            # User-supplied u_map is in bare-bijection u-space (the MAP
-            # optimizer runs without reparam). When reparam is active, the
-            # log_posterior consumes sampler-space z, so we must forward-
-            # transform u -> z before probing the Hessian, or we'd be
-            # measuring curvature at a random non-MAP point.
-            if whiten_gmrf is not None or mass_chol is not None:
-                u_map = unconstrain_fn.u_to_z(u_map)
-
-        s = jnp.sqrt(jnp.asarray(inverse_mass_matrix, dtype=_float_dtype()))
-        neg_grad = jax.grad(lambda u: -log_posterior_fn(u))
+            s = jnp.sqrt(jnp.asarray(inverse_mass_matrix, dtype=dtype))
+        neg_grad = jax.grad(lambda z: -log_posterior_fn(z))
 
         @jax.jit
         def amul(v):
             # A v = sqrt(imm) ⊙ H (sqrt(imm) ⊙ v), H = Hessian of -log post.
-            sv = s * v
-            hsv = jax.jvp(neg_grad, (u_map,), (sv,))[1]
-            return s * hsv
+            return s * jax.jvp(neg_grad, (z_ref,), (s * v,))[1]
 
         if verbose:
-            print(f"Assessing IMM via preconditioned curvature "
-                  f"(ndim={u_map.shape[0]}, dtype={u_map.dtype})...")
+            print(f"Assessing sampler geometry via Lanczos "
+                  f"(ndim={ndim}, {n_lanczos} HVPs, dtype={dtype})...")
+        _ = amul(jnp.ones(ndim, dtype=dtype)).block_until_ready()
 
-        _ = amul(jnp.ones_like(u_map)).block_until_ready()
+        diag_A_np = None
+        if n_diag_samples:
+            # diag(A) via Hutchinson: E[v ⊙ Av] = diag(A).
+            keys = jax.random.split(jax.random.PRNGKey(rng_seed), n_diag_samples)
+            diag_acc = jnp.zeros(ndim, dtype=dtype)
+            for i in range(n_diag_samples):
+                v = 2.0 * jax.random.bernoulli(
+                    keys[i], 0.5, shape=(ndim,)).astype(dtype) - 1.0
+                diag_acc = diag_acc + v * amul(v)
+            diag_A_np = np.asarray(diag_acc / n_diag_samples)
 
-        # diag(A) via Hutchinson: E[v ⊙ Av] = diag(A).
-        rng = jax.random.PRNGKey(rng_seed)
-        keys = jax.random.split(rng, n_diag_samples)
-        diag_acc = jnp.zeros_like(u_map)
-        for i in range(n_diag_samples):
-            v = 2.0 * jax.random.bernoulli(
-                keys[i], 0.5, shape=u_map.shape).astype(u_map.dtype) - 1.0
-            diag_acc = diag_acc + v * amul(v)
-        diag_A = diag_acc / n_diag_samples
-        diag_A.block_until_ready()
+        t0 = time.time()
+        ritz, resid, S_tri, Q = _lanczos(
+            lambda q: amul(jnp.asarray(q, dtype=dtype)), ndim, n_lanczos,
+            rng_seed=rng_seed)
+        t_lanczos = time.time() - t0
 
-        # lambda_max(A) via power iteration.
-        key_v = jax.random.split(rng, 1)[0]
-        v = jax.random.normal(key_v, shape=u_map.shape, dtype=u_map.dtype)
-        v = v / jnp.linalg.norm(v)
-        lam_max = jnp.array(0.0, dtype=u_map.dtype)
-        for _ in range(n_power_iter):
-            w = amul(v)
-            lam_max = jnp.dot(v, w)
-            nrm = jnp.linalg.norm(w)
-            v = w / jnp.where(nrm > 0, nrm, 1.0)
-        # The stiffest direction, mapped back to bare-bijection u (where the
-        # axes are parameters x pixels): the sampling direction is s*v.
-        _, top_dir_u = jax.jvp(unconstrain_fn.z_to_u, (u_map,), (s * v,))
-        top_dir_u = np.asarray(top_dir_u, dtype=np.float64)
+        def bare_direction(i):
+            v = S_tri[:, i] @ Q
+            _, d = jax.jvp(unconstrain_fn.z_to_u, (z_ref,),
+                           (s * jnp.asarray(v, dtype=dtype),))
+            return np.asarray(d, dtype=np.float64)
 
-        # lambda_min(A) via power iteration on the shifted PSD operator
-        # B = shift*I - A  (top eigenvalue of B = shift - lambda_min(A)).
-        shift = 1.05 * lam_max
-        v = jax.random.normal(jax.random.split(key_v, 1)[0],
-                              shape=u_map.shape, dtype=u_map.dtype)
-        v = v / jnp.linalg.norm(v)
-        mu_max = jnp.array(0.0, dtype=u_map.dtype)
-        for _ in range(n_power_iter):
-            w = shift * v - amul(v)
-            mu_max = jnp.dot(v, w)
-            nrm = jnp.linalg.norm(w)
-            v = w / jnp.where(nrm > 0, nrm, 1.0)
-        lam_min = shift - mu_max
+        top_dir_u = bare_direction(len(ritz) - 1)
+        soft_dir_u = bare_direction(0)
 
-    lam_max = float(lam_max)
-    lam_min = float(lam_min)
-    diag_A_np = np.asarray(diag_A)
-    diag_mean = float(np.mean(diag_A_np))
-    diag_std = float(np.std(diag_A_np))
-    # Power iteration returns the eigenvalue of largest MAGNITUDE. If it is
-    # negative, H is indefinite at u_map (not a mode) and the shifted
-    # iteration for lambda_min is meaningless.
-    indefinite = lam_max <= 0
-    cond = (lam_max / lam_min if (lam_min > 0 and not indefinite)
-            else np.inf)
-    # NUTS trajectory ~ pi/2 * sqrt(cond) leapfrog steps; tree depth ~ log2.
-    implied_depth = (int(np.ceil(np.log2(max(1.0, 0.5 * np.pi * np.sqrt(cond)))))
-                     if np.isfinite(cond) else None)
+    lam_min, lam_max = float(ritz[0]), float(ritz[-1])
+    res_min, res_max = float(resid[0]), float(resid[-1])
+    indefinite = lam_min < 0
+    cond = lam_max / lam_min if lam_min > 0 else np.inf
+    n_below = {t: int(np.sum(ritz < t)) for t in (0.01, 0.03, 0.1, 0.3)}
+    n_above_10 = int(np.sum(ritz > 10))
+
+    if step_size is not None:
+        eps = (float(step_size), float(step_size))
+        eps_kind = "given"
+    elif lam_max > 0:
+        c = ndim ** -0.25 / np.sqrt(lam_max)
+        eps = (1.4 * c, 2.1 * c)
+        eps_kind = "heuristic"
+    else:
+        eps, eps_kind = (np.nan, np.nan), "unavailable"
+    if lam_min > 0 and np.all(np.isfinite(eps)):
+        traj = (np.pi / (2 * eps[1] * np.sqrt(lam_min)),
+                np.pi / (eps[0] * np.sqrt(lam_min)))
+        implied_depth = int(np.ceil(np.log2(traj[1] + 1)))
+    else:
+        traj, implied_depth = (np.nan, np.nan), None
 
     by_param, top_entries = _describe_direction(model, top_dir_u)
-    shared_share = sum(by_param.get(n, 0.0) for n in model._shared_param_names)
+    soft_by_param, soft_entries = _describe_direction(model, soft_dir_u)
+    shared_share = sum(by_param.get(n, 0.0) for n in model.layout.shared_names)
+    extended = max(_participation(top_dir_u), _participation(soft_dir_u)) > 50
 
     if verbose:
-        print(f"  diag(A): mean={diag_mean:.3f} (target 1.0), "
-              f"std={diag_std:.3f}, "
-              f"range=[{float(diag_A_np.min()):.3f}, {float(diag_A_np.max()):.3f}]")
-        print(f"  lambda_max(A)={lam_max:.3e}, lambda_min(A)={lam_min:.3e}")
-        print(f"  effective condition cond(A)={cond:.3e}")
-        if implied_depth is not None:
-            print(f"  implied NUTS tree depth ~ {implied_depth} "
-                  f"(saturation likely if this exceeds max_tree_depth)")
-        # Actionable diagnosis. The headline signals are cond(A) / implied
-        # tree depth; diag(A) mean is a secondary scale check. Advice is
-        # tailored to whether a block (mass_chol) is in use.
+        if diag_A_np is not None:
+            print(f"  diag(A): mean={float(diag_A_np.mean()):.3f} (target 1.0), "
+                  f"std={float(diag_A_np.std()):.3f}, "
+                  f"range=[{float(diag_A_np.min()):.3f}, {float(diag_A_np.max()):.3f}]")
+        print(f"  Lanczos ({len(ritz)} steps, {t_lanczos:.0f} s):")
+        print(f"    smallest {np.round(ritz[:3], 4)} (residual {res_min:.2g}), "
+              f"largest {np.round(ritz[-3:], 3)} (residual {res_max:.2g})")
+        print(f"    cond(A) >= {cond:.3g}; Ritz values below 0.01/0.03/0.1/0.3: "
+              f"{n_below[0.01]}/{n_below[0.03]}/{n_below[0.1]}/{n_below[0.3]}, "
+              f"above 10: {n_above_10} (lower bounds)")
+        for res, lam, end in ((res_min, lam_min, "soft"), (res_max, lam_max, "stiff")):
+            if res > 0.1 * max(abs(lam), 1e-12):
+                print(f"    the {end} end is not converged (residual {res:.2g} vs "
+                      f"{lam:.3g}): increase n_lanczos")
+        if np.all(np.isfinite(traj)):
+            print(f"  step size ({eps_kind}): {eps[0]:.3g}"
+                  + (f"-{eps[1]:.3g}" if eps[1] != eps[0] else "")
+                  + f"; softest direction needs ~{traj[0]:.0f}-{traj[1]:.0f} "
+                  f"leapfrog steps (heuristic), tree depth ~{implied_depth}")
+
         using_block = mass_chol is not None
-        well_conditioned = (np.isfinite(cond) and lam_min > 0
-                            and cond < 100.0
-                            and implied_depth is not None
-                            and implied_depth <= 5)
         if indefinite:
-            print(f"  *** Largest-magnitude eigenvalue is NEGATIVE "
-                  f"({lam_max:.3e}): H is indefinite, u_map is not a local "
-                  "mode along the direction below (often a parameter "
-                  "stalled in a sigmoid tail at a prior bound that the data "
-                  "push against). lambda_min / cond are meaningless; fix the "
-                  "optimum first. ***")
-        elif not np.isfinite(cond) or lam_min <= 0:
-            print("  *** lambda_min <= 0: H is not PSD at u_map "
-                  "(not a mode, or float32 noise) — optimize further / "
-                  "increase n_power_iter. ***")
-        elif well_conditioned:
-            note = ""
-            if abs(diag_mean - 1.0) > 1.0:
-                note = (f" (diag(A) mean={diag_mean:.2f}≠1 → steps a bit "
-                        f"{'small' if diag_mean > 1 else 'large'}, minor)")
-            print(f"  -> GOOD: cond={cond:.1f}, implied tree depth "
-                  f"~{implied_depth} (≤ typical max_tree_depth). "
-                  f"NUTS should mix.{note}")
-        elif diag_mean < 0.2:
-            if using_block:
-                print("  -> diag(A) ≪ 1: directions are over-shrunk — the GMRF "
-                      "prior is likely double-counted (block add_prior_diag=True "
-                      "AND whiten_gmrf). Re-estimate the block with "
-                      "add_gmrf_diag=False (keep add_bijection_diag=True) for "
-                      "the whitened params.")
-            else:
-                print("  -> diag(A) ≪ 1: the IMM over-shrinks; re-estimate at a "
-                      "better-converged u_map.")
-        elif diag_mean > 5.0:
-            print("  -> diag(A) ≫ 1: under-preconditioned / poorly scaled "
-                  "(e.g. identity, or a diagonal estimate that is off).")
-        elif cond >= 100.0 and shared_share > 0.5:
+            print(f"  *** Negative curvature ({lam_min:.3g}, residual "
+                  f"{res_min:.2g}): the reference is not a mode of the sampler "
+                  "density in these coordinates. With parameters on prior "
+                  "bounds, use run_jax_optimize(..., jacobian=True) as the "
+                  "reference and rebuild the transforms there. ***")
+        elif np.isfinite(cond) and cond < 200:
+            print(f"  -> GOOD: cond >= {cond:.0f}. Geometry at the reference "
+                  "is well conditioned (away from it, check the warmup's "
+                  "tree-depth saturation).")
+        elif shared_share > 0.5:
             print("  -> the stiffest direction lies on the SHARED parameters, "
                   "which mass_chol does not cover: add a dense shared block "
                   "(estimate_shared_block -> run_jax_nuts(..., "
                   "shared_coupling=block)).")
-        elif cond >= 100.0:
-            if using_block:
-                print("  -> cond still high with a block: residual correlation "
-                      "is cross-pixel (spatial). Add whiten_gmrf — with the "
-                      "block estimated via add_gmrf_diag=False (keep "
-                      "add_bijection_diag=True) for the whitened params to "
-                      "avoid double-counting the prior.")
-            else:
-                print("  -> diag(A)~1 but cond≫1: leftover ill-conditioning is "
-                      "OFF-DIAGONAL (intra-pixel correlation). A better diagonal "
-                      "won't help — add mass_chol (estimate_gn_block_diag_imm"
-                      "[_fast]) and/or whiten_gmrf.")
+        elif not using_block:
+            print("  -> ill-conditioned without a per-pixel block: add "
+                  "mass_chol (estimate_gn_block_diag_imm_fast).")
+        elif coarse_correction is None and extended:
+            print("  -> an extreme direction is spatially extended: the "
+                  "per-pixel blocks miss curvature that adds up over many "
+                  "pixels (PSF, GMRF). Add coarse_correction="
+                  "estimate_coarse_correction(..., mass_chol=mass_chol).")
+        elif coarse_correction is None:
+            print("  -> ill-conditioned with localized extremes: check the "
+                  "listed pixels (masks, edges, parameters at bounds) before "
+                  "adding a coarse correction.")
         else:
-            print("  -> acceptable: moderately conditioned.")
+            print("  -> still ill-conditioned with the coarse correction: the "
+                  "extremes are below the patch scale or the reference is "
+                  "poor; try a smaller patch or a Jacobian-adjusted "
+                  "reference.")
 
-    if verbose and by_param:
+    if verbose:
         theta_np = np.asarray(model.theta, dtype=np.float64)
-        what = ("negative-curvature direction" if indefinite
-                else "stiffest direction (lambda_max)")
-        print(f"  {what}, share of |d|^2 in bare u:")
-        print("    " + ", ".join(f"{k}: {v:.2f}" for k, v in by_param.items()
-                                 if v >= 0.01))
-        print("    largest entries:")
-        for name, pixel, comp, share, idx in top_entries:
-            where = f" pixel (y={pixel[0]}, x={pixel[1]})" if pixel else ""
-            part = f"[{comp}]" if comp is not None else ""
-            print(f"      {name}{part}{where}: share {share:.3f}, "
-                  f"value {theta_np[idx]:.4g}")
+        for title, bp, entries, d in (
+                ("stiffest direction (lambda_max)", by_param, top_entries, top_dir_u),
+                ("softest direction (lambda_min)", soft_by_param, soft_entries, soft_dir_u)):
+            if not bp:
+                continue
+            print(f"  {title}, share of |d|^2 in bare u "
+                  f"(~{_participation(d):.0f} entries):")
+            print("    " + ", ".join(f"{k}: {v:.2f}" for k, v in bp.items()
+                                     if v >= 0.01))
+            for name, pixel, comp, share, idx in entries[:5]:
+                where = f" pixel (y={pixel[0]}, x={pixel[1]})" if pixel else ""
+                part = f"[{comp}]" if comp is not None else ""
+                print(f"      {name}{part}{where}: share {share:.3f}, "
+                      f"value {theta_np[idx]:.4g}")
 
     return {
-        "diag_A_mean": diag_mean,
-        "diag_A_std": diag_std,
-        "diag_A": diag_A_np,
         "lambda_max": lam_max,
         "lambda_min": lam_min,
         "cond": cond,
-        "implied_max_tree_depth": implied_depth,
+        "ritz_values": ritz,
+        "ritz_residuals": resid,
+        "n_below": n_below,
+        "n_above_10": n_above_10,
         "indefinite": indefinite,
+        "step_size": eps,
+        "step_size_kind": eps_kind,
+        "trajectory_steps": traj,
+        "implied_max_tree_depth": implied_depth,
+        "diag_A": diag_A_np,
+        "diag_A_mean": None if diag_A_np is None else float(diag_A_np.mean()),
+        "diag_A_std": None if diag_A_np is None else float(diag_A_np.std()),
         "top_direction_u": top_dir_u,
         "top_direction_by_param": by_param,
         "top_direction_entries": top_entries,
+        "soft_direction_u": soft_dir_u,
+        "soft_direction_by_param": soft_by_param,
+        "soft_direction_entries": soft_entries,
     }
 
 
@@ -2005,6 +2274,154 @@ def estimate_shared_block(observations, model, sps, u_map=None,
     }
 
 
+def estimate_coarse_correction(observations, model, sps,
+                               mass_chol=None,
+                               spatial_priors=None,
+                               whiten_gmrf=None,
+                               shared_coupling=None,
+                               u_ref=None,
+                               patch=5,
+                               eig_floor=1e-6,
+                               estimation_dtype="float32",
+                               verbose=True):
+    """Coarse curvature ``S = V^T A V`` for the coarse-grid correction.
+
+    ``A`` is the Hessian of the negative log posterior in the sampling
+    coordinates defined by ``mass_chol`` (and ``whiten_gmrf`` /
+    ``shared_coupling`` if used), at the reference point; ``V`` is the
+    piecewise-constant patch basis of :func:`coarse_patch_basis`. ``S`` is
+    built column by column from exact Hessian-vector products, one per coarse
+    unknown (``n_block * ceil(n_y / patch) * ceil(n_x / patch)``; about 1000
+    for 5 spatial parameters on a 69x69 grid, ~0.1 s each there).
+
+    Pass the result as ``coarse_correction=`` to :func:`run_jax_nuts` (or
+    ``build_log_posterior_fn``) together with the **same** ``mass_chol``,
+    and sample centered on the same reference (``model.theta``).
+
+    Build it at a point where the sampler density has a clean optimum: when
+    the physical MAP has parameters on prior bounds, use the
+    Jacobian-adjusted optimum from ``run_jax_optimize(..., jacobian=True)``
+    (negative eigenvalues of ``S`` flag a poor reference).
+
+    Parameters
+    ----------
+    observations, model, sps, spatial_priors, whiten_gmrf, shared_coupling :
+        As for :func:`run_jax_nuts`.
+    mass_chol : ndarray, optional
+        The per-pixel block factors the correction is built on top of.
+    u_ref : ndarray, optional
+        Reference point in bare-bijection coordinates. Default: the model's
+        current ``theta``.
+    patch : int, optional
+        Coarse cell size in model pixels. Default 5. Smaller cells resolve
+        finer smooth structure at quadratically more HVPs.
+    eig_floor : float, optional
+        Eigenvalues of ``S`` below this are raised to it when ``S^{-1/2}`` is
+        formed (stored with the result). Default 1e-6.
+    estimation_dtype : {"float32", "float64", None}, optional
+        Precision of the HVPs. Default ``"float32"``.
+
+    Returns
+    -------
+    coarse_correction : dict
+        ``S``, ``patch``, ``grid_shape``, ``block_param_layout``,
+        ``eig_floor``, ``n_coarse``, ``eigenvalues`` (of ``S``),
+        ``n_negative``, ``n_floored``, ``mass_chol_fingerprint``, ``u_ref``
+        and ``duration`` (seconds, excluding compilation).
+    """
+    from ..models.jax_scene_model import coarse_patch_basis, array_fingerprint
+
+    if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
+        spatial_priors = SpatialPriorSet(spatial_priors)
+    est_dtype = _resolve_estimation_dtype(estimation_dtype)
+
+    with use_float_dtype(est_dtype):
+        log_posterior_fn, _, _ = model.build_log_posterior_fn(
+            observations, sps, spatial_priors=spatial_priors,
+            whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
+            shared_coupling=shared_coupling,
+            u_ref="init" if u_ref is None else u_ref)
+        block_idx, block_layout = log_posterior_fn.coarse_blocks
+        grid_shape = tuple(model.layout.grid_shape)
+        rows, dof, scale, n_coarse = coarse_patch_basis(block_idx, grid_shape, patch)
+        dtype = _float_dtype()
+        ndim = model.ndim
+        # Centered on the reference, which is therefore z = 0.
+        z0 = jnp.zeros(ndim, dtype=dtype)
+        rows_j, dof_j = jnp.asarray(rows), jnp.asarray(dof)
+        scale_j = jnp.asarray(scale, dtype=dtype)
+        grad_fn = jax.grad(log_posterior_fn)
+
+        @jax.jit
+        def column(j):
+            c = jax.nn.one_hot(j, n_coarse, dtype=dtype)
+            v = jnp.zeros(ndim, dtype=dtype).at[rows_j].set(c[dof_j] * scale_j)
+            av = -jax.jvp(grad_fn, (z0,), (v,))[1]
+            return jax.ops.segment_sum(av[rows_j] * scale_j, dof_j,
+                                       num_segments=n_coarse)
+
+        if verbose:
+            print(f"Coarse correction: {n_coarse} coarse unknowns "
+                  f"({len(block_layout)} block slots x patches of {patch}x{patch} "
+                  f"on a {grid_shape[0]}x{grid_shape[1]} grid); one HVP each")
+        column(0).block_until_ready()          # compile outside the timer
+        S = np.zeros((n_coarse, n_coarse))
+        t0 = time.time()
+        for j in range(n_coarse):
+            S[:, j] = np.asarray(column(j), dtype=np.float64)
+            if verbose and j == 9:
+                print(f"  estimated {(time.time() - t0) / 10 * n_coarse / 60:.1f} min")
+        duration = time.time() - t0
+        u_ref_bare = np.asarray(log_posterior_fn.u_ref)
+
+    S = 0.5 * (S + S.T)
+    ev = np.linalg.eigvalsh(S)
+    n_negative = int(np.sum(ev <= 0))
+    n_floored = int(np.sum(ev < eig_floor))
+    if verbose:
+        print(f"  S built in {duration:.0f} s: eigenvalues {ev[0]:.3g} ... "
+              f"{ev[-1]:.3g}; {n_negative} non-positive, {n_floored} raised "
+              f"to eig_floor={eig_floor:g}")
+        if n_negative:
+            print("  WARNING: negative coarse curvature: the reference is not a "
+                  "clean optimum of the sampler density in these coordinates "
+                  "(e.g. a physical MAP with parameters on prior bounds). "
+                  "Consider run_jax_optimize(..., jacobian=True) as the "
+                  "reference, then rebuild mass_chol and this correction.")
+    return {
+        "S": S,
+        "patch": int(patch),
+        "grid_shape": grid_shape,
+        "block_param_layout": [tuple(x) for x in block_layout],
+        "eig_floor": float(eig_floor),
+        "n_coarse": int(n_coarse),
+        "eigenvalues": ev,
+        "n_negative": n_negative,
+        "n_floored": n_floored,
+        "mass_chol_fingerprint": array_fingerprint(mass_chol),
+        "u_ref": u_ref_bare,
+        "duration": duration,
+    }
+
+
+def _resolve_resume_coarse(warmup_result, coarse_correction):
+    """Reuse / validate the coarse correction stored with a warmup."""
+    if "coarse_correction" not in warmup_result:
+        return coarse_correction
+    stored = warmup_result.get("coarse_correction")
+    if coarse_correction is not None:
+        same = (stored is not None
+                and int(stored["patch"]) == int(coarse_correction["patch"])
+                and np.array_equal(np.asarray(stored["S"]),
+                                   np.asarray(coarse_correction["S"])))
+        if not same:
+            raise ValueError(
+                "run_jax_nuts: coarse_correction differs from the one used in "
+                "warmup; resume must use the identical sampling transform "
+                "(pass None to reuse the stored one)")
+    return stored
+
+
 def _resolve_resume_transforms(warmup_result, whiten_gmrf, mass_chol,
                                shared_coupling):
     """Reuse / validate the sampling-space transform stored with a warmup.
@@ -2063,8 +2480,11 @@ def run_jax_nuts(observations, model, sps,
                  whiten_gmrf=None,
                  mass_chol=None,
                  shared_coupling=None,
+                 coarse_correction=None,
                  adapt_imm_with_mass_chol=False,
                  center_at_init=True,
+                 init_theta=None,
+                 init_jitter=0.0,
                  rng_seed=0,
                  verbose=True,
                  warmup_only=False,
@@ -2130,6 +2550,17 @@ def run_jax_nuts(observations, model, sps,
         a run without it; it improves the curvature model's shared
         directions but guarantees nothing about the full geometry.
 
+    coarse_correction : dict, optional
+        From :func:`estimate_coarse_correction` (built with the same
+        ``mass_chol`` at the same reference, ``model.theta``). Adds the
+        coarse-grid correction ``T`` in front of ``mass_chol``, giving the
+        smooth, spatially extended directions that per-pixel blocks miss
+        (PSF-coupled stiff modes, GMRF-held soft modes in faint regions) unit
+        curvature. In the fit that motivated it, it cut the condition number
+        at the reference from >= 3.8e3 to ~120 and ended tree-depth
+        saturation. The sampler IMM defaults to identity with it. Stored in
+        ``warmup_result`` and reused / validated on resume.
+
     adapt_imm_with_mass_chol : bool, optional
         Only relevant when ``mass_chol`` is supplied. By default (False), a
         ``mass_chol`` run uses an identity sampler IMM with step-size-only
@@ -2154,6 +2585,23 @@ def run_jax_nuts(observations, model, sps,
         resuming from ``warmup_result``. Note: ``result["log_posterior"]``
         is then relative to the reference; the dropped constant is returned
         as ``result["lnp_offset"]``.
+
+    init_theta : ndarray of shape ``(ndim,)``, optional
+        Start the chain at these physical parameters instead of at the
+        reference. The reference (``model.theta``: centering, and the point
+        ``mass_chol`` / ``coarse_correction`` were built at) is unchanged, so
+        several chains can share one preconditioner while starting from
+        different optima (see :func:`run_multistart_optimize`). Ignored when
+        resuming.
+
+    init_jitter : float, optional
+        **Experimental.** Start the chain at ``z_ref + init_jitter * xi``,
+        ``xi ~ N(0, I)``, in the sampling coordinates instead of exactly at
+        the reference. With ``mass_chol`` (+ ``coarse_correction``) those
+        coordinates are roughly whitened at the reference, so 1.0 is about a
+        draw from the local Laplace approximation; it can skip the slow
+        transit away from an over-smooth MAP. The reference (centering) is
+        unchanged. Ignored when resuming. Default 0 (start at the reference).
 
     rng_seed : int, optional
         Random seed. Default: 0.
@@ -2199,6 +2647,8 @@ def run_jax_nuts(observations, model, sps,
         u_ref = warmup_result.get("u_ref", None)
         whiten_gmrf, mass_chol, shared_coupling = _resolve_resume_transforms(
             warmup_result, whiten_gmrf, mass_chol, shared_coupling)
+        coarse_correction = _resolve_resume_coarse(warmup_result,
+                                                   coarse_correction)
     elif center_at_init:
         u_ref = "init"
     else:
@@ -2209,10 +2659,12 @@ def run_jax_nuts(observations, model, sps,
     log_posterior_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
         observations, sps, spatial_priors=spatial_priors,
         whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
-        shared_coupling=shared_coupling, u_ref=u_ref)
+        shared_coupling=shared_coupling, coarse_correction=coarse_correction,
+        u_ref=u_ref)
     u_ref = getattr(log_posterior_fn, "u_ref", None)
     lnp_offset = float(getattr(log_posterior_fn, "lnp_offset", 0.0))
-    has_reparam = bool(whiten_gmrf) or (mass_chol is not None) or (u_ref is not None)
+    has_reparam = (bool(whiten_gmrf) or (mass_chol is not None)
+                   or (coarse_correction is not None) or (u_ref is not None))
     if has_reparam and verbose:
         bits = []
         if whiten_gmrf:
@@ -2228,13 +2680,19 @@ def run_jax_nuts(observations, model, sps,
             bits.append(f"{kind} "
                         f"({len(shared_coupling['shared_indices'])} shared "
                         f"params)")
+        if coarse_correction is not None:
+            bits.append(f"coarse-grid correction ({int(coarse_correction['patch'])}"
+                        f"x{int(coarse_correction['patch'])} patches, "
+                        f"{np.asarray(coarse_correction['S']).shape[0]} "
+                        f"coarse unknowns)")
         if u_ref is not None:
             bits.append(f"centered at reference (lnp offset "
                         f"{lnp_offset:+.4e})")
         print("Reparameterization: " + "; ".join(bits))
-        if mass_chol is not None and initial_inverse_mass_matrix is None and (
-                not is_mass_matrix_diagonal or num_warmup > 0):
-            print("  (mass_chol absorbs the block IMM; sampler IMM stays "
+        if ((mass_chol is not None or coarse_correction is not None)
+                and initial_inverse_mass_matrix is None
+                and (not is_mass_matrix_diagonal or num_warmup > 0)):
+            print("  (the transform absorbs the IMM; sampler IMM stays "
                   "identity unless overridden)")
 
     ndim = model.ndim
@@ -2242,11 +2700,23 @@ def run_jax_nuts(observations, model, sps,
         print(f"JAX NUTS: {ndim} free parameters, "
               f"{num_warmup} warmup + {num_samples} samples")
 
-    # Initialize: map current physical parameters to unconstrained space
+    # Initialize: map the start (default: the reference) to sampling space
+    start_theta = model.theta if init_theta is None else init_theta
+    if init_theta is not None and np.shape(init_theta) != (ndim,):
+        raise ValueError(f"init_theta must have shape ({ndim},)")
     initial_position = unconstrain_fn(
-        jnp.array(model.theta, dtype=_float_dtype()))
+        jnp.array(start_theta, dtype=_float_dtype()))
+    if init_theta is not None and verbose and warmup_result is None:
+        print("  Starting from init_theta (reference and transforms unchanged)")
 
     rng_key = jax.random.PRNGKey(rng_seed)
+    if init_jitter and warmup_result is None:
+        rng_key, jitter_key = jax.random.split(rng_key)
+        initial_position = initial_position + float(init_jitter) * jax.random.normal(
+            jitter_key, initial_position.shape, dtype=initial_position.dtype)
+        if verbose:
+            print(f"  Starting at reference + {float(init_jitter):g} x N(0, I) "
+                  "in sampling coordinates (experimental)")
 
     t_start = time.time()
 
@@ -2256,11 +2726,13 @@ def run_jax_nuts(observations, model, sps,
     # ``adapt_imm_with_mass_chol``: there we *want* window adaptation to learn a
     # diagonal IMM on top of the block reparam, mopping up the residual scaling
     # the per-pixel blocks miss (e.g. inflating wide/flat directions' steps).
-    if (mass_chol is not None and initial_inverse_mass_matrix is None
+    preconditioned = mass_chol is not None or coarse_correction is not None
+    if (preconditioned and initial_inverse_mass_matrix is None
             and warmup_result is None and not adapt_imm_with_mass_chol):
         initial_inverse_mass_matrix = np.ones(ndim, dtype=np.float32)
         if verbose:
-            print("  Defaulting sampler IMM to identity (mass_chol active).")
+            print("  Defaulting sampler IMM to identity (mass_chol / "
+                  "coarse_correction active).")
     elif (mass_chol is not None and adapt_imm_with_mass_chol
             and initial_inverse_mass_matrix is None and warmup_result is None
             and verbose):
@@ -2412,6 +2884,7 @@ def run_jax_nuts(observations, model, sps,
             "mass_chol": (None if mass_chol is None
                           else np.asarray(mass_chol)),
             "shared_coupling": shared_coupling,
+            "coarse_correction": coarse_correction,
         }
         return result, warmup_duration
 
@@ -2462,9 +2935,10 @@ def run_jax_nuts(observations, model, sps,
     # leapfrog steps. A high saturation fraction means chains "never U-turn":
     # the sampler is crawling (step size too small for the geometry/precision)
     # rather than mixing, and ESS/convergence will be poor no matter how long
-    # you run. Typical fixes, in order of impact: enable float64
-    # (jax.config.update("jax_enable_x64", True)), whiten GMRF params + use a
-    # block IMM (mass_chol), and start from a MAP. See docs/review/sampling.rst.
+    # you run. Check the geometry with assess_inverse_mass_matrix (Lanczos):
+    # per-pixel blocks (mass_chol) plus a coarse_correction for the smooth,
+    # extended directions they miss, built at a clean reference (a
+    # Jacobian-adjusted optimum when parameters sit on bounds).
     max_steps = 2 ** max_tree_depth - 1
     frac_maxed = float(np.mean(num_steps >= max_steps))
 
@@ -2479,8 +2953,11 @@ def run_jax_nuts(observations, model, sps,
               f"hit max_tree_depth={max_tree_depth}")
         if frac_maxed > 0.2:
             print("  WARNING: >20% of trajectories never U-turned. The chain "
-                  "is crawling, not mixing. Try jax_enable_x64=True, GMRF "
-                  "whitening + mass_chol, and a MAP start (see docs).")
+                  "is crawling, not mixing. Check the geometry with "
+                  "assess_inverse_mass_matrix; use mass_chol plus "
+                  "coarse_correction (estimate_coarse_correction) built at a "
+                  "clean reference (run_jax_optimize(..., jacobian=True) when "
+                  "parameters sit on prior bounds).")
         print(f"  Wall time: {duration:.1f}s")
 
     # Map samples from unconstrained back to physical parameter space.

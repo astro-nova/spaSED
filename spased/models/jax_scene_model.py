@@ -78,7 +78,59 @@ def _luminosity_distance_mpc(z):
     return d_L
 
 
-__all__ = ["JaxSceneModel", "rebin_to_pixel_scale"]
+__all__ = ["JaxSceneModel", "rebin_to_pixel_scale", "coarse_patch_basis"]
+
+
+def array_fingerprint(a):
+    """Short content hash of an array (float32 bytes), for transform checks."""
+    if a is None:
+        return None
+    data = np.ascontiguousarray(np.asarray(a, dtype=np.float32))
+    return hashlib.sha1(data.tobytes()).hexdigest()[:16]
+
+
+def coarse_patch_basis(block_indices, grid_shape, patch):
+    """Piecewise-constant coarse basis ``V`` of the coarse-grid correction.
+
+    One basis vector per (block slot, patch): constant over the pixels of a
+    ``patch x patch`` cell of the model grid in that slot, normalized by the
+    cell's actual pixel count (edge cells may be smaller), so ``V^T V = I``.
+
+    Parameters
+    ----------
+    block_indices : ndarray of shape ``(n_pix, n_block)``
+        Sampling-vector index of each pixel's block entries (the
+        ``mass_chol`` block layout).
+    grid_shape : tuple ``(n_y, n_x)``
+    patch : int
+        Cell size in model pixels.
+
+    Returns
+    -------
+    rows : ndarray ``(n_pix * n_block,)``
+        Sampling-vector indices covered by ``V`` (slot-major).
+    dof : ndarray ``(n_pix * n_block,)``
+        Coarse unknown of each entry: ``slot * n_cell + cell``.
+    scale : ndarray ``(n_pix * n_block,)``
+        ``1 / sqrt(cell pixel count)``.
+    n_coarse : int
+        ``n_block * n_cell``.
+    """
+    idx = np.asarray(block_indices)
+    n_pix, n_block = idx.shape
+    n_y, n_x = grid_shape
+    patch = int(patch)
+    if patch < 1:
+        raise ValueError("coarse correction: patch must be a positive integer")
+    yy, xx = np.divmod(np.arange(n_pix), n_x)
+    n_xc = -(-n_x // patch)
+    n_cell = -(-n_y // patch) * n_xc
+    cell = (yy // patch) * n_xc + (xx // patch)
+    count = np.bincount(cell, minlength=n_cell)
+    rows = idx.T.reshape(-1)
+    dof = (np.arange(n_block)[:, None] * n_cell + cell[None, :]).reshape(-1)
+    scale = np.tile(1.0 / np.sqrt(count[cell]), n_block)
+    return rows, dof, scale, n_block * n_cell
 
 
 # --- Pure JAX functions for the forward model ---
@@ -985,6 +1037,7 @@ class JaxSceneModel:
                                whiten_gmrf=None,
                                mass_chol=None,
                                shared_coupling=None,
+                               coarse_correction=None,
                                u_ref=None,
                                include_transform_jacobian=True):
         """Build a pure JAX log-posterior function for HMC sampling.
@@ -1037,6 +1090,23 @@ class JaxSceneModel:
           ``estimate_gn_block_diag_imm_fast(..., shared_coupling=True)``.
           Not combinable with ``whiten_gmrf``.
 
+        - ``coarse_correction`` applies a coarse-grid (two-level) correction
+          in the sampling coordinates, before ``mass_chol``:
+
+              ``z = T y``,  ``T = I + V (S^{-1/2} - I) V^T``,
+
+          with ``V`` piecewise constant over ``patch x patch`` cells of the
+          model grid, one column per (block slot, cell)
+          (:func:`coarse_patch_basis`), and ``S = V^T A V`` the coarse
+          curvature of the posterior in the ``mass_chol`` coordinates. It
+          gives span(V) unit curvature and leaves its complement unchanged.
+          Per-pixel blocks cannot see curvature that adds up coherently over
+          many pixels (through the PSF, or a GMRF holding smooth faint-region
+          modes); this targets those smooth, extended directions. ``T`` is
+          linear (constant Jacobian), so the posterior is unchanged. Build it
+          with :func:`~spased.fitting.jax_sampling.estimate_coarse_correction`
+          using the same ``mass_chol`` (and reference point).
+
         - ``u_ref`` recenters everything on a reference point (typically the
           MAP). This is a pure numerical-precision device — the posterior is
           unchanged — but it is what makes **float32 sampling** viable:
@@ -1081,6 +1151,13 @@ class JaxSceneModel:
             ``(n_shared, n_shared)`` lower-triangular, ``shared_indices`` and
             ``block_param_layout`` (validated against this model and
             ``mass_chol``).
+        coarse_correction : dict, optional
+            From :func:`~spased.fitting.jax_sampling.estimate_coarse_correction`:
+            ``S`` ``(n_coarse, n_coarse)``, ``patch``, ``grid_shape``,
+            ``block_param_layout`` and optionally ``eig_floor`` (eigenvalues
+            of ``S`` below it are raised to it; default 1e-6) and
+            ``mass_chol_fingerprint`` (a warning is issued if it does not
+            match the supplied ``mass_chol``).
         u_ref :ndarray of shape ``(ndim,)`` or ``"init"``, optional
             Reference point in **bare-bijection** unconstrained space (e.g.
             ``opt_result["u_map"]`` from :func:`run_jax_optimize`). The
@@ -1339,6 +1416,71 @@ class JaxSceneModel:
             sc_K_j = jnp.asarray(sc_K, dtype=_float_dtype())
             sc_L_j = jnp.asarray(sc_L, dtype=_float_dtype())
 
+        # ---- Coarse-grid correction (sampling space, before mass_chol) ----
+        # Its basis spans the same per-pixel block entries mass_chol acts on
+        # (all spatial entries when there is no mass_chol).
+        if mass_chol is not None:
+            coarse_blocks = (np.asarray(pixel_block_indices), list(block_layout))
+        else:
+            _idx, _lay = layout.pixel_blocks()
+            coarse_blocks = (np.asarray(_idx), list(_lay))
+        coarse = coarse_correction is not None
+        if coarse:
+            cc = coarse_correction
+            cc_patch = int(cc["patch"])
+            if tuple(cc.get("grid_shape", (n_y, n_x))) != (n_y, n_x):
+                raise ValueError(
+                    f"coarse_correction: grid_shape {tuple(cc['grid_shape'])} "
+                    f"does not match the model grid {(n_y, n_x)}")
+            if "block_param_layout" in cc and (
+                    [tuple(x) for x in cc["block_param_layout"]]
+                    != [tuple(x) for x in coarse_blocks[1]]):
+                raise ValueError(
+                    "coarse_correction: block_param_layout "
+                    f"{[tuple(x) for x in cc['block_param_layout']]} does not "
+                    f"match this model's block layout "
+                    f"{[tuple(x) for x in coarse_blocks[1]]}")
+            fp = cc.get("mass_chol_fingerprint")
+            if fp is not None and fp != array_fingerprint(mass_chol):
+                warnings.warn(
+                    "coarse_correction was estimated with a different "
+                    "mass_chol than the one supplied; the posterior is "
+                    "unchanged but the correction may precondition poorly. "
+                    "Re-estimate it with this mass_chol.", stacklevel=2)
+            cc_rows, cc_dof, cc_scale, n_coarse = coarse_patch_basis(
+                coarse_blocks[0], (n_y, n_x), cc_patch)
+            S_c = np.asarray(cc["S"], dtype=np.float64)
+            if S_c.shape != (n_coarse, n_coarse) or not np.all(np.isfinite(S_c)):
+                raise ValueError(
+                    f"coarse_correction: S must be a finite ({n_coarse}, "
+                    f"{n_coarse}) matrix for patch={cc_patch}; got shape "
+                    f"{S_c.shape}")
+            ev_c, U_c = np.linalg.eigh(0.5 * (S_c + S_c.T))
+            ev_c = np.maximum(ev_c, float(cc.get("eig_floor", 1e-6)))
+            eye_c = np.eye(n_coarse)
+            cc_C_j = jnp.asarray((U_c * ev_c ** -0.5) @ U_c.T - eye_c,
+                                 dtype=_float_dtype())
+            cc_Ci_j = jnp.asarray((U_c * ev_c ** 0.5) @ U_c.T - eye_c,
+                                  dtype=_float_dtype())
+            cc_rows_j = jnp.asarray(cc_rows)
+            cc_dof_j = jnp.asarray(cc_dof)
+            cc_scale_j = jnp.asarray(cc_scale, dtype=_float_dtype())
+
+        def _coarse_apply(y, M):
+            """y + V M V^T y."""
+            vt_y = jax.ops.segment_sum(y[cc_rows_j] * cc_scale_j, cc_dof_j,
+                                       num_segments=n_coarse)
+            c = jnp.matmul(M, vt_y, precision=jax.lax.Precision.HIGHEST)
+            return y.at[cc_rows_j].add(c[cc_dof_j] * cc_scale_j)
+
+        def apply_coarse(y):
+            """Sampling y -> z = T y (identity without a coarse correction)."""
+            return _coarse_apply(y, cc_C_j) if coarse else y
+
+        def apply_inverse_coarse(z):
+            """z -> y = T^{-1} z; exact since V^T V = I."""
+            return _coarse_apply(z, cc_Ci_j) if coarse else z
+
         def apply_whitening(u):
             """Replace whitened-z slices in u with their inverse-whitened values."""
             for name, lam, npp in whiten_items:
@@ -1476,8 +1618,8 @@ class JaxSceneModel:
             return lnp_parameter + lnp_data + lnp_spatial
 
         def log_posterior(u):
-            # Mass transform first, then whitening, then reference shift.
-            u_eff = apply_whitening(apply_mass_transform(u))
+            # Coarse correction, mass transform, whitening, reference shift.
+            u_eff = apply_whitening(apply_mass_transform(apply_coarse(u)))
             if centered:
                 u_eff = u_ref_j + u_eff
             lnp_jacobian = (log_det_jacobian(u_eff) - ldj_ref
@@ -1497,6 +1639,9 @@ class JaxSceneModel:
             if centered else 0.0)
         log_posterior.chi2_ref = chi2_ref
         log_posterior.u_ref = (np.asarray(u_ref_j) if centered else None)
+        # Block entries a coarse correction spans in these coordinates
+        # (estimate_coarse_correction builds V from them).
+        log_posterior.coarse_blocks = coarse_blocks
 
         def log_prior_u(u):
             """Parameter + spatial log-prior + bijection log-Jacobian.
@@ -1517,11 +1662,12 @@ class JaxSceneModel:
         # Wrap the elementwise bijection so callers convert in/out of the
         # sampling space (whitened-z + per-pixel-w + u_ref offset) rather
         # than the bare-bijection u.
-        has_reparam = bool(whiten_items) or (mass_chol is not None) or centered
+        has_reparam = (bool(whiten_items) or (mass_chol is not None) or centered
+                       or coarse)
 
         if has_reparam:
             def constrain_with_reparam(u):
-                u_eff = apply_mass_transform(u)
+                u_eff = apply_mass_transform(apply_coarse(u))
                 u_eff = apply_whitening(u_eff)
                 if centered:
                     u_eff = u_ref_j + u_eff
@@ -1533,7 +1679,7 @@ class JaxSceneModel:
                     u_eff = u_eff - u_ref_j
                 u_eff = apply_inverse_whitening(u_eff)
                 u_eff = apply_inverse_mass_transform(u_eff)
-                return u_eff
+                return apply_inverse_coarse(u_eff)
 
             def u_to_z(u):
                 """Map bare-bijection u-space to sampler-space z (forward reparam).
@@ -1546,11 +1692,11 @@ class JaxSceneModel:
                     u = u - u_ref_j
                 z = apply_inverse_whitening(u)
                 z = apply_inverse_mass_transform(z)
-                return z
+                return apply_inverse_coarse(z)
 
             def z_to_u(z):
                 """Map sampler-space z to bare-bijection u-space (inverse reparam)."""
-                u = apply_mass_transform(z)
+                u = apply_mass_transform(apply_coarse(z))
                 u = apply_whitening(u)
                 if centered:
                     u = u_ref_j + u

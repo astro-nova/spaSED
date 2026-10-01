@@ -183,6 +183,26 @@ def test_ssp_mode_evaluates_and_splits(tables):
     assert np.asarray(q["stellar.sfr_young"]).shape == (1, 2)
 
 
+def test_ssp_young_old_split_matches_explicit_sum(tables):
+    """The age-split basis products equal the dense sum over (Z, age)."""
+    sm = SpectralModel([SSPStars("toy", basis="ssp", sfh=DelayedTauSFH())])
+    st = sm.components[0]
+    params = dict(logmass=np.array([9.5, 10.0]), logzsol=np.array([-0.3, -0.8]),
+                  tage=np.array([0.5, 6.0]), tau=np.array([0.3, 2.0]), zred=0.2)
+    ch, _ = _channels(sm, params, 2)
+    from spased.spectral.cosmology import age_of_universe_yr
+    frac, _ = st.sfh.weights(params, st._t, st._H, st._W,
+                             age_of_universe_yr(0.2, xp=np), np)
+    zw = zinterp_weights(params["logzsol"], NODES, np)
+    basis = st._basis_a.reshape(len(NODES), len(LOGAGE), -1).astype(float)
+    mass = 10**params["logmass"]
+    young = st._young_mask > 0
+    ref_y = np.einsum("pz,pa,zaw->pw", zw, frac * young, basis) * mass[:, None]
+    ref_o = np.einsum("pz,pa,zaw->pw", zw, frac * ~young, basis) * mass[:, None]
+    np.testing.assert_allclose(ch["stellar_young"], ref_y, rtol=1e-4, atol=1e-30)
+    np.testing.assert_allclose(ch["stellar_old"], ref_o, rtol=1e-4)
+
+
 def test_numpy_jax_and_gradients(tables):
     jax = pytest.importorskip("jax")
     jnp = jax.numpy

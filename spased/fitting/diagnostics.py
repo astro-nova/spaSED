@@ -25,7 +25,8 @@ from ..spectral.base import SpectralModel
 from ..utils.jax_dtype import float_dtype as _float_dtype
 
 
-__all__ = ["profile_forward_model", "diagnose_posterior"]
+__all__ = ["profile_forward_model", "diagnose_posterior", "compare_chains",
+           "split_rhat"]
 
 
 def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
@@ -414,3 +415,236 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
 
     print()
     return info
+
+
+# ---------------------------------------------------------------------------
+# Multi-chain comparison (multimodality detection)
+# ---------------------------------------------------------------------------
+
+def split_rhat(draws):
+    """Rank-normalized split R-hat of a scalar summary (Vehtari et al. 2021).
+
+    Parameters
+    ----------
+    draws : array of shape ``(n_chains, n_draws)``
+
+    Returns
+    -------
+    float
+        The maximum of the bulk (rank-normalized) and tail (folded) split
+        R-hat; NaN with fewer than 4 draws per chain.
+    """
+    from scipy.stats import norm, rankdata
+
+    x = np.asarray(draws, dtype=np.float64)
+    half = x.shape[1] // 2
+    if half < 2:
+        return np.nan
+    split = np.concatenate([x[:, :half], x[:, -half:]], axis=0)
+
+    def rhat(y):
+        n = y.shape[1]
+        w = y.var(axis=1, ddof=1).mean()
+        b = n * y.mean(axis=1).var(ddof=1)
+        if not np.isfinite(w) or w <= 0:
+            return np.inf if b > 0 else 1.0
+        return float(np.sqrt(((n - 1) / n * w + b / n) / w))
+
+    def rank_normal(y):
+        r = rankdata(y, method="average").reshape(y.shape)
+        return norm.ppf((r - 0.375) / (y.size + 0.25))
+
+    bulk = rhat(rank_normal(split))
+    tail = rhat(rank_normal(np.abs(split - np.median(split))))
+    return max(bulk, tail)
+
+
+def _default_regions(model, n_regions=3):
+    """Equal-count annuli around the logmass-weighted centre of the grid."""
+    n_y, n_x = model.layout.grid_shape
+    yy, xx = np.mgrid[0:n_y, 0:n_x]
+    if "logmass" in model.layout.spatial_names:
+        lm = np.asarray(model.get_pixel_map("logmass"), dtype=float).reshape(n_y, n_x)
+        w = np.exp((lm - lm.max()) * np.log(10.0))
+        cy, cx = float((w * yy).sum() / w.sum()), float((w * xx).sum() / w.sum())
+    else:
+        cy, cx = (n_y - 1) / 2, (n_x - 1) / 2
+    r = np.hypot(yy - cy, xx - cx)
+    edges = np.quantile(r, np.linspace(0, 1, n_regions + 1))
+    names = {3: ["core", "mid", "outer"], 2: ["inner", "outer"]}.get(
+        n_regions, [f"annulus{k}" for k in range(n_regions)])
+    regions = {}
+    for k, name in enumerate(names):
+        hi = r <= edges[k + 1] if k == n_regions - 1 else r < edges[k + 1]
+        regions[name] = (r >= edges[k]) & hi
+    return regions
+
+
+def compare_chains(chains, model, observations=None, sps=None,
+                   spatial_priors=None, regions=None, n_eval=50,
+                   separation=5.0, rhat_threshold=1.05, n_show=12,
+                   verbose=True):
+    """Check whether chains settled in different posterior regions.
+
+    NUTS does not cross between well-separated posterior regions, so chains
+    started in different places can each look converged while sampling
+    different parts of the posterior. This compares per-chain summaries:
+
+    - the mean of every free spatial parameter (each component) over spatial
+      regions (default: core / mid / outer annuli of equal pixel count around
+      the logmass-weighted centre);
+    - if ``observations`` and ``sps`` are given, the physical log posterior
+      and the bijection log-Jacobian on ``n_eval`` evenly spaced draws per
+      chain (the two terms whose balance decided between the regions in the
+      investigation that motivated this).
+
+    Two chains are **separated** on a summary when their means differ by more
+    than ``separation`` pooled within-chain standard deviations. Chains no
+    summary separates form a group; more than one group means the chains are
+    in different regions, and the pooled samples are not a posterior sample
+    (their relative weights are unknown). Rank-normalized split R-hat is
+    reported per summary as well.
+
+    Parameters
+    ----------
+    chains : list of dict or ndarray
+        :func:`run_jax_nuts` results (their ``"samples"``) or physical
+        sample arrays ``(n_draws, ndim)``; at least two.
+    model : JaxSceneModel
+    observations, sps, spatial_priors : optional
+        Enable the log-posterior / log-Jacobian summaries.
+    regions : dict of name -> bool array ``(n_y, n_x)``, optional
+    n_eval : int, optional
+        Draws per chain for the log-posterior summaries. Default 50.
+    separation : float, optional
+        Default 5.
+    rhat_threshold : float, optional
+        Default 1.05.
+    n_show : int, optional
+        Summaries printed (most separated first). Default 12.
+
+    Returns
+    -------
+    out : dict
+        ``summaries`` (name -> ``(n_chains, n_draws)`` array, or
+        ``(n_chains, n_eval)`` for the log-posterior terms), ``chain_means``,
+        ``chain_sds``, ``max_separation`` (name -> largest pairwise separation
+        in pooled sds), ``rhat`` (name -> split R-hat), ``groups`` (lists of
+        chain indices), ``multimodal`` (bool) and ``flagged`` (summaries with
+        R-hat above threshold or separation above ``separation``).
+    """
+    samples = [np.asarray(c["samples"] if isinstance(c, dict) else c,
+                          dtype=np.float64) for c in chains]
+    if len(samples) < 2:
+        raise ValueError("compare_chains needs at least two chains")
+    n_draws = min(s.shape[0] for s in samples)
+    samples = [s[-n_draws:] for s in samples]
+    layout = model.layout
+    n_y, n_x = layout.grid_shape
+    if regions is None:
+        regions = _default_regions(model)
+
+    summaries = {}
+    for name in layout.spatial_names:
+        if name not in model.theta_index:
+            continue
+        shape = layout.field_shape(name)
+        n_comp = shape[2] if len(shape) == 3 else 1
+        for rname, mask in regions.items():
+            mask = np.asarray(mask, dtype=bool).reshape(n_y, n_x)
+            if not mask.any():
+                continue
+            per_chain = []
+            for s in samples:
+                field = s[:, model.theta_index[name]].reshape(n_draws, n_y, n_x, n_comp)
+                per_chain.append(field[:, mask].mean(axis=1))      # (n_draws, n_comp)
+            per_chain = np.stack(per_chain)                        # (chains, draws, comp)
+            for c in range(n_comp):
+                label = (f"{name}[{rname}]" if n_comp == 1
+                         else f"{name}_{c}[{rname}]")
+                summaries[label] = per_chain[:, :, c]
+
+    if observations is not None and sps is not None:
+        log_post, _, unconstrain = model.build_log_posterior_fn(
+            observations, sps, spatial_priors=spatial_priors, u_ref="init")
+        physical = log_post.physical
+        offset = float(physical.lnp_offset)
+
+        @jax.jit
+        def terms(theta):
+            lp_phys = physical(theta)
+            return lp_phys, log_post(unconstrain(theta)) - lp_phys
+
+        idx = np.unique(np.linspace(0, n_draws - 1, min(n_eval, n_draws)).astype(int))
+        lnp, jac = [], []
+        for s in samples:
+            vals = [terms(jnp.asarray(s[i], dtype=_float_dtype())) for i in idx]
+            lnp.append([float(v[0]) + offset for v in vals])
+            jac.append([float(v[1]) for v in vals])
+        summaries["log_posterior (physical)"] = np.asarray(lnp)
+        summaries["log_jacobian (rel.)"] = np.asarray(jac)
+
+    n_ch = len(samples)
+    means = {k: v.mean(axis=1) for k, v in summaries.items()}
+    sds = {k: v.std(axis=1, ddof=1) for k, v in summaries.items()}
+    rhat = {k: split_rhat(v) for k, v in summaries.items()}
+    max_sep = {}
+    compatible = np.ones((n_ch, n_ch), dtype=bool)
+    for k in summaries:
+        m, sd = means[k], sds[k]
+        sep = np.zeros((n_ch, n_ch))
+        for i in range(n_ch):
+            for j in range(i + 1, n_ch):
+                pooled = np.sqrt(0.5 * (sd[i] ** 2 + sd[j] ** 2))
+                d = abs(m[i] - m[j])
+                sep[i, j] = sep[j, i] = (d / pooled if pooled > 0
+                                         else (np.inf if d > 0 else 0.0))
+        max_sep[k] = float(sep.max())
+        compatible &= sep <= separation
+
+    # Groups: connected components of the "no summary separates them" graph.
+    groups, seen = [], set()
+    for i in range(n_ch):
+        if i in seen:
+            continue
+        stack, comp = [i], []
+        while stack:
+            a = stack.pop()
+            if a in seen:
+                continue
+            seen.add(a)
+            comp.append(a)
+            stack.extend(b for b in range(n_ch) if compatible[a, b] and b not in seen)
+        groups.append(sorted(comp))
+    multimodal = len(groups) > 1
+    flagged = [k for k in summaries
+               if max_sep[k] > separation or rhat[k] > rhat_threshold]
+
+    if verbose:
+        order = sorted(summaries, key=lambda k: -max_sep[k])[:n_show]
+        width = max(len(k) for k in order)
+        print(f"compare_chains: {n_ch} chains, {n_draws} draws each, "
+              f"{len(summaries)} summaries")
+        print(f"  {'summary':<{width}s}  " + "  ".join(f"chain {i:<4d}" for i in range(n_ch))
+              + "   max sep  R-hat")
+        for k in order:
+            print(f"  {k:<{width}s}  " + "  ".join(f"{v:10.4g}" for v in means[k])
+                  + f"   {max_sep[k]:7.1f}  {rhat[k]:5.2f}")
+        if multimodal:
+            print(f"  -> {len(groups)} groups of chains {groups}: the chains sit in "
+                  "different places (separate posterior regions, or chains "
+                  "still drifting; check whether longer runs bring them "
+                  "together). Either way their pooled draws are NOT a "
+                  "posterior sample. If they stay apart, the regions' relative "
+                  "weights are unknown: report them separately or weight them "
+                  "with a dedicated method.")
+        elif flagged:
+            print(f"  -> one group, but {len(flagged)} summaries exceed "
+                  f"R-hat {rhat_threshold} or {separation} sd: not converged; "
+                  "run longer.")
+        else:
+            print("  -> no evidence of separate regions among these chains.")
+
+    return {"summaries": summaries, "chain_means": means, "chain_sds": sds,
+            "max_separation": max_sep, "rhat": rhat, "groups": groups,
+            "multimodal": multimodal, "flagged": flagged}

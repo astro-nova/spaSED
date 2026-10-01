@@ -188,6 +188,19 @@ class SSPStars(Emitter):
         self._wave = wave
         self._basis_a = young.astype(np.float32)
         self._basis_b = None if old is None else old.astype(np.float32)
+        if basis == "ssp":
+            # The young (< t_esc) and old spectra each use only their own SSP
+            # ages, so split the basis rows by age: the two products then cost
+            # one full (n_pix, n_Z * n_age) @ (n_Z * n_age, n_wave) product
+            # instead of two (identical result; rows are (Z, age) in C order).
+            young_ages = self._young_mask > 0
+            rows = self._basis_a.reshape(n_z, len(self.logage), -1)
+            self._i_young = np.flatnonzero(young_ages)
+            self._i_old = np.flatnonzero(~young_ages)
+            self._basis_young = np.ascontiguousarray(
+                rows[:, self._i_young].reshape(-1, rows.shape[-1]))
+            self._basis_old = np.ascontiguousarray(
+                rows[:, self._i_old].reshape(-1, rows.shape[-1]))
         self._mass_tab = np.asarray(arrays["mass_surviving"], dtype=float).reshape(-1)
         self._lbol_tab = np.asarray(arrays["lbol"], dtype=float).reshape(-1)
 
@@ -274,12 +287,12 @@ class SSPStars(Emitter):
             t_univ = age_of_universe_yr(p["zred"], xp=xp)
             frac, sfr_y = self.sfh.weights(p, self.const("_t", xp), self.const("_H", xp),
                                            self.const("_W", xp), t_univ, xp)
-            ym = self.const("_young_mask", xp)[None, :]
             wf = (zw[:, :, None] * frac[:, None, :]).reshape(n_pix, -1)
-            wy = (zw[:, :, None] * (frac * ym)[:, None, :]).reshape(n_pix, -1)
-            basis = self.const("_basis_a", xp)
-            young = matmul(wy * mass[:, None], basis, xp)
-            old = matmul((wf - wy) * mass[:, None], basis, xp)
+            zm = zw[:, :, None] * mass[:, None, None]
+            wy = (zm * frac[:, None, self._i_young]).reshape(n_pix, -1)
+            wo = (zm * frac[:, None, self._i_old]).reshape(n_pix, -1)
+            young = matmul(wy, self.const("_basis_young", xp), xp)
+            old = matmul(wo, self.const("_basis_old", xp), xp)
             w = wf * mass[:, None]
             qh = xp.sum(wf * self.const("_qh_rel", xp)[None, :], axis=1)
             qo["Q_H"] = (xp.log(xp.maximum(qh, 1e-30)) / LN10 + self._lq_max
