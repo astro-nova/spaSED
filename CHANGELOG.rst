@@ -24,7 +24,9 @@ From the NUTS geometry investigation (``nuts_geometry_investigation.md``).
   inverse mass matrix to identity, centres on the reference, reports both
   extreme directions and heuristic trajectory lengths from the step size.
 - New ``spased.fitting.diagnostics.compare_chains`` (multimodality
-  detection across chains) and ``split_rhat``.
+  detection across chains, plus a per-chain drift check (spread of
+  consecutive-window means) that flags chains which moved between regions
+  mid-run) and ``split_rhat``.
 - ``run_jax_nuts(init_theta=...)``: start a chain elsewhere (e.g. another
   optimum) while keeping the reference and transforms;
   ``init_jitter=...`` (experimental): start at the reference plus Gaussian

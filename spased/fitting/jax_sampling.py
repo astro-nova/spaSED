@@ -8,6 +8,7 @@ Provides gradient-based posterior sampling using the No-U-Turn Sampler
 import time
 import inspect
 import warnings
+from types import SimpleNamespace
 import numpy as np
 from scipy.optimize import minimize
 
@@ -43,6 +44,7 @@ def _resolve_estimation_dtype(estimation_dtype):
 __all__ = ["run_jax_nuts", "run_jax_optimize",
            "make_map_starts", "run_multistart_optimize",
            "estimate_coarse_correction", "make_slice_patterns",
+           "prepare_sampling",
            "estimate_diag_inverse_mass_matrix",
            "estimate_block_diag_inverse_mass_matrix",
            "estimate_gn_block_diag_imm",
@@ -543,9 +545,19 @@ def run_multistart_optimize(observations, model, sps, starts=None,
         ``results`` (list sorted by ``log_posterior``, best first, each a dict
         with ``label``, ``log_posterior``, ``physical_log_posterior``,
         ``theta_map``, ``u_map``, ``optimum`` (group id), ``distance_to_best``
-        (prior-scale RMS), ``success``, ``duration`` and the full
-        ``result``), ``best`` (the first entry), ``n_distinct`` and
-        ``distinct`` (one representative entry per group, best first).
+        (prior-scale RMS), ``success``, ``message`` (the optimizer's
+        termination message), ``projected_gradient_norm``, ``n_iter``,
+        ``duration`` and the full ``result``), ``best`` (the first entry),
+        ``n_distinct`` and ``distinct`` (one representative entry per group,
+        best first).
+
+    Notes
+    -----
+    In float32, L-BFGS often stops on a failed line search ("ABNORMAL ...")
+    or the projected-gradient check before reaching ``gtol``, so ``success``
+    can be False at a usable optimum. The optima are used as chain starts and
+    to build the reference, not as estimates; the messages and gradient norms
+    are reported so that a start that stopped early is visible.
     """
     optimize_kwargs.pop("freeze", None)
     optimize_kwargs.setdefault("verbose", False)
@@ -576,13 +588,19 @@ def run_multistart_optimize(observations, model, sps, starts=None,
                  "theta_map": np.asarray(res["theta_map"], dtype=np.float64),
                  "u_map": res["u_map"],
                  "success": bool(res["success"]),
+                 "message": res["message"],
+                 "projected_gradient_norm": res["projected_gradient_norm"],
+                 "n_iter": res["n_iter"],
                  "duration": time.time() - t0,
                  "result": res}
         entries.append(entry)
         if verbose:
+            pg = entry["projected_gradient_norm"]
             print(f"[{k + 1}/{len(starts)}] {label}: lnP = "
                   f"{entry['log_posterior']:.1f} ({entry['duration']:.0f} s, "
-                  f"success={entry['success']})")
+                  f"{entry['n_iter']} iterations"
+                  + ("" if pg is None else f", projected gradient {pg:.2e}")
+                  + f"): {entry['message']}")
 
     entries.sort(key=lambda e: -e["log_posterior"])
     scales = layout.prior_scales()
@@ -2560,6 +2578,14 @@ def _slice_sweep(key, theta, patterns, n_per_sweep, log_density, lo, hi, w, m):
     return theta, a, idx
 
 
+def _to_numpy_tree(tree):
+    """Copy a dict of arrays/values with device arrays turned into NumPy."""
+    if tree is None:
+        return None
+    return {k: (np.asarray(v) if isinstance(v, jax.Array) else v)
+            for k, v in dict(tree).items()}
+
+
 def _resolve_resume_coarse(warmup_result, coarse_correction):
     """Reuse / validate the coarse correction stored with a warmup."""
     if "coarse_correction" not in warmup_result:
@@ -2624,9 +2650,117 @@ def _resolve_resume_transforms(warmup_result, whiten_gmrf, mass_chol,
     return whiten_gmrf, mass_chol, shared_coupling
 
 
+def prepare_sampling(observations, model, sps, map_result,
+                     spatial_priors=None, patch=5, n_reference_chains=2,
+                     assess=True, reference_kwargs=None, gn_kwargs=None,
+                     verbose=True):
+    """Build the NUTS preconditioner from a MAP result, up to warmup.
+
+    Run the MAP first (:func:`run_multistart_optimize`) and inspect it; this
+    then does, in order:
+
+    1. The Jacobian-adjusted reference (``run_jax_optimize(..., jacobian=True)``
+       started from the best optimum): the mode in the sampler's coordinates.
+       It is interior even when the MAP puts parameters on their bounds, and
+       the geometry there is clean. ``model.theta`` is left at this point,
+       which is where :func:`run_jax_nuts` centres.
+    2. The per-pixel blocks ``mass_chol``
+       (:func:`estimate_gn_block_diag_imm_fast`) and the coarse-grid
+       correction T (:func:`estimate_coarse_correction`), both at the
+       reference.
+    3. Optionally :func:`assess_inverse_mass_matrix`: Lanczos condition number
+       of the preconditioned curvature (~100 is good).
+
+    It also lists the chains to start (``chain_starts``): the reference plus
+    jitter (``n_reference_chains``) and one chain from each distinct optimum.
+    Chains started in different places can settle in different posterior
+    regions that NUTS does not cross between, so start one from every optimum
+    and compare their warmup traces (:func:`spased.fitting.diagnostics.compare_chains`).
+
+    Parameters
+    ----------
+    observations, model, sps, spatial_priors :
+        As for :func:`run_jax_nuts`.
+    map_result : dict
+        The output of :func:`run_multistart_optimize` (recommended), or of a
+        single :func:`run_jax_optimize`.
+    patch : int, optional
+        Coarse patch size in pixels. Default 5.
+    n_reference_chains : int, optional
+        Chains started at the reference plus ``N(0, I)`` jitter in sampling
+        coordinates. Default 2.
+    assess : bool, optional
+        Run :func:`assess_inverse_mass_matrix`. Default True.
+    reference_kwargs, gn_kwargs : dict, optional
+        Extra arguments for the reference optimization (defaults
+        ``tol=1e-12, gtol=1e-4, maxiter=5000, maxcor=50, n_recenter=2``) and
+        for :func:`estimate_gn_block_diag_imm_fast`.
+
+    Returns
+    -------
+    prep : dict
+        ``reference`` (the reference optimization result), ``mass_chol``,
+        ``gn_info``, ``coarse_correction``, ``assessment`` (or None) and
+        ``chain_starts``: a list of dicts, each with a ``label`` and the
+        :func:`run_jax_nuts` keyword arguments for that chain
+        (``init_jitter`` or ``init_theta``, and ``rng_seed``).
+    """
+    if "results" in map_result:                       # run_multistart_optimize
+        theta_best = np.asarray(map_result["best"]["theta_map"], dtype=np.float64)
+        optima = [(f"optimum {e['optimum']} ({e['label']})", e["theta_map"])
+                  for e in map_result["distinct"]]
+    else:                                             # run_jax_optimize
+        theta_best = np.asarray(map_result["theta_map"], dtype=np.float64)
+        optima = [("MAP", theta_best)]
+    reference_kwargs = {"tol": 1e-12, "gtol": 1e-4, "maxiter": 5000, "maxcor": 50,
+                        "n_recenter": 2, **(reference_kwargs or {})}
+    t0 = time.time()
+    if verbose:
+        print("[prepare_sampling] 1/3 Jacobian-adjusted reference from the best optimum")
+    model.set_parameters(theta_best)
+    ref, _ = run_jax_optimize(observations, model, sps,
+                              spatial_priors=spatial_priors, jacobian=True,
+                              verbose=verbose, **reference_kwargs)
+    model.set_parameters(ref["theta_map"])
+    if verbose:
+        print("[prepare_sampling] 2/3 mass_chol and coarse correction at the reference")
+    mass_chol, _, gn_info = estimate_gn_block_diag_imm_fast(
+        observations, model, sps, u_map=ref["u_map"],
+        spatial_priors=spatial_priors, verbose=verbose, **(gn_kwargs or {}))
+    coarse = estimate_coarse_correction(
+        observations, model, sps, mass_chol=mass_chol,
+        spatial_priors=spatial_priors, u_ref=ref["u_map"], patch=patch,
+        verbose=verbose)
+    assessment = None
+    if assess:
+        if verbose:
+            print("[prepare_sampling] 3/3 preconditioned geometry")
+        assessment = assess_inverse_mass_matrix(
+            observations, model, sps, u_map=ref["u_map"],
+            spatial_priors=spatial_priors, mass_chol=mass_chol,
+            coarse_correction=coarse, verbose=verbose)
+    model.set_parameters(ref["theta_map"])
+
+    chain_starts = [{"label": f"reference + jitter {k + 1}", "init_jitter": 1.0,
+                     "rng_seed": k + 1} for k in range(int(n_reference_chains))]
+    for k, (label, theta) in enumerate(optima):
+        chain_starts.append({"label": label,
+                             "init_theta": np.asarray(theta, dtype=np.float64),
+                             "rng_seed": 101 + k})
+    if verbose:
+        print(f"[prepare_sampling] done in {(time.time() - t0) / 60:.1f} min. "
+              f"Reference physical lnP {ref['physical_log_posterior']:.1f}; "
+              f"{len(chain_starts)} chain starts:")
+        for c in chain_starts:
+            print(f"    {c['label']}")
+    return {"reference": ref, "mass_chol": mass_chol, "gn_info": gn_info,
+            "coarse_correction": coarse, "assessment": assessment,
+            "chain_starts": chain_starts}
+
+
 def run_jax_nuts(observations, model, sps,
                  spatial_priors=None,
-                 num_warmup=500,
+                 num_warmup=1000,
                  num_samples=1000,
                  initial_step_size=0.01,
                  max_tree_depth=10,
@@ -2641,7 +2775,7 @@ def run_jax_nuts(observations, model, sps,
                  center_at_init=True,
                  init_theta=None,
                  init_jitter=0.0,
-                 slice_moves=None,
+                 slice_moves="auto",
                  slice_every=1,
                  slice_patterns_per_sweep=5,
                  slice_width=0.1,
@@ -2649,7 +2783,9 @@ def run_jax_nuts(observations, model, sps,
                  rng_seed=0,
                  verbose=True,
                  warmup_only=False,
+                 warmup_trace_every=1,
                  warmup_result=None,
+                 continue_from=None,
                  **kwargs):
     """Run BlackJAX NUTS sampling on the JAX scene model.
 
@@ -2674,7 +2810,13 @@ def run_jax_nuts(observations, model, sps,
         provided, it will be wrapped in a ``SpatialPriorSet``.
 
     num_warmup : int, optional
-        Number of warmup (adaptation) steps. Default: 500.
+        Number of warmup (adaptation) steps. Default: 1000. With the
+        recommended preconditioner (``mass_chol`` + ``coarse_correction``)
+        warmup adapts only the step size, but it is also the time the chain
+        needs to settle from its start: in the fit that set this default,
+        prior-dominated outskirt parameters took more than 750 iterations to
+        relax from the reference. Ignored with ``continue_from`` /
+        ``warmup_result``.
 
     num_samples : int, optional
         Number of production samples to draw. Default: 1000.
@@ -2764,8 +2906,8 @@ def run_jax_nuts(observations, model, sps,
         transit away from an over-smooth MAP. The reference (centering) is
         unchanged. Ignored when resuming. Default 0 (start at the reference).
 
-    slice_moves : True, dict or ndarray, optional
-        **Experimental.** Interleave collective slice moves with NUTS: after
+    slice_moves : "auto", True, None, dict or ndarray, optional
+        Interleave collective slice moves with NUTS: after
         every ``slice_every``-th iteration, ``slice_patterns_per_sweep``
         directions drawn at random (without replacement) from a fixed set get
         one 1-D slice update each (Neal 2003: randomized stepping-out with
@@ -2783,7 +2925,12 @@ def run_jax_nuts(observations, model, sps,
         ``slice_patterns_per_sweep * (4-12)`` forward evaluations (about half
         a gradient each) plus one gradient. Applied during step-size-only
         warmup and production (not inside BlackJAX window adaptation).
-        Default None (off).
+        Default ``"auto"``: on (the default patterns) when the model has free
+        spatial parameters; ``None``/``False`` turns them off. In matched
+        comparisons on a 69x69, 5-parameter fit they roughly doubled ESS per
+        hour of the slowest regional summaries for 7-18% extra time per
+        iteration. They do not move chains between well-separated posterior
+        regions.
 
     slice_every, slice_patterns_per_sweep, slice_width, slice_max_steps :
         Slice-move settings, see ``slice_moves``. Defaults 1, 5, 0.1 (in the
@@ -2796,12 +2943,34 @@ def run_jax_nuts(observations, model, sps,
         Print progress. Default: True.
 
     warmup_only : bool, optional
-        If True, run only window adaptation and return tuned sampler
-        parameters and final warmup state. Default: False.
+        If True, run only the warmup and return the tuned sampler parameters,
+        the final warmup state and the warmup trace; pass the result as
+        ``warmup_result=`` to sample. Look at the trace first: it shows
+        whether the chain has settled and which posterior region it is in
+        (e.g. ``compare_chains([w["trace"][-300:] for w in warmups], model)``).
+        The result holds no functions or device-only objects, so it can be
+        pickled. Default: False.
+
+    warmup_trace_every : int, optional
+        With ``warmup_only``, keep every n-th warmup position (physical units)
+        as ``result["trace"]``, with ``trace_log_posterior`` and
+        ``trace_iteration``. 0 or None keeps none. Default 1 (about
+        ``num_warmup * ndim * 4`` bytes of host memory).
 
     warmup_result : dict, optional
         Output from a previous warmup-only run. If provided, warmup is
         skipped and production starts from this tuned state.
+
+    continue_from : dict, optional
+        ``result["continue_from"]`` of a previous production run: extends
+        that chain (same position, step size, inverse mass matrix, reference
+        and transforms, fresh random numbers) with ``num_samples`` more draws
+        and no new warmup. Use it to run a chain in chunks and save after
+        each one (the dict holds only NumPy arrays and plain values, so it
+        can be pickled), or to extend a short chain once you know it is
+        worth it. Transform arguments may be left as None (the stored ones
+        are used); supplied ones must match. Not combinable with
+        ``warmup_result``.
 
     Returns
     -------
@@ -2818,6 +2987,9 @@ def run_jax_nuts(observations, model, sps,
         - ``"acceptance_rate"`` : ndarray of shape ``(num_samples,)``
         - ``"num_steps"`` : ndarray of shape ``(num_samples,)``
         - ``"divergences"`` : ndarray of shape ``(num_samples,)``
+        - ``"continue_from"`` : dict to pass back as ``continue_from=`` to
+          extend this chain; its ``"n_draws"`` counts the production draws
+          made so far over all continuations
 
     duration : float
         Wall time in seconds.
@@ -2825,6 +2997,14 @@ def run_jax_nuts(observations, model, sps,
     # Wrap list of priors in a SpatialPriorSet if needed
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
+
+    n_draws_before = 0
+    if continue_from is not None:
+        if warmup_result is not None:
+            raise ValueError("run_jax_nuts: pass either warmup_result or "
+                             "continue_from, not both")
+        warmup_result = continue_from
+        n_draws_before = int(continue_from.get("n_draws", 0))
 
     # Resolve the centering reference. When resuming from a warmup_result,
     # the original reference MUST be reused (the warmup state lives in those
@@ -2883,8 +3063,13 @@ def run_jax_nuts(observations, model, sps,
 
     ndim = model.ndim
     if verbose:
-        print(f"JAX NUTS: {ndim} free parameters, "
-              f"{num_warmup} warmup + {num_samples} samples")
+        if continue_from is not None:
+            print(f"JAX NUTS: {ndim} free parameters, continuing a chain "
+                  f"({n_draws_before} draws so far) for {num_samples} samples")
+        else:
+            print(f"JAX NUTS: {ndim} free parameters, "
+                  f"{num_warmup if warmup_result is None else 0} warmup + "
+                  f"{num_samples} samples")
 
     # Initialize: map the start (default: the reference) to sampling space
     start_theta = model.theta if init_theta is None else init_theta
@@ -2899,6 +3084,11 @@ def run_jax_nuts(observations, model, sps,
     slice_update = None
     slice_labels = []
     n_per_sweep = 0
+    if isinstance(slice_moves, str):
+        if slice_moves != "auto":
+            raise ValueError(f"slice_moves: unknown option {slice_moves!r}")
+        has_spatial = any(n in model.theta_index for n in model.layout.spatial_names)
+        slice_moves = True if has_spatial else None
     if slice_moves is not None and slice_moves is not False:
         if slice_moves is True:
             slice_moves = make_slice_patterns(model)
@@ -2947,7 +3137,7 @@ def run_jax_nuts(observations, model, sps,
         if verbose:
             print(f"  Slice moves: {slice_P.shape[0]} patterns, "
                   f"{n_per_sweep} per sweep, every {int(slice_every)} "
-                  f"iteration(s), width {float(slice_width):g} (experimental)")
+                  f"iteration(s), width {float(slice_width):g}")
 
     rng_key = jax.random.PRNGKey(rng_seed)
     if init_jitter and warmup_result is None:
@@ -2981,12 +3171,21 @@ def run_jax_nuts(observations, model, sps,
               "reparam.")
 
     if warmup_result is not None:
-        # Reuse tuned warmup state/parameters from a previous run
-        last_state = warmup_result["last_state"]
-        adapted_step_size = warmup_result["step_size"]
-        inverse_mass_matrix = warmup_result["inverse_mass_matrix"]
+        # Reuse tuned warmup state/parameters from a previous run (a
+        # warmup-only result, or a production run's "continue_from", which
+        # stores only the position: the NUTS state is rebuilt from it).
+        last_state = warmup_result.get("last_state")
+        if last_state is None:
+            last_state = blackjax.mcmc.nuts.init(
+                jnp.asarray(warmup_result["position"], dtype=_float_dtype()),
+                log_posterior_fn)
+        adapted_step_size = jnp.asarray(warmup_result["step_size"],
+                                        dtype=_float_dtype())
+        inverse_mass_matrix = jnp.asarray(warmup_result["inverse_mass_matrix"],
+                                          dtype=_float_dtype())
         warmup_info = warmup_result.get("warmup_info", None)
-        rng_key = warmup_result.get("rng_key", rng_key)
+        rng_key = jnp.asarray(warmup_result.get("rng_key", rng_key))
+        warmup_trace = None
 
     elif initial_inverse_mass_matrix is not None:
         # --- Step-size-only adaptation with user-supplied IMM ---
@@ -3019,6 +3218,8 @@ def run_jax_nuts(observations, model, sps,
         da_state = da_init(initial_step_size)
 
         accept_hist, div_hist, nstep_hist = [], [], []
+        trace_pos, trace_lnp, trace_it = [], [], []
+        trace_every = int(warmup_trace_every or 0) if warmup_only else 0
 
         rng_key, warmup_rng = jax.random.split(rng_key)
         warmup_keys = jax.random.split(warmup_rng, num_warmup)
@@ -3041,6 +3242,10 @@ def run_jax_nuts(observations, model, sps,
             nstep_hist.append(n_leap)
             # update() takes the acceptance rate directly (computes the error internally)
             da_state = da_update(da_state, info.acceptance_rate)
+            if trace_every and (i % trace_every == 0 or i == num_warmup - 1):
+                trace_pos.append(np.asarray(state.position))
+                trace_lnp.append(float(state.logdensity))
+                trace_it.append(i)
 
             if verbose and (i + 1) % report_every == 0:
                 print(f"    warmup {i+1:4d}/{num_warmup}: "
@@ -3052,12 +3257,13 @@ def run_jax_nuts(observations, model, sps,
         inverse_mass_matrix = imm_j
         last_state = state
 
-        from types import SimpleNamespace
         warmup_info = SimpleNamespace(
             is_divergent=np.asarray(div_hist),
             acceptance_rate=np.asarray(accept_hist),
             num_integration_steps=np.asarray(nstep_hist),
         )
+        warmup_trace = ((np.stack(trace_pos), np.asarray(trace_lnp),
+                         np.asarray(trace_it)) if trace_pos else None)
 
     else:
         # --- Warmup with window adaptation (BlackJAX default) ---
@@ -3089,6 +3295,14 @@ def run_jax_nuts(observations, model, sps,
 
         adapted_step_size = tuned_params["step_size"]
         inverse_mass_matrix = tuned_params["inverse_mass_matrix"]
+        warmup_trace = None
+        trace_every = int(warmup_trace_every or 0) if warmup_only else 0
+        if trace_every and hasattr(warmup_info, "state"):
+            pos = np.asarray(warmup_info.state.position)
+            lnp = np.asarray(warmup_info.state.logdensity)
+            sel = np.unique(np.r_[np.arange(0, pos.shape[0], trace_every),
+                                  pos.shape[0] - 1])
+            warmup_trace = (pos[sel], lnp[sel], sel)
 
     if verbose:
         print(f"  Adapted step size: {float(adapted_step_size):.3e}")
@@ -3115,23 +3329,40 @@ def run_jax_nuts(observations, model, sps,
         warmup_duration = time.time() - t_start
         if verbose:
             print(f"  Warmup wall time: {warmup_duration:.1f}s")
+        if hasattr(warmup_info, "info"):          # BlackJAX AdaptationInfo
+            inner = warmup_info.info
+            warmup_info = SimpleNamespace(
+                is_divergent=np.asarray(inner.is_divergent),
+                acceptance_rate=np.asarray(inner.acceptance_rate),
+                num_integration_steps=np.asarray(inner.num_integration_steps))
         result = {
-            "step_size": adapted_step_size,
-            "inverse_mass_matrix": inverse_mass_matrix,
-            "last_state": last_state,
+            "step_size": float(adapted_step_size),
+            "inverse_mass_matrix": np.asarray(inverse_mass_matrix),
+            # Only the position is kept (the NUTS state is rebuilt from it on
+            # resume), so the result holds NumPy arrays and can be pickled.
+            "last_state": None,
+            "position": np.asarray(last_state.position),
             "warmup_info": warmup_info,
-            "rng_key": rng_key,
-            "constrain_fn": constrain_fn,
-            "u_ref": u_ref,
+            "rng_key": np.asarray(rng_key),
+            "u_ref": None if u_ref is None else np.asarray(u_ref),
             "lnp_offset": lnp_offset,
             # The warmup state lives in these sampling coordinates; resuming
             # re-uses (or validates against) exactly this transform.
             "whiten_gmrf": dict(whiten_gmrf or {}),
             "mass_chol": (None if mass_chol is None
                           else np.asarray(mass_chol)),
-            "shared_coupling": shared_coupling,
-            "coarse_correction": coarse_correction,
+            "shared_coupling": _to_numpy_tree(shared_coupling),
+            "coarse_correction": _to_numpy_tree(coarse_correction),
         }
+        if warmup_trace is not None:
+            pos, lnp, its = warmup_trace
+            result["trace"] = _constrain_samples_on_cpu(pos, constrain_fn)
+            # relative to the centering reference, like result["log_posterior"]
+            result["trace_log_posterior"] = lnp
+            result["trace_iteration"] = its
+        if verbose and warmup_trace is not None:
+            print(f"  Warmup trace: {len(warmup_trace[2])} positions kept "
+                  "(result['trace'], physical units)")
         return result, warmup_duration
 
     # --- Production sampling ---
@@ -3259,6 +3490,22 @@ def run_jax_nuts(observations, model, sps,
         "tree_depth_saturation": frac_maxed,
         "u_ref": u_ref,
         "lnp_offset": lnp_offset,
+        # Everything needed to extend this chain (run_jax_nuts(...,
+        # continue_from=...)); plain NumPy / Python values, so picklable.
+        "continue_from": {
+            "position": np.asarray(final_state.position),
+            "last_state": None,
+            "step_size": float(adapted_step_size),
+            "inverse_mass_matrix": np.asarray(inverse_mass_matrix),
+            "rng_key": np.asarray(rng_key),
+            "u_ref": None if u_ref is None else np.asarray(u_ref),
+            "lnp_offset": lnp_offset,
+            "whiten_gmrf": dict(whiten_gmrf or {}),
+            "mass_chol": None if mass_chol is None else np.asarray(mass_chol),
+            "shared_coupling": _to_numpy_tree(shared_coupling),
+            "coarse_correction": _to_numpy_tree(coarse_correction),
+            "n_draws": n_draws_before + int(num_samples),
+        },
     }
     if slice_update is not None:
         # Per iteration: the slice displacement a and pattern index of each
