@@ -65,9 +65,9 @@ same in every call of a fit.
    Staged MAP from several starts (``stage1_free`` alone, then everything),
    sorted and grouped into distinct optima. A single optimization from the
    pipeline's initialization can stop in a narrow local optimum. Defaults
-   ``tol=1e-6``, ``maxiter=5000``, ``n_recenter=0`` (overridable through
-   ``optimize_kwargs``; a much looser ``tol`` stops the runs next to their
-   starts). Optima are grouped by their regional means
+   ``tol=1e-4``, ``maxiter=5000``, ``n_recenter=1`` (overridable through
+   ``optimize_kwargs``; without the re-centering round, or with a looser
+   ``tol``, runs stop short of their optima). Optima are grouped by their regional means
    (``group_by="regions"``: all within ``region_tol`` prior scales) or by lnP
    and RMS pixel distance (``group_by="pixels"``: ``lnp_tol``,
    ``theta_tol``). With ``merge_connected``, optima whose straight

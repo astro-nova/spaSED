@@ -529,14 +529,16 @@ def run_multistart_optimize(observations, model, sps, starts=None,
     sorted and grouped, and the number of distinct optima is printed with
     their regional means.
 
-    Defaults: ``tol=1e-6``, ``maxiter=5000``, no re-centering per
-    optimization (re-centering only polishes the last few lnP, which chain
-    starts don't need; :func:`prepare_sampling` refines the reference with
-    its own settings). Don't loosen ``tol`` much: L-BFGS-B stops when one
-    iteration improves the objective by less than ``tol`` times its size, and
-    with ``tol=1e-3`` the optimizations stopped after 30-100 iterations, still
-    next to their starting points, so every start looked like a distinct
-    optimum.
+    Defaults: ``tol=1e-4``, ``maxiter=5000`` and one re-centering round.
+    L-BFGS-B stops when one iteration improves the objective by less than
+    ``tol`` times the lnP gained so far; the re-centering round resets that
+    reference and lets a run that stopped on a slow slope continue. In the
+    fit that set these defaults, ``tol=1e-4`` with one round reached the best
+    optimum to within 2 lnP of ``tol=1e-6`` in about half the time, while
+    ``tol=1e-4`` without re-centering stopped ~350 lnP short and ``tol=1e-3``
+    stopped after 30-100 iterations next to the starting points (so every
+    start looked like a distinct optimum).
+    :func:`prepare_sampling` refines the reference with its own settings.
 
     Parameters
     ----------
@@ -614,9 +616,9 @@ def run_multistart_optimize(observations, model, sps, starts=None,
     """
     optimize_kwargs.pop("freeze", None)
     optimize_kwargs.setdefault("verbose", False)
-    optimize_kwargs.setdefault("tol", 1e-6)
+    optimize_kwargs.setdefault("tol", 1e-4)
     optimize_kwargs.setdefault("maxiter", 5000)
-    optimize_kwargs.setdefault("n_recenter", 0)
+    optimize_kwargs.setdefault("n_recenter", 1)
     if group_by not in ("regions", "pixels"):
         raise ValueError(f"group_by must be 'regions' or 'pixels', got {group_by!r}")
     layout = model.layout

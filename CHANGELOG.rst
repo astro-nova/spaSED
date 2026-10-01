@@ -30,8 +30,9 @@ From the NUTS geometry investigation (``nuts_geometry_investigation.md``).
   size, leapfrog steps, recent acceptance, divergences) instead of periodic
   prints when tqdm is installed.
 - ``run_multistart_optimize``: **default changes** ``n_starts=10`` (was 5
-  via ``make_map_starts``), ``tol=1e-6``, ``maxiter=5000`` and
-  ``n_recenter=0`` (re-centering only polishes the last few lnP). Optima are grouped by regional means (``group_by="regions"``,
+  via ``make_map_starts``), ``tol=1e-4``, ``maxiter=5000`` and
+  ``n_recenter=1`` (the re-centering round resets the relative stopping
+  rule; without it runs stopped short of their optima). Optima are grouped by regional means (``group_by="regions"``,
   ``region_tol=0.2`` prior scales; ``"pixels"`` gives the old lnP + RMS
   criterion; shared parameters are compared directly), then merged when the
   straight path between them has no lnP dip above ``barrier_tol=50``

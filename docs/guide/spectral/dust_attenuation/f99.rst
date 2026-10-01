@@ -1,0 +1,50 @@
+Fitzpatrick (1999)
+==================
+
+The Milky Way extinction curve as a function of :math:`R_V`, in Fitzpatrick's
+spline-based form.
+
+Create
+------
+
+.. code-block:: python
+
+   DustAttenuation("f99")
+
+Parameters
+----------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 25 10 20 15 15
+
+   * - Parameter
+     - Meaning
+     - Default
+     - Suggested prior
+     - Suggested start
+     - Usually
+   * - ``dust2``
+     - :math:`\tau_V` of the diffuse screen
+     - 0
+     - ``T(0, 4)``
+     - 0.3
+     - spatial
+   * - ``dust_R_V``
+     - :math:`R_V`
+     - 3.1
+     - illustrative ``T(2, 6)``
+     - 3.1
+     - fixed
+
+Physics
+-------
+
+Fitzpatrick (1999) built the curve from the Fitzpatrick & Massa (1990) UV
+parameterisation joined to a cubic spline through optical and infrared anchor
+points, all depending on :math:`R_V`. Like :doc:`ccm89`, it is an extinction
+curve. It is valid from about 1000 Å to 3.3 µm and clamped outside;
+renormalised so that :math:`\tau(5500\,\text{Å})` equals ``dust2``. The
+coefficients were cross-checked against the ``dust_extinction`` package.
+
+Reference: Fitzpatrick (1999, PASP 111, 63).

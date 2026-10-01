@@ -34,8 +34,8 @@ Spatial priors
 A spatial prior is a log-density over whole parameter *maps*: unlike the
 per-parameter priors, it links pixels. The fitting functions take a list of
 them (wrapped in a :py:class:`SpatialPriorSet`) and add their sum to the
-log-posterior. The tutorial page :doc:`/tutorial/spatial_priors` explains how
-to choose them, and the review page :doc:`/review/likelihood_priors` gives the
+log-posterior. The guide section :doc:`/guide/spatial_priors/index` explains how
+to choose them, and the technical page :doc:`/technical/spatial_priors/index` gives the
 mathematics.
 
 .. py:class:: SpatialPrior

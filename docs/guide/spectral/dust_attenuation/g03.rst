@@ -1,0 +1,44 @@
+Gordon et al. (2003): SMC and LMC
+=================================
+
+The average extinction curves of the Small Magellanic Cloud bar and the Large
+Magellanic Cloud, with fixed shapes.
+
+Create
+------
+
+.. code-block:: python
+
+   DustAttenuation("g03_smc")
+   DustAttenuation("g03_lmc")
+
+Parameters
+----------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 25 10 20 15 15
+
+   * - Parameter
+     - Meaning
+     - Default
+     - Suggested prior
+     - Suggested start
+     - Usually
+   * - ``dust2``
+     - :math:`\tau_V` of the diffuse screen
+     - 0
+     - ``T(0, 4)``
+     - 0.3
+     - spatial
+
+Physics
+-------
+
+The SMC bar curve is steep in the UV and has no 2175 Å bump; it is often used
+for low-metallicity and high-redshift galaxies. The LMC average curve has a
+weaker bump than the Milky Way's. Both are extinction curves, built in the
+same Fitzpatrick & Massa form as :doc:`f99`, and renormalised so that
+:math:`\tau(5500\,\text{Å})` equals ``dust2``.
+
+Reference: Gordon et al. (2003, ApJ 594, 279).

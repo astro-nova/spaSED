@@ -1,0 +1,57 @@
+Kriek & Conroy (2013)
+=====================
+
+The Calzetti curve tilted by a power law, with a 2175 Å bump whose strength
+follows the tilt. The Prospector-α curve (FSPS ``dust_type=4``).
+
+Create
+------
+
+.. code-block:: python
+
+   DustAttenuation("kc13")
+
+Parameters
+----------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 25 10 20 15 15
+
+   * - Parameter
+     - Meaning
+     - Default
+     - Suggested prior
+     - Suggested start
+     - Usually
+   * - ``dust2``
+     - :math:`\tau_V` of the diffuse screen
+     - 0
+     - ``T(0, 4)``
+     - 0.3
+     - spatial
+   * - ``dust_index``
+     - power-law tilt :math:`\delta`
+     - 0
+     - ``T(-1, 0.4)`` (emulator training range)
+     - −0.3
+     - shared, or fixed at 0
+
+Physics
+-------
+
+.. math::
+
+   k(\lambda) = \left[k_{\rm Cal}(\lambda) + \frac{E_b\,D(\lambda)}{4.05}\right]
+       \left(\frac{\lambda}{5500\,\text{Å}}\right)^{\delta},
+   \qquad E_b = 0.85 - 1.9\,\delta ,
+
+with :math:`k_{\rm Cal}` the Calzetti et al. (2000) curve and :math:`D` a
+Drude profile at 2175 Å of width 350 Å. A more negative :math:`\delta`
+steepens the UV attenuation and strengthens the bump; Kriek & Conroy (2013)
+found this correlation in stacked SEDs of galaxies at :math:`0.5 < z < 2`.
+At :math:`\delta = 0` it is the Calzetti curve plus a bump. Values far outside
+the suggested range give curves the relation was not calibrated for.
+
+References: Kriek & Conroy (2013, ApJ 775, L16); Noll et al. (2009, A&A 507,
+1793) for the functional form.

@@ -4,10 +4,10 @@ The spectral model
 .. py:module:: spased.spectral
 
 Everything on this page is importable from ``spased.spectral``. The
-components are described in :doc:`/tutorial/spectral_models`, their physics
-in :doc:`/review/stellar_emulator` and :doc:`/review/emission`, and the
-framework in :doc:`/review/spectral_model`.
-The :doc:`/review/spectral_components` pages describe constructor options,
+components are described in :doc:`/guide/spectral/index`, their physics
+in :doc:`/technical/model/stellar_emulator` and :doc:`/technical/model/emission`, and the
+framework in :doc:`/technical/model/spectral_model`.
+The :doc:`/guide/spectral/index` pages describe constructor options,
 parameter ranges and fitting choices for each component.
 
 The model

@@ -3,7 +3,7 @@ Analysis and plotting
 
 Tools for looking at a fit: SED plots, summaries of the star formation
 history, FSPS component spectra, and an emulator-versus-FSPS report. Their use
-is described in :doc:`/tutorial/results` and :doc:`/tutorial/seds`.
+is described in :doc:`/guide/results/index` and :doc:`/guide/results/seds`.
 
 ``spased.plotting.sed``
 -------------------------
