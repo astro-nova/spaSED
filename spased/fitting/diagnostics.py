@@ -531,7 +531,11 @@ def compare_chains(chains, model, observations=None, sps=None,
         ``chain_sds``, ``max_separation`` (name -> largest pairwise separation
         in pooled sds), ``rhat`` (name -> split R-hat), ``groups`` (lists of
         chain indices), ``multimodal`` (bool) and ``flagged`` (summaries with
-        R-hat above threshold or separation above ``separation``).
+        R-hat above threshold or separation above ``separation``), ``drift``
+        (name -> per-chain first-vs-last-third shift in pooled within-third
+        sds) and ``drifting`` (chains with a drift above ``separation`` on
+        any summary: they moved during the run, e.g. crossed between regions,
+        and their group assignment is unreliable).
     """
     samples = [np.asarray(c["samples"] if isinstance(c, dict) else c,
                           dtype=np.float64) for c in chains]
@@ -620,6 +624,18 @@ def compare_chains(chains, model, observations=None, sps=None,
     flagged = [k for k in summaries
                if max_sep[k] > separation or rhat[k] > rhat_threshold]
 
+    # Within-chain drift: first vs last third of each chain, in pooled
+    # within-third sds. A chain that moves between regions mid-run inflates
+    # its own sd, so the between-chain separation above can miss it.
+    drift = {}
+    for k, v in summaries.items():
+        first, last = v[:, :v.shape[1] // 3], v[:, -(v.shape[1] // 3):]
+        pooled = np.sqrt(0.5 * (first.var(axis=1, ddof=1) + last.var(axis=1, ddof=1)))
+        d = np.abs(last.mean(axis=1) - first.mean(axis=1))
+        drift[k] = np.where(pooled > 0, d / np.where(pooled > 0, pooled, 1.0),
+                            np.where(d > 0, np.inf, 0.0))
+    drifting = [i for i in range(n_ch) if any(drift[k][i] > separation for k in summaries)]
+
     if verbose:
         order = sorted(summaries, key=lambda k: -max_sep[k])[:n_show]
         width = max(len(k) for k in order)
@@ -630,6 +646,14 @@ def compare_chains(chains, model, observations=None, sps=None,
         for k in order:
             print(f"  {k:<{width}s}  " + "  ".join(f"{v:10.4g}" for v in means[k])
                   + f"   {max_sep[k]:7.1f}  {rhat[k]:5.2f}")
+        for i in drifting:
+            k = max(summaries, key=lambda k: drift[k][i])
+            v = summaries[k][i]
+            n3 = len(v) // 3
+            print(f"  -> chain {i} moved during the run ({k}: {v[:n3].mean():.4g} in the "
+                  f"first third, {v[-n3:].mean():.4g} in the last, {drift[k][i]:.0f} sd): "
+                  "not stationary, so the grouping below is unreliable for it. "
+                  "Look at its trace; it may have crossed between regions.")
         if multimodal:
             print(f"  -> {len(groups)} groups of chains {groups}: the chains sit in "
                   "different places (separate posterior regions, or chains "
@@ -642,9 +666,10 @@ def compare_chains(chains, model, observations=None, sps=None,
             print(f"  -> one group, but {len(flagged)} summaries exceed "
                   f"R-hat {rhat_threshold} or {separation} sd: not converged; "
                   "run longer.")
-        else:
+        elif not drifting:
             print("  -> no evidence of separate regions among these chains.")
 
     return {"summaries": summaries, "chain_means": means, "chain_sds": sds,
             "max_separation": max_sep, "rhat": rhat, "groups": groups,
-            "multimodal": multimodal, "flagged": flagged}
+            "multimodal": multimodal, "flagged": flagged, "drift": drift,
+            "drifting": drifting}
