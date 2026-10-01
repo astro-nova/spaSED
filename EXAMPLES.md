@@ -189,7 +189,7 @@ print(f"condition number >= {prep['assessment']['cond']:.0f}")          # ~100 i
 - **A coarse-grid correction** (`coarse_correction`): the per-pixel blocks miss curvature that adds up over many pixels, such as smooth patterns held by the GMRF in the faint outskirts and patterns coupled by the PSF. Without it NUTS trajectories can fail to turn around before the tree-depth limit; with it, the test fit's condition number dropped from about 4,800 to about 120.
 - **A check** (`assess_inverse_mass_matrix`): the condition number of the preconditioned curvature, from Lanczos iterations. Values around 100 are good; thousands mean the trajectories will be long.
 
-`prep["chain_starts"]` lists the chains to run: two from the reference with a random offset, and one from each distinct optimum.
+`prep["chain_starts"]` lists the chains to run: one from each distinct optimum. The optima are what finds the posterior regions; `n_reference_chains=1` adds a chain from the reference with a random offset, which is worth it when there is only one distinct optimum.
 
 ### Warmup
 
@@ -233,7 +233,7 @@ plt.legend()
 ### Sampling
 
 ```python
-keep = [labels[i] for group in cmp["groups"] for i in group[:2]]   # up to two chains per region
+keep = [labels[group[0]] for group in cmp["groups"]]               # one chain per region
 draws = {label: [] for label in keep}
 state = {label: {"warmup_result": warmups[label]} for label in keep}
 for chunk in range(6):                                  # 6 x 500 draws per chain
@@ -252,9 +252,9 @@ final = compare_chains(chains, model, obs_list, sm, spatial_priors=spatial_prior
 region_samples = [np.concatenate([chains[i] for i in group]) for group in final["groups"]]
 ```
 
-Production starts from each warmup and runs in chunks: `continue_from` extends a chain with no new warmup, so the chunks join into one chain, and each chunk is saved as soon as it finishes. Only one or two chains per region need to run long; the others have already done their job by showing which regions exist. Tree-depth saturation should stay near 0 and divergences near 0.
+Production starts from each warmup and runs in chunks: `continue_from` extends a chain with no new warmup, so the chunks join into one chain, and each chunk is saved as soon as it finishes. One long chain per region is enough; the other chains in a region have already done their job by showing where their optima lead. A second long chain in a region adds a check that the first is not stuck, at the cost of its warmup. Tree-depth saturation should stay near 0 and divergences near 0.
 
-`final` repeats the checks on the production draws, now with R-hat. Within a region, R-hat should be close to 1 (below about 1.01–1.05) before the maps are used. `region_samples` holds the pooled draws of each region. The slowest quantities are usually the regional means of age, metallicity and mass, at a few effective samples per 100 draws, so about 3,000 draws per region give an effective sample size of about 100.
+`final` repeats the checks on the production draws. For each region it reports the worst split R-hat (with one chain per region, this compares the chain's first and second halves) and the lowest effective sample size (ESS) over the regional summaries. R-hat should be close to 1 (below about 1.01–1.05), no chain should drift, and the ESS should be enough for what you report (about 100 for medians and 68% intervals). `region_samples` holds the pooled draws of each region. The slowest quantities are usually the regional means of age, metallicity and mass, at a few effective samples per 100 draws, so about 3,000 draws per region give an effective sample size of about 100.
 
 On one GPU the chains run one after another, since a single chain already keeps the GPU busy. In the 69×69 test fit (23,805 parameters) one iteration took about 2.7 s, so a 10-hour budget is about 13,000 iterations in total, warmups included.
 
@@ -636,6 +636,6 @@ A few settings make most of the difference:
 - Small image cutouts. The PSF convolutions grow with the image size, and the largest images often dominate `profile_forward_model`.
 - For `SSPStars`: the `ssp` basis sums over every FSPS age (about 15 times more terms than a 7-bin `bins` basis), and a parametric SFH is integrated on a time grid of `n_t` points per pixel (3000 by default; fewer is cheaper). `BinnedSFH` needs no per-pixel time integration.
 - The fast mass-matrix estimator. `estimate_gn_block_diag_imm_fast` (called by `prepare_sampling`) needs one backward pass per filter; its one-time spatial-response step can be made to use less memory with a smaller `w_chunk` (`prepare_sampling(..., gn_kwargs={"w_chunk": 128})`).
-- The number of long chains. Each NUTS iteration costs about as many gradients as the trajectory has steps (around 130 with the coarse correction), and chains run one after another on a GPU. Warm up every start, then run long chains only in the regions found (one or two each).
+- The number of long chains. Each NUTS iteration costs about as many gradients as the trajectory has steps (around 130 with the coarse correction), and chains run one after another on a GPU. Warm up every start, then run one long chain in each region found.
 
 Measured costs of the emulator set-ups are in [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md#speed); `profile_forward_model` measures your own.

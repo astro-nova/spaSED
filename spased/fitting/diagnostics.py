@@ -421,6 +421,16 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
 # Multi-chain comparison (multimodality detection)
 # ---------------------------------------------------------------------------
 
+def _ess(draws):
+    """Bulk effective sample size of a scalar summary, ``(n_chains, n_draws)``."""
+    import blackjax
+    x = np.asarray(draws, dtype=np.float64)
+    if x.shape[1] < 4:
+        return np.nan
+    return float(np.ravel(np.asarray(
+        blackjax.diagnostics.effective_sample_size(jnp.asarray(x))))[0])
+
+
 def split_rhat(draws):
     """Rank-normalized split R-hat of a scalar summary (Vehtari et al. 2021).
 
@@ -502,14 +512,20 @@ def compare_chains(chains, model, observations=None, sps=None,
     than ``separation`` pooled within-chain standard deviations. Chains no
     summary separates form a group; more than one group means the chains are
     in different regions, and the pooled samples are not a posterior sample
-    (their relative weights are unknown). Rank-normalized split R-hat is
-    reported per summary as well.
+    (their relative weights are unknown). Rank-normalized split R-hat and
+    the effective sample size are reported per summary, both within each
+    group: pooled over separate regions they would only measure the gap
+    between them.
+
+    A single chain is accepted too (e.g. the one long chain of a region):
+    then only its drift, its split R-hat (first vs second half) and its ESS
+    are reported.
 
     Parameters
     ----------
     chains : list of dict or ndarray
-        :func:`run_jax_nuts` results (their ``"samples"``) or physical
-        sample arrays ``(n_draws, ndim)``; at least two.
+        :func:`run_jax_nuts` results (their ``"samples"``), warmup results
+        (their ``"trace"``) or physical sample arrays ``(n_draws, ndim)``.
     model : JaxSceneModel
     observations, sps, spatial_priors : optional
         Enable the log-posterior / log-Jacobian summaries.
@@ -521,7 +537,8 @@ def compare_chains(chains, model, observations=None, sps=None,
     rhat_threshold : float, optional
         Default 1.05.
     n_show : int, optional
-        Summaries printed (most separated first). Default 12.
+        Summaries printed (most separated first, then worst R-hat).
+        Default 12.
 
     Returns
     -------
@@ -529,19 +546,26 @@ def compare_chains(chains, model, observations=None, sps=None,
         ``summaries`` (name -> ``(n_chains, n_draws)`` array, or
         ``(n_chains, n_eval)`` for the log-posterior terms), ``chain_means``,
         ``chain_sds``, ``max_separation`` (name -> largest pairwise separation
-        in pooled sds), ``rhat`` (name -> split R-hat), ``groups`` (lists of
-        chain indices), ``multimodal`` (bool) and ``flagged`` (summaries with
-        R-hat above threshold or separation above ``separation``), ``drift``
+        in pooled sds), ``rhat`` (name -> split R-hat over all chains),
+        ``groups`` (lists of chain indices), ``group_rhat`` and ``group_ess``
+        (name -> one split R-hat / ESS per group), ``ess`` (name -> per-chain
+        ESS), ``multimodal`` (bool), ``flagged`` (summaries with a within-group
+        R-hat above threshold or a separation above ``separation``), ``drift``
         (name -> per-chain spread of the means of up to 6 consecutive windows,
         in median within-window sds) and ``drifting`` (chains with a drift
         above ``separation`` on
         any summary: they moved during the run, e.g. crossed between regions,
         and their group assignment is unreliable).
     """
-    samples = [np.asarray(c["samples"] if isinstance(c, dict) else c,
-                          dtype=np.float64) for c in chains]
-    if len(samples) < 2:
-        raise ValueError("compare_chains needs at least two chains")
+    if isinstance(chains, (dict, np.ndarray)):
+        chains = [chains]
+    samples = []
+    for c in chains:
+        if isinstance(c, dict):
+            c = c["samples"] if "samples" in c else c["trace"]
+        samples.append(np.asarray(c, dtype=np.float64))
+    if len(samples) < 1:
+        raise ValueError("compare_chains needs at least one chain")
     n_draws = min(s.shape[0] for s in samples)
     samples = [s[-n_draws:] for s in samples]
     layout = model.layout
@@ -622,8 +646,13 @@ def compare_chains(chains, model, observations=None, sps=None,
             stack.extend(b for b in range(n_ch) if compatible[a, b] and b not in seen)
         groups.append(sorted(comp))
     multimodal = len(groups) > 1
+    group_rhat = {k: [split_rhat(v[g]) for g in groups] for k, v in summaries.items()}
+    group_ess = {k: [_ess(v[g]) for g in groups] for k, v in summaries.items()}
+    ess = {k: np.array([_ess(v[i:i + 1]) for i in range(n_ch)]) for k, v in summaries.items()}
+    worst_rhat = {k: float(np.nanmax(r)) if np.any(np.isfinite(r)) else np.nan
+                  for k, r in group_rhat.items()}
     flagged = [k for k in summaries
-               if max_sep[k] > separation or rhat[k] > rhat_threshold]
+               if max_sep[k] > separation or worst_rhat[k] > rhat_threshold]
 
     # Within-chain drift: spread of the means of consecutive windows, in units
     # of the median within-window sd. A chain that moves between regions
@@ -643,15 +672,20 @@ def compare_chains(chains, model, observations=None, sps=None,
     drifting = [i for i in range(n_ch) if any(drift[k][i] > separation for k in summaries)]
 
     if verbose:
-        order = sorted(summaries, key=lambda k: -max_sep[k])[:n_show]
+        order = sorted(summaries, key=lambda k: (-max_sep[k], -np.nan_to_num(worst_rhat[k])))[:n_show]
         width = max(len(k) for k in order)
-        print(f"compare_chains: {n_ch} chains, {n_draws} draws each, "
-              f"{len(summaries)} summaries")
+        print(f"compare_chains: {n_ch} chain{'s' if n_ch > 1 else ''}, {n_draws} draws each, "
+              f"{len(summaries)} summaries (R-hat and ESS within groups)")
         print(f"  {'summary':<{width}s}  " + "  ".join(f"chain {i:<4d}" for i in range(n_ch))
-              + "   max sep  R-hat")
+              + "   max sep  R-hat     ESS")
         for k in order:
             print(f"  {k:<{width}s}  " + "  ".join(f"{v:10.4g}" for v in means[k])
-                  + f"   {max_sep[k]:7.1f}  {rhat[k]:5.2f}")
+                  + f"   {max_sep[k]:7.1f}  {worst_rhat[k]:5.2f}  {np.nanmin(group_ess[k]):6.0f}")
+        for gi, g in enumerate(groups):
+            kr = max(summaries, key=lambda k: np.nan_to_num(group_rhat[k][gi]))
+            ke = min(summaries, key=lambda k: np.nan_to_num(group_ess[k][gi], nan=np.inf))
+            print(f"  group {g}: worst R-hat {group_rhat[kr][gi]:.3f} ({kr}), "
+                  f"lowest ESS {group_ess[ke][gi]:.0f} ({ke})")
         for i in drifting:
             k = max(summaries, key=lambda k: drift[k][i])
             wm = ", ".join(f"{x:.4g}" for x in drift_windows[k][i])
@@ -668,13 +702,18 @@ def compare_chains(chains, model, observations=None, sps=None,
                   "weights are unknown: report them separately or weight them "
                   "with a dedicated method.")
         elif flagged:
-            print(f"  -> one group, but {len(flagged)} summaries exceed "
-                  f"R-hat {rhat_threshold} or {separation} sd: not converged; "
-                  "run longer.")
+            print(f"  -> {'one group' if n_ch > 1 else 'one chain'}, but "
+                  f"{len(flagged)} summaries exceed R-hat {rhat_threshold}"
+                  + (f" or {separation} sd" if n_ch > 1 else "")
+                  + ": not converged; run longer.")
         elif not drifting:
-            print("  -> no evidence of separate regions among these chains.")
+            print("  -> no evidence of separate regions among these chains."
+                  if n_ch > 1 else
+                  "  -> no drift, split R-hat below threshold; check that the "
+                  "lowest ESS is enough for what you report.")
 
     return {"summaries": summaries, "chain_means": means, "chain_sds": sds,
             "max_separation": max_sep, "rhat": rhat, "groups": groups,
             "multimodal": multimodal, "flagged": flagged, "drift": drift,
-            "drifting": drifting}
+            "drifting": drifting, "group_rhat": group_rhat,
+            "group_ess": group_ess, "ess": ess}

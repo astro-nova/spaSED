@@ -115,9 +115,9 @@ For a 10x10 grid, typical ndim ~900. JAX+NUTS is recommended for grids >= 10x10.
 Four separate calls, so each output can be inspected before the next (EXAMPLES.md section 2, docs/tutorial/fitting.rst):
 
 1. `run_multistart_optimize` — staged (logmass first) L-BFGS from the current theta + dispersed starts; lists distinct optima, termination messages, projected gradients (`success=False` is common in float32 at a usable optimum).
-2. `prepare_sampling(obs, model, sps, map_result)` — Jacobian-adjusted reference from the best optimum (left in `model.theta`), `mass_chol` + `coarse_correction` there, `assess_inverse_mass_matrix` (cond ~100 good), and `chain_starts` (reference + jitter ×2, one per distinct optimum).
+2. `prepare_sampling(obs, model, sps, map_result)` — Jacobian-adjusted reference from the best optimum (left in `model.theta`), `mass_chol` + `coarse_correction` there, `assess_inverse_mass_matrix` (cond ~100 good), and `chain_starts` (one per distinct optimum; `n_reference_chains=1` adds a reference + jitter chain, useful with a single optimum).
 3. `run_jax_nuts(..., warmup_only=True)` per chain start (`num_warmup=1000` default: outskirt params need >750 iterations to settle from the reference) → picklable result with `trace`; `compare_chains` on the traces (drift + groups = posterior regions).
-4. `run_jax_nuts(..., warmup_result=w)` for 1–2 chains per region, extended in chunks with `continue_from=result["continue_from"]` (exact continuation, picklable). Regions are reported separately; their weights can't be computed cheaply (fitted-map/BAR and Laplace both fail by thousands of nats in ~24k dims).
+4. `run_jax_nuts(..., warmup_result=w)` for one chain per region (a second only as a stuck-chain check), extended in chunks with `continue_from=result["continue_from"]` (exact continuation, picklable). Regions are reported separately; their weights can't be computed cheaply (fitted-map/BAR and Laplace both fail by thousands of nats in ~24k dims).
 
 `slice_moves="auto"` (default): collective slice moves on whenever the model has free spatial params (~2× ESS/h on the slowest regional summaries, +7–18% per iteration; they don't cross regions). Budget: one chain saturates the GPU (no batching gain); 69×69 ≈ 2.7 s/iteration with T (~130 leapfrog steps). Background and numbers: `nuts_geometry_investigation.md`.
 

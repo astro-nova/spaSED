@@ -73,7 +73,7 @@ same in every call of a fit.
       often False at a usable optimum (the line search stops first); compare
       log-posteriors across starts instead.
 
-.. py:function:: prepare_sampling(observations, model, sps, map_result, spatial_priors=None, patch=5, n_reference_chains=2, assess=True, reference_kwargs=None, gn_kwargs=None, verbose=True)
+.. py:function:: prepare_sampling(observations, model, sps, map_result, spatial_priors=None, patch=5, n_reference_chains=0, assess=True, reference_kwargs=None, gn_kwargs=None, verbose=True)
 
    Everything between the MAP and warmup: the Jacobian-adjusted reference
    (``run_jax_optimize(..., jacobian=True)`` from the best optimum),
@@ -85,15 +85,16 @@ same in every call of a fit.
    :param dict map_result: Output of :py:func:`run_multistart_optimize` or
       of :py:func:`run_jax_optimize`.
    :param int patch: Coarse patch size in pixels.
-   :param int n_reference_chains: Chain starts at the reference plus jitter.
+   :param int n_reference_chains: Extra chain starts at the reference plus
+      jitter (default 0; 1 is useful with a single distinct optimum).
    :param dict reference_kwargs: For the reference optimization (defaults
       ``tol=1e-12, gtol=1e-4, maxiter=5000, maxcor=50, n_recenter=2``).
    :param dict gn_kwargs: For :py:func:`estimate_gn_block_diag_imm_fast`.
    :returns: A dict with ``reference``, ``mass_chol``, ``gn_info``,
       ``coarse_correction``, ``assessment`` and ``chain_starts`` (a list of
-      dicts with ``label`` and the ``run_jax_nuts`` arguments ``init_jitter``
-      or ``init_theta``, and ``rng_seed``: the reference chains and one per
-      distinct optimum).
+      dicts with ``label`` and the ``run_jax_nuts`` arguments ``init_theta``
+      or ``init_jitter``, and ``rng_seed``: one per distinct optimum, then
+      the reference chains).
 
 .. py:function:: make_slice_patterns(model, params=None, n_rings=3, include_constant=True, center=None)
 
@@ -286,6 +287,11 @@ same in every call of a fit.
    into different groups; more than one group means the pooled draws are not
    a posterior sample.
 
+   R-hat and ESS are computed within each group (over separate regions they
+   would only measure the gap). A single chain is accepted: then its drift,
+   split R-hat (first vs second half) and ESS are reported. Warmup results
+   are read from their ``trace``.
+
    Each chain is also checked for drift: the spread of the means of up to 6
    consecutive windows, in median within-window standard deviations. A
    chain above ``separation`` moved during the run (for example crossed
@@ -293,7 +299,8 @@ same in every call of a fit.
    warmup traces (``warmup["trace"]``) to see where each chain settled.
 
    :returns: A dict with ``summaries``, ``chain_means``, ``chain_sds``,
-      ``max_separation``, ``rhat``, ``groups``, ``multimodal``, ``flagged``,
+      ``max_separation``, ``rhat``, ``groups``, ``group_rhat``,
+      ``group_ess``, ``ess`` (per chain), ``multimodal``, ``flagged``,
       ``drift`` and ``drifting``.
 
 .. py:function:: split_rhat(draws)

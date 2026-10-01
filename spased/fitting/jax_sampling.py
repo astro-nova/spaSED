@@ -505,8 +505,9 @@ def make_map_starts(model, n_starts=5, keep=("logmass",), include_current=True,
 
 
 def run_multistart_optimize(observations, model, sps, starts=None,
-                            spatial_priors=None,
+                            spatial_priors=None, n_starts=10,
                             stage1_free=("logmass",),
+                            group_by="regions", region_tol=0.2,
                             lnp_tol=10.0, theta_tol=0.1,
                             set_best=True, verbose=True,
                             **optimize_kwargs):
@@ -518,20 +519,42 @@ def run_multistart_optimize(observations, model, sps, starts=None,
     every other start). Each start is optimized in two stages: first only
     ``stage1_free`` (default ``logmass``, so the normalization matches the
     starting stellar populations), then everything. The optima are then
-    sorted and grouped.
+    sorted and grouped, and the number of distinct optima is printed with
+    their regional means.
+
+    The defaults favour finding optima over converging each one tightly:
+    many starts, ``tol=1e-4``, ``maxiter=2000`` and no re-centering per
+    optimization. The optima serve as chain starts, which leave them during
+    warmup anyway, and :func:`prepare_sampling` refines the reference with its
+    own tight settings.
 
     Parameters
     ----------
     observations, model, sps, spatial_priors :
         As for :func:`run_jax_optimize`.
     starts : list of (label, theta) or list of theta, optional
-        Default :func:`make_map_starts(model) <make_map_starts>`.
+        Default :func:`make_map_starts(model, n_starts) <make_map_starts>`.
+    n_starts : int, optional
+        Number of starts (including the current point) when ``starts`` is not
+        given. Default 10.
     stage1_free : sequence of str or None, optional
         Parameters free in the first stage. ``None`` or empty skips it.
+    group_by : {"regions", "pixels"}, optional
+        How optima are grouped. ``"regions"`` (default): the same optimum if
+        every regional mean (each free spatial parameter and component over
+        core / mid / outer annuli, see
+        :func:`spased.fitting.diagnostics.compare_chains`) differs by less
+        than ``region_tol`` prior scales. This is robust to loose
+        convergence, which leaves endpoints in one basin with different
+        log-posteriors and pixel-level details. ``"pixels"``: the same
+        optimum if the log-posteriors differ by less than ``lnp_tol`` **and**
+        the RMS difference over all parameters is below ``theta_tol`` prior
+        scales (suits tightly converged optimizations).
+    region_tol : float, optional
+        Default 0.2. (The two posterior regions of the fit that motivated this
+        differed by 1-2 prior scales in outer-annulus age and dust.)
     lnp_tol, theta_tol : float, optional
-        Two optima are the same if their log-posteriors differ by less than
-        ``lnp_tol`` **and** their RMS difference in prior-scale units is
-        below ``theta_tol``. Defaults 10 and 0.1.
+        For ``group_by="pixels"``. Defaults 10 and 0.1.
     set_best : bool, optional
         Leave ``model.theta`` at the best optimum (default); otherwise
         restore the original ``theta``.
@@ -548,8 +571,9 @@ def run_multistart_optimize(observations, model, sps, starts=None,
         (prior-scale RMS), ``success``, ``message`` (the optimizer's
         termination message), ``projected_gradient_norm``, ``n_iter``,
         ``duration`` and the full ``result``), ``best`` (the first entry),
-        ``n_distinct`` and ``distinct`` (one representative entry per group,
-        best first).
+        ``n_distinct``, ``distinct`` (one representative entry per group,
+        best first) and ``region_labels`` (the names of the entries'
+        ``regional_means``, physical units).
 
     Notes
     -----
@@ -561,10 +585,41 @@ def run_multistart_optimize(observations, model, sps, starts=None,
     """
     optimize_kwargs.pop("freeze", None)
     optimize_kwargs.setdefault("verbose", False)
+    optimize_kwargs.setdefault("tol", 1e-4)
+    optimize_kwargs.setdefault("maxiter", 2000)
+    optimize_kwargs.setdefault("n_recenter", 0)
+    if group_by not in ("regions", "pixels"):
+        raise ValueError(f"group_by must be 'regions' or 'pixels', got {group_by!r}")
     layout = model.layout
     theta_orig = np.asarray(model.theta, dtype=np.float64).copy()
+
+    # Regional means (fixed annuli from the initial logmass map), physical
+    # and in prior-scale units, for grouping and for the summary table.
+    from .diagnostics import _default_regions
+    regions = _default_regions(model)
+    n_y, n_x = layout.grid_shape
+    scales = np.asarray(layout.prior_scales(), dtype=np.float64)
+    region_items = []
+    for name in layout.spatial_names:
+        if name not in model.theta_index:
+            continue
+        shape = layout.field_shape(name)
+        n_comp = shape[2] if len(shape) == 3 else 1
+        for rname, mask in regions.items():
+            for c in range(n_comp):
+                label = f"{name}[{rname}]" if n_comp == 1 else f"{name}_{c}[{rname}]"
+                region_items.append((label, name, np.asarray(mask, bool), c, n_comp))
+
+    def regional_means(theta, scaled=False):
+        x = theta / scales if scaled else theta
+        out = []
+        for _, name, mask, c, n_comp in region_items:
+            f = x[model.theta_index[name]].reshape(n_y, n_x, n_comp)
+            out.append(float(f[mask, c].mean()))
+        return np.asarray(out)
+
     if starts is None:
-        starts = make_map_starts(model)
+        starts = make_map_starts(model, n_starts=n_starts)
     starts = [s if isinstance(s, tuple) else (f"start {i}", s)
               for i, s in enumerate(starts)]
     stage1 = [n for n in (stage1_free or ()) if n in model.theta_index]
@@ -591,6 +646,7 @@ def run_multistart_optimize(observations, model, sps, starts=None,
                  "message": res["message"],
                  "projected_gradient_norm": res["projected_gradient_norm"],
                  "n_iter": res["n_iter"],
+                 "regional_means": regional_means(np.asarray(res["theta_map"], np.float64)),
                  "duration": time.time() - t0,
                  "result": res}
         entries.append(entry)
@@ -610,13 +666,21 @@ def run_multistart_optimize(observations, model, sps, starts=None,
             ((e["theta_map"] - entries[0]["theta_map"]) / scales) ** 2)))
         e["optimum"] = None
         for gid, r in enumerate(reps):
-            d = np.sqrt(np.mean(((e["theta_map"] - r["theta_map"]) / scales) ** 2))
-            if abs(e["log_posterior"] - r["log_posterior"]) < lnp_tol and d < theta_tol:
+            if group_by == "regions":
+                d = np.max(np.abs(regional_means(e["theta_map"], scaled=True)
+                                  - regional_means(r["theta_map"], scaled=True)))
+                same = d < region_tol
+            else:
+                d = np.sqrt(np.mean(((e["theta_map"] - r["theta_map"]) / scales) ** 2))
+                same = abs(e["log_posterior"] - r["log_posterior"]) < lnp_tol and d < theta_tol
+            if same:
                 e["optimum"] = gid
                 break
         if e["optimum"] is None:
             e["optimum"] = len(reps)
             reps.append(e)
+    for r in reps:
+        r["n_starts"] = sum(e["optimum"] == r["optimum"] for e in entries)
 
     if verbose:
         best = entries[0]["log_posterior"]
@@ -624,16 +688,29 @@ def run_multistart_optimize(observations, model, sps, starts=None,
         for e in entries:
             print(f"{e['optimum']:7d} {e['log_posterior'] - best:10.1f} "
                   f"{e['distance_to_best']:6.3f}  {e['label']}")
+        print(f"\n=== {len(reps)} distinct optim{'a' if len(reps) > 1 else 'um'} "
+              f"from {len(entries)} starts (grouped by "
+              f"{'regional means' if group_by == 'regions' else 'lnP and pixel distance'}) ===")
+        labels = [it[0] for it in region_items]
+        shown = range(len(labels))
+        width = max([len(lab) for lab in labels] + [6])
+        print(f"  {'':<{width}s}  " + "  ".join(f"optimum {r['optimum']:<3d}" for r in reps))
+        print(f"  {'lnP':<{width}s}  " + "  ".join(f"{r['log_posterior']:11.1f}" for r in reps))
+        print(f"  {'starts':<{width}s}  " + "  ".join(f"{r['n_starts']:11d}" for r in reps))
+        for i in shown:
+            print(f"  {labels[i]:<{width}s}  "
+                  + "  ".join(f"{r['regional_means'][i]:11.4g}" for r in reps))
         if len(reps) > 1:
-            print(f"{len(reps)} distinct optima. Start a sampling chain from each "
-                  "(and compare them with compare_chains) before trusting a "
-                  "single-region posterior.")
+            print(f"{len(reps)} candidate regions: prepare_sampling starts one chain "
+                  "from each; their warmup traces (compare_chains) show which "
+                  "lead to the same posterior region.")
         else:
-            print("All starts reached the same optimum.")
+            print("All starts reached the same optimum: 1 candidate region.")
 
     model.set_parameters(entries[0]["theta_map"] if set_best else theta_orig)
     return {"results": entries, "best": entries[0],
-            "n_distinct": len(reps), "distinct": reps}
+            "n_distinct": len(reps), "distinct": reps,
+            "region_labels": [it[0] for it in region_items]}
 
 
 def estimate_diag_inverse_mass_matrix(observations, model, sps,
@@ -2651,7 +2728,7 @@ def _resolve_resume_transforms(warmup_result, whiten_gmrf, mass_chol,
 
 
 def prepare_sampling(observations, model, sps, map_result,
-                     spatial_priors=None, patch=5, n_reference_chains=2,
+                     spatial_priors=None, patch=5, n_reference_chains=0,
                      assess=True, reference_kwargs=None, gn_kwargs=None,
                      verbose=True):
     """Build the NUTS preconditioner from a MAP result, up to warmup.
@@ -2671,11 +2748,14 @@ def prepare_sampling(observations, model, sps, map_result,
     3. Optionally :func:`assess_inverse_mass_matrix`: Lanczos condition number
        of the preconditioned curvature (~100 is good).
 
-    It also lists the chains to start (``chain_starts``): the reference plus
-    jitter (``n_reference_chains``) and one chain from each distinct optimum.
-    Chains started in different places can settle in different posterior
-    regions that NUTS does not cross between, so start one from every optimum
-    and compare their warmup traces (:func:`spased.fitting.diagnostics.compare_chains`).
+    It also lists the chains to start (``chain_starts``): one from each
+    distinct optimum, plus ``n_reference_chains`` at the reference with
+    jitter. Chains started in different places can settle in different
+    posterior regions that NUTS does not cross between; the warmup traces
+    (:func:`spased.fitting.diagnostics.compare_chains`) show which optima lead
+    to the same region. One long chain per region is then enough (drift,
+    split R-hat and ESS are checked per chain); a second chain in a region
+    adds a check that the first is not stuck.
 
     Parameters
     ----------
@@ -2687,8 +2767,11 @@ def prepare_sampling(observations, model, sps, map_result,
     patch : int, optional
         Coarse patch size in pixels. Default 5.
     n_reference_chains : int, optional
-        Chains started at the reference plus ``N(0, I)`` jitter in sampling
-        coordinates. Default 2.
+        Extra chains started at the reference plus ``N(0, I)`` jitter in
+        sampling coordinates. Default 0 (the optima find the regions; in the
+        fit that set this default, reference chains never reached a region
+        the optimum chains missed). Use 1 when there is only one distinct
+        optimum and you want a second chain.
     assess : bool, optional
         Run :func:`assess_inverse_mass_matrix`. Default True.
     reference_kwargs, gn_kwargs : dict, optional
@@ -2741,12 +2824,10 @@ def prepare_sampling(observations, model, sps, map_result,
             coarse_correction=coarse, verbose=verbose)
     model.set_parameters(ref["theta_map"])
 
-    chain_starts = [{"label": f"reference + jitter {k + 1}", "init_jitter": 1.0,
-                     "rng_seed": k + 1} for k in range(int(n_reference_chains))]
-    for k, (label, theta) in enumerate(optima):
-        chain_starts.append({"label": label,
-                             "init_theta": np.asarray(theta, dtype=np.float64),
-                             "rng_seed": 101 + k})
+    chain_starts = [{"label": label, "init_theta": np.asarray(theta, dtype=np.float64),
+                     "rng_seed": 101 + k} for k, (label, theta) in enumerate(optima)]
+    chain_starts += [{"label": f"reference + jitter {k + 1}", "init_jitter": 1.0,
+                      "rng_seed": k + 1} for k in range(int(n_reference_chains))]
     if verbose:
         print(f"[prepare_sampling] done in {(time.time() - t0) / 60:.1f} min. "
               f"Reference physical lnP {ref['physical_log_posterior']:.1f}; "

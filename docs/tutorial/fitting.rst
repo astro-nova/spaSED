@@ -178,10 +178,12 @@ pixels of the extreme directions, and the trajectory length it implies.
 About 100 is good; thousands mean long trajectories. Negative eigenvalues mean
 the reference is not a proper mode.
 
-``prep["chain_starts"]`` lists the chains to run: the reference with a random
-offset of about one posterior width (twice), and one from each distinct
+``prep["chain_starts"]`` lists the chains to run, one from each distinct
 optimum, as dictionaries of :py:func:`~spased.fitting.jax_sampling.run_jax_nuts`
-arguments with a ``label``.
+arguments with a ``label``. The optima are what finds the posterior regions.
+``n_reference_chains=1`` adds a chain from the reference with a random offset
+of about one posterior width, which is worth it when there is only one
+distinct optimum.
 
 Warmup
 ------
@@ -246,7 +248,7 @@ Sampling
 
 .. code-block:: python
 
-   keep = [labels[i] for group in cmp["groups"] for i in group[:2]]   # up to two per region
+   keep = [labels[group[0]] for group in cmp["groups"]]               # one per region
    draws = {label: [] for label in keep}
    state = {label: {"warmup_result": warmups[label]} for label in keep}
    for chunk in range(6):                                  # 6 x 500 draws per chain
@@ -266,8 +268,9 @@ reference and transforms; leave the transform arguments as None (the stored
 ones are used) or pass the same ones. ``result["continue_from"]`` extends the
 chain with no new warmup and fresh random numbers (``continue_from=``), so
 consecutive chunks form one chain, and each chunk can be saved as soon as it
-finishes. Only one or two chains per region need to run long; the others have
-already shown which regions exist.
+finishes. One long chain per region is enough; the other chains in a region
+have already shown where their optima lead. A second long chain in a region
+adds a check that the first is not stuck, at the cost of its warmup.
 
 On one GPU the chains run one after another: a single chain already keeps the
 GPU busy, so batching chains gives no speed-up. Each NUTS iteration costs as
@@ -356,9 +359,13 @@ What to check after sampling
 * **Divergences** warrant investigation, even if few. Try a higher
   ``target_acceptance`` (for example 0.9) with a new warmup, and check bounds
   and parameterization. More production draws do not fix biased exploration.
-* **R-hat** within a region (``final["rhat"]``, rank-normalized split R-hat
-  per regional summary) should be close to 1 (below about 1.01–1.05), and no
-  chain should drift, before the maps are used.
+* **R-hat and ESS** within each region (``final["group_rhat"]``,
+  ``final["group_ess"]``: rank-normalized split R-hat and bulk effective
+  sample size per regional summary, one value per group). With one chain per
+  region, split R-hat compares the chain's two halves. R-hat should be close
+  to 1 (below about 1.01–1.05), no chain should drift, and the lowest ESS
+  should be enough for what you report (about 100 for medians and 68%
+  intervals).
 * **Groups:** with more than one, report each region separately
   (``region_samples``). Pooling them would weight the regions by the number
   of chains that happened to land in each.

@@ -8,11 +8,11 @@ From the NUTS geometry investigation (``nuts_geometry_investigation.md``).
   ``run_multistart_optimize`` → ``prepare_sampling`` → ``run_jax_nuts(...,
   warmup_only=True)`` per chain start → ``compare_chains`` on the warmup
   traces → ``run_jax_nuts(..., warmup_result=...)`` and ``continue_from=``
-  for one or two chains per posterior region.
+  for one chain per posterior region.
 - New ``prepare_sampling(observations, model, sps, map_result)``: the
   Jacobian-adjusted reference from the best optimum, ``mass_chol`` and the
   coarse correction there, ``assess_inverse_mass_matrix``, and the list of
-  chain starts (reference + jitter, one per distinct optimum).
+  chain starts (one per distinct optimum, optional reference chains).
 - ``run_jax_nuts``: **default changes** ``num_warmup=1000`` (was 500) and
   ``slice_moves="auto"`` (was off: collective slice moves now run whenever
   the model has free spatial parameters; pass ``None`` for the old
@@ -33,6 +33,11 @@ From the NUTS geometry investigation (``nuts_geometry_investigation.md``).
   projected gradient and iteration count.
 - ``prepare_sampling`` and ``estimate_gn_block_diag_imm_fast`` are exported
   from ``spased.fitting``.
+- ``compare_chains`` accepts a single chain (or a warmup result, read from
+  its ``trace``) and reports R-hat and bulk ESS within each group
+  (``group_rhat``, ``group_ess``, per-chain ``ess``); ``flagged`` now uses the
+  within-group R-hat. ``prepare_sampling`` starts one chain per distinct
+  optimum by default (``n_reference_chains=0``).
 
 - New coarse-grid correction: ``estimate_coarse_correction`` builds the
   coarse curvature ``S = V^T A V`` (piecewise-constant patches, one HVP per

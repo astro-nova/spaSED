@@ -27,7 +27,7 @@ A few settings make most of the difference:
   steps, up to :math:`2^{d}-1`; with both, trajectories in a 69×69 test fit
   turned around after about 130 steps.
 * **Long chains only where they are needed.** Warm up every chain start, then
-  run one or two long chains per posterior region found, extending them with
+  run one long chain per posterior region found, extending it with
   ``continue_from`` instead of starting new chains with new warmups.
 * **The fast mass-matrix estimator**,
   :py:func:`~spased.fitting.jax_sampling.estimate_gn_block_diag_imm_fast`,
