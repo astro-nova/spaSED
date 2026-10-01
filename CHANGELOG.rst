@@ -29,6 +29,10 @@ From the NUTS geometry investigation (``nuts_geometry_investigation.md``).
   optimum) while keeping the reference and transforms;
   ``init_jitter=...`` (experimental): start at the reference plus Gaussian
   jitter in sampling coordinates.
+- ``run_jax_nuts(slice_moves=...)`` (experimental) with
+  ``make_slice_patterns``: exact collective slice updates of the physical
+  posterior along smooth directions (constant shifts and radial ramps per
+  parameter), interleaved with NUTS, fully on device.
 - ``SSPStars(basis="ssp")``: the young and old spectra multiply only their
   own SSP ages (one full basis product instead of two; identical results,
   about 1.35x faster gradients in the investigated fit).

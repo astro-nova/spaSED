@@ -64,6 +64,15 @@ same in every call of a fit.
       ``distinct``. Leaves ``model.theta`` at the best optimum unless
       ``set_best=False``.
 
+.. py:function:: make_slice_patterns(model, params=None, n_rings=3, include_constant=True, center=None)
+
+   Collective directions for ``run_jax_nuts(slice_moves=...)``: per free
+   spatial parameter and component, a constant shift and ``n_rings + 1``
+   radial hat functions around the logmass-weighted centre, in prior-scale
+   units.
+
+   :returns: ``{"labels": [...], "patterns": (n, ndim) array}``.
+
 .. py:function:: estimate_coarse_correction(observations, model, sps, mass_chol=None, spatial_priors=None, whiten_gmrf=None, shared_coupling=None, u_ref=None, patch=5, eig_floor=1e-6, estimation_dtype="float32", verbose=True)
 
    The coarse curvature :math:`S = V^T A V` for the coarse-grid correction
@@ -149,7 +158,7 @@ same in every call of a fit.
       ``implied_max_tree_depth``, ``diag_A`` and the stiffest and softest
       directions (``top_direction_*``, ``soft_direction_*``).
 
-.. py:function:: run_jax_nuts(observations, model, sps, spatial_priors=None, num_warmup=500, num_samples=1000, initial_step_size=0.01, max_tree_depth=10, target_acceptance=0.80, is_mass_matrix_diagonal=True, initial_inverse_mass_matrix=None, whiten_gmrf=None, mass_chol=None, shared_coupling=None, coarse_correction=None, adapt_imm_with_mass_chol=False, center_at_init=True, init_theta=None, init_jitter=0.0, rng_seed=0, verbose=True, warmup_only=False, warmup_result=None, **kwargs)
+.. py:function:: run_jax_nuts(observations, model, sps, spatial_priors=None, num_warmup=500, num_samples=1000, initial_step_size=0.01, max_tree_depth=10, target_acceptance=0.80, is_mass_matrix_diagonal=True, initial_inverse_mass_matrix=None, whiten_gmrf=None, mass_chol=None, shared_coupling=None, coarse_correction=None, adapt_imm_with_mass_chol=False, center_at_init=True, init_theta=None, init_jitter=0.0, slice_moves=None, slice_every=1, slice_patterns_per_sweep=5, slice_width=0.1, slice_max_steps=8, rng_seed=0, verbose=True, warmup_only=False, warmup_result=None, **kwargs)
 
    NUTS (BlackJAX), starting from the model's current parameters.
 
@@ -177,6 +186,14 @@ same in every call of a fit.
       centring reference and the transforms stay at the model's parameters.
    :param float init_jitter: Experimental: start at the reference plus this
       times a standard normal in the sampling coordinates.
+   :param slice_moves: Experimental: ``True``, a dict from
+      :py:func:`make_slice_patterns`, or an ``(n, ndim)`` array of physical
+      directions. Interleaves exact 1-D slice updates of the physical
+      posterior along randomly chosen collective directions with NUTS
+      (``slice_patterns_per_sweep`` per sweep, every ``slice_every``
+      iterations; stepping-out with ``slice_max_steps`` steps of
+      ``slice_width``). The result then holds ``slice_moves``,
+      ``slice_pattern_index`` and ``slice_pattern_labels``.
    :param bool center_at_init: Centre the coordinates and the likelihood on
       the model's current parameters (set them to the MAP first).
    :param bool warmup_only: Return after warmup.

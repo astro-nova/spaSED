@@ -42,7 +42,7 @@ def _resolve_estimation_dtype(estimation_dtype):
 
 __all__ = ["run_jax_nuts", "run_jax_optimize",
            "make_map_starts", "run_multistart_optimize",
-           "estimate_coarse_correction",
+           "estimate_coarse_correction", "make_slice_patterns",
            "estimate_diag_inverse_mass_matrix",
            "estimate_block_diag_inverse_mass_matrix",
            "estimate_gn_block_diag_imm",
@@ -2404,6 +2404,162 @@ def estimate_coarse_correction(observations, model, sps,
     }
 
 
+def make_slice_patterns(model, params=None, n_rings=3, include_constant=True,
+                        center=None):
+    """Smooth collective directions for the slice moves of :func:`run_jax_nuts`.
+
+    For every free spatial parameter (or those in ``params``) and component:
+    a constant shift over the whole grid (``include_constant``) and
+    ``n_rings + 1`` radial hat functions (a piecewise-linear partition of
+    unity in radius, nodes at radius quantiles around the logmass-weighted
+    centre, so equal pixel counts between nodes). Each direction is scaled by
+    the parameter's prior scale (half the central 68% interval), so the slice
+    width is in prior-scale units for every pattern.
+
+    Parameters
+    ----------
+    model : JaxSceneModel
+    params : sequence of str, optional
+        Default: all free spatial parameters.
+    n_rings : int, optional
+        Default 3 (4 hats: core, two intermediate, outskirts).
+    include_constant : bool, optional
+    center : (y, x), optional
+        Default: logmass-weighted centre (grid centre without logmass).
+
+    Returns
+    -------
+    dict
+        ``labels`` (list of str) and ``patterns`` (``(n_patterns, ndim)``
+        float32, physical units), as accepted by
+        ``run_jax_nuts(slice_moves=...)``.
+    """
+    layout = model.layout
+    n_y, n_x = layout.grid_shape
+    yy, xx = np.mgrid[0:n_y, 0:n_x]
+    if center is None:
+        if "logmass" in layout.spatial_names:
+            lm = np.asarray(model.get_pixel_map("logmass"), dtype=float).reshape(n_y, n_x)
+            wgt = np.exp((lm - lm.max()) * np.log(10.0))
+            center = ((wgt * yy).sum() / wgt.sum(), (wgt * xx).sum() / wgt.sum())
+        else:
+            center = ((n_y - 1) / 2, (n_x - 1) / 2)
+    r = np.hypot(yy - center[0], xx - center[1])
+    nodes = np.quantile(r, np.linspace(0.0, 1.0, int(n_rings) + 1))
+    nodes = np.maximum.accumulate(nodes + 1e-9 * np.arange(len(nodes)))
+    fields = [("const", np.ones((n_y, n_x)))] if include_constant else []
+    for k in range(len(nodes)):
+        fields.append((f"ring{k}", np.interp(r, nodes, np.eye(len(nodes))[k])))
+    scales = layout.prior_scales()
+    names = params if params is not None else [
+        n for n in layout.spatial_names if n in model.theta_index]
+    labels, patterns = [], []
+    for name in names:
+        if name not in model.theta_index or not layout.spec(name).spatial:
+            raise ValueError(f"make_slice_patterns: '{name}' is not a free "
+                             "spatial parameter")
+        index = model.theta_index[name]
+        shape = layout.field_shape(name)
+        n_comp = shape[2] if len(shape) == 3 else 1
+        for c in range(n_comp):
+            for tag, h in fields:
+                field = np.zeros((n_y, n_x, n_comp))
+                field[..., c] = h
+                b = np.zeros(model.ndim)
+                b[index] = field.reshape(-1)
+                patterns.append(b * scales)
+                labels.append(f"{name}{'' if n_comp == 1 else f'_{c}'}:{tag}")
+    return {"labels": labels,
+            "patterns": np.asarray(patterns, dtype=np.float32).reshape(-1, model.ndim)}
+
+
+def _slice_line_update(key, theta, b, log_density, lo, hi, w, m, max_shrink=60):
+    """One 1-D slice update of ``theta`` along ``b`` (Neal 2003).
+
+    Randomized stepping-out (at most ``m`` steps of width ``w``) and
+    shrinkage, on the line ``theta + a b`` restricted to the box
+    ``[lo, hi]``. The feasible set along the line is the same interval from
+    every point on it, so the update is reversible with respect to
+    ``exp(log_density)`` restricted to the box; if ``theta`` is outside the
+    box in a moved coordinate the update does nothing. Pure JAX.
+
+    Returns ``(theta_new, a)``.
+    """
+    dtype = theta.dtype
+    inf = jnp.asarray(jnp.inf, dtype)
+    pos, neg = b > 0, b < 0
+    safe_b = jnp.where(pos | neg, b, 1.0)
+    lo_r = (lo - theta) / safe_b
+    hi_r = (hi - theta) / safe_b
+    a_lo = jnp.max(jnp.where(pos, lo_r, jnp.where(neg, hi_r, -inf)))
+    a_hi = jnp.min(jnp.where(pos, hi_r, jnp.where(neg, lo_r, inf)))
+    feasible = (a_lo < 0) & (a_hi > 0)
+
+    def f(a):
+        inside = (a > a_lo) & (a < a_hi)
+        val = log_density(theta + jnp.clip(a, a_lo, a_hi) * b)
+        return jnp.where(inside & jnp.isfinite(val), val, -inf)
+
+    k_e, k_u, k_j, k_s = jax.random.split(key, 4)
+    logy = log_density(theta) - jax.random.exponential(k_e, dtype=dtype)
+    left = -w * jax.random.uniform(k_u, dtype=dtype)
+    right = left + w
+    n_left = jnp.floor(m * jax.random.uniform(k_j)).astype(jnp.int32)
+    n_right = m - 1 - n_left
+
+    def out_cond(s):
+        _, n, fx = s
+        return (n > 0) & (fx > logy)
+
+    left, _, _ = jax.lax.while_loop(
+        out_cond, lambda s: (s[0] - w, s[1] - 1, f(s[0] - w)),
+        (left, n_left, f(left)))
+    right, _, _ = jax.lax.while_loop(
+        out_cond, lambda s: (s[0] + w, s[1] - 1, f(s[0] + w)),
+        (right, n_right, f(right)))
+    left = jnp.maximum(left, a_lo)
+    right = jnp.minimum(right, a_hi)
+
+    def draw(k, lo_a, hi_a):
+        return jax.random.uniform(k, dtype=dtype, minval=lo_a, maxval=hi_a)
+
+    k0, k_s = jax.random.split(k_s)
+    a0 = draw(k0, left, right)
+
+    def sh_cond(s):
+        _, _, _, fa, _, n = s
+        return (fa <= logy) & (n < max_shrink)
+
+    def sh_body(s):
+        lo_a, hi_a, a, _, k, n = s
+        lo_a = jnp.where(a < 0, a, lo_a)
+        hi_a = jnp.where(a < 0, hi_a, a)
+        k, k1 = jax.random.split(k)
+        a = draw(k1, lo_a, hi_a)
+        return lo_a, hi_a, a, f(a), k, n + 1
+
+    _, _, a, fa, _, _ = jax.lax.while_loop(
+        sh_cond, sh_body, (left, right, a0, f(a0), k_s, 0))
+    a = jnp.where(feasible & (fa > logy), a, jnp.zeros((), dtype))
+    return theta + a * b, a
+
+
+def _slice_sweep(key, theta, patterns, n_per_sweep, log_density, lo, hi, w, m):
+    """Slice updates along ``n_per_sweep`` patterns drawn without replacement."""
+    k_sel, k_moves = jax.random.split(key)
+    idx = jax.random.choice(k_sel, patterns.shape[0], (n_per_sweep,),
+                            replace=False)
+
+    def body(th, xs):
+        j, k = xs
+        th, a = _slice_line_update(k, th, patterns[j], log_density, lo, hi, w, m)
+        return th, a
+
+    theta, a = jax.lax.scan(body, theta,
+                            (idx, jax.random.split(k_moves, n_per_sweep)))
+    return theta, a, idx
+
+
 def _resolve_resume_coarse(warmup_result, coarse_correction):
     """Reuse / validate the coarse correction stored with a warmup."""
     if "coarse_correction" not in warmup_result:
@@ -2485,6 +2641,11 @@ def run_jax_nuts(observations, model, sps,
                  center_at_init=True,
                  init_theta=None,
                  init_jitter=0.0,
+                 slice_moves=None,
+                 slice_every=1,
+                 slice_patterns_per_sweep=5,
+                 slice_width=0.1,
+                 slice_max_steps=8,
                  rng_seed=0,
                  verbose=True,
                  warmup_only=False,
@@ -2603,6 +2764,31 @@ def run_jax_nuts(observations, model, sps,
         transit away from an over-smooth MAP. The reference (centering) is
         unchanged. Ignored when resuming. Default 0 (start at the reference).
 
+    slice_moves : True, dict or ndarray, optional
+        **Experimental.** Interleave collective slice moves with NUTS: after
+        every ``slice_every``-th iteration, ``slice_patterns_per_sweep``
+        directions drawn at random (without replacement) from a fixed set get
+        one 1-D slice update each (Neal 2003: randomized stepping-out with
+        ``slice_max_steps`` steps of ``slice_width``, then shrinkage), on the
+        **physical** posterior along the straight line ``theta + a b``,
+        restricted to the prior box. Each update leaves the posterior
+        invariant, so the combined chain is exact. They move whole smooth
+        patterns at once (e.g. the age of the outskirts), which NUTS in the
+        bounded coordinates does slowly, and they do not see the bijection's
+        Jacobian. ``True`` uses :func:`make_slice_patterns(model)
+        <make_slice_patterns>` (a constant shift and radial ramps per spatial
+        parameter, in prior-scale units); a dict from it or an
+        ``(n_patterns, ndim)`` array (physical units) gives your own,
+        e.g. coupled age-dust-mass directions. Cost per sweep: roughly
+        ``slice_patterns_per_sweep * (4-12)`` forward evaluations (about half
+        a gradient each) plus one gradient. Applied during step-size-only
+        warmup and production (not inside BlackJAX window adaptation).
+        Default None (off).
+
+    slice_every, slice_patterns_per_sweep, slice_width, slice_max_steps :
+        Slice-move settings, see ``slice_moves``. Defaults 1, 5, 0.1 (in the
+        pattern's units; prior scales for the default patterns) and 8.
+
     rng_seed : int, optional
         Random seed. Default: 0.
 
@@ -2709,6 +2895,60 @@ def run_jax_nuts(observations, model, sps,
     if init_theta is not None and verbose and warmup_result is None:
         print("  Starting from init_theta (reference and transforms unchanged)")
 
+    # ---- Collective slice moves (experimental) ----
+    slice_update = None
+    slice_labels = []
+    n_per_sweep = 0
+    if slice_moves is not None and slice_moves is not False:
+        if slice_moves is True:
+            slice_moves = make_slice_patterns(model)
+        if isinstance(slice_moves, dict):
+            slice_P = np.asarray(slice_moves["patterns"], dtype=np.float32)
+            slice_labels = list(slice_moves.get("labels", []))
+        else:
+            slice_P = np.asarray(slice_moves, dtype=np.float32)
+        if slice_P.ndim != 2 or slice_P.shape[1] != ndim or slice_P.shape[0] < 1:
+            raise ValueError(f"slice_moves: patterns must have shape (n, {ndim})")
+        if len(slice_labels) != slice_P.shape[0]:
+            slice_labels = [f"pattern {k}" for k in range(slice_P.shape[0])]
+        n_per_sweep = int(max(1, min(slice_patterns_per_sweep, slice_P.shape[0])))
+        dtype = _float_dtype()
+        lo_b, hi_b = log_posterior_fn.physical.bounds
+        fin_lo, fin_hi = np.isfinite(lo_b), np.isfinite(hi_b)
+        width = np.where(fin_lo & fin_hi, np.where(fin_lo & fin_hi, hi_b - lo_b, 0.0),
+                         np.where(fin_lo, np.maximum(np.abs(np.where(fin_lo, lo_b, 0.0)), 1.0),
+                                  np.where(fin_hi, np.maximum(np.abs(np.where(fin_hi, hi_b, 0.0)), 1.0),
+                                           0.0)))
+        # Stay a hair inside the bounds: endpoints have no finite bijection
+        # coordinate. Restricting every move to this box keeps it exact.
+        lo_m = jnp.asarray(np.where(fin_lo, lo_b + 1e-6 * width, -np.inf), dtype=dtype)
+        hi_m = jnp.asarray(np.where(fin_hi, hi_b - 1e-6 * width, np.inf), dtype=dtype)
+        slice_P_j = jnp.asarray(slice_P, dtype=dtype)
+        slice_w = jnp.asarray(slice_width, dtype=dtype)
+        physical_fn = log_posterior_fn.physical
+
+        def _match(tree, ref):
+            return jax.tree_util.tree_map(
+                lambda x, r: jax.lax.convert_element_type(x, r.dtype), tree, ref)
+
+        def _slice_state(key, state):
+            theta = constrain_fn(state.position)
+            theta_new, a, idx = _slice_sweep(
+                key, theta, slice_P_j, n_per_sweep, physical_fn, lo_m, hi_m,
+                slice_w, int(slice_max_steps))
+            # Map the change back as a difference: unmoved coordinates
+            # (including any numerically saturated at a bound) are unchanged.
+            position = state.position + (unconstrain_fn(theta_new)
+                                         - unconstrain_fn(theta))
+            new_state = blackjax.mcmc.nuts.init(position, log_posterior_fn)
+            return _match(new_state, state), a, idx.astype(jnp.int32)
+
+        slice_update = jax.jit(_slice_state)
+        if verbose:
+            print(f"  Slice moves: {slice_P.shape[0]} patterns, "
+                  f"{n_per_sweep} per sweep, every {int(slice_every)} "
+                  f"iteration(s), width {float(slice_width):g} (experimental)")
+
     rng_key = jax.random.PRNGKey(rng_seed)
     if init_jitter and warmup_result is None:
         rng_key, jitter_key = jax.random.split(rng_key)
@@ -2790,6 +3030,9 @@ def run_jax_nuts(observations, model, sps,
             # the same state field window_adaptation reads for its running step.
             step_size_j = jnp.asarray(np.exp(da_state.log_step_size), dtype=_float_dtype())
             state, info = warmup_step(state, warmup_keys[i], step_size_j)
+            if slice_update is not None and i % int(slice_every) == 0:
+                state, _, _ = slice_update(
+                    jax.random.fold_in(warmup_keys[i], 1), state)
             accept = float(info.acceptance_rate)
             n_leap = int(info.num_integration_steps)
             is_div = int(info.is_divergent)
@@ -2831,6 +3074,9 @@ def run_jax_nuts(observations, model, sps,
         if "progress_bar" in sig.parameters:
             warmup_kwargs["progress_bar"] = verbose
 
+        if slice_update is not None and verbose:
+            print("  (slice moves run in production only with window "
+                  "adaptation)")
         warmup = blackjax.window_adaptation(
             blackjax.nuts,
             log_posterior_fn,
@@ -2904,20 +3150,37 @@ def run_jax_nuts(observations, model, sps,
     keys = jax.random.split(sample_key, num_samples)
 
     def scan_fn(state, xs):
-        _, key = xs
-        state, info = kernel.step(key, state)
+        i, key = xs
+        if slice_update is None:
+            state, info = kernel.step(key, state)
+            slice_a = slice_idx = jnp.zeros((0,), dtype=jnp.int32)
+        else:
+            key, k_slice = jax.random.split(key)
+            state, info = kernel.step(key, state)
+
+            def do_slice(st):
+                return slice_update(k_slice, st)
+
+            def no_slice(st):
+                st = jax.tree_util.tree_map(
+                    lambda x: jax.lax.convert_element_type(x, x.dtype), st)
+                return (st, jnp.zeros((n_per_sweep,), dtype=_float_dtype()),
+                        jnp.full((n_per_sweep,), -1, dtype=jnp.int32))
+
+            state, slice_a, slice_idx = jax.lax.cond(
+                i % int(slice_every) == 0, do_slice, no_slice, state)
         return state, (state.position, state.logdensity, info.num_integration_steps,
-                       info.is_divergent, info.acceptance_rate)
+                       info.is_divergent, info.acceptance_rate, slice_a, slice_idx)
 
     sample_xs = (jnp.arange(num_samples), keys)
     if verbose and HAS_TQDM:
         wrapped_scan_fn = _tqdm_progress_bar_scan(num_samples)(scan_fn)
         final_state, (positions, log_densities, num_steps,
-                      divergences, acceptance_rates) = jax.lax.scan(
+                      divergences, acceptance_rates, slice_a, slice_idx) = jax.lax.scan(
             wrapped_scan_fn, last_state, sample_xs)
     else:
         final_state, (positions, log_densities, num_steps,
-                      divergences, acceptance_rates) = jax.lax.scan(
+                      divergences, acceptance_rates, slice_a, slice_idx) = jax.lax.scan(
             scan_fn, last_state, sample_xs)
 
     t_end = time.time()
@@ -2929,6 +3192,8 @@ def run_jax_nuts(observations, model, sps,
     num_steps = np.asarray(num_steps)
     divergences = np.asarray(divergences)
     acceptance_rates = np.asarray(acceptance_rates)
+    slice_a = np.asarray(slice_a)
+    slice_idx = np.asarray(slice_idx)
 
     # Fraction of trajectories that hit the tree-depth ceiling. A NUTS
     # trajectory terminates either at a U-turn or after 2^max_tree_depth - 1
@@ -2958,6 +3223,19 @@ def run_jax_nuts(observations, model, sps,
                   "coarse_correction (estimate_coarse_correction) built at a "
                   "clean reference (run_jax_optimize(..., jacobian=True) when "
                   "parameters sit on prior bounds).")
+        if slice_update is not None and slice_idx.size:
+            applied = slice_idx >= 0
+            moved = applied & (slice_a != 0)
+            print(f"  Slice moves: {int(applied.sum())} updates, "
+                  f"{100 * moved.sum() / max(applied.sum(), 1):.0f}% moved; "
+                  "largest mean |a| (pattern units):")
+            stats = []
+            for k, lab in enumerate(slice_labels):
+                sel = slice_idx == k
+                if sel.any():
+                    stats.append((float(np.abs(slice_a[sel]).mean()), lab, int(sel.sum())))
+            for mean_a, lab, cnt in sorted(stats, reverse=True)[:8]:
+                print(f"    {lab:>24s}: {mean_a:.3g} ({cnt} updates)")
         print(f"  Wall time: {duration:.1f}s")
 
     # Map samples from unconstrained back to physical parameter space.
@@ -2982,5 +3260,11 @@ def run_jax_nuts(observations, model, sps,
         "u_ref": u_ref,
         "lnp_offset": lnp_offset,
     }
+    if slice_update is not None:
+        # Per iteration: the slice displacement a and pattern index of each
+        # update in that sweep (index -1: no sweep that iteration).
+        result["slice_moves"] = slice_a
+        result["slice_pattern_index"] = slice_idx
+        result["slice_pattern_labels"] = slice_labels
 
     return result, duration
