@@ -532,8 +532,9 @@ def compare_chains(chains, model, observations=None, sps=None,
         in pooled sds), ``rhat`` (name -> split R-hat), ``groups`` (lists of
         chain indices), ``multimodal`` (bool) and ``flagged`` (summaries with
         R-hat above threshold or separation above ``separation``), ``drift``
-        (name -> per-chain first-vs-last-third shift in pooled within-third
-        sds) and ``drifting`` (chains with a drift above ``separation`` on
+        (name -> per-chain spread of the means of up to 6 consecutive windows,
+        in median within-window sds) and ``drifting`` (chains with a drift
+        above ``separation`` on
         any summary: they moved during the run, e.g. crossed between regions,
         and their group assignment is unreliable).
     """
@@ -624,16 +625,21 @@ def compare_chains(chains, model, observations=None, sps=None,
     flagged = [k for k in summaries
                if max_sep[k] > separation or rhat[k] > rhat_threshold]
 
-    # Within-chain drift: first vs last third of each chain, in pooled
-    # within-third sds. A chain that moves between regions mid-run inflates
-    # its own sd, so the between-chain separation above can miss it.
-    drift = {}
+    # Within-chain drift: spread of the means of consecutive windows, in units
+    # of the median within-window sd. A chain that moves between regions
+    # mid-run inflates its own sd, so the between-chain separation above can
+    # miss it; the median window sd is not inflated by the one window that
+    # contains the move.
+    drift, drift_windows = {}, {}
     for k, v in summaries.items():
-        first, last = v[:, :v.shape[1] // 3], v[:, -(v.shape[1] // 3):]
-        pooled = np.sqrt(0.5 * (first.var(axis=1, ddof=1) + last.var(axis=1, ddof=1)))
-        d = np.abs(last.mean(axis=1) - first.mean(axis=1))
-        drift[k] = np.where(pooled > 0, d / np.where(pooled > 0, pooled, 1.0),
+        n_win = max(2, min(6, v.shape[1] // 10))
+        wins = np.array_split(v, n_win, axis=1)
+        wm = np.stack([w.mean(axis=1) for w in wins], axis=1)            # (chains, windows)
+        scale = np.median(np.stack([w.std(axis=1, ddof=1) for w in wins], axis=1), axis=1)
+        d = wm.max(axis=1) - wm.min(axis=1)
+        drift[k] = np.where(scale > 0, d / np.where(scale > 0, scale, 1.0),
                             np.where(d > 0, np.inf, 0.0))
+        drift_windows[k] = wm
     drifting = [i for i in range(n_ch) if any(drift[k][i] > separation for k in summaries)]
 
     if verbose:
@@ -648,12 +654,11 @@ def compare_chains(chains, model, observations=None, sps=None,
                   + f"   {max_sep[k]:7.1f}  {rhat[k]:5.2f}")
         for i in drifting:
             k = max(summaries, key=lambda k: drift[k][i])
-            v = summaries[k][i]
-            n3 = len(v) // 3
-            print(f"  -> chain {i} moved during the run ({k}: {v[:n3].mean():.4g} in the "
-                  f"first third, {v[-n3:].mean():.4g} in the last, {drift[k][i]:.0f} sd): "
-                  "not stationary, so the grouping below is unreliable for it. "
-                  "Look at its trace; it may have crossed between regions.")
+            wm = ", ".join(f"{x:.4g}" for x in drift_windows[k][i])
+            print(f"  -> chain {i} moved during the run ({k} window means {wm}; "
+                  f"spread {drift[k][i]:.0f} within-window sd): not stationary, so "
+                  "the grouping below is unreliable for it. Look at its trace; "
+                  "it may have crossed between regions.")
         if multimodal:
             print(f"  -> {len(groups)} groups of chains {groups}: the chains sit in "
                   "different places (separate posterior regions, or chains "
