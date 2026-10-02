@@ -44,6 +44,7 @@ How this documentation is organised
    guide/quickstart
    guide/observations/index
    guide/spectral/index
+   guide/spectral/builder
    guide/spatial_priors/index
    guide/initialization/index
    guide/fitting/index

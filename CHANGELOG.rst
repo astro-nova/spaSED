@@ -4,6 +4,13 @@ Unreleased (NUTS geometry and pipeline tools, 2026-10-01)
 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 From the NUTS geometry investigation (``nuts_geometry_investigation.md``).
 
+- New ``spased.spectral.builders.ssp_grid.save_ssp_grid``: writes an SSP
+  table (``fsps_ssp_grid`` schema) from another library's arrays (e.g. BC03,
+  Chabrier) for ``SSPStars(table=..., basis="ssp")``; drops age-0 SSPs,
+  converts L_λ to L_ν, computes ``lbol``/``log_qh``. The ``SSPStars`` guide
+  has a new "SSP settings" section (table contents, how a table is chosen,
+  what each setting changes, BC03 example).
+
 - **New default fitting pipeline** (README, EXAMPLES.md section 2, tutorial):
   ``run_multistart_optimize`` → ``prepare_sampling`` → ``run_jax_nuts(...,
   warmup_only=True)`` per chain start → ``compare_chains`` on the warmup

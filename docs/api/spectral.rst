@@ -636,6 +636,23 @@ builds the shipped tables: ``build_nebular_table``, ``build_young_star_table``,
 ``resolve_nebular`` (find by build parameters, build on a miss); and the
 server checks ``verify_bin_basis`` and ``check_node_equivalence``.
 ``builders.agn``: ``build_feii_template``, ``build_skirtor_table``.
+``builders.ssp_grid``: ``save_ssp_grid``, an SSP table from another library.
+
+.. py:currentmodule:: spased.spectral.builders.ssp_grid
+
+.. py:function:: save_ssp_grid(name, wave, Z, ages_yr, spec, mass_surviving, *, zsol, imf_type, libraries, spec_units="llam", overwrite=False, meta=None)
+
+   Write an ``fsps_ssp_grid`` table (``$SPASED_DATA/fsps_ssp/<name>.npz``)
+   from any population-synthesis library, for
+   ``SSPStars(table=name, basis="ssp")``. ``Z`` is the absolute metallicity
+   of each SSP set, stored as ``log10(Z / zsol)``; ``ages_yr`` in years
+   (ages ≤ 0 are dropped); ``spec`` of shape ``(n_Z, n_age, n_wave)`` per
+   M☉ formed, in L☉/Å (``spec_units="llam"``) or L☉/Hz (``"lnu"``);
+   ``mass_surviving`` the living-plus-remnant mass per M☉ formed;
+   ``imf_type`` in FSPS's codes (1 = Chabrier). ``lbol`` and ``log_qh``
+   are computed from the spectra. The table has no ``meta["build"]``, so
+   the FSPS look-up by build parameters never picks it. Returns the path.
+   Example (BC03): :doc:`/guide/spectral/ssp/index`.
 
 The data directory (``spased.spectral.data``)
 -----------------------------------------------

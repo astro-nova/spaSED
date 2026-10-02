@@ -1023,7 +1023,9 @@ class SpectralModel:
             raise KeyError(f"{sorted(tied)} tied through param_ties; they follow "
                            f"other parameters and cannot be set")
         if unknown:
-            raise KeyError(f"Not parameters of this model: {sorted(unknown)}")
+            raise KeyError(f"Not parameters of this model: {sorted(unknown)} (scene "
+                           f"parameters outside the spectral model, e.g. a RadialAGNPrior "
+                           f"centre from agn_center_config, go in extra_shared=)")
         shared, spat = OrderedDict(), OrderedDict()
         missing = []
         for name, spec in self.parameters.items():

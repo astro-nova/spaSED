@@ -1,183 +1,461 @@
-/* spaSED palette for sphinx-book-theme.
+/* spaSED palette for sphinx-book-theme ("Grey & Aqua").
  *
- *   warm white  #F5F4F2   page background
- *   plum        #48233C   headings, dark surfaces
- *   orange      #FF8811   highlights: rules, active items, notes (never body text)
- *   violet      #40376E   inline code, link hover
- *   blue        #36558F   links
+ *   page       #F7F8F8   cool light grey
+ *   sidebar    #DCE0E2   two grey shades darker; code blocks a shade lighter
+ *   ink        #1A1D1E   text
+ *   aqua       #14D1BE   marks: link underlines, table rule
+ *   aqua text  #0A7A73   the same hue dark enough to read: link text, strings
+ *   teal       #DDF5F1   note boxes, with a rainbow edge
+ *   coral      #E5675C   the other admonitions (warnings, tips, ...)
+ *   rainbow    violet to red: the bar under page titles, the current-page and
+ *              note edges; its hues also colour the code tokens
+ *   wordmark   spa∫ED in rainbow letters (Playwrite GB J)
  *
- * Light mode is the default. The sidebar is a shade darker than the page.
+ * Light mode is the default; dark mode uses the same roles.
  */
 
-html[data-theme="light"] {
-  --spased-white: #F5F4F2;
-  --spased-sidebar: #EBE7E3;
-  --spased-plum: #48233C;
-  --spased-orange: #FF8811;
-  --spased-orange-text: #B85A00;        /* orange dark enough to read as text */
-  --spased-orange-tint: #FFE9D3;
-  --spased-violet: #40376E;
-  --spased-violet-tint: #E7E4F0;
-  --spased-blue: #36558F;
-  --spased-blue-tint: #E2E8F2;
+:root {
+  --spased-rainbow: #8B5CF6, #3B82F6 20%, #14C8D4 40%, #22C55E 58%, #FACC15 74%,
+                   #F97316 87%, #EF4444;
+  --spased-title-bar: linear-gradient(90deg, var(--spased-rainbow));
+}
 
-  --pst-color-background: var(--spased-white);
+html[data-theme="light"] {
+  --spased-sidebar: #DCE0E2;
+  --spased-sidebar-border: #CBD1D4;
+  --spased-sidebar-text: #3D4345;
+  --spased-sidebar-muted: #868D90;
+  --spased-current-bg: #FFFFFF;
+  --spased-current-shadow: 0 1px 2px rgba(20, 40, 40, 0.08);
+  --spased-aqua: #14D1BE;
+  --spased-aqua-text: #0A7A73;
+  --spased-link-underline: rgba(20, 209, 190, 0.7);
+  --spased-code-bg: #E3E7E9;
+  --spased-code-border: #CFD5D8;
+  --spased-inline-code-bg: #E3E7E9;
+  --spased-teal: #0E9F93;
+  --spased-teal-text: #0A6F68;
+  --spased-teal-bg: #DDF3EF;
+  --spased-teal-border: #B9E4DD;
+  --spased-coral: #E5675C;
+  --spased-coral-text: #A33A30;
+  --spased-coral-bg: #FDF0EE;
+  --spased-coral-border: #F3C9C4;
+  --spased-syntax-keyword: #7A3FD6;
+  --spased-syntax-function: #1F62C4;
+  --spased-syntax-builtin: #0A7A73;
+  --spased-syntax-string: #2F7D32;
+  --spased-syntax-number: #C2410C;
+  --spased-syntax-decorator: #C0266D;
+  --spased-syntax-comment: #7E878A;
+
+  --pst-color-background: #F7F8F8;
   --pst-color-on-background: #FFFFFF;
-  --pst-color-surface: #ECE9E5;
-  --pst-color-on-surface: #E4E0DB;
-  --pst-color-border: #DCD6D0;
-  --pst-color-text-base: #2B2229;
-  --pst-color-text-muted: #6E6168;
-  --pst-color-heading: var(--spased-plum);
-  --pst-color-primary: var(--spased-blue);
-  --pst-color-primary-bg: var(--spased-blue-tint);
-  --pst-color-secondary: var(--spased-orange-text);
-  --pst-color-secondary-bg: var(--spased-orange-tint);
-  --pst-color-accent: var(--spased-orange);
-  --pst-color-link: var(--spased-blue);
-  --pst-color-link-hover: var(--spased-violet);
-  --pst-color-inline-code: var(--spased-violet);
-  --pst-color-inline-code-links: var(--spased-blue);
-  --pst-color-target: var(--spased-orange-tint);
-  --pst-color-table-row-hover-bg: var(--spased-orange-tint);
+  --pst-color-surface: #EDF0F0;
+  --pst-color-on-surface: #E7EAEB;
+  --pst-color-border: #E0E4E5;
+  --pst-color-shadow: rgba(20, 40, 40, 0.07);
+  --pst-color-text-base: #1A1D1E;
+  --pst-color-text-muted: #6B7274;
+  --pst-color-heading: #101314;
+  --pst-color-primary: #0A7A73;
+  --pst-color-primary-bg: #DDF5F1;
+  --pst-color-secondary: #0A7A73;
+  --pst-color-secondary-bg: #DDF5F1;
+  --pst-color-accent: #14D1BE;
+  --pst-color-link: #0A7A73;
+  --pst-color-link-hover: #065B55;
+  --pst-color-inline-code: #1A1D1E;
+  --pst-color-inline-code-links: #0A7A73;
+  --pst-color-target: #DDF5F1;
+  --pst-color-table-row-hover-bg: #EEF3F3;
 }
 
 html[data-theme="dark"] {
-  --spased-white: #1E191D;
-  --spased-sidebar: #251E24;
-  --spased-plum: #E9C6DC;
-  --spased-orange: #FF8811;
-  --spased-orange-text: #FFA54D;
-  --spased-orange-tint: #3D2A1A;
-  --spased-violet: #B7AEE8;
-  --spased-violet-tint: #2C2840;
-  --spased-blue: #8FAAE0;
-  --spased-blue-tint: #243048;
+  --spased-sidebar: #1B1F21;
+  --spased-sidebar-border: #2A3133;
+  --spased-sidebar-text: #C5CBCD;
+  --spased-sidebar-muted: #7F888B;
+  --spased-current-bg: #2A3134;
+  --spased-current-shadow: none;
+  --spased-aqua: #2EE6C8;
+  --spased-aqua-text: #5FE3D2;
+  --spased-link-underline: rgba(46, 230, 200, 0.45);
+  --spased-code-bg: #1E2427;
+  --spased-code-border: #313A3D;
+  --spased-inline-code-bg: #20262A;
+  --spased-teal: #2EC4B2;
+  --spased-teal-text: #7EE8DA;
+  --spased-teal-bg: #10302C;
+  --spased-teal-border: #1E4A44;
+  --spased-coral: #F07E73;
+  --spased-coral-text: #F6A79F;
+  --spased-coral-bg: #2A1A19;
+  --spased-coral-border: #4D2A27;
+  --spased-syntax-keyword: #C4A5FF;
+  --spased-syntax-function: #7DB7FF;
+  --spased-syntax-builtin: #5FE3D2;
+  --spased-syntax-string: #9AD98F;
+  --spased-syntax-number: #FFB070;
+  --spased-syntax-decorator: #FF8CC0;
+  --spased-syntax-comment: #79838A;
 
-  --pst-color-background: var(--spased-white);
-  --pst-color-on-background: #251E24;
-  --pst-color-surface: #2A2229;
-  --pst-color-on-surface: #33292F;
-  --pst-color-heading: var(--spased-plum);
-  --pst-color-primary: var(--spased-blue);
-  --pst-color-primary-bg: var(--spased-blue-tint);
-  --pst-color-secondary: var(--spased-orange-text);
-  --pst-color-secondary-bg: var(--spased-orange-tint);
-  --pst-color-accent: var(--spased-orange);
-  --pst-color-link: var(--spased-blue);
-  --pst-color-link-hover: var(--spased-violet);
-  --pst-color-inline-code: var(--spased-violet);
-  --pst-color-inline-code-links: var(--spased-blue);
-  --pst-color-target: var(--spased-orange-tint);
-  --pst-color-table-row-hover-bg: var(--spased-orange-tint);
+  --pst-color-background: #121516;
+  --pst-color-on-background: #171B1C;
+  --pst-color-surface: #1B1F21;
+  --pst-color-on-surface: #22282A;
+  --pst-color-border: #283033;
+  --pst-color-shadow: rgba(0, 0, 0, 0.35);
+  --pst-color-text-base: #E5E9EA;
+  --pst-color-text-muted: #98A0A3;
+  --pst-color-heading: #F6F8F8;
+  --pst-color-primary: #5FE3D2;
+  --pst-color-primary-bg: #13302D;
+  --pst-color-secondary: #5FE3D2;
+  --pst-color-secondary-bg: #13302D;
+  --pst-color-accent: #2EE6C8;
+  --pst-color-link: #5FE3D2;
+  --pst-color-link-hover: #A5F3E8;
+  --pst-color-inline-code: #E5E9EA;
+  --pst-color-inline-code-links: #5FE3D2;
+  --pst-color-target: #13302D;
+  --pst-color-table-row-hover-bg: #1D2426;
 }
 
-/* Sidebar: its own shade, a rule between it and the page. */
+/* Admonitions: notes, warnings, tips and the rest in coral (danger/error
+ * keep the theme's red). */
+html[data-theme="light"],
+html[data-theme="dark"] {
+  --pst-color-info: var(--spased-coral);
+  --pst-color-info-bg: var(--spased-coral-bg);
+  --pst-color-warning: var(--spased-coral);
+  --pst-color-warning-bg: var(--spased-coral-bg);
+  --pst-color-attention: var(--spased-coral);
+  --pst-color-attention-bg: var(--spased-coral-bg);
+  --pst-color-success: var(--spased-coral);
+  --pst-color-success-bg: var(--spased-coral-bg);
+}
+
+::selection {
+  background-color: rgba(20, 209, 190, 0.25);
+}
+
+/* Layout ---------------------------------------------------------------- */
+
+/* No header bar: on desktop it only holds a second search field (the
+ * sidebar has one), and on phones the article header has a search icon. */
+.bd-header {
+  display: none;
+}
+
+/* Full-width layout: the theme centres everything at 88rem, which leaves a
+ * strip left of the sidebar on wide screens. Instead the sidebar sits at the
+ * left edge at a fixed width, and the article (capped for readable lines)
+ * and the page TOC are centred in the remaining space. */
+@media (min-width: 992px) {
+  .bd-container__inner.bd-page-width {
+    max-width: none;
+  }
+  .bd-sidebar-primary {
+    flex: 0 0 22rem;
+    width: 22rem;
+  }
+  .bd-sidebar-primary.pst-sidebar-hidden,
+  input#pst-primary-sidebar-checkbox:checked ~ .bd-container .bd-sidebar-primary {
+    margin-left: -22rem;
+  }
+  .bd-main .bd-content .bd-article-container {
+    max-width: 64rem;
+  }
+}
+
+/* Sidebar --------------------------------------------------------------- */
+
 .bd-sidebar-primary {
+  --pst-color-background: var(--spased-sidebar);
+  --pst-color-border: var(--spased-sidebar-border);
   background-color: var(--spased-sidebar);
-  border-right: 1px solid var(--pst-color-border);
+  border-right: 1px solid var(--spased-sidebar-border);
+  scrollbar-width: thin;
+  padding: 1.5rem 2rem;
 }
+
+/* Logo and title */
+.bd-sidebar-primary .navbar-brand {
+  flex-direction: column;
+  align-items: center;
+  gap: 0;
+  padding: 0.75rem 0 1rem;
+}
+.bd-sidebar-primary .navbar-brand img.logo__image {
+  width: 11rem;
+  max-width: 75%;
+  height: auto;
+  aspect-ratio: 1 / 1;
+  object-fit: contain;
+  margin: 0 auto;
+}
+.bd-sidebar-primary .navbar-brand .logo__title.spased-wordmark {
+  margin: 0;
+  margin-top: -0.6rem;
+  font-family: "Playwrite GB J", cursive;
+  font-size: 2.6rem;
+  font-weight: 400;
+  line-height: 1.5;
+}
+/* one rainbow colour per letter: s p a ∫ E D */
+.spased-wordmark > span:nth-child(1) { color: #E5484D; }
+.spased-wordmark > span:nth-child(2) { color: #F07A1A; }
+.spased-wordmark > span:nth-child(3) { color: #E0A800; }
+.spased-wordmark > span:nth-child(4) { color: #22A75A; }
+.spased-wordmark > span:nth-child(5) { color: #2F7FE8; }
+.spased-wordmark > span:nth-child(6) { color: #8B5CF6; }
+html[data-theme="dark"] .spased-wordmark > span:nth-child(1) { color: #FF6B6B; }
+html[data-theme="dark"] .spased-wordmark > span:nth-child(2) { color: #FF9F43; }
+html[data-theme="dark"] .spased-wordmark > span:nth-child(3) { color: #FFD43B; }
+html[data-theme="dark"] .spased-wordmark > span:nth-child(4) { color: #51CF66; }
+html[data-theme="dark"] .spased-wordmark > span:nth-child(5) { color: #4DABF7; }
+html[data-theme="dark"] .spased-wordmark > span:nth-child(6) { color: #B197FC; }
+
+/* Search box */
+.bd-sidebar-primary .search-button-field {
+  background-color: var(--pst-color-background);
+  border: 1px solid var(--spased-sidebar-border);
+  border-radius: 8px;
+  color: var(--spased-sidebar-muted);
+}
+html[data-theme="light"] .bd-sidebar-primary .search-button-field {
+  background-color: #F4F6F6;
+}
+html[data-theme="dark"] .bd-sidebar-primary .search-button-field {
+  background-color: #121516;
+}
+.bd-sidebar-primary .search-button-field:hover {
+  border-color: var(--spased-aqua);
+}
+
+/* Navigation */
 .bd-sidebar-primary nav.bd-links li > a {
-  color: var(--pst-color-text-base);
+  color: var(--spased-sidebar-text);
+  border-radius: 6px;
 }
 .bd-sidebar-primary nav.bd-links li > a:hover {
-  color: var(--spased-blue);
+  color: var(--pst-color-heading);
   background-color: transparent;
+  text-decoration: none;
 }
 .bd-sidebar-primary nav.bd-links li.current > a {
-  color: var(--spased-plum);
+  color: var(--pst-color-heading);
   font-weight: 600;
 }
-/* the page itself (not its parent sections) gets the orange bar */
+/* the page itself (not its parent sections): a white tab with a rainbow edge */
 .bd-sidebar-primary nav.bd-links a.current {
-  box-shadow: inset 3px 0 0 var(--spased-orange);
+  background: linear-gradient(180deg, var(--spased-rainbow)) left / 3px 100% no-repeat,
+              var(--spased-current-bg);
+  box-shadow: var(--spased-current-shadow);
 }
 .bd-sidebar-primary nav.bd-links p.caption,
 .bd-sidebar-primary nav.bd-links .caption-text {
-  color: var(--spased-orange-text);
+  color: var(--spased-sidebar-muted);
   text-transform: uppercase;
-  letter-spacing: 0.05em;
-  font-size: 0.8rem;
+  letter-spacing: 0.08em;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+.bd-sidebar-primary .toctree-toggle,
+.bd-sidebar-primary details summary {
+  color: var(--spased-sidebar-muted);
+}
+.bd-sidebar-primary .toctree-toggle:hover {
+  background-color: transparent;
+  color: var(--pst-color-heading);
 }
 
-/* Headings: orange rule under the page title, a fine rule under sections. */
+/* Article --------------------------------------------------------------- */
+
+/* Headings: a short blue-to-aqua bar under the page title, a fine rule
+ * under sections. */
 .bd-article h1 {
-  border-bottom: 3px solid var(--spased-orange);
-  padding-bottom: 0.25em;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  border-bottom: none;
+}
+.bd-article h1::after {
+  content: "";
+  display: block;
+  width: 9rem;
+  height: 4px;
+  margin-top: 0.45em;
+  border-radius: 2px;
+  background: var(--spased-title-bar);
 }
 .bd-article h2 {
+  font-weight: 650;
   border-bottom: 1px solid var(--pst-color-border);
-  padding-bottom: 0.2em;
+  padding-bottom: 0.25em;
   margin-top: 2em;
 }
 .bd-article h3 {
-  color: var(--spased-violet);
+  font-weight: 600;
 }
 
-/* Inline code: violet on a violet tint. */
+/* Links: aqua-text colour with an aqua underline. */
+.bd-article a.reference,
+.bd-article a.reference:visited {
+  text-decoration: underline;
+  text-decoration-color: var(--spased-link-underline);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+.bd-article a.reference:hover {
+  text-decoration-color: var(--spased-aqua);
+}
+/* headerlinks and code-only links stay plain */
+.bd-article a.headerlink,
+.bd-article a.reference:has(> code:only-child) {
+  text-decoration: none;
+}
+
+/* Inline code: ink on grey with a fine border. */
 .bd-article code.literal {
-  background-color: var(--spased-violet-tint);
-  border: none;
-  padding: 0.05em 0.3em;
-  border-radius: 3px;
-}
-.bd-article a code.literal {
-  color: var(--spased-blue);
-}
-
-/* Code blocks: white cards on the warm page. */
-.bd-article div.highlight,
-.bd-article div.highlight pre {
-  background-color: #FFFFFF;
-}
-html[data-theme="dark"] .bd-article div.highlight,
-html[data-theme="dark"] .bd-article div.highlight pre {
-  background-color: #151114;
-}
-.bd-article div.highlight {
-  border: 1px solid var(--pst-color-border);
-  border-left: 3px solid var(--spased-violet);
+  background-color: var(--spased-inline-code-bg);
+  border: 1px solid var(--spased-code-border);
+  padding: 0.05em 0.35em;
   border-radius: 4px;
 }
+.bd-article a code.literal {
+  color: var(--pst-color-link);
+}
 
-/* Tables: plum header, wrapping cells, white rows. */
+/* Code blocks: grey boxes, a shade darker than the page. */
+.bd-article div.highlight,
+.bd-article div.highlight pre {
+  background-color: var(--spased-code-bg);
+}
+.bd-article div.highlight {
+  border: 1px solid var(--spased-code-border);
+  border-radius: 8px;
+}
+.bd-article div.highlight pre {
+  border: none;
+  box-shadow: none;
+}
+/* syntax colours: rainbow hues on the grey, names and punctuation in ink */
+html .bd-article .highlight .k,
+html .bd-article .highlight .kn,
+html .bd-article .highlight .kc,
+html .bd-article .highlight .kd,
+html .bd-article .highlight .kr,
+html .bd-article .highlight .kt,
+html .bd-article .highlight .ow {
+  color: var(--spased-syntax-keyword);
+  font-weight: 600;
+}
+html .bd-article .highlight .nf,
+html .bd-article .highlight .fm,
+html .bd-article .highlight .nc {
+  color: var(--spased-syntax-function);
+}
+html .bd-article .highlight .nb,
+html .bd-article .highlight .bp,
+html .bd-article .highlight .ne {
+  color: var(--spased-syntax-builtin);
+}
+html .bd-article .highlight .s,
+html .bd-article .highlight .s1,
+html .bd-article .highlight .s2,
+html .bd-article .highlight .sa,
+html .bd-article .highlight .sb,
+html .bd-article .highlight .sc,
+html .bd-article .highlight .sd,
+html .bd-article .highlight .se,
+html .bd-article .highlight .sh,
+html .bd-article .highlight .si,
+html .bd-article .highlight .sx,
+html .bd-article .highlight .sr,
+html .bd-article .highlight .ss {
+  color: var(--spased-syntax-string);
+}
+html .bd-article .highlight .m,
+html .bd-article .highlight .mi,
+html .bd-article .highlight .mf,
+html .bd-article .highlight .mh,
+html .bd-article .highlight .mo,
+html .bd-article .highlight .mb,
+html .bd-article .highlight .il {
+  color: var(--spased-syntax-number);
+}
+html .bd-article .highlight .nd {
+  color: var(--spased-syntax-decorator);
+}
+html .bd-article .highlight .c,
+html .bd-article .highlight .c1,
+html .bd-article .highlight .ch,
+html .bd-article .highlight .cm,
+html .bd-article .highlight .cs {
+  color: var(--spased-syntax-comment);
+  font-style: italic;
+}
+html .bd-article .highlight .n,
+html .bd-article .highlight .nn,
+html .bd-article .highlight .nv,
+html .bd-article .highlight .na,
+html .bd-article .highlight .o,
+html .bd-article .highlight .p {
+  color: var(--pst-color-text-base);
+  font-weight: normal;
+}
+
+/* Tables: white rows, grey header with an aqua rule, wrapping cells. */
 .bd-article table {
   background-color: var(--pst-color-on-background);
 }
 .bd-article table thead th {
-  background-color: var(--spased-plum);
-  color: #FFFFFF;
-  border-bottom: 2px solid var(--spased-orange);
-}
-html[data-theme="dark"] .bd-article table thead th {
-  background-color: #48233C;
+  background-color: var(--spased-sidebar);
+  color: var(--pst-color-heading);
+  font-weight: 600;
+  border-bottom: 2px solid var(--spased-aqua);
 }
 .bd-article table td,
 .bd-article table th {
   white-space: normal;
   vertical-align: top;
+  border-color: var(--pst-color-border);
 }
 
-/* Admonitions: notes orange, tips blue. */
-.admonition.note, div.admonition.note {
-  border-color: var(--spased-orange);
+/* Admonitions other than notes: tinted coral boxes with a fine border and a
+ * coral edge. */
+.bd-article .admonition:not(.danger):not(.error):not(.note),
+.bd-article div.admonition:not(.danger):not(.error):not(.note) {
+  background-color: var(--spased-coral-bg);
+  border: 1px solid var(--spased-coral-border);
+  border-left: 3px solid var(--spased-coral);
+  border-radius: 8px;
+  box-shadow: none;
 }
-.admonition.note > .admonition-title,
-div.admonition.note > .admonition-title {
-  background-color: var(--spased-orange-tint);
+.bd-article .admonition:not(.danger):not(.error):not(.note) > .admonition-title {
+  background-color: transparent;
+  color: var(--spased-coral-text);
 }
-.admonition.note > .admonition-title::after,
-div.admonition.note > .admonition-title::after {
-  color: var(--spased-orange);
+.bd-article .admonition:not(.danger):not(.error):not(.note) > .admonition-title::after {
+  color: var(--spased-coral);
 }
-.admonition.tip, div.admonition.tip {
-  border-color: var(--spased-blue);
+
+/* Notes: teal boxes with a rainbow edge (the theme's title tint follows
+ * --pst-color-info, so remap it here). */
+.bd-article .admonition.note,
+.bd-article div.admonition.note {
+  --pst-color-info: var(--spased-teal);
+  --pst-color-info-bg: var(--spased-teal-bg);
+  background: linear-gradient(180deg, var(--spased-rainbow)) left / 4px 100% no-repeat,
+              var(--spased-teal-bg);
+  border: 1px solid var(--spased-teal-border);
+  border-left: none;
+  padding-left: calc(0.6rem + 4px);
 }
-.admonition.tip > .admonition-title,
-div.admonition.tip > .admonition-title {
-  background-color: var(--spased-blue-tint);
+.bd-article .admonition.note > .admonition-title {
+  color: var(--spased-teal-text);
 }
-.admonition.tip > .admonition-title::after,
-div.admonition.tip > .admonition-title::after {
-  color: var(--spased-blue);
+.bd-article .admonition.note > .admonition-title::after {
+  color: var(--spased-teal);
 }

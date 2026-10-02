@@ -50,6 +50,9 @@ evaluation order from the quantities the components pass to each other.
 Available components
 --------------------
 
+Use the :doc:`builder` to select components interactively and export a Python
+constructor with parameter settings.
+
 .. list-table::
    :header-rows: 1
    :widths: 30 70

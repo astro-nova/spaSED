@@ -1,5 +1,5 @@
 # Configuration file for the spaSED documentation portal.
-# Built with Sphinx + sphinx_rtd_theme.
+# Built with Sphinx + sphinx-book-theme (or sphinx_rtd_theme).
 #
 # The API summary is written with explicit ``py:`` directives rather than
 # autodoc, so building the documentation does not need JAX, blackjax or the
@@ -32,22 +32,26 @@ napoleon_google_docstring = False
 templates_path = ["_templates"]
 exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 
-# Theme: "book" (sphinx-book-theme, light sidebar), "book_plum" (the same with a
-# dark plum sidebar) or "rtd" (sphinx_rtd_theme), chosen with SPASED_DOCS_THEME
-# while we compare them. The palette is in _static/css/.
+# Theme: "book" (sphinx-book-theme) or "rtd" (sphinx_rtd_theme), chosen with
+# SPASED_DOCS_THEME while we compare them. The palette is in _static/css/.
 DOCS_THEME = os.environ.get("SPASED_DOCS_THEME", "book")
 
 html_static_path = ["_static"]
 html_title = "spaSED"
 html_short_title = "spaSED"
+html_logo = "_static/spased_logo.png"
+html_favicon = "_static/favicon.png"
 
-if DOCS_THEME in ("book", "book_plum"):
+if DOCS_THEME == "book":
     html_theme = "sphinx_book_theme"
-    html_css_files = ["css/spased_book.css"]
-    if DOCS_THEME == "book_plum":
-        html_css_files.append("css/spased_book_plum_sidebar.css")
+    html_css_files = [
+        # wordmark fonts (see navbar-logo.html); only the glyphs it uses
+        "https://fonts.googleapis.com/css2?family=Playwrite+GB+J&text=spa%E2%88%ABED&display=swap",
+        "css/spased_book.css",
+    ]
     html_context = {"default_mode": "light"}
     html_theme_options = {
+        "logo": {"text": "spaSED"},
         "pygments_light_style": "lovelace",
         "pygments_dark_style": "github-dark",
         "show_toc_level": 2,
@@ -90,3 +94,14 @@ mathjax3_config = {
 
 # Default role for inline single-backtick spans.
 default_role = "py:obj"
+
+
+def _model_builder_assets(app, pagename, templatename, context, doctree):
+    if pagename == "guide/spectral/builder":
+        app.add_css_file("css/model_builder.css")
+        app.add_js_file("js/model_builder_core.js", loading_method="defer")
+        app.add_js_file("js/model_builder.js", loading_method="defer")
+
+
+def setup(app):
+    app.connect("html-page-context", _model_builder_assets)
