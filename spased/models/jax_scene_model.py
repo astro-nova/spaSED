@@ -1800,7 +1800,7 @@ class JaxSceneModel:
         if list(emu.band_names) != names:
             raise ValueError(f"emulator bands {emu.band_names} differ from the "
                              f"observations {names}; rebuild it")
-        if free_zred or not np.isclose(emu.zred, zred_init, rtol=0, atol=1e-8):
+        if free_zred or not np.isclose(emu.zred, zred_init, rtol=1e-6, atol=1e-7):
             raise ValueError(f"emulator built at z = {emu.zred:g}; the model has "
                              f"{'a free zred' if free_zred else f'z = {zred_init:g}'}")
         for a in emu.inputs:

@@ -414,7 +414,8 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32,
         a.pop("lo"), a.pop("hi")
         a["nodes"] = np.asarray(a["nodes"], dtype=float)
 
-    zred = float(np.asarray(base["zred"]).reshape(-1)[0]) if "zred" in base else 0.0
+    # float64 from the configuration (base holds the float32 working copy)
+    zred = float(np.asarray(layout.spec("zred").init).reshape(-1)[0]) if "zred" in layout else 0.0
     emu = PhotometryEmulator(
         inputs, table, amplitude, amp_ref,
         [getattr(o, "filter_name", f"band{k}") for k, o in enumerate(observations)],
