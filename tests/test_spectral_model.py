@@ -26,6 +26,7 @@ except ImportError:
     HAS_JAX = False
 
 needs_jax = pytest.mark.skipif(not HAS_JAX, reason="JAX not installed")
+_trapz = getattr(np, "trapezoid", None) or np.trapz      # NumPy < 2 has only trapz
 
 
 class PowerLawStars(Emitter):
@@ -238,7 +239,7 @@ def test_spectrum_integrates_lines():
     w = np.linspace(4700, 5000, 30001)
     _, lnu = sm.spectrum(p, n_pix=1, wave=w, line_sigma_kms=200.0)
     nu = lightspeed / w
-    lhb = np.trapezoid(lnu[0][np.abs(w - 4862.76) < 40], -nu[np.abs(w - 4862.76) < 40])
+    lhb = _trapz(lnu[0][np.abs(w - 4862.76) < 40], -nu[np.abs(w - 4862.76) < 40])
     np.testing.assert_allclose(lhb, 1e6, rtol=2e-3)
 
 
@@ -494,7 +495,7 @@ def test_scene_model_photometry_by_hand():
         wo = sm.wave * (1 + z)
         fnu = np.exp(out.ln_lnu[4]) * to_cgs_at_10pc * (1 + z) / dfac
         tr = np.interp(wo, f.wavelength, f.transmission, left=0, right=0)
-        cont = np.trapezoid(fnu * lightspeed / wo**2 * tr * wo, wo) / f.ab_zero_counts
+        cont = _trapz(fnu * lightspeed / wo**2 * tr * wo, wo) / f.ab_zero_counts
         lw = out.line_wave * (1 + z)
         lt = np.interp(lw, f.wavelength, f.transmission, left=0, right=0)
         lines = np.sum(out.line_lum[4] * to_cgs_at_10pc / dfac * lt * lw) / f.ab_zero_counts
@@ -642,7 +643,8 @@ def test_scene_configs_roundtrip():
     assert "logmass" in spatial and "gas_logu" in shared and shared["gas_logu"]["isfree"]
     assert shared["zred"]["init"][0] == 0.2
     model = JaxSceneModel(shared, spatial, PixelGrid(2, 2, 0.1), verbose=False)
-    np.testing.assert_allclose(model.params["logmass"], np.linspace(8, 9, 4))
+    # parameters are stored field-shaped, (n_y, n_x)
+    np.testing.assert_allclose(np.ravel(model.params["logmass"]), np.linspace(8, 9, 4))
     with pytest.raises(ValueError, match="shared"):
         sm.scene_configs(spatial=["zred"], init={"logmass": 9.0})
     with pytest.raises(ValueError, match="required"):

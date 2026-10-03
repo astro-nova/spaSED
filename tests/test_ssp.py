@@ -296,3 +296,30 @@ def test_trimmed_grid_refused_by_grid_integrating_components(tables):
     # the untrimmed grid is accepted
     SpectralModel([SSPStars("toy", basis="ssp", sfh=DelayedTauSFH()),
                    param_quantity("L_absorbed", "labs"), ModifiedBlackbody()])
+
+
+def test_scene_fit_grid_is_trimmed_and_photometry_unchanged(tables):
+    """The scene model fits on the filters' rest-frame range (trimmed copy of
+    the spectral model) and predicts the same images as on the full grid."""
+    pytest.importorskip("jax")
+    pytest.importorskip("sedpy")
+    from spased.models import JaxSceneModel, PixelGrid, priors
+    from spased.observation.image_observation import ImageObservation
+    sm = SpectralModel([SSPStars("toy", basis="ssp", sfh=DelayedTauSFH())])
+    shared, spatial = sm.scene_configs(
+        spatial=["logmass"], free={"logmass": priors.TopHat(mini=6, maxi=12)},
+        init={"logmass": np.linspace(8.5, 9.5, 9), "zred": 0.3, "logzsol": -0.3})
+    grid = PixelGrid(3, 3, 0.1)
+    psf = np.zeros((3, 3))
+    psf[1, 1] = 1.0
+    obs = [ImageObservation(np.zeros((3, 3)), np.ones((3, 3)), np.zeros((3, 3), bool),
+                            f, psf, 0.1, 0.1) for f in ("sdss_g0", "sdss_r0", "sdss_i0")]
+    model = JaxSceneModel(shared, spatial, grid, verbose=False)
+    trimmed, _ = model.predict(model.theta, obs, sps=sm)
+    fit_sps = model._combined_filter_matrix.fit_sps
+    assert fit_sps is not None and len(fit_sps.wave) < len(sm.wave)
+    model.trim_wavelengths = False
+    full, _ = model.predict(model.theta, obs, sps=sm)
+    assert model._combined_filter_matrix.fit_sps is None
+    for a, b in zip(trimmed, full):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-3)

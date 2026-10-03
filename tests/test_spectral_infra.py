@@ -244,7 +244,7 @@ def test_line_filter_matrix_gauss_hermite_vs_bruteforce():
     T = filter_shape(fine)
     G = (np.exp(-0.5 * ((fine - line_center) / sigma_wave) ** 2)
         / (np.sqrt(2 * np.pi) * sigma_wave))
-    brute = np.trapz(T * fine / 3631.0 * G, fine)
+    brute = (getattr(np, "trapezoid", None) or np.trapz)(T * fine / 3631.0 * G, fine)
 
     assert abs(gh - brute) / abs(brute) < 1e-4
 

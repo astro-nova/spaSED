@@ -27,10 +27,12 @@ def test_planck_extremes_finite():
     T = np.array([10.0, 3000.0])
     ln = ln_planck_nu(np.array([1e3, 1e8]), T, np)
     assert np.all(np.isfinite(ln))
-    # Rayleigh-Jeans: B_nu ~ nu^2 T, i.e. ln B + 2 ln(lambda) - ln T constant
+    # Rayleigh-Jeans: ln B_nu = ln(2 nu^2 k T / c^2) - x/2 + O(x^2), x = h nu / k T;
+    # at 10-20 cm and 100 K, x/2 ~ 4-7e-4, so include it
     lam = np.array([1e9, 2e9])
-    rj = ln_planck_nu(lam, np.array([100.0]), np)[0] + 2 * np.log(lam / 1e4)
-    assert abs(rj[1] - rj[0]) < 1e-4
+    x = 1.438777e8 / (lam * 100.0)
+    rj = ln_planck_nu(lam, np.array([100.0]), np)[0] + 2 * np.log(lam / 1e4) + x / 2
+    assert abs(rj[1] - rj[0]) < 1e-5
 
 
 @pytest.mark.parametrize("comp", [ModifiedBlackbody(), ModifiedBlackbody(lambda0=200.0),
