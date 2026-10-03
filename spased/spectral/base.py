@@ -72,6 +72,10 @@ class _Optional:
     def __repr__(self):
         return "OPTIONAL"
 
+    def __reduce__(self):
+        # a singleton compared by identity: pickle/copy resolve to the module's instance
+        return "OPTIONAL"
+
 
 OPTIONAL = _Optional()
 

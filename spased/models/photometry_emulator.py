@@ -675,12 +675,18 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
         F = evaluate(rows_X, amp_rows(len(rows_j), spec["on"]), m, sfr)
         per = 1 + len(ks)
         F = F.reshape(n_j, n_probe, per, n_band)
-        ref = F[:, :, :1]
-        if not np.all(np.isfinite(F)):
+        # the "off" amplitudes are finite: subtract what every other term leaks
+        # (the rows do not depend on j)
+        n_rows = n_probe * per
+        F_off = evaluate(rows_X[:n_rows], amp_rows(n_rows, None), np.zeros((n_rows, nx_)),
+                         np.zeros((n_rows, nw_))).reshape(1, n_probe, per, n_band)
+        if not (np.all(np.isfinite(F)) and np.all(np.isfinite(F_off))):
             raise FloatingPointError(f"photometry emulator: non-finite photometry "
                                      f"probing term {spec['name']}")
+        F = F - F_off
+        ref = F[:, :, :1]
         scale = np.max(np.abs(ref), axis=3, keepdims=True)
-        if np.max(scale) <= 0:
+        if np.max(scale) <= 1e-3 * np.max(np.abs(F_off)):
             continue                                   # e.g. no young-driven emission
         rel = np.abs(F[:, :, 1:] - ref) / (np.abs(ref) + 1e-6 * scale + 1e-300)
         dep = np.max(rel, axis=(1, 3)) > dependence_tol          # (n_j, len(ks))
@@ -730,6 +736,9 @@ def _check_linear(spec, evaluate, random_X, amp_rows, overrides, refs, offs, amp
     """The term's photometry must be linear in its amplitude(s)."""
     n = 8
     X = random_X(n) if Xb is None else np.repeat(Xb[:1], n, axis=0)
+    m0, s0 = overrides(spec, np.zeros(n, int), n)
+    m0, s0 = m0 * 0, s0 * 0
+    F_off = evaluate(X, amp_rows(n, None), m0, s0)     # leak of the other terms
     if spec["kind"] == "param":
         a0 = amp_rows(n, spec["on"])
         a1 = a0.copy()
@@ -740,9 +749,8 @@ def _check_linear(spec, evaluate, random_X, amp_rows, overrides, refs, offs, amp
         else:
             a1[:, k] *= 2.0
             expect = 2.0
-        m, sfr = overrides(spec, np.zeros(n, int), n)
-        F0 = evaluate(X, a0, m * 0, sfr * 0)
-        F1 = evaluate(X, a1, m * 0, sfr * 0)
+        F0 = evaluate(X, a0, m0, s0) - F_off
+        F1 = evaluate(X, a1, m0, s0) - F_off
         dev = np.max(np.abs(F1 - expect * F0) / (expect * np.abs(F0) + 1e-300))
     else:
         ja = rng.integers(0, n_j, n)
@@ -750,9 +758,9 @@ def _check_linear(spec, evaluate, random_X, amp_rows, overrides, refs, offs, amp
         ma, sa = overrides(spec, ja, n)
         mb, sb = overrides(spec, jb, n)
         a0 = amp_rows(n, None)
-        Fa = evaluate(X, a0, ma, sa)
-        Fb = evaluate(X, a0, mb, sb)
-        Fab = evaluate(X, a0, ma + mb, sa + sb)
+        Fa = evaluate(X, a0, ma, sa) - F_off
+        Fb = evaluate(X, a0, mb, sb) - F_off
+        Fab = evaluate(X, a0, ma + mb, sa + sb) - F_off
         dev = np.max(np.abs(Fab - Fa - Fb) / (np.abs(Fa) + np.abs(Fb) + 1e-300))
     if not np.isfinite(dev) or dev > 1e-3:
         what = spec["on"] if spec["kind"] == "param" else spec["name"]

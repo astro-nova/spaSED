@@ -56,7 +56,7 @@ from ..utils.verbosity import verbosity
 
 __all__ = ["pixel_information", "find_degeneracies", "build_ridges",
            "make_transport_moves", "transport_map", "transport_lattice_update",
-           "region_occupancy", "heat_capacity"]
+           "region_occupancy", "heat_capacity", "transport_move_costs"]
 
 # arrays of a transport-move set that live on the device
 TRANSPORT_ARRAYS = ("index", "scale", "xi_ref", "d", "z", "h0", "dh", "phi",
@@ -707,3 +707,78 @@ def heat_capacity(result, beta=None, burn=0):
     ll = np.asarray(result["log_likelihood"], dtype=float)[int(burn):]
     b = float(result.get("beta", 1.0) if beta is None else beta)
     return b * b * float(np.var(ll, ddof=1))
+
+
+def transport_move_costs(observations, model, sps, moves, thetas, spatial_priors=None,
+                         deltas=(-0.2, -0.05, -0.01, 0.01, 0.05, 0.2), move_index=None,
+                         verbose=None):
+    """Why transport moves are rejected: the change of each posterior term.
+
+    For every draw in ``thetas``, move in ``move_index`` (default: each
+    ridge's first pattern) and displacement in ``deltas``: the change of the
+    log-likelihood, of the parameter priors, of each GMRF map (per parameter)
+    and of the other spatial priors, and the number of coordinates pushed
+    outside the prior box. Averages over the draws are printed per move.
+
+    Returns
+    -------
+    dict
+        ``terms`` (names), ``costs`` ``(n_moves, n_draws, n_deltas, n_terms)``,
+        ``outside`` ``(n_moves, n_draws, n_deltas)``, ``moves``, ``deltas``.
+    """
+    from ..priors import SpatialPriorSet, GMRFPrior
+    lvl = verbosity(verbose, model)
+    layout = model.layout
+    dtype = _float_dtype()
+    lp, _, _ = model.build_log_posterior_fn(observations, sps,
+                                            spatial_priors=spatial_priors, u_ref="init")
+    loglike = jax.jit(lp.physical.log_likelihood)
+    param_prior = layout.build_log_prior()
+    terms = [("likelihood", loglike),
+             ("parameter priors", jax.jit(lambda th: param_prior(th)))]
+    sp = (SpatialPriorSet(spatial_priors) if spatial_priors is not None
+          and not isinstance(spatial_priors, SpatialPriorSet) else spatial_priors)
+    for prior in ([] if sp is None else sp.priors):
+        if any(c.__name__ == "GMRFPrior" for c in type(prior).__mro__):
+            for name, lam in prior.smoothing.items():
+                single = GMRFPrior({name: lam})
+                terms.append((f"GMRF {name}", jax.jit(
+                    lambda th, s=single: s.log_prior(layout.unpack(th, xp=jnp), layout))))
+        else:
+            terms.append((type(prior).__name__, jax.jit(
+                lambda th, s=prior: s.log_prior(layout.unpack(th, xp=jnp), layout))))
+    T = {k: jnp.asarray(moves[k]) for k in TRANSPORT_ARRAYS}
+    T["scale"] = T["scale"].astype(dtype)
+    lo, hi = layout.bounds()
+    if move_index is None:
+        n_pat = int(np.asarray(moves["phi"]).shape[0])
+        move_index = list(range(0, len(moves["labels"]), n_pat))
+    tmap = jax.jit(lambda th, j, d: transport_map(th, T, j, d))
+    thetas = np.atleast_2d(np.asarray(thetas, dtype=float))
+    costs = np.zeros((len(move_index), len(thetas), len(deltas), len(terms)))
+    outside = np.zeros((len(move_index), len(thetas), len(deltas)), dtype=int)
+    for a, j in enumerate(move_index):
+        for b, th in enumerate(thetas):
+            th0 = jnp.asarray(th, dtype=dtype)
+            v0 = [float(f(th0)) for _, f in terms]
+            for c, dl in enumerate(deltas):
+                th1 = tmap(th0, jnp.int32(j), jnp.asarray(dl, dtype=dtype))
+                t1 = np.asarray(th1)
+                outside[a, b, c] = int(np.sum((t1 < lo) | (t1 > hi)))
+                for k, (_, f) in enumerate(terms):
+                    costs[a, b, c, k] = float(f(th1)) - v0[k]
+    if lvl >= 1:
+        names = [t for t, _ in terms]
+        w = max(10, max(len(n) for n in names))
+        for a, j in enumerate(move_index):
+            print(f"[move costs] {moves['labels'][j]}  (mean over {len(thetas)} draws; "
+                  "change of each log term, nats)")
+            print("   " + f"{'delta':>7s} " + " ".join(f"{n:>{w}s}" for n in names)
+                  + f" {'outside':>8s}")
+            for c, dl in enumerate(deltas):
+                vals = np.mean(costs[a, :, c], axis=0)
+                print("   " + f"{dl:+7.2f} " + " ".join(
+                    f"{v:>{w}.1f}" if np.isfinite(v) else f"{'-inf':>{w}s}" for v in vals)
+                    + f" {np.mean(outside[a, :, c]):8.1f}")
+    return {"terms": [t for t, _ in terms], "costs": costs, "outside": outside,
+            "moves": move_index, "deltas": list(deltas)}

@@ -15,7 +15,7 @@ try:
                           make_region_classifier, load_smc_checkpoint)
     from .jax_transport import (find_degeneracies, build_ridges,
                                 make_transport_moves, region_occupancy,
-                                heat_capacity)
+                                heat_capacity, transport_move_costs)
 except ImportError:
     pass
 
@@ -34,7 +34,7 @@ __all__ = ["fit_model", "lnprobfn",
            "run_tempered_smc", "sample_joint_prior", "make_region_classifier",
            "load_smc_checkpoint",
            "find_degeneracies", "build_ridges", "make_transport_moves",
-           "region_occupancy", "heat_capacity",
+           "region_occupancy", "heat_capacity", "transport_move_costs",
            "profile_forward_model", "diagnose_posterior",
            "compare_chains", "split_rhat",
            # below should all be removed/deprecated
