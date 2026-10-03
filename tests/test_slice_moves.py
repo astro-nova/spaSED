@@ -1,0 +1,63 @@
+"""The JAX slice update used for collective moves, on a known bounded target."""
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+jnp = jax.numpy
+pytest.importorskip("blackjax")
+
+from spased.fitting.jax_sampling import _slice_line_update, _slice_sweep
+
+
+M_T = np.array([0.05, 0.9])                       # near-bound, correlated
+Q_T = np.array([[50.0, 35.0], [35.0, 50.0]])
+DIRS = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, -1.0]]) / np.array(
+    [[1.0], [1.0], [np.sqrt(2)], [np.sqrt(2)]])
+
+
+def _log_density(th):
+    d = th - jnp.asarray(M_T, th.dtype)
+    return -0.5 * d @ jnp.asarray(Q_T, th.dtype) @ d
+
+
+def _exact_moments():
+    g = np.linspace(0, 1, 1501)
+    g1, g2 = np.meshgrid(g, g, indexing="ij")
+    d1, d2 = g1 - M_T[0], g2 - M_T[1]
+    p = np.exp(-0.5 * (Q_T[0, 0] * d1**2 + 2 * Q_T[0, 1] * d1 * d2 + Q_T[1, 1] * d2**2))
+    p /= p.sum()
+    mean = np.array([(p * g1).sum(), (p * g2).sum()])
+    var = np.array([(p * g1**2).sum(), (p * g2**2).sum()]) - mean**2
+    return mean, var
+
+
+def test_slice_sweep_samples_bounded_target():
+    lo, hi = jnp.zeros(2), jnp.ones(2)
+    patterns = jnp.asarray(DIRS, dtype=jnp.float32)
+
+    def step(th, key):
+        th, _, _ = _slice_sweep(key, th, patterns, 4, _log_density, lo, hi,
+                                jnp.float32(0.1), 8)
+        return th, th
+
+    keys = jax.random.split(jax.random.PRNGKey(0), 40000)
+    _, draws = jax.lax.scan(jax.jit(step), jnp.array([0.5, 0.5], jnp.float32), keys)
+    draws = np.asarray(draws, dtype=np.float64)[2000:]
+    assert np.all((draws > 0) & (draws < 1))
+    mean, var = _exact_moments()
+    batch_err = draws.reshape(50, -1, 2).mean(axis=1).std(axis=0) / np.sqrt(50)
+    np.testing.assert_array_less(np.abs(draws.mean(0) - mean), 5 * batch_err + 1e-4)
+    np.testing.assert_allclose(draws.var(0), var, rtol=0.05)
+
+
+def test_slice_update_outside_box_does_nothing():
+    lo, hi = jnp.array([0.2, 0.0]), jnp.ones(2)
+    th = jnp.array([0.1, 0.5])                    # first coordinate below lo
+    new, a = _slice_line_update(jax.random.PRNGKey(1), th, jnp.array([1.0, 0.0]),
+                                _log_density, lo, hi, 0.1, 8)
+    assert float(a) == 0.0
+    np.testing.assert_array_equal(np.asarray(new), np.asarray(th))
+    # a direction not touching the out-of-box coordinate still moves
+    new, a = _slice_line_update(jax.random.PRNGKey(2), th, jnp.array([0.0, 1.0]),
+                                _log_density, lo, hi, 0.1, 8)
+    assert float(new[0]) == float(th[0])

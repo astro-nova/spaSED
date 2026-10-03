@@ -34,8 +34,6 @@ Entry points:
 import os
 import time
 import pickle
-import inspect
-import warnings
 
 import numpy as np
 import jax
@@ -618,74 +616,221 @@ def _gmrf_smoothing(spatial_priors, model):
         if isinstance(p, GMRFPrior):
             for name, lam in p.smoothing.items():
                 if name in model.theta_index and name in model.layout.spatial_names:
-                    out[name] = float(lam)
+                    out[name] = out.get(name, 0.0) + float(lam)
     return out
 
 
-def _dispersed_constant_starts(model, n, rng):
-    """Constant fields per parameter at random levels (zero GMRF penalty).
+def _u_of_theta(theta, lo, hi):
+    """Bare-bijection u of theta (numpy, elementwise; matches the model's bijection)."""
+    fl, fh = np.isfinite(lo), np.isfinite(hi)
+    w = np.where(fl & fh, hi - lo, 1.0)
+    t = np.clip((theta - np.where(fl, lo, 0.0)) / w, 1e-12, 1 - 1e-12)
+    return np.where(fl & fh, np.log(t) - np.log1p(-t),
+           np.where(fl, np.log(np.maximum(theta - np.where(fl, lo, 0.0), 1e-30)),
+           np.where(fh, -np.log(np.maximum(np.where(fh, hi, 0.0) - theta, 1e-30)),
+                    theta)))
 
-    Bounded parameters: uniform over the central 80% of the bounds. Others:
-    the median of the current value +- 2 prior scales.
+
+def _dtheta_du(theta, lo, hi):
+    """Derivative of the bijection at theta (numpy, elementwise)."""
+    fl, fh = np.isfinite(lo), np.isfinite(hi)
+    w = np.where(fl & fh, hi - lo, 1.0)
+    t = np.clip((theta - np.where(fl, lo, 0.0)) / w, 1e-6, 1 - 1e-6)
+    return np.where(fl & fh, w * t * (1 - t),
+           np.where(fl, theta - np.where(fl, lo, 0.0),
+           np.where(fh, np.where(fh, hi, 0.0) - theta, 1.0)))
+
+
+def _sample_box_gmrf(n, n_y, n_x, a, b, alpha, rng, max_tries=None):
+    """Exact, independent draws of one map from
+    ``p(x) ∝ exp(-alpha/2 x^T L x) 1{a <= x_i <= b}``.
+
+    ``L`` is the 4-neighbour grid Laplacian with each edge once (the
+    :class:`GMRFPrior` convention) and ``alpha = lambda / s^2``. Write
+    ``x = m 1 + r`` with ``mean(r) = 0``: ``L 1 = 0``, so the energy depends
+    on ``r`` only, and ``r`` restricted to the zero-mean subspace is a proper
+    Gaussian, diagonal in the orthonormal 2D DCT (eigenvalues
+    ``4 sin^2(pi k_y / 2 n_y) + 4 sin^2(pi k_x / 2 n_x)``). Proposing
+    ``m ~ U(a, b)`` independently gives a density proportional to the target
+    on the slab ``a <= mean(x) <= b``, which contains the box, so accepting
+    the maps inside the box is exact rejection sampling. With ``m``
+    integrated out: accept ``r`` with probability
+    ``max(0, (b - a) - (max r - min r)) / (b - a)``, then draw ``m``
+    uniformly on ``[a - min r, b - max r]``. Drawing a feasible ``m`` for
+    every ``r`` without that acceptance step would be wrong.
+
+    Returns ``(x, acceptance)`` with ``x`` of shape ``(n, n_y, n_x)``.
     """
-    lo, hi = model.layout.bounds()
-    scales = model.layout.prior_scales()
-    theta = np.asarray(model.theta, dtype=np.float64)
-    starts = np.tile(theta, (n, 1))
+    from scipy.fft import idctn
+    width = float(b) - float(a)
+    if alpha <= 0:
+        return rng.uniform(a, b, size=(n, n_y, n_x)), 1.0
+    ky = np.arange(n_y)[:, None]
+    kx = np.arange(n_x)[None, :]
+    mu = (4 * np.sin(np.pi * ky / (2 * n_y)) ** 2
+          + 4 * np.sin(np.pi * kx / (2 * n_x)) ** 2)
+    scale = np.zeros_like(mu)
+    scale[mu > 0] = 1.0 / np.sqrt(alpha * mu[mu > 0])   # constant mode: 0
+    max_tries = max_tries or 10000 * n
+    out, n_out, tried = [], 0, 0
+    while n_out < n:
+        m = max(2 * (n - n_out), 64)
+        r = idctn(rng.normal(size=(m, n_y, n_x)) * scale, type=2,
+                  norm="ortho", axes=(1, 2))
+        r_lo, r_hi = r.min(axis=(1, 2)), r.max(axis=(1, 2))
+        keep = rng.uniform(size=m) * width < np.maximum(0.0, width - (r_hi - r_lo))
+        tried += m
+        if keep.any():
+            level = rng.uniform(a - r_lo[keep], b - r_hi[keep])
+            out.append(r[keep] + level[:, None, None])
+            n_out += int(keep.sum())
+        if tried >= max_tries and n_out < n:
+            raise RuntimeError(
+                f"box-GMRF rejection: {n_out} of {n} draws after {tried} "
+                "proposals; the smoothing is too weak for the box")
+    return np.concatenate(out)[:n], n_out / tried
+
+
+def _exact_prior_plan(model, spatial_priors):
+    """Plan for exact prior draws, or ``(None, reason)``.
+
+    Applies when every free parameter has a Uniform/TopHat prior with the
+    same bounds in every pixel (per component), and the only spatial priors
+    are :class:`GMRFPrior`: the joint prior is then a product of independent
+    box-truncated GMRF maps (and uniform shared parameters).
+    """
+    from ..priors.distributions import Uniform
+    if spatial_priors is not None:
+        for p in spatial_priors.priors:
+            if not isinstance(p, GMRFPrior):
+                return None, f"spatial prior {type(p).__name__}"
+    smoothing = _gmrf_smoothing(spatial_priors, model)
+    layout = model.layout
+    n_y, n_x = layout.grid_shape
+    lo, hi = layout.bounds()
+    all_idx = np.arange(model.ndim)
+    plan = []
     for name, index in model.theta_index.items():
-        idx = np.arange(model.ndim)[index].reshape(-1)
-        shape = model.layout.field_shape(name)
-        n_comp = shape[-1] if (name in model.layout.spatial_names and len(shape) == 3) else 1
-        comp = (np.arange(idx.size) % n_comp if name in model.layout.spatial_names
-                else np.arange(idx.size))
+        spec = layout.spec(name)
+        if not isinstance(spec.prior, Uniform):
+            return None, f"{name} has a {type(spec.prior).__name__} prior"
+        idx = all_idx[index].reshape(-1)
+        if not (np.all(np.isfinite(lo[idx])) and np.all(np.isfinite(hi[idx]))):
+            return None, f"{name} has unbounded components"
+        if name not in layout.spatial_names:
+            plan.append(("shared", name, None, idx, lo[idx], hi[idx], 0.0))
+            continue
+        npp = int(layout.n_per_pixel[name])
+        idx3 = idx.reshape(n_y, n_x, npp)
+        prec = GMRFPrior({name: smoothing.get(name, 0.0)}).precision(name, layout)
+        for c in range(npp):
+            sel = idx3[..., c].reshape(-1)
+            if np.ptp(lo[sel]) > 0 or np.ptp(hi[sel]) > 0:
+                return None, f"{name} bounds vary across pixels"
+            plan.append(("spatial", name, c, sel, float(lo[sel[0]]),
+                         float(hi[sel[0]]), float(np.ravel(prec)[c])))
+    return plan, None
+
+
+def _prior_starts(model, smoothing, n, rng):
+    """Approximate prior draws in bare-bijection u, as chain starts.
+
+    Per parameter (and component): a map-wide level -- a uniform fraction of
+    the bounds for bounded parameters, the median +- 2 prior scales
+    otherwise -- plus, for spatial parameters, texture: a GMRF draw at the
+    prior's own precision (constant mode removed) for smoothed parameters,
+    independent prior-scale noise for the others, mapped to u by the
+    bijection's local derivative. Every mode then starts with roughly its
+    prior spread across chains, so the cross-chain variance is a usable
+    first metric.
+    """
+    from ..priors.gmrf_prior import gmrf_whiten_inverse
+    layout = model.layout
+    n_y, n_x = layout.grid_shape
+    lo, hi = layout.bounds()
+    scales = layout.prior_scales()
+    theta = np.asarray(model.theta, dtype=np.float64)
+    u = np.tile(_u_of_theta(theta, lo, hi), (n, 1))
+    all_idx = np.arange(model.ndim)
+    for name, index in model.theta_index.items():
+        idx = all_idx[index].reshape(-1)
+        spatial = name in layout.spatial_names
+        npp = int(layout.n_per_pixel[name]) if spatial else 1
+        comp = np.arange(idx.size) % npp if spatial else np.arange(idx.size)
+        level = np.empty((n, idx.size))
         for c in np.unique(comp):
-            sel = idx[comp == c]
-            l, h = lo[sel], hi[sel]
+            sel = comp == c
+            l, h = lo[idx[sel]], hi[idx[sel]]
             if np.all(np.isfinite(l) & np.isfinite(h)):
-                # same fraction of each element's (possibly varying) bounds
-                f = rng.uniform(0.1, 0.9, size=n)[:, None]
-                starts[:, sel] = l + f * (h - l)
-                continue
-            v = np.median(theta[sel]) + scales[sel[0]] * rng.uniform(-2, 2, size=n)
-            v = np.broadcast_to(v[:, None], (n, sel.size))
-            v = np.where(np.isfinite(l), np.maximum(v, l + 1e-3 * scales[sel]), v)
-            v = np.where(np.isfinite(h), np.minimum(v, h - 1e-3 * scales[sel]), v)
-            starts[:, sel] = v
-    return starts
+                f = rng.uniform(0.02, 0.98, size=(n, 1))
+                level[:, sel] = l + f * (h - l)
+            else:
+                v = (np.median(theta[idx[sel]])
+                     + scales[idx[sel][0]] * rng.uniform(-2, 2, size=(n, 1)))
+                v = np.where(np.isfinite(l), np.maximum(v, l + 1e-3 * scales[idx[sel]]), v)
+                v = np.where(np.isfinite(h), np.minimum(v, h - 1e-3 * scales[idx[sel]]), v)
+                level[:, sel] = v
+        u_level = _u_of_theta(level, lo[idx], hi[idx])
+        if spatial:
+            if name in smoothing:
+                prec = GMRFPrior({name: smoothing[name]}).precision(name, layout)
+                z = rng.normal(size=(n, idx.size))
+                noise = np.stack([np.asarray(gmrf_whiten_inverse(
+                    jnp.asarray(z[k], dtype=_float_dtype()), prec, n_y, n_x,
+                    n_per_pixel=npp, zero_mode_var=0.0)) for k in range(n)])
+            else:
+                noise = rng.normal(size=(n, idx.size)) * scales[idx]
+            u_level = u_level + noise / _dtheta_du(level, lo[idx], hi[idx])
+        u[:, idx] = u_level
+    return u
 
 
 def sample_joint_prior(observations, model, sps, spatial_priors=None,
-                       n_draws=128, num_warmup=1000, num_steps=3000,
-                       whiten=True, max_tree_depth=6, target_acceptance=0.8,
-                       trace_every=10, regions=None, rng_seed=0, verbose=None):
+                       n_draws=128, method="auto", num_adapt=600,
+                       adapt_rounds=3, num_steps=3000, max_tree_depth=6,
+                       target_acceptance=0.8, trace_every=10, regions=None,
+                       rng_seed=0, verbose=None):
     """Independent draws of the scene model's full joint prior.
 
-    Runs ``n_draws`` prior-only NUTS chains in parallel (vmapped; the prior
+    ``method="exact"`` (used by ``"auto"`` whenever it applies): when every
+    free parameter has a TopHat/Uniform prior with the same bounds in every
+    pixel and the only spatial priors are :class:`GMRFPrior`, the joint
+    prior is a product of independent box-truncated GMRF maps, and each map
+    is drawn exactly and independently by rejection (:func:`_sample_box_gmrf`;
+    acceptance ~65% at lambda = 50, ~75% at lambda = 100 on 69x69). No
+    chains, no convergence check; ``acceptance`` reports the rate per map.
+
+    ``method="nuts"`` (the fallback for other priors) runs ``n_draws``
+    prior-only NUTS chains in parallel (vmapped; the prior
     costs nothing next to the forward model) and keeps each chain's final
     state. The density is exactly the prior part of the sampler's posterior
     (parameter priors x spatial priors x bijection Jacobian), so the draws
     are the beta = 0 population for likelihood tempering.
 
-    Chains start from constant fields at dispersed levels (overdispersed in
-    the smooth modes a GMRF leaves to the bounds; a bounded parameter starts
-    at the same fraction of its bounds in every pixel). The step size and a
-    diagonal inverse mass matrix come from window adaptation on one chain.
-    Check ``rhat`` (split R-hat across chains over the second half of the
-    run, on regional-mean summaries) before using the draws; increase
-    ``num_steps`` if any is above ~1.01.
+    **Coordinates.** Each free spatial parameter is sampled through its
+    orthonormal 2D DCT (in bare-bijection u), so every spatial mode -- the
+    map-wide level, the gradients across the map, the texture -- is one
+    coordinate, and a *diagonal* inverse mass matrix gives each mode its own
+    scale. That matters because under a GMRF prior the map-wide level is
+    held only by the bounds and is ~sqrt(n_pix) times wider than the
+    texture; in pixel (or GMRF-whitened) coordinates a diagonal metric
+    cannot scale it, and chains random-walk the level for thousands of
+    iterations. The per-mode variances are the variance over all chains and
+    iterations of each adaptation round (``adapt_rounds`` rounds of
+    ``num_adapt / adapt_rounds`` iterations), with the step size from dual
+    averaging on the chains' mean acceptance.
+
+    Chains start from approximate prior draws (:func:`_prior_starts`:
+    dispersed map levels plus GMRF texture). Check ``max_rhat`` (split R-hat
+    across chains over the second half of the run, on regional-mean
+    summaries) before using the draws; increase ``num_steps`` if it is above
+    ~1.01.
 
     Parameters
     ----------
     max_tree_depth : int
         Default 6 (at most 63 leapfrog steps). The chains run in lockstep,
-        so every iteration costs the longest tree among them: a few chains
-        in awkward places (near the bounds, where the sigmoid stretches the
-        geometry) at depth 10 made each iteration ~1000 steps for all 128.
-        Shorter trees mix less per iteration; the R-hat check decides.
-    whiten : bool
-        Sample spatial parameters with a GMRF prior in DCT-whitened
-        coordinates (``whiten_gmrf`` at the prior's own lambda). The draws
-        are returned in bare-bijection coordinates either way.
+        so every iteration costs the longest tree among them.
 
     Returns
     -------
@@ -693,10 +838,13 @@ def sample_joint_prior(observations, model, sps, spatial_priors=None,
         ``u`` (bare-bijection unconstrained draws, ``(n_draws, ndim)``),
         ``theta`` (physical), ``summary_trace`` ``(n_records, n_draws,
         n_summ)``, ``summary_names``, ``rhat`` and ``ess`` (name -> value),
-        ``max_rhat``, ``step_size``, ``mean_steps``, ``divergences``,
-        ``seconds``.
+        ``max_rhat``, ``step_size``, ``inverse_mass_matrix`` (per DCT
+        coordinate), ``mean_steps``, ``max_steps_fraction_saturated``,
+        ``divergences``, ``seconds``.
     """
     import blackjax
+    from blackjax.adaptation.step_size import dual_averaging_adaptation
+    from ..priors.gmrf_prior import _dct2_spatial, _idct2_spatial
     from .diagnostics import split_rhat, _ess
 
     lvl = verbosity(verbose, model)
@@ -704,89 +852,180 @@ def sample_joint_prior(observations, model, sps, spatial_priors=None,
         spatial_priors = SpatialPriorSet(spatial_priors)
     dtype = _float_dtype()
     t0 = time.time()
-    whiten_gmrf = _gmrf_smoothing(spatial_priors, model) if whiten else {}
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)   # bounded-whitening note
-        lp_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
-            observations, sps, spatial_priors=spatial_priors,
-            whiten_gmrf=whiten_gmrf or None)
-    logdensity = lp_fn.log_prior
-    to_u = getattr(constrain_fn, "z_to_u", lambda z: z)
+    layout = model.layout
+    n_y, n_x = layout.grid_shape
+    ndim = model.ndim
+
+    if method not in ("auto", "exact", "nuts"):
+        raise ValueError(f"sample_joint_prior: unknown method {method!r}")
+    plan, reason = (_exact_prior_plan(model, spatial_priors)
+                    if method != "nuts" else (None, "method='nuts'"))
+    if method == "exact" and plan is None:
+        raise ValueError(f"sample_joint_prior: exact draws do not apply ({reason})")
+    if plan is not None:
+        rng = np.random.default_rng(rng_seed)
+        theta = np.empty((n_draws, ndim))
+        acceptance = {}
+        for kind, name, c, idx, a, b, alpha in plan:
+            if kind == "shared":
+                theta[:, idx] = rng.uniform(a, b, size=(n_draws, idx.size))
+                continue
+            x, rate = _sample_box_gmrf(n_draws, n_y, n_x, a, b, alpha, rng)
+            theta[:, idx] = x.reshape(n_draws, -1)
+            acceptance[name if c == 0 and layout.n_per_pixel[name] == 1
+                       else f"{name}_{c}"] = rate
+        lo, hi = layout.bounds()
+        out = {"u": _u_of_theta(theta, lo, hi), "theta": theta,
+               "method": "exact", "acceptance": acceptance, "max_rhat": None,
+               "seconds": time.time() - t0}
+        if lvl >= 1:
+            print(f"[prior] {n_draws} exact independent draws in "
+                  f"{out['seconds']:.1f} s; acceptance "
+                  + ", ".join(f"{k} {v:.2f}" for k, v in acceptance.items()))
+        return out
+    if lvl >= 1:
+        print(f"[prior] exact draws do not apply ({reason}); prior-only NUTS")
+
+    lp_fn, constrain_fn, _ = model.build_log_posterior_fn(
+        observations, sps, spatial_priors=spatial_priors)
+    log_prior_u = lp_fn.log_prior          # bare u: no reparameterization
+
+    fields = []
+    for name in layout.spatial_names:
+        if name in model.theta_index:
+            fields.append((jnp.asarray(np.arange(ndim)[model.theta_index[name]]),
+                           int(layout.n_per_pixel[name])))
+
+    def y_to_u(y):
+        u = y
+        for idx, npp in fields:
+            u = u.at[idx].set(_idct2_spatial(
+                y[idx].reshape(n_y, n_x, npp)).reshape(-1))
+        return u
+
+    def u_to_y(u):
+        y = u
+        for idx, npp in fields:
+            y = y.at[idx].set(_dct2_spatial(
+                u[idx].reshape(n_y, n_x, npp)).reshape(-1))
+        return y
+
+    def logdensity(y):                      # orthonormal map: unit Jacobian
+        return log_prior_u(y_to_u(y))
 
     rng = np.random.default_rng(rng_seed)
-    starts = _dispersed_constant_starts(model, n_draws, rng)
-    pos0 = jax.vmap(unconstrain_fn)(jnp.asarray(starts, dtype=dtype))
+    u0 = _prior_starts(model, _gmrf_smoothing(spatial_priors, model), n_draws, rng)
+    y0 = jax.vmap(u_to_y)(jnp.asarray(u0, dtype=dtype))
 
-    kw = dict(initial_step_size=0.1, target_acceptance_rate=target_acceptance,
-              is_mass_matrix_diagonal=True, max_num_doublings=max_tree_depth)
-    if "progress_bar" in inspect.signature(blackjax.window_adaptation).parameters:
-        kw["progress_bar"] = lvl >= 1
-    if lvl >= 1:
-        print(f"[prior] window adaptation on one chain ({num_warmup} steps)", flush=True)
-    warmup = blackjax.window_adaptation(blackjax.nuts, logdensity, **kw)
-    key = jax.random.PRNGKey(rng_seed)
-    key, wkey = jax.random.split(key)
-    (_, params), _ = warmup.run(wkey, pos0[0], num_steps=num_warmup)
-    kernel = blackjax.nuts(logdensity, params["step_size"],
-                           params["inverse_mass_matrix"],
-                           max_num_doublings=max_tree_depth)
-    states = jax.vmap(kernel.init)(pos0)
-    step = jax.jit(jax.vmap(kernel.step))
+    def _floor(var):
+        return jnp.maximum(var, 1e-6 * jnp.median(var))
+
+    imm = _floor(jnp.var(y0, axis=0))
+    states = jax.vmap(lambda p: blackjax.mcmc.nuts.init(p, logdensity))(y0)
+
+    @jax.jit
+    def step(keys, states, eps, imm):
+        kern = blackjax.nuts(logdensity, eps, imm, max_num_doublings=max_tree_depth)
+        return jax.vmap(kern.step)(keys, states)
 
     A, snames = summary_matrix(model, regions=regions)
     A_j = jnp.asarray(A, dtype=dtype)
-    summarize = jax.jit(lambda P: jnp.matmul(jax.vmap(constrain_fn)(P), A_j,
-                                             precision=_HIGHEST))
-    trace, n_steps, n_max, n_div = [], [], [], 0
+    summarize = jax.jit(lambda P: jnp.matmul(
+        jax.vmap(lambda y: constrain_fn(y_to_u(y)))(P), A_j, precision=_HIGHEST))
+
     bar = None
+    total = int(num_adapt) + int(num_steps)
     if lvl >= 1:
         try:
             from tqdm.auto import tqdm
-            bar = tqdm(total=int(num_steps), desc=f"[prior] {n_draws} chains")
+            bar = tqdm(total=total, desc=f"[prior] {n_draws} chains, adapting")
         except ImportError:
             pass
-    for i in range(int(num_steps)):
-        key, sub = jax.random.split(key)
-        states, info = step(jax.random.split(sub, n_draws), states)
+    key = jax.random.PRNGKey(rng_seed)
+    saturated = 2 ** int(max_tree_depth) - 1
+    n_steps, n_max, n_div = [], [], 0
+    eps = 0.5
+
+    def _record(info, i, phase):
+        nonlocal n_div
         n_steps.append(float(jnp.mean(info.num_integration_steps)))
         n_max.append(int(jnp.max(info.num_integration_steps)))
         n_div += int(jnp.sum(info.is_divergent))
-        if trace_every and (i % int(trace_every) == 0 or i == num_steps - 1):
-            trace.append(np.asarray(summarize(states.position), dtype=np.float64))
         if bar is not None:
             bar.update(1)
-            if i % 20 == 0 or i == num_steps - 1:
-                bar.set_postfix(leapfrog=f"{np.mean(n_steps[-100:]):.0f}",
+            if i % 20 == 0:
+                bar.set_postfix(eps=f"{eps:.3g}", leapfrog=f"{np.mean(n_steps[-100:]):.0f}",
                                 max=int(np.max(n_max[-100:])), div=n_div)
-        elif lvl >= 1 and (i + 1) % max(1, int(num_steps) // 10) == 0:
-            print(f"[prior] {i + 1}/{num_steps} steps "
-                  f"({np.mean(n_steps[-100:]):.0f} leapfrog/step, max "
-                  f"{np.max(n_max[-100:])}, "
+        elif lvl >= 1 and (i + 1) % max(1, total // 10) == 0:
+            print(f"[prior] {phase} {i + 1}/{total} ({np.mean(n_steps[-100:]):.0f} "
+                  f"leapfrog/step, max {np.max(n_max[-100:])}, "
                   f"{time.time() - t0:.0f} s)", flush=True)
+
+    # ---- adaptation rounds: per-mode variance across chains + step size ----
+    per_round = max(1, int(num_adapt) // max(1, int(adapt_rounds)))
+    it = 0
+    for r in range(int(adapt_rounds) if num_adapt else 0):
+        da_init, da_update, da_final = dual_averaging_adaptation(target_acceptance)
+        da = da_init(eps)
+        s1 = jnp.zeros((ndim,), dtype)
+        s2 = jnp.zeros((ndim,), dtype)
+        n_acc = 0
+        for j in range(per_round):
+            key, sub = jax.random.split(key)
+            eps = float(np.exp(da.log_step_size))
+            states, info = step(jax.random.split(sub, n_draws), states,
+                                jnp.asarray(eps, dtype), imm)
+            da = da_update(da, jnp.mean(info.acceptance_rate))
+            if j >= per_round // 2:          # second half of the round
+                s1 = s1 + jnp.sum(states.position, axis=0)
+                s2 = s2 + jnp.sum(states.position ** 2, axis=0)
+                n_acc += n_draws
+            _record(info, it, "adapt")
+            it += 1
+        mean = s1 / n_acc
+        imm = _floor(s2 / n_acc - mean ** 2)
+        eps = float(da_final(da))
+    if bar is not None:
+        bar.set_description(f"[prior] {n_draws} chains, sampling")
+
+    # ---- sampling ----
+    eps_j = jnp.asarray(eps, dtype)
+    trace = []
+    n_adapt_steps = len(n_steps)
+    for i in range(int(num_steps)):
+        key, sub = jax.random.split(key)
+        states, info = step(jax.random.split(sub, n_draws), states, eps_j, imm)
+        if trace_every and (i % int(trace_every) == 0 or i == num_steps - 1):
+            trace.append(np.asarray(summarize(states.position), dtype=np.float64))
+        _record(info, it, "sample")
+        it += 1
     if bar is not None:
         bar.close()
+
     trace = np.stack(trace)                       # (n_rec, n_draws, n_summ)
     second = trace[trace.shape[0] // 2:]
     rhat = {nm: split_rhat(second[:, :, j].T) for j, nm in enumerate(snames)}
     ess = {nm: _ess(second[:, :, j].T) for j, nm in enumerate(snames)}
-    u = np.asarray(jax.vmap(to_u)(states.position))
-    theta = np.asarray(jax.vmap(constrain_fn)(states.position))
+    u = np.asarray(jax.vmap(y_to_u)(states.position))
+    theta = np.asarray(jax.vmap(constrain_fn)(jnp.asarray(u, dtype=dtype)))
     max_rhat = float(np.nanmax(list(rhat.values())))
+    n_max_s = np.asarray(n_max[n_adapt_steps:])
     out = {"u": u, "theta": theta, "summary_trace": trace,
            "summary_names": snames, "rhat": rhat, "ess": ess,
-           "max_rhat": max_rhat, "step_size": float(params["step_size"]),
-           "mean_steps": float(np.mean(n_steps)),
-           "max_steps_fraction_saturated": float(np.mean(
-               np.asarray(n_max) >= 2 ** int(max_tree_depth) - 1)),
-           "divergences": n_div,
-           "whiten_gmrf": whiten_gmrf, "seconds": time.time() - t0}
+           "max_rhat": max_rhat, "method": "nuts", "step_size": eps,
+           "inverse_mass_matrix": np.asarray(imm),
+           "mean_steps": float(np.mean(n_steps[n_adapt_steps:])),
+           "max_steps_fraction_saturated": float(np.mean(n_max_s >= saturated)),
+           "divergences": n_div, "seconds": time.time() - t0}
     if lvl >= 1:
         worst = sorted(rhat.items(), key=lambda kv: -np.nan_to_num(kv[1]))[:4]
         print(f"[prior] {n_draws} draws in {out['seconds'] / 60:.1f} min; "
               f"max split R-hat {max_rhat:.3f} (worst: "
               + ", ".join(f"{k} {v:.3f}" for k, v in worst)
               + f"); min ESS {np.nanmin(list(ess.values())):.0f}; "
-              f"{n_div} divergences")
+              f"step {eps:.3g}, {out['mean_steps']:.0f} leapfrog/step, "
+              f"{100 * out['max_steps_fraction_saturated']:.0f}% iterations "
+              f"saturated; {n_div} divergences")
         if max_rhat > 1.01:
             print("[prior] WARNING: chains have not mixed; the draws are not "
                   "independent prior draws. Increase num_steps.")

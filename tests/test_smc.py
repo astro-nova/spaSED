@@ -10,7 +10,7 @@ from jax.scipy.special import logsumexp
 
 from spased.fitting.jax_smc import (tempered_smc, _next_dbeta,
                                     _systematic_resample, _normalized,
-                                    _ess_fraction)
+                                    _ess_fraction, _sample_box_gmrf)
 
 D = 4
 PRIOR_SD = 4.0
@@ -103,3 +103,35 @@ def test_systematic_resample_counts():
     counts = np.bincount(idx, minlength=4)
     np.testing.assert_array_equal(counts[:2], [2, 1])
     assert counts[2] + counts[3] == 1
+
+
+def _box_gmrf_stats(x, w=None):
+    """Moments of (n, 3, 3) maps: corner and centre, neighbour steps, mean."""
+    dv = (x[:, 1:, :] - x[:, :-1, :]) ** 2
+    return [np.average(x[:, 0, 0], weights=w),
+            np.average(x[:, 1, 1] ** 2, weights=w),
+            np.average(dv.mean(axis=(1, 2)), weights=w),
+            np.average(x.mean(axis=(1, 2)) ** 2, weights=w)]
+
+
+@pytest.mark.parametrize("a, b, alpha", [(0.0, 1.0, 3.0), (-2.0, 1.0, 0.35)])
+def test_box_gmrf_rejection_is_exact(a, b, alpha):
+    """Exact draws vs. uniform-box importance sampling with the GMRFPrior
+    energy written as explicit edge sums (each edge once)."""
+    rng = np.random.default_rng(3)
+    x, rate = _sample_box_gmrf(40000, 3, 3, a, b, alpha, rng)
+    assert x.shape == (40000, 3, 3) and 0 < rate <= 1
+    assert x.min() >= a and x.max() <= b
+    u = rng.uniform(a, b, size=(400000, 3, 3))
+    e = (((u[:, 1:, :] - u[:, :-1, :]) ** 2).sum(axis=(1, 2))
+         + ((u[:, :, 1:] - u[:, :, :-1]) ** 2).sum(axis=(1, 2)))
+    w = np.exp(-0.5 * alpha * (e - e.min()))
+    tol = 0.01 * (b - a) ** 2
+    np.testing.assert_allclose(_box_gmrf_stats(x), _box_gmrf_stats(u, w),
+                               atol=tol)
+
+
+def test_box_gmrf_without_smoothing_is_uniform():
+    x, rate = _sample_box_gmrf(1000, 4, 5, 2.0, 3.0, 0.0,
+                               np.random.default_rng(0))
+    assert rate == 1.0 and x.min() >= 2.0 and x.max() <= 3.0

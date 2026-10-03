@@ -140,8 +140,9 @@ def gmrf_whiten_inverse(z, lam, n_y, n_x, n_per_pixel=1, mu=None,
                         zero_mode_var=1.0):
     """Map whitened ``z ~ N(0, I)`` to ``x ~ N(0, Q^{-1})`` with ``Q = lam * L``.
 
-    ``L`` is the 2D Neumann Laplacian; the constant mode (μ=0) is given
-    a finite variance ``zero_mode_var`` to make the prior proper.
+    ``L`` is the 2D Neumann Laplacian. The GMRF does not penalize the
+    constant mode (μ=0); ``zero_mode_var`` only sets its scale in these
+    coordinates (a reparameterization, not an extra prior term).
 
     For multi-component parameters (``n_per_pixel > 1``) each component
     is whitened independently along the spatial axes — the DCT broadcasts
@@ -164,9 +165,10 @@ def gmrf_whiten_inverse(z, lam, n_y, n_x, n_per_pixel=1, mu=None,
     mu : jnp.ndarray, optional
         Precomputed eigenvalue grid from :func:`gmrf_dct_eigenvalues`.
     zero_mode_var : float, optional
-        Prior variance assigned to the constant offset mode (μ=0).
-        Default 1.0 — wide enough to defer to the bijection's bounds
-        without inflating the constant mode.
+        Scale (variance) of the constant offset mode (μ=0) in the whitened
+        coordinates. Default 1.0. Note that ``x`` is the map, so a unit
+        constant-mode coefficient moves the map mean by only
+        ``1 / sqrt(n_y n_x)``.
 
     Returns
     -------
