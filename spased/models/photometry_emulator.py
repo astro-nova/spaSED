@@ -496,7 +496,9 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
                          "max": err.max(axis=0),
                          "worst_point": X[np.argmax(err.max(axis=1))]}
         if verbose:
-            print("[emulator] random points, |Delta ln flux| per band:")
+            worst = {a["name"] + ("" if a["n_per_pixel"] == 1 else f"_{a['component']}"):
+                     round(float(v), 4) for a, v in zip(emu.inputs, out["random"]["worst_point"])}
+            print(f"[emulator] random points, |Delta ln flux| per band (worst at {worst}):")
             for b, name in enumerate(emu.band_names):
                 print(f"   {name:>12s}  median {out['random']['median'][b]:.1e}  "
                       f"p99 {out['random']['p99'][b]:.1e}  max {out['random']['max'][b]:.1e}")
@@ -508,7 +510,7 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
             model.emulator = emu
             emu_img, _ = model.predict(np.asarray(th), observations, sps=sm)
             model.emulator = None
-            dsig, dlnl = [], 0.0
+            dsig, dlnl_b, chi2_b, n_good = [], [], [], 0
             for o, a, b in zip(observations, full_img, emu_img):
                 a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
                 good = np.asarray(getattr(o, "mask", np.ones_like(a, bool)), dtype=bool)
@@ -517,13 +519,20 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
                 with np.errstate(invalid="ignore", divide="ignore"):
                     z = np.where(good, np.abs(b - a) / sig, 0.0)
                     ra, rb = (a - flux) / sig, (b - flux) / sig
-                    dlnl += -0.5 * float(np.nansum(np.where(good, rb**2 - ra**2, 0.0)))
+                    dlnl_b.append(-0.5 * float(np.nansum(np.where(good, rb**2 - ra**2, 0.0))))
+                    chi2_b.append(float(np.nansum(np.where(good, ra**2, 0.0))))
                 dsig.append(float(np.nanmax(z)))
-            out["thetas"].append({"max_dsigma": np.asarray(dsig), "dlnL": dlnl})
+                n_good += int(good.sum())
+            dlnl = float(np.sum(dlnl_b))
+            out["thetas"].append({"max_dsigma": np.asarray(dsig), "dlnL": dlnl,
+                                  "dlnL_band": np.asarray(dlnl_b),
+                                  "chi2_full_band": np.asarray(chi2_b), "n_good": n_good})
             if verbose:
-                print(f"[emulator] theta {len(out['thetas']) - 1}: dlnL {dlnl:+.3f}; "
-                      "max |Delta|/sigma per band "
-                      + " ".join(f"{v:.1e}" for v in dsig))
+                print(f"[emulator] theta {len(out['thetas']) - 1}: dlnL {dlnl:+.3f} "
+                      f"(full-model chi2 {np.sum(chi2_b):.4g} over {n_good} pixels)")
+                for name, v, d, c in zip(emu.band_names, dsig, dlnl_b, chi2_b):
+                    print(f"   {name:>12s}  max |Delta|/sigma {v:.1e}  dlnL {d:+9.3f}  "
+                          f"chi2 {c:.4g}")
     finally:
         model.emulator = saved
     return out
