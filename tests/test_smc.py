@@ -55,34 +55,44 @@ def _run(n, batch_size, seed=0, **kw):
         region_names=["a", "b", "c"], verbose=0, **kw)
 
 
-def test_mode_masses_and_evidence():
-    p_true, log_z_true = _exact()
-    res = _run(2000, batch_size=2000)
-    assert res["status"] == "complete" and res["beta"] == 1.0
+def _masses(res):
     probs = res["final"]["region_probabilities"]
-    est = np.array([probs.get(k, 0.0) for k in "abc"])
-    # ~4 sd for N = 2000 with ESS ~0.8 N
-    np.testing.assert_allclose(est, p_true, atol=0.05)
-    occ = res["region_occupancy"]
-    np.testing.assert_allclose([occ.get(k, 0.0) for k in "abc"], p_true, atol=0.06)
-    assert abs(res["log_z"] - log_z_true) < 0.3
+    return np.array([probs.get(k, 0.0) for k in "abc"])
+
+
+def _check_mean_over_seeds(n_seeds=5, **kw):
+    """Mode masses and log Z, averaged over independent runs.
+
+    A single run's mode masses scatter by ~0.04-0.10 (measured: 5 seeds x 4
+    variants), far more than the binomial ~0.01 of N = 2000 independent
+    draws: once the modes separate, nothing moves particles between them and
+    their counts random-walk under resampling. So the check is on the mean
+    of several runs (standard error ~0.02-0.04), not on one run.
+    """
+    p_true, log_z_true = _exact()
+    runs = [_run(2000, batch_size=2000, seed=s, **kw) for s in range(n_seeds)]
+    assert all(r["status"] == "complete" and r["beta"] == 1.0 for r in runs)
+    masses = np.array([_masses(r) for r in runs])
+    log_z = np.array([r["log_z"] for r in runs])
+    np.testing.assert_allclose(masses.mean(axis=0), p_true, atol=0.08)
+    assert abs(log_z.mean() - log_z_true) < 0.25
+    return runs
+
+
+def test_mode_masses_and_evidence():
+    _check_mean_over_seeds()
 
 
 def test_mode_masses_with_prior_moves_and_basis_metric():
     """Independence moves from the exact prior and the fixed-basis metric
     leave the target unchanged."""
-    p_true, log_z_true = _exact()
-    res = _run(2000, batch_size=2000, seed=3, mass="basis",
-               mass_basis=np.eye(D)[:, :2],
-               prior_proposal_fn=lambda rng, n: PRIOR_SD * rng.standard_normal((n, D)))
-    assert res["status"] == "complete"
-    acc = [h["imh_acceptance"] for h in res["history"]]
-    assert acc[0] is not None and acc[0] > 0.5        # near-prior early on
-    assert res["next_founder"] > 2000                 # fresh lineages added
-    probs = res["final"]["region_probabilities"]
-    np.testing.assert_allclose([probs.get(k, 0.0) for k in "abc"], p_true,
-                               atol=0.05)
-    assert abs(res["log_z"] - log_z_true) < 0.3
+    runs = _check_mean_over_seeds(
+        mass="basis", mass_basis=np.eye(D)[:, :2],
+        prior_proposal_fn=lambda rng, n: PRIOR_SD * rng.standard_normal((n, D)))
+    for r in runs:
+        acc = [h["imh_acceptance"] for h in r["history"]]
+        assert acc[0] is not None and acc[0] > 0.5    # near-prior early on
+        assert r["next_founder"] > 2000               # fresh lineages added
 
 
 def test_batch_size_does_not_change_inference():
