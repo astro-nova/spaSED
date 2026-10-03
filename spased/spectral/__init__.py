@@ -55,7 +55,7 @@ from . import presets
 
 def as_spectral_model(sps, backend=None):
     """Return ``sps`` if it is a SpectralModel, else wrap a legacy speculator basis."""
-    if isinstance(sps, SpectralModel):
+    if is_spectral_model(sps):
         return sps
     if hasattr(sps, "log_spectrum_batch") and hasattr(sps, "_param_map"):
         cached = getattr(sps, "_as_spectral_model", None)

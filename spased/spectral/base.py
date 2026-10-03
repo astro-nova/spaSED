@@ -54,7 +54,7 @@ from collections import OrderedDict
 import numpy as np
 
 
-__all__ = ["Parameter", "OPTIONAL", "Component", "Emitter", "Stage",
+__all__ = ["Parameter", "OPTIONAL", "Component", "Emitter", "Stage", "is_spectral_model",
            "Derived", "param_quantity", "SpectralModel", "SpectralOutput",
            "ChannelInfo", "Output",
            "get_xp", "is_jax", "pixel_param", "as_float", "backend_const", "LN10",
@@ -514,6 +514,16 @@ class SpectralOutput:
 
 
 _KIND_RANK = {"derived": 0, "emitter": 1, "stage": 2}
+
+
+def is_spectral_model(obj):
+    """``isinstance(obj, SpectralModel)``, robust to module reloading.
+
+    After ``importlib.reload`` / ``%autoreload`` an object built before the
+    reload is an instance of the *old* class object, so a plain isinstance
+    check against the new one fails; compare class names along the MRO.
+    """
+    return any(c.__name__ == "SpectralModel" for c in type(obj).__mro__)
 
 
 class SpectralModel:

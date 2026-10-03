@@ -16,7 +16,7 @@ from .image_geometry import (overlap_matrix_1d as _physical_overlap_matrix_1d,
                              circular_aperture_weights, pixel_center,
                              covering_size, resample_flux, resample_psf)
 from ..utils.jax_dtype import float_dtype as _float_dtype
-from ..spectral.base import SpectralModel, OPTIONAL, pixel_param
+from ..spectral.base import SpectralModel, OPTIONAL, pixel_param, is_spectral_model
 from ..spectral.speculator import LN_MAGGIES_10PC_OFFSET
 from ..spectral.dust_emission import _nu_weights
 from ..sources.constants import to_cgs_at_10pc, ckms
@@ -569,7 +569,7 @@ def _compute_filter_fluxes(theta, sps, layout, combined_filter_matrix,
     if n_pix is None:
         n_pix = layout.n_pix
 
-    if isinstance(sps, SpectralModel):
+    if is_spectral_model(sps):
         return _spectral_model_fluxes(params, sps, combined_filter_matrix, n_pix)
 
     # Pure call: build_theta_batch reads only its argument, so no traced
@@ -865,7 +865,7 @@ class JaxSceneModel:
         if not np.isfinite(zred_init) or zred_init < 0:
             raise ValueError("zred must be finite and nonnegative")
         free_zred = layout.is_free("zred")
-        spectral = isinstance(sps, SpectralModel)
+        spectral = is_spectral_model(sps)
         rest_wave = np.asarray(sps.wave if spectral else sps.wavelengths)
         if (rest_wave.ndim != 1 or rest_wave.size < 2
                 or not np.all(np.isfinite(rest_wave))
@@ -1902,7 +1902,7 @@ class JaxSceneModel:
         """
         theta_jax = jnp.asarray(theta, dtype=_float_dtype())
         params, pixel_params = _unpack_scene_params(theta_jax, self.layout)
-        if isinstance(sps, SpectralModel):
+        if is_spectral_model(sps):
             return self._weighted_spectral_model_spectrum(
                 params, sps, flat_indices, weights, chunk_size)
         theta_batch = sps.build_theta_batch(pixel_params)
@@ -2581,7 +2581,7 @@ class JaxSceneModel:
                 np.abs(all_weights) > 1e-7 * scale, axis=0))
         else:
             flat = np.flatnonzero(intrinsic_flat > 0)
-        if isinstance(components, SpectralModel):
+        if is_spectral_model(components):
             if sps is not None:
                 raise ValueError(
                     "sps= compares FSPS components with the emulator; with a "

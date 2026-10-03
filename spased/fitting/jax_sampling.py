@@ -442,9 +442,30 @@ def run_jax_optimize(observations, model, sps,
         "message": message,
         "scipy_result": res,
         "history": history,
-        "constrain_fn": optimizer_to_theta,
+        # a closure: pickles as a stub, so the whole result (and a multistart
+        # result holding it) can be saved
+        "constrain_fn": _PicklableClosure(optimizer_to_theta),
     }
     return result, duration
+
+
+class _PicklableClosure:
+    """Wraps a local function so the object holding it can be pickled; after
+    unpickling, calling it raises (the closure itself cannot be restored)."""
+
+    def __init__(self, fn):
+        self._fn = fn
+        for k, v in getattr(fn, "__dict__", {}).items():
+            setattr(self, k, v)
+
+    def __call__(self, *args, **kwargs):
+        if self._fn is None:
+            raise RuntimeError("this function was not saved with the result (pickled); "
+                               "rerun the optimization to use it")
+        return self._fn(*args, **kwargs)
+
+    def __getstate__(self):
+        return {"_fn": None}
 
 
 def make_map_starts(model, n_starts=10, keep=("logmass",), include_current=True,

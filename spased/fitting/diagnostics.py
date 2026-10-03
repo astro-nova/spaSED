@@ -21,7 +21,7 @@ from ..models.jax_scene_model import (
 )
 from ..likelihood.image_noise import image_noise
 from ..priors import SpatialPriorSet
-from ..spectral.base import SpectralModel
+from ..spectral.base import SpectralModel, is_spectral_model
 from ..utils.jax_dtype import float_dtype as _float_dtype
 from ..utils.verbosity import verbosity
 
@@ -103,7 +103,7 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
     zred_val = params.get("zred", jnp.array([0.0], dtype=_float_dtype()))
     zred = jnp.reshape(zred_val, (-1,))[0]
 
-    if isinstance(sps, SpectralModel):
+    if is_spectral_model(sps):
         # 1. Spectral model: every component (emulator, lines, dust, AGN) per pixel
         fit_sm = getattr(projection, "fit_sps", None) or sps   # trimmed fit grid
         evaluate = jax.jit(lambda prm: fit_sm.evaluate(prm, n_pix=n_pix, xp=jnp).lnu)
