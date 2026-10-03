@@ -113,6 +113,8 @@ spased/
     jax_transport.py        # ridge-transport moves (experimental): find_degeneracies (per-pixel Fisher
                             # soft directions + branch catalog), build_ridges, make_transport_moves;
                             # run_jax_nuts(transport_moves=..., beta=...); region_occupancy, heat_capacity
+    jax_batched.py          # run_batched_nuts: B chains in lockstep (vmapped NUTS), per-chain beta and
+                            # step size, shared transforms, slice moves; compare_starts (R-hat per beta)
 ```
 
 ### Parameter System

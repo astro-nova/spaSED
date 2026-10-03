@@ -2206,6 +2206,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
                                     shared_coupling=False,
                                     coupling_weights="coherent",
                                     coupling_rcond=1e-6,
+                                    beta=1.0,
                                     verbose=None):
     """Fast EXACT Gauss-Newton per-pixel block IMM via factorization.
 
@@ -2292,6 +2293,11 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
     coupling_rcond : float, optional
         Relative regularization floor for the per-pixel ``K`` solve and the
         Cholesky of ``S``. Default 1e-6.
+    beta : float, optional
+        Temperature of the target ``prior x likelihood**beta``: the data
+        Gauss-Newton term is scaled by ``beta`` (priors unchanged), for
+        sampling a tempered posterior (``run_jax_nuts(..., beta=...)``).
+        Default 1.
 
     Returns
     -------
@@ -2311,6 +2317,9 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
     if coupling_weights not in ("coherent", "diagonal"):
         raise ValueError("coupling_weights must be 'coherent' or 'diagonal', "
                          f"got {coupling_weights!r}")
+    beta = float(beta)
+    if shared_coupling and beta != 1.0:
+        raise NotImplementedError("shared_coupling with beta != 1")
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
@@ -2394,7 +2403,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
             print(f"    done in {time.time() - t0:.1f}s")
 
         # --- Assemble blocks: H_p = sum_f w_p[f] g_{p,f} g_{p,f}^T ---
-        H_blocks = jnp.einsum("pfj,pf,pfk->pjk", G_pix, w, G_pix)
+        H_blocks = beta * jnp.einsum("pfj,pf,pfk->pjk", G_pix, w, G_pix)
 
     H_blocks = np.asarray(H_blocks, dtype=np.float64)
 
@@ -2563,6 +2572,7 @@ def estimate_coarse_correction(observations, model, sps,
                                patch=5,
                                eig_floor=1e-6,
                                estimation_dtype="float32",
+                               beta=1.0,
                                verbose=None):
     """Coarse curvature ``S = V^T A V`` for the coarse-grid correction.
 
@@ -2600,6 +2610,10 @@ def estimate_coarse_correction(observations, model, sps,
         formed (stored with the result). Default 1e-6.
     estimation_dtype : {"float32", "float64", None}, optional
         Precision of the HVPs. Default ``"float32"``.
+    beta : float, optional
+        Temperature of the target ``prior x likelihood**beta`` (as
+        ``run_jax_nuts(..., beta=...)``); use the ``mass_chol`` built with the
+        same ``beta``. Default 1.
 
     Returns
     -------
@@ -2622,6 +2636,8 @@ def estimate_coarse_correction(observations, model, sps,
             whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
             shared_coupling=shared_coupling,
             u_ref="init" if u_ref is None else u_ref)
+        if float(beta) != 1.0:
+            log_posterior_fn = _tempered_log_posterior(log_posterior_fn, float(beta))
         block_idx, block_layout = log_posterior_fn.coarse_blocks
         grid_shape = tuple(model.layout.grid_shape)
         rows, dof, scale, n_coarse = coarse_patch_basis(block_idx, grid_shape, patch)
@@ -2681,6 +2697,7 @@ def estimate_coarse_correction(observations, model, sps,
         "n_floored": n_floored,
         "mass_chol_fingerprint": array_fingerprint(mass_chol),
         "u_ref": u_ref_bare,
+        "beta": float(beta),
         "duration": duration,
     }
 

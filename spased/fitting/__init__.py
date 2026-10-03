@@ -13,6 +13,7 @@ try:
     from .jax_chees import run_jax_chees
     from .jax_smc import (run_tempered_smc, sample_joint_prior,
                           make_region_classifier, load_smc_checkpoint)
+    from .jax_batched import run_batched_nuts, compare_starts
     from .jax_transport import (find_degeneracies, build_ridges,
                                 make_transport_moves, region_occupancy,
                                 heat_capacity, transport_move_costs)
@@ -35,6 +36,7 @@ __all__ = ["fit_model", "lnprobfn",
            "load_smc_checkpoint",
            "find_degeneracies", "build_ridges", "make_transport_moves",
            "region_occupancy", "heat_capacity", "transport_move_costs",
+           "run_batched_nuts", "compare_starts",
            "profile_forward_model", "diagnose_posterior",
            "compare_chains", "split_rhat",
            # below should all be removed/deprecated

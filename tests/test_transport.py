@@ -237,3 +237,27 @@ def test_optimize_result_pickles_and_move_costs(scene):
     assert mc["terms"] == ["likelihood", "parameter priors", "GMRF tage", "GMRF dust2"]
     assert mc["costs"].shape == (len(deg["directions"]), 1, 2, 4)
     assert np.all(np.isfinite(mc["costs"][..., 0]))
+
+
+def test_batched_nuts_per_chain_temperatures(scene):
+    """Batched lockstep NUTS: per-chain beta and step size, slice moves, the
+    records compare_starts needs."""
+    from spased.fitting import run_batched_nuts, compare_starts
+    model, obs, sm = scene
+    rng = np.random.default_rng(0)
+    lo, hi = model.layout.bounds()
+    starts = np.clip(model.theta[None] + 0.02 * (hi - lo) * rng.normal(size=(4, model.ndim)),
+                     lo + 1e-3 * (hi - lo), hi - 1e-3 * (hi - lo))
+    res = run_batched_nuts(obs, model, sm, starts, beta=[1.0, 1.0, 0.1, 0.1],
+                           num_warmup=12, num_samples=12, keep_every=4, verbose=0)
+    n_it = 24
+    assert res["summaries"].shape[:2] == (n_it, 4)
+    assert res["log_likelihood"].shape == (n_it, 4)
+    assert res["samples"].shape == (3, 4, model.ndim)
+    assert np.all(np.isfinite(res["samples"]))
+    assert np.all((res["samples"] >= lo) & (res["samples"] <= hi))
+    assert res["step_size"].shape == (4,) and np.all(res["step_size"] > 0)
+    assert np.all((res["lockstep_efficiency"] > 0) & (res["lockstep_efficiency"] <= 1))
+    cmp = compare_starts(res, verbose=False)
+    assert set(cmp) == {0.1, 1.0}
+    assert cmp[1.0]["rhat"].shape == (len(res["summary_names"]),)
