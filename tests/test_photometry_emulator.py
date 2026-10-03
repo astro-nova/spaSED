@@ -68,15 +68,19 @@ def emu(scene):
     return build_photometry_emulator(model, obs, sm, n_nodes=24, verbose=False)
 
 
-def test_axes_and_accuracy(scene, emu):
+def test_terms_and_accuracy(scene, emu):
+    """Stellar basis term (SFH exact: tage, tau not axes), metallicity linear
+    at the SSP nodes, dust2 cubic; random-point and image accuracy."""
     from spased.models import validate_photometry_emulator
     model, obs, sm = scene
-    kinds = {a["name"]: (a["kind"], a["transform"]) for a in emu.inputs}
-    assert kinds == {"tage": ("cubic", "log"), "tau": ("cubic", "log"),
-                     "logzsol": ("linear", "lin"), "dust2": ("cubic", "lin")}
-    z_nodes = [a["nodes"] for a in emu.inputs if a["name"] == "logzsol"][0]
-    assert np.isin(NODES, np.round(z_nodes, 12)).all()     # stellar nodes kept
-    assert emu.amplitude == ("logmass", "log10")
+    assert emu.meta["basis_mode"]
+    names = [t["name"] for t in emu.terms]
+    assert names == ["stars"]                       # no nebular/young emission here
+    axes = {a["name"]: (a["kind"], a["transform"]) for a in emu.terms[0]["axes"]}
+    assert axes == {"logzsol": ("linear", "lin"), "dust2": ("cubic", "lin")}
+    z_nodes = [a["nodes"] for a in emu.terms[0]["axes"] if a["name"] == "logzsol"][0]
+    np.testing.assert_allclose(z_nodes, NODES)
+    assert set(emu.covered) == {"logmass", "tage", "tau", "logzsol", "dust2"}
     res = validate_photometry_emulator(emu, model, obs, sm, thetas=[model.theta],
                                        n_random=4000, verbose=False)
     assert np.all(res["random"]["p99"] < 5e-3), res["random"]
@@ -105,9 +109,45 @@ def test_scene_images_and_gradient(scene, emu):
 def test_pickle_and_band_check(scene, emu):
     model, obs, sm = scene
     emu2 = pickle.loads(pickle.dumps(emu))
-    x = jnp.asarray([[3.0, 1.0, -0.5, 0.3]], dtype=jnp.float32)
-    np.testing.assert_allclose(np.asarray(emu2.ln_flux_unit(x)),
-                               np.asarray(emu.ln_flux_unit(x)), rtol=1e-6)
     model.emulator = emu
+    a, _ = model.predict(model.theta, obs, sps=sm)
+    model.emulator = emu2
+    b, _ = model.predict(model.theta, obs, sps=sm)
+    for x, y in zip(a, b):
+        np.testing.assert_allclose(np.asarray(y), np.asarray(x), rtol=1e-6)
     with pytest.raises(ValueError, match="bands"):
         model.predict(model.theta, obs[::-1], sps=sm)
+
+
+def test_absolute_agn_is_a_separate_term(scene):
+    """An absolute AGN amplitude gets its own term (exact factor), with its
+    shape parameter as an axis; the sum is accurate at random points."""
+    from spased.models import (JaxSceneModel, PixelGrid, priors,
+                               build_photometry_emulator, validate_photometry_emulator)
+    from spased.spectral.agn import AGNDisk
+    _, obs, _ = scene
+    sm = SpectralModel([SSPStars("smooth", basis="ssp", sfh=DelayedTauSFH()),
+                        AGNDisk(normalization="absolute", template="powerlaw"),
+                        DustAttenuation("calzetti")])
+    shared, spatial = sm.scene_configs(
+        spatial=["logmass", "tage", "tau", "logzsol", "dust2", "log_lagn_5500",
+                 "agn_alpha_nu"],
+        free={"logmass": priors.TopHat(mini=6, maxi=12),
+              "tage": priors.TopHat(mini=0.1, maxi=8.0),
+              "tau": priors.TopHat(mini=0.1, maxi=10.0),
+              "logzsol": priors.TopHat(mini=-1.0, maxi=0.0),
+              "dust2": priors.TopHat(mini=0.0, maxi=2.0),
+              "log_lagn_5500": priors.TopHat(mini=15.0, maxi=25.0),
+              "agn_alpha_nu": priors.TopHat(mini=-1.5, maxi=0.5)},
+        init={"logmass": np.linspace(8.5, 9.5, 9), "tage": 3.0, "tau": 1.0,
+              "logzsol": -0.5, "dust2": 0.3, "log_lagn_5500": 20.0,
+              "agn_alpha_nu": -0.44, "zred": 0.3})
+    model = JaxSceneModel(shared, spatial, PixelGrid(3, 3, 0.1), verbose=False)
+    emu = build_photometry_emulator(model, obs, sm, n_nodes=24, verbose=False)
+    terms = {t["name"]: t for t in emu.terms}
+    assert set(terms) == {"stars", "log_lagn_5500"}
+    assert terms["log_lagn_5500"]["amp"]["kind"] == "param"
+    agn_axes = {a["name"] for a in terms["log_lagn_5500"]["axes"]}
+    assert "agn_alpha_nu" in agn_axes and "tage" not in agn_axes
+    res = validate_photometry_emulator(emu, model, obs, sm, n_random=4000, verbose=False)
+    assert np.all(res["random"]["p99"] < 5e-3), res["random"]
