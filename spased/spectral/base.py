@@ -77,7 +77,10 @@ class _Optional:
         return "OPTIONAL"
 
 
-OPTIONAL = _Optional()
+try:            # keep the instance across module reloads (autoreload): other modules
+    OPTIONAL    # hold it via ``from .base import OPTIONAL`` and it is compared by identity
+except NameError:
+    OPTIONAL = _Optional()
 
 
 def get_xp(backend):
