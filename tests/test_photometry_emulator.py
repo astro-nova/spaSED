@@ -49,10 +49,15 @@ def scene(tmp_path, monkeypatch):
     grid = PixelGrid(3, 3, 0.1)
     psf = np.zeros((3, 3))
     psf[1, 1] = 1.0
+    bands = ("sdss_g0", "sdss_r0", "sdss_i0")
     obs = [ImageObservation(np.full((3, 3), 1e-9), np.full((3, 3), 1e-10),
-                            np.zeros((3, 3), bool), f, psf, 0.1, 0.1)
-           for f in ("sdss_g0", "sdss_r0", "sdss_i0")]
+                            np.zeros((3, 3), bool), f, psf, 0.1, 0.1) for f in bands]
     model = JaxSceneModel(shared, spatial, grid, verbose=False)
+    # data = the model's own images at SNR 50, so lnL differences are realistic
+    pred, _ = model.predict(model.theta, obs, sps=sm)
+    obs = [ImageObservation(np.asarray(p, dtype=float), 0.02 * np.asarray(p, dtype=float),
+                            np.zeros((3, 3), bool), f, psf, 0.1, 0.1)
+           for p, f in zip(pred, bands)]
     return model, obs, sm
 
 
@@ -77,6 +82,7 @@ def test_axes_and_accuracy(scene, emu):
     assert np.all(res["random"]["p99"] < 5e-3), res["random"]
     assert np.all(res["random"]["max"] < 3e-2), res["random"]
     assert abs(res["thetas"][0]["dlnL"]) < 1.0
+    assert np.all(res["thetas"][0]["max_dsigma"] < 0.5)
 
 
 def test_scene_images_and_gradient(scene, emu):
