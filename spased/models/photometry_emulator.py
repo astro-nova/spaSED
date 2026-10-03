@@ -104,14 +104,19 @@ class PhotometryEmulator:
     # ------------------------------------------------------------------
     def _device(self):
         if self._dev is None:
-            dtype = _float_dtype()
+            # cast in numpy and place eagerly: the first call may come from inside a
+            # jit trace, and a cached tracer would leak into later calls
+            dtype = np.dtype(_float_dtype())
             shape = self.table.shape
             strides = np.cumprod((list(shape[1:-1]) + [1])[::-1])[::-1]
-            self._dev = {
-                "table": jnp.asarray(self.table.reshape(-1, shape[-1]), dtype=dtype),
-                "strides": [int(s) for s in strides],
-                "nodes": [jnp.asarray(a["nodes"], dtype=dtype) for a in self.inputs],
-            }
+            with jax.ensure_compile_time_eval():
+                self._dev = {
+                    "table": jax.device_put(np.asarray(
+                        self.table.reshape(-1, shape[-1]), dtype=dtype)),
+                    "strides": [int(s) for s in strides],
+                    "nodes": [jax.device_put(np.asarray(a["nodes"], dtype=dtype))
+                              for a in self.inputs],
+                }
         return self._dev
 
     def input_values(self, params, n_pix):
