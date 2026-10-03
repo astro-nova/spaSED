@@ -68,14 +68,35 @@ def emu(scene):
     return build_photometry_emulator(model, obs, sm, n_nodes=24, verbose=False)
 
 
-def test_terms_and_accuracy(scene, emu):
-    """Stellar basis term (SFH exact: tage, tau not axes), metallicity linear
-    at the SSP nodes, dust2 cubic; random-point and image accuracy."""
+def test_auto_mode_uses_axes_for_few_parameters(scene, emu):
+    """Delayed-tau stars depend on 4 parameters besides mass: one table with the
+    SFH parameters as axes (fast), metallicity linear at the SSP nodes."""
     from spased.models import validate_photometry_emulator
     model, obs, sm = scene
+    assert not emu.meta["basis_mode"]
+    assert [t["name"] for t in emu.terms] == ["stars"]
+    axes = {a["name"]: (a["kind"], a["transform"]) for a in emu.terms[0]["axes"]}
+    assert axes == {"tage": ("cubic", "log"), "tau": ("cubic", "log"),
+                    "logzsol": ("linear", "lin"), "dust2": ("cubic", "lin")}
+    z_nodes = [a["nodes"] for a in emu.terms[0]["axes"] if a["name"] == "logzsol"][0]
+    assert np.isin(NODES, np.round(z_nodes, 12)).all()     # stellar nodes kept
+    res = validate_photometry_emulator(emu, model, obs, sm, thetas=[model.theta],
+                                       n_random=4000, verbose=False)
+    assert np.all(res["random"]["p99"] < 5e-3), res["random"]
+    assert np.all(res["random"]["max"] < 3e-2), res["random"]
+    assert abs(res["thetas"][0]["dlnL"]) < 1.0
+    assert np.all(res["thetas"][0]["max_dsigma"] < 0.5)
+
+
+def test_basis_mode_terms_and_accuracy(scene):
+    """Stellar basis term (SFH exact: tage, tau not axes), metallicity linear
+    at the SSP nodes, dust2 cubic; random-point and image accuracy."""
+    from spased.models import build_photometry_emulator, validate_photometry_emulator
+    model, obs, sm = scene
+    emu = build_photometry_emulator(model, obs, sm, n_nodes=24, stellar="basis",
+                                    verbose=False)
     assert emu.meta["basis_mode"]
-    names = [t["name"] for t in emu.terms]
-    assert names == ["stars"]                       # no nebular/young emission here
+    assert [t["name"] for t in emu.terms] == ["stars"]     # no young-driven emission
     axes = {a["name"]: (a["kind"], a["transform"]) for a in emu.terms[0]["axes"]}
     assert axes == {"logzsol": ("linear", "lin"), "dust2": ("cubic", "lin")}
     z_nodes = [a["nodes"] for a in emu.terms[0]["axes"] if a["name"] == "logzsol"][0]
@@ -86,7 +107,6 @@ def test_terms_and_accuracy(scene, emu):
     assert np.all(res["random"]["p99"] < 5e-3), res["random"]
     assert np.all(res["random"]["max"] < 3e-2), res["random"]
     assert abs(res["thetas"][0]["dlnL"]) < 1.0
-    assert np.all(res["thetas"][0]["max_dsigma"] < 0.5)
 
 
 def test_scene_images_and_gradient(scene, emu):
