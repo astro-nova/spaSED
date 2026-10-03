@@ -10,7 +10,8 @@ from jax.scipy.special import logsumexp
 
 from spased.fitting.jax_smc import (tempered_smc, _next_dbeta,
                                     _systematic_resample, _normalized,
-                                    _ess_fraction, _sample_box_gmrf)
+                                    _ess_fraction, _sample_box_gmrf,
+                                    draw_exact_prior, _exact_prior_plan)
 
 D = 4
 PRIOR_SD = 4.0
@@ -135,3 +136,70 @@ def test_box_gmrf_without_smoothing_is_uniform():
     x, rate = _sample_box_gmrf(1000, 4, 5, 2.0, 3.0, 0.0,
                                np.random.default_rng(0))
     assert rate == 1.0 and x.min() >= 2.0 and x.max() <= 3.0
+
+
+def _radial_model(gmrf_on_fagn=False):
+    from types import SimpleNamespace
+    from spased.models.parameter_layout import ParameterLayout
+    from spased.priors import (TopHat, RadialAGNPrior, GMRFPrior,
+                               SpatialPriorSet)
+    shared = {k: {"N": 1, "isfree": True, "init": np.array([1.0]),
+                  "prior": TopHat(mini=0.5, maxi=1.5)}
+              for k in ("agn_yc", "agn_xc")}
+    spatial = {"fagn": {"N": 1, "isfree": True, "init": 0.1,
+                        "prior": TopHat(mini=0.0, maxi=1.0)},
+               "dust2": {"N": 1, "isfree": True, "init": 1.0,
+                         "prior": TopHat(mini=0.0, maxi=2.0)}}
+    layout = ParameterLayout(shared, spatial, (3, 3))
+    model = SimpleNamespace(layout=layout, theta_index=layout.theta_index,
+                            ndim=layout.ndim, params=layout.initial_params())
+    # dust2: alpha * width^2 ~ 3 keeps the importance weights usable
+    smooth = {"dust2": 0.35, **({"fagn": 3.0} if gmrf_on_fagn else {})}
+    priors = SpatialPriorSet([
+        RadialAGNPrior(r_scale=1.0, param_names=["fagn"],
+                       center=("agn_yc", "agn_xc")),
+        GMRFPrior(smooth)])
+    return model, priors
+
+
+def test_radial_agn_exact_draws_free_center():
+    """Free AGN centre + radial fagn map + an independent GMRF map, against
+    uniform-box importance sampling with the priors' own log_prior."""
+    model, priors = _radial_model()
+    layout = model.layout
+    plan, reason = _exact_prior_plan(model, priors)
+    assert plan is not None, reason
+    rng = np.random.default_rng(7)
+    theta, _ = draw_exact_prior(model, priors, 40000, rng)
+    lo, hi = layout.bounds()
+    assert np.all(theta >= lo) and np.all(theta <= hi)
+
+    u = rng.uniform(lo, hi, size=(400000, layout.ndim))
+    logw = np.asarray(jax.jit(jax.vmap(
+        lambda th: priors.log_prior(layout.unpack(th), layout)))(
+            jnp.asarray(u, dtype=jnp.float32)), dtype=np.float64)
+    w = np.exp(logw - logw.max())
+    w /= w.sum()
+
+    yc, xc = layout.theta_index["agn_yc"], layout.theta_index["agn_xc"]
+    fa = np.arange(layout.ndim)[layout.theta_index["fagn"]]
+    du = np.arange(layout.ndim)[layout.theta_index["dust2"]]
+
+    def stats(t, wt=None):
+        f = t[:, fa].reshape(-1, 3, 3)
+        d = t[:, du].reshape(-1, 3, 3)
+        return [np.average(t[:, yc].ravel(), weights=wt),
+                np.average(t[:, xc].ravel(), weights=wt),
+                np.average(f[:, 0, 0], weights=wt),
+                np.average(f[:, 1, 1], weights=wt),
+                np.average(f.mean(axis=(1, 2)) ** 2, weights=wt),
+                np.average(((d[:, 1:] - d[:, :-1]) ** 2).mean(axis=(1, 2)),
+                           weights=wt)]
+
+    np.testing.assert_allclose(stats(theta), stats(u, w), atol=0.012)
+
+
+def test_radial_agn_with_gmrf_on_same_parameter_is_refused():
+    model, priors = _radial_model(gmrf_on_fagn=True)
+    plan, reason = _exact_prior_plan(model, priors)
+    assert plan is None and "fagn" in reason
