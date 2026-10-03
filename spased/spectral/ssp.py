@@ -310,41 +310,64 @@ class SSPStars(Emitter):
                              f"zred={self.table_zred:.4f}; fix zred to the table's value or "
                              f"use basis='ssp'")
 
+    # Set only by the photometry emulator while it builds its tables:
+    # ``(m, sfr_young)`` replacing :meth:`basis_amplitudes`.
+    _emulator_override = None
+
+    def basis_amplitudes(self, p, xp):
+        """Mass per basis element and young-window SFRs, from the SFH.
+
+        Returns ``m`` ``(n_pix, n_x)`` [Msun formed in each age bin
+        (``bins``) or SSP age (``ssp``)] and ``sfr_young`` ``(n_pix, n_win)``
+        [Msun/yr]. The stellar spectrum is linear in ``m`` at fixed
+        metallicity, and everything driven by ``sfr_young`` (nebular
+        emission, young stars) is linear in it.
+        """
+        mass = self._mass(p, xp)
+        if self.basis == "bins":
+            agebins = self.const("_agebins", xp)
+            m = self.sfh.fractions(p, agebins, xp) * mass[:, None]          # (n_pix, n_b)
+            sfr_bins = m / self.const("_dt", xp)[None, :]
+            sfr_young = window_sfrs(xp.log(xp.maximum(sfr_bins, 1e-30)), agebins, xp=xp)
+        else:
+            t_univ = age_of_universe_yr(p["zred"], xp=xp)
+            frac, sfr_y = self.sfh.weights(p, self.const("_t", xp), self.const("_H", xp),
+                                           self.const("_W", xp), t_univ, xp)
+            m = frac * mass[:, None]
+            sfr_young = sfr_y * mass[:, None]
+        return m, sfr_young
+
     def __call__(self, p, q, ctx, xp):
         n_pix = ctx.n_pix
-        mass = self._mass(p, xp)
         if self.zinterp == "reference":
             zw = zinterp_weights(p["logzsol"], self._nodes, xp)
         else:
             zw = mdf_weights(p["logzsol"], p["logzsol_sigma"], self._nodes, xp)
         out = Output()
         qo = out.quantities
+        if self.basis == "bins" and xp is np:
+            self._check_zred(p)
+        if self._emulator_override is None:
+            mass = self._mass(p, xp)
+            m, sfr_young = self.basis_amplitudes(p, xp)
+        else:
+            m, sfr_young = self._emulator_override
+            mass = xp.sum(m, axis=1)
 
         if self.basis == "bins":
-            if xp is np:
-                self._check_zred(p)
-            agebins = self.const("_agebins", xp)
-            m_bin = self.sfh.fractions(p, agebins, xp) * mass[:, None]      # (n_pix, n_b)
-            w = (zw[:, :, None] * m_bin[:, None, :]).reshape(n_pix, -1)
+            w = (zw[:, :, None] * m[:, None, :]).reshape(n_pix, -1)
             young = matmul(w, self.const("_basis_a", xp), xp)
             old = matmul(w, self.const("_basis_b", xp), xp)
-            sfr_bins = m_bin / self.const("_dt", xp)[None, :]
-            qo["sfr_young"] = window_sfrs(xp.log(xp.maximum(sfr_bins, 1e-30)), agebins, xp=xp)
         else:
-            t_univ = age_of_universe_yr(p["zred"], xp=xp)
-            frac, sfr_y = self.sfh.weights(p, self.const("_t", xp), self.const("_H", xp),
-                                           self.const("_W", xp), t_univ, xp)
-            wf = (zw[:, :, None] * frac[:, None, :]).reshape(n_pix, -1)
-            zm = zw[:, :, None] * mass[:, None, None]
-            wy = (zm * frac[:, None, self._i_young]).reshape(n_pix, -1)
-            wo = (zm * frac[:, None, self._i_old]).reshape(n_pix, -1)
+            zm = zw[:, :, None] * m[:, None, :]                             # (n_pix, n_Z, n_age)
+            wy = zm[:, :, self._i_young].reshape(n_pix, -1)
+            wo = zm[:, :, self._i_old].reshape(n_pix, -1)
             young = matmul(wy, self.const("_basis_young", xp), xp)
             old = matmul(wo, self.const("_basis_old", xp), xp)
-            w = wf * mass[:, None]
-            qh = xp.sum(wf * self.const("_qh_rel", xp)[None, :], axis=1)
-            qo["Q_H"] = (xp.log(xp.maximum(qh, 1e-30)) / LN10 + self._lq_max
-                         + xp.log(mass) / LN10)
-            qo["sfr_young"] = sfr_y * mass[:, None]
+            w = zm.reshape(n_pix, -1)
+            qh = xp.sum(w * self.const("_qh_rel", xp)[None, :], axis=1)
+            qo["Q_H"] = xp.log(xp.maximum(qh, 1e-30)) / LN10 + self._lq_max
+        qo["sfr_young"] = sfr_young
 
         qo["mass_formed"] = mass
         qo["logzsol"] = p["logzsol"]
@@ -358,6 +381,10 @@ class SSPStars(Emitter):
         out.continuum_lin["stellar_young"] = young
         out.continuum_lin["stellar_old"] = old
         return out
+
+    def interpolation_nodes(self):
+        """Parameter -> nodes at which this component interpolates linearly in flux."""
+        return {"logzsol": self._nodes} if self.zinterp == "reference" else {}
 
     def describe(self):
         src = self.meta.get("libraries", {})

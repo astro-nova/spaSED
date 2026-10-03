@@ -1,30 +1,57 @@
 """Per-run photometry emulator for the 2D scene model.
 
-At fixed redshift and filters, a model pixel's band fluxes depend only on
-that pixel's spectral parameters and scale exactly with its stellar mass.
-:func:`build_photometry_emulator` tabulates ``ln flux`` per unit mass on a
-grid over the free parameters' prior box, using the scene's own forward
-photometry (trimmed wavelength grid, filters, redshift, lines, IGM), so it
-emulates exactly what the fit computes. Evaluating the table replaces the
-spectral model in the forward model (``model.emulator = emu``); PSF
-convolution, resampling, priors and likelihood stay exact.
+At fixed redshift and filters, a model pixel's band fluxes are a sum of
+terms, each an exact amplitude times a smooth function of a few parameters:
 
-Interpolation:
+    flux = sum_terms  sum_j  a_j(theta) * T_j(axes)
 
-- smooth axes (e.g. tage, tau, dust2): cubic Catmull-Rom in ``ln flux`` on a
-  uniform grid (in ``ln x`` for positive parameters spanning a decade or
-  more); the edges use ghost nodes extrapolated from inside the box, so the
-  model is never evaluated outside the prior;
-- breakpoint axes (``logzsol`` with FSPS's node interpolation): nodes at the
-  model's own interpolation nodes plus subdivisions, linear in *flux*, the
-  way the stellar model itself interpolates (exact for that part).
+:func:`build_photometry_emulator` finds the terms from the spectral model and
+tabulates each ``T_j`` over its own axes with the scene's own forward
+photometry (trimmed wavelength grid, filters, redshift, lines, IGM, dust
+emission), so it emulates exactly what the fit computes. Evaluating the
+tables replaces the spectral model in the forward model
+(``model.emulator = emu``); PSF convolution, resampling, priors and the
+likelihood stay exact.
+
+Terms:
+
+- **stars** (an ``SSPStars`` emitter with FSPS's metallicity rule): ``a_j`` =
+  the mass formed in each SSP age (``basis="ssp"``) or age bin
+  (``basis="bins"``), computed exactly from the SFH (any family, continuity
+  included); the metallicity enters exactly by the stellar model's own
+  linear-in-flux rule between its nodes. The tables only carry the
+  parameters the stellar light depends on beyond that (dust, ...). Ages whose
+  light depends on different parameters (e.g. birth-cloud dust only below
+  the escape time) get separate tables.
+- **young**: ``a_j`` = the young-window SFRs; everything driven by them
+  (nebular lines and continuum, young-star tables).
+- **one term per absolute amplitude parameter** (``log_lagn_5500``,
+  ``log_ltorus``, ``log_lhbeta_agn``, ``log_lhbeta_broad``): the components
+  normalized to it (an AGN disk and the torus or lines normalized to the
+  disk, ...).
+- Without an ``SSPStars`` emitter (e.g. the speculator emulator): one stellar
+  term with amplitude ``logmass``/``mass`` and every parameter the stellar
+  light depends on as an axis (feasible for a few parameters only).
+
+Components normalized to the stars (``fagn``, ``galaxy_5500``, mass-normalized
+lines) are part of the stellar terms; energy-balance dust emission follows the
+term whose light is absorbed. Which parameters each term depends on is
+measured, not assumed; the build checks that every term is linear in its
+amplitude and refuses otherwise (e.g. broad lines with a Baldwin effect).
+
+Interpolation, per axis: cubic Catmull-Rom in ``ln flux`` on a uniform grid
+(in ``ln x`` for positive parameters spanning a decade or more), ghost nodes
+extrapolated from inside the box; or linear in *flux* on the nodes at which a
+component itself interpolates between table rows (``interpolation_nodes()``:
+stellar and nebular metallicity, gas parameters, DL07 ``qpah``/``umin``,
+torus axes, ...), subdivided ``z_subdiv`` times.
 
 The emulator is an approximation: check it with
-:func:`validate_photometry_emulator` (relative flux errors at random points,
-image differences in sigma units and log-likelihood differences at given
-parameter vectors) before fitting with it.
+:func:`validate_photometry_emulator` before fitting with it, and weight
+draws with :func:`emulator_log_weights` for exact results.
 """
 
+import copy
 import time
 
 import numpy as np
@@ -37,7 +64,12 @@ __all__ = ["PhotometryEmulator", "build_photometry_emulator",
            "validate_photometry_emulator", "emulator_log_weights"]
 
 LN10 = float(np.log(10.0))
-_AMPLITUDES = (("logmass", "log10"), ("mass", "linear"))
+LN_FLOOR = -80.0                       # ln table floor relative to the term's max
+# Parameters the photometry is proportional to (scale of the parameter).
+AMPLITUDE_PARAMS = {"logmass": "log10", "mass": "linear",
+                    "log_lagn_5500": "log10", "log_ltorus": "log10",
+                    "log_lhbeta_agn": "log10", "log_lhbeta_broad": "log10"}
+_STELLAR_AMPS = ("logmass", "mass")
 
 
 def _catmull_rom(t):
@@ -49,34 +81,49 @@ def _catmull_rom(t):
                       (t3 - t2) / 2], axis=-1)
 
 
-class PhotometryEmulator:
-    """Tabulated ``ln`` band flux per unit mass, interpolated per pixel.
+def _is_a(obj, name):
+    return any(c.__name__ == name for c in type(obj).__mro__)
 
-    Built by :func:`build_photometry_emulator`; holds only NumPy arrays and
-    plain values (picklable). Attach with ``model.emulator = emu``.
+
+def _axis_label(a):
+    return a["name"] + ("" if a["n_per_pixel"] == 1 else f"_{a['component']}")
+
+
+# ---------------------------------------------------------------------------
+# the emulator
+# ---------------------------------------------------------------------------
+
+class PhotometryEmulator:
+    """Sum of tabulated terms, each an exact amplitude times interpolated flux.
+
+    Built by :func:`build_photometry_emulator`; holds NumPy arrays, plain
+    values and (for stellar basis terms) a light copy of the ``SSPStars``
+    emitter that computes the SFH weights; picklable. Attach with
+    ``model.emulator = emu``.
 
     Attributes
     ----------
-    inputs : list of dict
-        Per axis: ``name``, ``component``, ``n_per_pixel``, ``scope``
-        ("spatial" or "shared"), ``kind`` ("cubic" or "linear"),
-        ``transform`` ("log" or "lin"), ``nodes`` (in transformed units).
-    amplitude : (str, str)
-        The mass parameter and its scale: ("logmass", "log10") or
-        ("mass", "linear").
+    terms : list of dict
+        ``name``, ``amp`` (``{"kind": "param", "name", "scale", "ref"}``,
+        ``{"kind": "basis", "index"}`` or ``{"kind": "sfr_young"}``),
+        ``axes`` (per axis: ``name``, ``component``, ``n_per_pixel``,
+        ``kind`` cubic/linear, ``transform`` log/lin, ``nodes`` in transformed
+        units, ``extrapolate``), ``table`` (padded axes..., n_j, n_band; ln
+        flux per unit amplitude minus ``ln_scale``) and ``ln_scale``.
+    covered : dict
+        Free parameter -> prior bounds at build time; every free parameter of
+        the model must be here (an axis, an amplitude, consumed by the SFH
+        weights, or measured to have no effect on the photometry).
     band_names : list of str
-        Filters, in the observations' order.
     zred : float
     """
 
-    def __init__(self, inputs, table, amplitude, amplitude_ref, band_names,
-                 zred, meta=None):
-        self.inputs = inputs
-        self.table = np.asarray(table, dtype=np.float32)   # padded, (..., n_band)
-        self.amplitude = tuple(amplitude)
-        self.amplitude_ref = float(amplitude_ref)
+    def __init__(self, terms, band_names, zred, ssp=None, covered=None, meta=None):
+        self.terms = terms
         self.band_names = list(band_names)
         self.zred = float(zred)
+        self.ssp = ssp
+        self.covered = dict(covered or {})
         self.meta = dict(meta or {})
         self._dev = None
 
@@ -87,19 +134,62 @@ class PhotometryEmulator:
 
     @property
     def n_band(self):
-        return self.table.shape[-1]
+        return len(self.band_names)
+
+    @property
+    def inputs(self):
+        """All table axes (unique by parameter and component)."""
+        seen, out = set(), []
+        for t in self.terms:
+            for a in t["axes"]:
+                key = (a["name"], a["component"])
+                if key not in seen:
+                    seen.add(key)
+                    out.append(a)
+        return out
+
+    @property
+    def nbytes(self):
+        return int(sum(t["table"].nbytes for t in self.terms))
 
     def describe(self):
-        axes = ", ".join(
-            f"{a['name']}{'' if a['n_per_pixel'] == 1 else '_' + str(a['component'])}"
-            f" [{a['kind']}, {a['transform']}, {len(a['nodes'])} nodes]"
-            for a in self.inputs)
-        return (f"PhotometryEmulator: {self.n_band} bands at z = {self.zred:g}; "
-                f"{axes}; amplitude {self.amplitude[0]}; table "
-                f"{self.table.nbytes / 1e6:.0f} MB")
+        lines = [f"PhotometryEmulator: {self.n_band} bands at z = {self.zred:g}, "
+                 f"{len(self.terms)} terms, tables {self.nbytes / 1e6:.0f} MB"]
+        for t in self.terms:
+            amp = t["amp"]
+            if amp["kind"] == "param":
+                what = f"x {amp['name']}"
+            elif amp["kind"] == "basis":
+                what = f"x {len(amp['index'])} stellar basis elements"
+            else:
+                what = "x young-window SFRs"
+            axes = ", ".join(f"{_axis_label(a)} [{a['kind']}, {len(a['nodes'])}]"
+                             for a in t["axes"]) or "none"
+            lines.append(f"  {t['name']}: {what}; axes {axes}")
+        return "\n".join(lines)
 
     def __repr__(self):
         return self.describe()
+
+    def check_model(self, layout, theta_index):
+        """Raise if the model's parameters do not match this emulator."""
+        for t in self.terms:
+            for a in t["axes"]:
+                if a["name"] not in layout:
+                    raise ValueError(f"emulator input {a['name']!r} is not a model parameter")
+        missing = [n for n in theta_index if n not in self.covered]
+        if missing:
+            raise ValueError(f"free parameters {missing} were not free when the emulator "
+                             "was built; rebuild it for this configuration")
+        lo, hi = layout.bounds()
+        for name, (blo, bhi) in self.covered.items():
+            if name not in theta_index:
+                continue
+            idx = np.arange(len(lo))[theta_index[name]]
+            if (not np.allclose(lo[idx].min(), blo, equal_nan=True)
+                    or not np.allclose(hi[idx].max(), bhi, equal_nan=True)):
+                raise ValueError(f"prior bounds of {name!r} changed since the emulator "
+                                 "was built; rebuild it")
 
     # ------------------------------------------------------------------
     def _device(self):
@@ -107,199 +197,290 @@ class PhotometryEmulator:
             # cast in numpy and place eagerly: the first call may come from inside a
             # jit trace, and a cached tracer would leak into later calls
             dtype = np.dtype(_float_dtype())
-            shape = self.table.shape
-            strides = np.cumprod((list(shape[1:-1]) + [1])[::-1])[::-1]
+            dev = []
             with jax.ensure_compile_time_eval():
-                self._dev = {
-                    "table": jax.device_put(np.asarray(
-                        self.table.reshape(-1, shape[-1]), dtype=dtype)),
-                    "strides": [int(s) for s in strides],
-                    "nodes": [jax.device_put(np.asarray(a["nodes"], dtype=dtype))
-                              for a in self.inputs],
-                }
+                for t in self.terms:
+                    shape = t["table"].shape
+                    d = len(t["axes"])
+                    strides = np.cumprod((list(shape[1:d]) + [1])[::-1])[::-1] if d else []
+                    dev.append({
+                        "table": jax.device_put(np.asarray(
+                            t["table"].reshape((-1,) + shape[d:]), dtype=dtype)),
+                        "strides": [int(s) for s in strides],
+                        "nodes": [jax.device_put(np.asarray(a["nodes"], dtype=dtype))
+                                  for a in t["axes"]],
+                    })
+            self._dev = dev
         return self._dev
 
-    def input_values(self, params, n_pix):
-        """Per-pixel physical input values ``(n_pix, d)`` from a scene params dict."""
-        cols = []
-        for a in self.inputs:
-            v = jnp.asarray(params[a["name"]])
-            if a["scope"] == "spatial":
-                v = v.reshape(n_pix, a["n_per_pixel"])[:, a["component"]]
-            else:
-                v = jnp.broadcast_to(v.reshape(-1)[a["component"]], (n_pix,))
-            cols.append(v)
+    @staticmethod
+    def _values(params, name, width, n_pix):
+        """``(n_pix, width)`` per-pixel values of ``name`` (spatial or shared)."""
+        v = jnp.asarray(params[name]).reshape(-1)
+        if v.size == n_pix * width:
+            return v.reshape(n_pix, width)
+        if v.size == width:
+            return jnp.broadcast_to(v.reshape(1, width), (n_pix, width))
+        raise ValueError(f"emulator: {name!r} has {v.size} values; expected "
+                         f"{width} or {n_pix * width}")
+
+    def _axis_values(self, axes, params, n_pix):
+        cols = [self._values(params, a["name"], a["n_per_pixel"], n_pix)[:, a["component"]]
+                for a in axes]
+        if not cols:
+            return jnp.zeros((n_pix, 0), dtype=_float_dtype())
         return jnp.stack(cols, axis=1)
 
-    def ln_flux_unit(self, x):
-        """``ln`` flux per reference amplitude at physical inputs ``x (n, d)``."""
-        dev = self._device()
-        dtype = _float_dtype()
-        n = x.shape[0]
-        idx = jnp.zeros((n,), dtype=jnp.int32)
-        idx_parts, w_parts, kinds = [], [], []
-        for k, a in enumerate(self.inputs):
-            xv = x[:, k].astype(dtype)
-            if a["transform"] == "log":
-                xv = jnp.log(jnp.maximum(xv, 1e-30))
-            nodes = dev["nodes"][k]
-            m = nodes.shape[0]
-            if a["kind"] == "cubic":
-                h = nodes[1] - nodes[0]
-                p = jnp.clip((xv - nodes[0]) / h, 0.0, m - 1.0)
-                i = jnp.clip(jnp.floor(p).astype(jnp.int32), 0, m - 2)
-                w = _catmull_rom(p - i)                       # (n, 4)
-                # padded table: node j sits at j + 1; stencil i-1..i+2 -> i..i+3
-                ii = i[:, None] + jnp.arange(4)[None, :]
-            else:
-                i = jnp.clip(jnp.searchsorted(nodes, xv, side="right") - 1, 0, m - 2)
-                t = jnp.clip((xv - nodes[i]) / (nodes[i + 1] - nodes[i]), 0.0, 1.0)
-                w = jnp.stack([1 - t, t], axis=-1)            # (n, 2)
-                ii = i[:, None] + jnp.arange(2)[None, :]
-            idx_parts.append(ii * dev["strides"][k])
-            w_parts.append(w)
-            kinds.append(a["kind"])
-        d = len(self.inputs)
-        # flat indices of the stencil, (n, s_1, ..., s_d)
-        flat = jnp.zeros((n,) + (1,) * d, dtype=jnp.int32)
-        for k, ii in enumerate(idx_parts):
-            shape = [n] + [1] * d
-            shape[k + 1] = ii.shape[1]
-            flat = flat + ii.reshape(shape)
-        vals = dev["table"][flat]                             # (n, s..., n_band)
-        # cubic axes: weighted sum of ln flux
-        for k in range(d):
-            if kinds[k] == "cubic":
-                shape = [n] + [1] * d + [1]
-                shape[k + 1] = 4
-                vals = jnp.sum(vals * w_parts[k].reshape(shape), axis=k + 1,
-                               keepdims=True)
-        vals = vals.reshape((n,) + tuple(2 if kinds[k] == "linear" else 1
-                                          for k in range(d)) + (self.n_band,))
-        if any(kd == "linear" for kd in kinds):
-            # linear axes: interpolate in flux (as the model does), then log
-            vmax = jnp.max(vals, axis=tuple(range(1, d + 1)), keepdims=True)
-            f = jnp.exp(vals - vmax)
-            for k in range(d):
-                if kinds[k] == "linear":
-                    shape = [n] + [1] * d + [1]
-                    shape[k + 1] = 2
-                    f = jnp.sum(f * w_parts[k].reshape(shape), axis=k + 1,
-                                keepdims=True)
-            vals = jnp.log(jnp.maximum(f, 1e-30)) + vmax
-        return vals.reshape(n, self.n_band)
+    def _ssp_params(self, params, n_pix):
+        from ..spectral.base import pixel_param
+        reverse = {cur: orig for orig, cur in self.ssp._param_rename.items()}
+        p = {}
+        for spec in self.ssp.parameters:
+            v = pixel_param(params, spec, n_pix, jnp)
+            if v is not None:
+                p[reverse.get(spec.name, spec.name)] = v
+        return p
 
-    def photometry(self, params, n_pix):
+    def _amplitudes(self, term, params, n_pix, cache):
+        amp = term["amp"]
+        dtype = _float_dtype()
+        if amp["kind"] == "param":
+            v = self._values(params, amp["name"], 1, n_pix).astype(dtype)
+            if amp["scale"] == "log10":
+                return jnp.exp((v - amp["ref"]) * LN10)
+            return v / amp["ref"]
+        if "basis" not in cache:
+            m, sfr = self.ssp.basis_amplitudes(self._ssp_params(params, n_pix), jnp)
+            cache["basis"] = (m.astype(dtype), sfr.astype(dtype))
+        m, sfr = cache["basis"]
+        if amp["kind"] == "basis":
+            return m[:, np.asarray(amp["index"])]
+        return sfr
+
+    def photometry(self, params, n_pix, chunk_elements=1 << 24):
         """Band fluxes ``(n_pix, n_band)`` in maggies from a scene params dict."""
-        x = self.input_values(params, n_pix)
-        name, scale = self.amplitude
-        amp = jnp.asarray(params[name]).reshape(-1)
-        amp = jnp.broadcast_to(amp, (n_pix,)) if amp.size == 1 else amp.reshape(n_pix)
-        if scale == "log10":
-            ln_amp = (amp - self.amplitude_ref) * LN10
+        dev_all = self._device()
+        cache = {}
+        total = None
+        for t, dev in zip(self.terms, dev_all):
+            A = self._amplitudes(t, params, n_pix, cache)
+            x = self._axis_values(t["axes"], params, n_pix)
+            f = _term_flux(dev, t["axes"], x, A, chunk_elements) * np.exp(t["ln_scale"])
+            total = f if total is None else total + f
+        return total
+
+    def ln_flux_unit(self, x):
+        """Single-term emulators only: ``ln`` flux per unit amplitude at axis
+        values ``x (n, d)`` (kept for inspection)."""
+        if len(self.terms) != 1 or self.terms[0]["table"].shape[-2] != 1:
+            raise ValueError("ln_flux_unit needs a single-term, single-element emulator")
+        t, dev = self.terms[0], self._device()[0]
+        A = jnp.ones((x.shape[0], 1), dtype=_float_dtype())
+        return jnp.log(_term_flux(dev, t["axes"], x, A, 1 << 24)) + t["ln_scale"]
+
+
+def _term_flux(dev, axes, x, A, chunk_elements):
+    """``sum_j A_j exp(lnT_j(x))`` ``(n, n_band)`` for one term."""
+    n = x.shape[0]
+    table = dev["table"]                       # (prod axes, n_j, n_band)
+    n_j, n_band = table.shape[-2], table.shape[-1]
+    d = len(axes)
+    if d == 0:
+        return A @ jnp.exp(table[0])
+    stencil = int(np.prod([4 if a["kind"] == "cubic" else 2 for a in axes]))
+    per_pixel = stencil * n_j * n_band
+    chunk = int(max(1, min(n, chunk_elements // max(per_pixel, 1))))
+
+    def one(xs):
+        xc, Ac = xs
+        vals = _gather(dev, axes, xc)          # (c, n_j, n_band) linear flux
+        return jnp.einsum("cj,cjb->cb", Ac, vals,
+                          precision=jax.lax.Precision.HIGHEST)
+
+    if chunk >= n:
+        return one((x, A))
+    n_chunks = -(-n // chunk)
+    pad = n_chunks * chunk - n
+    xp_ = jnp.concatenate([x, jnp.repeat(x[-1:], pad, axis=0)]) if pad else x
+    Ap = jnp.concatenate([A, jnp.zeros((pad, A.shape[1]), A.dtype)]) if pad else A
+    out = jax.lax.map(jax.checkpoint(one),
+                      (xp_.reshape(n_chunks, chunk, -1), Ap.reshape(n_chunks, chunk, -1)))
+    return out.reshape(n_chunks * chunk, n_band)[:n]
+
+
+def _gather(dev, axes, x):
+    """Interpolated per-element flux ``(n, n_j, n_band)`` at axis values ``x``."""
+    dtype = _float_dtype()
+    n = x.shape[0]
+    table = dev["table"]
+    n_j, n_band = table.shape[-2], table.shape[-1]
+    d = len(axes)
+    idx_parts, w_parts, kinds = [], [], []
+    for k, a in enumerate(axes):
+        xv = x[:, k].astype(dtype)
+        if a["transform"] == "log":
+            xv = jnp.log(jnp.maximum(xv, 1e-30))
+        nodes = dev["nodes"][k]
+        m = nodes.shape[0]
+        if a["kind"] == "cubic":
+            h = nodes[1] - nodes[0]
+            p = jnp.clip((xv - nodes[0]) / h, 0.0, m - 1.0)
+            i = jnp.clip(jnp.floor(p).astype(jnp.int32), 0, m - 2)
+            w = _catmull_rom(p - i)                       # (n, 4)
+            # padded table: node j sits at j + 1; stencil i-1..i+2 -> i..i+3
+            ii = i[:, None] + jnp.arange(4)[None, :]
         else:
-            ln_amp = jnp.log(jnp.maximum(amp, 1e-30)) - np.log(self.amplitude_ref)
-        return jnp.exp(self.ln_flux_unit(x) + ln_amp[:, None])
+            i = jnp.clip(jnp.searchsorted(nodes, xv, side="right") - 1, 0, m - 2)
+            t = (xv - nodes[i]) / (nodes[i + 1] - nodes[i])
+            if not a.get("extrapolate", False):
+                t = jnp.clip(t, 0.0, 1.0)
+            w = jnp.stack([1 - t, t], axis=-1)            # (n, 2)
+            ii = i[:, None] + jnp.arange(2)[None, :]
+        idx_parts.append(ii * dev["strides"][k])
+        w_parts.append(w)
+        kinds.append(a["kind"])
+    flat = jnp.zeros((n,) + (1,) * d, dtype=jnp.int32)
+    for k, ii in enumerate(idx_parts):
+        shape = [n] + [1] * d
+        shape[k + 1] = ii.shape[1]
+        flat = flat + ii.reshape(shape)
+    vals = table[flat]                                     # (n, s..., n_j, n_band)
+    # cubic axes: weighted sum of ln flux
+    for k in range(d):
+        if kinds[k] == "cubic":
+            shape = [n] + [1] * d + [1, 1]
+            shape[k + 1] = 4
+            vals = jnp.sum(vals * w_parts[k].reshape(shape), axis=k + 1, keepdims=True)
+    f = jnp.exp(vals)
+    # linear axes: interpolate in flux (as the model does)
+    for k in range(d):
+        if kinds[k] == "linear":
+            shape = [n] + [1] * d + [1, 1]
+            shape[k + 1] = 2
+            f = jnp.sum(f * w_parts[k].reshape(shape), axis=k + 1, keepdims=True)
+    return f.reshape(n, n_j, n_band)
 
 
 # ---------------------------------------------------------------------------
 # building
 # ---------------------------------------------------------------------------
 
-def _zinterp_nodes(sm):
+def _pad_cubic(table, axis):
+    """Ghost nodes at both ends of ``axis`` by cubic extrapolation."""
+    t = np.moveaxis(table, axis, 0)
+    if t.shape[0] < 4:
+        first = 2 * t[0] - t[1]
+        last = 2 * t[-1] - t[-2]
+    else:
+        first = 4 * t[0] - 6 * t[1] + 4 * t[2] - t[3]
+        last = 4 * t[-1] - 6 * t[-2] + 4 * t[-3] - t[-4]
+    return np.moveaxis(np.concatenate([first[None], t, last[None]], axis=0), 0, axis)
+
+
+def _rename(comp, nodes):
+    ren = getattr(comp, "_param_rename", {}) or {}
+    return {ren.get(k, k): np.asarray(v, dtype=float) for k, v in nodes.items()}
+
+
+def _component_breakpoints(sm):
+    out = {}
     for c in sm.components:
-        if getattr(c, "zinterp", None) == "reference" and hasattr(c, "_nodes"):
-            return np.asarray(c._nodes, dtype=float)
-    return None
+        fn = getattr(c, "interpolation_nodes", None)
+        if fn is None:
+            continue
+        for name, nodes in _rename(c, fn()).items():
+            out[name] = np.unique(np.concatenate([out.get(name, np.zeros(0)), nodes]))
+    return out
 
 
-def _scene_inputs(model, sm, amplitude):
-    """Emulator axes: every free parameter but the amplitude, per component."""
+def _candidates(model, sm, exclude):
+    """Free parameters that may be table axes, one entry per component."""
     layout = model.layout
     lo, hi = layout.bounds()
     all_idx = np.arange(model.ndim)
-    inputs = []
+    cands, covered = [], {}
     for name, index in model.theta_index.items():
-        if name == amplitude:
+        idx = all_idx[index].reshape(-1)
+        covered[name] = (float(lo[idx].min()), float(hi[idx].max()))
+        if name in exclude:
             continue
         if name == "zred":
             raise NotImplementedError("photometry emulator: zred must be fixed")
         spec = sm.parameters.get(name) if hasattr(sm, "parameters") else None
-        scope = "spatial" if name in layout.spatial_names else "shared"
         if spec is not None and getattr(spec, "shared", False):
             raise NotImplementedError(
                 f"photometry emulator: {name!r} is a shared parameter of the "
                 "spectral model (one value for all pixels); fix it to emulate")
-        idx = all_idx[index].reshape(-1)
-        npp = int(layout.n_per_pixel[name]) if scope == "spatial" else idx.size
-        comp = np.arange(idx.size) % npp if scope == "spatial" else np.arange(idx.size)
+        spatial = name in layout.spatial_names
+        npp = int(layout.n_per_pixel[name]) if spatial else idx.size
+        comp = np.arange(idx.size) % npp if spatial else np.arange(idx.size)
         for c in range(npp):
             sel = idx[comp == c]
-            inputs.append({"name": name, "component": c, "n_per_pixel": npp,
-                           "scope": scope, "lo": float(lo[sel].min()),
-                           "hi": float(hi[sel].max())})
+            a, b = float(lo[sel].min()), float(hi[sel].max())
+            if not (np.isfinite(a) and np.isfinite(b) and b > a):
+                raise ValueError(f"photometry emulator: {name} needs finite prior bounds")
+            cands.append({"name": name, "component": c, "n_per_pixel": npp,
+                          "lo": a, "hi": b})
     for name in layout.names:
-        if name in model.theta_index or name not in layout.spatial_names:
+        if name in model.theta_index or name not in layout.spatial_names or name in exclude:
             continue
         v = np.asarray(model.params[name], dtype=float)
         if np.ptp(v) > 0:
             raise NotImplementedError(
                 f"photometry emulator: fixed spatial {name!r} varies across "
                 "pixels; free it or make it constant")
-    return inputs
+    return cands, covered
 
 
-def _make_axes(inputs, n_nodes, breakpoints, z_subdiv):
-    for a in inputs:
-        lo, hi = a["lo"], a["hi"]
-        if not (np.isfinite(lo) and np.isfinite(hi) and hi > lo):
-            raise ValueError(f"photometry emulator: {a['name']} needs finite bounds")
-        bp = breakpoints.get(a["name"])
-        if bp is not None:
-            bp = np.asarray(bp, dtype=float)
-            knots = np.unique(np.concatenate([[lo, hi], bp[(bp > lo) & (bp < hi)]]))
-            nodes = np.unique(np.concatenate([
-                np.linspace(k0, k1, int(z_subdiv) + 1)
-                for k0, k1 in zip(knots[:-1], knots[1:])]))
-            a.update(kind="linear", transform="lin", nodes=nodes)
-            continue
-        log = lo > 0 and hi / lo >= 10.0
-        t0, t1 = (np.log(lo), np.log(hi)) if log else (lo, hi)
-        a.update(kind="cubic", transform="log" if log else "lin",
-                 nodes=np.linspace(t0, t1, int(n_nodes.get(a["name"], n_nodes["default"]))))
-    return inputs
+def _make_axis(c, n_cubic, breakpoints, z_subdiv):
+    a = {k: c[k] for k in ("name", "component", "n_per_pixel")}
+    lo, hi = c["lo"], c["hi"]
+    bp = breakpoints.get(c["name"])
+    if bp is not None and np.any((bp > lo) & (bp < hi)):
+        knots = np.unique(np.concatenate([[lo, hi], bp[(bp > lo) & (bp < hi)]]))
+        nodes = np.unique(np.concatenate([
+            np.linspace(k0, k1, int(z_subdiv) + 1) for k0, k1 in zip(knots[:-1], knots[1:])]))
+        a.update(kind="linear", transform="lin", nodes=nodes, extrapolate=False)
+        return a
+    log = lo > 0 and hi / lo >= 10.0
+    t0, t1 = (np.log(lo), np.log(hi)) if log else (lo, hi)
+    a.update(kind="cubic", transform="log" if log else "lin",
+             nodes=np.linspace(t0, t1, int(n_cubic)), extrapolate=False)
+    return a
 
 
-def _pad_cubic(table, axis):
-    """Ghost nodes at both ends of ``axis`` by cubic extrapolation."""
-    t = np.moveaxis(table, axis, 0)
-    if t.shape[0] < 4:
-        raise ValueError("cubic axes need at least 4 nodes")
-    first = 3 * t[0] - 3 * t[1] + t[2]
-    last = 3 * t[-1] - 3 * t[-2] + t[-3]
-    return np.moveaxis(np.concatenate([first[None], t, last[None]], axis=0), 0, axis)
+def _physical(a, nodes):
+    return np.exp(nodes) if a["transform"] == "log" else np.asarray(nodes, dtype=float)
 
 
-def build_photometry_emulator(model, observations, sm, n_nodes=32,
-                              breakpoints="auto", z_subdiv=4, batch_size=8192,
-                              verbose=True):
-    """Tabulate the scene's per-pixel photometry over the prior box.
+def _table_bytes(axes, n_j, n_band):
+    return 4 * n_j * n_band * int(np.prod(
+        [len(a["nodes"]) + (2 if a["kind"] == "cubic" else 0) for a in axes] or [1]))
+
+
+def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="auto",
+                              z_subdiv=4, batch_size=8192, max_table_mb=512,
+                              n_probe=4, dependence_tol=1e-5, verbose=True):
+    """Tabulate the scene's per-pixel photometry as a sum of exact-amplitude terms.
 
     Parameters
     ----------
     model : JaxSceneModel
+        At its current ``theta`` (fixed parameters and the box come from it).
     observations : list of ImageObservation
         Define the bands (order and filters) and their projection.
     sm : SpectralModel
-    n_nodes : int or dict
-        Nodes per cubic axis (default 32), or ``{name: n, "default": n}``.
+    n_nodes : int
+        Nodes per cubic axis (default 32); reduced per term (not below 12)
+        when a table would exceed ``max_table_mb``.
     breakpoints : "auto", dict or None
-        Axes interpolated linearly in flux on the given knots plus
-        ``z_subdiv`` subdivisions per interval. ``"auto"``: ``logzsol`` at
-        the stellar model's metallicity nodes when it interpolates between
-        them (``SSPStars(zinterp="reference")``).
+        Parameter -> nodes for linear-in-flux axes. ``"auto"``: every
+        component's ``interpolation_nodes()``; a dict adds to them.
     batch_size : int
-        Grid points evaluated per call of the forward photometry.
+        Pixels per call of the forward photometry.
+    n_probe, dependence_tol :
+        Random points and relative flux change used to decide which
+        parameters each term depends on (5% steps of the prior box).
 
     Returns
     -------
@@ -308,9 +489,6 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32,
     from .jax_scene_model import _spectral_model_fluxes, _unpack_scene_params
 
     t0 = time.time()
-    if not isinstance(n_nodes, dict):
-        n_nodes = {"default": int(n_nodes)}
-    n_nodes.setdefault("default", 32)
     saved = getattr(model, "emulator", None)
     model.emulator = None
     try:
@@ -319,31 +497,47 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32,
     finally:
         model.emulator = saved
     layout = model.layout
-
-    amplitude = next(((nm, sc) for nm, sc in _AMPLITUDES if nm in model.theta_index), None)
-    if amplitude is None:
-        raise NotImplementedError("photometry emulator: needs a free logmass or mass")
-    if breakpoints == "auto":
-        zn = _zinterp_nodes(sm)
-        breakpoints = {} if zn is None else {"logzsol": zn}
-    breakpoints = dict(breakpoints or {})
-    inputs = _make_axes(_scene_inputs(model, sm, amplitude[0]), n_nodes,
-                        breakpoints, z_subdiv)
-    d = len(inputs)
-    if d == 0 or d > 5:
-        raise NotImplementedError(f"photometry emulator: {d} input axes (supported 1-5)")
-
-    # amplitude reference: a typical value (keeps float32 fluxes O(maggies))
-    amp_vals = np.asarray(model.params[amplitude[0]], dtype=float).reshape(-1)
-    amp_ref = float(np.median(amp_vals))
-    if amplitude[1] == "linear" and amp_ref <= 0:
-        amp_ref = 1.0
-
-    base, _ = _unpack_scene_params(jnp.asarray(model.theta, dtype=_float_dtype()), layout)
+    sm_eval = projection.fit_sps if getattr(projection, "fit_sps", None) is not None else sm
     dtype = _float_dtype()
     B = int(batch_size)
+    n_band = len(observations)
+    rng = np.random.default_rng(0)
 
-    def batch_params(X, amp):
+    # --- amplitudes and the stellar basis ---------------------------------
+    amps = [n for n in AMPLITUDE_PARAMS if n in layout]
+    stellar_amp = next((n for n in _STELLAR_AMPS if n in layout), None)
+    ssp = next((c for c in sm_eval.components if _is_a(c, "SSPStars")
+                and getattr(c, "zinterp", None) == "reference"), None)
+    basis_mode = ssp is not None and stellar_amp is not None
+    refs, offs = {}, {}
+    for n in amps:
+        v = np.asarray(model.params[n], dtype=float).reshape(-1)
+        if AMPLITUDE_PARAMS[n] == "log10":
+            refs[n] = float(np.median(v))
+            offs[n] = refs[n] - 40.0
+        else:
+            refs[n] = float(np.median(v)) if np.median(v) > 0 else 1.0
+            offs[n] = refs[n] * 1e-30
+    # number of basis elements and windows from one evaluation of the weights
+    base, _ = _unpack_scene_params(jnp.asarray(model.theta, dtype=dtype), layout)
+    n_x = n_win = 1
+    z_name = None
+    if basis_mode:
+        lean = _lean_ssp(ssp)
+        emu_probe = PhotometryEmulator([], [], 0.0, ssp=lean)
+        m0, s0 = lean.basis_amplitudes(emu_probe._ssp_params(base, layout.n_pix), jnp)
+        n_x, n_win = int(m0.shape[1]), int(s0.shape[1])
+        z_name = ssp._param_rename.get("logzsol", "logzsol")
+
+    exclude = set(amps)
+    cands, covered = _candidates(model, sm, exclude)
+    bps = {} if breakpoints is None else _component_breakpoints(sm_eval)
+    for k, v in (breakpoints.items() if isinstance(breakpoints, dict) else []):
+        bps[k] = np.unique(np.concatenate([bps.get(k, np.zeros(0)), np.asarray(v, float)]))
+    n_c = len(cands)
+
+    # --- one batched evaluator --------------------------------------------
+    def batch_params(X, amp_vals):
         p = {}
         for name, v in base.items():
             if name in layout.spatial_names:
@@ -352,87 +546,294 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32,
             else:
                 p[name] = v
         groups = {}
-        for k, a in enumerate(inputs):
-            groups.setdefault(a["name"], []).append((a["component"], k))
+        for k, c in enumerate(cands):
+            groups.setdefault(c["name"], []).append((c["component"], k))
         for name, comps in groups.items():
-            npp = inputs[comps[0][1]]["n_per_pixel"]
+            npp = cands[comps[0][1]]["n_per_pixel"]
             cols = [None] * npp
             for c, k in comps:
                 cols[c] = X[:, k]
             p[name] = jnp.stack(cols, axis=1).reshape(-1) if npp > 1 else cols[0]
-        p[amplitude[0]] = jnp.full((B,), amp, dtype=dtype)
+        for k, n in enumerate(amps):
+            p[n] = amp_vals[:, k]
         return p
 
     @jax.jit
-    def ln_phot(X, amp):
-        return jnp.log(jnp.maximum(
-            _spectral_model_fluxes(batch_params(X, amp), sm, projection, B), 1e-38))
-
-    def physical(a, nodes):
-        return np.exp(nodes) if a["transform"] == "log" else nodes
-
-    # linearity in the amplitude, at random points
-    rng = np.random.default_rng(0)
-    Xr = np.stack([physical(a, rng.uniform(a["nodes"][0], a["nodes"][-1], B))
-                   for a in inputs], axis=1)
-    Xr_j = jnp.asarray(Xr, dtype=dtype)
-    if amplitude[1] == "log10":
-        l0, l1, expect = (ln_phot(Xr_j, amp_ref), ln_phot(Xr_j, amp_ref + 1.0), LN10)
-    else:
-        l0, l1, expect = (ln_phot(Xr_j, amp_ref), ln_phot(Xr_j, 2 * amp_ref), np.log(2.0))
-    dev = float(np.nanmax(np.abs(np.asarray(l1 - l0) - expect)))
-    if not np.isfinite(dev) or dev > 1e-3:
-        raise ValueError(f"photometry is not proportional to {amplitude[0]} "
-                         f"(max deviation {dev:.2e} in ln flux); emulator not applicable")
-
-    # the grid
-    shape = tuple(len(a["nodes"]) for a in inputs)
-    n_tot = int(np.prod(shape))
-    n_band = len(observations)
-    table = np.empty((n_tot, n_band), dtype=np.float32)
-    phys_nodes = [physical(a, a["nodes"]) for a in inputs]
-    bar = None
-    if verbose:
+    def _phot(X, amp_vals, m, sfr):
+        if basis_mode:
+            ssp._emulator_override = (m, sfr)
         try:
-            from tqdm.auto import tqdm
-            bar = tqdm(total=n_tot, desc=f"[emulator] {n_tot} grid points", unit="pt")
-        except ImportError:
-            print(f"[emulator] evaluating {n_tot} grid points in batches of {B}")
-    for s in range(0, n_tot, B):
-        flat = np.arange(s, min(s + B, n_tot))
-        ijk = np.unravel_index(flat, shape)
-        X = np.zeros((B, d))
-        X[:len(flat)] = np.stack([phys_nodes[k][ijk[k]] for k in range(d)], axis=1)
-        X[len(flat):] = X[0]
-        table[flat] = np.asarray(ln_phot(jnp.asarray(X, dtype=dtype), amp_ref))[:len(flat)]
-        if bar is not None:
-            bar.update(len(flat))
-    if bar is not None:
-        bar.close()
-    if not np.all(np.isfinite(table)):
-        raise FloatingPointError("photometry emulator: non-finite model photometry on the grid")
-    table = table.reshape(shape + (n_band,))
-    for k, a in enumerate(inputs):
-        if a["kind"] == "cubic":
-            table = _pad_cubic(table, k)
-    for a in inputs:
-        a.pop("lo"), a.pop("hi")
-        a["nodes"] = np.asarray(a["nodes"], dtype=float)
+            return _spectral_model_fluxes(batch_params(X, amp_vals), sm, projection, B)
+        finally:
+            if basis_mode:
+                ssp._emulator_override = None
 
-    # float64 from the configuration (base holds the float32 working copy)
+    nx_, nw_ = n_x, n_win
+
+    def evaluate(X, amp_vals, m, sfr, desc=None):
+        """Rows of (X, amplitude values, basis mass, sfr) -> flux (rows, n_band)."""
+        n = len(X)
+        out = np.empty((n, n_band))
+        bar = None
+        if verbose and desc:
+            try:
+                from tqdm.auto import tqdm
+                bar = tqdm(total=n, desc=desc, unit="pt")
+            except ImportError:
+                print(f"{desc}: {n} points")
+        for s in range(0, n, B):
+            e = min(s + B, n)
+            sl = slice(s, e)
+
+            def padded(a):
+                a = np.asarray(a[sl], dtype=float)
+                if len(a) < B:
+                    a = np.concatenate([a, np.repeat(a[-1:], B - len(a), axis=0)])
+                return jnp.asarray(a, dtype=dtype)
+
+            out[s:e] = np.asarray(_phot(padded(X), padded(amp_vals), padded(m),
+                                        padded(sfr)), dtype=np.float64)[:e - s]
+            if bar is not None:
+                bar.update(e - s)
+        if bar is not None:
+            bar.close()
+        return out
+
+    base_np = {k: np.asarray(v) for k, v in base.items()}
+
+    def base_X(n):
+        row = np.array([np.asarray(base_np[c["name"]]).reshape(-1, c["n_per_pixel"])[0, c["component"]]
+                        if c["name"] in layout.spatial_names
+                        else np.asarray(base_np[c["name"]]).reshape(-1)[c["component"]]
+                        for c in cands])
+        return np.repeat(row[None], n, axis=0)
+
+    def random_X(n):
+        return np.stack([rng.uniform(c["lo"], c["hi"], n) for c in cands], axis=1) \
+            if n_c else np.zeros((n, 0))
+
+    def amp_rows(n, on=None):
+        """Amplitude values: ``on`` at its reference, every other one off."""
+        a = np.array([refs[k] if k == on else offs[k] for k in amps])
+        return np.repeat(a[None], n, axis=0) if amps else np.zeros((n, 0))
+
+    # --- the terms ---------------------------------------------------------
+    specs = []
+    if basis_mode:
+        specs.append({"name": "stars", "kind": "basis", "n_j": n_x, "on": None})
+        specs.append({"name": "young", "kind": "sfr_young", "n_j": n_win, "on": None})
+    elif stellar_amp is not None:
+        specs.append({"name": "stars", "kind": "param", "n_j": 1, "on": stellar_amp})
+    for n in amps:
+        if n not in _STELLAR_AMPS:
+            specs.append({"name": n, "kind": "param", "n_j": 1, "on": n})
+
+    def overrides(spec, j, n):
+        m = np.zeros((n, nx_))
+        sfr = np.zeros((n, nw_))
+        if spec["kind"] == "basis":
+            m[np.arange(n), j] = 1.0
+        elif spec["kind"] == "sfr_young":
+            sfr[np.arange(n), j] = 1.0
+        return m, sfr
+
+    def term_candidates(spec):
+        if spec["kind"] == "basis":
+            return [k for k, c in enumerate(cands) if c["name"] != z_name]
+        return list(range(n_c))
+
+    terms = []
+    for spec in specs:
+        ks = term_candidates(spec)
+        n_j = spec["n_j"]
+        if verbose:
+            print(f"[emulator] term {spec['name']}: probing which of "
+                  f"{len(ks)} parameters its light depends on ({n_j} element(s))")
+        # dependence probe: random points, each candidate shifted by 5% of its box
+        Xr = random_X(n_probe)
+        if spec["kind"] == "basis":
+            zc = [k for k, c in enumerate(cands) if c["name"] == z_name]
+            nodes = ssp._nodes
+            for k in zc:
+                Xr[:, k] = nodes[len(nodes) // 2]
+        rows_X, rows_j, rows_k = [], [], []
+        for j in range(n_j):
+            for pnt in range(n_probe):
+                for k in [-1] + ks:
+                    x = Xr[pnt].copy()
+                    if k >= 0:
+                        c = cands[k]
+                        step = 0.05 * (c["hi"] - c["lo"])
+                        x[k] = x[k] + step if x[k] + step <= c["hi"] else x[k] - step
+                    rows_X.append(x)
+                    rows_j.append(j)
+                    rows_k.append(k)
+        rows_X = np.asarray(rows_X, dtype=float).reshape(len(rows_j), n_c)
+        rows_j = np.asarray(rows_j)
+        rows_k = np.asarray(rows_k)
+        m, sfr = overrides(spec, rows_j, len(rows_j))
+        F = evaluate(rows_X, amp_rows(len(rows_j), spec["on"]), m, sfr)
+        per = 1 + len(ks)
+        F = F.reshape(n_j, n_probe, per, n_band)
+        ref = F[:, :, :1]
+        if not np.all(np.isfinite(F)):
+            raise FloatingPointError(f"photometry emulator: non-finite photometry "
+                                     f"probing term {spec['name']}")
+        scale = np.max(np.abs(ref), axis=3, keepdims=True)
+        if np.max(scale) <= 0:
+            continue                                   # e.g. no young-driven emission
+        rel = np.abs(F[:, :, 1:] - ref) / (np.abs(ref) + 1e-6 * scale + 1e-300)
+        dep = np.max(rel, axis=(1, 3)) > dependence_tol          # (n_j, len(ks))
+        # linearity in the amplitude
+        _check_linear(spec, evaluate, random_X, amp_rows, overrides, refs, offs,
+                      amps, n_j, rng, Xr if spec["kind"] == "basis" else None)
+        # group basis elements by the parameters their light depends on
+        groups = {}
+        for j in range(n_j):
+            groups.setdefault(tuple(np.asarray(ks)[dep[j]]), []).append(j)
+        for g, (axes_k, js) in enumerate(groups.items()):
+            name = spec["name"] if len(groups) == 1 else f"{spec['name']}[{g}]"
+            term = _build_term(name, spec, js, axes_k, cands, bps, n_nodes, z_subdiv,
+                               max_table_mb, n_band, ssp if basis_mode else None, z_name
+                               if basis_mode else None, refs, evaluate, base_X,
+                               amp_rows, overrides, verbose)
+            terms.append(term)
+
+    if not terms:
+        raise NotImplementedError("photometry emulator: no terms (no amplitude parameter)")
     zred = float(np.asarray(layout.spec("zred").init).reshape(-1)[0]) if "zred" in layout else 0.0
     emu = PhotometryEmulator(
-        inputs, table, amplitude, amp_ref,
-        [getattr(o, "filter_name", f"band{k}") for k, o in enumerate(observations)],
-        zred, meta={"build_seconds": time.time() - t0, "n_grid": n_tot,
-                    "linearity_dev": dev,
-                    "wave_points": int(len(getattr(projection, "fit_sps", None).wave)
-                                       if getattr(projection, "fit_sps", None) is not None
-                                       else len(sm.wave))})
+        terms, [getattr(o, "filter_name", f"band{k}") for k, o in enumerate(observations)],
+        zred, ssp=_lean_ssp(ssp) if basis_mode else None, covered=covered,
+        meta={"build_seconds": time.time() - t0, "basis_mode": basis_mode,
+              "wave_points": int(len(sm_eval.wave))})
     if verbose:
-        print(f"[emulator] {emu.describe()}; built in {emu.meta['build_seconds']:.1f} s "
-              f"({n_tot} grid points)")
+        print(f"[emulator] {emu.describe()}\n[emulator] built in "
+              f"{emu.meta['build_seconds']:.1f} s")
     return emu
+
+
+def _lean_ssp(ssp):
+    """A copy of the SSPStars emitter without its spectral basis (SFH weights only)."""
+    lean = copy.copy(ssp)
+    for k in ("_basis_a", "_basis_b", "_basis_young", "_basis_old", "_mass_tab",
+              "_lbol_tab", "_qh_rel"):
+        if hasattr(lean, k):
+            setattr(lean, k, None)
+    lean._consts = {}
+    lean._emulator_override = None
+    return lean
+
+
+def _check_linear(spec, evaluate, random_X, amp_rows, overrides, refs, offs, amps,
+                  n_j, rng, Xb):
+    """The term's photometry must be linear in its amplitude(s)."""
+    n = 8
+    X = random_X(n) if Xb is None else np.repeat(Xb[:1], n, axis=0)
+    if spec["kind"] == "param":
+        a0 = amp_rows(n, spec["on"])
+        a1 = a0.copy()
+        k = amps.index(spec["on"])
+        if AMPLITUDE_PARAMS[spec["on"]] == "log10":
+            a1[:, k] += 1.0
+            expect = 10.0
+        else:
+            a1[:, k] *= 2.0
+            expect = 2.0
+        m, sfr = overrides(spec, np.zeros(n, int), n)
+        F0 = evaluate(X, a0, m * 0, sfr * 0)
+        F1 = evaluate(X, a1, m * 0, sfr * 0)
+        dev = np.max(np.abs(F1 - expect * F0) / (expect * np.abs(F0) + 1e-300))
+    else:
+        ja = rng.integers(0, n_j, n)
+        jb = (ja + 1 + rng.integers(0, max(n_j - 1, 1), n)) % n_j
+        ma, sa = overrides(spec, ja, n)
+        mb, sb = overrides(spec, jb, n)
+        a0 = amp_rows(n, None)
+        Fa = evaluate(X, a0, ma, sa)
+        Fb = evaluate(X, a0, mb, sb)
+        Fab = evaluate(X, a0, ma + mb, sa + sb)
+        dev = np.max(np.abs(Fab - Fa - Fb) / (np.abs(Fa) + np.abs(Fb) + 1e-300))
+    if not np.isfinite(dev) or dev > 1e-3:
+        what = spec["on"] if spec["kind"] == "param" else spec["name"]
+        raise NotImplementedError(
+            f"photometry emulator: the photometry is not linear in {what} (relative "
+            f"deviation {dev:.1e}); e.g. AGN broad lines with a Baldwin effect. Not "
+            "emulated.")
+
+
+def _build_term(name, spec, js, axes_k, cands, bps, n_nodes, z_subdiv, max_table_mb,
+                n_band, ssp, z_name, refs, evaluate, base_X, amp_rows, overrides, verbose):
+    n_j = len(js)
+    axes_c = [cands[k] for k in axes_k]
+    z_axis = None
+    if spec["kind"] == "basis":
+        zc = next(c for c in cands if c["name"] == z_name) if any(
+            c["name"] == z_name for c in cands) else None
+        nodes = np.asarray(ssp._nodes, dtype=float)
+        if zc is not None:
+            i0 = max(int(np.searchsorted(nodes, zc["lo"], side="right")) - 1, 0)
+            i1 = min(int(np.searchsorted(nodes, zc["hi"], side="left")), len(nodes) - 1)
+            i0 = min(i0, len(nodes) - 2)
+            i1 = max(i1, i0 + 1)
+            nodes = nodes[i0:i1 + 1]
+        z_axis = {"name": z_name, "component": 0, "n_per_pixel": 1, "kind": "linear",
+                  "transform": "lin", "nodes": nodes, "extrapolate": True}
+    n_cubic = int(n_nodes)
+    while True:
+        axes = ([z_axis] if z_axis is not None else []) + [
+            _make_axis(c, n_cubic, bps, z_subdiv) for c in axes_c]
+        size = _table_bytes(axes, n_j, n_band)
+        if size <= max_table_mb * 1e6 or n_cubic <= 12 or not any(
+                a["kind"] == "cubic" for a in axes):
+            break
+        n_cubic = max(12, int(n_cubic * 0.8))
+    if size > max_table_mb * 1e6:
+        raise NotImplementedError(
+            f"photometry emulator: term {name} needs a {size / 1e6:.0f} MB table "
+            f"({', '.join(_axis_label(a) for a in axes)} x {n_j} elements); "
+            "fix some parameters, or raise max_table_mb")
+    shape = tuple(len(a["nodes"]) for a in axes)
+    n_grid = int(np.prod(shape)) if shape else 1
+    # rows: every grid point x every basis element
+    ijk = np.unravel_index(np.arange(n_grid), shape) if shape else ()
+    X = base_X(n_grid * n_j)
+    col = {}
+    for k, c in enumerate(cands):
+        col[(c["name"], c["component"])] = k
+    phys = [_physical(a, a["nodes"]) for a in axes]
+    for d_, a in enumerate(axes):
+        k = col.get((a["name"], a["component"]))
+        if k is None:                                  # logzsol fixed: not a candidate
+            continue
+        X[:, k] = np.repeat(phys[d_][ijk[d_]], n_j)
+    j_rows = np.tile(np.asarray(js), n_grid)
+    m, sfr = overrides(spec, j_rows, len(j_rows))
+    if z_axis is not None and (z_axis["name"], 0) not in col:
+        raise NotImplementedError("photometry emulator: logzsol must be a free parameter "
+                                  "for the stellar basis terms")
+    F = evaluate(X, amp_rows(len(j_rows), spec["on"]), m, sfr,
+                 desc=f"[emulator] {name}: {n_grid} grid points x {n_j}")
+    if not np.all(np.isfinite(F)):
+        raise FloatingPointError(f"photometry emulator: non-finite photometry in {name}")
+    lnF = np.log(np.maximum(F, 1e-300))
+    ln_scale = float(np.max(lnF))
+    lnF = np.maximum(lnF - ln_scale, LN_FLOOR)
+    table = lnF.reshape(shape + (n_j, n_band))
+    for d_, a in enumerate(axes):
+        if a["kind"] == "cubic":
+            table = _pad_cubic(table, d_)
+    if spec["kind"] == "basis":
+        amp = {"kind": "basis", "index": np.asarray(js, dtype=np.int32)}
+    elif spec["kind"] == "sfr_young":
+        amp = {"kind": "sfr_young"}
+    else:
+        amp = {"kind": "param", "name": spec["on"], "scale": AMPLITUDE_PARAMS[spec["on"]],
+               "ref": refs[spec["on"]]}
+    for a in axes:
+        a["nodes"] = np.asarray(a["nodes"], dtype=float)
+    return {"name": name, "amp": amp, "axes": axes,
+            "table": table.astype(np.float32), "ln_scale": ln_scale}
 
 
 # ---------------------------------------------------------------------------
@@ -443,14 +844,16 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
                                  n_random=20000, verbose=True):
     """Accuracy of the emulator against the full forward model.
 
-    1. Random points, uniform over the input box (in the axes' transformed
-       units): ``|Delta ln flux|`` per band (median, 99th percentile, max).
+    1. Random pixels with every free parameter uniform over its prior box
+       (SFH, metallicity, dust, AGN, ...; amplitudes too): ``|Delta ln flux|``
+       per band (median, 99th percentile, max).
     2. For each parameter vector in ``thetas``: predicted images with and
        without the emulator, ``max |Delta| / sigma`` per band, and the
        log-likelihood difference ``lnL_emu - lnL_full`` (good pixels only).
 
     Returns a dict with ``random`` (per-band statistics) and ``thetas``
-    (per-vector ``max_dsigma`` per band and ``dlnL``).
+    (per-vector ``max_dsigma`` per band, ``dlnL``, per band ``dlnL_band``
+    and the full model's ``chi2_full_band``).
     """
     from .jax_scene_model import _spectral_model_fluxes, _unpack_scene_params
 
@@ -464,41 +867,43 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
         base, _ = _unpack_scene_params(jnp.asarray(model.theta, dtype=_float_dtype()), layout)
         n = int(n_random)
         rng = np.random.default_rng(1)
-        X = np.stack([rng.uniform(a["nodes"][0], a["nodes"][-1], n) for a in emu.inputs],
-                     axis=1)
-        for k, a in enumerate(emu.inputs):
-            if a["transform"] == "log":
-                X[:, k] = np.exp(X[:, k])
+        lo, hi = layout.bounds()
+        all_idx = np.arange(model.ndim)
         p = {}
+        drawn = {}
         for name, v in base.items():
-            if name in layout.spatial_names:
+            if name in model.theta_index:
+                idx = all_idx[model.theta_index[name]].reshape(-1)
+                spatial = name in layout.spatial_names
+                npp = int(layout.n_per_pixel[name]) if spatial else idx.size
+                comp = np.arange(idx.size) % npp if spatial else np.arange(idx.size)
+                cols = []
+                for c in range(npp):
+                    sel = idx[comp == c]
+                    a, b = float(lo[sel].min()), float(hi[sel].max())
+                    cols.append(rng.uniform(a, b, n))
+                X = np.stack(cols, axis=1)
+                drawn[name] = X
+                p[name] = jnp.asarray(X.reshape(-1), dtype=_float_dtype())
+            elif name in layout.spatial_names:
                 npp = int(layout.n_per_pixel[name])
                 p[name] = jnp.broadcast_to(v.reshape(-1, npp)[0], (n, npp)).reshape(-1)
             else:
                 p[name] = v
-        groups = {}
-        for k, a in enumerate(emu.inputs):
-            groups.setdefault(a["name"], []).append((a["component"], k))
-        Xj = jnp.asarray(X, dtype=_float_dtype())
-        for name, comps in groups.items():
-            npp = emu.inputs[comps[0][1]]["n_per_pixel"]
-            cols = [None] * npp
-            for c, k in comps:
-                cols[c] = Xj[:, k]
-            p[name] = jnp.stack(cols, axis=1).reshape(-1) if npp > 1 else cols[0]
-        p[emu.amplitude[0]] = jnp.full((n,), emu.amplitude_ref, dtype=_float_dtype())
         full = np.log(np.maximum(np.asarray(
             jax.jit(lambda q: _spectral_model_fluxes(q, sm, projection, n))(p)), 1e-38))
-        approx = np.asarray(jax.jit(lambda q: jnp.log(emu.photometry(q, n)))(p))
+        approx = np.log(np.maximum(np.asarray(
+            jax.jit(lambda q: emu.photometry(q, n))(p)), 1e-38))
         err = np.abs(approx - full)
+        worst = int(np.argmax(err.max(axis=1)))
         out["random"] = {"median": np.median(err, axis=0),
                          "p99": np.percentile(err, 99, axis=0),
                          "max": err.max(axis=0),
-                         "worst_point": X[np.argmax(err.max(axis=1))]}
+                         "worst_point": {k: np.round(v[worst], 4) for k, v in drawn.items()}}
         if verbose:
-            worst = {a["name"] + ("" if a["n_per_pixel"] == 1 else f"_{a['component']}"):
-                     round(float(v), 4) for a, v in zip(emu.inputs, out["random"]["worst_point"])}
-            print(f"[emulator] random points, |Delta ln flux| per band (worst at {worst}):")
+            wp = {k: (float(v[0]) if v.size == 1 else v.tolist())
+                  for k, v in out["random"]["worst_point"].items()}
+            print(f"[emulator] random points, |Delta ln flux| per band (worst at {wp}):")
             for b, name in enumerate(emu.band_names):
                 print(f"   {name:>12s}  median {out['random']['median'][b]:.1e}  "
                       f"p99 {out['random']['p99'][b]:.1e}  max {out['random']['max'][b]:.1e}")

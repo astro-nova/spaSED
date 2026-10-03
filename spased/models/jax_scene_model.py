@@ -1806,14 +1806,7 @@ class JaxSceneModel:
         if free_zred or not np.isclose(emu.zred, zred_init, rtol=1e-6, atol=1e-7):
             raise ValueError(f"emulator built at z = {emu.zred:g}; the model has "
                              f"{'a free zred' if free_zred else f'z = {zred_init:g}'}")
-        for a in emu.inputs:
-            if a["name"] not in self.layout:
-                raise ValueError(f"emulator input {a['name']!r} is not a model parameter")
-        free_inputs = {a["name"] for a in emu.inputs} | {emu.amplitude[0]}
-        missing = [n for n in self.theta_index if n not in free_inputs]
-        if missing:
-            raise ValueError(f"free parameters {missing} are not emulator inputs; "
-                             "rebuild the emulator for this configuration")
+        emu.check_model(self.layout, self.theta_index)
         return emu
 
     def _trimmed_spectral_model(self, sm, observations, zred_init, free_zred,

@@ -77,6 +77,10 @@ class DustEmission(Emitter):
         self.requires = ["L_absorbed", "tau_diffuse"]
         self.provides = ["log_dust_mass"]
 
+    def interpolation_nodes(self):
+        """Parameter -> nodes at which this component interpolates between table rows."""
+        return {"duste_qpah": self._qpah, "duste_umin": self._umin}
+
     def setup(self, model):
         wave = model.wave
         if np.any(np.diff(wave) <= 0):
@@ -443,6 +447,11 @@ class NDTemplateDust(_EnergyBalanceEmitter):
             self._pnames.append(pn)
             self.parameters.append(Parameter(pn, defaults.get(pn, float(ax[len(ax) // 2])),
                                              "", f"template axis {a}"))
+
+    def interpolation_nodes(self):
+        """Parameter -> nodes at which this component interpolates between table rows."""
+        return {pn: ax for k, (pn, ax) in enumerate(zip(self._pnames, self._axes))
+                if k != self._mix}
 
     def setup(self, model):
         super().setup(model)

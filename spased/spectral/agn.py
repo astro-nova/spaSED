@@ -272,6 +272,10 @@ class AGNTorus(Emitter):
         self.parameters.append(Parameter("agn_tau", 20.0, "",
                                          "torus optical depth (5-150)"))
 
+    def interpolation_nodes(self):
+        """Parameter -> nodes at which this component interpolates between table rows."""
+        return {"agn_tau": self._tau}
+
     def setup(self, model):
         wave = model.wave
         tw = self._twave
@@ -547,6 +551,10 @@ class AGNTorusTable(Emitter):
             for pn, a, ax in zip(self._pnames, names, self._axes)]
         self.requires = {"absolute": [], "fagn": ["L_bol_star"],
                          "disk": ["agn_lbol_disk"]}[normalization]
+
+    def interpolation_nodes(self):
+        """Parameter -> nodes at which this component interpolates between table rows."""
+        return dict(zip(self._pnames, self._axes))
 
     def setup(self, model):
         from .dust_emission import _nu_weights

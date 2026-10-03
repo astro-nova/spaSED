@@ -75,6 +75,10 @@ class YoungStars(Emitter):
         self.requires = ["sfr_young", "logzsol"]
         self.provides = ["L_bol_young"]
 
+    def interpolation_nodes(self):
+        """Parameter -> nodes at which this component interpolates between table rows."""
+        return {"logzsol": self.table.logzsol}
+
     def setup(self, model):
         self.setup_wave(model.wave)
 

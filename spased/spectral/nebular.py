@@ -105,6 +105,11 @@ class _NebularBase(Emitter):
             s = xp.stack([s, s], axis=1)
         return s
 
+    def interpolation_nodes(self):
+        """Parameter -> nodes at which this component interpolates between table rows."""
+        ax = self.table.axes
+        return {"logzsol": ax[0], self.gas_logz_name: ax[1], self.gas_logu_name: ax[2]}
+
     def describe(self):
         ax = self.table.axes
         return (f"table {os.path.basename(self.table.path)}: "
