@@ -264,8 +264,13 @@ def test_line_sigma_wave_obs_none_when_no_widths():
 def test_line_sigma_wave_obs_mixed_fixed_and_shared():
     from spased.models.jax_scene_model import _line_sigma_wave_obs, ckms, _FWHM_TO_SIGMA
 
+    from spased.spectral.base import Parameter
+
     class FakeSM:
         line_width = [None, 3000.0, "agn_blr_fwhm"]
+        # the width parameter's spec (shared -> one value for all pixels)
+        parameters = {"agn_blr_fwhm": Parameter("agn_blr_fwhm", 4000.0, "km/s",
+                                                "broad-line FWHM", shared=True)}
 
     params = {"agn_blr_fwhm": jnp.array([5000.0])}
     line_wave_obs = jnp.array([5000.0, 6000.0, 7000.0])
