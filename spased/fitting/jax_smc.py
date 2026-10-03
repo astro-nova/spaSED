@@ -134,7 +134,7 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
                  step_size=0.1, target_acceptance=0.7, mass="auto",
                  mass_basis=None, mass_rank=None, prior_proposal_fn=None,
                  num_imh=2, imh_min_accept=0.01, batch_size=1, rng_seed=0,
-                 observe_fn=None, region_names=None,
+                 observe_fn=None, region_names=None, summary_names=None,
                  max_temperatures=None, time_budget=None,
                  checkpoint_path=None, checkpoint_every=1800.0,
                  resume=None, meta=None, verbose=1):
@@ -166,9 +166,12 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
     step_size : float
         Initial leapfrog step (in units of the mass scaling); adapted after
         every temperature from the mean acceptance towards
-        ``target_acceptance`` (factor ``exp(acc - target)``, clipped to
-        [0.25, 1.3], and at most 0.7 when more than 5% of the moves
-        diverged). Each move draws its step from ``[0.8, 1.2] * step_size``.
+        ``target_acceptance``, conservatively: when more than 2% of the
+        moves diverged, the step drops to 0.7x and a ceiling is set at 0.9x
+        the step that diverged; otherwise it changes by ``exp(acc -
+        target)`` clipped to [0.5, 1.1], never above the ceiling, which
+        relaxes by 5% per temperature (the stable step can change with
+        beta). Each move draws its step from ``[0.8, 1.2] * step_size``.
     mass : "auto", "basis", "lowrank", "robust", "particles" or "identity"
         Inverse mass matrix ``D^1/2 (I + V (lam - 1) V^T) D^1/2``,
         re-estimated at every temperature from the reweighted population so
@@ -211,10 +214,16 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
     observe_fn : callable, optional
         ``positions (n, D) device array -> dict`` with optional
         ``"labels"`` (int ``(n,)``, -1 = unclassified) and ``"summaries"``
-        (``(n, m)``). Called on the population before every reweighting and
-        after the last moves; drives the region-occupancy and summary logs.
+        (``(n, m)``). Called on the population before every reweighting,
+        before and after the HMC moves, and at the end; drives the
+        region-occupancy log and the movement diagnostics: per summary, the
+        correlation across particles between its values before and after
+        a temperature's HMC moves (near 1: the moves barely change it) and
+        the median absolute change in units of its population sd.
     region_names : list of str, optional
         Names of labels 0, 1, ...
+    summary_names : list of str, optional
+        Names of the summaries, for the log.
     max_temperatures : int, optional
         Stop (``status="incomplete"``) after this many temperatures in total.
     time_budget : float, optional
@@ -427,6 +436,8 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         next_founder = int(st.get("next_founder", founders.max() + 1))
         imh_on = bool(st.get("imh_on", True))
         n_forward = int(st.get("n_forward", 0))
+        eps_ceiling = float(st.get("eps_ceiling", np.inf))
+        prev_acc = st.get("prev_acc")
         history = list(st["history"])
         t = int(st["n_temperatures"])
         n_grad = int(st["n_grad"])
@@ -446,6 +457,7 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         beta, log_z, eps = 0.0, 0.0, float(step_size)
         founders = np.arange(n)
         next_founder, imh_on, n_forward = n, True, n
+        eps_ceiling, prev_acc = np.inf, None
         history, t, n_grad, elapsed_before = [], 0, 0, 0.0
         final = None
         if lvl >= 1:
@@ -464,6 +476,7 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
                 "beta": beta, "log_z": log_z, "step_size": eps,
                 "founders": founders, "next_founder": next_founder,
                 "imh_on": imh_on, "n_forward": n_forward,
+                "eps_ceiling": eps_ceiling, "prev_acc": prev_acc,
                 "history": history, "n_temperatures": t, "n_grad": n_grad,
                 "elapsed": elapsed_before + time.time() - t_start,
                 "rng_seed": int(rng_seed), "final": final, "meta": meta,
@@ -496,6 +509,7 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         else:
             budget_bar = tqdm(desc="[smc] temperatures", initial=t, unit="T")
     recent_dt = []
+    cache = None                       # _observe(pos) for the current pos
 
     while beta < 1.0:
         elapsed = elapsed_before + time.time() - t_start
@@ -506,7 +520,8 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         t0 = time.time()
 
         # ---- reweight to the next temperature ----
-        labels_pre, summ_pre = _observe(pos)
+        labels_pre, summ_pre = cache if cache is not None else _observe(pos)
+        cache = None
         dbeta = _next_dbeta(ll, beta, target_ess)
         beta_new = 1.0 if 1.0 - (beta + dbeta) < 1e-12 else beta + dbeta
         dbeta = beta_new - beta
@@ -546,6 +561,7 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
 
         # ---- independence Metropolis from the exact base distribution ----
         imh_acc = None
+        refreshed = np.zeros(n, dtype=bool)
         if prior_proposal_fn is not None and imh_on and num_imh > 0:
             n_acc_imh = 0
             for j in range(int(num_imh)):
@@ -560,6 +576,7 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
                     base = np.where(take, pb, base)
                     ll = np.where(take, pl, ll)
                     founders[take] = next_founder + np.arange(int(take.sum()))
+                    refreshed |= take
                     next_founder += int(take.sum())
                 n_acc_imh += int(take.sum())
             imh_acc = n_acc_imh / (n * int(num_imh))
@@ -567,6 +584,9 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
                 imh_on = False
 
         # ---- HMC rejuvenation at beta_new ----
+        _, summ_before = _observe(pos)
+        prev_res = (None if prev_acc is None
+                    else np.where(refreshed, 1.0, np.asarray(prev_acc)[anc]))
         key_t = jax.random.fold_in(base_key, t)
         beta_j = jnp.asarray(beta_new, dtype=dtype)
         eps_j = jnp.asarray(eps, dtype=dtype)
@@ -593,6 +613,20 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         if pbar is not None:
             pbar.close()
         pos = jnp.concatenate(new_pos, axis=0)
+        cache = _observe(pos)
+        summ_after = cache[1]
+        corr = move = None
+        if summ_before is not None and summ_after is not None:
+            sd_b = summ_before.std(axis=0)
+            sd_a = summ_after.std(axis=0)
+            cov = ((summ_before - summ_before.mean(0))
+                   * (summ_after - summ_after.mean(0))).mean(0)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                corr = cov / (sd_b * sd_a)
+                move = np.median(np.abs(summ_after - summ_before), axis=0) / sd_b
+        stuck = (int(np.sum((acc < 0.05) & (prev_res < 0.05)))
+                 if prev_res is not None else 0)
+        prev_acc = acc.copy()
         n_grad += n * (1 + num_moves * num_leapfrog)
         beta = beta_new
         t += 1
@@ -602,11 +636,14 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         eps_used = eps
         # Gentle: the stability edge is sharp (accept-all just below it,
         # divergences just above), so a fast increase oscillates across it.
-        factor = float(np.exp(np.clip(acc_mean - target_acceptance,
-                                      np.log(0.25), np.log(1.3))))
-        if div.sum() > 0.05 * n * num_moves:
-            factor = min(factor, 0.7)
-        eps = eps * factor
+        if div.sum() > 0.02 * n * num_moves:
+            eps_ceiling = 0.9 * eps_used
+            eps = 0.7 * eps_used
+        else:
+            eps = eps_used * float(np.exp(np.clip(
+                acc_mean - target_acceptance, np.log(0.5), np.log(1.1))))
+            eps = min(eps, eps_ceiling)
+            eps_ceiling *= 1.05
         finite_ll = ll[np.isfinite(ll)]
         heat_capacity = float(beta ** 2 * np.var(finite_ll)) if finite_ll.size > 1 else np.nan
         projected = (float(np.log(1.0 / beta) * np.sqrt(heat_capacity)
@@ -630,6 +667,10 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
                                           else (w @ summ_pre)),
                "log_like_mean": float(np.mean(finite_ll)) if finite_ll.size else np.nan,
                "imh_acceptance": imh_acc, "n_forward": n_forward,
+               "stuck": stuck, "eps_ceiling": eps_ceiling,
+               "acc_particles": acc.astype(np.float32),
+               "ancestors": anc.astype(np.int32),
+               "summary_corr": corr, "summary_move": move,
                "n_grad": n_grad, "seconds": dt,
                "elapsed": elapsed_before + time.time() - t_start,
                "peak_memory_bytes": _peak_memory_bytes()}
@@ -643,6 +684,12 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
                  f"div {rec['divergences']} eps {eps_used:.3g} "
                  f"jump {rec['jump_median']:.2g} C {heat_capacity:.3g} "
                  + ("" if imh_acc is None else f"imh {imh_acc:.2f} ")
+                 + f"stuck {stuck} "
+                 + ("" if corr is None or not np.isfinite(corr).any() else
+                    "slowest {} r {:.2f} ".format(
+                        (summary_names[int(np.nanargmax(corr))]
+                         if summary_names else f"#{int(np.nanargmax(corr))}"),
+                        float(np.nanmax(corr))))
                  + f"proj {projected:.0f} logZ {log_z:.1f}{occ_s} "
                  f"[{dt:.0f} s]")
         recent_dt = (recent_dt + [dt])[-10:]
@@ -660,7 +707,7 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
 
     if budget_bar is not None:
         budget_bar.close()
-    labels_end, summ_end = _observe(pos)
+    labels_end, summ_end = cache if cache is not None else _observe(pos)
     status = "complete" if beta >= 1.0 else "incomplete"
     result = _state()
     result.update({
@@ -1499,23 +1546,34 @@ def run_tempered_smc(observations, model, sps, spatial_priors=None,
             print("[smc] no exact prior sampler for this model: prior "
                   "proposal moves off")
 
-    observe_fn, names = None, None
+    # Regional-mean summaries always (movement diagnostics); region labels
+    # only with a classifier.
     if classifier is not None:
-        A_j = jnp.asarray(classifier["A"], dtype=dtype)
-        summarize = jax.jit(lambda P: jnp.matmul(jax.vmap(constrain_fn)(P), A_j,
-                                                 precision=_HIGHEST))
+        A, snames = classifier["A"], classifier["summary_names"]
         names = classifier["region_names"]
+    else:
+        A, snames = summary_matrix(model)
+        names = None
+    A_j = jnp.asarray(A, dtype=dtype)
+    summarize = jax.jit(lambda P: jnp.matmul(jax.vmap(constrain_fn)(P), A_j,
+                                             precision=_HIGHEST))
 
-        def observe_fn(P):
-            S = np.asarray(summarize(P), dtype=np.float64)
-            return {"summaries": S, "labels": classifier["classify"](S)}
+    def observe_fn(P):
+        S = np.asarray(summarize(P), dtype=np.float64)
+        out = {"summaries": S}
+        if classifier is not None:
+            out["labels"] = classifier["classify"](S)
+        return out
+
+    # Measured on the 69x69 fit: the stable HMC step there is ~0.02.
+    smc_kwargs.setdefault("step_size", 0.02)
 
     meta = {"init": init, "reference_scale": reference_scale,
             "u_ref": np.asarray(lp_fn.u_ref) if lp_fn.u_ref is not None else None,
             "u_ref_fingerprint": array_fingerprint(lp_fn.u_ref),
             "lnp_offset": float(lp_fn.lnp_offset),
             "transforms": {k: v for k, v in tr.items() if k != "u_ref"},
-            "summary_names": None if classifier is None else classifier["summary_names"],
+            "summary_names": snames,
             "ndim": ndim}
     resume = smc_kwargs.get("resume")
     if resume is not None and resume.get("meta"):
@@ -1525,8 +1583,8 @@ def run_tempered_smc(observations, model, sps, spatial_priors=None,
             raise ValueError("run_tempered_smc: resume checkpoint was made with "
                              "a different reference/init; pass the same transforms")
     res = tempered_smc(log_base_fn, log_like_fn, x0, observe_fn=observe_fn,
-                       region_names=names, rng_seed=rng_seed, meta=meta,
-                       verbose=lvl, **smc_kwargs)
+                       region_names=names, summary_names=snames,
+                       rng_seed=rng_seed, meta=meta, verbose=lvl, **smc_kwargs)
 
     to_theta = jax.jit(jax.vmap(constrain_fn))
     res["theta"] = np.asarray(to_theta(jnp.asarray(res["positions"], dtype=dtype)))
