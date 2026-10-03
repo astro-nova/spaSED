@@ -131,8 +131,8 @@ def load_smc_checkpoint(path):
 
 def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
                  target_ess=0.8, num_moves=2, num_leapfrog=20,
-                 step_size=0.1, target_acceptance=0.7, mass="robust",
-                 batch_size=1, rng_seed=0, observe_fn=None, region_names=None,
+                 step_size=0.1, target_acceptance=0.7, mass="lowrank",
+                 mass_rank=None, batch_size=1, rng_seed=0, observe_fn=None, region_names=None,
                  max_temperatures=None, time_budget=None,
                  checkpoint_path=None, checkpoint_every=1800.0,
                  resume=None, meta=None, verbose=1):
@@ -163,15 +163,23 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         Initial leapfrog step (in units of the mass scaling); adapted after
         every temperature from the mean acceptance towards
         ``target_acceptance`` (factor ``exp(2 (acc - target))``, clipped to
-        [0.5, 2]). Each move draws its step from ``[0.8, 1.2] * step_size``.
-    mass : "robust", "particles" or "identity"
-        Diagonal inverse mass per coordinate, re-estimated at every
-        temperature so it follows the changing scale along the path.
-        ``"robust"`` (default): the squared MAD scale (1.4826 MAD) of the
-        resampled population, which tracks the width of the dominant
-        region rather than the gaps between regions; ``"particles"``: the
-        reweighted particle variance (inflated along the directions that
-        separate populated regions). Floored at 1e-6 of the median.
+        [0.25, 2]). Each move draws its step from ``[0.8, 1.2] * step_size``.
+    mass : "lowrank", "robust", "particles" or "identity"
+        Inverse mass matrix, re-estimated at every temperature from the
+        population so it follows the changing geometry along the path.
+        ``"lowrank"`` (default): ``D^1/2 (I + V (lam - 1) V^T) D^1/2``. ``V``
+        and ``lam`` are the top ``mass_rank`` principal components of the
+        reweighted particles (in ``D``-scaled units) and ``D`` is the
+        per-coordinate variance left after removing them. The wide
+        collective directions (map levels, smooth modes, the gaps between
+        regions) get their population scale, and the narrow ones (texture)
+        their own; a diagonal metric sized to the marginal spread diverges
+        along the narrow directions, since early on the marginal spread is
+        dominated by the map levels. ``"robust"``: diagonal, squared MAD
+        scale of the resampled population. ``"particles"``: diagonal,
+        reweighted variance. Floored at 1e-6 of the median.
+    mass_rank : int, optional
+        Components in the ``"lowrank"`` metric. Default ``min(32, N // 4)``.
     batch_size : int
         Particles moved at once (vmapped). Memory only.
     rng_seed : int
@@ -237,28 +245,47 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
 
     vg = jax.value_and_grad(_target, has_aux=True)
 
-    def _move_one(key, x, beta, eps, inv_mass):
+    def _move_one(key, x, beta, eps, d, V, lam):
+        # Inverse mass M^-1 = S (I + V a V^T) S, S = diag(sqrt(d)), V with
+        # orthonormal columns, a = lam - 1 >= 0 (k = 0 columns: diagonal).
         (lp, (b, l)), g = vg(x, beta)
-        sqrt_m = jnp.sqrt(inv_mass)
+        sd = jnp.sqrt(d)
+        a = lam - 1.0
+        bfac = lam ** -0.5 - 1.0
+
+        def vt(q):
+            return jnp.matmul(q, V, precision=_HIGHEST)
+
+        def v(c):
+            return jnp.matmul(V, c, precision=_HIGHEST)
+
+        def minv(p):
+            q = sd * p
+            return sd * (q + v(a * vt(q)))
+
+        def kinetic(p):
+            q = sd * p
+            c = vt(q)
+            return 0.5 * (jnp.sum(q * q) + jnp.sum(a * c * c))
 
         def one_move(carry, k):
             x0, lp0, b0, l0, g0 = carry
             k_mom, k_eps, k_acc = jax.random.split(k, 3)
             e = eps * jax.random.uniform(k_eps, (), dtype, 0.8, 1.2)
-            p0 = jax.random.normal(k_mom, x0.shape, dtype) / sqrt_m
+            z = jax.random.normal(k_mom, x0.shape, dtype)
+            p0 = (z + v(bfac * vt(z))) / sd          # p ~ N(0, M)
 
             def leap(_, s):
                 x1, p1, lp1, b1, l1, g1 = s
                 p1 = p1 + 0.5 * e * g1
-                x1 = x1 + e * inv_mass * p1
+                x1 = x1 + e * minv(p1)
                 (lp1, (b1, l1)), g1 = vg(x1, beta)
                 p1 = p1 + 0.5 * e * g1
                 return x1, p1, lp1, b1, l1, g1
 
             x1, p1, lp1, b1, l1, g1 = jax.lax.fori_loop(
                 0, num_leapfrog, leap, (x0, p0, lp0, b0, l0, g0))
-            log_ratio = ((lp1 - 0.5 * jnp.sum(inv_mass * p1 ** 2))
-                         - (lp0 - 0.5 * jnp.sum(inv_mass * p0 ** 2)))
+            log_ratio = ((lp1 - kinetic(p1)) - (lp0 - kinetic(p0)))
             finite = jnp.isfinite(log_ratio)
             log_ratio = jnp.where(finite, log_ratio, -jnp.inf)
             acc_prob = jnp.exp(jnp.minimum(log_ratio, 0.0))
@@ -272,10 +299,36 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         keys = jax.random.split(key, num_moves)
         (x1, _lp, b1, l1, _g), (acc, div) = jax.lax.scan(
             one_move, (x, lp, b, l, g), keys)
-        jump = jnp.sqrt(jnp.mean((x1 - x) ** 2 / inv_mass))
+        jump = jnp.sqrt(jnp.mean((x1 - x) ** 2 / d))
         return x1, b1, l1, jnp.mean(acc), jnp.sum(div), jump
 
-    move_batch = jax.jit(jax.vmap(_move_one, in_axes=(0, 0, None, None, None)))
+    move_batch = jax.jit(jax.vmap(_move_one,
+                                  in_axes=(0, 0, None, None, None, None, None)))
+
+    def _floor(var):
+        tiny = jnp.asarray(1e6 * jnp.finfo(dtype).tiny, dtype)
+        return jnp.maximum(var, jnp.maximum(1e-6 * jnp.median(var), tiny))
+
+    def _weighted_metric(pos, w):
+        """(d, V, lam) from the reweighted population (before resampling)."""
+        n_p, n_dim = pos.shape
+        empty = (jnp.zeros((n_dim, 0), dtype), jnp.zeros((0,), dtype))
+        if mass == "identity":
+            return (jnp.ones((n_dim,), dtype),) + empty
+        w_j = jnp.asarray(w, dtype=dtype)
+        mu = jnp.matmul(w_j, pos, precision=_HIGHEST)
+        Xw = jnp.sqrt(w_j)[:, None] * (pos - mu)
+        if mass == "particles":
+            return (_floor(jnp.sum(Xw ** 2, axis=0)),) + empty
+        k = int(mass_rank) if mass_rank else min(32, max(1, n_p // 4))
+        k = max(0, min(k, n_p - 2, n_dim // 2))
+        _, _, Vt = jnp.linalg.svd(Xw, full_matrices=False)
+        Vk = Vt[:k].T
+        Xr = Xw - jnp.matmul(jnp.matmul(Xw, Vk, precision=_HIGHEST), Vk.T,
+                             precision=_HIGHEST)
+        d = _floor(jnp.sum(Xr ** 2, axis=0))
+        _, S2, Vt2 = jnp.linalg.svd(Xw / jnp.sqrt(d), full_matrices=False)
+        return d, Vt2[:k].T, jnp.maximum(S2[:k] ** 2, 1.0)
     eval_batch = jax.jit(jax.vmap(lambda x: (log_base_fn(x), log_like_fn(x))))
 
     def _batches(n):
@@ -326,7 +379,6 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         ll = np.asarray(st["log_like"], dtype=np.float64)
         beta, log_z = float(st["beta"]), float(st["log_z"])
         eps = float(st["step_size"])
-        inv_mass = jnp.asarray(st["inv_mass"], dtype=dtype)
         founders = np.asarray(st["founders"])
         history = list(st["history"])
         t = int(st["n_temperatures"])
@@ -345,7 +397,6 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         n, ndim = pos.shape
         base, ll = _evaluate(pos)
         beta, log_z, eps = 0.0, 0.0, float(step_size)
-        inv_mass = jnp.ones((ndim,), dtype=dtype)
         founders = np.arange(n)
         history, t, n_grad, elapsed_before = [], 0, 0, 0.0
         final = None
@@ -363,7 +414,7 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
     def _state():
         return {"positions": np.asarray(pos), "log_base": base, "log_like": ll,
                 "beta": beta, "log_z": log_z, "step_size": eps,
-                "inv_mass": np.asarray(inv_mass), "founders": founders,
+                "founders": founders,
                 "history": history, "n_temperatures": t, "n_grad": n_grad,
                 "elapsed": elapsed_before + time.time() - t_start,
                 "rng_seed": int(rng_seed), "final": final, "meta": meta,
@@ -371,7 +422,8 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
                 "settings": dict(target_ess=target_ess, num_moves=num_moves,
                                  num_leapfrog=num_leapfrog,
                                  target_acceptance=target_acceptance,
-                                 mass=mass, batch_size=batch_size)}
+                                 mass=mass, mass_rank=mass_rank,
+                                 batch_size=batch_size)}
 
     budget_bar = None
     if tqdm is not None:
@@ -405,13 +457,10 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         log_z += log_z_inc
         occ_w = _occupancy(labels_pre, w)
 
-        if mass == "particles":
-            w_j = jnp.asarray(w, dtype=dtype)
-            mu = jnp.matmul(w_j, pos, precision=_HIGHEST)
-            var = jnp.matmul(w_j, (pos - mu) ** 2, precision=_HIGHEST)
-            inv_mass = jnp.maximum(var, 1e-6 * jnp.median(var))
-        elif mass not in ("robust", "identity"):
+        if mass not in ("lowrank", "robust", "particles", "identity"):
             raise ValueError(f"tempered_smc: unknown mass option {mass!r}")
+        if mass != "robust":
+            m_d, m_V, m_lam = _weighted_metric(pos, w)
 
         if beta_new >= 1.0:
             final = {"weights": w, "positions": np.asarray(pos),
@@ -432,8 +481,10 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
             med = jnp.median(pos, axis=0)
             var = (1.4826 * jnp.median(jnp.abs(pos - med), axis=0)) ** 2
             floor = 1e-6 * jnp.median(var)
-            inv_mass = jnp.where(var > floor, var, jnp.maximum(
+            m_d = jnp.where(var > floor, var, jnp.maximum(
                 jnp.var(pos, axis=0), floor))
+            m_V = jnp.zeros((ndim, 0), dtype)
+            m_lam = jnp.zeros((0,), dtype)
 
         # ---- HMC rejuvenation at beta_new ----
         key_t = jax.random.fold_in(base_key, t)
@@ -450,7 +501,7 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
             keys = jax.vmap(lambda i: jax.random.fold_in(key_t, i))(
                 jnp.asarray(safe))
             x1, b1, l1, a1, d1, j1 = move_batch(keys, pos[safe], beta_j,
-                                                eps_j, inv_mass)
+                                                eps_j, m_d, m_V, m_lam)
             new_pos.append(x1[np.flatnonzero(valid)])
             base[idx[valid]] = np.asarray(b1, dtype=np.float64)[valid]
             ll[idx[valid]] = np.asarray(l1, dtype=np.float64)[valid]
@@ -470,7 +521,7 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         acc_mean = float(np.mean(acc))
         eps_used = eps
         eps = eps * float(np.exp(np.clip(2.0 * (acc_mean - target_acceptance),
-                                         np.log(0.5), np.log(2.0))))
+                                         np.log(0.25), np.log(2.0))))
         finite_ll = ll[np.isfinite(ll)]
         heat_capacity = float(beta ** 2 * np.var(finite_ll)) if finite_ll.size > 1 else np.nan
         projected = (float(np.log(1.0 / beta) * np.sqrt(heat_capacity)
@@ -485,7 +536,8 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
                "acceptance_mean": acc_mean, "acceptance_min": float(np.min(acc)),
                "divergences": int(div.sum()), "step_size": eps_used,
                "jump_median": float(np.median(jump)),
-               "inv_mass_median": float(jnp.median(inv_mass)),
+               "mass_diag_median": float(jnp.median(m_d)),
+               "mass_top_ratio": (float(m_lam[0]) if m_lam.shape[0] else 1.0),
                "heat_capacity": heat_capacity,
                "projected_remaining": projected,
                "occupancy_weighted": occ_w,
