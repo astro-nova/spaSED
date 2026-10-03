@@ -213,3 +213,27 @@ def test_scene_degeneracies_ridges_and_sampling(scene):
     assert res["transport_move_index"].shape == (10, 2)
     assert res["beta"] == 0.5 and res["log_likelihood"].shape == (10,)
     assert np.isfinite(heat_capacity(res))
+
+
+def test_optimize_result_pickles_and_move_costs(scene):
+    """run_jax_optimize results (and so multistart results) can be pickled;
+    transport_move_costs reports every posterior term."""
+    import pickle
+    from spased.fitting import (run_jax_optimize, find_degeneracies, build_ridges,
+                                make_transport_moves, transport_move_costs)
+    from spased.priors import GMRFPrior
+    model, obs, sm = scene
+    res, _ = run_jax_optimize(obs, model, sm, maxiter=3, verbose=0)
+    back = pickle.loads(pickle.dumps(res))
+    np.testing.assert_allclose(back["theta_map"], res["theta_map"])
+    with pytest.raises(RuntimeError, match="not saved"):
+        back["constrain_fn"](np.zeros(3))
+    priors = GMRFPrior({"tage": 10.0, "dust2": 10.0})
+    deg = find_degeneracies(obs, model, sm, n_starts=2, n_iter=3, verbose=0)
+    ridges = build_ridges(obs, model, sm, deg, h_max=0.3, dh=0.1, verbose=0)
+    moves = make_transport_moves(model, ridges, n_rings=1)
+    mc = transport_move_costs(obs, model, sm, moves, [model.theta],
+                              spatial_priors=priors, deltas=(-0.05, 0.05), verbose=0)
+    assert mc["terms"] == ["likelihood", "parameter priors", "GMRF tage", "GMRF dust2"]
+    assert mc["costs"].shape == (len(deg["directions"]), 1, 2, 4)
+    assert np.all(np.isfinite(mc["costs"][..., 0]))

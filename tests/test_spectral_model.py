@@ -670,3 +670,13 @@ def test_speculator_max_resolution_is_bin_mean_of_ln(tmp_path):
         off += len(w)
     np.testing.assert_allclose(sm_c.wave, np.concatenate(waves))
     np.testing.assert_allclose(b, np.concatenate(expect, axis=1), rtol=1e-5, atol=1e-5)
+
+
+def test_is_spectral_model_survives_class_reload():
+    """A SpectralModel built before a module reload is an instance of the old
+    class object; the scene model must still recognize it."""
+    from spased.spectral.base import is_spectral_model, SpectralModel
+    Reloaded = type("SpectralModel", (), {})          # stands in for the old class
+    assert is_spectral_model(Reloaded())
+    assert not is_spectral_model(object())
+    assert issubclass(SpectralModel, object) and is_spectral_model.__doc__
