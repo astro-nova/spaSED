@@ -1,0 +1,107 @@
+"""Per-run photometry emulator: accuracy, scene integration, gradients."""
+import pickle
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+pytest.importorskip("sedpy")
+import jax.numpy as jnp
+
+from spased.spectral import data
+from spased.spectral.base import SpectralModel
+from spased.spectral.ssp import SSPStars
+from spased.spectral.sfh import DelayedTauSFH
+from spased.spectral import DustAttenuation
+
+WAVE = np.logspace(2.5, 6, 400)
+NODES = np.array([-1.0, -0.5, 0.0])
+LOGAGE = np.linspace(5.5, 10.1, 40)
+
+
+@pytest.fixture
+def scene(tmp_path, monkeypatch):
+    """Smooth toy SSP grid, Calzetti dust, SDSS g/r/i at z = 0.3, 3x3 grid."""
+    from spased.models import JaxSceneModel, PixelGrid, priors
+    from spased.observation.image_observation import ImageObservation
+    monkeypatch.setenv("SPASED_DATA", str(tmp_path))
+    lw = np.log10(WAVE)[None, None, :]
+    age = LOGAGE[None, :, None]
+    lnu = ((1 + 0.2 * NODES)[:, None, None]
+           * np.exp(-(lw - (3.4 + 0.12 * (age - 8.0)))**2 / 0.6)
+           * 10**(-0.4 * (age - 8.0))) * 1e-3
+    data.save_table(data.table_path("fsps_ssp", "smooth"),
+                    dict(wave=WAVE, logzsol=NODES, logage=LOGAGE, lnu=lnu,
+                         mass_surviving=np.full((3, 40), 0.8), lbol=np.ones((3, 40)),
+                         log_qh=np.full((3, 40), 45.0)),
+                    {"schema": {"name": "fsps_ssp_grid", "version": 1}, "imf_type": 1})
+    sm = SpectralModel([SSPStars("smooth", basis="ssp", sfh=DelayedTauSFH()),
+                        DustAttenuation("calzetti")])
+    shared, spatial = sm.scene_configs(
+        spatial=["logmass", "tage", "tau", "logzsol", "dust2"],
+        free={"logmass": priors.TopHat(mini=6, maxi=12),
+              "tage": priors.TopHat(mini=0.1, maxi=8.0),
+              "tau": priors.TopHat(mini=0.1, maxi=10.0),
+              "logzsol": priors.TopHat(mini=-1.0, maxi=0.0),
+              "dust2": priors.TopHat(mini=0.0, maxi=2.0)},
+        init={"logmass": np.linspace(8.5, 9.5, 9), "tage": 3.0, "tau": 1.0,
+              "logzsol": -0.5, "dust2": 0.3, "zred": 0.3})
+    grid = PixelGrid(3, 3, 0.1)
+    psf = np.zeros((3, 3))
+    psf[1, 1] = 1.0
+    obs = [ImageObservation(np.full((3, 3), 1e-9), np.full((3, 3), 1e-10),
+                            np.zeros((3, 3), bool), f, psf, 0.1, 0.1)
+           for f in ("sdss_g0", "sdss_r0", "sdss_i0")]
+    model = JaxSceneModel(shared, spatial, grid, verbose=False)
+    return model, obs, sm
+
+
+@pytest.fixture
+def emu(scene):
+    from spased.models import build_photometry_emulator
+    model, obs, sm = scene
+    return build_photometry_emulator(model, obs, sm, n_nodes=24, verbose=False)
+
+
+def test_axes_and_accuracy(scene, emu):
+    from spased.models import validate_photometry_emulator
+    model, obs, sm = scene
+    kinds = {a["name"]: (a["kind"], a["transform"]) for a in emu.inputs}
+    assert kinds == {"tage": ("cubic", "log"), "tau": ("cubic", "log"),
+                     "logzsol": ("linear", "lin"), "dust2": ("cubic", "lin")}
+    z_nodes = [a["nodes"] for a in emu.inputs if a["name"] == "logzsol"][0]
+    assert np.isin(NODES, np.round(z_nodes, 12)).all()     # stellar nodes kept
+    assert emu.amplitude == ("logmass", "log10")
+    res = validate_photometry_emulator(emu, model, obs, sm, thetas=[model.theta],
+                                       n_random=4000, verbose=False)
+    assert np.all(res["random"]["p99"] < 5e-3), res["random"]
+    assert np.all(res["random"]["max"] < 3e-2), res["random"]
+    assert abs(res["thetas"][0]["dlnL"]) < 1.0
+
+
+def test_scene_images_and_gradient(scene, emu):
+    model, obs, sm = scene
+    full, _ = model.predict(model.theta, obs, sps=sm)
+    model.emulator = emu
+    approx, _ = model.predict(model.theta, obs, sps=sm)
+    assert model._combined_filter_matrix.emulator is emu
+    for a, b in zip(full, approx):
+        np.testing.assert_allclose(np.asarray(b), np.asarray(a), rtol=1e-2)
+    lp, _, unc = model.build_log_posterior_fn(obs, sm)
+    u = unc(jnp.asarray(model.theta, dtype=jnp.float32))
+    g = jax.grad(lp)(u)
+    assert np.all(np.isfinite(np.asarray(g)))
+    model.emulator = None
+    model.predict(model.theta, obs, sps=sm)
+    assert model._combined_filter_matrix.emulator is None
+
+
+def test_pickle_and_band_check(scene, emu):
+    model, obs, sm = scene
+    emu2 = pickle.loads(pickle.dumps(emu))
+    x = jnp.asarray([[3.0, 1.0, -0.5, 0.3]], dtype=jnp.float32)
+    np.testing.assert_allclose(np.asarray(emu2.ln_flux_unit(x)),
+                               np.asarray(emu.ln_flux_unit(x)), rtol=1e-6)
+    model.emulator = emu
+    with pytest.raises(ValueError, match="bands"):
+        model.predict(model.theta, obs[::-1], sps=sm)

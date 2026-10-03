@@ -322,6 +322,7 @@ class PreparedFilterProjection:
     ab_zero_counts: tuple = ()
     fit_sps: object = None          # SpectralModel on a trimmed grid, if any
     full_rest_wave: object = None   # the untrimmed grid (SED photometry)
+    emulator: object = None         # PhotometryEmulator replacing the SED step
 
     def weights_at(self, zred, full=False):
         """Filter weights at ``zred``; ``full`` for the untrimmed grid."""
@@ -518,6 +519,10 @@ def _spectral_model_fluxes(params, sm, projection, n_pix):
     width (see :func:`_line_filter_matrix`); ``sm.line_width`` is static, so
     this adds no cost when no line in the model has a width.
     """
+    # A photometry emulator (model.emulator) replaces the whole SED step.
+    emulator = getattr(projection, "emulator", None)
+    if emulator is not None:
+        return emulator.photometry(params, n_pix)
     # The fit may run on a copy restricted to the filters' wavelength range
     # (prepare_obs); the projection matrix is built on that grid.
     if getattr(projection, "fit_sps", None) is not None:
@@ -762,6 +767,9 @@ class JaxSceneModel:
         # Fit a SpectralModel on the rest-frame range the filters can see
         # (see prepare_obs); displayed spectra keep the full grid.
         self.trim_wavelengths = trim_wavelengths
+        # Optional PhotometryEmulator (build_photometry_emulator) replacing
+        # the spectral model in the forward model; None = full model.
+        self.emulator = None
         self.layout = ParameterLayout(shared_config, spatial_config,
                                       (pixel_grid.n_y, pixel_grid.n_x))
         self.params = self.layout.initial_params()
@@ -876,7 +884,8 @@ class JaxSceneModel:
         hash_array(rest_wave)
         hash_array([n_y, n_x, grid.pixel_scale, *center, zred_init, free_zred])
         digest.update(str((id(sps), str(_float_dtype()),
-                           bool(getattr(self, "trim_wavelengths", False)))).encode())
+                           bool(getattr(self, "trim_wavelengths", False)),
+                           id(getattr(self, "emulator", None)))).encode())
         for obs in observations:
             obs.rectify()
             if not np.isclose(obs.model_pixel_scale, grid.pixel_scale,
@@ -1005,7 +1014,8 @@ class JaxSceneModel:
             None if free_zred else _luminosity_distance_mpc(zred_init),
             tuple(ab_zero_counts), fit_sps=fit_sps,
             full_rest_wave=(None if fit_sps is None
-                            else jnp.asarray(rest_wave, dtype=_float_dtype())))
+                            else jnp.asarray(rest_wave, dtype=_float_dtype())),
+            emulator=self._checked_emulator(observations, zred_init, free_zred))
         self._obs_data_cache = tuple(obs_data_list)
         self._obs_cache_key = key
         self._sps_ref = sps
@@ -1780,6 +1790,28 @@ class JaxSceneModel:
         constrain.u_to_z = identity
         constrain.z_to_u = identity
         return log_posterior, constrain, unconstrain
+
+    def _checked_emulator(self, observations, zred_init, free_zred):
+        """``self.emulator`` if it matches these observations and parameters."""
+        emu = getattr(self, "emulator", None)
+        if emu is None:
+            return None
+        names = [getattr(o, "filter_name", f"band{k}") for k, o in enumerate(observations)]
+        if list(emu.band_names) != names:
+            raise ValueError(f"emulator bands {emu.band_names} differ from the "
+                             f"observations {names}; rebuild it")
+        if free_zred or not np.isclose(emu.zred, zred_init, rtol=0, atol=1e-8):
+            raise ValueError(f"emulator built at z = {emu.zred:g}; the model has "
+                             f"{'a free zred' if free_zred else f'z = {zred_init:g}'}")
+        for a in emu.inputs:
+            if a["name"] not in self.layout:
+                raise ValueError(f"emulator input {a['name']!r} is not a model parameter")
+        free_inputs = {a["name"] for a in emu.inputs} | {emu.amplitude[0]}
+        missing = [n for n in self.theta_index if n not in free_inputs]
+        if missing:
+            raise ValueError(f"free parameters {missing} are not emulator inputs; "
+                             "rebuild the emulator for this configuration")
+        return emu
 
     def _trimmed_spectral_model(self, sm, observations, zred_init, free_zred,
                                 margin=1.1):

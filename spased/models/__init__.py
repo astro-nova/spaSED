@@ -18,6 +18,8 @@ from .initialization import (initialize_logmass_from_image, fit_sersic_2d,
 # is unavailable.
 try:
     from .jax_scene_model import JaxSceneModel
+    from .photometry_emulator import (PhotometryEmulator, build_photometry_emulator,
+                                      validate_photometry_emulator)
 except ImportError:
     pass
 
@@ -30,6 +32,9 @@ __all__ = ["ProspectorParams",
            "PixelGrid",
            "ParameterLayout",
            "JaxSceneModel",
+           "PhotometryEmulator",
+           "build_photometry_emulator",
+           "validate_photometry_emulator",
            "initialize_logmass_from_image",
            "fit_sersic_2d",
            "DEFAULT_ML_RATIOS",

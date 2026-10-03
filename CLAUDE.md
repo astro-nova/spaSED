@@ -58,6 +58,8 @@ spased/
     parameter_layout.py     # ParameterLayout: field-shaped params, flat theta contract, prior bounds/scales, block indices
     pixel_grid.py           # PixelGrid (model spatial grid definition)
     initialization.py       # Sersic fitting and logmass initialization from images
+    photometry_emulator.py  # per-run 4-D table of ln band flux per unit mass (build/validate);
+                            # model.emulator = emu replaces the SED step in the forward model
     parameters.py           # ProspectorParams (1D models only; the scene model uses ParameterLayout)
     sedmodel.py             # SpecModel (original 1D model)
   priors/                   # own package (old spased.models.{priors,priors_beta,jax_priors,spatial_priors} are shims)
