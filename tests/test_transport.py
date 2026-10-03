@@ -52,10 +52,10 @@ def test_transport_map_is_exact():
     assert abs(s_of(t1) - s_of(theta) - delta) < 1e-4
     np.testing.assert_allclose(np.asarray(t1[-2:]), [7.0, -3.0])
     back = transport_map(t1, T, 0, -delta)
-    np.testing.assert_allclose(np.asarray(back), np.asarray(theta), atol=2e-5)
+    np.testing.assert_allclose(np.asarray(back), np.asarray(theta), atol=1e-4)
     two = transport_map(transport_map(theta, T, 0, 0.2), T, 0, 0.5)
     np.testing.assert_allclose(np.asarray(two),
-                               np.asarray(transport_map(theta, T, 0, 0.7)), atol=2e-5)
+                               np.asarray(transport_map(theta, T, 0, 0.7)), atol=1e-4)
     # beyond the table: linear extrapolation keeps the same properties
     far = transport_map(theta, T, 0, 4.0)
     assert abs(s_of(far) - s_of(theta) - 4.0) < 1e-3

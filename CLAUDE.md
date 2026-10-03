@@ -108,6 +108,9 @@ spased/
     jax_chees.py            # ChEES adaptive HMC -- experimental, never worked reliably; not maintained
     jax_smc.py              # adaptive tempered SMC (experimental benchmark): tempered_smc, sample_joint_prior,
                             # make_region_classifier, run_tempered_smc (same coordinates as NUTS)
+    jax_transport.py        # ridge-transport moves (experimental): find_degeneracies (per-pixel Fisher
+                            # soft directions + branch catalog), build_ridges, make_transport_moves;
+                            # run_jax_nuts(transport_moves=..., beta=...); region_occupancy, heat_capacity
 ```
 
 ### Parameter System
