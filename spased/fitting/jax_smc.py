@@ -656,7 +656,7 @@ def _dispersed_constant_starts(model, n, rng):
 
 def sample_joint_prior(observations, model, sps, spatial_priors=None,
                        n_draws=128, num_warmup=1000, num_steps=3000,
-                       whiten=True, max_tree_depth=10, target_acceptance=0.8,
+                       whiten=True, max_tree_depth=6, target_acceptance=0.8,
                        trace_every=10, regions=None, rng_seed=0, verbose=None):
     """Independent draws of the scene model's full joint prior.
 
@@ -676,6 +676,12 @@ def sample_joint_prior(observations, model, sps, spatial_priors=None,
 
     Parameters
     ----------
+    max_tree_depth : int
+        Default 6 (at most 63 leapfrog steps). The chains run in lockstep,
+        so every iteration costs the longest tree among them: a few chains
+        in awkward places (near the bounds, where the sigmoid stretches the
+        geometry) at depth 10 made each iteration ~1000 steps for all 128.
+        Shorter trees mix less per iteration; the R-hat check decides.
     whiten : bool
         Sample spatial parameters with a GMRF prior in DCT-whitened
         coordinates (``whiten_gmrf`` at the prior's own lambda). The draws
@@ -731,7 +737,7 @@ def sample_joint_prior(observations, model, sps, spatial_priors=None,
     A_j = jnp.asarray(A, dtype=dtype)
     summarize = jax.jit(lambda P: jnp.matmul(jax.vmap(constrain_fn)(P), A_j,
                                              precision=_HIGHEST))
-    trace, n_steps, n_div = [], [], 0
+    trace, n_steps, n_max, n_div = [], [], [], 0
     bar = None
     if lvl >= 1:
         try:
@@ -743,6 +749,7 @@ def sample_joint_prior(observations, model, sps, spatial_priors=None,
         key, sub = jax.random.split(key)
         states, info = step(jax.random.split(sub, n_draws), states)
         n_steps.append(float(jnp.mean(info.num_integration_steps)))
+        n_max.append(int(jnp.max(info.num_integration_steps)))
         n_div += int(jnp.sum(info.is_divergent))
         if trace_every and (i % int(trace_every) == 0 or i == num_steps - 1):
             trace.append(np.asarray(summarize(states.position), dtype=np.float64))
@@ -750,10 +757,11 @@ def sample_joint_prior(observations, model, sps, spatial_priors=None,
             bar.update(1)
             if i % 20 == 0 or i == num_steps - 1:
                 bar.set_postfix(leapfrog=f"{np.mean(n_steps[-100:]):.0f}",
-                                div=n_div)
+                                max=int(np.max(n_max[-100:])), div=n_div)
         elif lvl >= 1 and (i + 1) % max(1, int(num_steps) // 10) == 0:
             print(f"[prior] {i + 1}/{num_steps} steps "
-                  f"({np.mean(n_steps[-100:]):.0f} leapfrog/step, "
+                  f"({np.mean(n_steps[-100:]):.0f} leapfrog/step, max "
+                  f"{np.max(n_max[-100:])}, "
                   f"{time.time() - t0:.0f} s)", flush=True)
     if bar is not None:
         bar.close()
@@ -767,7 +775,10 @@ def sample_joint_prior(observations, model, sps, spatial_priors=None,
     out = {"u": u, "theta": theta, "summary_trace": trace,
            "summary_names": snames, "rhat": rhat, "ess": ess,
            "max_rhat": max_rhat, "step_size": float(params["step_size"]),
-           "mean_steps": float(np.mean(n_steps)), "divergences": n_div,
+           "mean_steps": float(np.mean(n_steps)),
+           "max_steps_fraction_saturated": float(np.mean(
+               np.asarray(n_max) >= 2 ** int(max_tree_depth) - 1)),
+           "divergences": n_div,
            "whiten_gmrf": whiten_gmrf, "seconds": time.time() - t0}
     if lvl >= 1:
         worst = sorted(rhat.items(), key=lambda kv: -np.nan_to_num(kv[1]))[:4]
