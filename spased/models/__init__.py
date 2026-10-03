@@ -19,7 +19,8 @@ from .initialization import (initialize_logmass_from_image, fit_sersic_2d,
 try:
     from .jax_scene_model import JaxSceneModel
     from .photometry_emulator import (PhotometryEmulator, build_photometry_emulator,
-                                      validate_photometry_emulator)
+                                      validate_photometry_emulator,
+                                      emulator_log_weights)
 except ImportError:
     pass
 
@@ -34,7 +35,7 @@ __all__ = ["ProspectorParams",
            "JaxSceneModel",
            "PhotometryEmulator",
            "build_photometry_emulator",
-           "validate_photometry_emulator",
+           "validate_photometry_emulator", "emulator_log_weights",
            "initialize_logmass_from_image",
            "fit_sersic_2d",
            "DEFAULT_ML_RATIOS",

@@ -34,7 +34,7 @@ import jax.numpy as jnp
 from ..utils.jax_dtype import float_dtype as _float_dtype
 
 __all__ = ["PhotometryEmulator", "build_photometry_emulator",
-           "validate_photometry_emulator"]
+           "validate_photometry_emulator", "emulator_log_weights"]
 
 LN10 = float(np.log(10.0))
 _AMPLITUDES = (("logmass", "log10"), ("mass", "linear"))
@@ -536,3 +536,63 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
     finally:
         model.emulator = saved
     return out
+
+
+def emulator_log_weights(samples, model, observations, sm, emu, batch_size=8,
+                         verbose=True):
+    """Importance weights from the emulator posterior to the exact one.
+
+    Draws made with ``model.emulator = emu`` target the emulator posterior;
+    weighting each draw by ``exp(lnL_exact - lnL_emu)`` (the priors are
+    identical) gives exact posterior expectations, e.g. region occupancies.
+    Costs one exact and one emulator forward evaluation per draw.
+
+    Parameters
+    ----------
+    samples : (n, ndim) array, or a ``run_jax_nuts`` result (``samples``)
+        or warmup result (``trace``).
+
+    Returns
+    -------
+    dict
+        ``log_weight`` (relative, max 0), ``weight`` (normalized),
+        ``ess_fraction`` (Kish ESS / n) and ``sd`` (sd of the log weights:
+        ~0.1 or less means the emulator posterior is practically exact).
+    """
+    if isinstance(samples, dict):
+        samples = samples["samples"] if "samples" in samples else samples["trace"]
+    samples = np.asarray(samples)
+    saved = getattr(model, "emulator", None)
+    try:
+        model.emulator = None
+        lp_exact, _, _ = model.build_log_posterior_fn(observations, sm, u_ref="init")
+        model.emulator = emu
+        lp_emu, _, _ = model.build_log_posterior_fn(observations, sm, u_ref="init")
+    finally:
+        model.emulator = saved
+        model.prepare_obs(observations, sm)
+    # each function closes over its own projection; the centring constants
+    # differ by a constant, which cancels in normalized weights
+    ll_exact = lp_exact.physical.log_likelihood
+    ll_emu = lp_emu.physical.log_likelihood
+    diff = jax.jit(jax.vmap(lambda th: ll_exact(th) - ll_emu(th)))
+    dtype = _float_dtype()
+    n = len(samples)
+    out = []
+    for i in range(0, n, int(batch_size)):
+        chunk = samples[i:i + int(batch_size)]
+        pad = int(batch_size) - len(chunk)
+        if pad:
+            chunk = np.concatenate([chunk, np.repeat(chunk[-1:], pad, axis=0)])
+        out.append(np.asarray(diff(jnp.asarray(chunk, dtype=dtype)),
+                              dtype=np.float64)[:len(chunk) - pad])
+    lw = np.concatenate(out)
+    sd = float(np.std(lw))
+    lw = lw - lw.max()
+    w = np.exp(lw)
+    w = w / w.sum()
+    ess = 1.0 / np.sum(w**2) / n
+    if verbose:
+        print(f"[emulator] importance weights over {n} draws: sd(log w) = {sd:.3f}, "
+              f"ESS = {100 * ess:.0f}%")
+    return {"log_weight": lw, "weight": w, "ess_fraction": float(ess), "sd": sd}
