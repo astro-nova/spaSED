@@ -29,6 +29,12 @@ For float64, enable at the top of your script **before importing the model**: `i
 1. Evaluate the per-pixel `SpectralModel` (`spased/spectral/`): emitters (speculator
    continuum, nebular lines, AGN disk/lines, ...) -> stages (dust, IGM) -> rest-frame
    ln L_nu [Lsun/Hz] continuum + line luminosities [Lsun]
+   The fit evaluates the spectral model only on the rest-frame range its filters can see
+   (`JaxSceneModel(trim_wavelengths=True)`, default: filter transmission / (1+z) over the
+   redshift range, ±10%; with energy balance the blue end stays at the grid start and the red
+   end reaches ≥ 5 µm), via `SpectralModel.restrict_wave` (needs `SSPStars` as the grid owner;
+   components that integrate over the full grid refuse, and the full grid is kept). Displayed
+   spectra and SED extraction keep the full grid. `SSPStars(wave_range=...)` trims explicitly.
 2. For each filter/observation:
    a. Project continuum (F_nu weights) and lines (delta functions) through the filter → model flux image
    b. Convolve with PSF on the fine model grid

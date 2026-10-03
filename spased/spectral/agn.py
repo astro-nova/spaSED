@@ -96,6 +96,11 @@ class AGNDisk(Emitter):
     the template integrated over the model grid).
     """
 
+    @property
+    def needs_full_ir(self):
+        # agn_lbol_disk integrates the template over the model grid
+        return "agn_lbol_disk" in getattr(self, "consumed", set())
+
     def __init__(self, normalization="absolute", template="temple21",
                  amplitude="linear", break_wave=5000.0, channel="agn", name="agn_disk"):
         super().__init__(name=name)
@@ -462,6 +467,11 @@ class AGNFeII(Emitter):
     optical) and ``rename_params`` to give them separate amplitudes.
     """
 
+    @property
+    def needs_full_ir(self):
+        # normalised over the model grid: exact only if it covers the template
+        return not getattr(self, "_grid_covers_template", True)
+
     def __init__(self, table, width="agn_blr_fwhm", channel="agn_feii", name="agn_feii"):
         from . import data
         super().__init__(name=name)
@@ -481,6 +491,8 @@ class AGNFeII(Emitter):
     def setup(self, model):
         from .dust_emission import _nu_weights
         w = model.wave
+        self._grid_covers_template = bool(w.min() <= self._twave.min()
+                                          and w.max() >= self._twave.max())
         rows = np.array([np.interp(w, self._twave, r, left=0.0, right=0.0) for r in self._rows])
         norm = rows @ _nu_weights(w)
         self._tab = rows / np.where(norm > 0, norm, 1.0)[:, None]
@@ -504,6 +516,11 @@ class AGNTorusTable(Emitter):
     integral over nu on the model grid.  Normalisations as :class:`AGNTorus`
     (``absolute``, ``fagn``, ``disk``).  Channel ``agn_torus`` (diffuse screen).
     """
+
+    @property
+    def needs_full_ir(self):
+        # normalised over the model grid: exact only if it covers the template
+        return not getattr(self, "_grid_covers_template", True)
 
     def __init__(self, table, normalization="disk", axis_params=None, channel="agn_torus",
                  name="agn_torus"):
@@ -535,6 +552,7 @@ class AGNTorusTable(Emitter):
         from .dust_emission import _nu_weights
         w = model.wave
         tw = self._twave
+        self._grid_covers_template = bool(w.min() <= tw.min() and w.max() >= tw.max())
         inside = (w >= tw.min()) & (w <= tw.max())
         flat = self._values.reshape(-1, len(tw))
         rows = np.zeros((len(flat), len(w)))

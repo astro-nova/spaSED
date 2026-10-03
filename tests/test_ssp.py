@@ -270,3 +270,29 @@ def test_binned_in_ssp_stars_free_zred(tables):
         return jnp.sum(jnp.log(sm.evaluate(p, n_pix=1, xp=jnp).lnu))
     g = jax.grad(f)(jnp.array([1.0, 0.2, -0.1, 0.3]))
     assert np.all(np.isfinite(np.asarray(g))) and float(g[0]) != 0.0
+
+
+def test_restrict_wave_matches_full_model(tables):
+    """A restricted copy reproduces the full stellar spectrum on its range
+    and leaves the original model untouched."""
+    sm = SpectralModel([SSPStars("toy", basis="ssp", sfh=DelayedTauSFH())])
+    n_full = len(sm.wave)
+    fit = sm.restrict_wave(1000.0, 2e4)
+    assert len(sm.wave) == n_full and len(fit.wave) < n_full
+    assert fit.wave.min() >= 1000.0 and fit.wave.max() <= 2e4
+    params = dict(logmass=10.0, logzsol=-0.3, tage=4.0, tau=1.0, zred=0.2)
+    full = np.asarray(sm.evaluate(params, n_pix=1).lnu)
+    part = np.asarray(fit.evaluate(params, n_pix=1).lnu)
+    keep = (sm.wave >= 1000.0) & (sm.wave <= 2e4)
+    np.testing.assert_allclose(part, full[:, keep], rtol=1e-5)
+
+
+def test_trimmed_grid_refused_by_grid_integrating_components(tables):
+    from spased.spectral.base import param_quantity
+    from spased.spectral.dust_emission import ModifiedBlackbody
+    stars = SSPStars("toy", basis="ssp", sfh=DelayedTauSFH(), wave_range=(1000.0, 2e4))
+    with pytest.raises(ValueError, match="trimmed"):
+        SpectralModel([stars, param_quantity("L_absorbed", "labs"), ModifiedBlackbody()])
+    # the untrimmed grid is accepted
+    SpectralModel([SSPStars("toy", basis="ssp", sfh=DelayedTauSFH()),
+                   param_quantity("L_absorbed", "labs"), ModifiedBlackbody()])

@@ -320,11 +320,16 @@ class PreparedFilterProjection:
     spectrum_fn: object = None
     luminosity_distance: object = None
     ab_zero_counts: tuple = ()
+    fit_sps: object = None          # SpectralModel on a trimmed grid, if any
+    full_rest_wave: object = None   # the untrimmed grid (SED photometry)
 
-    def weights_at(self, zred):
+    def weights_at(self, zred, full=False):
+        """Filter weights at ``zred``; ``full`` for the untrimmed grid."""
         if not self.free_redshift:
             return self.matrix
-        obs_wave = self.rest_wave * (1.0 + zred)
+        rest = (self.full_rest_wave if full and self.full_rest_wave is not None
+                else self.rest_wave)
+        obs_wave = rest * (1.0 + zred)
         columns = []
         for wave, transmission in self.filters:
             weights = _compute_filter_weights(wave, transmission, obs_wave)
@@ -513,6 +518,10 @@ def _spectral_model_fluxes(params, sm, projection, n_pix):
     width (see :func:`_line_filter_matrix`); ``sm.line_width`` is static, so
     this adds no cost when no line in the model has a width.
     """
+    # The fit may run on a copy restricted to the filters' wavelength range
+    # (prepare_obs); the projection matrix is built on that grid.
+    if getattr(projection, "fit_sps", None) is not None:
+        sm = projection.fit_sps
     out = sm.evaluate(params, n_pix=n_pix, xp=jnp)
     zred = _scene_zred(params)
     ln_cont, ln_line = _spectral_distance_terms(zred, projection.luminosity_distance)
@@ -747,9 +756,12 @@ class JaxSceneModel:
     """
 
     def __init__(self, shared_config, spatial_config, pixel_grid,
-                 verbose=True, **kwargs):
+                 verbose=True, trim_wavelengths=True, **kwargs):
         self.pixel_grid = pixel_grid
         self.verbose = verbose
+        # Fit a SpectralModel on the rest-frame range the filters can see
+        # (see prepare_obs); displayed spectra keep the full grid.
+        self.trim_wavelengths = trim_wavelengths
         self.layout = ParameterLayout(shared_config, spatial_config,
                                       (pixel_grid.n_y, pixel_grid.n_x))
         self.params = self.layout.initial_params()
@@ -863,7 +875,8 @@ class JaxSceneModel:
 
         hash_array(rest_wave)
         hash_array([n_y, n_x, grid.pixel_scale, *center, zred_init, free_zred])
-        digest.update(str((id(sps), str(_float_dtype()))).encode())
+        digest.update(str((id(sps), str(_float_dtype()),
+                           bool(getattr(self, "trim_wavelengths", False)))).encode())
         for obs in observations:
             obs.rectify()
             if not np.isclose(obs.model_pixel_scale, grid.pixel_scale,
@@ -885,8 +898,15 @@ class JaxSceneModel:
             return
 
         ref_wave = jnp.asarray(rest_wave, dtype=_float_dtype()) * (1 + zred_init)
+        fit_sps = None
+        if spectral and getattr(self, "trim_wavelengths", False):
+            fit_sps = self._trimmed_spectral_model(sps, observations, zred_init,
+                                                   free_zred)
+        fit_wave = rest_wave if fit_sps is None else np.asarray(fit_sps.wave)
+        ref_wave_fit = jnp.asarray(fit_wave, dtype=_float_dtype()) * (1 + zred_init)
         obs_data_list = []
         combined_cols = []
+        combined_fit_cols = []
         filters = []
         ab_zero_counts = []
         for obs in observations:
@@ -909,6 +929,15 @@ class JaxSceneModel:
             if not np.isfinite(wsum) or wsum <= 0:
                 raise ValueError(f"Filter {obs.filter_name!r} has no SPS wavelength coverage")
             norm_weights = weights / wsum
+            norm_fit = norm_weights
+            if fit_sps is not None:
+                weights_fit = _compute_filter_weights(
+                    filter_wave, transmission, ref_wave_fit)
+                wsum_fit = float(jnp.sum(weights_fit))
+                if not np.isfinite(wsum_fit) or wsum_fit <= 0:
+                    raise ValueError(f"Filter {obs.filter_name!r} has no coverage "
+                                     "on the trimmed fit grid")
+                norm_fit = weights_fit / wsum_fit
             out_shape = tuple(obs.flux.shape)
             offset = getattr(obs, "spatial_offset", (0.0, 0.0))
             wy = _overlap_matrix_1d(n_y, out_shape[0], grid.pixel_scale,
@@ -944,13 +973,14 @@ class JaxSceneModel:
                     block_shape = (out_shape[0], fy, out_shape[1], fx)
             obs_data_list.append({
                 "psf": jnp.array(obs.psf, dtype=_float_dtype()),
-                "filter_weights": norm_weights,
+                "filter_weights": norm_fit,
                 "output_shape": out_shape,
                 "rebin_wy": rebin_wy,
                 "rebin_wx": rebin_wx,
                 "block_shape": block_shape,
             })
             combined_cols.append(norm_weights)
+            combined_fit_cols.append(norm_fit)
 
         # (n_wave, n_filters) — one matmul replaces N per-filter projections.
         # Cast to the working dtype so the projection matmul keeps the big
@@ -959,6 +989,8 @@ class JaxSceneModel:
         # Retain full-grid weights for extracting SED photometry. The fit may
         # use a wavelength subset, but displayed spectra use the full grid.
         self._full_filter_matrix = matrix
+        if fit_sps is not None:
+            matrix = jnp.stack(combined_fit_cols, axis=1).astype(_float_dtype())
         spectrum_fn = None
         # Legacy emulator bases can evaluate only the in-filter wavelengths.
         # A SpectralModel needs its full grid (energy balance, young split).
@@ -968,10 +1000,12 @@ class JaxSceneModel:
             spectrum_fn = sps.prepare_wavelength_subset(indices)
             matrix = matrix[indices]
         self._combined_filter_matrix = PreparedFilterProjection(
-            matrix, jnp.asarray(rest_wave, dtype=_float_dtype()), tuple(filters),
+            matrix, jnp.asarray(fit_wave, dtype=_float_dtype()), tuple(filters),
             free_zred, spectrum_fn,
             None if free_zred else _luminosity_distance_mpc(zred_init),
-            tuple(ab_zero_counts))
+            tuple(ab_zero_counts), fit_sps=fit_sps,
+            full_rest_wave=(None if fit_sps is None
+                            else jnp.asarray(rest_wave, dtype=_float_dtype())))
         self._obs_data_cache = tuple(obs_data_list)
         self._obs_cache_key = key
         self._sps_ref = sps
@@ -1747,6 +1781,55 @@ class JaxSceneModel:
         constrain.z_to_u = identity
         return log_posterior, constrain, unconstrain
 
+    def _trimmed_spectral_model(self, sm, observations, zred_init, free_zred,
+                                margin=1.1):
+        """``sm`` restricted to the rest-frame range the filters can see, or None.
+
+        The range spans the filters' transmission (above 1e-3 of the peak)
+        divided by ``1 + z`` over the redshift range (the prior bounds of a
+        free ``zred``), widened by ``margin`` on each side. With energy
+        balance (a component requires ``L_absorbed*``) the blue end stays at
+        the grid's start (all absorbed UV and ionizing light) and the red end
+        reaches at least 5 micron. Returns None when that keeps > 95% of the
+        grid or the model cannot be restricted (components that integrate
+        over the full grid refuse; a message says so).
+        """
+        lo_obs, hi_obs = np.inf, 0.0
+        for obs in observations:
+            w = np.asarray(obs._filter.wavelength, dtype=float)
+            t = np.asarray(obs._filter.transmission, dtype=float)
+            on = w[t > 1e-3 * t.max()]
+            lo_obs, hi_obs = min(lo_obs, on.min()), max(hi_obs, on.max())
+        if free_zred:
+            zlo, zhi = (float(np.ravel(b)[0]) for b in self.layout.field_bounds("zred"))
+            if not (np.isfinite(zlo) and np.isfinite(zhi)):
+                return None
+            zlo = max(zlo, 0.0)
+        else:
+            zlo = zhi = float(zred_init)
+        lo = lo_obs / (1.0 + zhi) / margin
+        hi = hi_obs / (1.0 + zlo) * margin
+        energy = any(str(r).startswith("L_absorbed")
+                     for c in sm.components for r in (getattr(c, "requires", None) or []))
+        if energy:
+            lo = min(lo, float(sm.wave.min()))
+            hi = max(hi, 5e4)
+        n_keep = int(np.count_nonzero((sm.wave >= min(lo, 5000.0))
+                                      & (sm.wave <= max(hi, 6000.0))))
+        if n_keep > 0.95 * len(sm.wave):
+            return None
+        try:
+            fit = sm.restrict_wave(lo, hi)
+        except (NotImplementedError, ValueError) as err:
+            if self.verbose:
+                print(f"[scene] full wavelength grid kept for the fit: {err}")
+            return None
+        if self.verbose:
+            print(f"[scene] fit wavelength grid {fit.wave.min():.0f}-"
+                  f"{fit.wave.max():.0f} AA rest: {len(fit.wave)} of "
+                  f"{len(sm.wave)} points (trim_wavelengths=False keeps all)")
+        return fit
+
     def get_pixel_map(self, param_name):
         """Current map of a spatial parameter, ``(n_y, n_x[, N])`` (a copy)."""
         if param_name not in self.layout.spatial_names:
@@ -1876,7 +1959,8 @@ class JaxSceneModel:
     def _spectrum_photometry(self, spectrum, zred):
         """Project a full-grid observed-frame spectrum with fit filter weights."""
         projection = self._combined_filter_matrix
-        matrix = (projection.weights_at(jnp.asarray(zred, dtype=_float_dtype()))
+        matrix = (projection.weights_at(jnp.asarray(zred, dtype=_float_dtype()),
+                                        full=True)
                   if projection.free_redshift else self._full_filter_matrix)
         return np.asarray(spectrum) @ np.asarray(matrix)
 

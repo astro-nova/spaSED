@@ -201,6 +201,8 @@ class _EnergyBalanceEmitter(Emitter):
     quantities.  Computed only at ``lambda >= lam_min``.
     """
 
+    needs_full_ir = True      # normalised over the model grid's IR
+
     def __init__(self, energy, self_absorption, lam_min, channel, name):
         super().__init__(name=name)
         self.energy = (energy,) if isinstance(energy, str) else tuple(energy)

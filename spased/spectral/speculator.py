@@ -239,6 +239,7 @@ class SpeculatorContinuum(Emitter):
         if forward is not None and max_resolution is not None:
             raise ValueError("max_resolution needs the networks (model_dir)")
         self.max_resolution = max_resolution
+        self.wave_trimmed = wave_range is not None
 
         # --- parameter declarations ---
         names = {}

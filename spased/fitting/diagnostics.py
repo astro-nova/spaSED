@@ -105,7 +105,8 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
 
     if isinstance(sps, SpectralModel):
         # 1. Spectral model: every component (emulator, lines, dust, AGN) per pixel
-        evaluate = jax.jit(lambda prm: sps.evaluate(prm, n_pix=n_pix, xp=jnp).lnu)
+        fit_sm = getattr(projection, "fit_sps", None) or sps   # trimmed fit grid
+        evaluate = jax.jit(lambda prm: fit_sm.evaluate(prm, n_pix=n_pix, xp=jnp).lnu)
         _time("spectral_model_evaluate (jit)", lambda: evaluate(params))
 
         # 2. Normalization and filter projection (continuum and lines)

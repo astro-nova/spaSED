@@ -102,6 +102,20 @@ class SSPStars(Emitter):
         different physical model; opt-in).
     max_resolution : float, optional
         Average L_nu into bins no narrower than lambda/R (photometry only).
+    wave_range : (float, float), optional
+        Keep only this rest-frame range [Angstrom] of the table (applied
+        before ``max_resolution``); it must contain 5500 AA. The cost of the
+        dominant basis product scales with the number of wavelengths, so
+        cutting what no filter sees saves time. The upper end must lie
+        beyond the reddest filter's red edge divided by (1 + z) for every
+        redshift considered, and the blue end should keep the Lyman limit
+        and the UV. Components whose results integrate over the model grid
+        (analytic energy-balance dust; ``AGNTorusTable`` / ``AGNFeII`` when
+        the cut falls inside their template; ``AGNDisk`` when
+        ``agn_lbol_disk`` is used) refuse a trimmed grid; the absorbed
+        luminosity of ``DustAttenuation`` misses what is absorbed outside the
+        range. Usually unnecessary: the scene model already fits on the
+        range its filters can see (``JaxSceneModel(trim_wavelengths=True)``).
     t_esc_yr : float
         Birth-cloud escape time.  ``bins``: must equal the table's split.
     mass_param : {"auto", "logmass", "mass"}
@@ -124,7 +138,7 @@ class SSPStars(Emitter):
     def __init__(self, table=None, basis="bins", sfh=None, zinterp="reference",
                  max_resolution=None, t_esc_yr=1e7, mass_param="auto", expect=None,
                  n_t=3000, sps_kwargs=None, agebins=None, zred=None, auto_build=True,
-                 name="stellar"):
+                 wave_range=None, name="stellar"):
         super().__init__(name=name)
         if basis not in ("bins", "ssp"):
             raise ValueError("basis must be 'bins' or 'ssp'")
@@ -179,6 +193,17 @@ class SSPStars(Emitter):
             self._lq_max = float(lq.max())
             self._qh_rel = 10**(lq - self._lq_max)
         self.t_esc_yr = float(t_esc_yr)
+
+        self.wave_range = None if wave_range is None else tuple(float(v) for v in wave_range)
+        self.wave_trimmed = self.wave_range is not None
+        if self.wave_range is not None:
+            lo, hi = self.wave_range
+            if not lo < 5500.0 < hi:
+                raise ValueError("wave_range must contain 5500 AA (L5500 normalisations)")
+            keep = (wave >= lo) & (wave <= hi)
+            wave = wave[keep]
+            young = young[:, keep]
+            old = None if old is None else old[:, keep]
 
         if max_resolution is not None:
             B = _bin_average_matrix(wave, max_resolution)
@@ -239,6 +264,28 @@ class SSPStars(Emitter):
 
     def wavelength_grid(self):
         return self._wave
+
+    def restrict_wave(self, lo, hi):
+        """A copy restricted to the rest-frame range ``[lo, hi]`` [AA].
+
+        The range is widened to contain 5000-6000 AA (the L5500
+        normalisations need a contiguous grid around 5500 AA). This object is
+        not changed.
+        """
+        import copy
+        lo, hi = min(float(lo), 5000.0), max(float(hi), 6000.0)
+        keep = (self._wave >= lo) & (self._wave <= hi)
+        new = copy.copy(self)
+        new._consts = {}
+        new._wave = self._wave[keep]
+        new._basis_a = self._basis_a[:, keep]
+        new._basis_b = None if self._basis_b is None else self._basis_b[:, keep]
+        if hasattr(self, "_basis_young"):
+            new._basis_young = np.ascontiguousarray(self._basis_young[:, keep])
+            new._basis_old = np.ascontiguousarray(self._basis_old[:, keep])
+        new.wave_range = (lo, hi)
+        new.wave_trimmed = True
+        return new
 
     def setup(self, model):
         wave = model.wave

@@ -594,6 +594,48 @@ class SpectralModel:
             if src is not None and src[0] == "component":
                 self._by_name[src[1]].consumed.add(qn)
 
+        # Components that integrate over the far-IR of the model grid (their
+        # energy normalisation would change) refuse a grid that was trimmed.
+        if any(getattr(c, "wave_trimmed", False) for c in self.components):
+            need = [c.name for c in self.components
+                    if getattr(c, "needs_full_ir", False)]
+            if need:
+                raise ValueError(
+                    f"The wavelength grid was trimmed (ends at "
+                    f"{self.wave.max():.3g} AA), but {need} integrate over the "
+                    "far-IR of the model grid; use the full grid with these "
+                    "components")
+
+    def restrict_wave(self, lo, hi):
+        """A copy of this model on the rest-frame range ``[lo, hi]`` [AA].
+
+        The component that defines the grid must support ``restrict_wave``
+        (e.g. :class:`~spased.spectral.ssp.SSPStars`); the others are copied
+        and set up again on the new grid. This model is not changed. Raises
+        ``NotImplementedError`` if the grid cannot be restricted and
+        ``ValueError`` if a component needs the far-IR of the grid.
+        """
+        import copy
+        owner = next((c for c in self.components
+                      if c.wavelength_grid() is not None), None)
+        if (owner is None or len(owner.wavelength_grid()) != len(self.wave)
+                or not np.allclose(owner.wavelength_grid(), self.wave)):
+            raise NotImplementedError("the wavelength grid is not defined by a component")
+        if not hasattr(owner, "restrict_wave"):
+            raise NotImplementedError(
+                f"{type(owner).__name__} cannot restrict its wavelength grid")
+        comps = []
+        for c in self.components:
+            if c is owner:
+                comps.append(c.restrict_wave(lo, hi))
+            else:
+                nc = copy.copy(c)
+                nc._consts = {}
+                comps.append(nc)
+        new = SpectralModel(comps, ties=self.ties, param_ties=self.param_ties)
+        new.xp = self.xp
+        return new
+
     # ------------------------------------------------------------------
     # construction helpers
     # ------------------------------------------------------------------
