@@ -365,13 +365,20 @@ def _kkt(A, b, d, c, frozen):
     return x, stalled
 
 
-def _predict(F, d, c, x, lo, hi, eps, margin):
+def _predict(F, d, c, x, lo, hi, eps, margin, comp_cap):
     n, p = x.shape
     A = F + eps * np.eye(p)
     frozen = np.zeros((n, p), bool)
     for _ in range(p):
         delta, stalled = _kkt(A, np.zeros((n, p)), d, c, frozen)
         delta[stalled] = c * d
+        # A near-null direction almost orthogonal to d would satisfy the
+        # constraint with a huge step; cap the compensation (the part
+        # orthogonal to d), which keeps d . delta = c.
+        perp = delta - (delta @ d)[:, None] * d[None, :]
+        pn = np.linalg.norm(perp, axis=1)
+        scale = np.minimum(1.0, comp_cap * abs(c) / np.maximum(pn, 1e-300))
+        delta = delta - (1.0 - scale)[:, None] * perp
         xn = x + delta
         out = (((xn < lo + margin) | (xn > hi - margin)) & ~frozen
                & ~stalled[:, None])
@@ -400,7 +407,7 @@ def _correct(G, g, d, x, lo, hi, eps, mu, max_step, margin):
 
 def build_ridges(observations, model, sps, directions, theta=None, h_max=3.0,
                  dh=0.05, n_correct=2, eps=1e-2, mu=0.1, max_step=0.25,
-                 margin=1e-4, verbose=None):
+                 comp_cap=3.0, margin=1e-4, verbose=None):
     """Per-pixel degeneracy ridges through ``theta`` along each direction.
 
     For direction ``d`` (unit, prior-scale units of the per-pixel block) and
@@ -412,8 +419,10 @@ def build_ridges(observations, model, sps, directions, theta=None, h_max=3.0,
     Levenberg-Marquardt corrector steps back toward the reference photometry
     with ``d . step = 0``. Coordinates at a prior bound are frozen; a pixel
     whose free coordinates cannot move along ``d`` continues straight along
-    ``d`` (its moves then leave the box and are rejected there). Points are
-    snapped to ``d . (z - xi_ref) = h`` exactly, which the move needs.
+    ``d`` (its moves then leave the box and are rejected there). The
+    compensation per predictor step is capped at ``comp_cap`` times the drive
+    step. Points are snapped to ``d . (z - xi_ref) = h`` exactly, which the
+    move needs.
 
     Parameters
     ----------
@@ -429,7 +438,7 @@ def build_ridges(observations, model, sps, directions, theta=None, h_max=3.0,
         ``scale``, ``labels``, ``direction_labels``, ``cost`` ``(n_dir, K,
         n_pix)`` (pre-PSF chi^2 to the reference photometry along the ridge),
         ``straight_cost`` (the same on the straight line, at ``h_report``),
-        ``stalled_fraction`` per direction.
+        ``inside`` ``(n_dir, K, n_pix)`` (ridge point inside the prior box).
     """
     import time
     lvl = verbosity(verbose, model)
@@ -460,18 +469,17 @@ def build_ridges(observations, model, sps, directions, theta=None, h_max=3.0,
     h_report = np.array([-2.0, -1.0, -0.5, 0.5, 1.0, 2.0])
     h_report = h_report[np.abs(h_report) <= h_max]
     straight = np.zeros((len(D), len(h_report), n_pix), dtype=np.float32)
-    stalled_frac = np.zeros(len(D))
+    inside = np.zeros((len(D), K, n_pix), dtype=bool)
     t0 = time.time()
     for r, d in enumerate(D):
         Z[r, k_side] = xi0
-        n_stalled = np.zeros(n_pix, bool)
         for sign in (1.0, -1.0):
             x = xi0.copy()
             f, J = _host(*phot_jac(x))
             for k in range(1, k_side + 1):
                 F = _fisher(J, info)
-                delta, stalled = _predict(F, d, sign * dh, x, lo, hi, eps, margin)
-                n_stalled |= stalled
+                delta, _ = _predict(F, d, sign * dh, x, lo, hi, eps, margin,
+                                    comp_cap)
                 x = x + delta
                 for _ in range(int(n_correct)):
                     f, J = _host(*phot_jac(x))
@@ -486,7 +494,7 @@ def build_ridges(observations, model, sps, directions, theta=None, h_max=3.0,
             xs = np.clip(xi0 + hr * d[None, :], lo, hi)
             fs = np.asarray(phot(xs), dtype=np.float64)
             straight[r, j] = np.sum(info * (fs - f0)**2, axis=1)
-        stalled_frac[r] = n_stalled.mean()
+        inside[r] = np.all((Z[r] >= lo[None]) & (Z[r] <= hi[None]), axis=2)
         if trF0 is None:
             _, J0 = _host(*phot_jac(xi0))
             trF0 = np.einsum("nkk->n", _fisher(J0, info))
@@ -495,20 +503,26 @@ def build_ridges(observations, model, sps, directions, theta=None, h_max=3.0,
             if not cons.any():
                 cons = np.ones(n_pix, bool)
             ks = [int(np.argmin(np.abs(h - hr))) for hr in h_report]
-            rid = " / ".join(f"{np.median(cost[r, kk][cons]):.2g}" for kk in ks)
-            stra = " / ".join(f"{np.median(straight[r, j][cons]):.2g}"
+
+            def med(v, sel):
+                return f"{np.median(v[sel]):.2g}" if sel.any() else "-"
+
+            rid = " / ".join(med(cost[r, kk], cons & inside[r, kk]) for kk in ks)
+            stra = " / ".join(med(straight[r, j], cons)
                               for j in range(len(h_report)))
-            print(f"[ridges] {r}: {_direction_label(d, blocks['labels'])}\n"
-                  f"     median pre-PSF chi2 change per constrained pixel at h = "
-                  f"{' / '.join(f'{v:+g}' for v in h_report)}:\n"
-                  f"     ridge {rid};  straight line {stra};  "
-                  f"stalled at bounds: {100 * stalled_frac[r]:.0f}% of pixels "
-                  f"({time.time() - t0:.0f} s)")
+            ins = " / ".join(f"{100 * inside[r, kk][cons].mean():.0f}%" for kk in ks)
+            print(f"[ridges] {r}: {_direction_label(d, blocks['labels'])}  "
+                  f"({time.time() - t0:.0f} s)\n"
+                  f"     at h = {' / '.join(f'{v:+g}' for v in h_report)} "
+                  f"(prior scales), constrained pixels:\n"
+                  f"     ridge inside the prior box  {ins}\n"
+                  f"     median pre-PSF chi2 change, ridge (inside box) {rid}\n"
+                  f"     median pre-PSF chi2 change, straight line      {stra}")
     return {"z": Z, "h": h, "d": D, "xi_ref": xi0, "index": blocks["index"],
             "scale": blocks["scale"], "labels": blocks["labels"],
             "direction_labels": [_direction_label(d, blocks["labels"]) for d in D],
             "cost": cost, "straight_cost": straight, "h_report": h_report,
-            "stalled_fraction": stalled_frac, "theta": theta}
+            "inside": inside, "theta": theta}
 
 
 # ---------------------------------------------------------------------------
