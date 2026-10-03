@@ -46,13 +46,13 @@ def _labels(P):
     return np.argmin(((P[:, None, :] - MU[None]) ** 2).sum(-1), axis=1)
 
 
-def _run(n, batch_size, seed=0):
+def _run(n, batch_size, seed=0, **kw):
     x0 = PRIOR_SD * jax.random.normal(jax.random.PRNGKey(100 + seed), (n, D))
     return tempered_smc(
         _log_base, _log_like, x0, target_ess=0.8, num_moves=5, num_leapfrog=10,
         step_size=0.3, batch_size=batch_size, rng_seed=seed,
         observe_fn=lambda P: {"labels": _labels(P)},
-        region_names=["a", "b", "c"], verbose=0)
+        region_names=["a", "b", "c"], verbose=0, **kw)
 
 
 def test_mode_masses_and_evidence():
@@ -65,6 +65,23 @@ def test_mode_masses_and_evidence():
     np.testing.assert_allclose(est, p_true, atol=0.05)
     occ = res["region_occupancy"]
     np.testing.assert_allclose([occ.get(k, 0.0) for k in "abc"], p_true, atol=0.06)
+    assert abs(res["log_z"] - log_z_true) < 0.3
+
+
+def test_mode_masses_with_prior_moves_and_basis_metric():
+    """Independence moves from the exact prior and the fixed-basis metric
+    leave the target unchanged."""
+    p_true, log_z_true = _exact()
+    res = _run(2000, batch_size=2000, seed=3, mass="basis",
+               mass_basis=np.eye(D)[:, :2],
+               prior_proposal_fn=lambda rng, n: PRIOR_SD * rng.standard_normal((n, D)))
+    assert res["status"] == "complete"
+    acc = [h["imh_acceptance"] for h in res["history"]]
+    assert acc[0] is not None and acc[0] > 0.5        # near-prior early on
+    assert res["next_founder"] > 2000                 # fresh lineages added
+    probs = res["final"]["region_probabilities"]
+    np.testing.assert_allclose([probs.get(k, 0.0) for k in "abc"], p_true,
+                               atol=0.05)
     assert abs(res["log_z"] - log_z_true) < 0.3
 
 

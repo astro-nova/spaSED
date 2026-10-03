@@ -131,8 +131,10 @@ def load_smc_checkpoint(path):
 
 def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
                  target_ess=0.8, num_moves=2, num_leapfrog=20,
-                 step_size=0.1, target_acceptance=0.7, mass="lowrank",
-                 mass_rank=None, batch_size=1, rng_seed=0, observe_fn=None, region_names=None,
+                 step_size=0.1, target_acceptance=0.7, mass="auto",
+                 mass_basis=None, mass_rank=None, prior_proposal_fn=None,
+                 num_imh=2, imh_min_accept=0.01, batch_size=1, rng_seed=0,
+                 observe_fn=None, region_names=None,
                  max_temperatures=None, time_budget=None,
                  checkpoint_path=None, checkpoint_every=1800.0,
                  resume=None, meta=None, verbose=1):
@@ -142,8 +144,10 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
     At each temperature: choose the next beta by bisection so that the
     incremental weights keep an ESS of ``target_ess * N``; reweight
     (accumulating log Z); resample systematically over the whole population;
-    then apply ``num_moves`` Metropolis-corrected HMC moves of
-    ``num_leapfrog`` leapfrog steps to every particle at the new beta.
+    optionally refresh particles with independence-Metropolis moves from the
+    exact base distribution (``prior_proposal_fn``); then apply
+    ``num_moves`` Metropolis-corrected HMC moves of ``num_leapfrog``
+    leapfrog steps to every particle at the new beta.
 
     Parameters
     ----------
@@ -164,22 +168,42 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         every temperature from the mean acceptance towards
         ``target_acceptance`` (factor ``exp(2 (acc - target))``, clipped to
         [0.25, 2]). Each move draws its step from ``[0.8, 1.2] * step_size``.
-    mass : "lowrank", "robust", "particles" or "identity"
-        Inverse mass matrix, re-estimated at every temperature from the
-        population so it follows the changing geometry along the path.
-        ``"lowrank"`` (default): ``D^1/2 (I + V (lam - 1) V^T) D^1/2``. ``V``
-        and ``lam`` are the top ``mass_rank`` principal components of the
-        reweighted particles (in ``D``-scaled units) and ``D`` is the
-        per-coordinate variance left after removing them. The wide
-        collective directions (map levels, smooth modes, the gaps between
-        regions) get their population scale, and the narrow ones (texture)
-        their own; a diagonal metric sized to the marginal spread diverges
-        along the narrow directions, since early on the marginal spread is
-        dominated by the map levels. ``"robust"``: diagonal, squared MAD
-        scale of the resampled population. ``"particles"``: diagonal,
-        reweighted variance. Floored at 1e-6 of the median.
+    mass : "auto", "basis", "lowrank", "robust", "particles" or "identity"
+        Inverse mass matrix ``D^1/2 (I + V (lam - 1) V^T) D^1/2``,
+        re-estimated at every temperature from the reweighted population so
+        it follows the changing geometry along the path.
+        ``"basis"``: ``V`` spans the fixed directions ``mass_basis`` (e.g.
+        map levels and the lowest spatial modes); ``lam`` is the
+        population's covariance within that span (in ``D``-scaled units,
+        eigenvalues shrunk for sampling noise and floored at 1); ``D`` is
+        the per-coordinate variance left after removing the span. Wide
+        collective directions get their population scale and the narrow
+        texture its own; a diagonal metric sized to the marginal spread
+        diverges along the narrow directions.
+        ``"lowrank"``: ``V`` = the top ``mass_rank`` principal components
+        learned from the particles. Only for ``D`` well below ``N``: with
+        ``D >> N`` the sample components are mostly noise, with eigenvalues
+        ~``D / N`` even for an identity covariance.
+        ``"robust"``: diagonal, squared MAD scale of the resampled
+        population. ``"particles"``: diagonal, reweighted variance.
+        ``"auto"`` (default): ``"basis"`` if ``mass_basis`` is given, else
+        ``"lowrank"`` if ``D <= N / 2``, else ``"robust"``.
+    mass_basis : array ``(D, k)``, optional
+        Directions for ``"basis"`` (need not be orthonormal).
     mass_rank : int, optional
         Components in the ``"lowrank"`` metric. Default ``min(32, N // 4)``.
+    prior_proposal_fn : callable, optional
+        ``(numpy Generator, n) -> (n, D)`` exact independent draws of the
+        normalized ``exp(log_base_fn)`` (likelihood tempering from the
+        prior). Enables ``num_imh`` independence-Metropolis rounds per
+        temperature: propose a fresh draw ``x'`` for every particle and
+        accept with probability ``min(1, exp(beta (L(x') - L(x))))`` (the
+        base densities cancel). One likelihood evaluation per proposal, no
+        gradients; accepted particles get a new founder id. Early in the
+        path almost every proposal is accepted, which keeps the population
+        diverse while the HMC moves are still poorly tuned. The rounds stop
+        for good once a temperature's acceptance falls below
+        ``imh_min_accept``.
     batch_size : int
         Particles moved at once (vmapped). Memory only.
     rng_seed : int
@@ -309,6 +333,14 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         tiny = jnp.asarray(1e6 * jnp.finfo(dtype).tiny, dtype)
         return jnp.maximum(var, jnp.maximum(1e-6 * jnp.median(var), tiny))
 
+    def _spike_shrink(ev, gamma):
+        """Population spike from a sample eigenvalue (unit noise; Baik &
+        Silverstein): eigenvalues inside the noise bulk map to 1."""
+        thr = (1.0 + jnp.sqrt(gamma)) ** 2
+        t = ev + 1.0 - gamma
+        spike = 0.5 * (t + jnp.sqrt(jnp.maximum(t * t - 4.0 * ev, 0.0)))
+        return jnp.where(ev > thr, spike, 1.0)
+
     def _weighted_metric(pos, w):
         """(d, V, lam) from the reweighted population (before resampling)."""
         n_p, n_dim = pos.shape
@@ -320,6 +352,17 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         Xw = jnp.sqrt(w_j)[:, None] * (pos - mu)
         if mass == "particles":
             return (_floor(jnp.sum(Xw ** 2, axis=0)),) + empty
+        if mass == "basis":
+            n_eff = 1.0 / float(np.sum(np.asarray(w) ** 2))
+            P = jnp.matmul(Xw, basis_q, precision=_HIGHEST)
+            Xr = Xw - jnp.matmul(P, basis_q.T, precision=_HIGHEST)
+            d = _floor(jnp.sum(Xr ** 2, axis=0))
+            sd = jnp.sqrt(d)
+            Q, _ = jnp.linalg.qr(basis_q / sd[:, None])
+            Pt = jnp.matmul(Xw / sd, Q, precision=_HIGHEST)
+            ev, U = jnp.linalg.eigh(jnp.matmul(Pt.T, Pt, precision=_HIGHEST))
+            lam = _spike_shrink(ev, Q.shape[1] / max(n_eff, 1.0))
+            return d, jnp.matmul(Q, U, precision=_HIGHEST), jnp.maximum(lam, 1.0)
         k = int(mass_rank) if mass_rank else min(32, max(1, n_p // 4))
         k = max(0, min(k, n_p - 2, n_dim // 2))
         _, _, Vt = jnp.linalg.svd(Xw, full_matrices=False)
@@ -336,10 +379,10 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
             idx = np.arange(i, i + batch_size)
             yield idx, np.minimum(idx, n - 1), idx < n   # padded to full size
 
-    def _evaluate(pos):
+    def _evaluate(pos, desc="[smc] initial evaluation"):
         n = pos.shape[0]
         b_out, l_out = np.empty(n), np.empty(n)
-        bar = (tqdm(total=n, desc="[smc] initial evaluation", leave=False)
+        bar = (tqdm(total=n, desc=desc, leave=False)
                if tqdm is not None else None)
         for idx, safe, valid in _batches(n):
             b, l = eval_batch(pos[safe])
@@ -379,7 +422,10 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         ll = np.asarray(st["log_like"], dtype=np.float64)
         beta, log_z = float(st["beta"]), float(st["log_z"])
         eps = float(st["step_size"])
-        founders = np.asarray(st["founders"])
+        founders = np.array(st["founders"])
+        next_founder = int(st.get("next_founder", founders.max() + 1))
+        imh_on = bool(st.get("imh_on", True))
+        n_forward = int(st.get("n_forward", 0))
         history = list(st["history"])
         t = int(st["n_temperatures"])
         n_grad = int(st["n_grad"])
@@ -398,6 +444,7 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         base, ll = _evaluate(pos)
         beta, log_z, eps = 0.0, 0.0, float(step_size)
         founders = np.arange(n)
+        next_founder, imh_on, n_forward = n, True, n
         history, t, n_grad, elapsed_before = [], 0, 0, 0.0
         final = None
         if lvl >= 1:
@@ -414,7 +461,8 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
     def _state():
         return {"positions": np.asarray(pos), "log_base": base, "log_like": ll,
                 "beta": beta, "log_z": log_z, "step_size": eps,
-                "founders": founders,
+                "founders": founders, "next_founder": next_founder,
+                "imh_on": imh_on, "n_forward": n_forward,
                 "history": history, "n_temperatures": t, "n_grad": n_grad,
                 "elapsed": elapsed_before + time.time() - t_start,
                 "rng_seed": int(rng_seed), "final": final, "meta": meta,
@@ -423,7 +471,18 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
                                  num_leapfrog=num_leapfrog,
                                  target_acceptance=target_acceptance,
                                  mass=mass, mass_rank=mass_rank,
+                                 num_imh=num_imh, imh_min_accept=imh_min_accept,
                                  batch_size=batch_size)}
+
+    if mass == "auto":
+        mass = ("basis" if mass_basis is not None
+                else "lowrank" if ndim <= n // 2 else "robust")
+    if mass not in ("basis", "lowrank", "robust", "particles", "identity"):
+        raise ValueError(f"tempered_smc: unknown mass option {mass!r}")
+    if mass == "basis":
+        if mass_basis is None:
+            raise ValueError("tempered_smc: mass='basis' needs mass_basis")
+        basis_q, _ = jnp.linalg.qr(jnp.asarray(mass_basis, dtype=dtype))
 
     budget_bar = None
     if tqdm is not None:
@@ -457,8 +516,6 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         log_z += log_z_inc
         occ_w = _occupancy(labels_pre, w)
 
-        if mass not in ("lowrank", "robust", "particles", "identity"):
-            raise ValueError(f"tempered_smc: unknown mass option {mass!r}")
         if mass != "robust":
             m_d, m_V, m_lam = _weighted_metric(pos, w)
 
@@ -485,6 +542,28 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
                 jnp.var(pos, axis=0), floor))
             m_V = jnp.zeros((ndim, 0), dtype)
             m_lam = jnp.zeros((0,), dtype)
+
+        # ---- independence Metropolis from the exact base distribution ----
+        imh_acc = None
+        if prior_proposal_fn is not None and imh_on and num_imh > 0:
+            n_acc_imh = 0
+            for j in range(int(num_imh)):
+                rng_p = np.random.default_rng([int(rng_seed), t, 1, j])
+                prop = jnp.asarray(prior_proposal_fn(rng_p, n), dtype=dtype)
+                pb, pl = _evaluate(prop, desc=f"[smc {t + 1}] prior proposals")
+                n_forward += n
+                log_a = np.where(np.isfinite(pl), beta_new * (pl - ll), -np.inf)
+                take = np.log(rng_p.uniform(size=n)) < log_a
+                if take.any():
+                    pos = jnp.where(jnp.asarray(take)[:, None], prop, pos)
+                    base = np.where(take, pb, base)
+                    ll = np.where(take, pl, ll)
+                    founders[take] = next_founder + np.arange(int(take.sum()))
+                    next_founder += int(take.sum())
+                n_acc_imh += int(take.sum())
+            imh_acc = n_acc_imh / (n * int(num_imh))
+            if imh_acc < imh_min_accept:
+                imh_on = False
 
         # ---- HMC rejuvenation at beta_new ----
         key_t = jax.random.fold_in(base_key, t)
@@ -544,6 +623,7 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
                "summary_means_weighted": (None if summ_pre is None
                                           else (w @ summ_pre)),
                "log_like_mean": float(np.mean(finite_ll)) if finite_ll.size else np.nan,
+               "imh_acceptance": imh_acc, "n_forward": n_forward,
                "n_grad": n_grad, "seconds": dt,
                "elapsed": elapsed_before + time.time() - t_start,
                "peak_memory_bytes": _peak_memory_bytes()}
@@ -556,7 +636,8 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
                  f"acc {acc_mean:.2f} (min {rec['acceptance_min']:.2f}) "
                  f"div {rec['divergences']} eps {eps_used:.3g} "
                  f"jump {rec['jump_median']:.2g} C {heat_capacity:.3g} "
-                 f"proj {projected:.0f} logZ {log_z:.1f}{occ_s} "
+                 + ("" if imh_acc is None else f"imh {imh_acc:.2f} ")
+                 + f"proj {projected:.0f} logZ {log_z:.1f}{occ_s} "
                  f"[{dt:.0f} s]")
         recent_dt = (recent_dt + [dt])[-10:]
         if budget_bar is not None:
@@ -1241,6 +1322,49 @@ def sample_joint_prior(observations, model, sps, spatial_priors=None,
     return out
 
 
+def _smooth_mode_basis(model, u_to_z, u_ref, n_modes=3):
+    """Map levels and the lowest spatial modes, as sampler-coordinate directions.
+
+    Per free spatial parameter (and component): the ``n_modes x n_modes``
+    lowest orthonormal 2D DCT modes (the first is the map-wide level) in
+    bare-bijection u; plus a unit vector per free shared parameter. Mapped
+    through the sampler's linear reparameterization (centering, ``mass_chol``,
+    coarse correction). Returns ``(ndim, k)``.
+    """
+    layout = model.layout
+    n_y, n_x = layout.grid_shape
+    ndim = model.ndim
+
+    def dct_vec(n, k):
+        v = np.cos(np.pi * k * (2 * np.arange(n) + 1) / (2 * n))
+        return v / np.linalg.norm(v)
+
+    all_idx = np.arange(ndim)
+    dirs = []
+    for name, index in model.theta_index.items():
+        idx = all_idx[index].reshape(-1)
+        if name not in layout.spatial_names:
+            for i in idx:
+                e = np.zeros(ndim)
+                e[i] = 1.0
+                dirs.append(e)
+            continue
+        npp = int(layout.n_per_pixel[name])
+        idx3 = idx.reshape(n_y, n_x, npp)
+        for c in range(npp):
+            for ky in range(min(n_modes, n_y)):
+                for kx in range(min(n_modes, n_x)):
+                    e = np.zeros(ndim)
+                    e[idx3[..., c].reshape(-1)] = np.outer(
+                        dct_vec(n_y, ky), dct_vec(n_x, kx)).reshape(-1)
+                    dirs.append(e)
+    dtype = _float_dtype()
+    u0 = jnp.zeros((ndim,), dtype) if u_ref is None else jnp.asarray(u_ref, dtype)
+    z0 = u_to_z(u0)
+    to_z = jax.jit(jax.vmap(lambda du: u_to_z(u0 + du) - z0))
+    return np.asarray(to_z(jnp.asarray(np.stack(dirs), dtype))).T
+
+
 def _transforms(transforms):
     t = dict(transforms or {})
     return {"u_ref": t.get("u_ref"),
@@ -1253,7 +1377,8 @@ def _transforms(transforms):
 def run_tempered_smc(observations, model, sps, spatial_priors=None,
                      transforms=None, init="prior", prior_draws=None,
                      n_particles=None, reference_scale=1.0,
-                     classifier=None, rng_seed=0, verbose=None, **smc_kwargs):
+                     classifier=None, mass_modes=3, prior_moves=True,
+                     rng_seed=0, verbose=None, **smc_kwargs):
     """Tempered SMC on the scene model, in the NUTS chains' coordinates.
 
     Parameters
@@ -1281,6 +1406,15 @@ def run_tempered_smc(observations, model, sps, spatial_priors=None,
     classifier : dict, optional
         :func:`make_region_classifier` output; enables region occupancy and
         summary logs.
+    mass_modes : int
+        The HMC metric (``mass="basis"``) gets the ``mass_modes x
+        mass_modes`` lowest spatial modes of every map (incl. its level)
+        and the shared parameters as its collective directions
+        (:func:`_smooth_mode_basis`). Default 3.
+    prior_moves : bool
+        Independence-Metropolis moves from the exact base distribution:
+        exact prior draws (:func:`draw_exact_prior`, when it applies) for
+        ``init="prior"``, q draws for ``"reference"``. Default True.
     **smc_kwargs :
         Passed to :func:`tempered_smc` (``target_ess``, ``num_moves``,
         ``num_leapfrog``, ``step_size``, ``batch_size``, ``time_budget``,
@@ -1339,6 +1473,25 @@ def run_tempered_smc(observations, model, sps, spatial_priors=None,
             return lp_fn(x) - log_base_fn(x)
     else:
         raise ValueError(f"run_tempered_smc: unknown init {init!r}")
+
+    smc_kwargs.setdefault("mass_basis", _smooth_mode_basis(
+        model, u_to_z, lp_fn.u_ref, n_modes=int(mass_modes)))
+    if prior_moves and "prior_proposal_fn" not in smc_kwargs:
+        if init == "reference":
+            def prior_proposal_fn(rng, n):
+                return reference_scale * rng.standard_normal((n, ndim))
+            smc_kwargs["prior_proposal_fn"] = prior_proposal_fn
+        elif _exact_prior_plan(model, spatial_priors)[0] is not None:
+            lo_b, hi_b = model.layout.bounds()
+            to_z = jax.jit(jax.vmap(u_to_z))
+
+            def prior_proposal_fn(rng, n):
+                th, _ = draw_exact_prior(model, spatial_priors, n, rng)
+                return to_z(jnp.asarray(_u_of_theta(th, lo_b, hi_b), dtype))
+            smc_kwargs["prior_proposal_fn"] = prior_proposal_fn
+        elif lvl >= 1:
+            print("[smc] no exact prior sampler for this model: prior "
+                  "proposal moves off")
 
     observe_fn, names = None, None
     if classifier is not None:
