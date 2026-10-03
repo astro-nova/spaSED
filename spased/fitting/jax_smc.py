@@ -166,8 +166,9 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
     step_size : float
         Initial leapfrog step (in units of the mass scaling); adapted after
         every temperature from the mean acceptance towards
-        ``target_acceptance`` (factor ``exp(2 (acc - target))``, clipped to
-        [0.25, 2]). Each move draws its step from ``[0.8, 1.2] * step_size``.
+        ``target_acceptance`` (factor ``exp(acc - target)``, clipped to
+        [0.25, 1.3], and at most 0.7 when more than 5% of the moves
+        diverged). Each move draws its step from ``[0.8, 1.2] * step_size``.
     mass : "auto", "basis", "lowrank", "robust", "particles" or "identity"
         Inverse mass matrix ``D^1/2 (I + V (lam - 1) V^T) D^1/2``,
         re-estimated at every temperature from the reweighted population so
@@ -599,8 +600,13 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         # ---- diagnostics and tuning ----
         acc_mean = float(np.mean(acc))
         eps_used = eps
-        eps = eps * float(np.exp(np.clip(2.0 * (acc_mean - target_acceptance),
-                                         np.log(0.25), np.log(2.0))))
+        # Gentle: the stability edge is sharp (accept-all just below it,
+        # divergences just above), so a fast increase oscillates across it.
+        factor = float(np.exp(np.clip(acc_mean - target_acceptance,
+                                      np.log(0.25), np.log(1.3))))
+        if div.sum() > 0.05 * n * num_moves:
+            factor = min(factor, 0.7)
+        eps = eps * factor
         finite_ll = ll[np.isfinite(ll)]
         heat_capacity = float(beta ** 2 * np.var(finite_ll)) if finite_ll.size > 1 else np.nan
         projected = (float(np.log(1.0 / beta) * np.sqrt(heat_capacity)
