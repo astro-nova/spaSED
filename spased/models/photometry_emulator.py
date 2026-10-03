@@ -460,7 +460,8 @@ def _table_bytes(axes, n_j, n_band):
 
 def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="auto",
                               z_subdiv=4, batch_size=8192, max_table_mb=512,
-                              n_probe=4, dependence_tol=1e-5, verbose=True):
+                              n_probe=4, dependence_tol=1e-5, stellar="auto",
+                              max_auto_axes=4, verbose=True):
     """Tabulate the scene's per-pixel photometry as a sum of exact-amplitude terms.
 
     Parameters
@@ -481,6 +482,14 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
     n_probe, dependence_tol :
         Random points and relative flux change used to decide which
         parameters each term depends on (5% steps of the prior box).
+    stellar : {"auto", "basis", "axes"}
+        How the stellar light is emulated (with an ``SSPStars`` emitter).
+        ``"basis"``: exact SFH weights per SSP age / bin times tables over the
+        remaining parameters (any SFH; costs an SFH integral and ~n_age table
+        lookups per pixel). ``"axes"``: one table with the SFH parameters as
+        axes, mass as the amplitude (fast; only for a few parameters).
+        ``"auto"`` (default): ``"axes"`` if the stellar light depends on at
+        most ``max_auto_axes`` parameters besides mass, else ``"basis"``.
 
     Returns
     -------
@@ -508,7 +517,12 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
     stellar_amp = next((n for n in _STELLAR_AMPS if n in layout), None)
     ssp = next((c for c in sm_eval.components if _is_a(c, "SSPStars")
                 and getattr(c, "zinterp", None) == "reference"), None)
-    basis_mode = ssp is not None and stellar_amp is not None
+    if stellar not in ("auto", "basis", "axes"):
+        raise ValueError("stellar must be 'auto', 'basis' or 'axes'")
+    basis_possible = ssp is not None and stellar_amp is not None
+    if stellar == "basis" and not basis_possible:
+        raise ValueError("stellar='basis' needs an SSPStars emitter (zinterp='reference') "
+                         "and a logmass or mass parameter")
     refs, offs = {}, {}
     for n in amps:
         v = np.asarray(model.params[n], dtype=float).reshape(-1)
@@ -522,7 +536,7 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
     base, _ = _unpack_scene_params(jnp.asarray(model.theta, dtype=dtype), layout)
     n_x = n_win = 1
     z_name = None
-    if basis_mode:
+    if basis_possible:
         lean = _lean_ssp(ssp)
         emu_probe = PhotometryEmulator([], [], 0.0, ssp=lean)
         m0, s0 = lean.basis_amplitudes(emu_probe._ssp_params(base, layout.n_pix), jnp)
@@ -558,15 +572,17 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
             p[n] = amp_vals[:, k]
         return p
 
-    @jax.jit
-    def _phot(X, amp_vals, m, sfr):
-        if basis_mode:
+    def _phot_impl(X, amp_vals, m, sfr, use_override):
+        if use_override:
             ssp._emulator_override = (m, sfr)
         try:
             return _spectral_model_fluxes(batch_params(X, amp_vals), sm, projection, B)
         finally:
-            if basis_mode:
+            if use_override:
                 ssp._emulator_override = None
+
+    _phot = jax.jit(_phot_impl, static_argnums=4)
+    mode = {"basis": False}          # set below; read at every evaluation
 
     nx_, nw_ = n_x, n_win
 
@@ -592,7 +608,8 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
                 return jnp.asarray(a, dtype=dtype)
 
             out[s:e] = np.asarray(_phot(padded(X), padded(amp_vals), padded(m),
-                                        padded(sfr)), dtype=np.float64)[:e - s]
+                                        padded(sfr), mode["basis"]),
+                                  dtype=np.float64)[:e - s]
             if bar is not None:
                 bar.update(e - s)
         if bar is not None:
@@ -617,17 +634,6 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
         a = np.array([refs[k] if k == on else offs[k] for k in amps])
         return np.repeat(a[None], n, axis=0) if amps else np.zeros((n, 0))
 
-    # --- the terms ---------------------------------------------------------
-    specs = []
-    if basis_mode:
-        specs.append({"name": "stars", "kind": "basis", "n_j": n_x, "on": None})
-        specs.append({"name": "young", "kind": "sfr_young", "n_j": n_win, "on": None})
-    elif stellar_amp is not None:
-        specs.append({"name": "stars", "kind": "param", "n_j": 1, "on": stellar_amp})
-    for n in amps:
-        if n not in _STELLAR_AMPS:
-            specs.append({"name": n, "kind": "param", "n_j": 1, "on": n})
-
     def overrides(spec, j, n):
         m = np.zeros((n, nx_))
         sfr = np.zeros((n, nw_))
@@ -642,8 +648,9 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
             return [k for k, c in enumerate(cands) if c["name"] != z_name]
         return list(range(n_c))
 
-    terms = []
-    for spec in specs:
+    def probe(spec):
+        """Which candidates each element of a term depends on: (ks, dep, Xr), or
+        None if the term emits nothing."""
         ks = term_candidates(spec)
         n_j = spec["n_j"]
         if verbose:
@@ -687,9 +694,39 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
         ref = F[:, :, :1]
         scale = np.max(np.abs(ref), axis=3, keepdims=True)
         if np.max(scale) <= 1e-3 * np.max(np.abs(F_off)):
-            continue                                   # e.g. no young-driven emission
+            return None                                # e.g. no young-driven emission
         rel = np.abs(F[:, :, 1:] - ref) / (np.abs(ref) + 1e-6 * scale + 1e-300)
-        dep = np.max(rel, axis=(1, 3)) > dependence_tol          # (n_j, len(ks))
+        return ks, np.max(rel, axis=(1, 3)) > dependence_tol, Xr   # dep: (n_j, len(ks))
+
+    # --- stellar mode, then the terms -------------------------------------
+    stars_axes = {"name": "stars", "kind": "param", "n_j": 1, "on": stellar_amp}
+    if basis_possible and stellar == "basis":
+        mode["basis"] = True
+    elif basis_possible and stellar == "auto":
+        pr = probe(stars_axes)
+        n_dep = 0 if pr is None else int(pr[1][0].sum())
+        mode["basis"] = n_dep > int(max_auto_axes)
+        if verbose:
+            print(f"[emulator] stellar light depends on {n_dep} parameters besides mass: "
+                  f"{'exact SFH weights x per-age tables' if mode['basis'] else 'one table with the SFH parameters as axes'}")
+    basis_mode = mode["basis"]
+    specs = []
+    if basis_mode:
+        specs.append({"name": "stars", "kind": "basis", "n_j": n_x, "on": None})
+        specs.append({"name": "young", "kind": "sfr_young", "n_j": n_win, "on": None})
+    elif stellar_amp is not None:
+        specs.append(stars_axes)
+    for n in amps:
+        if n not in _STELLAR_AMPS:
+            specs.append({"name": n, "kind": "param", "n_j": 1, "on": n})
+
+    terms = []
+    for spec in specs:
+        pr = probe(spec)
+        if pr is None:
+            continue
+        ks, dep, Xr = pr
+        n_j = spec["n_j"]
         # linearity in the amplitude
         _check_linear(spec, evaluate, random_X, amp_rows, overrides, refs, offs,
                       amps, n_j, rng, Xr if spec["kind"] == "basis" else None)

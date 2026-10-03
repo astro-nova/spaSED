@@ -473,27 +473,48 @@ def build_ridges(observations, model, sps, directions, theta=None, h_max=3.0,
     t0 = time.time()
     for r, d in enumerate(D):
         Z[r, k_side] = xi0
+        def evaluate(x):
+            # The model is only evaluated inside the prior box (outside it, e.g.
+            # a negative tau, it can return NaN); points beyond the box carry no
+            # photometric information and just continue along the drive.
+            f, J = _host(*phot_jac(np.clip(x, lo, hi)))
+            ok = (np.all((x >= lo) & (x <= hi), axis=1)
+                  & np.all(np.isfinite(f), axis=1)
+                  & np.all(np.isfinite(J), axis=(1, 2)))
+            f = np.where(ok[:, None], f, f0)
+            J = np.where(ok[:, None, None], J, 0.0)
+            return f, J, ok
+
         for sign in (1.0, -1.0):
             x = xi0.copy()
-            f, J = _host(*phot_jac(x))
+            f, J, ok = evaluate(x)
             for k in range(1, k_side + 1):
+                x_prev = x
                 F = _fisher(J, info)
                 delta, _ = _predict(F, d, sign * dh, x, lo, hi, eps, margin,
                                     comp_cap)
+                delta = np.where(ok[:, None], delta, sign * dh * d[None, :])
                 x = x + delta
                 for _ in range(int(n_correct)):
-                    f, J = _host(*phot_jac(x))
+                    f, J, ok = evaluate(x)
                     G = _fisher(J, info)
                     g = np.einsum("nbk,nb,nb->nk", J, info, f - f0)
-                    x = x + _correct(G, g, d, x, lo, hi, eps, mu, max_step, margin)
+                    x = x + np.where(ok[:, None], _correct(G, g, d, x, lo, hi, eps, mu,
+                                                           max_step, margin), 0.0)
                 x = x + (sign * k * dh - (x - xi0) @ d)[:, None] * d[None, :]
-                f, J = _host(*phot_jac(x))
+                bad = ~np.all(np.isfinite(x), axis=1)
+                x[bad] = x_prev[bad] + sign * dh * d[None, :]
+                f, J, ok = evaluate(x)
                 Z[r, k_side + int(sign) * k] = x
-                cost[r, k_side + int(sign) * k] = np.sum(info * (f - f0)**2, axis=1)
+                cost[r, k_side + int(sign) * k] = np.where(
+                    ok, np.sum(info * (f - f0)**2, axis=1), np.nan)
+        if not np.all(np.isfinite(Z[r])):
+            raise FloatingPointError(f"build_ridges: non-finite ridge points in direction {r}")
         for j, hr in enumerate(h_report):
             xs = np.clip(xi0 + hr * d[None, :], lo, hi)
             fs = np.asarray(phot(xs), dtype=np.float64)
-            straight[r, j] = np.sum(info * (fs - f0)**2, axis=1)
+            straight[r, j] = np.where(np.all(np.isfinite(fs), axis=1),
+                                      np.sum(info * (fs - f0)**2, axis=1), np.nan)
         inside[r] = np.all((Z[r] >= lo[None]) & (Z[r] <= hi[None]), axis=2)
         if trF0 is None:
             _, J0 = _host(*phot_jac(xi0))
@@ -505,6 +526,7 @@ def build_ridges(observations, model, sps, directions, theta=None, h_max=3.0,
             ks = [int(np.argmin(np.abs(h - hr))) for hr in h_report]
 
             def med(v, sel):
+                sel = sel & np.isfinite(v)
                 return f"{np.median(v[sel]):.2g}" if sel.any() else "-"
 
             rid = " / ".join(med(cost[r, kk], cons & inside[r, kk]) for kk in ks)
