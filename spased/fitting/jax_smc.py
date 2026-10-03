@@ -217,6 +217,18 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
     lvl = verbosity(verbose)
     batch_size = int(max(1, batch_size))
     names = list(region_names or [])
+    tqdm = None
+    if lvl >= 1:
+        try:
+            from tqdm.auto import tqdm
+        except ImportError:
+            pass
+
+    def _say(msg):
+        if tqdm is not None:
+            tqdm.write(msg)
+        else:
+            print(msg, flush=True)
 
     def _target(x, beta):
         b = log_base_fn(x)
@@ -274,10 +286,16 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
     def _evaluate(pos):
         n = pos.shape[0]
         b_out, l_out = np.empty(n), np.empty(n)
+        bar = (tqdm(total=n, desc="[smc] initial evaluation", leave=False)
+               if tqdm is not None else None)
         for idx, safe, valid in _batches(n):
             b, l = eval_batch(pos[safe])
             b_out[idx[valid]] = np.asarray(b, dtype=np.float64)[valid]
             l_out[idx[valid]] = np.asarray(l, dtype=np.float64)[valid]
+            if bar is not None:
+                bar.update(int(valid.sum()))
+        if bar is not None:
+            bar.close()
         return b_out, l_out
 
     def _observe(pos):
@@ -320,8 +338,8 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
             meta = st.get("meta")
         n, ndim = pos.shape
         if lvl >= 1:
-            print(f"[smc] resuming at temperature {t}, beta = {beta:.4e}, "
-                  f"log Z = {log_z:.2f}")
+            _say(f"[smc] resuming at temperature {t}, beta = {beta:.4e}, "
+                 f"log Z = {log_z:.2f}")
     else:
         pos = jnp.asarray(init_positions, dtype=dtype)
         n, ndim = pos.shape
@@ -333,11 +351,11 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         final = None
         if lvl >= 1:
             n_bad = int(np.sum(~np.isfinite(ll)))
-            print(f"[smc] {n} particles x {ndim} dims; "
-                  f"{num_moves} x {num_leapfrog} leapfrog per temperature "
-                  f"({n * (1 + num_moves * num_leapfrog)} gradients); "
-                  f"target ESS {target_ess:.2f}N"
-                  + (f"; {n_bad} non-finite initial log-likelihoods" if n_bad else ""))
+            _say(f"[smc] {n} particles x {ndim} dims; "
+                 f"{num_moves} x {num_leapfrog} leapfrog per temperature "
+                 f"({n * (1 + num_moves * num_leapfrog)} gradients); "
+                 f"target ESS {target_ess:.2f}N"
+                 + (f"; {n_bad} non-finite initial log-likelihoods" if n_bad else ""))
     base_key = jax.random.PRNGKey(int(rng_seed))
     last_ckpt = time.time()
     status = "complete" if beta >= 1.0 else "incomplete"
@@ -354,6 +372,18 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
                                  num_leapfrog=num_leapfrog,
                                  target_acceptance=target_acceptance,
                                  mass=mass, batch_size=batch_size)}
+
+    budget_bar = None
+    if tqdm is not None:
+        if time_budget is not None:
+            budget_bar = tqdm(total=round(float(time_budget) / 3600, 2),
+                              initial=round(elapsed_before / 3600, 2),
+                              desc="[smc] time budget", unit="h",
+                              bar_format="{desc}: {percentage:3.0f}%|{bar}| "
+                                         "{n:.2f}/{total:.2f} h{postfix}")
+        else:
+            budget_bar = tqdm(desc="[smc] temperatures", initial=t, unit="T")
+    recent_dt = []
 
     while beta < 1.0:
         elapsed = elapsed_before + time.time() - t_start
@@ -413,6 +443,9 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         div = np.zeros(n, dtype=int)
         jump = np.empty(n)
         new_pos = []
+        pbar = (tqdm(total=n, leave=False,
+                     desc=f"[smc {t + 1}] moves at beta {beta_new:.2e}")
+                if tqdm is not None else None)
         for idx, safe, valid in _batches(n):
             keys = jax.vmap(lambda i: jax.random.fold_in(key_t, i))(
                 jnp.asarray(safe))
@@ -424,6 +457,10 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
             acc[idx[valid]] = np.asarray(a1, dtype=np.float64)[valid]
             div[idx[valid]] = np.asarray(d1)[valid]
             jump[idx[valid]] = np.asarray(j1, dtype=np.float64)[valid]
+            if pbar is not None:
+                pbar.update(int(valid.sum()))
+        if pbar is not None:
+            pbar.close()
         pos = jnp.concatenate(new_pos, axis=0)
         n_grad += n * (1 + num_moves * num_leapfrog)
         beta = beta_new
@@ -462,19 +499,28 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         if lvl >= 1:
             occ_s = ("" if occ_w is None else " occ " + ", ".join(
                 f"{k} {v:.2f}" for k, v in occ_w.items()))
-            print(f"[smc {t:4d}] beta {beta:.3e} (dlnb {rec['dlog_beta']:.3g}) "
-                  f"ESS {ess:.2f} uniq {n_unique} found {rec['n_unique_founders']} "
-                  f"acc {acc_mean:.2f} (min {rec['acceptance_min']:.2f}) "
-                  f"div {rec['divergences']} eps {eps_used:.3g} "
-                  f"jump {rec['jump_median']:.2g} C {heat_capacity:.3g} "
-                  f"proj {projected:.0f} logZ {log_z:.1f}{occ_s} "
-                  f"[{dt:.0f} s]", flush=True)
+            _say(f"[smc {t:4d}] beta {beta:.3e} (dlnb {rec['dlog_beta']:.3g}) "
+                 f"ESS {ess:.2f} uniq {n_unique} found {rec['n_unique_founders']} "
+                 f"acc {acc_mean:.2f} (min {rec['acceptance_min']:.2f}) "
+                 f"div {rec['divergences']} eps {eps_used:.3g} "
+                 f"jump {rec['jump_median']:.2g} C {heat_capacity:.3g} "
+                 f"proj {projected:.0f} logZ {log_z:.1f}{occ_s} "
+                 f"[{dt:.0f} s]")
+        recent_dt = (recent_dt + [dt])[-10:]
+        if budget_bar is not None:
+            need_h = projected * float(np.mean(recent_dt)) / 3600
+            budget_bar.update(round(dt / 3600, 4) if time_budget is not None else 1)
+            budget_bar.set_postfix_str(
+                f"T {t}, beta {beta:.2e}, proj {projected:.0f} T "
+                f"(~{need_h:.1f} h more)")
 
         status = "complete" if beta >= 1.0 else "incomplete"
         if checkpoint_path and (time.time() - last_ckpt >= checkpoint_every):
             _save_pickle(checkpoint_path, _state())
             last_ckpt = time.time()
 
+    if budget_bar is not None:
+        budget_bar.close()
     labels_end, summ_end = _observe(pos)
     status = "complete" if beta >= 1.0 else "incomplete"
     result = _state()
@@ -494,7 +540,7 @@ def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
         else:
             msg = (f"[smc] stopped INCOMPLETE at beta = {beta:.4e} after {t} "
                    "temperatures: the particles are not posterior draws")
-        print(msg + f" ({result['elapsed'] / 3600:.2f} h, {n_grad} gradients)")
+        _say(msg + f" ({result['elapsed'] / 3600:.2f} h, {n_grad} gradients)")
     return result
 
 
@@ -609,12 +655,32 @@ def make_region_classifier(model, region_refs, regions=None, params=None,
             "distances": distances, "classify": classify}
 
 
+def _is_a(obj, cls):
+    """``isinstance`` by class name along the MRO.
+
+    Robust to module reloads (e.g. notebook autoreload), after which objects
+    built earlier are instances of a previous copy of the class.
+    """
+    return isinstance(obj, cls) or any(
+        c.__name__ == cls.__name__ and c.__module__ == cls.__module__
+        for c in type(obj).__mro__)
+
+
+def _as_prior_set(spatial_priors):
+    """A :class:`SpatialPriorSet` (or None), unwrapping a reloaded-class set."""
+    if spatial_priors is None or isinstance(spatial_priors, SpatialPriorSet):
+        return spatial_priors
+    if _is_a(spatial_priors, SpatialPriorSet):
+        return SpatialPriorSet(list(spatial_priors.priors))
+    return SpatialPriorSet(spatial_priors)
+
+
 def _gmrf_smoothing(spatial_priors, model):
     out = {}
     if spatial_priors is None:
         return out
     for p in spatial_priors.priors:
-        if isinstance(p, GMRFPrior):
+        if _is_a(p, GMRFPrior):
             for name, lam in p.smoothing.items():
                 if name in model.theta_index and name in model.layout.spatial_names:
                     out[name] = out.get(name, 0.0) + float(lam)
@@ -757,13 +823,13 @@ def _exact_prior_plan(model, spatial_priors):
     radial = {}
     if spatial_priors is not None:
         for p in spatial_priors.priors:
-            if isinstance(p, RadialAGNPrior):
+            if _is_a(p, RadialAGNPrior):
                 for name in p.param_names:
                     if name in model.layout.spatial_names and name in model.theta_index:
                         if name in radial:
                             return None, f"{name} has two RadialAGNPriors"
                         radial[name] = p
-            elif not isinstance(p, GMRFPrior):
+            elif not _is_a(p, GMRFPrior):
                 return None, f"spatial prior {type(p).__name__}"
     smoothing = _gmrf_smoothing(spatial_priors, model)
     layout = model.layout
@@ -773,7 +839,7 @@ def _exact_prior_plan(model, spatial_priors):
     plan = []
     for name, index in model.theta_index.items():
         spec = layout.spec(name)
-        if not isinstance(spec.prior, Uniform):
+        if not _is_a(spec.prior, Uniform):
             return None, f"{name} has a {type(spec.prior).__name__} prior"
         idx = all_idx[index].reshape(-1)
         if not (np.all(np.isfinite(lo[idx])) and np.all(np.isfinite(hi[idx]))):
@@ -807,8 +873,7 @@ def draw_exact_prior(model, spatial_priors, n, rng):
     Raises ``ValueError`` if :func:`_exact_prior_plan` does not apply.
     Returns ``(theta, acceptance)`` with the rejection rate per GMRF map.
     """
-    if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
-        spatial_priors = SpatialPriorSet(spatial_priors)
+    spatial_priors = _as_prior_set(spatial_priors)
     plan, reason = _exact_prior_plan(model, spatial_priors)
     if plan is None:
         raise ValueError(f"exact prior draws do not apply ({reason})")
@@ -950,8 +1015,7 @@ def sample_joint_prior(observations, model, sps, spatial_priors=None,
     from .diagnostics import split_rhat, _ess
 
     lvl = verbosity(verbose, model)
-    if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
-        spatial_priors = SpatialPriorSet(spatial_priors)
+    spatial_priors = _as_prior_set(spatial_priors)
     dtype = _float_dtype()
     t0 = time.time()
     layout = model.layout
@@ -1182,8 +1246,7 @@ def run_tempered_smc(observations, model, sps, spatial_priors=None,
     from ..models.jax_scene_model import array_fingerprint
 
     lvl = verbosity(verbose, model)
-    if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
-        spatial_priors = SpatialPriorSet(spatial_priors)
+    spatial_priors = _as_prior_set(spatial_priors)
     tr = _transforms(transforms)
     u_ref = tr["u_ref"] if tr["u_ref"] is not None else "init"
     lp_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
