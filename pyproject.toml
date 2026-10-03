@@ -7,7 +7,7 @@ name = "spased"
 description = "Spatially resolved SED fitting: fit all pixels of multi-band galaxy images at once"
 authors = [
     { name="Liza Sazonova", email="sazonova.astro@gmail.com" },
-    { name="Ben Johnson", email="benjamin.johnson@cfa.harvard.edu" },  # Prospector, which this extends
+    { name="Ben Johnson", email="benjamin.johnson@cfa.harvard.edu" },  # Prospector, from which spaSED was originally developed
 ]
 readme = "README.md"
 requires-python = ">=3.10"

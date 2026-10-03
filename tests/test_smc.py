@@ -1,0 +1,105 @@
+"""Tempered SMC on a tractable target with unequal, known mode masses."""
+import numpy as np
+import pytest
+
+pytest.importorskip("jax")
+
+import jax
+import jax.numpy as jnp
+from jax.scipy.special import logsumexp
+
+from spased.fitting.jax_smc import (tempered_smc, _next_dbeta,
+                                    _systematic_resample, _normalized,
+                                    _ess_fraction)
+
+D = 4
+PRIOR_SD = 4.0
+A = np.array([0.6, 0.3, 0.1])                 # likelihood mixture weights
+MU = 4.0 * np.eye(D)[:3]                     # modes on three axes
+SIG = np.array([0.4, 0.7, 1.0])              # unequal widths
+
+
+def _log_base(x):
+    return -0.5 * jnp.sum(x ** 2) / PRIOR_SD ** 2
+
+
+def _log_like(x):
+    d2 = jnp.sum((x[None, :] - jnp.asarray(MU, x.dtype)) ** 2, axis=1)
+    sig = jnp.asarray(SIG, x.dtype)
+    comp = (jnp.log(jnp.asarray(A, x.dtype)) - 0.5 * d2 / sig ** 2
+            - D * jnp.log(sig) - 0.5 * D * jnp.log(2 * jnp.pi))
+    return logsumexp(comp)
+
+
+def _exact():
+    """Prior N(0, s0^2 I) x mixture: mode k has mass a_k N(mu_k; 0, (s0^2+s_k^2) I)."""
+    v = PRIOR_SD ** 2 + SIG ** 2
+    log_m = (np.log(A) - 0.5 * np.sum(MU ** 2, axis=1) / v
+             - 0.5 * D * np.log(2 * np.pi * v))
+    log_z = np.logaddexp.reduce(log_m)
+    return np.exp(log_m - log_z), log_z
+
+
+def _labels(P):
+    P = np.asarray(P)
+    return np.argmin(((P[:, None, :] - MU[None]) ** 2).sum(-1), axis=1)
+
+
+def _run(n, batch_size, seed=0):
+    x0 = PRIOR_SD * jax.random.normal(jax.random.PRNGKey(100 + seed), (n, D))
+    return tempered_smc(
+        _log_base, _log_like, x0, target_ess=0.8, num_moves=5, num_leapfrog=10,
+        step_size=0.3, batch_size=batch_size, rng_seed=seed,
+        observe_fn=lambda P: {"labels": _labels(P)},
+        region_names=["a", "b", "c"], verbose=0)
+
+
+def test_mode_masses_and_evidence():
+    p_true, log_z_true = _exact()
+    res = _run(2000, batch_size=2000)
+    assert res["status"] == "complete" and res["beta"] == 1.0
+    probs = res["final"]["region_probabilities"]
+    est = np.array([probs.get(k, 0.0) for k in "abc"])
+    # ~4 sd for N = 2000 with ESS ~0.8 N
+    np.testing.assert_allclose(est, p_true, atol=0.05)
+    occ = res["region_occupancy"]
+    np.testing.assert_allclose([occ.get(k, 0.0) for k in "abc"], p_true, atol=0.06)
+    assert abs(res["log_z"] - log_z_true) < 0.3
+
+
+def test_batch_size_does_not_change_inference():
+    r1 = _run(240, batch_size=240, seed=1)
+    r7 = _run(240, batch_size=7, seed=1)         # padded last batch
+    p1 = np.array([r1["final"]["region_probabilities"].get(k, 0.0) for k in "abc"])
+    p7 = np.array([r7["final"]["region_probabilities"].get(k, 0.0) for k in "abc"])
+    np.testing.assert_allclose(p1, p7, atol=0.1)
+    assert abs(r1["log_z"] - r7["log_z"]) < 0.5
+
+
+def test_checkpoint_resume_continues(tmp_path):
+    x0 = PRIOR_SD * jax.random.normal(jax.random.PRNGKey(5), (200, D))
+    kw = dict(num_moves=3, num_leapfrog=10, step_size=0.3, batch_size=200,
+              verbose=0)
+    part = tempered_smc(_log_base, _log_like, x0, max_temperatures=3,
+                        checkpoint_path=str(tmp_path / "ck.pkl"), **kw)
+    assert part["status"] == "incomplete" and part["n_temperatures"] == 3
+    done = tempered_smc(_log_base, _log_like, None, resume=part, **kw)
+    assert done["status"] == "complete"
+    assert len(done["history"]) == done["n_temperatures"] > 3
+
+
+def test_next_dbeta_hits_target_ess():
+    rng = np.random.default_rng(0)
+    ll = rng.normal(scale=50.0, size=500)
+    db = _next_dbeta(ll, 0.0, 0.8)
+    assert 0 < db < 1
+    assert abs(_ess_fraction(_normalized(db * ll)) - 0.8) < 1e-3
+    assert _next_dbeta(np.zeros(10), 0.3, 0.8) == pytest.approx(0.7)
+
+
+def test_systematic_resample_counts():
+    w = np.array([0.5, 0.25, 0.125, 0.125])
+    idx = _systematic_resample(np.random.default_rng(1), w)
+    counts = np.bincount(idx, minlength=4)
+    np.testing.assert_array_equal(counts[:2], [2, 1])
+    assert counts[2] + counts[3] == 1

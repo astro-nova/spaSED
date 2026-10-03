@@ -2,9 +2,10 @@ Installation
 ============
 
 spaSED is installed from the root of its repository and imported as
-``spased``. It is a fork of Prospector (whose package is ``prospect``), so
-both can be installed side by side. The 2D model and its sampler are written
-in JAX and run best on a GPU.
+``spased``. Originally developed from Prospector (whose package is
+``prospect``), spaSED is a standalone package and does not require a
+Prospector installation. Both can be installed side by side. The 2D model
+and its sampler are written in JAX and run best on a GPU.
 
 What you need depends on how the stars are modelled:
 

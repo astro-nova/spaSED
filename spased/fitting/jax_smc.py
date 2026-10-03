@@ -1,0 +1,906 @@
+"""
+jax_smc.py -- adaptive tempered SMC (experimental benchmark).
+
+Sequential Monte Carlo along the path
+
+    pi_beta(x) ∝ exp(base(x) + beta * loglike(x)),   beta: 0 -> 1,
+
+starting from particles that are exact draws of ``exp(base)``, with
+Metropolis-corrected HMC rejuvenation at every temperature. Written for the
+"tempered SMC versus regional NUTS" test in nuts_geometry_investigation.md;
+production defaults do not use it.
+
+- One particle already saturates the GPU, so particles are moved in small
+  batches (``batch_size``, default 1); weights, resampling and tuning are
+  always computed over the whole population.
+- Each particle's random numbers depend only on (seed, temperature index,
+  particle index), so the batch size changes memory use and nothing else
+  statistically.
+- Weights, ESS and the temperature bisection are computed on the host in
+  float64; the forward model stays float32.
+
+Entry points:
+
+- :func:`tempered_smc`: the generic sampler (any ``base``/``loglike``).
+- :func:`sample_joint_prior`: independent draws of the scene model's full
+  joint prior (parameter priors x spatial priors, e.g. GMRF), by prior-only
+  NUTS. These are the beta = 0 population for likelihood tempering.
+- :func:`make_region_classifier`: assigns particles to posterior regions by
+  physical summaries (regional means), with an "unclassified" bucket.
+- :func:`run_tempered_smc`: the scene-model wrapper (same coordinates and
+  transforms as the NUTS chains).
+"""
+
+import os
+import time
+import pickle
+import inspect
+import warnings
+
+import numpy as np
+import jax
+import jax.numpy as jnp
+
+from ..priors import SpatialPriorSet, GMRFPrior
+from ..utils.jax_dtype import float_dtype as _float_dtype
+from ..utils.verbosity import verbosity
+
+__all__ = ["tempered_smc", "sample_joint_prior", "make_region_classifier",
+           "summary_matrix", "run_tempered_smc", "load_smc_checkpoint"]
+
+_HIGHEST = jax.lax.Precision.HIGHEST
+
+
+# ---------------------------------------------------------------------------
+# Host-side population statistics (float64)
+# ---------------------------------------------------------------------------
+
+def _log_weights(dbeta, ll):
+    lw = dbeta * ll
+    return np.where(np.isfinite(lw), lw, -np.inf)
+
+
+def _normalized(lw):
+    m = np.max(lw)
+    if not np.isfinite(m):
+        raise FloatingPointError("tempered_smc: every particle has a "
+                                 "non-finite log-likelihood")
+    w = np.exp(lw - m)
+    return w / w.sum()
+
+
+def _ess_fraction(w):
+    return 1.0 / (len(w) * np.sum(w ** 2))
+
+
+def _next_dbeta(ll, beta, target_ess):
+    """Largest temperature increment with ESS >= target_ess (a fraction)."""
+    remaining = 1.0 - beta
+    if _ess_fraction(_normalized(_log_weights(remaining, ll))) >= target_ess:
+        return remaining
+    lo, hi = 0.0, remaining
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if _ess_fraction(_normalized(_log_weights(mid, ll))) >= target_ess:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo <= 1e-12 * hi:
+            break
+    # lo == 0 only when even a vanishing step fails the target (non-finite
+    # particles); take the tiny step and let resampling remove them.
+    return lo if lo > 0 else hi
+
+
+def _systematic_resample(rng, w):
+    n = len(w)
+    c = np.cumsum(w)
+    c[-1] = 1.0
+    u = (rng.uniform() + np.arange(n)) / n
+    return np.minimum(np.searchsorted(c, u), n - 1)
+
+
+def _logmeanexp(lw):
+    m = np.max(lw)
+    return float(m + np.log(np.mean(np.exp(lw - m))))
+
+
+def _peak_memory_bytes():
+    try:
+        stats = jax.devices()[0].memory_stats() or {}
+        return int(stats.get("peak_bytes_in_use", -1))
+    except Exception:
+        return -1
+
+
+def _save_pickle(path, obj):
+    tmp = f"{path}.tmp"
+    with open(tmp, "wb") as f:
+        pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, path)
+
+
+def load_smc_checkpoint(path):
+    """Load a checkpoint written by :func:`tempered_smc` (pass it as ``resume``)."""
+    with open(path, "rb") as f:
+        return pickle.load(f)
+
+
+# ---------------------------------------------------------------------------
+# Generic tempered SMC
+# ---------------------------------------------------------------------------
+
+def tempered_smc(log_base_fn, log_like_fn, init_positions, *,
+                 target_ess=0.8, num_moves=2, num_leapfrog=20,
+                 step_size=0.1, target_acceptance=0.7, mass="robust",
+                 batch_size=1, rng_seed=0, observe_fn=None, region_names=None,
+                 max_temperatures=None, time_budget=None,
+                 checkpoint_path=None, checkpoint_every=1800.0,
+                 resume=None, meta=None, verbose=1):
+    """Adaptive tempered SMC with HMC rejuvenation.
+
+    Targets ``pi_beta ∝ exp(log_base_fn(x) + beta * log_like_fn(x))``.
+    At each temperature: choose the next beta by bisection so that the
+    incremental weights keep an ESS of ``target_ess * N``; reweight
+    (accumulating log Z); resample systematically over the whole population;
+    then apply ``num_moves`` Metropolis-corrected HMC moves of
+    ``num_leapfrog`` leapfrog steps to every particle at the new beta.
+
+    Parameters
+    ----------
+    log_base_fn, log_like_fn : callable
+        ``x (D,) -> scalar`` JAX functions. ``init_positions`` must be exact
+        (independent) draws of the normalized ``exp(log_base_fn)``; its
+        normalizing constant is not needed (``log Z`` is then
+        ``log E_base[exp(loglike)]``).
+    init_positions : array ``(N, D)``
+    target_ess : float
+        ESS fraction kept per temperature. Default 0.8.
+    num_moves, num_leapfrog : int
+        HMC moves per temperature and leapfrog steps per move (each step is
+        one gradient). Per temperature, every particle costs
+        ``1 + num_moves * num_leapfrog`` gradients.
+    step_size : float
+        Initial leapfrog step (in units of the mass scaling); adapted after
+        every temperature from the mean acceptance towards
+        ``target_acceptance`` (factor ``exp(2 (acc - target))``, clipped to
+        [0.5, 2]). Each move draws its step from ``[0.8, 1.2] * step_size``.
+    mass : "robust", "particles" or "identity"
+        Diagonal inverse mass per coordinate, re-estimated at every
+        temperature so it follows the changing scale along the path.
+        ``"robust"`` (default): the squared MAD scale (1.4826 MAD) of the
+        resampled population, which tracks the width of the dominant
+        region rather than the gaps between regions; ``"particles"``: the
+        reweighted particle variance (inflated along the directions that
+        separate populated regions). Floored at 1e-6 of the median.
+    batch_size : int
+        Particles moved at once (vmapped). Memory only.
+    rng_seed : int
+    observe_fn : callable, optional
+        ``positions (n, D) device array -> dict`` with optional
+        ``"labels"`` (int ``(n,)``, -1 = unclassified) and ``"summaries"``
+        (``(n, m)``). Called on the population before every reweighting and
+        after the last moves; drives the region-occupancy and summary logs.
+    region_names : list of str, optional
+        Names of labels 0, 1, ...
+    max_temperatures : int, optional
+        Stop (``status="incomplete"``) after this many temperatures in total.
+    time_budget : float, optional
+        Seconds (total over resumes); stops after the temperature that
+        exceeds it.
+    checkpoint_path : str, optional
+        Pickle the full state there every ``checkpoint_every`` seconds and
+        at the end (atomic replace). Resume with
+        ``resume=load_smc_checkpoint(path)``.
+    resume : dict, optional
+        A checkpoint (or a previous result) to continue from. The functions
+        must be the same; the RNG continues deterministically.
+    meta : dict, optional
+        Stored unchanged in checkpoints and the result (configuration,
+        transforms).
+    verbose : int
+
+    Returns
+    -------
+    result : dict
+        ``status`` ("complete" or "incomplete"), ``beta``, ``log_z`` (the
+        accumulated estimate, relative to the constants of ``log_like_fn``),
+        ``positions`` (current population, equal weights), ``log_like``,
+        ``log_base``, ``founders`` (initial ancestor of each particle),
+        ``history`` (one dict per temperature), ``final`` (when complete:
+        the last reweighting to beta = 1 -- ``weights``, ``positions`` and
+        ``labels`` before that resampling; ``region_probabilities`` is the
+        sum of those normalized weights per region), ``region_occupancy``
+        (label fractions of the final equal-weight population), ``n_grad``,
+        ``elapsed``, ``meta`` and the settings to resume.
+    """
+    dtype = _float_dtype()
+    lvl = verbosity(verbose)
+    batch_size = int(max(1, batch_size))
+    names = list(region_names or [])
+
+    def _target(x, beta):
+        b = log_base_fn(x)
+        l = log_like_fn(x)
+        return b + beta * l, (b, l)
+
+    vg = jax.value_and_grad(_target, has_aux=True)
+
+    def _move_one(key, x, beta, eps, inv_mass):
+        (lp, (b, l)), g = vg(x, beta)
+        sqrt_m = jnp.sqrt(inv_mass)
+
+        def one_move(carry, k):
+            x0, lp0, b0, l0, g0 = carry
+            k_mom, k_eps, k_acc = jax.random.split(k, 3)
+            e = eps * jax.random.uniform(k_eps, (), dtype, 0.8, 1.2)
+            p0 = jax.random.normal(k_mom, x0.shape, dtype) / sqrt_m
+
+            def leap(_, s):
+                x1, p1, lp1, b1, l1, g1 = s
+                p1 = p1 + 0.5 * e * g1
+                x1 = x1 + e * inv_mass * p1
+                (lp1, (b1, l1)), g1 = vg(x1, beta)
+                p1 = p1 + 0.5 * e * g1
+                return x1, p1, lp1, b1, l1, g1
+
+            x1, p1, lp1, b1, l1, g1 = jax.lax.fori_loop(
+                0, num_leapfrog, leap, (x0, p0, lp0, b0, l0, g0))
+            log_ratio = ((lp1 - 0.5 * jnp.sum(inv_mass * p1 ** 2))
+                         - (lp0 - 0.5 * jnp.sum(inv_mass * p0 ** 2)))
+            finite = jnp.isfinite(log_ratio)
+            log_ratio = jnp.where(finite, log_ratio, -jnp.inf)
+            acc_prob = jnp.exp(jnp.minimum(log_ratio, 0.0))
+            accept = jax.random.uniform(k_acc, (), dtype) < acc_prob
+            divergent = (~finite) | (log_ratio < -1000.0)
+            new = jax.tree_util.tree_map(
+                lambda a, c: jnp.where(accept, a, c),
+                (x1, lp1, b1, l1, g1), (x0, lp0, b0, l0, g0))
+            return new, (acc_prob, divergent)
+
+        keys = jax.random.split(key, num_moves)
+        (x1, _lp, b1, l1, _g), (acc, div) = jax.lax.scan(
+            one_move, (x, lp, b, l, g), keys)
+        jump = jnp.sqrt(jnp.mean((x1 - x) ** 2 / inv_mass))
+        return x1, b1, l1, jnp.mean(acc), jnp.sum(div), jump
+
+    move_batch = jax.jit(jax.vmap(_move_one, in_axes=(0, 0, None, None, None)))
+    eval_batch = jax.jit(jax.vmap(lambda x: (log_base_fn(x), log_like_fn(x))))
+
+    def _batches(n):
+        for i in range(0, n, batch_size):
+            idx = np.arange(i, i + batch_size)
+            yield idx, np.minimum(idx, n - 1), idx < n   # padded to full size
+
+    def _evaluate(pos):
+        n = pos.shape[0]
+        b_out, l_out = np.empty(n), np.empty(n)
+        for idx, safe, valid in _batches(n):
+            b, l = eval_batch(pos[safe])
+            b_out[idx[valid]] = np.asarray(b, dtype=np.float64)[valid]
+            l_out[idx[valid]] = np.asarray(l, dtype=np.float64)[valid]
+        return b_out, l_out
+
+    def _observe(pos):
+        if observe_fn is None:
+            return None, None
+        out = observe_fn(pos) or {}
+        lab = out.get("labels")
+        summ = out.get("summaries")
+        return (None if lab is None else np.asarray(lab, dtype=int),
+                None if summ is None else np.asarray(summ, dtype=np.float64))
+
+    def _occupancy(labels, w):
+        if labels is None:
+            return None
+        occ = {}
+        for k in np.unique(labels):
+            name = ("unclassified" if k < 0 else
+                    (names[k] if k < len(names) else f"region {k}"))
+            occ[name] = float(np.sum(w[labels == k]))
+        return occ
+
+    # ---- initial state or resume ----
+    t_start = time.time()
+    if resume is not None:
+        st = resume
+        pos = jnp.asarray(st["positions"], dtype=dtype)
+        base = np.asarray(st["log_base"], dtype=np.float64)
+        ll = np.asarray(st["log_like"], dtype=np.float64)
+        beta, log_z = float(st["beta"]), float(st["log_z"])
+        eps = float(st["step_size"])
+        inv_mass = jnp.asarray(st["inv_mass"], dtype=dtype)
+        founders = np.asarray(st["founders"])
+        history = list(st["history"])
+        t = int(st["n_temperatures"])
+        n_grad = int(st["n_grad"])
+        elapsed_before = float(st["elapsed"])
+        rng_seed = int(st["rng_seed"])
+        final = st.get("final")
+        if meta is None:
+            meta = st.get("meta")
+        n, ndim = pos.shape
+        if lvl >= 1:
+            print(f"[smc] resuming at temperature {t}, beta = {beta:.4e}, "
+                  f"log Z = {log_z:.2f}")
+    else:
+        pos = jnp.asarray(init_positions, dtype=dtype)
+        n, ndim = pos.shape
+        base, ll = _evaluate(pos)
+        beta, log_z, eps = 0.0, 0.0, float(step_size)
+        inv_mass = jnp.ones((ndim,), dtype=dtype)
+        founders = np.arange(n)
+        history, t, n_grad, elapsed_before = [], 0, 0, 0.0
+        final = None
+        if lvl >= 1:
+            n_bad = int(np.sum(~np.isfinite(ll)))
+            print(f"[smc] {n} particles x {ndim} dims; "
+                  f"{num_moves} x {num_leapfrog} leapfrog per temperature "
+                  f"({n * (1 + num_moves * num_leapfrog)} gradients); "
+                  f"target ESS {target_ess:.2f}N"
+                  + (f"; {n_bad} non-finite initial log-likelihoods" if n_bad else ""))
+    base_key = jax.random.PRNGKey(int(rng_seed))
+    last_ckpt = time.time()
+    status = "complete" if beta >= 1.0 else "incomplete"
+
+    def _state():
+        return {"positions": np.asarray(pos), "log_base": base, "log_like": ll,
+                "beta": beta, "log_z": log_z, "step_size": eps,
+                "inv_mass": np.asarray(inv_mass), "founders": founders,
+                "history": history, "n_temperatures": t, "n_grad": n_grad,
+                "elapsed": elapsed_before + time.time() - t_start,
+                "rng_seed": int(rng_seed), "final": final, "meta": meta,
+                "status": status,
+                "settings": dict(target_ess=target_ess, num_moves=num_moves,
+                                 num_leapfrog=num_leapfrog,
+                                 target_acceptance=target_acceptance,
+                                 mass=mass, batch_size=batch_size)}
+
+    while beta < 1.0:
+        elapsed = elapsed_before + time.time() - t_start
+        if time_budget is not None and elapsed >= time_budget:
+            break
+        if max_temperatures is not None and t >= max_temperatures:
+            break
+        t0 = time.time()
+
+        # ---- reweight to the next temperature ----
+        labels_pre, summ_pre = _observe(pos)
+        dbeta = _next_dbeta(ll, beta, target_ess)
+        beta_new = 1.0 if 1.0 - (beta + dbeta) < 1e-12 else beta + dbeta
+        dbeta = beta_new - beta
+        lw = _log_weights(dbeta, ll)
+        w = _normalized(lw)
+        ess = _ess_fraction(w)
+        log_z_inc = _logmeanexp(lw)
+        log_z += log_z_inc
+        occ_w = _occupancy(labels_pre, w)
+
+        if mass == "particles":
+            w_j = jnp.asarray(w, dtype=dtype)
+            mu = jnp.matmul(w_j, pos, precision=_HIGHEST)
+            var = jnp.matmul(w_j, (pos - mu) ** 2, precision=_HIGHEST)
+            inv_mass = jnp.maximum(var, 1e-6 * jnp.median(var))
+        elif mass not in ("robust", "identity"):
+            raise ValueError(f"tempered_smc: unknown mass option {mass!r}")
+
+        if beta_new >= 1.0:
+            final = {"weights": w, "positions": np.asarray(pos),
+                     "log_like": ll.copy(), "labels": labels_pre,
+                     "summaries": summ_pre,
+                     "region_probabilities": occ_w}
+
+        # ---- resample (whole population) ----
+        rng = np.random.default_rng([int(rng_seed), t])
+        anc = _systematic_resample(rng, w)
+        n_unique = int(np.unique(anc).size)
+        anc_j = jnp.asarray(anc)
+        pos = pos[anc_j]
+        base, ll = base[anc], ll[anc]
+        founders = founders[anc]
+        if mass == "robust":
+            # resampled population: duplicates are its weights
+            med = jnp.median(pos, axis=0)
+            var = (1.4826 * jnp.median(jnp.abs(pos - med), axis=0)) ** 2
+            floor = 1e-6 * jnp.median(var)
+            inv_mass = jnp.where(var > floor, var, jnp.maximum(
+                jnp.var(pos, axis=0), floor))
+
+        # ---- HMC rejuvenation at beta_new ----
+        key_t = jax.random.fold_in(base_key, t)
+        beta_j = jnp.asarray(beta_new, dtype=dtype)
+        eps_j = jnp.asarray(eps, dtype=dtype)
+        acc = np.empty(n)
+        div = np.zeros(n, dtype=int)
+        jump = np.empty(n)
+        new_pos = []
+        for idx, safe, valid in _batches(n):
+            keys = jax.vmap(lambda i: jax.random.fold_in(key_t, i))(
+                jnp.asarray(safe))
+            x1, b1, l1, a1, d1, j1 = move_batch(keys, pos[safe], beta_j,
+                                                eps_j, inv_mass)
+            new_pos.append(x1[np.flatnonzero(valid)])
+            base[idx[valid]] = np.asarray(b1, dtype=np.float64)[valid]
+            ll[idx[valid]] = np.asarray(l1, dtype=np.float64)[valid]
+            acc[idx[valid]] = np.asarray(a1, dtype=np.float64)[valid]
+            div[idx[valid]] = np.asarray(d1)[valid]
+            jump[idx[valid]] = np.asarray(j1, dtype=np.float64)[valid]
+        pos = jnp.concatenate(new_pos, axis=0)
+        n_grad += n * (1 + num_moves * num_leapfrog)
+        beta = beta_new
+        t += 1
+
+        # ---- diagnostics and tuning ----
+        acc_mean = float(np.mean(acc))
+        eps_used = eps
+        eps = eps * float(np.exp(np.clip(2.0 * (acc_mean - target_acceptance),
+                                         np.log(0.5), np.log(2.0))))
+        finite_ll = ll[np.isfinite(ll)]
+        heat_capacity = float(beta ** 2 * np.var(finite_ll)) if finite_ll.size > 1 else np.nan
+        projected = (float(np.log(1.0 / beta) * np.sqrt(heat_capacity)
+                           / np.sqrt(-np.log(target_ess)))
+                     if 0 < beta < 1 and np.isfinite(heat_capacity) else 0.0)
+        dt = time.time() - t0
+        rec = {"t": t, "beta": beta, "dbeta": dbeta, "dlog_beta": (
+                   float(np.log(beta / (beta - dbeta))) if beta - dbeta > 0 else np.inf),
+               "log_z_inc": log_z_inc, "log_z": log_z, "ess_pre": ess,
+               "n_unique_ancestors": n_unique,
+               "n_unique_founders": int(np.unique(founders).size),
+               "acceptance_mean": acc_mean, "acceptance_min": float(np.min(acc)),
+               "divergences": int(div.sum()), "step_size": eps_used,
+               "jump_median": float(np.median(jump)),
+               "inv_mass_median": float(jnp.median(inv_mass)),
+               "heat_capacity": heat_capacity,
+               "projected_remaining": projected,
+               "occupancy_weighted": occ_w,
+               "summary_means_weighted": (None if summ_pre is None
+                                          else (w @ summ_pre)),
+               "log_like_mean": float(np.mean(finite_ll)) if finite_ll.size else np.nan,
+               "n_grad": n_grad, "seconds": dt,
+               "elapsed": elapsed_before + time.time() - t_start,
+               "peak_memory_bytes": _peak_memory_bytes()}
+        history.append(rec)
+        if lvl >= 1:
+            occ_s = ("" if occ_w is None else " occ " + ", ".join(
+                f"{k} {v:.2f}" for k, v in occ_w.items()))
+            print(f"[smc {t:4d}] beta {beta:.3e} (dlnb {rec['dlog_beta']:.3g}) "
+                  f"ESS {ess:.2f} uniq {n_unique} found {rec['n_unique_founders']} "
+                  f"acc {acc_mean:.2f} (min {rec['acceptance_min']:.2f}) "
+                  f"div {rec['divergences']} eps {eps_used:.3g} "
+                  f"jump {rec['jump_median']:.2g} C {heat_capacity:.3g} "
+                  f"proj {projected:.0f} logZ {log_z:.1f}{occ_s} "
+                  f"[{dt:.0f} s]", flush=True)
+
+        status = "complete" if beta >= 1.0 else "incomplete"
+        if checkpoint_path and (time.time() - last_ckpt >= checkpoint_every):
+            _save_pickle(checkpoint_path, _state())
+            last_ckpt = time.time()
+
+    labels_end, summ_end = _observe(pos)
+    status = "complete" if beta >= 1.0 else "incomplete"
+    result = _state()
+    result.update({
+        "labels": labels_end, "summaries": summ_end,
+        "region_occupancy": _occupancy(labels_end, np.full(n, 1.0 / n)),
+        "region_names": names,
+    })
+    if checkpoint_path:
+        _save_pickle(checkpoint_path, result)
+    if lvl >= 1:
+        if status == "complete":
+            msg = f"[smc] reached beta = 1 after {t} temperatures"
+            if final is not None and final["region_probabilities"] is not None:
+                msg += "; region probabilities " + ", ".join(
+                    f"{k} {v:.3f}" for k, v in final["region_probabilities"].items())
+        else:
+            msg = (f"[smc] stopped INCOMPLETE at beta = {beta:.4e} after {t} "
+                   "temperatures: the particles are not posterior draws")
+        print(msg + f" ({result['elapsed'] / 3600:.2f} h, {n_grad} gradients)")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Scene-model helpers
+# ---------------------------------------------------------------------------
+
+def summary_matrix(model, regions=None, params=None):
+    """Linear map from physical theta to regional summaries.
+
+    Returns ``A`` ``(ndim, n_summ)`` and the summary names: every free shared
+    parameter, and the mean of every free spatial parameter (each component)
+    over each region (default: the core / mid / outer annuli of
+    :func:`~spased.fitting.diagnostics.compare_chains`). ``theta @ A`` gives
+    the summaries.
+    """
+    from .diagnostics import _default_regions
+    layout = model.layout
+    n_y, n_x = layout.grid_shape
+    if regions is None:
+        regions = _default_regions(model)
+    cols, names = [], []
+    all_idx = np.arange(model.ndim)
+    for name in layout.shared_names:
+        if name not in model.theta_index or (params and name not in params):
+            continue
+        idx = all_idx[model.theta_index[name]].reshape(-1)
+        for c, i in enumerate(idx):
+            col = np.zeros(model.ndim)
+            col[i] = 1.0
+            cols.append(col)
+            names.append(name if idx.size == 1 else f"{name}_{c}")
+    for name in layout.spatial_names:
+        if name not in model.theta_index or (params and name not in params):
+            continue
+        shape = layout.field_shape(name)
+        n_comp = shape[2] if len(shape) == 3 else 1
+        field = all_idx[model.theta_index[name]].reshape(n_y, n_x, n_comp)
+        for rname, mask in regions.items():
+            mask = np.asarray(mask, dtype=bool).reshape(n_y, n_x)
+            if not mask.any():
+                continue
+            for c in range(n_comp):
+                col = np.zeros(model.ndim)
+                col[field[mask, c]] = 1.0 / mask.sum()
+                cols.append(col)
+                names.append(f"{name}[{rname}]" if n_comp == 1
+                             else f"{name}_{c}[{rname}]")
+    return np.stack(cols, axis=1), names
+
+
+def _physical_draws(ref):
+    if isinstance(ref, dict):
+        ref = ref["samples"] if "samples" in ref else ref["trace"]
+    return np.asarray(ref, dtype=np.float64)
+
+
+def make_region_classifier(model, region_refs, regions=None, params=None,
+                           threshold=5.0, n_last=None):
+    """Classify physical draws into posterior regions by regional summaries.
+
+    Parameters
+    ----------
+    region_refs : dict name -> draws
+        Per region: a :func:`run_jax_nuts` result (``"samples"``), a warmup
+        result (``"trace"``) or a physical array ``(n_draws, ndim)``, e.g.
+        the settled part of each region's chain.
+    regions, params :
+        Spatial regions and parameters for :func:`summary_matrix`.
+    threshold : float
+        A draw belongs to the nearest region if its largest standardized
+        summary distance to it (``max_j |S_j - mean_j| / sd_j``, using that
+        region's chain mean and sd) is below ``threshold``; otherwise it is
+        unclassified (label -1). Note that the sd of a slowly mixing chain is
+        an underestimate; check ``distances`` before trusting the labels.
+    n_last : int, optional
+        Use only the last ``n_last`` draws of each reference.
+
+    Returns
+    -------
+    clf : dict
+        ``A``, ``summary_names``, ``region_names``, ``centers``, ``scales``,
+        ``threshold`` and the callables ``distances(S) -> (n, K)`` and
+        ``classify(S) -> labels`` on summaries ``S = theta @ A``.
+    """
+    A, snames = summary_matrix(model, regions=regions, params=params)
+    rnames, centers, scales = [], [], []
+    for label, ref in region_refs.items():
+        draws = _physical_draws(ref)
+        if n_last:
+            draws = draws[-int(n_last):]
+        S = draws @ A
+        rnames.append(str(label))
+        centers.append(S.mean(axis=0))
+        scales.append(S.std(axis=0, ddof=1))
+    centers = np.stack(centers)
+    scales = np.stack(scales)
+    scales = np.maximum(scales, 1e-6 * np.maximum(np.abs(centers), 1.0))
+
+    def distances(S):
+        S = np.asarray(S, dtype=np.float64)
+        return np.max(np.abs(S[:, None, :] - centers[None]) / scales[None],
+                      axis=2)
+
+    def classify(S):
+        d = distances(S)
+        k = np.argmin(d, axis=1)
+        return np.where(d[np.arange(d.shape[0]), k] < threshold, k, -1)
+
+    return {"A": A, "summary_names": snames, "region_names": rnames,
+            "centers": centers, "scales": scales, "threshold": float(threshold),
+            "distances": distances, "classify": classify}
+
+
+def _gmrf_smoothing(spatial_priors, model):
+    out = {}
+    if spatial_priors is None:
+        return out
+    for p in spatial_priors.priors:
+        if isinstance(p, GMRFPrior):
+            for name, lam in p.smoothing.items():
+                if name in model.theta_index and name in model.layout.spatial_names:
+                    out[name] = float(lam)
+    return out
+
+
+def _dispersed_constant_starts(model, n, rng):
+    """Constant fields per parameter at random levels (zero GMRF penalty).
+
+    Bounded parameters: uniform over the central 80% of the bounds. Others:
+    the median of the current value +- 2 prior scales.
+    """
+    lo, hi = model.layout.bounds()
+    scales = model.layout.prior_scales()
+    theta = np.asarray(model.theta, dtype=np.float64)
+    starts = np.tile(theta, (n, 1))
+    for name, index in model.theta_index.items():
+        idx = np.arange(model.ndim)[index].reshape(-1)
+        shape = model.layout.field_shape(name)
+        n_comp = shape[-1] if (name in model.layout.spatial_names and len(shape) == 3) else 1
+        comp = (np.arange(idx.size) % n_comp if name in model.layout.spatial_names
+                else np.arange(idx.size))
+        for c in np.unique(comp):
+            sel = idx[comp == c]
+            l, h = lo[sel], hi[sel]
+            if np.all(np.isfinite(l) & np.isfinite(h)):
+                # same fraction of each element's (possibly varying) bounds
+                f = rng.uniform(0.1, 0.9, size=n)[:, None]
+                starts[:, sel] = l + f * (h - l)
+                continue
+            v = np.median(theta[sel]) + scales[sel[0]] * rng.uniform(-2, 2, size=n)
+            v = np.broadcast_to(v[:, None], (n, sel.size))
+            v = np.where(np.isfinite(l), np.maximum(v, l + 1e-3 * scales[sel]), v)
+            v = np.where(np.isfinite(h), np.minimum(v, h - 1e-3 * scales[sel]), v)
+            starts[:, sel] = v
+    return starts
+
+
+def sample_joint_prior(observations, model, sps, spatial_priors=None,
+                       n_draws=128, num_warmup=1000, num_steps=3000,
+                       whiten=True, max_tree_depth=10, target_acceptance=0.8,
+                       trace_every=10, regions=None, rng_seed=0, verbose=None):
+    """Independent draws of the scene model's full joint prior.
+
+    Runs ``n_draws`` prior-only NUTS chains in parallel (vmapped; the prior
+    costs nothing next to the forward model) and keeps each chain's final
+    state. The density is exactly the prior part of the sampler's posterior
+    (parameter priors x spatial priors x bijection Jacobian), so the draws
+    are the beta = 0 population for likelihood tempering.
+
+    Chains start from constant fields at dispersed levels (overdispersed in
+    the smooth modes a GMRF leaves to the bounds; a bounded parameter starts
+    at the same fraction of its bounds in every pixel). The step size and a
+    diagonal inverse mass matrix come from window adaptation on one chain.
+    Check ``rhat`` (split R-hat across chains over the second half of the
+    run, on regional-mean summaries) before using the draws; increase
+    ``num_steps`` if any is above ~1.01.
+
+    Parameters
+    ----------
+    whiten : bool
+        Sample spatial parameters with a GMRF prior in DCT-whitened
+        coordinates (``whiten_gmrf`` at the prior's own lambda). The draws
+        are returned in bare-bijection coordinates either way.
+
+    Returns
+    -------
+    prior : dict
+        ``u`` (bare-bijection unconstrained draws, ``(n_draws, ndim)``),
+        ``theta`` (physical), ``summary_trace`` ``(n_records, n_draws,
+        n_summ)``, ``summary_names``, ``rhat`` and ``ess`` (name -> value),
+        ``max_rhat``, ``step_size``, ``mean_steps``, ``divergences``,
+        ``seconds``.
+    """
+    import blackjax
+    from .diagnostics import split_rhat, _ess
+
+    lvl = verbosity(verbose, model)
+    if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
+        spatial_priors = SpatialPriorSet(spatial_priors)
+    dtype = _float_dtype()
+    t0 = time.time()
+    whiten_gmrf = _gmrf_smoothing(spatial_priors, model) if whiten else {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)   # bounded-whitening note
+        lp_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
+            observations, sps, spatial_priors=spatial_priors,
+            whiten_gmrf=whiten_gmrf or None)
+    logdensity = lp_fn.log_prior
+    to_u = getattr(constrain_fn, "z_to_u", lambda z: z)
+
+    rng = np.random.default_rng(rng_seed)
+    starts = _dispersed_constant_starts(model, n_draws, rng)
+    pos0 = jax.vmap(unconstrain_fn)(jnp.asarray(starts, dtype=dtype))
+
+    kw = dict(initial_step_size=0.1, target_acceptance_rate=target_acceptance,
+              is_mass_matrix_diagonal=True, max_num_doublings=max_tree_depth)
+    if "progress_bar" in inspect.signature(blackjax.window_adaptation).parameters:
+        kw["progress_bar"] = False
+    warmup = blackjax.window_adaptation(blackjax.nuts, logdensity, **kw)
+    key = jax.random.PRNGKey(rng_seed)
+    key, wkey = jax.random.split(key)
+    (_, params), _ = warmup.run(wkey, pos0[0], num_steps=num_warmup)
+    kernel = blackjax.nuts(logdensity, params["step_size"],
+                           params["inverse_mass_matrix"],
+                           max_num_doublings=max_tree_depth)
+    states = jax.vmap(kernel.init)(pos0)
+    step = jax.jit(jax.vmap(kernel.step))
+
+    A, snames = summary_matrix(model, regions=regions)
+    A_j = jnp.asarray(A, dtype=dtype)
+    summarize = jax.jit(lambda P: jnp.matmul(jax.vmap(constrain_fn)(P), A_j,
+                                             precision=_HIGHEST))
+    trace, n_steps, n_div = [], [], 0
+    for i in range(int(num_steps)):
+        key, sub = jax.random.split(key)
+        states, info = step(jax.random.split(sub, n_draws), states)
+        n_steps.append(float(jnp.mean(info.num_integration_steps)))
+        n_div += int(jnp.sum(info.is_divergent))
+        if trace_every and (i % int(trace_every) == 0 or i == num_steps - 1):
+            trace.append(np.asarray(summarize(states.position), dtype=np.float64))
+        if lvl >= 1 and (i + 1) % max(1, int(num_steps) // 10) == 0:
+            print(f"[prior] {i + 1}/{num_steps} steps "
+                  f"({np.mean(n_steps[-100:]):.0f} leapfrog/step, "
+                  f"{time.time() - t0:.0f} s)", flush=True)
+    trace = np.stack(trace)                       # (n_rec, n_draws, n_summ)
+    second = trace[trace.shape[0] // 2:]
+    rhat = {nm: split_rhat(second[:, :, j].T) for j, nm in enumerate(snames)}
+    ess = {nm: _ess(second[:, :, j].T) for j, nm in enumerate(snames)}
+    u = np.asarray(jax.vmap(to_u)(states.position))
+    theta = np.asarray(jax.vmap(constrain_fn)(states.position))
+    max_rhat = float(np.nanmax(list(rhat.values())))
+    out = {"u": u, "theta": theta, "summary_trace": trace,
+           "summary_names": snames, "rhat": rhat, "ess": ess,
+           "max_rhat": max_rhat, "step_size": float(params["step_size"]),
+           "mean_steps": float(np.mean(n_steps)), "divergences": n_div,
+           "whiten_gmrf": whiten_gmrf, "seconds": time.time() - t0}
+    if lvl >= 1:
+        worst = sorted(rhat.items(), key=lambda kv: -np.nan_to_num(kv[1]))[:4]
+        print(f"[prior] {n_draws} draws in {out['seconds'] / 60:.1f} min; "
+              f"max split R-hat {max_rhat:.3f} (worst: "
+              + ", ".join(f"{k} {v:.3f}" for k, v in worst)
+              + f"); min ESS {np.nanmin(list(ess.values())):.0f}; "
+              f"{n_div} divergences")
+        if max_rhat > 1.01:
+            print("[prior] WARNING: chains have not mixed; the draws are not "
+                  "independent prior draws. Increase num_steps.")
+    return out
+
+
+def _transforms(transforms):
+    t = dict(transforms or {})
+    return {"u_ref": t.get("u_ref"),
+            "whiten_gmrf": t.get("whiten_gmrf") or None,
+            "mass_chol": t.get("mass_chol"),
+            "shared_coupling": t.get("shared_coupling"),
+            "coarse_correction": t.get("coarse_correction")}
+
+
+def run_tempered_smc(observations, model, sps, spatial_priors=None,
+                     transforms=None, init="prior", prior_draws=None,
+                     n_particles=None, reference_scale=1.0,
+                     classifier=None, rng_seed=0, verbose=None, **smc_kwargs):
+    """Tempered SMC on the scene model, in the NUTS chains' coordinates.
+
+    Parameters
+    ----------
+    observations, model, sps, spatial_priors :
+        As for :func:`~spased.fitting.jax_sampling.run_jax_nuts`.
+    transforms : dict
+        Where the sampling coordinates come from: a ``run_jax_nuts`` warmup
+        result or ``continue_from`` dict (its ``u_ref``, ``mass_chol``,
+        ``coarse_correction``, ... are reused), or the ``prepare_sampling``
+        output (centred on ``model.theta``, which it leaves at the
+        reference). Linear transforms only change the coordinates, not the
+        target.
+    init : "prior" or "reference"
+        ``"prior"``: likelihood tempering ``prior x L^beta`` from
+        ``prior_draws`` (:func:`sample_joint_prior` output, or physical
+        draws ``(N, ndim)``). ``"reference"``: bridge from
+        ``q = N(0, reference_scale^2 I)`` in the sampling coordinates (the
+        local Laplace approximation at the reference), ``q^(1-beta)
+        posterior^beta``; cheap to start but q covers one region, so other
+        regions may be missed.
+    n_particles : int, optional
+        Use the first ``n_particles`` prior draws (default all), or the
+        number of q draws for ``"reference"`` (default 128).
+    classifier : dict, optional
+        :func:`make_region_classifier` output; enables region occupancy and
+        summary logs.
+    **smc_kwargs :
+        Passed to :func:`tempered_smc` (``target_ess``, ``num_moves``,
+        ``num_leapfrog``, ``step_size``, ``batch_size``, ``time_budget``,
+        ``checkpoint_path``, ``resume``, ...).
+
+    Returns
+    -------
+    result : dict
+        :func:`tempered_smc` output plus ``theta`` (physical final
+        particles), ``final_theta`` (physical particles of the final
+        reweighting, with ``result["final"]["weights"]``), ``distances``
+        (final particles to each region), ``lnp_offset`` and the
+        transforms in ``meta``.
+    """
+    from ..models.jax_scene_model import array_fingerprint
+
+    lvl = verbosity(verbose, model)
+    if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
+        spatial_priors = SpatialPriorSet(spatial_priors)
+    tr = _transforms(transforms)
+    u_ref = tr["u_ref"] if tr["u_ref"] is not None else "init"
+    lp_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
+        observations, sps, spatial_priors=spatial_priors,
+        whiten_gmrf=tr["whiten_gmrf"], mass_chol=tr["mass_chol"],
+        shared_coupling=tr["shared_coupling"],
+        coarse_correction=tr["coarse_correction"], u_ref=u_ref)
+    dtype = _float_dtype()
+    u_to_z = getattr(unconstrain_fn, "u_to_z", lambda u: u)
+    ndim = model.ndim
+
+    if init == "prior":
+        if prior_draws is None:
+            raise ValueError("run_tempered_smc(init='prior') needs prior_draws "
+                             "(from sample_joint_prior)")
+        if isinstance(prior_draws, dict):
+            u = jnp.asarray(prior_draws["u"], dtype=dtype)
+            if n_particles:
+                u = u[:int(n_particles)]
+            x0 = jax.vmap(u_to_z)(u)
+        else:
+            th = jnp.asarray(prior_draws, dtype=dtype)
+            if n_particles:
+                th = th[:int(n_particles)]
+            x0 = jax.vmap(unconstrain_fn)(th)
+        log_base_fn, log_like_fn = lp_fn.log_prior, lp_fn.log_likelihood
+    elif init == "reference":
+        n = int(n_particles or 128)
+        c = float(reference_scale)
+        x0 = c * jax.random.normal(jax.random.PRNGKey(rng_seed + 7919),
+                                   (n, ndim), dtype)
+        log_norm = -0.5 * ndim * np.log(2 * np.pi * c ** 2)
+
+        def log_base_fn(x):
+            return -0.5 * jnp.sum(x ** 2) / c ** 2 + log_norm
+
+        def log_like_fn(x):
+            return lp_fn(x) - log_base_fn(x)
+    else:
+        raise ValueError(f"run_tempered_smc: unknown init {init!r}")
+
+    observe_fn, names = None, None
+    if classifier is not None:
+        A_j = jnp.asarray(classifier["A"], dtype=dtype)
+        summarize = jax.jit(lambda P: jnp.matmul(jax.vmap(constrain_fn)(P), A_j,
+                                                 precision=_HIGHEST))
+        names = classifier["region_names"]
+
+        def observe_fn(P):
+            S = np.asarray(summarize(P), dtype=np.float64)
+            return {"summaries": S, "labels": classifier["classify"](S)}
+
+    meta = {"init": init, "reference_scale": reference_scale,
+            "u_ref": np.asarray(lp_fn.u_ref) if lp_fn.u_ref is not None else None,
+            "u_ref_fingerprint": array_fingerprint(lp_fn.u_ref),
+            "lnp_offset": float(lp_fn.lnp_offset),
+            "transforms": {k: v for k, v in tr.items() if k != "u_ref"},
+            "summary_names": None if classifier is None else classifier["summary_names"],
+            "ndim": ndim}
+    resume = smc_kwargs.get("resume")
+    if resume is not None and resume.get("meta"):
+        old = resume["meta"]
+        if (old.get("u_ref_fingerprint") != meta["u_ref_fingerprint"]
+                or old.get("init") != init):
+            raise ValueError("run_tempered_smc: resume checkpoint was made with "
+                             "a different reference/init; pass the same transforms")
+    res = tempered_smc(log_base_fn, log_like_fn, x0, observe_fn=observe_fn,
+                       region_names=names, rng_seed=rng_seed, meta=meta,
+                       verbose=lvl, **smc_kwargs)
+
+    to_theta = jax.jit(jax.vmap(constrain_fn))
+    res["theta"] = np.asarray(to_theta(jnp.asarray(res["positions"], dtype=dtype)))
+    if res.get("final") is not None:
+        res["final_theta"] = np.asarray(
+            to_theta(jnp.asarray(res["final"]["positions"], dtype=dtype)))
+    if classifier is not None and res.get("summaries") is not None:
+        res["distances"] = classifier["distances"](res["summaries"])
+    res["lnp_offset"] = float(lp_fn.lnp_offset)
+    return res

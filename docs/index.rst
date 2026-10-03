@@ -1,10 +1,13 @@
 spaSED
 ======
 
-spaSED is a framework for spatially resolved fitting of spectral energy
-distributions. It extends `Prospector <https://github.com/bd-j/prospector>`_
-(`Johnson et al. 2021 <Johnson et al. (2021)_>`_) from one spectrum per galaxy to one spectrum per pixel,
-and fits every pixel of a set of multi-wavelength images at the same time. The
+spaSED is a JAX-based framework for spatially resolved fitting of spectral
+energy distributions. It combines a modular spectral model with joint image
+fitting, spatial priors, and gradient-based inference. Originally developed
+from `Prospector <https://github.com/bd-j/prospector>`_
+(`Johnson et al. 2021 <Johnson et al. (2021)_>`_), it retains Prospector-derived
+code and conventions and supports Prospector-α model configurations.
+It fits every pixel of a set of multi-wavelength images at the same time. The
 result is a set of posterior maps of stellar mass, star formation history,
 metallicity, dust and AGN emission across the galaxy.
 

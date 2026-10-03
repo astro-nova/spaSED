@@ -2,7 +2,7 @@
 
 Spatially-resolved spectral energy distribution (SED) fitting.
 
-spaSED extends the [Prospector](https://github.com/bd-j/prospector) SED fitting framework (Johnson et al., 2021) to fit all pixels in a multi-wavelength image simultaneously, recovering spatially-resolved maps of stellar population properties (stellar mass, star formation history, dust, metallicity, AGN) across a galaxy.
+spaSED is a JAX-based framework for spatially-resolved spectral energy distribution fitting. It fits all pixels in multi-wavelength images simultaneously, recovering maps of stellar population properties (stellar mass, star formation history, dust, metallicity, AGN) across a galaxy. Originally developed from [Prospector](https://github.com/bd-j/prospector) (Johnson et al., 2021), it now combines a modular spectral model with joint image fitting, spatial priors, and gradient-based inference. It retains Prospector-derived code and conventions and supports Prospector-α model configurations.
 
 For step-by-step set-ups of common cases, see [EXAMPLES.md](EXAMPLES.md). The per-pixel spectral model (components, unit conventions, validation against FSPS) is described in [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md), and everything is covered in the Sphinx documentation under [docs/](docs/index.rst), which has three parts: a [user guide](docs/guide/index.rst) that walks through a fit, a [technical summary](docs/technical/index.rst) of how each part works, and an [API reference](docs/api/index.rst).
 
@@ -36,7 +36,7 @@ A single fit therefore handles multi-resolution data (e.g. HST at 0.1"/pix along
 
 ## Architecture
 
-spaSED is built as a layer on top of Prospector: it reuses Prospector's parameter handling, prior distributions (now in their own `spased.priors` package, next to the spatial priors) and noise model, while the forward model and log-posterior are written in JAX so that the whole posterior is differentiable. The stellar spectrum comes from precomputed FSPS tables with a star formation history of your choice (`SSPStars`, the default), or from the speculator emulator of Prospector-α (`SpeculatorContinuum`). Differentiability is what makes gradient-based optimisation and sampling of thousands of parameters practical. The 2D model is JAX-only; the old numpy scene model was removed.
+spaSED has its own scene model (`JaxSceneModel`), field-shaped parameter handling (`ParameterLayout`), image noise model (`IndependentGaussian`), and modular spectral model (`SpectralModel`). The forward model and log-posterior are written in JAX so that the whole posterior is differentiable. Prospector-derived prior distributions live in `spased.priors` alongside spaSED's spatial priors; the original 1D models, parameter handling, and noise models remain available as legacy code. Prospector itself is not an installation dependency. The stellar spectrum comes from precomputed FSPS tables with a star formation history of your choice (`SSPStars`, the default), or from the speculator emulator of Prospector-α (`SpeculatorContinuum`). Differentiability is what makes gradient-based optimisation and sampling of thousands of parameters practical. The 2D model is JAX-only; the old numpy scene model was removed.
 
 ### Main components
 

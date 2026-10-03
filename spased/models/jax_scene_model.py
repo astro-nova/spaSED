@@ -1184,7 +1184,10 @@ class JaxSceneModel:
             attribute (the dropped constant). Its ``physical`` callable
             evaluates the posterior directly at ``theta``, without a
             transform Jacobian. It carries its own ``lnp_offset`` and
-            ``bounds`` for bounded MAP optimization.
+            ``bounds`` for bounded MAP optimization. Its ``log_prior`` and
+            ``log_likelihood`` callables take the same ``u`` and sum to it:
+            the priors plus the bijection log-Jacobian, and the data term
+            (both relative to the reference when centered).
         constrain_fn : callable
             ``f(u) -> theta`` maps unconstrained to physical parameters.
         unconstrain_fn : callable
@@ -1577,12 +1580,7 @@ class JaxSceneModel:
                 a_ref_list.append(w * r)
                 chi2_ref += float(jnp.sum(w * r * r))
 
-        def physical_log_posterior(theta):
-            # Direct evaluation avoids saturated sigmoid derivatives during
-            # MAP optimization, including at an exact physical boundary.
-            lnp_parameter = (parameter_log_prior(theta)
-                             - lnp_parameter_ref)
-
+        def physical_log_likelihood(theta):
             # --- Forward model (operates on physical theta) ---
             predictions = jax_predict(theta, sps, obs_data_list, layout,
                                       combined_filter_matrix)
@@ -1616,22 +1614,48 @@ class JaxSceneModel:
                                          obs_w_list):
                     residual = pred - flux
                     lnp_data = lnp_data - 0.5 * jnp.sum(w * residual**2)
+            return lnp_data
 
+        def physical_log_prior(theta):
+            lnp = parameter_log_prior(theta) - lnp_parameter_ref
             # --- Spatial priors (operate on physical theta) ---
-            lnp_spatial = 0.0
             if spatial_priors is not None:
-                lnp_spatial = spatial_log_prior(theta) - lnp_spatial_ref
+                lnp = lnp + spatial_log_prior(theta) - lnp_spatial_ref
+            return lnp
 
-            return lnp_parameter + lnp_data + lnp_spatial
+        def physical_log_posterior(theta):
+            # Direct evaluation avoids saturated sigmoid derivatives during
+            # MAP optimization, including at an exact physical boundary.
+            return physical_log_prior(theta) + physical_log_likelihood(theta)
 
-        def log_posterior(u):
+        def _sampler_point(u):
             # Coarse correction, mass transform, whitening, reference shift.
             u_eff = apply_whitening(apply_mass_transform(apply_coarse(u)))
             if centered:
                 u_eff = u_ref_j + u_eff
             lnp_jacobian = (log_det_jacobian(u_eff) - ldj_ref
                             if include_transform_jacobian else 0.0)
-            return physical_log_posterior(constrain(u_eff)) + lnp_jacobian
+            return constrain(u_eff), lnp_jacobian
+
+        def log_posterior(u):
+            theta, lnp_jacobian = _sampler_point(u)
+            return physical_log_posterior(theta) + lnp_jacobian
+
+        def sampler_log_prior(u):
+            """Prior part of ``log_posterior(u)``: parameter + spatial
+            priors + bijection log-Jacobian, relative to the reference."""
+            theta, lnp_jacobian = _sampler_point(u)
+            return physical_log_prior(theta) + lnp_jacobian
+
+        def sampler_log_likelihood(u):
+            """Data part of ``log_posterior(u)`` (-0.5 chi2, in delta-chi2
+            form when centered). ``log_prior(u) + log_likelihood(u)`` equals
+            ``log_posterior(u)``; tempered samplers use the split."""
+            theta, _ = _sampler_point(u)
+            return physical_log_likelihood(theta)
+
+        log_posterior.log_prior = sampler_log_prior
+        log_posterior.log_likelihood = sampler_log_likelihood
 
         physical_log_posterior.lnp_offset = (
             -0.5 * chi2_ref + lnp_parameter_ref + lnp_spatial_ref

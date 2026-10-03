@@ -11,6 +11,8 @@ try:
                                estimate_gn_block_diag_imm_fast,
                                assess_inverse_mass_matrix)
     from .jax_chees import run_jax_chees
+    from .jax_smc import (run_tempered_smc, sample_joint_prior,
+                          make_region_classifier, load_smc_checkpoint)
 except ImportError:
     pass
 
@@ -26,6 +28,8 @@ __all__ = ["fit_model", "lnprobfn",
            "estimate_coarse_correction", "assess_inverse_mass_matrix",
            "make_slice_patterns", "prepare_sampling",
            "estimate_gn_block_diag_imm_fast",
+           "run_tempered_smc", "sample_joint_prior", "make_region_classifier",
+           "load_smc_checkpoint",
            "profile_forward_model", "diagnose_posterior",
            "compare_chains", "split_rhat",
            # below should all be removed/deprecated

@@ -4,11 +4,11 @@ Spatially-resolved SED fitting: fit all pixels of multi-wavelength galaxy images
 
 ## What This Project Does
 
-Extends the [Prospector](https://github.com/bd-j/prospector) framework to 2D. Instead of fitting one SED per galaxy, it fits an SED at every pixel on a model grid, then for each photometric band: projects through the filter, convolves with that filter's PSF, and resamples to the observation's pixel scale. This handles multi-resolution data natively (e.g., HST at 0.1"/pix + Spitzer at 0.6"/pix) without degrading any image.
+A JAX-based framework originally developed from [Prospector](https://github.com/bd-j/prospector), with its own scene model, modular spectral model, spatial priors, and gradient-based inference. It fits an SED at every pixel on a model grid, then for each photometric band: projects through the filter, convolves with that filter's PSF, and resamples to the observation's pixel scale. This handles multi-resolution data natively (e.g., HST at 0.1"/pix + Spitzer at 0.6"/pix) without degrading any image.
 
 ## Architecture
 
-Built as a layer on top of existing Prospector, reusing its 1D prior distributions and the 1D `SpecModel`. The scene model has its own parameter bookkeeping (`ParameterLayout`, field-shaped parameters) and image noise model (`IndependentGaussian`); `ProspectorParams` and `NoiseModel` remain only for the upstream 1D models. The 2D forward model and fitting are **JAX-only**:
+spaSED has its own scene model and modular `SpectralModel`, parameter bookkeeping (`ParameterLayout`, field-shaped parameters), and image noise model (`IndependentGaussian`). It retains Prospector-derived prior distributions and conventions; `SpecModel`, `ProspectorParams`, and `NoiseModel` remain for the legacy 1D models. The scene model does not use these legacy classes, and Prospector itself is not an installation dependency. The 2D forward model and fitting are **JAX-only**:
 
 - **JAX** (`JaxSceneModel` + `SpectralModel`): forward model is `jit`/`grad` compatible; sampling is BlackJAX NUTS via `run_jax_nuts`.
 
@@ -43,7 +43,7 @@ the parameter/quantity registry and the verified unit conventions.
 
 ### Key Modules
 
-The package is `spased/` at the repository root, imported as `spased` (a fork of Prospector, renamed from `prospect` so the two can coexist).
+The package is `spased/` at the repository root, imported as `spased` (originally forked from Prospector and renamed from `prospect` so the two can coexist).
 
 ```
 spased/
@@ -98,6 +98,8 @@ spased/
     jax_sampling.py         # MAP (run_jax_optimize, run_multistart_optimize), prepare_sampling,
                             # IMM estimators (diag/block/GN), coarse correction, assess, run_jax_nuts
     jax_chees.py            # ChEES adaptive HMC -- experimental, never worked reliably; not maintained
+    jax_smc.py              # adaptive tempered SMC (experimental benchmark): tempered_smc, sample_joint_prior,
+                            # make_region_classifier, run_tempered_smc (same coordinates as NUTS)
 ```
 
 ### Parameter System

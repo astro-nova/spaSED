@@ -36,9 +36,13 @@ It gives maps of stellar population properties with posterior uncertainties
 that account for the PSF of every band.
 
 For a single integrated SED, use `Prospector
-<https://github.com/bd-j/prospector>`_ directly. spaSED is a fork of
-Prospector: it reuses its parameter priors and conventions, and is imported
-as ``spased``, so the two can be installed side by side.
+<https://github.com/bd-j/prospector>`_ directly. spaSED was originally developed from
+Prospector and retains code for its prior distributions and legacy 1D models,
+along with parameter and physical conventions. Its current scene model,
+modular spectral model, image likelihood, and JAX inference pipeline are
+spaSED implementations. Prospector-α is one supported spectral configuration.
+spaSED is imported as ``spased`` and can be installed alongside Prospector;
+it does not require Prospector to be installed.
 
 The steps of a fit
 ------------------
