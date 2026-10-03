@@ -2664,6 +2664,33 @@ def estimate_coarse_correction(observations, model, sps,
     }
 
 
+def radial_pattern_fields(model, n_rings=3, include_constant=True, center=None):
+    """Smooth spatial fields for collective moves: ``[(tag, (n_y, n_x)), ...]``.
+
+    A constant field (``include_constant``) and ``n_rings + 1`` radial hat
+    functions (a piecewise-linear partition of unity in radius, nodes at
+    radius quantiles around the logmass-weighted centre, so equal pixel
+    counts between nodes; grid centre without logmass).
+    """
+    layout = model.layout
+    n_y, n_x = layout.grid_shape
+    yy, xx = np.mgrid[0:n_y, 0:n_x]
+    if center is None:
+        if "logmass" in layout.spatial_names:
+            lm = np.asarray(model.get_pixel_map("logmass"), dtype=float).reshape(n_y, n_x)
+            wgt = np.exp((lm - lm.max()) * np.log(10.0))
+            center = ((wgt * yy).sum() / wgt.sum(), (wgt * xx).sum() / wgt.sum())
+        else:
+            center = ((n_y - 1) / 2, (n_x - 1) / 2)
+    r = np.hypot(yy - center[0], xx - center[1])
+    nodes = np.quantile(r, np.linspace(0.0, 1.0, int(n_rings) + 1))
+    nodes = np.maximum.accumulate(nodes + 1e-9 * np.arange(len(nodes)))
+    fields = [("const", np.ones((n_y, n_x)))] if include_constant else []
+    for k in range(len(nodes)):
+        fields.append((f"ring{k}", np.interp(r, nodes, np.eye(len(nodes))[k])))
+    return fields
+
+
 def make_slice_patterns(model, params=None, n_rings=3, include_constant=True,
                         center=None):
     """Smooth collective directions for the slice moves of :func:`run_jax_nuts`.
@@ -2696,20 +2723,9 @@ def make_slice_patterns(model, params=None, n_rings=3, include_constant=True,
     """
     layout = model.layout
     n_y, n_x = layout.grid_shape
-    yy, xx = np.mgrid[0:n_y, 0:n_x]
-    if center is None:
-        if "logmass" in layout.spatial_names:
-            lm = np.asarray(model.get_pixel_map("logmass"), dtype=float).reshape(n_y, n_x)
-            wgt = np.exp((lm - lm.max()) * np.log(10.0))
-            center = ((wgt * yy).sum() / wgt.sum(), (wgt * xx).sum() / wgt.sum())
-        else:
-            center = ((n_y - 1) / 2, (n_x - 1) / 2)
-    r = np.hypot(yy - center[0], xx - center[1])
-    nodes = np.quantile(r, np.linspace(0.0, 1.0, int(n_rings) + 1))
-    nodes = np.maximum.accumulate(nodes + 1e-9 * np.arange(len(nodes)))
-    fields = [("const", np.ones((n_y, n_x)))] if include_constant else []
-    for k in range(len(nodes)):
-        fields.append((f"ring{k}", np.interp(r, nodes, np.eye(len(nodes))[k])))
+    fields = radial_pattern_fields(model, n_rings=n_rings,
+                                   include_constant=include_constant,
+                                   center=center)
     scales = layout.prior_scales()
     names = params if params is not None else [
         n for n in layout.spatial_names if n in model.theta_index]
@@ -2731,6 +2747,46 @@ def make_slice_patterns(model, params=None, n_rings=3, include_constant=True,
                 labels.append(f"{name}{'' if n_comp == 1 else f'_{c}'}:{tag}")
     return {"labels": labels,
             "patterns": np.asarray(patterns, dtype=np.float32).reshape(-1, model.ndim)}
+
+
+def _physical_move_box(bounds):
+    """Box for moves in physical coordinates: a hair inside the prior bounds
+    (endpoints have no finite bijection coordinate); restricting every move
+    to this box keeps it exact."""
+    dtype = _float_dtype()
+    lo_b, hi_b = bounds
+    fin_lo, fin_hi = np.isfinite(lo_b), np.isfinite(hi_b)
+    width = np.where(fin_lo & fin_hi, np.where(fin_lo & fin_hi, hi_b - lo_b, 0.0),
+                     np.where(fin_lo, np.maximum(np.abs(np.where(fin_lo, lo_b, 0.0)), 1.0),
+                              np.where(fin_hi, np.maximum(np.abs(np.where(fin_hi, hi_b, 0.0)), 1.0),
+                                       0.0)))
+    lo_m = jnp.asarray(np.where(fin_lo, lo_b + 1e-6 * width, -np.inf), dtype=dtype)
+    hi_m = jnp.asarray(np.where(fin_hi, hi_b - 1e-6 * width, np.inf), dtype=dtype)
+    return lo_m, hi_m
+
+
+def _tempered_log_posterior(log_posterior_fn, beta):
+    """``log_prior + beta * log_likelihood`` in sampling and physical
+    coordinates, keeping the attributes ``run_jax_nuts`` reads."""
+    base = log_posterior_fn
+    phys = base.physical
+
+    def tempered(u):
+        return base.log_prior(u) + beta * base.log_likelihood(u)
+
+    def tempered_physical(theta):
+        return phys.log_prior(theta) + beta * phys.log_likelihood(theta)
+
+    for name in ("bounds", "log_prior", "log_likelihood", "lnp_offset"):
+        if hasattr(phys, name):
+            setattr(tempered_physical, name, getattr(phys, name))
+    for name in ("log_prior", "log_likelihood", "lnp_offset", "chi2_ref",
+                 "u_ref", "coarse_blocks"):
+        if hasattr(base, name):
+            setattr(tempered, name, getattr(base, name))
+    tempered.physical = tempered_physical
+    tempered.beta = beta
+    return tempered
 
 
 def _slice_line_update(key, theta, b, log_density, lo, hi, w, m, max_shrink=60):
@@ -3109,6 +3165,13 @@ def run_jax_nuts(observations, model, sps,
                  slice_patterns_per_sweep=5,
                  slice_width=0.1,
                  slice_max_steps=8,
+                 transport_moves=None,
+                 transport_every=1,
+                 transport_per_sweep=2,
+                 transport_lattice=8,
+                 transport_step_range=(0.02, 0.5),
+                 beta=None,
+                 record_log_likelihood=False,
                  rng_seed=0,
                  verbose=None,
                  warmup_only=False,
@@ -3265,6 +3328,30 @@ def run_jax_nuts(observations, model, sps,
         Slice-move settings, see ``slice_moves``. Defaults 1, 5, 0.1 (in the
         pattern's units; prior scales for the default patterns) and 8.
 
+    transport_moves : dict, optional
+        Experimental. Ridge-transport moves from
+        :func:`~spased.fitting.jax_transport.make_transport_moves`: after every
+        ``transport_every``-th iteration, ``transport_per_sweep`` moves drawn
+        at random each make one Gibbs step on a random lattice along their
+        orbit (``transport_lattice`` points on each side, spacing log-uniform
+        in ``transport_step_range``, drive units = prior scales), in physical
+        coordinates on the physical (tempered) density restricted to the
+        prior box. Exact (each step leaves the target invariant); can jump
+        across barriers along a ridge. Cost per move: ``2 *
+        transport_lattice + 1`` forward evaluations. Applied where slice
+        moves are (step-size-only warmup and production).
+
+    beta : float, optional
+        Experimental. Sample the tempered target ``prior * likelihood**beta``
+        (same coordinates, transforms and moves). Default: 1, or the value
+        stored in ``warmup_result``. ``result["log_posterior"]`` is then the
+        tempered density.
+
+    record_log_likelihood : bool, optional
+        Also store ``result["log_likelihood"]`` per draw (relative to the
+        reference; one extra forward evaluation per iteration), e.g. for
+        ``jax_transport.heat_capacity``. Default False.
+
     rng_seed : int, optional
         Random seed. Default: 0.
 
@@ -3361,6 +3448,19 @@ def run_jax_nuts(observations, model, sps,
         whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
         shared_coupling=shared_coupling, coarse_correction=coarse_correction,
         u_ref=u_ref)
+    if beta is None:
+        beta = (float(warmup_result.get("beta", 1.0))
+                if warmup_result is not None else 1.0)
+    elif (warmup_result is not None and "beta" in warmup_result
+          and not np.isclose(float(beta), float(warmup_result["beta"]))
+          and lvl >= 1):
+        print(f"  Note: resuming a beta = {float(warmup_result['beta']):g} state "
+              f"at beta = {float(beta):g}")
+    beta = float(beta)
+    if beta != 1.0:
+        log_posterior_fn = _tempered_log_posterior(log_posterior_fn, beta)
+        if lvl >= 1:
+            print(f"Tempered target: prior x likelihood^{beta:g}")
     u_ref = getattr(log_posterior_fn, "u_ref", None)
     lnp_offset = float(getattr(log_posterior_fn, "lnp_offset", 0.0))
     has_reparam = (bool(whiten_gmrf) or (mass_chol is not None)
@@ -3414,6 +3514,57 @@ def run_jax_nuts(observations, model, sps,
     if init_theta is not None and lvl >= 2 and warmup_result is None:
         print("  Starting from init_theta (reference and transforms unchanged)")
 
+    # Physical-coordinate moves (slice, transport) share the box and density.
+    physical_fn = log_posterior_fn.physical
+    lo_m, hi_m = _physical_move_box(physical_fn.bounds)
+
+    def _match(tree, ref):
+        return jax.tree_util.tree_map(
+            lambda x, r: jax.lax.convert_element_type(x, r.dtype), tree, ref)
+
+    # ---- Ridge-transport moves (experimental) ----
+    transport_update = None
+    transport_labels = []
+    n_tr_sweep = 0
+    if transport_moves is not None:
+        from .jax_transport import TRANSPORT_ARRAYS, transport_lattice_update
+        T_j = {k: jnp.asarray(transport_moves[k]) for k in TRANSPORT_ARRAYS}
+        T_j["scale"] = T_j["scale"].astype(_float_dtype())
+        n_moves = int(np.asarray(transport_moves["ridge_of_move"]).size)
+        if np.asarray(transport_moves["z"]).shape[2:] != np.asarray(
+                transport_moves["index"]).shape:
+            raise ValueError("transport_moves: ridge tables do not match the index table")
+        if int(np.max(transport_moves["index"])) >= ndim:
+            raise ValueError("transport_moves were built for a different model")
+        transport_labels = list(transport_moves.get("labels", []))
+        n_tr_sweep = int(max(1, transport_per_sweep))
+        tr_lattice = int(transport_lattice)
+        tr_range = (float(transport_step_range[0]), float(transport_step_range[1]))
+
+        def _transport_state(key, state):
+            theta = constrain_fn(state.position)
+            k_sel, k_moves = jax.random.split(key)
+            js = jax.random.randint(k_sel, (n_tr_sweep,), 0, n_moves)
+
+            def body(th, xs):
+                j, k = xs
+                return transport_lattice_update(k, th, T_j, j, physical_fn,
+                                                lo_m, hi_m, tr_lattice, tr_range)
+
+            theta_new, disp = jax.lax.scan(
+                body, theta, (js, jax.random.split(k_moves, n_tr_sweep)))
+            position = state.position + (unconstrain_fn(theta_new)
+                                         - unconstrain_fn(theta))
+            new_state = blackjax.mcmc.nuts.init(position, log_posterior_fn)
+            return _match(new_state, state), disp, js.astype(jnp.int32)
+
+        transport_update = jax.jit(_transport_state)
+        if lvl >= 1:
+            print(f"  Transport moves: {n_moves} (ridges x patterns), "
+                  f"{n_tr_sweep} per sweep every {int(transport_every)} "
+                  f"iteration(s), lattice +-{tr_lattice} x [{tr_range[0]:g}, "
+                  f"{tr_range[1]:g}]")
+
     # ---- Collective slice moves (experimental) ----
     slice_update = None
     slice_labels = []
@@ -3437,23 +3588,8 @@ def run_jax_nuts(observations, model, sps,
             slice_labels = [f"pattern {k}" for k in range(slice_P.shape[0])]
         n_per_sweep = int(max(1, min(slice_patterns_per_sweep, slice_P.shape[0])))
         dtype = _float_dtype()
-        lo_b, hi_b = log_posterior_fn.physical.bounds
-        fin_lo, fin_hi = np.isfinite(lo_b), np.isfinite(hi_b)
-        width = np.where(fin_lo & fin_hi, np.where(fin_lo & fin_hi, hi_b - lo_b, 0.0),
-                         np.where(fin_lo, np.maximum(np.abs(np.where(fin_lo, lo_b, 0.0)), 1.0),
-                                  np.where(fin_hi, np.maximum(np.abs(np.where(fin_hi, hi_b, 0.0)), 1.0),
-                                           0.0)))
-        # Stay a hair inside the bounds: endpoints have no finite bijection
-        # coordinate. Restricting every move to this box keeps it exact.
-        lo_m = jnp.asarray(np.where(fin_lo, lo_b + 1e-6 * width, -np.inf), dtype=dtype)
-        hi_m = jnp.asarray(np.where(fin_hi, hi_b - 1e-6 * width, np.inf), dtype=dtype)
         slice_P_j = jnp.asarray(slice_P, dtype=dtype)
         slice_w = jnp.asarray(slice_width, dtype=dtype)
-        physical_fn = log_posterior_fn.physical
-
-        def _match(tree, ref):
-            return jax.tree_util.tree_map(
-                lambda x, r: jax.lax.convert_element_type(x, r.dtype), tree, ref)
 
         def _slice_state(key, state):
             theta = constrain_fn(state.position)
@@ -3552,6 +3688,7 @@ def run_jax_nuts(observations, model, sps,
         da_state = da_init(initial_step_size)
 
         accept_hist, div_hist, nstep_hist = [], [], []
+        tr_hist = []
         trace_pos, trace_lnp, trace_it = [], [], []
         trace_every = int(warmup_trace_every or 0) if warmup_only else 0
 
@@ -3570,6 +3707,10 @@ def run_jax_nuts(observations, model, sps,
             if slice_update is not None and i % int(slice_every) == 0:
                 state, _, _ = slice_update(
                     jax.random.fold_in(warmup_keys[i], 1), state)
+            if transport_update is not None and i % int(transport_every) == 0:
+                state, tr_disp, _ = transport_update(
+                    jax.random.fold_in(warmup_keys[i], 2), state)
+                tr_hist.append(float(np.mean(np.asarray(tr_disp) != 0)))
             accept = float(info.acceptance_rate)
             n_leap = int(info.num_integration_steps)
             is_div = int(info.is_divergent)
@@ -3585,9 +3726,12 @@ def run_jax_nuts(observations, model, sps,
 
             if bar is not None:
                 bar.update(1)
-                bar.set_postfix(step=f"{float(step_size_j):.3g}", n_leap=n_leap,
-                                accept=f"{np.mean(accept_hist[-50:]):.2f}",
-                                div=int(np.sum(div_hist)), refresh=False)
+                post = dict(step=f"{float(step_size_j):.3g}", n_leap=n_leap,
+                            accept=f"{np.mean(accept_hist[-50:]):.2f}",
+                            div=int(np.sum(div_hist)))
+                if tr_hist:
+                    post["transport"] = f"{np.mean(tr_hist[-50:]):.2f}"
+                bar.set_postfix(refresh=False, **post)
             elif lvl >= 2 and (i + 1) % report_every == 0:
                 print(f"    warmup {i+1:4d}/{num_warmup}: "
                       f"accept={accept:.3f}, step={float(step_size_j):.3e}, "
@@ -3700,6 +3844,7 @@ def run_jax_nuts(observations, model, sps,
                           else np.asarray(mass_chol)),
             "shared_coupling": _to_numpy_tree(shared_coupling),
             "coarse_correction": _to_numpy_tree(coarse_correction),
+            "beta": beta,
         }
         if warmup_trace is not None:
             pos, lnp, its = warmup_trace
@@ -3747,19 +3892,45 @@ def run_jax_nuts(observations, model, sps,
 
             state, slice_a, slice_idx = jax.lax.cond(
                 i % int(slice_every) == 0, do_slice, no_slice, state)
+        if transport_update is None:
+            tr_disp = jnp.zeros((0,), dtype=_float_dtype())
+            tr_idx = jnp.zeros((0,), dtype=jnp.int32)
+        else:
+            k_tr = jax.random.fold_in(key, 7)
+
+            def do_tr(st):
+                return transport_update(k_tr, st)
+
+            def no_tr(st):
+                st = jax.tree_util.tree_map(
+                    lambda x: jax.lax.convert_element_type(x, x.dtype), st)
+                return (st, jnp.zeros((n_tr_sweep,), dtype=_float_dtype()),
+                        jnp.full((n_tr_sweep,), -1, dtype=jnp.int32))
+
+            state, tr_disp, tr_idx = jax.lax.cond(
+                i % int(transport_every) == 0, do_tr, no_tr, state)
+        if record_log_likelihood:
+            loglike = log_posterior_fn.log_likelihood(state.position)
+        else:
+            loglike = jnp.zeros((), dtype=_float_dtype())
         return state, (state.position, state.logdensity, info.num_integration_steps,
-                       info.is_divergent, info.acceptance_rate, slice_a, slice_idx)
+                       info.is_divergent, info.acceptance_rate, slice_a, slice_idx,
+                       tr_disp, tr_idx, loglike)
 
     sample_xs = (jnp.arange(num_samples), keys)
     if lvl >= 1 and HAS_TQDM:
         wrapped_scan_fn = _tqdm_progress_bar_scan(num_samples)(scan_fn)
         final_state, (positions, log_densities, num_steps,
-                      divergences, acceptance_rates, slice_a, slice_idx) = jax.lax.scan(
+                      divergences, acceptance_rates, slice_a, slice_idx,
+                      tr_disp, tr_idx, loglike) = jax.lax.scan(
             wrapped_scan_fn, last_state, sample_xs)
     else:
         final_state, (positions, log_densities, num_steps,
-                      divergences, acceptance_rates, slice_a, slice_idx) = jax.lax.scan(
+                      divergences, acceptance_rates, slice_a, slice_idx,
+                      tr_disp, tr_idx, loglike) = jax.lax.scan(
             scan_fn, last_state, sample_xs)
+    tr_disp = np.asarray(tr_disp)
+    tr_idx = np.asarray(tr_idx)
 
     t_end = time.time()
     duration = t_end - t_start
@@ -3872,5 +4043,22 @@ def run_jax_nuts(observations, model, sps,
         result["slice_moves"] = slice_a
         result["slice_pattern_index"] = slice_idx
         result["slice_pattern_labels"] = slice_labels
+    if transport_update is not None:
+        # Per iteration: the displacement (drive units, 0 = stayed) and move
+        # index of each transport update (index -1: no sweep that iteration).
+        result["transport_displacement"] = tr_disp
+        result["transport_move_index"] = tr_idx
+        result["transport_labels"] = transport_labels
+        if lvl >= 1:
+            applied = tr_idx >= 0
+            moved = applied & (tr_disp != 0)
+            print(f"  Transport moves: {int(applied.sum())} updates, "
+                  f"{100 * moved.sum() / max(applied.sum(), 1):.0f}% moved, "
+                  f"median |displacement| when moved "
+                  f"{float(np.median(np.abs(tr_disp[moved]))) if moved.any() else 0:.3g}")
+    if record_log_likelihood:
+        result["log_likelihood"] = np.asarray(loglike)
+    result["beta"] = beta
+    result["continue_from"]["beta"] = beta
 
     return result, duration

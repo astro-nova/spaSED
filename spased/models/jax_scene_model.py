@@ -1705,6 +1705,9 @@ class JaxSceneModel:
             -0.5 * chi2_ref + lnp_parameter_ref + lnp_spatial_ref
             if centered else 0.0)
         physical_log_posterior.bounds = (all_lo.copy(), all_hi.copy())
+        # The same split in physical coordinates (tempered moves in theta).
+        physical_log_posterior.log_prior = physical_log_prior
+        physical_log_posterior.log_likelihood = physical_log_likelihood
         log_posterior.physical = physical_log_posterior
 
         # Constant dropped by the centering: raw lnp = returned lnp + offset.
