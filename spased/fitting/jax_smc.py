@@ -714,7 +714,9 @@ def sample_joint_prior(observations, model, sps, spatial_priors=None,
     kw = dict(initial_step_size=0.1, target_acceptance_rate=target_acceptance,
               is_mass_matrix_diagonal=True, max_num_doublings=max_tree_depth)
     if "progress_bar" in inspect.signature(blackjax.window_adaptation).parameters:
-        kw["progress_bar"] = False
+        kw["progress_bar"] = lvl >= 1
+    if lvl >= 1:
+        print(f"[prior] window adaptation on one chain ({num_warmup} steps)", flush=True)
     warmup = blackjax.window_adaptation(blackjax.nuts, logdensity, **kw)
     key = jax.random.PRNGKey(rng_seed)
     key, wkey = jax.random.split(key)
@@ -730,6 +732,13 @@ def sample_joint_prior(observations, model, sps, spatial_priors=None,
     summarize = jax.jit(lambda P: jnp.matmul(jax.vmap(constrain_fn)(P), A_j,
                                              precision=_HIGHEST))
     trace, n_steps, n_div = [], [], 0
+    bar = None
+    if lvl >= 1:
+        try:
+            from tqdm.auto import tqdm
+            bar = tqdm(total=int(num_steps), desc=f"[prior] {n_draws} chains")
+        except ImportError:
+            pass
     for i in range(int(num_steps)):
         key, sub = jax.random.split(key)
         states, info = step(jax.random.split(sub, n_draws), states)
@@ -737,10 +746,17 @@ def sample_joint_prior(observations, model, sps, spatial_priors=None,
         n_div += int(jnp.sum(info.is_divergent))
         if trace_every and (i % int(trace_every) == 0 or i == num_steps - 1):
             trace.append(np.asarray(summarize(states.position), dtype=np.float64))
-        if lvl >= 1 and (i + 1) % max(1, int(num_steps) // 10) == 0:
+        if bar is not None:
+            bar.update(1)
+            if i % 20 == 0 or i == num_steps - 1:
+                bar.set_postfix(leapfrog=f"{np.mean(n_steps[-100:]):.0f}",
+                                div=n_div)
+        elif lvl >= 1 and (i + 1) % max(1, int(num_steps) // 10) == 0:
             print(f"[prior] {i + 1}/{num_steps} steps "
                   f"({np.mean(n_steps[-100:]):.0f} leapfrog/step, "
                   f"{time.time() - t0:.0f} s)", flush=True)
+    if bar is not None:
+        bar.close()
     trace = np.stack(trace)                       # (n_rec, n_draws, n_summ)
     second = trace[trace.shape[0] // 2:]
     rhat = {nm: split_rhat(second[:, :, j].T) for j, nm in enumerate(snames)}
