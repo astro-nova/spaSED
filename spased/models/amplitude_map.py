@@ -20,9 +20,14 @@ the likelihood is quadratic with unit curvature at temperature ``beta``.
 ``I_ln(x) = 10^(2 (x - x_d)) S(phi) / ln(10)^2`` is computed from the
 photometry derivative at a fixed amplitude ``x_d`` with the pixel's other
 parameters ``phi`` at their current values (triangular: the Jacobian
-determinant is the product of the ``dx/dy`` of the amplitude entries) and the
-galaxy-wide parameters frozen at a reference (so ``S`` depends on one pixel's
-own parameters only). The map is an exact change of variables for any ``S``;
+determinant is the product of the ``dx/dy`` of the amplitude entries). The
+galaxy-wide parameters enter ``S`` either frozen at a reference
+(``shared="reference"``: ``S`` depends on one pixel's own parameters; with an
+emulator, conditional tables are evaluated once) or at their current values
+(``shared="current"``: also triangular, since no galaxy-wide parameter is
+mapped; follows e.g. dust4 or a line ratio, at the cost of evaluating the
+emulator's conditional tables once more per density evaluation). The map is
+an exact change of variables for any ``S``;
 ``S`` only decides how well it preconditions. Samples, priors and the model
 stay in the physical parameters.
 """
@@ -76,7 +81,7 @@ def spatial_response(observations, model, sps, w_chunk=512, dtype=None):
 
 
 def build_amplitude_map(observations, model, sps, beta=1.0, params="auto",
-                        reference=None, w_chunk=512, verbose=None):
+                        reference=None, shared="reference", w_chunk=512, verbose=None):
     """Build the flux-level coordinate for the model's amplitude parameters.
 
     Pass the result as ``model.build_log_posterior_fn(...,
@@ -99,6 +104,11 @@ def build_amplitude_map(observations, model, sps, beta=1.0, params="auto",
     reference : array, optional
         Physical ``theta`` whose galaxy-wide values are frozen in the
         coordinate (default ``model.theta``).
+    shared : "reference" or "current"
+        Galaxy-wide parameters in the flux scale: frozen at ``reference``
+        (cheaper: emulator conditional tables once) or at their current
+        values (the scale follows galaxy-wide attenuation, line ratios,
+        SFH; one more conditional-table evaluation per density evaluation).
 
     Returns
     -------
@@ -114,6 +124,8 @@ def build_amplitude_map(observations, model, sps, beta=1.0, params="auto",
     beta = float(beta)
     if not np.isfinite(beta) or beta <= 0:
         raise ValueError("beta must be positive")
+    if shared not in ("reference", "current"):
+        raise ValueError("shared must be 'reference' or 'current'")
     layout = model.layout
     theta_index = layout.theta_index
     declared = sps.amplitude_parameters()
@@ -152,10 +164,12 @@ def build_amplitude_map(observations, model, sps, beta=1.0, params="auto",
     w = spatial_response(observations, model, sps, w_chunk=w_chunk)
     amap = {"format": AMPLITUDE_MAP_FORMAT, "names": names, "beta": beta, "x_d": x_d,
             "sqrt_w": np.sqrt(np.maximum(w, 0.0)).astype(np.float32),
-            "shared_values": shared_values, "grid_shape": tuple(layout.grid_shape),
+            "shared_values": shared_values, "shared": shared,
+            "grid_shape": tuple(layout.grid_shape),
             "n_filters": len(observations)}
     if verbose:
-        print(f"Amplitude map (beta = {beta:g}): {', '.join(names) or 'none'}"
+        print(f"Amplitude map (beta = {beta:g}, galaxy-wide parameters: {shared}): "
+              f"{', '.join(names) or 'none'}"
               + (f"; not mapped (galaxy-wide, linear or multi-component): "
                  f"{', '.join(skipped)}" if skipped else ""))
     return amap
@@ -226,12 +240,16 @@ def make_amplitude_transform(amap, layout, ttype, lo, hi, width, unpack, photome
     sqrt_w = jnp.asarray(amap["sqrt_w"], dtype=dtype)
     ln_beta = float(np.log(amap["beta"]))
 
-    # galaxy-wide parameters frozen at the reference (concrete values)
-    shared = {n: jnp.asarray(v, dtype=dtype) for n, v in amap["shared_values"].items()}
-    ref_params = dict(unpack(jnp.asarray(layout.initial_theta(), dtype=dtype)))
-    ref_params.update(shared)
-    ref_params.update(xd_fields)
-    proj_c = _freeze_emulator(projection, sps, ref_params, n_pix)
+    if amap.get("shared", "reference") == "current":
+        # galaxy-wide parameters at their current values (none of them is mapped)
+        shared, proj_c = {}, projection
+    else:
+        # galaxy-wide parameters frozen at the reference (concrete values)
+        shared = {n: jnp.asarray(v, dtype=dtype) for n, v in amap["shared_values"].items()}
+        ref_params = dict(unpack(jnp.asarray(layout.initial_theta(), dtype=dtype)))
+        ref_params.update(shared)
+        ref_params.update(xd_fields)
+        proj_c = _freeze_emulator(projection, sps, ref_params, n_pix)
 
     def ln_scale(theta):
         """``C`` per amplitude entry: ``ln a = ln10 (x - x_d) + C``."""

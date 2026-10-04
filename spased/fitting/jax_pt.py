@@ -633,8 +633,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
 
 def build_tempered_preconditioners(observations, model, sps, spatial_priors=None,
                                    betas=(1.0, 0.1, 0.01, 0.001), patch=5,
-                                   shared_block="auto", amplitude="auto", gn_kwargs=None,
-                                   verbose=None):
+                                   shared_block="auto", amplitude="auto", amplitude_kwargs=None,
+                                   gn_kwargs=None, verbose=None):
     """Per-temperature preconditioners for :func:`run_replica_exchange`.
 
     At every ``beta``, for the target ``prior x likelihood**beta`` at
@@ -659,6 +659,8 @@ def build_tempered_preconditioners(observations, model, sps, spatial_priors=None
         Flux-level coordinates for the free spatial parameters the spectral
         model declares as amplitudes. ``"auto"``: whenever there are any;
         ``True`` raises if there are none.
+    amplitude_kwargs : dict, optional
+        Passed to ``build_amplitude_map`` (e.g. ``shared="current"``).
 
     Returns
     -------
@@ -673,7 +675,8 @@ def build_tempered_preconditioners(observations, model, sps, spatial_priors=None
         shared_block = any(n in model.theta_index for n in model.layout.shared_names)
     amap = None
     if amplitude:
-        amap = build_amplitude_map(observations, model, sps, beta=1.0, verbose=lvl >= 1)
+        amap = build_amplitude_map(observations, model, sps, beta=1.0, verbose=lvl >= 1,
+                                   **(amplitude_kwargs or {}))
         if not amap["names"]:
             if amplitude is True:
                 raise ValueError("amplitude=True: the model has no free spatial "

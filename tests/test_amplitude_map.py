@@ -67,9 +67,9 @@ def scene(tmp_path, monkeypatch):
     return _scene_from(sm, shared, spatial)
 
 
-def _mapped(model, obs, sm, beta=1.0):
+def _mapped(model, obs, sm, beta=1.0, shared="reference"):
     from spased.models.amplitude_map import build_amplitude_map
-    amap = build_amplitude_map(obs, model, sm, beta=beta, verbose=False)
+    amap = build_amplitude_map(obs, model, sm, beta=beta, shared=shared, verbose=False)
     return amap, model.build_log_posterior_fn(obs, sm, amplitude_map=amap)
 
 
@@ -83,11 +83,12 @@ def test_declared_amplitudes(scene):
     assert dict(sm_agn.amplitude_parameters()) == {"log_lagn_5500": "log10"}
 
 
-def test_amplitude_map_is_an_exact_change_of_variables(scene):
+@pytest.mark.parametrize("shared", ["reference", "current"])
+def test_amplitude_map_is_an_exact_change_of_variables(scene, shared):
     """Round trips both ways, the log-Jacobian equals log|det d theta/d u| of
     the whole (triangular) map, gradients stay finite at extreme coordinates."""
     model, obs, sm = scene
-    amap, (lp, con, unc) = _mapped(model, obs, sm)
+    amap, (lp, con, unc) = _mapped(model, obs, sm, shared=shared)
     assert amap["names"] == ["logmass"]
     lo, hi = model.layout.bounds()
     idx = np.arange(model.ndim)[model.layout.theta_index["logmass"]]
@@ -103,15 +104,26 @@ def test_amplitude_map_is_an_exact_change_of_variables(scene):
         assert sign > 0
         assert abs(logdet - float(lp.log_det_jacobian_u(u))) < 1e-2 * max(1.0, abs(logdet))
         assert np.all(np.isfinite(np.asarray(jax.grad(lp)(u))))
+        # the implicit (custom_jvp) derivative of the inverse vs finite differences
+        d = jnp.asarray(rng.normal(size=model.ndim), dtype=jnp.float32)
+        _, jv = jax.jvp(con, (u,), (d,))
+        h = 1e-2
+        fd = (np.asarray(con(u + h * d), dtype=float)
+              - np.asarray(con(u - h * d), dtype=float)) / (2 * h)
+        jv = np.asarray(jv, dtype=float)
+        assert np.all(np.abs(fd - jv) <= 2e-2 * np.abs(jv).max() + 1e-3), np.abs(fd - jv).max()
     # sampler coordinates far out on either side map inside the box and back
+    # (round trip only where float32 resolves theta from the bound: the bare
+    # sigmoid saturates at |v| ~ 16 too)
     u = jnp.asarray(rng.normal(scale=2.0, size=model.ndim), dtype=jnp.float32)
-    for y in (-40.0, 0.0, 5.0, 300.0, 3e4):
+    for y in (-40.0, -5.0, 0.0, 5.0, 300.0, 3e4):
         uy = u.at[jnp.asarray(idx)].set(y)
         th = np.asarray(con(uy), dtype=float)
         assert np.all((th >= lo) & (th <= hi))
         assert np.all(np.isfinite(np.asarray(jax.grad(lp)(uy))))
-        back = np.asarray(unc(jnp.asarray(th, dtype=jnp.float32)))[idx]
-        np.testing.assert_allclose(back, y, rtol=1e-4, atol=1e-3)
+        if y > -10:
+            back = np.asarray(unc(jnp.asarray(th, dtype=jnp.float32)))[idx]
+            np.testing.assert_allclose(back, y, rtol=1e-4, atol=1e-3)
 
 
 @pytest.mark.parametrize("beta", [1.0, 0.01])
@@ -168,16 +180,18 @@ def test_tempered_preconditioners_with_conditional_emulator(tmp_path, monkeypatc
     assert any(t.get("conditional") for t in emu.terms)
 
     from spased.models.amplitude_map import build_amplitude_map
-    amap = build_amplitude_map(obs, model, sm, verbose=False)
-    assert amap["names"] == ["logmass", "log_lagn_5500"]
     th = jnp.asarray(model.theta, dtype=jnp.float32)
-    _, _, unc_exact = model.build_log_posterior_fn(obs, sm, amplitude_map=amap)
-    model.emulator = emu
-    _, _, unc_emu = model.build_log_posterior_fn(obs, sm, amplitude_map=amap)
     _, _, unc_bare = model.build_log_posterior_fn(obs, sm)
-    a_exact = np.asarray(unc_exact(th) - unc_bare(th))
-    a_emu = np.asarray(unc_emu(th) - unc_bare(th))
-    np.testing.assert_allclose(a_emu, a_exact, rtol=2e-2, atol=1e-3)
+    for shared in ("reference", "current"):
+        amap = build_amplitude_map(obs, model, sm, shared=shared, verbose=False)
+        assert amap["names"] == ["logmass", "log_lagn_5500"]
+        model.emulator = None
+        _, _, unc_exact = model.build_log_posterior_fn(obs, sm, amplitude_map=amap)
+        model.emulator = emu
+        _, _, unc_emu = model.build_log_posterior_fn(obs, sm, amplitude_map=amap)
+        a_exact = np.asarray(unc_exact(th) - unc_bare(th))
+        a_emu = np.asarray(unc_emu(th) - unc_bare(th))
+        np.testing.assert_allclose(a_emu, a_exact, rtol=2e-2, atol=1e-3)
 
     pcs = build_tempered_preconditioners(obs, model, sm, betas=(1.0, 0.01), patch=2,
                                          verbose=0)
