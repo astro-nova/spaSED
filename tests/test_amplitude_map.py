@@ -181,7 +181,10 @@ def test_tempered_preconditioners_with_conditional_emulator(tmp_path, monkeypatc
               "log_lagn_5500": np.linspace(6.0, 9.0, 9), "tage": 3.0, "tau": 1.0,
               "log_lhbeta_broad_to_l5500": -2.0, "zred": 0.3})
     model, obs, sm = _scene_from(sm, shared, spatial)
-    emu = build_photometry_emulator(model, obs, sm, n_nodes=24, verbose=False)
+    # stars depend on 4 parameters (2 galaxy-wide); max_auto_axes=2 makes
+    # their term conditional (a per-pixel table rebuilt at the shared values)
+    emu = build_photometry_emulator(model, obs, sm, n_nodes=24, max_auto_axes=2,
+                                    stellar="axes", verbose=False)
     assert any(t.get("conditional") for t in emu.terms)
 
     from spased.models.amplitude_map import build_amplitude_map
