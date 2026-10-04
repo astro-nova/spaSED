@@ -209,6 +209,8 @@ def test_shared_parameters_and_conditional_terms(scene):
     assert {a["name"] for a in stars["axes"]} == {"logzsol", "dust2"}
     assert {"tage", "tau", "dust1"} <= {n for n, _, _ in stars["conditional"]["shared"]}
     assert "agn_blr_fwhm" in emu.covered
+    acc = stars["accuracy"]
+    assert acc["p99_ln_flux"] <= 2e-3 or acc["history"][-1][0] * 2 > 2048
     res = validate_photometry_emulator(emu, model, obs, sm, n_random=2048, verbose=False)
     assert np.all(res["random"]["p99"] < 5e-3), res["random"]
     full, _ = model.predict(model.theta, obs, sps=sm)

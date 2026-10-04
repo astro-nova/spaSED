@@ -169,9 +169,13 @@ class PhotometryEmulator:
                 sh = ", ".join(n if npp == 1 else f"{n}_{c}"
                                for n, c, npp in t["conditional"]["shared"])
                 n_grid = int(np.prod(t["conditional"]["grid_shape"]))
+                acc = t.get("accuracy")
+                ref = ("" if acc is None else
+                       f"; refined {' -> '.join(f'{n}' for n, _ in acc['history'])} points, "
+                       f"p99 |d ln flux| {acc['p99_ln_flux']:.1e} at random points")
                 lines.append(f"  {t['name']}: {what}; per-pixel axes {axes}; recomputed "
                              f"from the exact model at every evaluation on {n_grid} grid "
-                             f"points (exact in the shared {sh})")
+                             f"points (exact in the shared {sh}){ref}")
             else:
                 lines.append(f"  {t['name']}: {what}; axes {axes}")
         return "\n".join(lines)
@@ -521,7 +525,8 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
                               z_subdiv=4, batch_size=8192, max_table_mb=512,
                               n_probe=4, dependence_tol=1e-5, stellar="auto",
                               max_auto_axes=4, max_pixel_axes=3, n_nodes_conditional=24,
-                              z_subdiv_conditional=2, verbose=True):
+                              z_subdiv_conditional=2, target_error=2e-3,
+                              max_conditional_points=2048, verbose=True):
     """Tabulate the scene's per-pixel photometry as a sum of exact-amplitude terms.
 
     Parameters
@@ -563,6 +568,12 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
         every evaluation (exact and differentiable in the shared
         parameters; costs the exact model on the grid's points instead of
         on every pixel).
+    target_error, max_conditional_points :
+        Conditional grids are refined automatically: the spacing of whichever
+        per-pixel axis helps most is halved until the 99th-percentile
+        |Delta ln flux| against the exact model (random shared and per-pixel
+        values, bands carrying >= 1e-6 of the brightest band) is below
+        ``target_error``, or the grid would exceed ``max_conditional_points``.
 
     Returns
     -------
@@ -867,7 +878,8 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
                 term = _build_conditional_term(
                     name, spec, pixel_k, shared_k, cands, bps, n_nodes_conditional,
                     z_subdiv_conditional, refs, offs, amps, base_np, layout, evaluate,
-                    base_X, amp_rows, overrides)
+                    base_X, amp_rows, overrides, rng, target_error=target_error,
+                    max_points=max_conditional_points, verbose=verbose)
             else:
                 term = _build_term(name, spec, js, axes_k, cands, bps, n_nodes, z_subdiv,
                                    max_table_mb, n_band, ssp if basis_mode else None, z_name
@@ -901,24 +913,121 @@ def _lean_ssp(ssp):
     return lean
 
 
-def _build_conditional_term(name, spec, pixel_k, shared_k, cands, bps, n_cubic,
-                            z_subdiv, refs, offs, amps, base_np, layout, evaluate,
-                            base_X, amp_rows, overrides):
-    """A term whose table over its per-pixel axes is recomputed from the exact
-    model at the current shared parameters in every evaluation."""
-    axes = [_make_axis(cands[k], n_cubic, bps, z_subdiv) for k in pixel_k]
+def _refined(a):
+    """The axis with its node spacing halved (midpoints inserted; uniform stays uniform)."""
+    nodes = np.asarray(a["nodes"], dtype=float)
+    mid = 0.5 * (nodes[1:] + nodes[:-1])
+    return dict(a, nodes=np.sort(np.concatenate([nodes, mid])))
+
+
+def _grid_of(axes):
     shape = tuple(len(a["nodes"]) for a in axes)
     n_grid = int(np.prod(shape)) if shape else 1
     ijk = np.unravel_index(np.arange(n_grid), shape) if shape else ()
-    grid = np.stack([_physical(a, a["nodes"])[ijk[d]] for d, a in enumerate(axes)],
-                    axis=1) if axes else np.zeros((1, 0))
-    # normalization from one evaluation at the reference shared values
+    grid = (np.stack([_physical(a, a["nodes"])[ijk[d]] for d, a in enumerate(axes)], axis=1)
+            if axes else np.zeros((1, 0)))
+    return shape, grid
+
+
+def _interp_grid(axes, lnT, x):
+    """Interpolate a ln table ``shape + (n_band,)`` (unpadded) at physical ``x``:
+    flux ``(n, n_band)`` relative to the table's normalization."""
+    dtype = _float_dtype()
+    d = len(axes)
+    for k, a in enumerate(axes):
+        if a["kind"] == "cubic":
+            lnT = _pad_cubic(lnT, k)
+    shape = lnT.shape[:d]
+    strides = np.cumprod((list(shape[1:d]) + [1])[::-1])[::-1] if d else []
+    dev = {"table": jnp.asarray(lnT.reshape((-1, 1, lnT.shape[-1])), dtype=dtype),
+           "strides": [int(v) for v in strides],
+           "nodes": [jnp.asarray(a["nodes"], dtype=dtype) for a in axes]}
+    if d == 0:
+        return np.exp(np.asarray(lnT).reshape(1, -1)).repeat(len(x), axis=0)
+    return np.asarray(_gather(dev, axes, jnp.asarray(x, dtype=dtype)))[:, 0, :]
+
+
+def _build_conditional_term(name, spec, pixel_k, shared_k, cands, bps, n_cubic,
+                            z_subdiv, refs, offs, amps, base_np, layout, evaluate,
+                            base_X, amp_rows, overrides, rng, target_error=2e-3,
+                            max_points=2048, n_shared_draws=8, n_test=256, verbose=False):
+    """A term whose table over its per-pixel axes is recomputed from the exact
+    model at the current shared parameters in every evaluation.
+
+    The grid is refined by one rule: measure the term's error against the exact
+    model at random points (random shared values, random per-pixel values; bands
+    carrying >= 1e-6 of the brightest band), and halve the spacing of whichever
+    axis reduces the 99th-percentile |Delta ln flux| most, until it is below
+    ``target_error`` or the grid would exceed ``max_points``.
+    """
     col = {(c["name"], c["component"]): k for k, c in enumerate(cands)}
-    X = base_X(n_grid)
-    for d, a in enumerate(axes):
-        X[:, col[(a["name"], a["component"])]] = grid[:, d]
-    m, sfr = overrides(spec, np.zeros(n_grid, int), n_grid)
-    F = evaluate(X, amp_rows(n_grid, spec["on"]), m, sfr)
+    axes = [_make_axis(cands[k], n_cubic, bps, z_subdiv) for k in pixel_k]
+
+    def zero_overrides(n):
+        m, sfr = overrides(spec, np.zeros(n, int), n)
+        return m * 0, sfr * 0
+
+    def rows(points, draw):
+        X = base_X(len(points))
+        for d, k in enumerate(pixel_k):
+            X[:, k] = points[:, d]
+        for k, v in draw.items():
+            X[:, k] = v
+        return X
+
+    def exact(points, draw):
+        m, sfr = zero_overrides(len(points))
+        return evaluate(rows(points, draw), amp_rows(len(points), spec["on"]), m, sfr)
+
+    draws = [{k: rng.uniform(cands[k]["lo"], cands[k]["hi"]) for k in shared_k}
+             for _ in range(int(n_shared_draws))]
+    tests = [np.stack([rng.uniform(cands[k]["lo"], cands[k]["hi"], int(n_test))
+                       for k in pixel_k], axis=1) if pixel_k else np.zeros((int(n_test), 0))
+             for _ in draws]
+    truth = [exact(tp, dr) for tp, dr in zip(tests, draws)]
+
+    def error(axes_):
+        shape, grid = _grid_of(axes_)
+        errs = []
+        for dr, tp, Ft in zip(draws, tests, truth):
+            Fg = exact(grid, dr)
+            lnF = np.log(np.maximum(Fg, 1e-300))
+            c = float(lnF.max())
+            lnT = np.maximum(lnF - c, LN_FLOOR).reshape(shape + (Fg.shape[-1],))
+            Fe = _interp_grid(axes_, lnT, tp) * np.exp(c)
+            ok = Ft >= 1e-6 * np.max(Ft, axis=1, keepdims=True)
+            e = np.abs(np.log(np.maximum(Fe, 1e-300)) - np.log(np.maximum(Ft, 1e-300)))
+            errs.append(np.where(ok, e, np.nan))
+        with np.errstate(all="ignore"):
+            return float(np.nanmax(np.nanpercentile(np.concatenate(errs), 99, axis=0)))
+
+    err = error(axes)
+    history = [(int(np.prod([len(a["nodes"]) for a in axes] or [1])), err)]
+    while err > target_error and axes:
+        best = None
+        for d in range(len(axes)):
+            trial = list(axes)
+            trial[d] = _refined(axes[d])
+            if int(np.prod([len(a["nodes"]) for a in trial])) > int(max_points):
+                continue
+            e = error(trial)
+            if best is None or e < best[0]:
+                best = (e, trial)
+        if best is None or best[0] >= 0.95 * err:
+            break
+        err, axes = best
+        history.append((int(np.prod([len(a["nodes"]) for a in axes])), err))
+    if verbose:
+        steps = " -> ".join(f"{n} pts: {e:.1e}" for n, e in history)
+        flag = "" if err <= target_error else f" (target {target_error:g} not reached)"
+        print(f"[emulator] {name}: grid refinement, p99 |d ln flux| {steps}{flag}")
+
+    shape, grid = _grid_of(axes)
+    X = base_X(len(grid))
+    for d, k in enumerate(pixel_k):
+        X[:, k] = grid[:, d]
+    m, sfr = zero_overrides(len(grid))
+    F = evaluate(X, amp_rows(len(grid), spec["on"]), m, sfr)
     if not np.all(np.isfinite(F)):
         raise FloatingPointError(f"photometry emulator: non-finite photometry in {name}")
     ln_scale = float(np.max(np.log(np.maximum(F, 1e-300))))
@@ -931,6 +1040,7 @@ def _build_conditional_term(name, spec, pixel_k, shared_k, cands, bps, n_cubic,
             "amp": {"kind": "param", "name": spec["on"],
                     "scale": AMPLITUDE_PARAMS[spec["on"]], "ref": refs[spec["on"]]},
             "axes": axes, "table": None, "ln_scale": ln_scale,
+            "accuracy": {"p99_ln_flux": err, "history": history},
             "conditional": {"shared": [(cands[k]["name"], cands[k]["component"],
                                         cands[k]["n_per_pixel"]) for k in shared_k],
                             "spatial_base": spatial_base, "amp_values": amp_values,
