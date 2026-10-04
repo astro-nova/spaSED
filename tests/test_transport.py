@@ -261,3 +261,15 @@ def test_batched_nuts_per_chain_temperatures(scene):
     cmp = compare_starts(res, verbose=False)
     assert set(cmp) == {0.1, 1.0}
     assert cmp[1.0]["rhat"].shape == (len(res["summary_names"]),)
+
+
+def test_global_sampler_preflight(scene):
+    from spased.fitting import global_sampler_preflight
+    from spased.priors import GMRFPrior
+    model, obs, sm = scene
+    rep = global_sampler_preflight(obs, model, sm, spatial_priors=GMRFPrior({"tage": 10.0}),
+                                   n_random=1000, verbose=False)
+    assert rep["exact_prior"] and rep["exact_prior_reason"] is None
+    assert rep["emulator"] is not None and rep["emulator_error"] is None
+    assert set(rep["free"]) == {"logmass", "tage", "tau", "logzsol", "dust2"}
+    assert np.all(rep["emulator_accuracy"]["random"]["p99"] < 5e-3)

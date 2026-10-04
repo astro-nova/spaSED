@@ -33,7 +33,7 @@ from ..priors import SpatialPriorSet
 from ..utils.jax_dtype import float_dtype as _float_dtype
 from ..utils.verbosity import verbosity
 
-__all__ = ["run_batched_nuts", "compare_starts"]
+__all__ = ["run_batched_nuts", "compare_starts", "global_sampler_preflight"]
 
 
 def run_batched_nuts(observations, model, sps, init_thetas, spatial_priors=None,
@@ -302,4 +302,67 @@ def compare_starts(result, burn=None, by_beta=True, n_show=8, verbose=True):
             for k in order:
                 print(f"   {names[k]:>18s}  R-hat {rh[k]:6.2f}  "
                       + "  ".join(f"{v:8.3g}" for v in means[:, k]))
+    return out
+
+
+def global_sampler_preflight(observations, model, sps, spatial_priors=None,
+                             build_emulator=True, n_random=4000, verbose=True):
+    """Can the global-sampling tools run on this model? One report per image.
+
+    Checks, with the same rules for every image: (1) exact independent prior
+    draws (the reference for tempering / replica exchange; which prior
+    structure blocks them otherwise), (2) the photometry emulator (builds, its
+    terms, accuracy at random points over the prior box), (3) the free
+    parameter families (shared spectral parameters, multi-component
+    parameters, AGN amplitudes) so unsupported combinations show up before a
+    long run.
+
+    Returns
+    -------
+    dict
+        ``exact_prior`` (bool), ``exact_prior_reason`` (str or None),
+        ``emulator`` (PhotometryEmulator or None), ``emulator_error`` (str or
+        None), ``emulator_accuracy`` (validation dict or None), ``free``
+        (name -> (scope, components)).
+    """
+    from .jax_smc import _exact_prior_plan, _as_prior_set
+    from ..models.photometry_emulator import (build_photometry_emulator,
+                                              validate_photometry_emulator)
+    layout = model.layout
+    out = {"free": {}}
+    for name in model.theta_index:
+        spatial = name in layout.spatial_names
+        out["free"][name] = ("spatial" if spatial else "shared",
+                             int(layout.n_per_pixel[name]) if spatial else
+                             int(np.size(model.params[name])))
+    plan, reason = _exact_prior_plan(model, _as_prior_set(spatial_priors))
+    out["exact_prior"] = plan is not None
+    out["exact_prior_reason"] = reason
+    out["emulator"], out["emulator_error"], out["emulator_accuracy"] = None, None, None
+    if build_emulator:
+        saved = getattr(model, "emulator", None)
+        model.emulator = None
+        try:
+            emu = build_photometry_emulator(model, observations, sps, verbose=False)
+            out["emulator"] = emu
+            out["emulator_accuracy"] = validate_photometry_emulator(
+                emu, model, observations, sps, n_random=n_random, verbose=False)
+        except (NotImplementedError, ValueError, FloatingPointError) as exc:
+            out["emulator_error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            model.emulator = saved
+    if verbose:
+        print("[preflight] free parameters: " + ", ".join(
+            f"{k} ({v[0]}{'' if v[0] == 'shared' and v[1] == 1 else f' x{v[1]}'})"
+            for k, v in out["free"].items()))
+        print("[preflight] exact prior draws (reference for tempering): "
+              + ("yes" if out["exact_prior"] else f"NO - {reason}"))
+        if out["emulator"] is not None:
+            print("[preflight] emulator: " + out["emulator"].describe().replace("\n", "\n    "))
+            acc = out["emulator_accuracy"]["random"]
+            print("[preflight] emulator |d ln flux| at random points over the prior box: "
+                  f"median {np.max(acc['median']):.1e}, p99 {np.max(acc['p99']):.1e}, "
+                  f"max {np.max(acc['max']):.1e} (worst band of each)")
+        elif build_emulator:
+            print(f"[preflight] emulator: not available - {out['emulator_error']}")
     return out
