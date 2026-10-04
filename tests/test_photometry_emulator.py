@@ -219,6 +219,14 @@ def test_shared_parameters_and_conditional_terms(scene):
     for a, b in zip(full, approx):
         np.testing.assert_allclose(np.asarray(b), np.asarray(a), rtol=1e-2)
     lp, _, unc = model.build_log_posterior_fn(obs, sm)
-    g = jax.grad(lp)(unc(jnp.asarray(model.theta, dtype=jnp.float32)))
+    u0 = unc(jnp.asarray(model.theta, dtype=jnp.float32))
+    g = jax.grad(lp)(u0)
     assert np.all(np.isfinite(np.asarray(g)))
+    # second derivatives through the conditional table stay finite (Hessian-
+    # vector products along every shared parameter; grid points with
+    # vanishing flux once made them NaN)
+    hvp = jax.jit(lambda e: jax.jvp(jax.grad(lp), (u0,), (e,))[1])
+    for i in model.layout.shared_indices()[0]:
+        h = hvp(jnp.zeros_like(u0).at[int(i)].set(1.0))
+        assert np.all(np.isfinite(np.asarray(h)))
     model.emulator = None

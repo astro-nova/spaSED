@@ -306,7 +306,18 @@ class PhotometryEmulator:
                 p[name] = jnp.full(np.shape(params[name]), val, dtype=dtype)
         proj = dataclasses.replace(projection, emulator=None)
         F = _spectral_model_fluxes(p, sm, proj, n_grid)              # (n_grid, n_band)
-        ln = jnp.maximum(jnp.log(jnp.maximum(F, 1e-37)) - t["ln_scale"], LN_FLOOR)
+        # ln F, safe to differentiate twice: relative to each band's brightest
+        # grid flux (a constant for the derivatives), entries below 1e-15 of it
+        # carry no likelihood weight and are not differentiated. Taking the
+        # log of a tiny absolute flux directly makes the second derivative
+        # (1/F^2) overflow float32, giving inf * 0 = NaN in Hessian-vector
+        # products (the first derivative was fine).
+        m = jax.lax.stop_gradient(jnp.maximum(jnp.max(F, axis=0), 1e-37))
+        Fn = F / m
+        big = Fn > 1e-15
+        ln_n = jnp.where(big, jnp.log(jnp.where(big, Fn, 1.0)),
+                         jax.lax.stop_gradient(jnp.log(jnp.maximum(Fn, 1e-37))))
+        ln = jnp.maximum(ln_n + jnp.log(m) - t["ln_scale"], LN_FLOOR)
         table = ln.reshape(shape + (F.shape[-1],))
         for d, a in enumerate(t["axes"]):
             if a["kind"] == "cubic":
