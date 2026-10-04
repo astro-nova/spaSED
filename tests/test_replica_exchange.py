@@ -269,3 +269,13 @@ def test_scene_reference_without_unsampleable_prior(scene):
                                num_sweeps=4, verbose=0, **SCENE)
     assert "without Pull" in res["reference"]
     assert np.all(np.isfinite(res["V"]))
+
+
+def test_feasibility_projection(scene):
+    from spased.fitting import pt_feasibility
+    model, obs, sm = scene
+    res, proj = pt_feasibility(obs, model, sm, preconditioners="identity", rounds=(4, 4),
+                               max_replicas=6, batch_size=4, max_tree_depth=3, verbose=0)
+    assert len(proj["Lambda"]) == 2 and proj["n_replicas"] >= 2
+    assert proj["sec_per_replica_sweep"] > 0 and proj["hours_total"] > 0
+    assert len(res["V"]) == 0

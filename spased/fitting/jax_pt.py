@@ -53,7 +53,8 @@ from ..utils.jax_dtype import float_dtype as _float_dtype
 from ..utils.verbosity import verbosity
 
 __all__ = ["replica_exchange", "run_replica_exchange", "build_tempered_preconditioners",
-           "pt_report", "compare_pt_runs", "pt_emulator_check"]
+           "pt_feasibility", "project_pt_cost", "pt_report", "compare_pt_runs",
+           "pt_emulator_check"]
 
 _HIGHEST = jax.lax.Precision.HIGHEST
 
@@ -592,7 +593,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         bar.close()
     result = make_result("production")
     save("production")
-    if lvl >= 1:
+    if lvl >= 1 and int(num_sweeps) > 0:
         pt_report(result)
     return result
 
@@ -828,6 +829,86 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
 # ---------------------------------------------------------------------------
 # diagnostics
 # ---------------------------------------------------------------------------
+
+def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128, 64),
+                    round_trips=10, verbose=True):
+    """Projected cost of a full run from the warmup rounds of a short one.
+
+    From the last ladder round: the communication barrier ``Lambda`` (a
+    lower bound if a pair rejects almost always: the ladder was too sparse
+    to resolve it), the replica count the rule asks for, the seconds per
+    replica per sweep, and with equal rejection ``r = Lambda / (N - 1)`` per
+    pair the non-reversible round-trip rate ``1 / (2 + 2 (N - 1) r / (1 - r))``
+    per sweep (Syed et al. 2021; ideal: local moves fully relax between
+    swaps, so real runs are slower). Wall time scales linearly with replicas
+    beyond one batch.
+
+    Returns
+    -------
+    dict
+        ``Lambda`` per round, ``saturated``, ``n_replicas``, ``sec_per_replica_sweep``,
+        ``sec_per_sweep``, ``round_trip_rate`` (per sweep), ``hours_warmup``,
+        ``hours_per_round_trip``, ``hours_total`` (warmup + ``round_trips``).
+    """
+    rounds = [r for r in result["rounds"] if r.get("respaced")]
+    if not rounds:
+        raise ValueError("project_pt_cost: the result has no ladder rounds")
+    last = rounds[-1]
+    lam = float(last["Lambda"])
+    rej = np.asarray(last["rejection"])
+    N_rounds = len(last["betas"])
+    N = max(3, int(np.ceil(lam / float(target_rejection))) + 1)
+    sec_rep = float(last["seconds"]) / (int(last["n_sweeps"]) * (N_rounds - 1))
+    r = lam / max(N - 1, 1)
+    rate = 1.0 / (2.0 + 2.0 * (N - 1) * r / (1.0 - r)) if r < 1 else 0.0
+    sec_sweep = sec_rep * (N - 1)
+    out = {"Lambda": [float(x["Lambda"]) for x in rounds],
+           "saturated": bool(np.any(rej > 0.95)), "n_replicas": N,
+           "sec_per_replica_sweep": sec_rep, "sec_per_sweep": sec_sweep,
+           "round_trip_rate": rate,
+           "hours_warmup": sec_sweep * sum(warmup_sweeps) / 3600,
+           "hours_per_round_trip": (sec_sweep / rate / 3600) if rate > 0 else np.inf}
+    out["hours_total"] = out["hours_warmup"] + int(round_trips) * out["hours_per_round_trip"]
+    if verbose:
+        acc = np.asarray(last["acceptance"])[1:]
+        nl = np.asarray(last["n_leapfrog"])[1:]
+        print(f"[feasibility] Lambda per round: "
+              + ", ".join(f"{x:.1f}" for x in out["Lambda"])
+              + (" (some pair rejects > 95%: Lambda is a lower bound)"
+                 if out["saturated"] else ""))
+        print(f"   last round ({N_rounds} replicas): {sec_rep:.2f} s per replica per sweep, "
+              f"leapfrog per replica {nl.min():.0f}-{nl.max():.0f}, acceptance "
+              f"{np.nanmin(acc):.2f}-{np.nanmax(acc):.2f}")
+        print(f"   projected: {N} replicas, {sec_sweep:.0f} s per sweep, ideal round-trip "
+              f"rate {rate:.3f} per sweep -> {out['hours_per_round_trip']:.1f} h per round "
+              f"trip; warmup {out['hours_warmup']:.1f} h; warmup + {int(round_trips)} round "
+              f"trips {out['hours_total']:.1f} h")
+    return out
+
+
+def pt_feasibility(observations, model, sps, spatial_priors=None, preconditioners=None,
+                   rounds=(8, 16, 32), max_replicas=64, verbose=None, **kwargs):
+    """Short replica-exchange run that projects the cost of a full one.
+
+    Runs only the ladder-adaptation rounds (``rounds`` sweeps; replicas capped
+    at ``max_replicas`` so the test stays short) with the same rules as
+    :func:`run_replica_exchange`, then :func:`project_pt_cost`. Each round
+    prints its time as it finishes; stop early if the first round is already
+    too slow. Lambda across rounds shows whether the estimate has settled
+    (replicas start at ``model.theta`` and relax during these rounds).
+
+    Returns
+    -------
+    (result, projection)
+    """
+    kwargs.setdefault("num_sweeps", 0)
+    res = run_replica_exchange(observations, model, sps, spatial_priors=spatial_priors,
+                               preconditioners=preconditioners, warmup_rounds=rounds,
+                               step_adapt_sweeps=0, max_replicas=max_replicas,
+                               verbose=verbose, **kwargs)
+    return res, project_pt_cost(res, target_rejection=kwargs.get("target_rejection", 0.3),
+                                verbose=verbosity(verbose, model) >= 1)
+
 
 def pt_report(result, verbose=True):
     """Communication, local mixing and exploration of a replica-exchange run.
