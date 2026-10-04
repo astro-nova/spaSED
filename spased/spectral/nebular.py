@@ -28,6 +28,9 @@ __all__ = ["NebularTable", "NebularLines", "NebularContinuum",
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 DEFAULT_NEBULAR_TABLE = os.path.join(DATA_DIR, "nebular_lines_fsps_mist.npz")
 DEFAULT_NEBULAR_CONT_TABLE = os.path.join(DATA_DIR, "nebular_cont_fsps_mist_svd.npz")
+# Young-window SFR [Msun/yr] below which the nebular continuum is held constant
+# (~1e-10 x the emission of 1 Msun/yr; far below any measurable flux)
+SFR_FLOOR = 1e-10
 
 
 class NebularTable:
@@ -244,9 +247,14 @@ class NebularContinuum(_NebularBase):
     def __call__(self, p, q, ctx, xp):
         x = self._coords(p, q)
         sfr = self._sfr(q, xp)
+        # ln SFR, held at SFR_FLOOR below it (no measurable nebular emission):
+        # log(0) for an SFH whose recent SFR underflows gave 0 * inf = NaN
+        # gradients, and 1/sfr^2 overflowed float32 in second derivatives
+        ok = sfr > SFR_FLOOR
+        ln_sfr = xp.where(ok, xp.log(xp.where(ok, sfr, 1.0)), float(np.log(SFR_FLOOR)))
         out = Output()
         for w, ch in enumerate(self.channel_names):
-            ln = self.ln_per_sfr(w, x, xp) + xp.log(sfr[:, w:w + 1])
+            ln = self.ln_per_sfr(w, x, xp) + ln_sfr[:, w:w + 1]
             out.continuum[ch] = xp.maximum(ln, LN_FLOOR)
         return out
 

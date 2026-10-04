@@ -611,6 +611,31 @@ def test_nebular_continuum_default_table():
     assert lnu[i - 3] > 1.5 * lnu[i + 3]
 
 
+@needs_jax
+def test_nebular_continuum_vanishing_sfr_has_finite_derivatives():
+    """An SFH whose recent SFR underflows to zero (old, fast-declining) must not
+    give NaN gradients or Hessians; above the floor nothing changes."""
+    from spased.spectral import NebularContinuum
+    from spased.spectral.nebular import SFR_FLOOR
+    sm = SpectralModel([PowerLawStars(), NebularContinuum()])
+
+    def neb(log_sfr):
+        out = sm.evaluate(dict(logmass=jnp.array([9.0]), log_sfr=jnp.reshape(log_sfr, (1,)),
+                               logzsol=-0.3), n_pix=1, xp=jnp, return_channels=True)
+        return jnp.sum(out.channels["nebc_young"])
+
+    for ls in (-60.0, -30.0, -12.0, 0.0):                  # 10**-60 underflows to 0
+        x = jnp.asarray(ls, jnp.float32)
+        assert np.isfinite(float(neb(x)))
+        assert np.isfinite(float(jax.grad(neb)(x)))
+        assert np.isfinite(float(jax.grad(jax.grad(neb))(x)))
+    assert float(neb(jnp.float32(-60.0))) == float(neb(jnp.float32(-30.0)))   # held at the floor
+    lo = float(np.log10(SFR_FLOOR))
+    d = float(neb(jnp.float32(lo + 2.0))) - float(neb(jnp.float32(lo + 1.0)))
+    n_wave = len(sm.wave)
+    np.testing.assert_allclose(d, n_wave * np.log(10.0), rtol=1e-3)            # ln L ~ ln SFR
+
+
 def test_speculator_intrinsic_mode(tmp_path):
     _write_fake_speculator(str(tmp_path))
     em = SpeculatorContinuum(str(tmp_path), intrinsic=True)
