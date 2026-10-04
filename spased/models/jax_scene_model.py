@@ -522,7 +522,7 @@ def _spectral_model_fluxes(params, sm, projection, n_pix):
     # A photometry emulator (model.emulator) replaces the whole SED step.
     emulator = getattr(projection, "emulator", None)
     if emulator is not None:
-        return emulator.photometry(params, n_pix)
+        return emulator.photometry(params, n_pix, sm=sm, projection=projection)
     # The fit may run on a copy restricted to the filters' wavelength range
     # (prepare_obs); the projection matrix is built on that grid.
     if getattr(projection, "fit_sps", None) is not None:

@@ -60,7 +60,10 @@ spased/
     initialization.py       # Sersic fitting and logmass initialization from images
     photometry_emulator.py  # per-run photometry emulator: sum of terms, exact amplitude x table
                             # (stellar mass per SSP age/bin from the exact SFH, young-window SFRs,
-                            # absolute AGN amplitudes); build/validate/emulator_log_weights;
+                            # absolute AGN amplitudes); terms with many galaxy-wide (shared)
+                            # parameters are conditional: a table over the per-pixel axes,
+                            # recomputed from the exact model at the current shared values;
+                            # build/validate/emulator_log_weights;
                             # model.emulator = emu replaces the SED step in the forward model
     parameters.py           # ProspectorParams (1D models only; the scene model uses ParameterLayout)
     sedmodel.py             # SpecModel (original 1D model)

@@ -150,7 +150,7 @@ class PhotometryEmulator:
 
     @property
     def nbytes(self):
-        return int(sum(t["table"].nbytes for t in self.terms))
+        return int(sum(t["table"].nbytes for t in self.terms if t.get("table") is not None))
 
     def describe(self):
         lines = [f"PhotometryEmulator: {self.n_band} bands at z = {self.zred:g}, "
@@ -165,7 +165,15 @@ class PhotometryEmulator:
                 what = "x young-window SFRs"
             axes = ", ".join(f"{_axis_label(a)} [{a['kind']}, {len(a['nodes'])}]"
                              for a in t["axes"]) or "none"
-            lines.append(f"  {t['name']}: {what}; axes {axes}")
+            if t.get("conditional"):
+                sh = ", ".join(n if npp == 1 else f"{n}_{c}"
+                               for n, c, npp in t["conditional"]["shared"])
+                n_grid = int(np.prod(t["conditional"]["grid_shape"]))
+                lines.append(f"  {t['name']}: {what}; per-pixel axes {axes}; recomputed "
+                             f"from the exact model at every evaluation on {n_grid} grid "
+                             f"points (exact in the shared {sh})")
+            else:
+                lines.append(f"  {t['name']}: {what}; axes {axes}")
         return "\n".join(lines)
 
     def __repr__(self):
@@ -200,12 +208,18 @@ class PhotometryEmulator:
             dev = []
             with jax.ensure_compile_time_eval():
                 for t in self.terms:
-                    shape = t["table"].shape
                     d = len(t["axes"])
+                    if t.get("conditional"):
+                        shape = tuple(len(a["nodes"]) + (2 if a["kind"] == "cubic" else 0)
+                                      for a in t["axes"])
+                        table = None
+                    else:
+                        shape = t["table"].shape[:d]
+                        table = jax.device_put(np.asarray(
+                            t["table"].reshape((-1,) + t["table"].shape[d:]), dtype=dtype))
                     strides = np.cumprod((list(shape[1:d]) + [1])[::-1])[::-1] if d else []
                     dev.append({
-                        "table": jax.device_put(np.asarray(
-                            t["table"].reshape((-1,) + shape[d:]), dtype=dtype)),
+                        "table": table,
                         "strides": [int(s) for s in strides],
                         "nodes": [jax.device_put(np.asarray(a["nodes"], dtype=dtype))
                                   for a in t["axes"]],
@@ -257,12 +271,59 @@ class PhotometryEmulator:
             return m[:, np.asarray(amp["index"])]
         return sfr
 
-    def photometry(self, params, n_pix, chunk_elements=1 << 24):
-        """Band fluxes ``(n_pix, n_band)`` in maggies from a scene params dict."""
+    def _conditional_table(self, t, params, sm, projection):
+        """A conditional term's table at the current shared values: the exact
+        photometry on the grid of its per-pixel axes (differentiable in the
+        shared parameters), as ``(n_grid_padded, 1, n_band)`` ln values."""
+        import dataclasses
+        from .jax_scene_model import _spectral_model_fluxes
+        c = t["conditional"]
+        dtype = _float_dtype()
+        shape = tuple(c["grid_shape"])
+        n_grid = int(np.prod(shape))
+        grid = jnp.asarray(c["grid_points"], dtype=dtype)          # (n_grid, d)
+        p = {}
+        for name, v in params.items():
+            if name in c["spatial_base"]:
+                b = np.asarray(c["spatial_base"][name], dtype=float).reshape(-1)
+                p[name] = jnp.broadcast_to(jnp.asarray(b, dtype=dtype),
+                                           (n_grid, b.size)).reshape(-1)
+            else:
+                p[name] = v                                          # shared: current value
+        for d, a in enumerate(t["axes"]):
+            npp = a["n_per_pixel"]
+            cur = p[a["name"]].reshape(n_grid, npp)
+            p[a["name"]] = cur.at[:, a["component"]].set(grid[:, d]).reshape(-1)
+        for name, val in c["amp_values"].items():
+            if name in c["spatial_base"]:
+                p[name] = jnp.full((n_grid,), val, dtype=dtype)
+            else:
+                p[name] = jnp.full(np.shape(params[name]), val, dtype=dtype)
+        proj = dataclasses.replace(projection, emulator=None)
+        F = _spectral_model_fluxes(p, sm, proj, n_grid)              # (n_grid, n_band)
+        ln = jnp.maximum(jnp.log(jnp.maximum(F, 1e-37)) - t["ln_scale"], LN_FLOOR)
+        table = ln.reshape(shape + (F.shape[-1],))
+        for d, a in enumerate(t["axes"]):
+            if a["kind"] == "cubic":
+                table = _pad_cubic(table, d, xp=jnp)
+        return table.reshape((-1, 1, F.shape[-1]))
+
+    def photometry(self, params, n_pix, sm=None, projection=None,
+                   chunk_elements=1 << 24):
+        """Band fluxes ``(n_pix, n_band)`` in maggies from a scene params dict.
+
+        ``sm`` and ``projection`` (the scene's spectral model and filter
+        projection) are needed by conditional terms, which recompute their
+        table from the exact model at the current shared parameters.
+        """
         dev_all = self._device()
         cache = {}
         total = None
         for t, dev in zip(self.terms, dev_all):
+            if t.get("conditional"):
+                if sm is None or projection is None:
+                    raise ValueError("emulator: conditional terms need sm= and projection=")
+                dev = dict(dev, table=self._conditional_table(t, params, sm, projection))
             A = self._amplitudes(t, params, n_pix, cache)
             x = self._axis_values(t["axes"], params, n_pix)
             f = _term_flux(dev, t["axes"], x, A, chunk_elements) * np.exp(t["ln_scale"])
@@ -365,16 +426,16 @@ def _gather(dev, axes, x):
 # building
 # ---------------------------------------------------------------------------
 
-def _pad_cubic(table, axis):
+def _pad_cubic(table, axis, xp=np):
     """Ghost nodes at both ends of ``axis`` by cubic extrapolation."""
-    t = np.moveaxis(table, axis, 0)
+    t = xp.moveaxis(table, axis, 0)
     if t.shape[0] < 4:
         first = 2 * t[0] - t[1]
         last = 2 * t[-1] - t[-2]
     else:
         first = 4 * t[0] - 6 * t[1] + 4 * t[2] - t[3]
         last = 4 * t[-1] - 6 * t[-2] + 4 * t[-3] - t[-4]
-    return np.moveaxis(np.concatenate([first[None], t, last[None]], axis=0), 0, axis)
+    return xp.moveaxis(xp.concatenate([first[None], t, last[None]], axis=0), 0, axis)
 
 
 def _rename(comp, nodes):
@@ -407,10 +468,7 @@ def _candidates(model, sm, exclude):
         if name == "zred":
             raise NotImplementedError("photometry emulator: zred must be fixed")
         spec = sm.parameters.get(name) if hasattr(sm, "parameters") else None
-        if spec is not None and getattr(spec, "shared", False):
-            raise NotImplementedError(
-                f"photometry emulator: {name!r} is a shared parameter of the "
-                "spectral model (one value for all pixels); fix it to emulate")
+        spec_shared = bool(spec is not None and getattr(spec, "shared", False))
         spatial = name in layout.spatial_names
         npp = int(layout.n_per_pixel[name]) if spatial else idx.size
         comp = np.arange(idx.size) % npp if spatial else np.arange(idx.size)
@@ -420,7 +478,8 @@ def _candidates(model, sm, exclude):
             if not (np.isfinite(a) and np.isfinite(b) and b > a):
                 raise ValueError(f"photometry emulator: {name} needs finite prior bounds")
             cands.append({"name": name, "component": c, "n_per_pixel": npp,
-                          "lo": a, "hi": b})
+                          "lo": a, "hi": b, "scope": "spatial" if spatial else "shared",
+                          "spec_shared": spec_shared})
     for name in layout.names:
         if name in model.theta_index or name not in layout.spatial_names or name in exclude:
             continue
@@ -461,7 +520,8 @@ def _table_bytes(axes, n_j, n_band):
 def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="auto",
                               z_subdiv=4, batch_size=8192, max_table_mb=512,
                               n_probe=4, dependence_tol=1e-5, stellar="auto",
-                              max_auto_axes=4, verbose=True):
+                              max_auto_axes=4, max_pixel_axes=3, n_nodes_conditional=24,
+                              z_subdiv_conditional=2, verbose=True):
     """Tabulate the scene's per-pixel photometry as a sum of exact-amplitude terms.
 
     Parameters
@@ -489,7 +549,20 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
         lookups per pixel). ``"axes"``: one table with the SFH parameters as
         axes, mass as the amplitude (fast; only for a few parameters).
         ``"auto"`` (default): ``"axes"`` if the stellar light depends on at
-        most ``max_auto_axes`` parameters besides mass, else ``"basis"``.
+        most ``max_auto_axes`` parameters besides mass, or on at most
+        ``max_pixel_axes`` per-pixel ones (the shared ones are then handled
+        by a conditional term), else ``"basis"``.
+    max_pixel_axes, n_nodes_conditional, z_subdiv_conditional :
+        A term that depends on more than ``max_auto_axes`` parameters, some
+        of them shared (one value per galaxy, e.g. SFH or attenuation-curve
+        parameters, line ratios, a broad-line width), becomes *conditional*:
+        its table spans only its per-pixel parameters (at most
+        ``max_pixel_axes``; ``n_nodes_conditional`` nodes per cubic axis,
+        ``z_subdiv_conditional`` subdivisions between breakpoints) and is
+        recomputed from the exact model at the current shared values in
+        every evaluation (exact and differentiable in the shared
+        parameters; costs the exact model on the grid's points instead of
+        on every pixel).
 
     Returns
     -------
@@ -551,7 +624,9 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
     n_c = len(cands)
 
     # --- one batched evaluator --------------------------------------------
-    def batch_params(X, amp_vals):
+    ss_k = [k for k, c in enumerate(cands) if c["spec_shared"]]
+
+    def batch_params(X, amp_vals, S):
         p = {}
         for name, v in base.items():
             if name in layout.spatial_names:
@@ -564,6 +639,13 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
             groups.setdefault(c["name"], []).append((c["component"], k))
         for name, comps in groups.items():
             npp = cands[comps[0][1]]["n_per_pixel"]
+            if cands[comps[0][1]]["spec_shared"]:
+                # one value per evaluation (the spectral model requires it)
+                vals = [None] * npp
+                for c, k in comps:
+                    vals[c] = S[ss_k.index(k)]
+                p[name] = jnp.stack(vals)
+                continue
             cols = [None] * npp
             for c, k in comps:
                 cols[c] = X[:, k]
@@ -572,24 +654,42 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
             p[n] = amp_vals[:, k]
         return p
 
-    def _phot_impl(X, amp_vals, m, sfr, use_override):
+    def _phot_impl(X, amp_vals, m, sfr, S, use_override):
         if use_override:
             ssp._emulator_override = (m, sfr)
         try:
-            return _spectral_model_fluxes(batch_params(X, amp_vals), sm, projection, B)
+            return _spectral_model_fluxes(batch_params(X, amp_vals, S), sm, projection, B)
         finally:
             if use_override:
                 ssp._emulator_override = None
 
-    _phot = jax.jit(_phot_impl, static_argnums=4)
+    _phot = jax.jit(_phot_impl, static_argnums=5)
     mode = {"basis": False}          # set below; read at every evaluation
 
     nx_, nw_ = n_x, n_win
 
     def evaluate(X, amp_vals, m, sfr, desc=None):
-        """Rows of (X, amplitude values, basis mass, sfr) -> flux (rows, n_band)."""
+        """Rows of (X, amplitude values, basis mass, sfr) -> flux (rows, n_band).
+
+        Rows are evaluated in groups of equal spectral-shared values (one value
+        per evaluation of the spectral model)."""
+        X = np.asarray(X, dtype=float)
+        if not ss_k:
+            return _evaluate_rows(X, amp_vals, m, sfr, np.zeros(0), desc)
+        keys, inv = np.unique(X[:, ss_k], axis=0, return_inverse=True)
+        inv = np.asarray(inv).reshape(-1)
+        out = np.empty((len(X), n_band))
+        for g, key in enumerate(keys):
+            sel = np.flatnonzero(inv == g)
+            out[sel] = _evaluate_rows(X[sel], np.asarray(amp_vals)[sel], np.asarray(m)[sel],
+                                      np.asarray(sfr)[sel], key,
+                                      desc if g == 0 and len(keys) == 1 else None)
+        return out
+
+    def _evaluate_rows(X, amp_vals, m, sfr, S, desc=None):
         n = len(X)
         out = np.empty((n, n_band))
+        S_j = jnp.asarray(np.asarray(S, dtype=float), dtype=dtype)
         bar = None
         if verbose and desc:
             try:
@@ -608,7 +708,7 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
                 return jnp.asarray(a, dtype=dtype)
 
             out[s:e] = np.asarray(_phot(padded(X), padded(amp_vals), padded(m),
-                                        padded(sfr), mode["basis"]),
+                                        padded(sfr), S_j, mode["basis"]),
                                   dtype=np.float64)[:e - s]
             if bar is not None:
                 bar.update(e - s)
@@ -704,11 +804,16 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
         mode["basis"] = True
     elif basis_possible and stellar == "auto":
         pr = probe(stars_axes)
-        n_dep = 0 if pr is None else int(pr[1][0].sum())
-        mode["basis"] = n_dep > int(max_auto_axes)
+        deps = [] if pr is None else [k for k, d in zip(pr[0], pr[1][0]) if d]
+        n_dep = len(deps)
+        n_pix_dep = sum(cands[k]["scope"] == "spatial" for k in deps)
+        mode["basis"] = n_dep > int(max_auto_axes) and n_pix_dep > int(max_pixel_axes)
         if verbose:
-            print(f"[emulator] stellar light depends on {n_dep} parameters besides mass: "
-                  f"{'exact SFH weights x per-age tables' if mode['basis'] else 'one table with the SFH parameters as axes'}")
+            how = ("exact SFH weights x per-age tables" if mode["basis"] else
+                   "one table with the SFH parameters as axes" if n_dep <= int(max_auto_axes)
+                   else "a table over the per-pixel parameters, recomputed at the shared ones")
+            print(f"[emulator] stellar light depends on {n_dep} parameters besides mass "
+                  f"({n_pix_dep} per pixel): {how}")
     basis_mode = mode["basis"]
     specs = []
     if basis_mode:
@@ -736,10 +841,26 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
             groups.setdefault(tuple(np.asarray(ks)[dep[j]]), []).append(j)
         for g, (axes_k, js) in enumerate(groups.items()):
             name = spec["name"] if len(groups) == 1 else f"{spec['name']}[{g}]"
-            term = _build_term(name, spec, js, axes_k, cands, bps, n_nodes, z_subdiv,
-                               max_table_mb, n_band, ssp if basis_mode else None, z_name
-                               if basis_mode else None, refs, evaluate, base_X,
-                               amp_rows, overrides, verbose)
+            shared_k = [k for k in axes_k if cands[k]["scope"] == "shared"]
+            pixel_k = [k for k in axes_k if cands[k]["scope"] == "spatial"]
+            fits = (len(axes_k) <= int(max_auto_axes) and _table_bytes(
+                [_make_axis(cands[k], 12, bps, z_subdiv) for k in axes_k],
+                len(js), n_band) <= max_table_mb * 1e6)
+            if spec["kind"] == "param" and shared_k and not fits:
+                if len(pixel_k) > int(max_pixel_axes):
+                    raise NotImplementedError(
+                        f"photometry emulator: term {name} depends on {len(pixel_k)} "
+                        f"per-pixel parameters ({', '.join(cands[k]['name'] for k in pixel_k)}) "
+                        f"besides the shared ones; at most {max_pixel_axes} supported")
+                term = _build_conditional_term(
+                    name, spec, pixel_k, shared_k, cands, bps, n_nodes_conditional,
+                    z_subdiv_conditional, refs, offs, amps, base_np, layout, evaluate,
+                    base_X, amp_rows, overrides)
+            else:
+                term = _build_term(name, spec, js, axes_k, cands, bps, n_nodes, z_subdiv,
+                                   max_table_mb, n_band, ssp if basis_mode else None, z_name
+                                   if basis_mode else None, refs, evaluate, base_X,
+                                   amp_rows, overrides, verbose)
             terms.append(term)
 
     if not terms:
@@ -766,6 +887,42 @@ def _lean_ssp(ssp):
     lean._consts = {}
     lean._emulator_override = None
     return lean
+
+
+def _build_conditional_term(name, spec, pixel_k, shared_k, cands, bps, n_cubic,
+                            z_subdiv, refs, offs, amps, base_np, layout, evaluate,
+                            base_X, amp_rows, overrides):
+    """A term whose table over its per-pixel axes is recomputed from the exact
+    model at the current shared parameters in every evaluation."""
+    axes = [_make_axis(cands[k], n_cubic, bps, z_subdiv) for k in pixel_k]
+    shape = tuple(len(a["nodes"]) for a in axes)
+    n_grid = int(np.prod(shape)) if shape else 1
+    ijk = np.unravel_index(np.arange(n_grid), shape) if shape else ()
+    grid = np.stack([_physical(a, a["nodes"])[ijk[d]] for d, a in enumerate(axes)],
+                    axis=1) if axes else np.zeros((1, 0))
+    # normalization from one evaluation at the reference shared values
+    col = {(c["name"], c["component"]): k for k, c in enumerate(cands)}
+    X = base_X(n_grid)
+    for d, a in enumerate(axes):
+        X[:, col[(a["name"], a["component"])]] = grid[:, d]
+    m, sfr = overrides(spec, np.zeros(n_grid, int), n_grid)
+    F = evaluate(X, amp_rows(n_grid, spec["on"]), m, sfr)
+    if not np.all(np.isfinite(F)):
+        raise FloatingPointError(f"photometry emulator: non-finite photometry in {name}")
+    ln_scale = float(np.max(np.log(np.maximum(F, 1e-300))))
+    spatial_base = {n: np.asarray(base_np[n]).reshape(-1, int(layout.n_per_pixel[n]))[0]
+                    for n in layout.spatial_names}
+    amp_values = {n: (refs[n] if n == spec["on"] else offs[n]) for n in amps}
+    for a in axes:
+        a["nodes"] = np.asarray(a["nodes"], dtype=float)
+    return {"name": name,
+            "amp": {"kind": "param", "name": spec["on"],
+                    "scale": AMPLITUDE_PARAMS[spec["on"]], "ref": refs[spec["on"]]},
+            "axes": axes, "table": None, "ln_scale": ln_scale,
+            "conditional": {"shared": [(cands[k]["name"], cands[k]["component"],
+                                        cands[k]["n_per_pixel"]) for k in shared_k],
+                            "spatial_base": spatial_base, "amp_values": amp_values,
+                            "grid_shape": shape, "grid_points": grid}}
 
 
 def _check_linear(spec, evaluate, random_X, amp_rows, overrides, refs, offs, amps,
@@ -914,31 +1071,54 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
         rng = np.random.default_rng(1)
         lo, hi = layout.bounds()
         all_idx = np.arange(model.ndim)
-        p = {}
+        # galaxy-wide parameters (shared in the scene or in the spectral
+        # model) take one value per evaluation, as in a fit: drawn once per
+        # chunk of pixels
+        spec_shared = {nm for nm in model.theta_index
+                       if nm not in layout.spatial_names
+                       or getattr(sm.parameters.get(nm), "shared", False)}
+        chunk = n if not spec_shared else min(n, 512)
+        n = (n // chunk) * chunk
         drawn = {}
-        for name, v in base.items():
-            if name in model.theta_index:
-                idx = all_idx[model.theta_index[name]].reshape(-1)
-                spatial = name in layout.spatial_names
-                npp = int(layout.n_per_pixel[name]) if spatial else idx.size
-                comp = np.arange(idx.size) % npp if spatial else np.arange(idx.size)
-                cols = []
-                for c in range(npp):
-                    sel = idx[comp == c]
-                    a, b = float(lo[sel].min()), float(hi[sel].max())
-                    cols.append(rng.uniform(a, b, n))
-                X = np.stack(cols, axis=1)
-                drawn[name] = X
-                p[name] = jnp.asarray(X.reshape(-1), dtype=_float_dtype())
-            elif name in layout.spatial_names:
-                npp = int(layout.n_per_pixel[name])
-                p[name] = jnp.broadcast_to(v.reshape(-1, npp)[0], (n, npp)).reshape(-1)
-            else:
-                p[name] = v
-        full = np.log(np.maximum(np.asarray(
-            jax.jit(lambda q: _spectral_model_fluxes(q, sm, projection, n))(p)), 1e-38))
-        approx = np.log(np.maximum(np.asarray(
-            jax.jit(lambda q: emu.photometry(q, n))(p)), 1e-38))
+        for name in model.theta_index:
+            idx = all_idx[model.theta_index[name]].reshape(-1)
+            spatial = name in layout.spatial_names
+            npp = int(layout.n_per_pixel[name]) if spatial else idx.size
+            comp = np.arange(idx.size) % npp if spatial else np.arange(idx.size)
+            cols = []
+            for c in range(npp):
+                sel = idx[comp == c]
+                a, b = float(lo[sel].min()), float(hi[sel].max())
+                if name in spec_shared:
+                    v = np.repeat(rng.uniform(a, b, n // chunk), chunk)
+                else:
+                    v = rng.uniform(a, b, n)
+                cols.append(v)
+            drawn[name] = np.stack(cols, axis=1)
+
+        def chunk_params(s):
+            p = {}
+            for name, v in base.items():
+                if name in drawn:
+                    X = drawn[name][s:s + chunk]
+                    p[name] = jnp.asarray(X[0] if name in spec_shared else X.reshape(-1),
+                                          dtype=_float_dtype())
+                elif name in layout.spatial_names:
+                    npp = int(layout.n_per_pixel[name])
+                    p[name] = jnp.broadcast_to(v.reshape(-1, npp)[0], (chunk, npp)).reshape(-1)
+                else:
+                    p[name] = v
+            return p
+
+        f_full = jax.jit(lambda q: _spectral_model_fluxes(q, sm, projection, chunk))
+        f_emu = jax.jit(lambda q: emu.photometry(q, chunk, sm=sm, projection=projection))
+        full, approx = [], []
+        for s0 in range(0, n, chunk):
+            q = chunk_params(s0)
+            full.append(np.asarray(f_full(q)))
+            approx.append(np.asarray(f_emu(q)))
+        full = np.log(np.maximum(np.concatenate(full), 1e-38))
+        approx = np.log(np.maximum(np.concatenate(approx), 1e-38))
         err = np.abs(approx - full)
         worst = int(np.argmax(err.max(axis=1)))
         out["random"] = {"median": np.median(err, axis=0),
