@@ -112,18 +112,23 @@ def test_amplitude_map_is_an_exact_change_of_variables(scene, shared):
               - np.asarray(con(u - h * d), dtype=float)) / (2 * h)
         jv = np.asarray(jv, dtype=float)
         assert np.all(np.abs(fd - jv) <= 2e-2 * np.abs(jv).max() + 1e-3), np.abs(fd - jv).max()
-    # sampler coordinates far out on either side map inside the box and back
-    # (round trip only where float32 resolves theta from the bound: the bare
-    # sigmoid saturates at |v| ~ 16 too)
+    # sampler coordinates far out on either side map inside the box and back.
+    # Round trip only where float32 resolves theta from the bounds: y beyond
+    # the flux level reachable inside the box (or far below the noise) needs
+    # |v| >> 16, where the bare sigmoid saturates too and theta is the bound.
     u = jnp.asarray(rng.normal(scale=2.0, size=model.ndim), dtype=jnp.float32)
+    n_checked = 0
     for y in (-40.0, -5.0, 0.0, 5.0, 300.0, 3e4):
         uy = u.at[jnp.asarray(idx)].set(y)
         th = np.asarray(con(uy), dtype=float)
         assert np.all((th >= lo) & (th <= hi))
         assert np.all(np.isfinite(np.asarray(jax.grad(lp)(uy))))
-        if y > -10:
-            back = np.asarray(unc(jnp.asarray(th, dtype=jnp.float32)))[idx]
-            np.testing.assert_allclose(back, y, rtol=1e-4, atol=1e-3)
+        t = (th[idx] - lo[idx]) / (hi[idx] - lo[idx])
+        ok = (t > 1e-3) & (t < 1 - 1e-3)
+        back = np.asarray(unc(jnp.asarray(th, dtype=jnp.float32)))[idx]
+        np.testing.assert_allclose(back[ok], y, rtol=1e-4, atol=1e-3)
+        n_checked += int(ok.sum())
+    assert n_checked >= 3 * len(idx)
 
 
 @pytest.mark.parametrize("beta", [1.0, 0.01])
