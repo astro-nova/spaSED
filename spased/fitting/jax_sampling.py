@@ -2538,7 +2538,9 @@ def estimate_shared_block(observations, model, sps, u_map=None,
             e = jnp.zeros_like(u_map).at[int(i)].set(1.0)
             rows.append(np.asarray(hvp(e), dtype=np.float64)[shared_idx])
         H = np.stack(rows)
-        bad = ~(np.all(np.isfinite(H), axis=1) & np.all(np.isfinite(H), axis=0))
+        # rows = Hessian-vector products along each shared parameter; replacing
+        # a row also replaces its column
+        bad = ~np.all(np.isfinite(H), axis=1)
         if bad.any():
             # A non-finite second derivative (a kink or 0 * inf in the forward
             # model's second-order AD) does not affect NUTS, which uses first
@@ -2613,6 +2615,7 @@ def estimate_coarse_correction(observations, model, sps,
                                eig_floor=1e-6,
                                estimation_dtype="float32",
                                beta=1.0,
+                               progress=None,
                                verbose=None):
     """Coarse curvature ``S = V^T A V`` for the coarse-grid correction.
 
@@ -2654,6 +2657,8 @@ def estimate_coarse_correction(observations, model, sps,
         Temperature of the target ``prior x likelihood**beta`` (as
         ``run_jax_nuts(..., beta=...)``); use the ``mass_chol`` built with the
         same ``beta``. Default 1.
+    progress : bool, optional
+        tqdm bar over the Hessian-vector products. Default: ``verbose``.
 
     Returns
     -------
@@ -2719,6 +2724,9 @@ def estimate_coarse_correction(observations, model, sps,
         S = np.zeros((n_coarse, n_coarse))
         t0 = time.time()
         n_fd = 0
+        show = bool(verbose) if progress is None else bool(progress)
+        bar = (_tqdm(total=n_coarse, desc=f"coarse correction (beta {float(beta):g})")
+               if show and HAS_TQDM else None)
         for j in range(n_coarse):
             S[:, j] = np.asarray(column(j), dtype=np.float64)
             if not np.all(np.isfinite(S[:, j])):
@@ -2728,8 +2736,12 @@ def estimate_coarse_correction(observations, model, sps,
                     raise FloatingPointError(
                         f"estimate_coarse_correction: gradient not finite near the "
                         f"reference along coarse direction {j}")
-            if verbose and j == 9:
+            if bar is not None:
+                bar.update(1)
+            elif verbose and j == 9:
                 print(f"  estimated {(time.time() - t0) / 10 * n_coarse / 60:.1f} min")
+        if bar is not None:
+            bar.close()
         duration = time.time() - t0
         u_ref_bare = np.asarray(log_posterior_fn.u_ref)
         if n_fd:

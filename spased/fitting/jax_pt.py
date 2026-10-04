@@ -481,6 +481,14 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             ident = np.arange(N)
             last_end = np.full(N, -1)
             trips = 0
+            rbar = None
+            if lvl >= 1:
+                try:
+                    from tqdm.auto import tqdm
+                    rbar = tqdm(total=n_sw, desc=(f"PT round {r} ({N} replicas)" if respace
+                                                  else f"PT step sizes ({N} replicas)"))
+                except ImportError:
+                    pass
             for s in range(n_sw):
                 out = run_sweep(n_done, da)
                 n_done += 1
@@ -489,6 +497,15 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 nls.append(out["n_leapfrog"])
                 Vs.append(out["V"])
                 trips += out["trip"]
+                if rbar is not None:
+                    rbar.update(1)
+                    rbar.set_postfix(refresh=False, s_per_sweep=f"{out['seconds']:.1f}",
+                                     leapfrog=f"{np.mean(out['n_leapfrog'][1:]):.0f}/"
+                                              f"{np.max(out['n_leapfrog'][1:])}",
+                                     acc1=f"{out['acceptance'][-1]:.2f}",
+                                     lockstep=f"{out['lockstep']:.2f}")
+            if rbar is not None:
+                rbar.close()
             eps = np.exp(da["log_eps_bar"])
             with np.errstate(invalid="ignore"):
                 rej = 1.0 - np.nanmean(np.asarray(sp), axis=0)
@@ -642,7 +659,8 @@ def build_tempered_preconditioners(observations, model, sps, spatial_priors=None
               if shared_block else None)
         cc = estimate_coarse_correction(
             observations, model, sps, mass_chol=mass_chol, spatial_priors=spatial_priors,
-            shared_coupling=sc, patch=patch, beta=float(b), verbose=lvl >= 2)
+            shared_coupling=sc, patch=patch, beta=float(b), progress=lvl >= 1,
+            verbose=lvl >= 2)
         out.append({"beta": float(b), "mass_chol": np.asarray(mass_chol),
                     "shared_coupling": sc, "coarse_correction": cc})
         if lvl >= 1:
