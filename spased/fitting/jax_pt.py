@@ -1558,6 +1558,11 @@ def pt_feasibility(observations, model, sps, spatial_priors=None, preconditioner
                                preconditioners=preconditioners, warmup_rounds=rounds,
                                step_adapt_sweeps=0, max_replicas=max_replicas,
                                verbose=verbose, **kwargs)
+    if not any(r.get("respaced") for r in res["rounds"]):
+        if verbosity(verbose, model) >= 1:
+            print("[feasibility] no ladder round finished (time budget?): no projection; "
+                  "continue with pt_feasibility(..., continue_from=result)")
+        return res, None
     return res, project_pt_cost(res, target_rejection=kwargs.get("target_rejection", 0.3),
                                 verbose=verbosity(verbose, model) >= 1)
 
