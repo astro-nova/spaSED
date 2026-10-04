@@ -68,9 +68,11 @@ LN10 = float(np.log(10.0))
 # s_b (zero stays zero, errors there are absolute), logarithmic above it
 # (relative errors). s_b is set from the data: NOISE_SCALE x the band's smallest
 # pixel uncertainty at the term's largest amplitude in the prior box, kept
-# within SCALE_RANGE of the band's brightest table flux.
+# within SCALE_RANGE of the band's brightest table flux. With the refinement
+# target (~2e-3 in y) the absolute tolerance below s_b is ~0.01 sigma even at
+# the largest amplitude; above it the error is relative.
 TABLE_FORMAT = "asinh-1"
-NOISE_SCALE = 0.1
+NOISE_SCALE = 5.0
 SCALE_RANGE = (1e-12, 1e-2)
 # Parameters the photometry is proportional to (scale of the parameter).
 AMPLITUDE_PARAMS = {"logmass": "log10", "mass": "linear",
@@ -1298,10 +1300,13 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
 
     1. Random pixels with every free parameter uniform over its prior box
        (SFH, metallicity, dust, AGN, ...; amplitudes too), every band:
-       ``|Delta flux| / sigma_b`` with ``sigma_b`` the band's smallest pixel
-       uncertainty (median, 99th percentile, max; ``dsigma_*``), and as a
-       supplement ``|Delta ln flux|`` where the exact flux is at least
-       ``sigma_b`` (``median``, ``p99``, ``max``; ``measurable_fraction``).
+       ``|Delta flux| / sigma_b`` where the exact flux is below ``10 sigma_b``
+       (dark and faint bands; ``sigma_b`` the band's smallest pixel
+       uncertainty; ``dsigma_median/p99/max``, ``faint_fraction``), and
+       ``|Delta ln flux|`` where it is at least ``sigma_b`` (``median``,
+       ``p99``, ``max``; ``measurable_fraction``). Absolute errors of fluxes
+       far above the noise (e.g. amplitudes near the top of the prior box) are
+       covered by the relative error.
        A non-finite prediction fails the validation (``FloatingPointError``).
     2. For each parameter vector in ``thetas``: predicted images with and
        without the emulator, ``max |Delta| / sigma`` per band, and the
@@ -1383,7 +1388,10 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
                 raise FloatingPointError("validate_photometry_emulator: the exact model "
                                          "gave non-finite photometry at random points")
             sig = np.where(np.isfinite(sigma_b) & (sigma_b > 0), sigma_b, np.nan)
-            dsig = np.abs(approx - full) / sig                        # every point and band
+            # absolute errors where they matter: fluxes up to 10 sigma (dark and
+            # faint bands, false emission); brighter fluxes by relative error
+            faint = full < 10 * sig
+            dsig = np.where(faint, np.abs(approx - full) / sig, np.nan)
             measurable = full >= sig
             with np.errstate(divide="ignore", invalid="ignore"):
                 rel = np.abs(np.log(np.maximum(approx, 1e-300)) - np.log(np.maximum(full, 1e-300)))
@@ -1402,6 +1410,7 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
                              "dsigma_p99": stats(dsig, "p99"),
                              "dsigma_max": stats(dsig, "max"),
                              "measurable_fraction": measurable.mean(axis=0),
+                             "faint_fraction": faint.mean(axis=0),
                              "band_noise": sigma_b,
                              "worst_point": {k: np.round(v[worst], 4)
                                              for k, v in drawn.items()}}
@@ -1409,14 +1418,15 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
                 wp = {k: (float(v[0]) if v.size == 1 else v.tolist())
                       for k, v in out["random"]["worst_point"].items()}
                 print(f"[emulator] random points over the prior box, every band: |Delta flux| "
-                      f"in units of the band's smallest pixel sigma, and |Delta ln flux| "
-                      f"where the flux is >= that sigma (largest error at {wp}):")
+                      f"in units of the band's smallest pixel sigma where the flux is "
+                      f"< 10 sigma, and |Delta ln flux| where it is >= sigma (largest "
+                      f"absolute error at {wp}):")
                 r = out["random"]
                 for b, name in enumerate(emu.band_names):
-                    print(f"   {name:>12s}  |dF|/sigma median {r['dsigma_median'][b]:.1e} "
-                          f"p99 {r['dsigma_p99'][b]:.1e} max {r['dsigma_max'][b]:.1e};  "
-                          f"|d ln F| p99 {r['p99'][b]:.1e} max {r['max'][b]:.1e} "
-                          f"({100 * r['measurable_fraction'][b]:.0f}% measurable)")
+                    print(f"   {name:>12s}  F < 10 sigma ({100 * r['faint_fraction'][b]:.0f}%): "
+                          f"|dF|/sigma p99 {r['dsigma_p99'][b]:.1e} max {r['dsigma_max'][b]:.1e};"
+                          f"  F >= sigma ({100 * r['measurable_fraction'][b]:.0f}%): |d ln F| "
+                          f"p99 {r['p99'][b]:.1e} max {r['max'][b]:.1e}")
 
         out["thetas"] = []
         for th in ([] if thetas is None else thetas):

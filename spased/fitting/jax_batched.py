@@ -363,13 +363,13 @@ def global_sampler_preflight(observations, model, sps, spatial_priors=None,
             print("[preflight] emulator: " + out["emulator"].describe().replace("\n", "\n    "))
             acc = out["emulator_accuracy"]["random"]
             print("[preflight] emulator error at random points over the prior box, every "
-                  "band: |dF| in units of the band's smallest pixel sigma, and |d ln F| "
-                  "where F >= that sigma:")
+                  "band: |dF| in units of the band's smallest pixel sigma where F < 10 sigma, "
+                  "|d ln F| where F >= sigma:")
             for b, name in enumerate(out["emulator"].band_names):
-                print(f"   {name:>12s}  |dF|/sigma p99 {acc['dsigma_p99'][b]:.1e} "
-                      f"max {acc['dsigma_max'][b]:.1e};  |d ln F| p99 {acc['p99'][b]:.1e} "
-                      f"max {acc['max'][b]:.1e} ({100 * acc['measurable_fraction'][b]:.0f}% "
-                      "measurable)")
+                print(f"   {name:>12s}  F < 10 sigma ({100 * acc['faint_fraction'][b]:.0f}%): "
+                      f"|dF|/sigma p99 {acc['dsigma_p99'][b]:.1e} max {acc['dsigma_max'][b]:.1e};"
+                      f"  F >= sigma ({100 * acc['measurable_fraction'][b]:.0f}%): |d ln F| p99 "
+                      f"{acc['p99'][b]:.1e} max {acc['max'][b]:.1e}")
         elif build_emulator:
             print(f"[preflight] emulator: not available - {out['emulator_error']}")
     return out
