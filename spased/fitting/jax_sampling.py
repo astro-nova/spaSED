@@ -1120,6 +1120,7 @@ def assess_inverse_mass_matrix(observations, model, sps,
                                n_power_iter=None,
                                rng_seed=0,
                                estimation_dtype="float32",
+                               amplitude_map=None,
                                verbose=None):
     """Curvature-based check of the geometry NUTS will see.
 
@@ -1169,6 +1170,10 @@ def assess_inverse_mass_matrix(observations, model, sps,
         Deprecated (power iteration was replaced by Lanczos).
     estimation_dtype : {"float32", "float64", None}, optional
         Precision of the HVPs. Default ``"float32"``.
+    amplitude_map : dict, optional
+        From :func:`~spased.models.amplitude_map.build_amplitude_map`: work in
+        its flux-level coordinates for amplitude parameters (the sampler must
+        use the same map). Default None.
 
     Returns
     -------
@@ -1198,7 +1203,7 @@ def assess_inverse_mass_matrix(observations, model, sps,
 
     with use_float_dtype(est_dtype):
         log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
-            observations, sps, spatial_priors=spatial_priors,
+            observations, sps, amplitude_map=amplitude_map, spatial_priors=spatial_priors,
             whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
             shared_coupling=shared_coupling,
             coarse_correction=coarse_correction,
@@ -1531,7 +1536,8 @@ def estimate_block_diag_inverse_mass_matrix(observations, model, sps,
 
 def _gn_prior_diag_contributions(model, u_map, spatial_priors,
                                   theta_index, n_y, n_x,
-                                  pixel_block_indices, layout):
+                                  pixel_block_indices, layout,
+                                  bijection_override=None):
     """Analytical spatial-prior + bijection log-Jacobian additions to block diagonals.
 
     Spatial priors covered: ``GMRFPrior`` (per-pixel diagonal of the
@@ -1554,6 +1560,10 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
         contribution.
     bij_add : ndarray of shape ``(n_pix, n_block)``
         Per-(pixel, block-column) bijection log-Jacobian Hessian contribution.
+
+    ``bijection_override = (idx, fprime, neg_logjac_diag)`` replaces the
+    analytic values at entries whose bare coordinate is not the elementwise
+    bijection (an amplitude map).
     """
     from ..priors import GMRFPrior, RadialAGNPrior
 
@@ -1597,6 +1607,10 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
         fprime[mask3] = np.exp(np.minimum(-u_np[mask3], 50.0))
         theta_np[mask3] = all_hi[mask3] - fprime[mask3]
     # Identity (ttype == 0): fprime = 1, neg_logjac_diag = 0 — already set.
+    if bijection_override is not None:
+        o_idx, o_fp, o_nlj = bijection_override
+        fprime[o_idx] = o_fp
+        neg_logjac_diag[o_idx] = o_nlj
 
     # 4-connected neighbor counts on the pixel grid.
     nbr = np.zeros((n_y, n_x), dtype=np.float64)
@@ -1653,6 +1667,30 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
     return gmrf_add.astype(np.float32), bij_add.astype(np.float32)
 
 
+def _amplitude_bijection_override(model, amplitude_map, constrain_fn, ldj_fn, u_map):
+    """``(idx, d theta / d u, -d^2 ln|J| / du^2)`` at the amplitude-mapped
+    entries (``None`` without a map), for :func:`_gn_prior_diag_contributions`.
+
+    A mapped entry depends on its own coordinate and its pixel's other
+    parameters only, so a tangent along one amplitude parameter (all pixels
+    at once) returns every pixel's diagonal value.
+    """
+    if amplitude_map is None:
+        return None
+    u = jnp.asarray(u_map, dtype=_float_dtype())
+    neg_ldj_grad = jax.grad(lambda x: -ldj_fn(x))
+    idx_all, fp_all, nlj_all = [], [], []
+    for name in amplitude_map["names"]:
+        idx = np.arange(model.ndim)[model.layout.theta_index[name]]
+        t = jnp.zeros_like(u).at[jnp.asarray(idx)].set(1.0)
+        _, dth = jax.jvp(constrain_fn, (u,), (t,))
+        _, h = jax.jvp(neg_ldj_grad, (u,), (t,))
+        idx_all.append(idx)
+        fp_all.append(np.asarray(dth, dtype=np.float64)[idx])
+        nlj_all.append(np.asarray(h, dtype=np.float64)[idx])
+    return np.concatenate(idx_all), np.concatenate(fp_all), np.concatenate(nlj_all)
+
+
 def _gn_parameter_prior_blocks(model, constrain_fn, u_map,
                                pixel_block_indices):
     """Return negative-log parameter-prior Hessian blocks in ``u`` space.
@@ -1668,19 +1706,19 @@ def _gn_parameter_prior_blocks(model, constrain_fn, u_map,
 
     u = jnp.asarray(u_map, dtype=_float_dtype())
     grad_fn = jax.grad(neg_log_prior_u)
-    flat_indices = jnp.asarray(pixel_block_indices).reshape(-1)
+    hvp = jax.jit(lambda t: jax.jvp(grad_fn, (u,), (t,))[1])
 
-    # Every supported parameter prior and every bare bijection is scalar and
-    # separable.  The Hessian is therefore diagonal, so H @ 1 returns its full
-    # diagonal in a single Hessian-vector product.
-    _, diagonal = jax.jvp(grad_fn, (u,), (jnp.ones_like(u),))
-    diagonal = diagonal[flat_indices]
+    # Every supported parameter prior is scalar and separable in theta, and
+    # the bare bijection is elementwise except for an amplitude map, which
+    # couples an amplitude entry to its own pixel's other parameters only.
+    # Pixels therefore never couple: one Hessian-vector product along a block
+    # slot (in every pixel at once) returns that column of every pixel's block.
     n_pix, n_block = pixel_block_indices.shape
     blocks = np.zeros((n_pix, n_block, n_block), dtype=np.float64)
-    diag_index = np.arange(n_block)
-    blocks[:, diag_index, diag_index] = np.asarray(diagonal).reshape(
-        n_pix, n_block)
-    return blocks
+    for k in range(n_block):
+        t = jnp.zeros_like(u).at[jnp.asarray(pixel_block_indices[:, k])].set(1.0)
+        blocks[:, :, k] = np.asarray(hvp(t), dtype=np.float64)[pixel_block_indices]
+    return 0.5 * (blocks + np.transpose(blocks, (0, 2, 1)))
 
 
 def estimate_gn_block_diag_imm(observations, model, sps,
@@ -2207,6 +2245,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
                                     coupling_weights="coherent",
                                     coupling_rcond=1e-6,
                                     beta=1.0,
+                                    amplitude_map=None,
                                     verbose=None):
     """Fast EXACT Gauss-Newton per-pixel block IMM via factorization.
 
@@ -2298,6 +2337,10 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
         Gauss-Newton term is scaled by ``beta`` (priors unchanged), for
         sampling a tempered posterior (``run_jax_nuts(..., beta=...)``).
         Default 1.
+    amplitude_map : dict, optional
+        From :func:`~spased.models.amplitude_map.build_amplitude_map`: work in
+        its flux-level coordinates for amplitude parameters (the sampler must
+        use the same map). Default None.
 
     Returns
     -------
@@ -2329,7 +2372,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
         # Bare-bijection coordinates (no whiten / mass_chol), matching the slow
         # estimator: the GN block lives in this unconstrained u-space.
         bare_log_posterior, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
-            observations, sps, spatial_priors=spatial_priors)
+            observations, sps, amplitude_map=amplitude_map, spatial_priors=spatial_priors)
 
         param_layout = model.layout
         theta_index = param_layout.theta_index
@@ -2415,7 +2458,10 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
     if _add_gmrf or _add_bij:
         gmrf_add, bij_add = _gn_prior_diag_contributions(
             model, u_map, spatial_priors, theta_index, n_y, n_x,
-            pixel_block_indices, layout)
+            pixel_block_indices, layout,
+            bijection_override=_amplitude_bijection_override(
+                model, amplitude_map, constrain_fn,
+                bare_log_posterior.log_det_jacobian_u, u_map))
         diag_add = ((gmrf_add if _add_gmrf else 0.0)
                     + (bij_add if _add_bij else 0.0))
         diag_idx = np.arange(n_block)
@@ -2451,7 +2497,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
 def estimate_shared_block(observations, model, sps, u_map=None,
                           spatial_priors=None, min_curvature=1.0,
                           estimation_dtype="float32", beta=1.0, fd_step=1e-2,
-                          verbose=None):
+                          amplitude_map=None, verbose=None):
     """Dense preconditioning block for the free shared parameters.
 
     The per-pixel ``mass_chol`` blocks never include shared parameters, so
@@ -2491,6 +2537,10 @@ def estimate_shared_block(observations, model, sps, u_map=None,
     fd_step : float, optional
         Step in ``u`` for the central gradient differences that replace
         Hessian rows whose exact (second-order AD) value is not finite.
+    amplitude_map : dict, optional
+        From :func:`~spased.models.amplitude_map.build_amplitude_map`: work in
+        its flux-level coordinates for amplitude parameters (the sampler must
+        use the same map). Default None.
 
     Returns
     -------
@@ -2514,7 +2564,7 @@ def estimate_shared_block(observations, model, sps, u_map=None,
     est_dtype = _resolve_estimation_dtype(estimation_dtype)
     with use_float_dtype(est_dtype):
         log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
-            observations, sps, spatial_priors=spatial_priors)
+            observations, sps, amplitude_map=amplitude_map, spatial_priors=spatial_priors)
         if float(beta) != 1.0:
             log_posterior_fn = _tempered_log_posterior(log_posterior_fn, float(beta))
         if u_map is None:
@@ -2550,7 +2600,7 @@ def estimate_shared_block(observations, model, sps, u_map=None,
             labels = [f"{name}[{c}]" if model.layout.spec(name).n > 1 else name
                       for name, c in shared_layout]
             lp_c, _, _ = model.build_log_posterior_fn(
-                observations, sps, spatial_priors=spatial_priors, u_ref=u_map)
+                observations, sps, amplitude_map=amplitude_map, spatial_priors=spatial_priors, u_ref=u_map)
             if float(beta) != 1.0:
                 lp_c = _tempered_log_posterior(lp_c, float(beta))
             grad_c = jax.jit(jax.grad(lambda z: -lp_c(z)))
@@ -2616,6 +2666,7 @@ def estimate_coarse_correction(observations, model, sps,
                                estimation_dtype="float32",
                                beta=1.0,
                                progress=None,
+                               amplitude_map=None,
                                verbose=None):
     """Coarse curvature ``S = V^T A V`` for the coarse-grid correction.
 
@@ -2659,6 +2710,10 @@ def estimate_coarse_correction(observations, model, sps,
         same ``beta``. Default 1.
     progress : bool, optional
         tqdm bar over the Hessian-vector products. Default: ``verbose``.
+    amplitude_map : dict, optional
+        From :func:`~spased.models.amplitude_map.build_amplitude_map`: work in
+        its flux-level coordinates for amplitude parameters (the sampler must
+        use the same map). Default None.
 
     Returns
     -------
@@ -2677,7 +2732,7 @@ def estimate_coarse_correction(observations, model, sps,
 
     with use_float_dtype(est_dtype):
         log_posterior_fn, _, _ = model.build_log_posterior_fn(
-            observations, sps, spatial_priors=spatial_priors,
+            observations, sps, amplitude_map=amplitude_map, spatial_priors=spatial_priors,
             whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
             shared_coupling=shared_coupling,
             u_ref="init" if u_ref is None else u_ref)

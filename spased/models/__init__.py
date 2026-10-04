@@ -21,6 +21,7 @@ try:
     from .photometry_emulator import (PhotometryEmulator, build_photometry_emulator,
                                       validate_photometry_emulator,
                                       emulator_log_weights)
+    from .amplitude_map import build_amplitude_map
 except ImportError:
     pass
 
@@ -36,6 +37,7 @@ __all__ = ["ProspectorParams",
            "PhotometryEmulator",
            "build_photometry_emulator",
            "validate_photometry_emulator", "emulator_log_weights",
+           "build_amplitude_map",
            "initialize_logmass_from_image",
            "fit_sersic_2d",
            "DEFAULT_ML_RATIOS",

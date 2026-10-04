@@ -77,6 +77,10 @@ spased/
     parameter_layout.py     # ParameterLayout: field-shaped params, flat theta contract, prior bounds/scales, block indices
     pixel_grid.py           # PixelGrid (model spatial grid definition)
     initialization.py       # Sersic fitting and logmass initialization from images
+    amplitude_map.py        # flux-level sampling coordinate for amplitude parameters (declared by
+                            # components via Parameter.amplitude): y = v + a, a = flux in noise units
+                            # (log-like below the noise, linear above); triangular, exact Jacobian;
+                            # build_amplitude_map -> build_log_posterior_fn(amplitude_map=...)
     photometry_emulator.py  # per-run photometry emulator: sum of terms, exact amplitude x table
                             # (stellar mass per SSP age/bin from the exact SFH, young-window SFRs,
                             # absolute AGN amplitudes); terms with many galaxy-wide (shared)

@@ -253,10 +253,11 @@ class SpeculatorContinuum(Emitter):
         if mass_param in ("auto", "logmass"):
             names["logmass"] = Parameter(
                 "logmass", OPTIONAL if mass_param == "auto" else None,
-                "log10 Msun", "total stellar mass formed")
+                "log10 Msun", "total stellar mass formed", amplitude="log10")
         if mass_param in ("auto", "mass"):
             names["mass"] = Parameter("mass", OPTIONAL if mass_param == "auto" else None,
-                                      "Msun", "total stellar mass formed")
+                                      "Msun", "total stellar mass formed",
+                                      amplitude="linear")
         if self.young_split:
             names["gas_logu"] = Parameter("gas_logu", -2.0, "log10 U",
                                           "ionisation parameter (young nebular continuum)")

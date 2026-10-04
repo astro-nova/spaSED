@@ -163,6 +163,13 @@ class Parameter:
     shared : bool
         Must be one value for the whole scene (e.g. ``zred``).  Returned as a
         scalar (``n == 1``) or ``(n,)`` array instead of per-pixel.
+    amplitude : {"", "log10", "linear"}
+        Set when the component's output (and everything normalized to it) is
+        proportional to ``10**value`` (``"log10"``) or ``value``
+        (``"linear"``): an absolute normalization such as ``logmass`` or
+        ``log_lagn_5500``. Samplers may use a coordinate adapted to the
+        flux level for these parameters (``build_amplitude_map``); ratios to
+        another amplitude are not amplitudes.
     """
     name: str
     default: object = None
@@ -170,6 +177,7 @@ class Parameter:
     doc: str = ""
     n: int = 1
     shared: bool = False
+    amplitude: str = ""
 
 
 @dataclass(frozen=True)
@@ -1015,6 +1023,20 @@ class SpectralModel:
             g = g * (w[:, None]**2 / lightspeed)            # -> 1/Hz
             lnu = lnu + out.line_lum @ g.T
         return w, lnu
+
+    def amplitude_parameters(self):
+        """``{name: "log10" | "linear"}``: the parameters some component
+        declares as its absolute normalization (``Parameter.amplitude``)."""
+        out = OrderedDict()
+        for c in self.components:
+            for spec in c.parameters:
+                if spec.amplitude and spec.name in self.parameters:
+                    if out.get(spec.name, spec.amplitude) != spec.amplitude:
+                        raise ValueError(f"Parameter '{spec.name}' declared as a "
+                                         f"{out[spec.name]} and a {spec.amplitude} "
+                                         "amplitude")
+                    out[spec.name] = spec.amplitude
+        return out
 
     def parameter_table(self):
         """List of dicts describing all parameters (name, n, default, units, owners)."""

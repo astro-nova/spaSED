@@ -238,10 +238,12 @@ class SSPStars(Emitter):
                                                 "width of the metallicity distribution")
         if mass_param in ("auto", "logmass"):
             params["logmass"] = Parameter("logmass", OPTIONAL if mass_param == "auto" else None,
-                                          "log10 Msun", "total stellar mass formed")
+                                          "log10 Msun", "total stellar mass formed",
+                                          amplitude="log10")
         if mass_param in ("auto", "mass"):
             params["mass"] = Parameter("mass", OPTIONAL if mass_param == "auto" else None,
-                                       "Msun", "total stellar mass formed")
+                                       "Msun", "total stellar mass formed",
+                                       amplitude="linear")
         for spec in self.sfh.parameters:
             params.setdefault(spec.name, spec)
         self.parameters = list(params.values())

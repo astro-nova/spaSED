@@ -136,7 +136,8 @@ class ContinuitySFH(Derived):
 
         super().__init__(
             _f, name=name,
-            parameters=[Parameter("logmass", None, "log10 Msun", "total mass formed"),
+            parameters=[Parameter("logmass", None, "log10 Msun", "total mass formed",
+                                  amplitude="log10"),
                         Parameter("logsfr_ratios", 0.0, "log10", "log10 SFR_j/SFR_j+1", n=nbins - 1),
                         Parameter("zred", 0.0, "", "redshift", shared=True)],
             outputs_quantities=["sfr_young", "mass_formed"])

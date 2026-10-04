@@ -336,7 +336,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     else:
         rng = np.random.default_rng(int(rng_seed))
         key = jax.random.PRNGKey(int(rng_seed))
-        n0 = int(initial_replicas if n_replicas == "auto" else n_replicas)
+        n0 = (min(int(initial_replicas), int(max_replicas)) if n_replicas == "auto"
+              else int(n_replicas))
         if n0 < 3:
             raise ValueError("replica_exchange: need at least 3 replicas")
         probe = np.asarray(target["sample_reference"](rng, max(32, batch_size)))
@@ -632,7 +633,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
 
 def build_tempered_preconditioners(observations, model, sps, spatial_priors=None,
                                    betas=(1.0, 0.1, 0.01, 0.001), patch=5,
-                                   shared_block="auto", gn_kwargs=None, verbose=None):
+                                   shared_block="auto", amplitude="auto", gn_kwargs=None,
+                                   verbose=None):
     """Per-temperature preconditioners for :func:`run_replica_exchange`.
 
     At every ``beta``, for the target ``prior x likelihood**beta`` at
@@ -645,35 +647,55 @@ def build_tempered_preconditioners(observations, model, sps, spatial_priors=None
     (:func:`~spased.fitting.jax_sampling.estimate_coarse_correction`).
     Replicas use the band nearest their temperature in ``ln beta``.
 
+    All of it is built in the flux-level coordinates of the amplitude
+    parameters (:func:`~spased.models.amplitude_map.build_amplitude_map`,
+    scaled to each ``beta``), which the bands then sample in.
+
     Parameters
     ----------
     shared_block : "auto" or bool
         ``"auto"``: whenever the model has free shared parameters.
+    amplitude : "auto" or bool
+        Flux-level coordinates for the free spatial parameters the spectral
+        model declares as amplitudes. ``"auto"``: whenever there are any;
+        ``True`` raises if there are none.
 
     Returns
     -------
-    list of dict ``{"beta", "mass_chol", "shared_coupling", "coarse_correction"}``
+    list of dict ``{"beta", "mass_chol", "shared_coupling", "coarse_correction",
+    "amplitude_map"}``
     """
     from .jax_sampling import (estimate_gn_block_diag_imm_fast, estimate_coarse_correction,
                                estimate_shared_block)
+    from ..models.amplitude_map import build_amplitude_map
     lvl = verbosity(verbose, model)
     if shared_block == "auto":
         shared_block = any(n in model.theta_index for n in model.layout.shared_names)
+    amap = None
+    if amplitude:
+        amap = build_amplitude_map(observations, model, sps, beta=1.0, verbose=lvl >= 1)
+        if not amap["names"]:
+            if amplitude is True:
+                raise ValueError("amplitude=True: the model has no free spatial "
+                                 "amplitude parameter")
+            amap = None
     out = []
     for b in betas:
         t0 = time.time()
+        # the spatial response does not depend on beta; only the scale does
+        am = None if amap is None else dict(amap, beta=float(b))
         mass_chol, _, _ = estimate_gn_block_diag_imm_fast(
             observations, model, sps, spatial_priors=spatial_priors, beta=float(b),
-            verbose=lvl >= 2, **(gn_kwargs or {}))
+            amplitude_map=am, verbose=lvl >= 2, **(gn_kwargs or {}))
         sc = (estimate_shared_block(observations, model, sps, spatial_priors=spatial_priors,
-                                    beta=float(b), verbose=lvl >= 2)
+                                    beta=float(b), amplitude_map=am, verbose=lvl >= 2)
               if shared_block else None)
         cc = estimate_coarse_correction(
             observations, model, sps, mass_chol=mass_chol, spatial_priors=spatial_priors,
             shared_coupling=sc, patch=patch, beta=float(b), progress=lvl >= 1,
-            verbose=lvl >= 2)
+            amplitude_map=am, verbose=lvl >= 2)
         out.append({"beta": float(b), "mass_chol": np.asarray(mass_chol),
-                    "shared_coupling": sc, "coarse_correction": cc})
+                    "shared_coupling": sc, "coarse_correction": cc, "amplitude_map": am})
         if lvl >= 1:
             ev = cc["eigenvalues"]
             print(f"[preconditioners] beta = {b:g}: built in {(time.time() - t0) / 60:.1f} "
@@ -760,7 +782,8 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
         lp, con, uncon = model.build_log_posterior_fn(
             observations, sps, spatial_priors=spatial_priors,
             mass_chol=pc.get("mass_chol"), shared_coupling=pc.get("shared_coupling"),
-            coarse_correction=pc.get("coarse_correction"), u_ref="init")
+            coarse_correction=pc.get("coarse_correction"),
+            amplitude_map=pc.get("amplitude_map"), u_ref="init")
         cc = pc.get("coarse_correction")
         if cc is not None and not np.allclose(np.asarray(cc["u_ref"]),
                                               np.asarray(lp.u_ref), atol=1e-4):

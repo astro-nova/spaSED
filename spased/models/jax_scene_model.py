@@ -1090,7 +1090,8 @@ class JaxSceneModel:
                                shared_coupling=None,
                                coarse_correction=None,
                                u_ref=None,
-                               include_transform_jacobian=True):
+                               include_transform_jacobian=True,
+                               amplitude_map=None):
         """Build a pure JAX log-posterior function for HMC sampling.
 
         The returned log-posterior operates in **unconstrained space** via
@@ -1219,6 +1220,15 @@ class JaxSceneModel:
             default ``True`` for sampling in unconstrained coordinates. Set
             it to ``False`` to optimize the posterior density defined in
             physical parameter space while retaining this parameterization.
+        amplitude_map : dict, optional
+            From :func:`~spased.models.amplitude_map.build_amplitude_map`:
+            amplitude parameters (``logmass``, ``log_lagn_5500``, ...) get a
+            flux-level bare coordinate, ``~`` their bijection coordinate below
+            the noise and linear in the amplitude above it (an exact,
+            triangular change of variables; the posterior is unchanged). It
+            becomes the bare ``u`` of those entries, so ``mass_chol``,
+            ``shared_coupling``, ``coarse_correction`` and ``u_ref`` must be
+            estimated with the same map.
 
         Returns
         -------
@@ -1321,19 +1331,22 @@ class JaxSceneModel:
                           theta)))
             return u
 
-        def log_det_jacobian(u):
-            """Sum of log|d(theta_i)/d(u_i)| over all dimensions."""
+        def ldj_terms(u):
+            """log|d(theta_i)/d(u_i)| per dimension."""
             # type 1 (sigmoid): log(width) + log(sig(u)) + log(1-sig(u))
             #   = log(width) - softplus(-u) - softplus(u)
             # type 2 (exp): log(exp(u)) = u
             # type 3 (neg-exp): log(exp(-u)) = -u
             # type 0: log(1) = 0
-            ldj = jnp.where(ttype_j == 1,
-                            log_w_j - jax.nn.softplus(-u) - jax.nn.softplus(u),
-                  jnp.where(ttype_j == 2, u,
-                  jnp.where(ttype_j == 3, -u,
-                            0.0)))
-            return jnp.sum(ldj)
+            return jnp.where(ttype_j == 1,
+                             log_w_j - jax.nn.softplus(-u) - jax.nn.softplus(u),
+                   jnp.where(ttype_j == 2, u,
+                   jnp.where(ttype_j == 3, -u,
+                             0.0)))
+
+        def log_det_jacobian(u):
+            """Sum of log|d(theta_i)/d(u_i)| over all dimensions."""
+            return jnp.sum(ldj_terms(u))
 
         # Capture references for the closure. The layout is immutable, so a
         # posterior already built cannot change under it.
@@ -1351,6 +1364,37 @@ class JaxSceneModel:
 
         def spatial_log_prior(theta):
             return spatial_priors.log_prior(layout.unpack(theta), layout)
+
+        # ---- Flux-level coordinate for amplitude parameters ----
+        # Replaces the bare coordinate of each mapped entry (triangular in the
+        # pixel's other parameters; see models/amplitude_map.py). Everything
+        # below (reparameterizations, centering) sees it as the bare u.
+        if amplitude_map is not None:
+            if not is_spectral_model(sps):
+                raise NotImplementedError(
+                    "amplitude_map needs a SpectralModel (not a legacy basis)")
+            from .amplitude_map import make_amplitude_transform
+            base_constrain, base_unconstrain = constrain, unconstrain
+            amp_constrain_ldj, amp_unconstrain, _ = make_amplitude_transform(
+                amplitude_map, layout, ttype, safe_lo, safe_hi, widths,
+                lambda th: _unpack_scene_params(th, layout)[0],
+                lambda p, proj: _spectral_model_fluxes(p, sps, proj, n_pix),
+                combined_filter_matrix, sps, len(observations))
+
+            def constrain_ldj(u):
+                return amp_constrain_ldj(u, base_constrain, ldj_terms)
+
+            def constrain(u):
+                return constrain_ldj(u)[0]
+
+            def unconstrain(theta):
+                return amp_unconstrain(theta, base_unconstrain)
+
+            def log_det_jacobian(u):
+                return constrain_ldj(u)[1]
+        else:
+            def constrain_ldj(u):
+                return constrain(u), log_det_jacobian(u)
 
         # ---- Whitening reparameterization for GMRF-coupled spatial params ----
         whiten_gmrf = whiten_gmrf or {}
@@ -1677,9 +1721,10 @@ class JaxSceneModel:
             u_eff = apply_whitening(apply_mass_transform(apply_coarse(u)))
             if centered:
                 u_eff = u_ref_j + u_eff
-            lnp_jacobian = (log_det_jacobian(u_eff) - ldj_ref
-                            if include_transform_jacobian else 0.0)
-            return constrain(u_eff), lnp_jacobian
+            if not include_transform_jacobian:
+                return constrain(u_eff), 0.0
+            theta, ldj = constrain_ldj(u_eff)
+            return theta, ldj - ldj_ref
 
         def log_posterior(u):
             theta, lnp_jacobian = _sampler_point(u)
@@ -1729,13 +1774,16 @@ class JaxSceneModel:
             curvature estimators differentiate exactly the prior the sampler
             sees, without the data term.
             """
-            theta = constrain(u)
-            lnp = parameter_log_prior(theta) + log_det_jacobian(u)
+            theta, ldj = constrain_ldj(u)
+            lnp = parameter_log_prior(theta) + ldj
             if spatial_priors is not None:
                 lnp = lnp + spatial_log_prior(theta)
             return lnp
 
         log_posterior.log_prior_u = log_prior_u
+        # Bare-coordinate bijection log-Jacobian (amplitude map included).
+        log_posterior.log_det_jacobian_u = log_det_jacobian
+        log_posterior.amplitude_map = amplitude_map
 
         # Wrap the elementwise bijection so callers convert in/out of the
         # sampling space (whitened-z + per-pixel-w + u_ref offset) rather

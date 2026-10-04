@@ -115,7 +115,8 @@ class AGNDisk(Emitter):
         self.channels = {channel: ChannelInfo("continuum", False)}
         if normalization == "absolute":
             self.parameters = [Parameter("log_lagn_5500", -10.0, "log10 Lsun",
-                                         "AGN lambda L_lambda at 5500 AA")]
+                                         "AGN lambda L_lambda at 5500 AA",
+                                         amplitude="log10")]
         else:
             self.requires = ["ln_L5500_intrinsic"]
             if amplitude == "log":
@@ -201,7 +202,8 @@ class AGNLines(Emitter):
         self.channels = {channel: ChannelInfo("lines", False)}
         if normalization == "absolute":
             self.parameters = [Parameter("log_lhbeta_agn", 0.0, "log10 Lsun",
-                                         "AGN narrow-line Hbeta luminosity")]
+                                         "AGN narrow-line Hbeta luminosity",
+                                         amplitude="log10")]
         elif normalization == "mass":
             self.parameters = [Parameter("agn_elum", 0.0, "Lsun/Msun",
                                          "AGN Hbeta luminosity per Msun formed")]
@@ -260,7 +262,8 @@ class AGNTorus(Emitter):
         self.channels = {channel: ChannelInfo("continuum", False)}
         if normalization == "absolute":
             self.parameters = [Parameter("log_ltorus", 0.0, "log10 Lsun",
-                                         "torus bolometric luminosity")]
+                                         "torus bolometric luminosity",
+                                         amplitude="log10")]
         elif normalization == "fagn":
             self.parameters = [Parameter("fagn", 1e-5, "",
                                          "L_torus / L_bol of the stars (FSPS)")]
@@ -384,7 +387,8 @@ class AGNBroadLines(Emitter):
             if baldwin:
                 raise ValueError("baldwin=True needs normalization='disk'")
             self.parameters = [Parameter("log_lhbeta_broad", 0.0, "log10 Lsun",
-                                         "broad H-beta luminosity")]
+                                         "broad H-beta luminosity",
+                                         amplitude="log10")]
         else:
             raise ValueError("normalization must be 'disk' or 'absolute'")
         if isinstance(width, str):
@@ -542,7 +546,8 @@ class AGNTorusTable(Emitter):
         self.normalization = normalization
         self.channel = channel
         self.channels = {channel: ChannelInfo("continuum", False)}
-        norm_params = {"absolute": [Parameter("log_ltorus", 0.0, "log10 Lsun", "torus luminosity")],
+        norm_params = {"absolute": [Parameter("log_ltorus", 0.0, "log10 Lsun", "torus luminosity",
+                                               amplitude="log10")],
                        "fagn": [Parameter("fagn", 1e-5, "", "L_torus / L_bol of the stars")],
                        "disk": [Parameter("agn_cf", 0.5, "", "torus covering factor")]}
         if normalization not in norm_params:
