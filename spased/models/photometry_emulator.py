@@ -957,7 +957,13 @@ def _check_linear(spec, evaluate, random_X, amp_rows, overrides, refs, offs, amp
             expect = 2.0
         F0 = evaluate(X, a0, m0, s0) - F_off
         F1 = evaluate(X, a1, m0, s0) - F_off
-        dev = np.max(np.abs(F1 - expect * F0) / (expect * np.abs(F0) + 1e-300))
+        # relative to each row's brightest band: a band the term does not emit
+        # into (e.g. blueward of the Lyman limit) must not decide the test
+        floor = 1e-6 * np.max(np.abs(F0), axis=1, keepdims=True)
+        rel = np.abs(F1 - expect * F0) / (expect * (np.abs(F0) + floor) + 1e-300)
+        dev = np.max(rel)
+        detail = (f"; per band max deviation {np.round(np.max(rel, axis=0), 4).tolist()}, "
+                  f"median term flux per band {np.median(np.abs(F0), axis=0).tolist()}")
     else:
         ja = rng.integers(0, n_j, n)
         jb = (ja + 1 + rng.integers(0, max(n_j - 1, 1), n)) % n_j
@@ -967,13 +973,17 @@ def _check_linear(spec, evaluate, random_X, amp_rows, overrides, refs, offs, amp
         Fa = evaluate(X, a0, ma, sa) - F_off
         Fb = evaluate(X, a0, mb, sb) - F_off
         Fab = evaluate(X, a0, ma + mb, sa + sb) - F_off
-        dev = np.max(np.abs(Fab - Fa - Fb) / (np.abs(Fa) + np.abs(Fb) + 1e-300))
+        tot = np.abs(Fa) + np.abs(Fb)
+        floor = 1e-6 * np.max(tot, axis=1, keepdims=True)
+        rel = np.abs(Fab - Fa - Fb) / (tot + floor + 1e-300)
+        dev = np.max(rel)
+        detail = f"; per band max deviation {np.round(np.max(rel, axis=0), 4).tolist()}"
     if not np.isfinite(dev) or dev > 1e-3:
         what = spec["on"] if spec["kind"] == "param" else spec["name"]
         raise NotImplementedError(
             f"photometry emulator: the photometry is not linear in {what} (relative "
-            f"deviation {dev:.1e}); e.g. AGN broad lines with a Baldwin effect. Not "
-            "emulated.")
+            f"deviation {dev:.1e}{detail}); e.g. AGN broad lines with a Baldwin effect. "
+            "Not emulated.")
 
 
 def _build_term(name, spec, js, axes_k, cands, bps, n_nodes, z_subdiv, max_table_mb,
