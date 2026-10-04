@@ -373,22 +373,34 @@ class PhotometryEmulator:
                 table = _pad_cubic(table, d, xp=jnp)
         return table.reshape((-1, 1, F.shape[-1]))
 
+    def conditional_tables(self, params, sm, projection):
+        """``{term index: table}`` of the conditional terms at the shared
+        values in ``params`` (to evaluate them once and pass them to several
+        ``photometry`` calls with ``tables=``)."""
+        return {i: self._conditional_table(t, params, sm, projection)
+                for i, t in enumerate(self.terms) if t.get("conditional")}
+
     def photometry(self, params, n_pix, sm=None, projection=None,
-                   chunk_elements=1 << 24):
+                   chunk_elements=1 << 24, tables=None):
         """Band fluxes ``(n_pix, n_band)`` in maggies from a scene params dict.
 
         ``sm`` and ``projection`` (the scene's spectral model and filter
         projection) are needed by conditional terms, which recompute their
-        table from the exact model at the current shared parameters.
+        table from the exact model at the current shared parameters, unless
+        ``tables`` (from ``conditional_tables`` at the same shared values)
+        supplies them.
         """
         dev_all = self._device()
         cache = {}
         total = None
-        for t, dev in zip(self.terms, dev_all):
+        for i, (t, dev) in enumerate(zip(self.terms, dev_all)):
             if t.get("conditional"):
-                if sm is None or projection is None:
+                if tables is not None:
+                    dev = dict(dev, table=tables[i])
+                elif sm is None or projection is None:
                     raise ValueError("emulator: conditional terms need sm= and projection=")
-                dev = dict(dev, table=self._conditional_table(t, params, sm, projection))
+                else:
+                    dev = dict(dev, table=self._conditional_table(t, params, sm, projection))
             A = self._amplitudes(t, params, n_pix, cache)
             x = self._axis_values(t["axes"], params, n_pix)
             f = _term_flux(dev, t["axes"], x, A, chunk_elements)

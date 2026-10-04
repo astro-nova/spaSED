@@ -1382,6 +1382,8 @@ class JaxSceneModel:
                 combined_filter_matrix, sps, len(observations))
 
             def constrain_ldj(u):
+                # (theta, ldj, projection or None): a projection whose emulator
+                # tables the map already evaluated, for the likelihood to reuse
                 return amp_constrain_ldj(u, base_constrain, ldj_terms)
 
             def constrain(u):
@@ -1394,7 +1396,7 @@ class JaxSceneModel:
                 return constrain_ldj(u)[1]
         else:
             def constrain_ldj(u):
-                return constrain(u), log_det_jacobian(u)
+                return constrain(u), log_det_jacobian(u), None
 
         # ---- Whitening reparameterization for GMRF-coupled spatial params ----
         whiten_gmrf = whiten_gmrf or {}
@@ -1668,10 +1670,11 @@ class JaxSceneModel:
                 a_ref_list.append(w * r)
                 chi2_ref += float(jnp.sum(w * r * r))
 
-        def physical_log_likelihood(theta):
+        def physical_log_likelihood(theta, projection=None):
             # --- Forward model (operates on physical theta) ---
             predictions = jax_predict(theta, sps, obs_data_list, layout,
-                                      combined_filter_matrix)
+                                      combined_filter_matrix if projection is None
+                                      else projection)
 
             # --- Chi-squared likelihood ---
             # The Gaussian normalization terms -- n_data*log(2*pi) and
@@ -1711,10 +1714,10 @@ class JaxSceneModel:
                 lnp = lnp + spatial_log_prior(theta) - lnp_spatial_ref
             return lnp
 
-        def physical_log_posterior(theta):
+        def physical_log_posterior(theta, projection=None):
             # Direct evaluation avoids saturated sigmoid derivatives during
             # MAP optimization, including at an exact physical boundary.
-            return physical_log_prior(theta) + physical_log_likelihood(theta)
+            return physical_log_prior(theta) + physical_log_likelihood(theta, projection)
 
         def _sampler_point(u):
             # Coarse correction, mass transform, whitening, reference shift.
@@ -1722,26 +1725,26 @@ class JaxSceneModel:
             if centered:
                 u_eff = u_ref_j + u_eff
             if not include_transform_jacobian:
-                return constrain(u_eff), 0.0
-            theta, ldj = constrain_ldj(u_eff)
-            return theta, ldj - ldj_ref
+                return constrain(u_eff), 0.0, None
+            theta, ldj, projection = constrain_ldj(u_eff)
+            return theta, ldj - ldj_ref, projection
 
         def log_posterior(u):
-            theta, lnp_jacobian = _sampler_point(u)
-            return physical_log_posterior(theta) + lnp_jacobian
+            theta, lnp_jacobian, projection = _sampler_point(u)
+            return physical_log_posterior(theta, projection) + lnp_jacobian
 
         def sampler_log_prior(u):
             """Prior part of ``log_posterior(u)``: parameter + spatial
             priors + bijection log-Jacobian, relative to the reference."""
-            theta, lnp_jacobian = _sampler_point(u)
+            theta, lnp_jacobian, _ = _sampler_point(u)
             return physical_log_prior(theta) + lnp_jacobian
 
         def sampler_log_likelihood(u):
             """Data part of ``log_posterior(u)`` (-0.5 chi2, in delta-chi2
             form when centered). ``log_prior(u) + log_likelihood(u)`` equals
             ``log_posterior(u)``; tempered samplers use the split."""
-            theta, _ = _sampler_point(u)
-            return physical_log_likelihood(theta)
+            theta, _, projection = _sampler_point(u)
+            return physical_log_likelihood(theta, projection)
 
         log_posterior.log_prior = sampler_log_prior
         log_posterior.log_likelihood = sampler_log_likelihood
@@ -1774,7 +1777,7 @@ class JaxSceneModel:
             curvature estimators differentiate exactly the prior the sampler
             sees, without the data term.
             """
-            theta, ldj = constrain_ldj(u)
+            theta, ldj, _ = constrain_ldj(u)
             lnp = parameter_log_prior(theta) + ldj
             if spatial_priors is not None:
                 lnp = lnp + spatial_log_prior(theta)

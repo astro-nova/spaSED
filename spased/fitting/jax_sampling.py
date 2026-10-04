@@ -1202,7 +1202,7 @@ def assess_inverse_mass_matrix(observations, model, sps,
     est_dtype = _resolve_estimation_dtype(estimation_dtype)
 
     with use_float_dtype(est_dtype):
-        log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
+        log_posterior_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
             observations, sps, amplitude_map=amplitude_map, spatial_priors=spatial_priors,
             whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
             shared_coupling=shared_coupling,
@@ -1254,6 +1254,8 @@ def assess_inverse_mass_matrix(observations, model, sps,
 
         top_dir_u = bare_direction(len(ritz) - 1)
         soft_dir_u = bare_direction(0)
+        # physical values at the assessed point (u_map, else the reference)
+        theta_np = np.asarray(constrain_fn(z_ref), dtype=np.float64)
 
     lam_min, lam_max = float(ritz[0]), float(ritz[-1])
     res_min, res_max = float(resid[0]), float(resid[-1])
@@ -1339,7 +1341,6 @@ def assess_inverse_mass_matrix(observations, model, sps,
                   "reference.")
 
     if verbose:
-        theta_np = np.asarray(model.theta, dtype=np.float64)
         for title, bp, entries, d in (
                 ("stiffest direction (lambda_max)", by_param, top_entries, top_dir_u),
                 ("softest direction (lambda_min)", soft_by_param, soft_entries, soft_dir_u)):

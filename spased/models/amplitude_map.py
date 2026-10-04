@@ -213,6 +213,21 @@ def _freeze_emulator(projection, sps, params, n_pix):
     return dataclasses.replace(projection, emulator=emu2)
 
 
+class _EmulatorWithTables:
+    """An emulator whose conditional tables were evaluated once (inside one
+    density evaluation) and are reused by every ``photometry`` call."""
+
+    def __init__(self, emu, tables):
+        self._emu, self._tables = emu, tables
+
+    def __getattr__(self, name):
+        return getattr(self._emu, name)
+
+    def photometry(self, params, n_pix, sm=None, projection=None, **kw):
+        return self._emu.photometry(params, n_pix, sm=sm, projection=projection,
+                                    tables=self._tables, **kw)
+
+
 def make_amplitude_transform(amap, layout, ttype, lo, hi, width, unpack, photometry,
                              projection, sps, n_filters):
     """Build the coordinate for ``JaxSceneModel.build_log_posterior_fn``.
@@ -222,7 +237,10 @@ def make_amplitude_transform(amap, layout, ttype, lo, hi, width, unpack, photome
     ``photometry(params, projection) -> (n_pix, n_filters)`` the scene's own.
 
     Returns ``constrain_ldj(u, base_constrain, base_ldj_terms) -> (theta,
-    ldj)`` and ``unconstrain(theta, base_unconstrain) -> u``.
+    ldj, projection)`` and ``unconstrain(theta, base_unconstrain) -> u``.
+    ``projection`` is not None with ``shared="current"`` and an emulator with
+    conditional terms: the projection whose tables the scale already
+    evaluated at ``theta``'s galaxy-wide values, for the likelihood to reuse.
     """
     _check(amap, layout, n_filters)
     dtype = _float_dtype()
@@ -240,7 +258,11 @@ def make_amplitude_transform(amap, layout, ttype, lo, hi, width, unpack, photome
     sqrt_w = jnp.asarray(amap["sqrt_w"], dtype=dtype)
     ln_beta = float(np.log(amap["beta"]))
 
-    if amap.get("shared", "reference") == "current":
+    current = amap.get("shared", "reference") == "current"
+    emu = getattr(projection, "emulator", None)
+    share_tables = current and emu is not None and any(t.get("conditional")
+                                                       for t in emu.terms)
+    if current:
         # galaxy-wide parameters at their current values (none of them is mapped)
         shared, proj_c = {}, projection
     else:
@@ -251,7 +273,15 @@ def make_amplitude_transform(amap, layout, ttype, lo, hi, width, unpack, photome
         ref_params.update(xd_fields)
         proj_c = _freeze_emulator(projection, sps, ref_params, n_pix)
 
-    def ln_scale(theta):
+    def projection_at(theta):
+        """With ``shared="current"``: the projection with the emulator's
+        conditional tables evaluated once at ``theta``'s galaxy-wide values."""
+        if not share_tables:
+            return proj_c
+        tables = emu.conditional_tables(dict(unpack(theta)), sps, projection)
+        return dataclasses.replace(projection, emulator=_EmulatorWithTables(emu, tables))
+
+    def ln_scale(theta, proj_c):
         """``C`` per amplitude entry: ``ln a = ln10 (x - x_d) + C``."""
         params = dict(unpack(theta))
         params.update(shared)
@@ -335,16 +365,19 @@ def make_amplitude_transform(amap, layout, ttype, lo, hi, width, unpack, photome
 
     def constrain_ldj(u, base_constrain, base_ldj_terms):
         theta0 = base_constrain(u)
-        C = ln_scale(theta0)
+        # galaxy-wide values of theta0 are final (only amplitude entries change)
+        proj = projection_at(theta0)
+        C = ln_scale(theta0, proj)
         v = solve_v(u[idx_j], C)
         theta = theta0.at[idx_j].set(b(v))
         # dx/dy = b'(v) / g'(v); base_ldj_terms gives ln b'(v) at the entries
         terms = base_ldj_terms(u.at[idx_j].set(v))
-        return theta, jnp.sum(terms) - jnp.sum(log_gprime(v, C))
+        return (theta, jnp.sum(terms) - jnp.sum(log_gprime(v, C)),
+                proj if share_tables else None)
 
     def unconstrain(theta, base_unconstrain):
         u0 = base_unconstrain(theta)
-        C = ln_scale(theta)
+        C = ln_scale(theta, projection_at(theta))
         x = theta[idx_j]
         a = jnp.exp(jnp.minimum(LN10 * (x - xd_a) + C, _ELL_MAX))
         return u0.at[idx_j].add(a)

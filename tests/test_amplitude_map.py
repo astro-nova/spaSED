@@ -196,10 +196,16 @@ def test_tempered_preconditioners_with_conditional_emulator(tmp_path, monkeypatc
         model.emulator = None
         _, _, unc_exact = model.build_log_posterior_fn(obs, sm, amplitude_map=amap)
         model.emulator = emu
-        _, _, unc_emu = model.build_log_posterior_fn(obs, sm, amplitude_map=amap)
+        lp_emu, con_emu, unc_emu = model.build_log_posterior_fn(obs, sm, amplitude_map=amap)
         a_exact = np.asarray(unc_exact(th) - unc_bare(th))
         a_emu = np.asarray(unc_emu(th) - unc_bare(th))
         np.testing.assert_allclose(a_emu, a_exact, rtol=2e-2, atol=1e-3)
+        # "current": the likelihood reuses the tables the scale evaluated
+        u = unc_emu(th) + 0.1
+        ll = float(lp_emu.log_likelihood(u))
+        ll_direct = float(lp_emu.physical.log_likelihood(con_emu(u)))
+        assert abs(ll - ll_direct) <= 1e-4 * max(1.0, abs(ll_direct)), (ll, ll_direct)
+        assert np.all(np.isfinite(np.asarray(jax.grad(lp_emu)(u))))
 
     pcs = build_tempered_preconditioners(obs, model, sm, betas=(1.0, 0.01), patch=2,
                                          verbose=0)
