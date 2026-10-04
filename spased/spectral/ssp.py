@@ -29,7 +29,7 @@ from . import data
 from .base import Emitter, Parameter, ChannelInfo, Output, OPTIONAL, LN10, matmul
 from .cosmology import age_of_universe_yr
 from .sfh import (BinSFH, ContinuityBins, ParametricSFH, age_grid_weights,
-                  window_sfrs, zred_to_agebins)
+                  window_sfrs_linear, zred_to_agebins)
 
 __all__ = ["SSPStars", "zinterp_weights", "mdf_weights"]
 
@@ -328,7 +328,7 @@ class SSPStars(Emitter):
             agebins = self.const("_agebins", xp)
             m = self.sfh.fractions(p, agebins, xp) * mass[:, None]          # (n_pix, n_b)
             sfr_bins = m / self.const("_dt", xp)[None, :]
-            sfr_young = window_sfrs(xp.log(xp.maximum(sfr_bins, 1e-30)), agebins, xp=xp)
+            sfr_young = window_sfrs_linear(sfr_bins, agebins, xp=xp)
         else:
             t_univ = age_of_universe_yr(p["zred"], xp=xp)
             frac, sfr_y = self.sfh.weights(p, self.const("_t", xp), self.const("_H", xp),

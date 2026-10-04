@@ -242,6 +242,29 @@ def test_binned_fixed_bins_match_brute_force():
                                rtol=1e-3)
 
 
+def test_bin_sfr_young_is_linear_and_keeps_empty_bins_at_zero():
+    """Young-window SFRs come straight from the linear bin SFRs: an empty bin
+    gives exactly 0 (not a 1e-30 floor through log/exp), positive bins match
+    the log route, and second derivatives are finite at an empty bin."""
+    from spased.spectral.sfh import window_sfrs_linear
+    sfr = np.array([[2.0, 0.5, 0.1]])
+    np.testing.assert_allclose(window_sfrs_linear(sfr, AGEBINS),
+                               window_sfrs(np.log(sfr), AGEBINS), rtol=1e-12)
+    sfh = BinnedSFH(agebins=AGEBINS, bins=DirichletBins(3))
+    sfh.bind(LOGAGE)
+    p = {"z_fraction": np.array([[1.0, 0.5]])}             # youngest bin empty
+    _, sfr_y = sfh.weights(p, None, None, None, 1.3e10, np)
+    assert sfr_y[0, 0] == 0.0
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+
+    def total(z):
+        _, s = sfh.weights({"z_fraction": z[None, :]}, None, None, None, 1.3e10, jnp)
+        return jnp.sum(s)
+    h = jax.hessian(total)(jnp.array([1.0, 0.5]))
+    assert np.all(np.isfinite(np.asarray(h)))
+
+
 def test_binned_zred_bins_and_dirichlet():
     sfh = BinnedSFH("zred", bins=DirichletBins(4))
     sfh.bind(LOGAGE)

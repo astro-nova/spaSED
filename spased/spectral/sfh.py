@@ -14,7 +14,7 @@ from .base import LN10, Derived, Parameter, matmul
 from .cosmology import age_of_universe_yr
 
 __all__ = ["YOUNG_WINDOWS_YR", "PROSPECTOR_ALPHA_AGEBINS",
-           "zred_to_agebins", "continuity_ln_sfrs", "window_sfrs",
+           "zred_to_agebins", "continuity_ln_sfrs", "window_sfrs", "window_sfrs_linear",
            "continuity_sfr_young", "ContinuitySFH",
            "BinSFH", "ContinuityBins", "DirichletBins",
            "ParametricSFH", "ExponentialSFH", "DelayedTauSFH", "ConstantSFH",
@@ -75,18 +75,29 @@ def continuity_ln_sfrs(logmass, logsfr_ratios, agebins, xp=np, clip=10.0):
 
 
 def window_sfrs(ln_sfr_bins, agebins, xp=np, windows=YOUNG_WINDOWS_YR):
-    """Mean SFR in each window from piecewise-constant bin SFRs.
+    """Mean SFR in each window from piecewise-constant bin SFRs (given as ln).
 
     Returns
     -------
     sfr : (n_pix, n_windows) Msun/yr
+    """
+    return window_sfrs_linear(xp.exp(ln_sfr_bins), agebins, xp=xp, windows=windows)
+
+
+def window_sfrs_linear(sfr_bins, agebins, xp=np, windows=YOUNG_WINDOWS_YR):
+    """:func:`window_sfrs` from linear bin SFRs ``(n_pix, n_bins)`` [Msun/yr].
+
+    Use this when the SFRs are already linear: a log/exp round trip through a
+    floor (``log(max(sfr, 1e-30))``) changes empty bins' SFR from 0 to the
+    floor and makes second derivatives overflow float32 (``1 / sfr^2``) for
+    nearly empty bins.
     """
     lo, hi = 10**agebins[:, 0], 10**agebins[:, 1]
     lo = xp.where(agebins[:, 0] <= 0.0, 0.0, lo)     # Prospector's 0 edge means t=0
     cols = []
     for w0, w1 in windows:
         overlap = xp.clip(xp.minimum(hi, w1) - xp.maximum(lo, w0), 0.0, None)
-        cols.append(matmul(xp.exp(ln_sfr_bins), overlap / (w1 - w0), xp))
+        cols.append(matmul(sfr_bins, overlap / (w1 - w0), xp))
     return xp.stack(cols, axis=1)
 
 
@@ -477,5 +488,5 @@ class BinnedSFH(ParametricSFH):
         per_age = matmul(frac, D, xp)
         tot = xp.maximum(xp.sum(per_age, axis=1, keepdims=True), 1e-30)
         dt = 10**ab[:, 1] - xp.where(ab[:, 0] <= 0.0, 0.0, 10**ab[:, 0])
-        sfr_young = window_sfrs(xp.log(xp.maximum(frac / dt[None, :], 1e-30)), ab, xp=xp)
+        sfr_young = window_sfrs_linear(frac / dt[None, :], ab, xp=xp)
         return per_age / tot, sfr_young
