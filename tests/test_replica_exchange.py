@@ -86,8 +86,10 @@ def test_unequal_bimodal_weights_across_preconditioners():
     assert not res["exploration_unresolved"]
 
 
-def test_correlated_gaussian_moments():
-    """Gaussian posterior with correlation 0.9: mean and covariance at beta = 1."""
+@pytest.mark.parametrize("kernel", ["nuts", "hmc"])
+def test_correlated_gaussian_moments(kernel):
+    """Gaussian posterior with correlation 0.9: mean and covariance at beta = 1
+    (NUTS and fixed-length HMC local moves)."""
     d, tau = 4, 3.0
     rng = np.random.default_rng(0)
     C = 0.09 * (0.1 * np.eye(d) + 0.9 * np.ones((d, d)))
@@ -102,7 +104,10 @@ def test_correlated_gaussian_moments():
     target = {"ndim": d, "V_theta": V, "sample_reference": sample,
               "bands": [_linear_band(1.0, mean, L, log_q, V),
                         _linear_band(0.01, np.zeros(d), np.full(d, tau), log_q, V)]}
-    res = replica_exchange(target, num_sweeps=2000, rng_seed=2, **SMALL)
+    res = replica_exchange(target, num_sweeps=2000, rng_seed=2, local_kernel=kernel, **SMALL)
+    if kernel == "hmc":
+        assert np.all(res["hmc_steps"][:, 1:] > 0)
+        assert np.all(res["n_leapfrog"][:, 1:] == res["hmc_steps"][:, 1:])
     x = res["samples"]
     sd = np.sqrt(np.diag(cov))
     assert np.all(np.abs(x.mean(axis=0) - mean) < 0.15 * sd)
@@ -135,12 +140,13 @@ def _field_target(n=4, lam=4.0, kappa=0.5, a=(0.6, -0.4), s=0.05):
     return log_q, V, sample, m, mass[0] / mass.sum()
 
 
-def test_spatially_coupled_field_region_probability():
+@pytest.mark.parametrize("kernel", ["nuts", "hmc"])
+def test_spatially_coupled_field_region_probability(kernel):
     log_q, V, sample, m, p1 = _field_target()
     target = {"ndim": m, "V_theta": V, "sample_reference": sample,
               "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)],
               "summary_matrix": np.full((m, 1), 1.0 / m), "summary_names": ["mean"]}
-    res = replica_exchange(target, num_sweeps=3000, rng_seed=3, **SMALL)
+    res = replica_exchange(target, num_sweeps=3000, rng_seed=3, local_kernel=kernel, **SMALL)
     in1 = res["samples"].mean(axis=1) > 0.1
     assert res["round_trips"] >= 30, res["round_trips"]
     assert abs(in1.mean() - p1) < 0.07, (in1.mean(), p1)
@@ -165,13 +171,15 @@ def test_checkpoint_continuation_is_exact(tmp_path):
     assert rest["tours"] == full["tours"]
 
 
-def test_warmup_stop_and_resume_is_exact():
+@pytest.mark.parametrize("kernel", ["nuts", "hmc"])
+def test_warmup_stop_and_resume_is_exact(kernel):
     """Stopping anywhere (inside warmup rounds, at round ends) and continuing
     from the result reproduces the uninterrupted run bit for bit."""
     log_q, V, sample, m, _ = _field_target(n=3)
     target = {"ndim": m, "V_theta": V, "sample_reference": sample,
               "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)]}
-    kw = dict(SMALL, warmup_rounds=(8, 8), step_adapt_sweeps=8, n_reference_draws=256)
+    kw = dict(SMALL, warmup_rounds=(8, 8), step_adapt_sweeps=8, n_reference_draws=256,
+              local_kernel=kernel)
     full = replica_exchange(target, num_sweeps=10, rng_seed=5, **kw)
     part = replica_exchange(target, num_sweeps=10, rng_seed=5, stop_after_sweeps=5, **kw)
     assert part["stopped_early"] and part["state"]["phase"] == "warmup"
@@ -190,6 +198,29 @@ def test_warmup_stop_and_resume_is_exact():
     assert zero["stopped_early"] and zero["state"]["sweep"] == 0
     again = replica_exchange(target, num_sweeps=10, continue_from=zero, **kw)
     np.testing.assert_array_equal(again["V"], full["V"])
+
+
+def test_switch_to_hmc_from_a_nuts_warmup_checkpoint():
+    """A NUTS warmup checkpoint continues with fixed-length HMC: integration
+    times are calibrated from the round's NUTS sweeps, step sizes readapt,
+    production uses HMC; a production result cannot switch kernels."""
+    log_q, V, sample, m, _ = _field_target(n=3)
+    target = {"ndim": m, "V_theta": V, "sample_reference": sample,
+              "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)]}
+    kw = dict(SMALL, warmup_rounds=(8, 8), step_adapt_sweeps=8, n_reference_draws=256)
+    part = replica_exchange(target, num_sweeps=10, rng_seed=7, stop_after_sweeps=5, **kw)
+    res = replica_exchange(target, num_sweeps=10, continue_from=part, local_kernel="hmc",
+                           **kw)
+    tr = res["rounds"][0]["trace"]
+    assert np.all(tr["hmc_steps"][:5] == 0)            # the NUTS sweeps before the stop
+    assert np.all(tr["hmc_steps"][5:, 1:] > 0)         # calibrated from them, then HMC
+    assert res["rounds"][1]["hmc_calibration_sweeps"] == 2
+    assert np.all(res["rounds"][1]["trace"]["hmc_steps"][:2] == 0)
+    assert np.all(res["rounds"][1]["trace"]["hmc_steps"][2:, 1:] > 0)
+    assert np.all(res["hmc_steps"][:, 1:] > 0) and np.all(np.isfinite(res["V"]))
+    assert res["settings"]["local_kernel"] == "hmc"
+    with pytest.raises(ValueError):
+        replica_exchange(target, num_sweeps=2, continue_from=res, local_kernel="nuts", **kw)
 
 
 def test_warmup_records_and_first_ladder():
