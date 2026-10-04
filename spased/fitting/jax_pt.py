@@ -24,13 +24,22 @@ band's sampling coordinates before moving, so replicas with different
 preconditioners exchange correctly (the swap ratio involves only ``V``, a
 density ratio, which does not depend on coordinates).
 
-Warmup runs in rounds of doubling length (Syed et al. 2021, JRSS-B 84, 321):
-after each round the ladder is respaced so that every neighbour pair has the
-same estimated rejection rate, and (``n_replicas="auto"``) the number of
-replicas is set from the estimated global communication barrier ``Lambda``
-by one rule, ``N = ceil(Lambda / target_rejection) + 1``. Step sizes adapt
-per replica by dual averaging. A last phase adapts step sizes on the final
-ladder; production then runs with everything frozen. Output: the ``beta = 1``
+The first ladder's hot rungs are placed from importance-weighted reference
+draws at the target pair rejection (geometric above), and replicas the
+weights support start from resampled draws. Warmup runs in rounds of
+doubling length (Syed et al. 2021, JRSS-B 84, 321): after each round the
+ladder is respaced from the second half's swap statistics so that every
+neighbour pair has the same estimated rejection rate, and
+(``n_replicas="auto"``) the number of replicas is set from the estimated
+global communication barrier ``Lambda`` by one rule, ``N = ceil(Lambda /
+target_rejection) + 1``. Step sizes adapt per replica by dual averaging;
+independence proposals from the reference run in the hottest replicas where
+they are accepted; preconditioners can be re-estimated from the bands'
+warmup states (experimental). A last phase adapts step sizes on the final
+ladder; production then runs with everything frozen. Every sweep's records
+are kept (movement split into local updates and swaps), the time budget
+covers the whole call, and runs stop and resume exactly in warmup or
+production. Output: the ``beta = 1``
 sample stream, the replicas' temperature paths (round trips, tours from the
 reference to ``beta = 1``), per-pair rejection rates and ``Lambda``, and
 regional-summary traces per temperature.
@@ -42,6 +51,7 @@ regional-summary traces per temperature.
 import os
 import pickle
 import time
+import warnings
 
 import numpy as np
 import jax
@@ -53,7 +63,7 @@ from ..utils.jax_dtype import float_dtype as _float_dtype
 from ..utils.verbosity import verbosity
 
 __all__ = ["replica_exchange", "run_replica_exchange", "build_tempered_preconditioners",
-           "pt_feasibility", "project_pt_cost", "pt_report", "compare_pt_runs",
+           "reestimate_preconditioners", "pt_feasibility", "project_pt_cost", "pt_report", "compare_pt_runs",
            "pt_emulator_check"]
 
 _HIGHEST = jax.lax.Precision.HIGHEST
@@ -219,6 +229,73 @@ def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, 
     return jax.jit(jax.vmap(one))
 
 
+def _ensure_compilation_cache(verbose):
+    """Persistent XLA compilation cache (``~/.cache/spased/jax``) unless the
+    user configured one: a band kernel takes ~150 s to compile."""
+    try:
+        if not jax.config.jax_compilation_cache_dir:
+            path = os.path.join(os.path.expanduser("~"), ".cache", "spased", "jax")
+            os.makedirs(path, exist_ok=True)
+            jax.config.update("jax_compilation_cache_dir", path)
+            if verbose:
+                print(f"[replica exchange] persistent compilation cache: {path}")
+    except Exception:                                   # pragma: no cover
+        pass
+
+
+def _ref_weights(Vr, b):
+    """Normalized importance weights of reference draws at temperature ``b``."""
+    lw = b * Vr
+    lw = lw - lw.max()
+    w = np.exp(lw)
+    return w / w.sum()
+
+
+def _pair_rejection(Vr, a, b):
+    """Exact swap rejection between temperatures ``a < b`` from weighted
+    reference draws: ``1 - E min(1, exp((b - a)(V_X - V_Y)))``, ``X ~ pi_a``,
+    ``Y ~ pi_b`` independent."""
+    wa, wb = _ref_weights(Vr, a), _ref_weights(Vr, b)
+    acc = np.exp(np.minimum(0.0, (b - a) * (Vr[:, None] - Vr[None, :])))
+    return float(1.0 - wa @ acc @ wb)
+
+
+def _first_ladder(Vr, n_total, target_rejection, min_ess):
+    """Hot rungs placed greedily at the target pair rejection from weighted
+    reference draws (while their importance ESS >= ``min_ess``), then a
+    geometric fill to 1. Returns ``(betas, n_hot)`` or None when no hot rung
+    can be placed (too few finite draws)."""
+    Vr = np.asarray(Vr, dtype=np.float64)
+    Vr = Vr[np.isfinite(Vr)]
+    if Vr.size < 2 * min_ess or n_total < 3:
+        return None
+    hot, a = [0.0], 0.0
+    while len(hot) < n_total - 2:
+        if _pair_rejection(Vr, a, 1.0) <= target_rejection:
+            break
+        lo, hi = (np.log(a) if a > 0 else -690.0), 0.0
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            if _pair_rejection(Vr, a, np.exp(mid)) < target_rejection:
+                lo = mid
+            else:
+                hi = mid
+        b = float(np.exp(lo))
+        w = _ref_weights(Vr, b)
+        if b <= a * (1.0 + 1e-9) or 1.0 / np.sum(w ** 2) < min_ess:
+            break
+        hot.append(b)
+        a = b
+    if len(hot) < 2:
+        return None
+    fill = np.geomspace(hot[-1], 1.0, n_total - len(hot) + 1)[1:]
+    return np.concatenate([hot, fill]), len(hot) - 1
+
+
+_TRACE_KEYS = ("V", "swap_prob", "acceptance", "n_leapfrog", "divergent", "seconds",
+               "top_summaries", "move_local", "move_swap", "independence_p", "groups")
+
+
 def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replicas=16,
                      target_rejection=0.3, min_replicas=4, max_replicas=256,
                      warmup_rounds=(16, 32, 64, 128), step_adapt_sweeps=64,
@@ -227,6 +304,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                      keep_every=10, keep_ladder_every=None, trace_every=5,
                      min_round_trips=10, time_budget=None, checkpoint_path=None,
                      checkpoint_every=50, continue_from=None, result_extras=None,
+                     n_reference_draws=1024, min_reference_ess=64,
+                     independence=True, independence_min_acceptance=0.02,
+                     reestimate_after=(), n_reestimate_states=3,
+                     stop_after_sweeps=None, call_start=None, compilation_cache=True,
                      rng_seed=0, verbose=1):
     """Adaptive non-reversible replica exchange on a generic target.
 
@@ -237,31 +318,43 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         ``beta`` (> 0, the temperature it was built for), ``to_u`` /
         ``to_theta`` (physical <-> sampling coordinates, JAX), ``log_ref(u)``
         (``ln q`` at ``theta(u)`` plus the log-Jacobian of ``theta(u)``,
-        up to a constant) and ``V(u)``; ``V_theta(theta)`` (the same ``V``
-        in physical coordinates, used for swaps); ``sample_reference(rng,
-        n)`` -> ``(n, ndim)`` independent physical draws from ``q`` (NumPy
-        ``Generator``). Optional: ``summary_matrix`` ``(ndim, n_summ)`` and
+        up to a constant) and ``V(u)`` (optional ``tempered(u, beta)``: both
+        in one evaluation); ``V_theta(theta)`` (the same ``V`` in physical
+        coordinates, used for swaps); ``sample_reference(rng, n)`` -> ``(n,
+        ndim)`` independent physical draws from ``q`` (NumPy ``Generator``).
+        Optional: ``summary_matrix`` ``(ndim, n_summ)`` and
         ``summary_names`` (default: theta itself); ``slice`` (dict:
         ``patterns``, ``n_per``, ``width``, ``max_steps``, ``lo``, ``hi``,
-        ``phys_log_ref(theta)``) for collective slice moves.
+        ``phys_log_ref(theta)``) for collective slice moves; ``rebuild``
+        (callable ``states_by_band -> (bands, extras)``) for
+        ``reestimate_after``.
     init_theta : (ndim,) or (k, ndim) array, optional
-        Physical starting states for the replicas with ``beta > 0`` (rows
-        used cyclically). Default: reference draws.
+        Physical starting states for the replicas too cold for the weighted
+        reference draws (rows used cyclically). Default: reference draws.
     n_replicas : "auto" or int
         ``"auto"``: after each warmup round ``N = ceil(Lambda /
         target_rejection) + 1``, clipped to ``[min_replicas, max_replicas]``
         (``ladder_capped`` in the result when the cap binds). An int fixes
         ``N``; the temperatures still adapt.
     initial_replicas : int
-        ``N`` for the first round with ``"auto"``. The first ladder is
-        geometric from ``beta_1 = 1 / sd(V)`` over reference draws (at most
-        0.1) to 1.
+        ``N`` for the first round with ``"auto"``.
+    n_reference_draws, min_reference_ess :
+        The first ladder: ``n_reference_draws`` draws from ``q`` with their
+        ``V``; hot rungs are placed one by one so that the exact pair
+        rejection computed from the importance-weighted draws equals
+        ``target_rejection``, as long as the weights at the new rung keep an
+        ESS of at least ``min_reference_ess``; the remaining rungs are
+        geometric up to 1 (fallback without hot rungs: geometric from
+        ``beta_1 = min(0.1, 1 / sd(V))``). Replicas at rungs the weights
+        support start from resampled weighted draws, colder ones from
+        ``init_theta``. The draws also set the summary scales of the movement
+        records (prior sd).
     target_rejection : float
-        Rejection per neighbour pair the replica count aims at. 0.3 trades a
-        round-trip rate within ~30% of the infinite-ladder limit against
-        ``~Lambda / 0.3`` replicas.
+        Rejection per neighbour pair the replica count aims at.
     warmup_rounds : sequence of int
-        Sweeps per adaptation round (ladder respaced after each).
+        Sweeps per adaptation round. The ladder is respaced after each round
+        from the swap statistics of its *second half* (states and step sizes
+        still adapt in the first half).
     step_adapt_sweeps : int
         Sweeps adapting step sizes on the final ladder.
     num_sweeps : int
@@ -272,40 +365,71 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         Replicas evaluated together (GPU memory bound); groups never mix
         preconditioner bands.
     keep_every, keep_ladder_every, trace_every : int
-        Keep the ``beta = 1`` state every ``keep_every`` production sweeps,
-        every replica's state every ``keep_ladder_every`` (None: never), and
-        every replica's summaries every ``trace_every`` (the ``beta = 1``
-        summaries and every replica's ``V`` are kept every sweep).
+        Production storage: the ``beta = 1`` state every ``keep_every``
+        sweeps, every replica's state every ``keep_ladder_every`` (None:
+        never), every replica's summaries every ``trace_every`` (``V``,
+        ``beta = 1`` summaries and movement records every sweep).
     min_round_trips : int
         Fewer production round trips set ``exploration_unresolved``.
+    independence : bool
+        Independence proposals from ``q`` (``theta' ~ q``, accepted with
+        ``min(1, exp(beta (V' - V)))``; one forward evaluation) before the
+        local moves: every replica in the first round, then the hottest
+        contiguous replicas whose mean acceptance in the previous round was at
+        least ``independence_min_acceptance``; frozen for production.
+    reestimate_after : sequence of int
+        Experimental: warmup round indices after which the target's
+        ``rebuild`` re-estimates each band's preconditioner from
+        ``n_reestimate_states`` states its replicas visited in the second
+        half of that round (physical states are kept; step sizes readapt in
+        the following rounds). Must leave at least one ladder round after.
     time_budget : float, optional
-        Seconds of production; stops after the sweep that exceeds it.
+        Seconds of wall time for the whole call, counted from
+        ``call_start`` (default: entry); checked before every sweep. On
+        expiry the run stops with a resumable checkpoint (warmup or
+        production) and ``stopped_early``; a single operation in progress
+        (a compilation, a preconditioner build) is not interrupted, and the
+        overrun is reported (``budget_overrun`` seconds).
+    stop_after_sweeps : int, optional
+        Stop (resumably) after this many sweeps in this call.
     checkpoint_path : str, optional
-        Pickle the result there after each warmup round and every
-        ``checkpoint_every`` production sweeps.
+        Pickle the result there after each warmup round, every
+        ``checkpoint_every`` sweeps and when stopping.
     continue_from : dict, optional
-        A previous result (or checkpoint) after warmup: continue production
-        exactly for ``num_sweeps`` more sweeps.
+        A previous result or checkpoint, in warmup or production: continue
+        exactly where it stopped (``num_sweeps`` production sweeps after
+        warmup ends).
+    compilation_cache : bool
+        Turn on JAX's persistent compilation cache when none is configured.
     result_extras : dict, optional
         Added to every result and checkpoint.
 
     Returns
     -------
     dict
-        ``betas``, ``step_size``, ``band_of_slot``, ``rounds`` (per warmup
-        round: ladder, rejection, ``Lambda``, sweeps, seconds), ``rejection``
-        (production, per pair), ``Lambda``, ``round_trips``, ``tours``
-        (arrivals at ``beta = 1`` of replicas that last visited the
-        reference) and ``tour_sweeps``; per production sweep ``V`` (n, N),
-        ``identity`` (n, N), ``acceptance``, ``n_leapfrog``, ``divergent``,
-        ``swap_prob`` (n, N - 1; NaN where not attempted),
-        ``top_summaries`` (n, n_summ), ``lockstep_efficiency``,
-        ``seconds``; ``summaries`` (n / trace_every, N, n_summ);
-        ``samples`` (``beta = 1`` states) with ``sample_sweeps``;
-        ``ladder_samples`` with ``ladder_sweeps``; ``exploration_unresolved``
-        and ``unresolved_reasons``; ``state`` (for ``continue_from``).
+        ``betas``, ``step_size``, ``band_of_slot``, ``first_ladder``,
+        ``rounds`` (per warmup round: ladder, second-half ``rejection`` and
+        ``attempts`` per pair, ``Lambda``, step sizes, acceptance, leapfrog
+        (mean and 90th percentile per slot), median local and swap movement
+        per slot, ``frozen_fraction``, ``independence_acceptance``, seconds,
+        and ``trace``: every sweep's records), ``timing`` (``setup``,
+        ``compile``, ``warmup``, ``production``, ``reestimation`` seconds),
+        ``rejection`` (production, per pair), ``Lambda``, ``round_trips``,
+        ``tours`` and ``tour_sweeps``; per production sweep ``V`` (n, N),
+        ``identity``, ``acceptance``, ``n_leapfrog``, ``divergent``,
+        ``swap_prob``, ``move_local`` / ``move_swap`` (RMS change of the
+        summaries in reference-sd units by the local update / by swaps, per
+        slot), ``independence_p``, ``groups`` (per group call: band, padded
+        size, replicas, max leapfrog, seconds, compiled), ``top_summaries``,
+        ``lockstep_efficiency``, ``seconds``; ``summaries``; ``samples``
+        with ``sample_sweeps``; ``ladder_samples`` with ``ladder_sweeps``;
+        ``exploration_unresolved`` and ``unresolved_reasons``; ``state``
+        (for ``continue_from``); ``stopped_early``.
     """
     lvl = verbosity(verbose)
+    call_start = time.time() if call_start is None else float(call_start)
+    if compilation_cache:
+        _ensure_compilation_cache(lvl >= 2)
     dtype = _float_dtype()
     ndim = int(target["ndim"])
     bands = list(target["bands"])
@@ -315,15 +439,28 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     V_theta = target["V_theta"]
     batch_size = int(batch_size)
     observe_all, names = _make_observer(target, batch_size)
+    extras = dict(result_extras or {})
+    reestimate_after = tuple(int(r) for r in (reestimate_after or ()))
+    if reestimate_after:
+        if "rebuild" not in target:
+            raise ValueError("reestimate_after needs a target with 'rebuild'")
+        if max(reestimate_after) >= len(tuple(warmup_rounds)) - 1:
+            raise ValueError("reestimate_after: leave at least one ladder round after "
+                             "the last re-estimation")
 
-    local_fns = [_make_local_kernel(b, target.get("slice"), V_theta, int(n_local),
-                                    max_tree_depth, ndim, dtype) for b in bands]
+    def kernels():
+        return [_make_local_kernel(b, target.get("slice"), V_theta, int(n_local),
+                                   max_tree_depth, ndim, dtype) for b in bands]
+
+    local_fns = kernels()
+    seen_shapes = set()
 
     # ---- state -------------------------------------------------------------
+    warm_state = None
     if continue_from is not None:
         st = dict(continue_from["state"])
-        if st.get("phase") != "production":
-            raise ValueError("continue_from: only results after warmup can be continued")
+        if st.get("phase") not in ("warmup", "production"):
+            raise ValueError("continue_from: unknown phase")
         if not np.allclose(np.asarray(continue_from["band_betas"]), band_betas):
             raise ValueError("continue_from: the preconditioner bands differ")
         rng = np.random.default_rng()
@@ -333,10 +470,22 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         eps = np.asarray(continue_from["step_size"], dtype=float)
         TH = jnp.asarray(st["theta"], dtype=dtype)
         V = np.asarray(st["V"], dtype=float)
+        if "S" in st:
+            S_cur = np.asarray(st["S"], dtype=float)
+            sd_ref = np.asarray(st["sd_ref"], dtype=float)
+            indep_mask = np.asarray(st["independence_mask"], dtype=bool)
+        else:                                   # result of an older version
+            _, S_cur = observe_all(TH)
+            sd_ref = np.ones(S_cur.shape[1])
+            indep_mask = np.zeros(len(betas), bool)
         ident = np.asarray(st["identity"]).copy()
         last_end = np.asarray(st["last_end"]).copy()
         rounds = list(continue_from["rounds"])
+        first_ladder = continue_from.get("first_ladder")
+        timing = dict(continue_from.get("timing", {}))
         prev = continue_from
+        if st["phase"] == "warmup":
+            warm_state = st["warm"]
     else:
         rng = np.random.default_rng(int(rng_seed))
         key = jax.random.PRNGKey(int(rng_seed))
@@ -344,60 +493,132 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
               else int(n_replicas))
         if n0 < 3:
             raise ValueError("replica_exchange: need at least 3 replicas")
-        probe = np.asarray(target["sample_reference"](rng, max(32, batch_size)))
-        Vq, _ = observe_all(jnp.asarray(probe, dtype=dtype))
-        Vq = Vq[np.isfinite(Vq)]
-        sd = float(np.std(Vq)) if Vq.size > 1 else 0.0
-        beta_1 = min(0.1, 1.0 / sd) if sd > 0 else 0.1
-        betas = _initial_ladder(n0, beta_1)
-        eps = np.full(n0, float(initial_step_size))
-        if init_theta is None:
-            starts = np.asarray(target["sample_reference"](rng, n0 - 1))
+        draws = np.asarray(target["sample_reference"](rng, max(int(n_reference_draws),
+                                                                batch_size)))
+        Vr, Sr = observe_all(jnp.asarray(draws, dtype=dtype))
+        ok = np.isfinite(Vr)
+        sd_ref = np.std(Sr[ok], axis=0) if ok.sum() > 1 else np.ones(Sr.shape[1])
+        sd_ref = np.where(sd_ref > 0, sd_ref, 1.0)
+        fl = _first_ladder(Vr, n0, float(target_rejection), float(min_reference_ess))
+        if fl is None:
+            sd = float(np.std(Vr[ok])) if ok.sum() > 1 else 0.0
+            beta_1 = min(0.1, 1.0 / sd) if sd > 0 else 0.1
+            betas, n_hot = _initial_ladder(n0, beta_1), 0
+            first_ladder = {"method": "geometric from 1/sd(V)", "beta_1": beta_1}
         else:
-            starts = np.atleast_2d(np.asarray(init_theta, dtype=float))
-            starts = starts[np.arange(n0 - 1) % len(starts)]
-        TH = jnp.asarray(np.concatenate([probe[:1], starts]), dtype=dtype)
-        V, _ = observe_all(TH)
+            betas, n_hot = fl
+            first_ladder = {"method": "reweighted reference draws", "n_hot": n_hot}
+        first_ladder["betas"] = betas.copy()
+        eps = np.full(n0, float(initial_step_size))
+        # starts: resampled weighted draws where the weights support the rung
+        starts, n_weighted, cold = [], 0, 0
+        if init_theta is not None:
+            init_rows = np.atleast_2d(np.asarray(init_theta, dtype=float))
+        Vr_ok, draws_ok = Vr[ok], draws[ok]
+        for k in range(1, n0):
+            w = _ref_weights(Vr_ok, betas[k]) if Vr_ok.size else None
+            if w is not None and 1.0 / np.sum(w ** 2) >= float(min_reference_ess):
+                starts.append(draws_ok[rng.choice(len(draws_ok), p=w)])
+                n_weighted += 1
+            elif init_theta is not None:
+                starts.append(init_rows[cold % len(init_rows)])
+                cold += 1
+            else:
+                starts.append(np.asarray(target["sample_reference"](rng, 1))[0])
+        first_ladder["n_weighted_starts"] = n_weighted
+        TH = jnp.asarray(np.concatenate([draws[:1], np.stack(starts)]), dtype=dtype)
+        del draws, draws_ok
+        V, S_cur = observe_all(TH)
         if not np.all(np.isfinite(V[1:])):
             raise FloatingPointError("replica_exchange: non-finite V at a start")
         ident = np.arange(n0)
         last_end = np.full(n0, -1)
+        indep_mask = (np.arange(n0) > 0) if independence else np.zeros(n0, bool)
         rounds = []
         prev = None
+        timing = {}
         if lvl >= 1:
-            print(f"[replica exchange] reference sd(V) = {sd:.3g}: first ladder "
-                  f"{n0} replicas, geometric from beta_1 = {beta_1:.3g}")
+            print(f"[replica exchange] first ladder: {n0} replicas, "
+                  + (f"{n_hot} hot rungs from {int(ok.sum())} weighted reference draws "
+                     f"(beta {betas[1]:.3g} ... {betas[n_hot]:.3g}), geometric above"
+                     if n_hot else f"geometric from beta_1 = {betas[1]:.3g}")
+                  + f"; {n_weighted} replicas start from weighted reference draws")
+    for k in ("setup", "compile", "warmup", "production", "reestimation"):
+        timing.setdefault(k, 0.0)
 
-    cnt = {"round_trips": 0, "tours": 0}
+    cnt = {"round_trips": 0, "tours": 0, "sweeps": 0}
     tour_sweeps = []
     rec = None
+    stopped = False
+    overrun = 0.0
+    first_sweep = [True]
+
+    def out_of_time():
+        nonlocal overrun
+        if stop_after_sweeps is not None and cnt["sweeps"] >= int(stop_after_sweeps):
+            return True
+        if time_budget is not None:
+            el = time.time() - call_start
+            if el > float(time_budget):
+                overrun = el - float(time_budget)
+                return True
+        return False
 
     def run_sweep(sweep_index, da):
-        """One sweep (refresh, local moves, DEO swaps); returns its records."""
-        nonlocal key, TH, V, ident
+        """One sweep (refresh, independence proposals, local moves, DEO swaps)."""
+        nonlocal key, TH, V, ident, S_cur
+        if first_sweep[0]:
+            timing["setup"] += time.time() - call_start
+            first_sweep[0] = False
         N = len(betas)
         t0 = time.time()
         key, k_loc = jax.random.split(key)
         th0 = np.asarray(target["sample_reference"](rng, 1))[0]
         TH = TH.at[0].set(jnp.asarray(th0, dtype=dtype))
+        S_before = S_cur.copy()
+        indep_p = np.full(N, np.nan)
+        if indep_mask.any():
+            idx = np.flatnonzero(indep_mask)
+            prop = np.asarray(target["sample_reference"](rng, len(idx)))
+            Vp, Sp = observe_all(jnp.asarray(prop, dtype=dtype))
+            with np.errstate(invalid="ignore"):
+                logr = betas[idx] * (Vp - V[idx])
+            logr = np.where(np.isnan(logr), -np.inf, logr)
+            indep_p[idx] = np.exp(np.minimum(0.0, logr))
+            take = np.log(rng.uniform(size=len(idx))) < logr
+            if take.any():
+                a = idx[take]
+                TH = TH.at[jnp.asarray(a)].set(jnp.asarray(prop[take], dtype=dtype))
+                V[a] = Vp[take]
         acc = np.full(N, np.nan)
         nl = np.zeros(N, dtype=np.int32)
         dv = np.zeros(N, dtype=bool)
         useful = padded = 0
+        grp = []
         for band, idx in groups:
             P = _padded(len(idx), batch_size)
             pidx = np.concatenate([idx, np.full(P - len(idx), idx[-1])])
             k_loc, kg = jax.random.split(k_loc)
+            tg = time.time()
             th_new, a, n, d = local_fns[band](
                 jax.random.split(kg, P), TH[pidx],
                 jnp.asarray(eps[pidx], dtype=dtype), jnp.asarray(betas[pidx], dtype=dtype))
-            TH = TH.at[idx].set(th_new[:len(idx)])
             a, n, d = np.asarray(a, float), np.asarray(n), np.asarray(d)
+            dt = time.time() - tg
+            compiled = (int(band), int(P)) not in seen_shapes
+            seen_shapes.add((int(band), int(P)))
+            if compiled:
+                timing["compile"] += dt
+            TH = TH.at[idx].set(th_new[:len(idx)])
             k = len(idx)
             acc[idx], nl[idx], dv[idx] = a[:k], n[:k], d[:k]
             useful += int(n[:k].sum())
             padded += int(P * max(int(n.max()), 1))
+            grp.append((int(band), int(P), int(k), int(n.max()), float(dt), bool(compiled)))
         V, S = observe_all(TH)
+        with np.errstate(invalid="ignore"):
+            move_local = np.sqrt(np.mean(((S - S_before) / sd_ref) ** 2, axis=1))
+        move_local[0] = np.nan
         if da is not None:
             _da_update(da, acc, float(target_acceptance), np.arange(N) > 0)
             eps[:] = np.exp(da["log_eps"])
@@ -407,12 +628,17 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         logr = np.where(np.isfinite(logr), logr, -np.inf)
         p_acc = np.exp(np.minimum(0.0, logr))
         accept = rng.uniform(size=len(pairs)) < p_acc
+        S_pre = S
         if accept.any():
             perm = np.arange(N)
             i = pairs[accept]
             perm[i], perm[i + 1] = i + 1, i
             TH = TH[jnp.asarray(perm)]
             V, S, ident = V[perm], S[perm], ident[perm]
+        with np.errstate(invalid="ignore"):
+            move_swap = np.sqrt(np.mean(((S - S_pre) / sd_ref) ** 2, axis=1))
+        move_swap[0] = np.nan
+        S_cur = S
         swap_prob = np.full(N - 1, np.nan)
         swap_prob[pairs] = p_acc
         # temperature paths
@@ -421,15 +647,20 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         last_end[bottom] = 0
         tour = last_end[top] == 0
         last_end[top] = 1
+        cnt["sweeps"] += 1
+        sec = time.time() - t0
         return {"V": V.copy(), "S": S, "identity": ident.copy(), "acceptance": acc,
                 "n_leapfrog": nl, "divergent": dv, "swap_prob": swap_prob,
                 "lockstep": useful / max(padded, 1), "trip": bool(trip),
-                "tour": bool(tour), "seconds": time.time() - t0}
+                "tour": bool(tour), "seconds": sec, "move_local": move_local,
+                "move_swap": move_swap, "independence_p": indep_p, "groups": grp,
+                "compile_seconds": sum(g[4] for g in grp if g[5])}
 
-    def make_result(phase):
+    def make_result(phase, warm=None):
         out = {"betas": betas.copy(), "n_replicas": len(betas),
                "step_size": eps.copy(), "band_betas": band_betas,
                "band_of_slot": band_of.copy(), "rounds": rounds,
+               "first_ladder": first_ladder, "timing": dict(timing),
                "summary_names": list(names), "ndim": ndim,
                "settings": {"target_rejection": float(target_rejection),
                             "n_replicas": n_replicas, "max_replicas": int(max_replicas),
@@ -437,7 +668,9 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                             "batch_size": batch_size, "keep_every": int(keep_every),
                             "keep_ladder_every": keep_ladder_every,
                             "trace_every": int(trace_every),
-                            "target_acceptance": float(target_acceptance)},
+                            "target_acceptance": float(target_acceptance),
+                            "independence": bool(independence),
+                            "reestimate_after": list(reestimate_after)},
                "ladder_capped": any(r.get("capped", False) for r in rounds)}
         if rec is not None:
             for k, v in rec.items():
@@ -445,6 +678,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                     out[k] = (np.stack(v) if v else
                               np.zeros((0,) + ((ndim,) if k == "samples"
                                                else (len(betas), ndim)), np.float32))
+                elif k == "groups":
+                    out[k] = list(v)
                 else:
                     out[k] = np.asarray(v)
             rej_n = out["swap_prob"]
@@ -464,55 +699,96 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             out["exploration_unresolved"] = bool(reasons)
             out["unresolved_reasons"] = reasons
         out["state"] = {"phase": phase, "theta": np.asarray(TH), "V": V.copy(),
+                        "S": np.asarray(S_cur), "sd_ref": sd_ref,
                         "identity": ident.copy(), "last_end": last_end.copy(),
+                        "independence_mask": indep_mask.copy(),
                         "key": np.asarray(key), "rng_state": rng.bit_generator.state,
-                        "sweep": n_done}
+                        "sweep": n_done, "warm": warm}
         out["stopped_early"] = stopped
-        if result_extras:
-            out.update(result_extras)
+        out["budget_overrun"] = float(overrun)
+        out.update(extras)
         return out
 
-    def save(phase):
+    def save(phase, warm=None):
         if checkpoint_path:
             tmp = checkpoint_path + ".tmp"
             with open(tmp, "wb") as f:
-                pickle.dump(make_result(phase), f)
+                pickle.dump(make_result(phase, warm), f)
             os.replace(tmp, checkpoint_path)
 
-    stopped = False
+    def stop_message(where):
+        if lvl >= 1:
+            print(f"[replica exchange] stopped in {where} after {cnt['sweeps']} sweeps in "
+                  f"this call ({(time.time() - call_start) / 60:.1f} min"
+                  + (f"; budget overrun {overrun:.0f} s by the last operation"
+                     if overrun > 0 else "")
+                  + "); continue with continue_from=<this result or the checkpoint>")
+
     n_done = 0 if prev is None else int(prev["state"]["sweep"])
     band_of = _assign_bands(betas, band_betas)
     groups = _groups(band_of, batch_size)
 
     # ---- warmup: ladder rounds, then step sizes on the final ladder ---------
-    if continue_from is None:
-        phases = [(int(n), True) for n in warmup_rounds] + [(int(step_adapt_sweeps), False)]
-        for r, (n_sw, respace) in enumerate(phases):
+    phases = [(int(n), True) for n in warmup_rounds] + [(int(step_adapt_sweeps), False)]
+    in_warmup = continue_from is None or warm_state is not None
+    if in_warmup:
+        r0 = 0 if warm_state is None else int(warm_state["round"])
+        for r in range(r0, len(phases)):
+            n_sw, respace = phases[r]
             if n_sw <= 0:
                 continue
             N = len(betas)
-            da = _da_init(eps)
-            sp, accs, nls, Vs = [], [], [], []
-            t0 = time.time()
-            ident = np.arange(N)
-            last_end = np.full(N, -1)
-            trips = 0
+            if warm_state is not None and r == r0 and not warm_state.get("fresh"):
+                da = warm_state["da"]
+                trace = {k: list(v) for k, v in warm_state["trace"].items()}
+                t_round = float(warm_state["round_seconds"])
+                snaps = list(warm_state["snapshots"])
+                s_start = int(warm_state["sweep"])
+                trips = int(warm_state["trips"])
+            else:
+                da = _da_init(eps)
+                trace = {k: [] for k in _TRACE_KEYS}
+                t_round, snaps, s_start, trips = 0.0, [], 0, 0
+                ident = np.arange(N)
+                last_end = np.full(N, -1)
+            reest = respace and r in reestimate_after
+            snap_at = {n_sw // 2, (3 * n_sw) // 4, n_sw - 1} if reest else set()
+
+            def warm(s):
+                return {"round": r, "sweep": s, "da": da, "trace": trace,
+                        "round_seconds": t_round, "snapshots": snaps, "trips": trips}
+
             rbar = None
             if lvl >= 1:
                 try:
                     from tqdm.auto import tqdm
-                    rbar = tqdm(total=n_sw, desc=(f"PT round {r} ({N} replicas)" if respace
-                                                  else f"PT step sizes ({N} replicas)"))
+                    rbar = tqdm(total=n_sw, initial=s_start,
+                                desc=(f"PT round {r} ({N} replicas)" if respace
+                                      else f"PT step sizes ({N} replicas)"))
                 except ImportError:
                     pass
-            for s in range(n_sw):
+            for s in range(s_start, n_sw):
+                if out_of_time():
+                    stopped = True
+                    if rbar is not None:
+                        rbar.close()
+                    save("warmup", warm(s))
+                    stop_message(f"warmup round {r}")
+                    return make_result("warmup", warm(s))
                 out = run_sweep(n_done, da)
                 n_done += 1
-                sp.append(out["swap_prob"])
-                accs.append(out["acceptance"])
-                nls.append(out["n_leapfrog"])
-                Vs.append(out["V"])
+                t_round += out["seconds"]
+                timing["warmup"] += out["seconds"] - out["compile_seconds"]
+                for k in _TRACE_KEYS:
+                    if k == "top_summaries":
+                        trace[k].append(np.asarray(out["S"][-1], dtype=np.float32))
+                    elif k == "groups":
+                        trace[k].append(out["groups"])
+                    else:
+                        trace[k].append(out[k])
                 trips += out["trip"]
+                if s in snap_at:
+                    snaps.append((np.asarray(TH, dtype=np.float32), band_of.copy()))
                 if rbar is not None:
                     rbar.update(1)
                     rbar.set_postfix(refresh=False, s_per_sweep=f"{out['seconds']:.1f}",
@@ -520,21 +796,74 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                                               f"{np.max(out['n_leapfrog'][1:])}",
                                      acc1=f"{out['acceptance'][-1]:.2f}",
                                      lockstep=f"{out['lockstep']:.2f}")
+                if checkpoint_path and (s + 1) % int(checkpoint_every) == 0 and s + 1 < n_sw:
+                    save("warmup", warm(s + 1))
             if rbar is not None:
                 rbar.close()
             eps = np.exp(da["log_eps_bar"])
-            with np.errstate(invalid="ignore"):
-                rej = 1.0 - np.nanmean(np.asarray(sp), axis=0)
+            tr = {k: (np.asarray(v) if k != "groups" else list(v)) for k, v in trace.items()}
+            half = slice(n_sw // 2 if n_sw >= 4 else 0, None)
+            sp_h = tr["swap_prob"][half]
+            with np.errstate(invalid="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)    # all-NaN slots
+                rej = 1.0 - np.nanmean(sp_h, axis=0)
+                ml = np.nanmedian(tr["move_local"][half], axis=0)
+                ms = np.nanmedian(tr["move_swap"][half], axis=0)
+                ind = np.nanmean(tr["independence_p"], axis=0)
+                sw_slot = np.nanmean(np.concatenate([np.full((len(sp_h), 1), np.nan), sp_h],
+                                                    axis=1), axis=0)
+                sw_slot2 = np.nanmean(np.concatenate([sp_h, np.full((len(sp_h), 1), np.nan)],
+                                                     axis=1), axis=0)
+            attempts = np.sum(np.isfinite(sp_h), axis=0)
             rej = np.where(np.isfinite(rej), rej, 1.0)
             Lam = float(rej.sum())
-            info = {"betas": betas.copy(), "rejection": rej, "Lambda": Lam,
-                    "n_sweeps": n_sw, "seconds": time.time() - t0,
+            swap_around = np.fmax(np.nan_to_num(sw_slot, nan=0.0),
+                                  np.nan_to_num(sw_slot2, nan=0.0))
+            frozen = (np.nan_to_num(ml, nan=np.inf) < 1e-3) & (swap_around > 0.05)
+            frozen[0] = False
+            nl_arr = tr["n_leapfrog"].astype(float)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                acc_mean = np.nanmean(tr["acceptance"], axis=0)
+            info = {"betas": betas.copy(), "rejection": rej, "attempts": attempts,
+                    "Lambda": Lam, "n_sweeps": n_sw, "seconds": t_round,
                     "step_size": eps.copy(), "round_trips": trips,
-                    "acceptance": np.nanmean(np.asarray(accs), axis=0),
-                    "n_leapfrog": np.mean(np.asarray(nls), axis=0),
-                    "V_mean": np.mean(np.asarray(Vs), axis=0),
-                    "V_sd": np.std(np.asarray(Vs), axis=0),
-                    "respaced": respace}
+                    "acceptance": acc_mean,
+                    "n_leapfrog": np.mean(nl_arr, axis=0),
+                    "n_leapfrog_p90": np.percentile(nl_arr, 90, axis=0),
+                    "V_mean": np.mean(tr["V"], axis=0), "V_sd": np.std(tr["V"], axis=0),
+                    "move_local": ml, "move_swap": ms,
+                    "frozen_fraction": float(frozen[1:].mean()) if N > 1 else 0.0,
+                    "independence_acceptance": ind, "independence_slots":
+                    int(indep_mask.sum()), "band_of_slot": band_of.copy(),
+                    "respaced": respace, "trace": tr}
+            if reest:
+                t_re = time.time()
+                states = {}
+                for TH_s, bo in snaps:
+                    for k in range(1, len(bo)):
+                        states.setdefault(int(bo[k]), []).append(TH_s[k])
+                picked = {}
+                for b, lst in states.items():
+                    sel = np.unique(np.linspace(0, len(lst) - 1,
+                                                int(n_reestimate_states)).round().astype(int))
+                    picked[b] = np.stack([lst[i] for i in sel]).astype(np.float64)
+                if lvl >= 1:
+                    print(f"[replica exchange] re-estimating preconditioners from "
+                          + ", ".join(f"{len(v)} states (band {band_betas[b]:g})"
+                                      for b, v in sorted(picked.items())))
+                bands, ext = target["rebuild"](picked)
+                extras.update(ext or {})
+                local_fns = kernels()
+                seen_shapes.clear()
+                timing["reestimation"] += time.time() - t_re
+                info["reestimated_bands"] = sorted(picked)
+            if independence and indep_mask.any():
+                k = 1
+                while k < N and indep_mask[k] and np.isfinite(ind[k]) \
+                        and ind[k] >= float(independence_min_acceptance):
+                    k += 1
+                beta_ind = betas[k - 1] if k > 1 else 0.0
             if respace:
                 if n_replicas == "auto":
                     want = int(np.ceil(Lam / float(target_rejection))) + 1
@@ -549,31 +878,44 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                     pos_new, pos_old, np.log(eps[1:])))])
                 TH = TH[jnp.asarray(src)]
                 V = V[src]
+                S_cur = S_cur[src]
                 betas, eps = new, eps_new
                 band_of = _assign_bands(betas, band_betas)
                 groups = _groups(band_of, batch_size)
                 info["n_replicas_next"] = N_new
+            if independence and indep_mask.any():
+                indep_mask = (betas > 0) & (betas <= beta_ind)
+            elif len(indep_mask) != len(betas):
+                indep_mask = np.zeros(len(betas), bool)
             rounds.append(info)
             if lvl >= 1:
                 acc_top = info["acceptance"][-1]
                 print(f"[replica exchange] {'round ' + str(r) if respace else 'step sizes'}: "
-                      f"{N} replicas, {n_sw} sweeps in {info['seconds'] / 60:.1f} min; "
-                      f"Lambda = {Lam:.2f}, max pair rejection {rej.max():.2f}, "
-                      f"{trips} round trips; beta=1 acceptance {acc_top:.2f}, "
-                      f"leapfrog {info['n_leapfrog'][1:].mean():.0f}"
+                      f"{N} replicas, {n_sw} sweeps in {t_round / 60:.1f} min; "
+                      f"Lambda = {Lam:.2f} (second half, >= {int(attempts.min())} attempts "
+                      f"per pair), max pair rejection {rej.max():.2f}, {trips} round trips; "
+                      f"beta=1 acceptance {acc_top:.2f}, leapfrog "
+                      f"{info['n_leapfrog'][1:].mean():.0f}; median movement local "
+                      f"{np.nanmedian(ml[1:]):.2g} / swap {np.nanmedian(ms[1:]):.2g} "
+                      f"(reference sd), frozen {100 * info['frozen_fraction']:.0f}%"
+                      + (f"; independence accepts in {int(indep_mask.sum())} hottest"
+                         if independence else "")
                       + (f" -> {len(betas)} replicas" if respace else "")
                       + (" (capped)" if info.get("capped") else ""))
-            save("warmup")
+            warm_state = None
+            # resumable at the start of the next round (fresh round state)
+            save("warmup", {"round": r + 1, "fresh": True})
         ident = np.arange(len(betas))
         last_end = np.full(len(betas), -1)
 
     # ---- production ---------------------------------------------------------
     keys = ("V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob",
+            "move_local", "move_swap", "independence_p", "groups",
             "top_summaries", "lockstep_efficiency", "seconds", "summaries",
             "summary_sweeps", "samples", "sample_sweeps", "ladder_samples",
             "ladder_sweeps")
     rec = {k: [] for k in keys}
-    if prev is not None:
+    if prev is not None and warm_state is None and prev["state"]["phase"] == "production":
         for k in keys:
             if k in prev and len(prev[k]):
                 rec[k] = list(prev[k])
@@ -588,18 +930,24 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             bar = tqdm(total=int(num_sweeps), desc=f"replica exchange ({len(betas)} replicas)")
         except ImportError:
             pass
-    t_start = time.time()
     for s in range(int(num_sweeps)):
+        if out_of_time():
+            stopped = True
+            break
         j = n_prod0 + s                       # production sweep index
         out = run_sweep(n_done, None)
         n_done += 1
+        timing["production"] += out["seconds"] - out["compile_seconds"]
         cnt["round_trips"] += out["trip"]
         if out["tour"]:
             cnt["tours"] += 1
             tour_sweeps.append(j)
-        for k in ("V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob"):
+        for k in ("V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob",
+                  "move_local", "move_swap", "independence_p"):
             rec[k].append(np.asarray(out[k], dtype=np.float32 if k in
-                                     ("V", "acceptance", "swap_prob") else None))
+                                     ("V", "acceptance", "swap_prob", "move_local",
+                                      "move_swap", "independence_p") else None))
+        rec["groups"].append(out["groups"])
         rec["top_summaries"].append(np.asarray(out["S"][-1], dtype=np.float32))
         rec["lockstep_efficiency"].append(out["lockstep"])
         rec["seconds"].append(out["seconds"])
@@ -619,14 +967,13 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                             lockstep=f"{out['lockstep']:.2f}")
         if checkpoint_path and (s + 1) % int(checkpoint_every) == 0:
             save("production")
-        if time_budget is not None and time.time() - t_start > float(time_budget):
-            stopped = True
-            break
     if bar is not None:
         bar.close()
     result = make_result("production")
     save("production")
-    if lvl >= 1 and int(num_sweeps) > 0:
+    if stopped:
+        stop_message("production")
+    if lvl >= 1 and int(num_sweeps) > 0 and len(rec["V"]):
         pt_report(result)
     return result
 
@@ -768,10 +1115,114 @@ def _scene_reference(model, spatial_priors, reference):
     return q_set, omitted, desc
 
 
+def _regularized_blocks(H, L_old, max_stretch):
+    """Per-pixel Cholesky factors of ``H`` (``(n_pix, b, b)``), regularized
+    relative to the current factors ``L_old``: in the current metric's
+    coordinates non-positive eigenvalues keep the current metric (1) and
+    positive ones are floored at ``1 / max_stretch**2`` (no direction
+    stretched more than ``max_stretch`` beyond the current blocks)."""
+    L_old = np.asarray(L_old, dtype=np.float64)
+    Li = np.linalg.inv(L_old)
+    M = Li @ np.asarray(H, dtype=np.float64) @ np.swapaxes(Li, 1, 2)
+    ev, U = np.linalg.eigh(0.5 * (M + np.swapaxes(M, 1, 2)))
+    floor = 1.0 / float(max_stretch) ** 2
+    ev = np.where(ev <= 0, 1.0, np.maximum(ev, floor))
+    M_reg = (U * ev[:, None, :]) @ np.swapaxes(U, 1, 2)
+    H_reg = L_old @ M_reg @ np.swapaxes(L_old, 1, 2)
+    H_reg = 0.5 * (H_reg + np.swapaxes(H_reg, 1, 2))
+    return np.linalg.cholesky(H_reg)
+
+
+def reestimate_preconditioners(observations, model, sps, preconditioners, states_by_band,
+                               spatial_priors=None, max_stretch=30.0, verbose=None):
+    """Experimental: rebuild tempered preconditioner bands from states the
+    replicas of each band visited (instead of the single reference).
+
+    For band ``i`` with states ``states_by_band[i]`` (physical ``(n, ndim)``):
+    the per-pixel Gauss-Newton blocks, the shared block (Gauss-Newton) and the
+    coarse curvature (Gauss-Newton, in the new blocks' coordinates) are
+    averaged over the states; the blocks are regularized relative to the
+    current ones and the coarse curvature as in
+    :func:`~spased.fitting.jax_sampling.estimate_coarse_correction` (no
+    direction stretched more than ``max_stretch``). The band's amplitude map
+    and centring reference (``model.theta``) are kept; bands without states
+    are returned unchanged. Preconditioning only: the sampled density is
+    unchanged, so physical states carry over.
+    """
+    from .jax_sampling import (estimate_gn_block_diag_imm_fast, estimate_coarse_correction,
+                               estimate_shared_block, _regularize_coarse_curvature)
+    lvl = verbosity(verbose, model)
+    dtype = _float_dtype()
+    out = []
+    for i, pc in enumerate(preconditioners):
+        states = states_by_band.get(i)
+        if states is None or len(states) == 0 or pc.get("mass_chol") is None:
+            out.append(pc)
+            continue
+        t0 = time.time()
+        b = float(pc["beta"])
+        am = pc.get("amplitude_map")
+        _, _, unc = model.build_log_posterior_fn(observations, sps, spatial_priors=spatial_priors,
+                                                 amplitude_map=am)
+        us = [np.asarray(unc(jnp.asarray(th, dtype=dtype))) for th in np.atleast_2d(states)]
+        H = 0.0
+        for u in us:
+            L = np.asarray(estimate_gn_block_diag_imm_fast(
+                observations, model, sps, u_map=u, spatial_priors=spatial_priors, beta=b,
+                amplitude_map=am, verbose=False)[0], dtype=np.float64)
+            H = H + L @ np.swapaxes(L, 1, 2)
+        mass_chol = _regularized_blocks(H / len(us), pc["mass_chol"],
+                                        max_stretch).astype(np.float32)
+        sc = None
+        if pc.get("shared_coupling") is not None:
+            Hs, last = [], None
+            for u in us:
+                last = estimate_shared_block(observations, model, sps, u_map=u,
+                                             spatial_priors=spatial_priors, beta=b,
+                                             amplitude_map=am, curvature="gauss-newton",
+                                             verbose=False)
+                Hs.append(last["H_shared"])
+            Hm = np.mean(Hs, axis=0)
+            Hm = 0.5 * (Hm + Hm.T)
+            ev, Q = np.linalg.eigh(Hm)
+            mc = float(last["min_curvature"])
+            sc = dict(last, L_S=np.linalg.cholesky((Q * np.maximum(ev, mc)) @ Q.T),
+                      H_shared=Hm, eigenvalues=ev, n_floored=int(np.sum(ev < mc)),
+                      n_states=len(us))
+        cc_old, cc = pc.get("coarse_correction"), None
+        if cc_old is not None:
+            Ss, last = [], None
+            for u in us:
+                last = estimate_coarse_correction(
+                    observations, model, sps, mass_chol=mass_chol, spatial_priors=spatial_priors,
+                    shared_coupling=sc, u_ref=u, patch=int(cc_old["patch"]), beta=b,
+                    amplitude_map=am, curvature="gauss-newton", max_stretch=max_stretch,
+                    progress=False, verbose=False)
+                Ss.append(last["S_raw"])
+            S_raw = np.mean(Ss, axis=0)
+            S_used, ev, ev_used, n_neg, n_fl, floor = _regularize_coarse_curvature(
+                S_raw, max_stretch)
+            cc = dict(last, S=S_used, S_raw=S_raw, eigenvalues=ev, eigenvalues_used=ev_used,
+                      n_negative=n_neg, n_floored=n_fl, eig_floor=floor,
+                      u_ref=np.asarray(cc_old["u_ref"]), n_states=len(us))
+        out.append(dict(pc, mass_chol=mass_chol, shared_coupling=sc, coarse_correction=cc,
+                        reestimated_from=len(us)))
+        if lvl >= 1:
+            msg = f"[preconditioners] beta = {b:g}: re-estimated from {len(us)} states in " \
+                  f"{(time.time() - t0) / 60:.1f} min"
+            if cc is not None:
+                msg += (f"; coarse eigenvalues {cc['eigenvalues'][0]:.3g} ... "
+                        f"{cc['eigenvalues'][-1]:.3g} (before: {cc_old['eigenvalues'][0]:.3g}"
+                        f" ... {cc_old['eigenvalues'][-1]:.3g})")
+            print(msg)
+    return out
+
+
 def _scene_target(observations, model, sps, spatial_priors, preconditioners,
                   precondition_betas=(1.0, 0.1, 0.01, 0.001), reference="auto",
                   slice_moves="auto", slice_patterns_per_sweep=5, slice_width=0.1,
-                  slice_max_steps=8, regions=None, verbose=None):
+                  slice_max_steps=8, regions=None, reestimate_max_stretch=30.0,
+                  verbose=None):
     """The :func:`replica_exchange` target of a scene model, and the result
     extras (reference description, preconditioners, reference point)."""
     from .jax_smc import summary_matrix, draw_exact_prior
@@ -795,39 +1246,46 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
     if omitted:
         lp_q, _, _ = model.build_log_posterior_fn(observations, sps,
                                                   spatial_priors=q_priors, u_ref="init")
-    bands, phys = [], None
-    for pc in preconditioners:
-        lp, con, uncon = model.build_log_posterior_fn(
-            observations, sps, spatial_priors=spatial_priors,
-            mass_chol=pc.get("mass_chol"), shared_coupling=pc.get("shared_coupling"),
-            coarse_correction=pc.get("coarse_correction"),
-            amplitude_map=pc.get("amplitude_map"), u_ref="init")
-        cc = pc.get("coarse_correction")
-        if cc is not None and not np.allclose(np.asarray(cc["u_ref"]),
-                                              np.asarray(lp.u_ref), atol=1e-4):
-            raise ValueError(f"preconditioner beta={pc['beta']}: built at a different "
-                             "reference than model.theta")
-        if phys is None:
-            phys = lp.physical
-            if omitted:
-                R = (lambda th, a=lp_q.physical.log_prior, b=phys.log_prior:
-                     a(th) - b(th))
-        if R is None:
-            log_ref, V = lp.log_prior, lp.log_likelihood
+    phys = None
 
-            def tempered(u, b, lp=lp):
-                a, v = lp.log_prior_and_likelihood(u)
-                return a + b * v
-        else:
-            log_ref = lambda u, lp=lp, con=con: lp.log_prior(u) + R(con(u))
-            V = lambda u, lp=lp, con=con: lp.log_likelihood(u) - R(con(u))
+    def make_bands(pcs):
+        nonlocal phys, R
+        out = []
+        for pc in pcs:
+            lp, con, uncon = model.build_log_posterior_fn(
+                observations, sps, spatial_priors=spatial_priors,
+                mass_chol=pc.get("mass_chol"), shared_coupling=pc.get("shared_coupling"),
+                coarse_correction=pc.get("coarse_correction"),
+                amplitude_map=pc.get("amplitude_map"), u_ref="init")
+            cc = pc.get("coarse_correction")
+            if cc is not None and not np.allclose(np.asarray(cc["u_ref"]),
+                                                  np.asarray(lp.u_ref), atol=1e-4):
+                raise ValueError(f"preconditioner beta={pc['beta']}: built at a different "
+                                 "reference than model.theta")
+            if phys is None:
+                phys = lp.physical
+                if omitted:
+                    R = (lambda th, a=lp_q.physical.log_prior, b=phys.log_prior:
+                         a(th) - b(th))
+            if R is None:
+                log_ref, V = lp.log_prior, lp.log_likelihood
 
-            def tempered(u, b, lp=lp, con=con):
-                a, v = lp.log_prior_and_likelihood(u)
-                r = R(con(u))
-                return a + r + b * (v - r)
-        bands.append({"beta": float(pc["beta"]), "to_u": uncon, "to_theta": con,
-                      "log_ref": log_ref, "V": V, "tempered": tempered})
+                def tempered(u, b, lp=lp):
+                    a, v = lp.log_prior_and_likelihood(u)
+                    return a + b * v
+            else:
+                log_ref = lambda u, lp=lp, con=con: lp.log_prior(u) + R(con(u))
+                V = lambda u, lp=lp, con=con: lp.log_likelihood(u) - R(con(u))
+
+                def tempered(u, b, lp=lp, con=con):
+                    a, v = lp.log_prior_and_likelihood(u)
+                    r = R(con(u))
+                    return a + r + b * (v - r)
+            out.append({"beta": float(pc["beta"]), "to_u": uncon, "to_theta": con,
+                        "log_ref": log_ref, "V": V, "tempered": tempered})
+        return out
+
+    bands = make_bands(preconditioners)
     if R is None:
         V_theta, phys_log_ref = phys.log_likelihood, phys.log_prior
     else:
@@ -863,6 +1321,21 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
     target = {"ndim": model.ndim, "bands": bands, "V_theta": V_theta,
               "sample_reference": sample_reference, "summary_matrix": A,
               "summary_names": snames, "slice": slice_cfg}
+    current = {"pcs": preconditioners}
+
+    def rebuild(states_by_band):
+        if R is not None:
+            raise NotImplementedError(
+                "preconditioner re-estimation with an omitted-prior reference: the "
+                "bands' curvature would need the bridge terms (open issue 5)")
+        new = reestimate_preconditioners(
+            observations, model, sps, current["pcs"], states_by_band,
+            spatial_priors=spatial_priors, max_stretch=reestimate_max_stretch,
+            verbose=verbose)
+        current["pcs"] = new
+        return make_bands(new), {"preconditioners": new}
+
+    target["rebuild"] = rebuild
     extras = {"reference": ref_desc, "preconditioners": preconditioners,
               "theta_ref": theta_ref}
     return target, extras
@@ -872,7 +1345,7 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
                          preconditioners=None, precondition_betas=(1.0, 0.1, 0.01, 0.001),
                          reference="auto", slice_moves="auto", slice_patterns_per_sweep=5,
                          slice_width=0.1, slice_max_steps=8, regions=None,
-                         continue_from=None, verbose=None, **kwargs):
+                         reestimate=None, continue_from=None, verbose=None, **kwargs):
     """Adaptive non-reversible replica exchange for a scene model.
 
     The same rules on every image: the reference, ladder, replica count,
@@ -902,12 +1375,19 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
         :func:`run_batched_nuts`.
     regions : dict, optional
         Regions for the regional-mean summaries.
+    reestimate : dict, optional
+        Experimental per-band preconditioner re-estimation from warmup states
+        (:func:`reestimate_preconditioners`): ``after_rounds`` (warmup round
+        indices, default ``(1, 2)``), ``n_states`` (default 3),
+        ``max_stretch`` (default 30). Off by default.
     continue_from : dict, optional
-        A previous result: continue production (preconditioners and
+        A previous result or checkpoint (warmup or production): continue
+        where it stopped (preconditioners, possibly re-estimated, and the
         reference point are taken from it and checked against the model).
     **kwargs :
         Passed to :func:`replica_exchange` (``num_sweeps``, ``batch_size``,
-        ``time_budget``, ``checkpoint_path``, ...).
+        ``time_budget`` (whole call, including building preconditioners),
+        ``checkpoint_path``, ``independence``, ...).
 
     Returns
     -------
@@ -916,8 +1396,13 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
         ``preconditioners`` and ``theta_ref``.
     """
     from .jax_smc import _as_prior_set
+    call_start = time.time()
     lvl = verbosity(verbose, model)
     spatial_priors = _as_prior_set(spatial_priors)
+    reest = dict(reestimate or {})
+    if reestimate is not None:
+        kwargs.setdefault("reestimate_after", tuple(reest.get("after_rounds", (1, 2))))
+        kwargs.setdefault("n_reestimate_states", int(reest.get("n_states", 3)))
     theta_ref = np.asarray(model.theta, dtype=float)
     if continue_from is not None:
         if not np.allclose(np.asarray(continue_from["theta_ref"]), theta_ref,
@@ -935,7 +1420,8 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
         precondition_betas=precondition_betas, reference=reference,
         slice_moves=slice_moves, slice_patterns_per_sweep=slice_patterns_per_sweep,
         slice_width=slice_width, slice_max_steps=slice_max_steps, regions=regions,
-        verbose=lvl)
+        reestimate_max_stretch=float(reest.get("max_stretch", 30.0)), verbose=lvl)
+    kwargs.setdefault("call_start", call_start)
     return replica_exchange(target, init_theta=theta_ref, continue_from=continue_from,
                             result_extras=extras, verbose=lvl, **kwargs)
 
@@ -950,19 +1436,28 @@ def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128
 
     From the last ladder round: the communication barrier ``Lambda`` (a
     lower bound if a pair rejects almost always: the ladder was too sparse
-    to resolve it), the replica count the rule asks for, the seconds per
-    replica per sweep, and with equal rejection ``r = Lambda / (N - 1)`` per
-    pair the non-reversible round-trip rate ``1 / (2 + 2 (N - 1) r / (1 - r))``
-    per sweep (Syed et al. 2021; ideal: local moves fully relax between
-    swaps, so real runs are slower). Wall time scales linearly with replicas
-    beyond one batch.
+    to resolve it) and the replica count the rule asks for. With equal
+    rejection ``r = Lambda / (N - 1)`` per pair, the aggregate non-reversible
+    round-trip rate is ``1 / (2 + 2 (N - 1) r / (1 - r))`` per sweep (Syed et
+    al. 2022; idealized: local moves fully relax between swaps, so real runs
+    are slower, and round trips alone do not imply adequate precision).
+
+    Seconds per sweep come from the recorded group calls when the result
+    has them: the ladder respaced to the projected ``N``, its band
+    assignment and batch groups (padded sizes), the measured seconds per
+    padded replica x leapfrog step of each band (calls that did not compile),
+    the 90th percentile of leapfrog steps per slot interpolated in
+    ``ln beta``, the per-sweep overhead outside the group calls (scaled with
+    ``N``), and compilation time for batch shapes not compiled yet. Older
+    results: seconds per replica per sweep of the last round, scaled.
 
     Returns
     -------
     dict
-        ``Lambda`` per round, ``saturated``, ``n_replicas``, ``sec_per_replica_sweep``,
-        ``sec_per_sweep``, ``round_trip_rate`` (per sweep), ``hours_warmup``,
-        ``hours_per_round_trip``, ``hours_total`` (warmup + ``round_trips``).
+        ``Lambda`` per round, ``saturated``, ``n_replicas``, ``sec_per_sweep``,
+        ``round_trip_rate``, ``sweeps_per_round_trip``, ``hours_compile``,
+        ``hours_warmup``, ``hours_per_round_trip``, ``hours_total`` (warmup
+        + ``round_trips``), ``method``.
     """
     rounds = [r for r in result["rounds"] if r.get("respaced")]
     if not rounds:
@@ -970,33 +1465,75 @@ def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128
     last = rounds[-1]
     lam = float(last["Lambda"])
     rej = np.asarray(last["rejection"])
-    N_rounds = len(last["betas"])
+    betas_last = np.asarray(last["betas"])
+    N_rounds = len(betas_last)
     N = max(3, int(np.ceil(lam / float(target_rejection))) + 1)
-    sec_rep = float(last["seconds"]) / (int(last["n_sweeps"]) * (N_rounds - 1))
     r = lam / max(N - 1, 1)
     rate = 1.0 / (2.0 + 2.0 * (N - 1) * r / (1.0 - r)) if r < 1 else 0.0
-    sec_sweep = sec_rep * (N - 1)
+    groups_all = [g for rd in rounds for sweep in rd.get("trace", {}).get("groups", [])
+                  for g in sweep]
+    hours_compile = 0.0
+    if groups_all:
+        method = "groups"
+        batch = int(result["settings"]["batch_size"])
+        band_betas = np.asarray(result["band_betas"])
+        exe = [g for g in groups_all if not g[5]] or groups_all
+        cost = {}
+        for b in set(g[0] for g in exe):
+            cost[b] = float(np.median([g[4] / (g[1] * max(g[3], 1)) for g in exe if g[0] == b]))
+        c_default = float(np.median(list(cost.values())))
+        new = _respace_ladder(betas_last, rej, N)
+        p90 = np.maximum(np.asarray(last.get("n_leapfrog_p90", last["n_leapfrog"]))[1:], 1.0)
+        L_new = np.exp(np.interp(np.log(new[1:]), np.log(betas_last[1:]), np.log(p90)))
+        band_new = _assign_bands(new, band_betas)
+        sec_groups, shapes = 0.0, set()
+        for band, idx in _groups(band_new, batch):
+            P = _padded(len(idx), batch)
+            shapes.add((int(band), int(P)))
+            sec_groups += cost.get(int(band), c_default) * P * float(np.max(L_new[idx - 1]))
+        tr = last["trace"]
+        sweep_sec = np.asarray(tr["seconds"], dtype=float)
+        grp_sec = np.array([sum(g[4] for g in sw) for sw in tr["groups"]])
+        clean = np.array([not any(g[5] for g in sw) for sw in tr["groups"]])
+        over = sweep_sec - grp_sec
+        overhead = (float(np.median(over[clean])) if clean.any()
+                    else float(np.median(over))) * N / N_rounds
+        comp = [g[4] for g in groups_all if g[5]]
+        seen = set((int(g[0]), int(g[1])) for g in groups_all)
+        hours_compile = len(shapes - seen) * (float(np.median(comp)) if comp else 0.0) / 3600
+        sec_sweep = sec_groups + overhead
+    else:
+        method = "seconds per replica (older result)"
+        sec_rep = float(last["seconds"]) / (int(last["n_sweeps"]) * (N_rounds - 1))
+        sec_sweep = sec_rep * (N - 1)
     out = {"Lambda": [float(x["Lambda"]) for x in rounds],
            "saturated": bool(np.any(rej > 0.95)), "n_replicas": N,
-           "sec_per_replica_sweep": sec_rep, "sec_per_sweep": sec_sweep,
-           "round_trip_rate": rate,
-           "hours_warmup": sec_sweep * sum(warmup_sweeps) / 3600,
-           "hours_per_round_trip": (sec_sweep / rate / 3600) if rate > 0 else np.inf}
+           "sec_per_sweep": sec_sweep, "round_trip_rate": rate,
+           "sweeps_per_round_trip": (1.0 / rate) if rate > 0 else np.inf,
+           "hours_compile": hours_compile,
+           "hours_warmup": sec_sweep * sum(warmup_sweeps) / 3600 + hours_compile,
+           "hours_per_round_trip": (sec_sweep / rate / 3600) if rate > 0 else np.inf,
+           "method": method, "timing": result.get("timing")}
     out["hours_total"] = out["hours_warmup"] + int(round_trips) * out["hours_per_round_trip"]
     if verbose:
         acc = np.asarray(last["acceptance"])[1:]
         nl = np.asarray(last["n_leapfrog"])[1:]
-        print(f"[feasibility] Lambda per round: "
+        print(f"[feasibility] Lambda per round (second halves): "
               + ", ".join(f"{x:.1f}" for x in out["Lambda"])
               + (" (some pair rejects > 95%: Lambda is a lower bound)"
                  if out["saturated"] else ""))
-        print(f"   last round ({N_rounds} replicas): {sec_rep:.2f} s per replica per sweep, "
-              f"leapfrog per replica {nl.min():.0f}-{nl.max():.0f}, acceptance "
-              f"{np.nanmin(acc):.2f}-{np.nanmax(acc):.2f}")
-        print(f"   projected: {N} replicas, {sec_sweep:.0f} s per sweep, ideal round-trip "
-              f"rate {rate:.3f} per sweep -> {out['hours_per_round_trip']:.1f} h per round "
-              f"trip; warmup {out['hours_warmup']:.1f} h; warmup + {int(round_trips)} round "
-              f"trips {out['hours_total']:.1f} h")
+        print(f"   last round ({N_rounds} replicas): leapfrog per replica "
+              f"{nl.min():.0f}-{nl.max():.0f}, acceptance "
+              f"{np.nanmin(acc):.2f}-{np.nanmax(acc):.2f}, frozen "
+              f"{100 * last.get('frozen_fraction', np.nan):.0f}%")
+        if out["timing"]:
+            t = out["timing"]
+            print("   measured: " + ", ".join(f"{k} {v / 60:.1f} min" for k, v in t.items()))
+        print(f"   projected ({method}): {N} replicas, {sec_sweep:.1f} s per sweep; "
+              f"idealized aggregate round trip every {out['sweeps_per_round_trip']:.0f} "
+              f"sweeps -> {out['hours_per_round_trip']:.2f} h per round trip; warmup "
+              f"{out['hours_warmup']:.1f} h (compilation {hours_compile:.2f} h); warmup + "
+              f"{int(round_trips)} round trips {out['hours_total']:.1f} h")
     return out
 
 
@@ -1008,8 +1545,9 @@ def pt_feasibility(observations, model, sps, spatial_priors=None, preconditioner
     at ``max_replicas`` so the test stays short) with the same rules as
     :func:`run_replica_exchange`, then :func:`project_pt_cost`. Each round
     prints its time as it finishes; stop early if the first round is already
-    too slow. Lambda across rounds shows whether the estimate has settled
-    (replicas start at ``model.theta`` and relax during these rounds).
+    too slow (or pass ``time_budget``). Lambda across rounds shows whether
+    the estimate has settled (cold replicas start at ``model.theta`` and
+    relax during these rounds; rejection uses each round's second half).
 
     Returns
     -------
@@ -1055,6 +1593,20 @@ def pt_report(result, verbose=True):
            "hours": hours, "exploration_unresolved": result.get("exploration_unresolved"),
            "unresolved_reasons": result.get("unresolved_reasons", [])}
     n = S1.shape[0]
+    ml = np.asarray(result.get("move_local", np.zeros((0, len(betas)))), dtype=float)
+    ms = np.asarray(result.get("move_swap", np.zeros((0, len(betas)))), dtype=float)
+    if ml.size:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            out["move_local"] = np.nanmedian(ml, axis=0)
+            out["move_swap"] = np.nanmedian(ms, axis=0)
+            sp = np.asarray(result["swap_prob"], dtype=float)
+            around = np.fmax(np.nan_to_num(np.nanmean(np.concatenate(
+                [np.full((len(sp), 1), np.nan), sp], axis=1), axis=0), nan=0.0),
+                np.nan_to_num(np.nanmean(np.concatenate(
+                    [sp, np.full((len(sp), 1), np.nan)], axis=1), axis=0), nan=0.0))
+        frozen = (np.nan_to_num(out["move_local"], nan=np.inf) < 1e-3) & (around > 0.05)
+        out["frozen_fraction"] = float(frozen[1:].mean()) if len(frozen) > 1 else 0.0
     if n >= 8:
         ess = np.array([_ess(S1[None, :, k]) for k in range(S1.shape[1])])
         sd = np.maximum(S1.std(axis=0), 1e-12)
@@ -1069,7 +1621,25 @@ def pt_report(result, verbose=True):
         N = len(betas)
         print(f"[replica exchange] {N} replicas, beta_1 = {betas[1]:.3g}; production "
               f"{n} sweeps in {hours:.2f} h"
-              + (" (time budget reached)" if result.get("stopped_early") else ""))
+              + (" (stopped early: continue with continue_from)"
+                 if result.get("stopped_early") else ""))
+        t = result.get("timing")
+        if t:
+            print("   time: " + ", ".join(f"{k} {v / 60:.1f} min" for k, v in t.items()))
+        for i, rd in enumerate(result.get("rounds", [])):
+            if "attempts" not in rd:
+                continue
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                mlr = np.nanmedian(np.asarray(rd["move_local"])[1:])
+                msr = np.nanmedian(np.asarray(rd["move_swap"])[1:])
+            print(f"   warmup {'round ' + str(i) if rd['respaced'] else 'step sizes'}: "
+                  f"{len(rd['betas'])} replicas, Lambda {rd['Lambda']:.2f} "
+                  f"(>= {int(np.min(rd['attempts']))} attempts per pair), movement local "
+                  f"{mlr:.2g} / swap {msr:.2g} (reference sd), frozen "
+                  f"{100 * rd['frozen_fraction']:.0f}%, independence in "
+                  f"{rd['independence_slots']} replicas"
+                  + (", preconditioners re-estimated" if rd.get("reestimated_bands") else ""))
         if np.any(np.isfinite(rej)):
             k = int(np.nanargmax(rej))
             print(f"   communication: Lambda = {out['Lambda']:.2f}; pair rejection mean "
@@ -1085,6 +1655,12 @@ def pt_report(result, verbose=True):
                   f"replicas: {int(np.sum(result['divergent']))} divergences, lockstep "
                   f"efficiency {np.mean(result['lockstep_efficiency']):.2f}, "
                   f"{np.mean(result['seconds']):.2f} s per sweep")
+        if "move_local" in out:
+            print(f"   movement per sweep (median, reference sd): local at beta = 1 "
+                  f"{out['move_local'][-1]:.2g}, over replicas "
+                  f"{np.nanmedian(out['move_local'][1:]):.2g}; by swaps "
+                  f"{np.nanmedian(out['move_swap'][1:]):.2g}; frozen replicas (local "
+                  f"movement ~0 while swapping) {100 * out['frozen_fraction']:.0f}%")
         if "ess" in out:
             print(f"   beta = 1 bulk ESS: min {out['min_ess']:.0f} ({out['worst_summary']}), "
                   f"median {np.nanmedian(out['ess']):.0f} of {n} sweeps"

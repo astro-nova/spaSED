@@ -165,6 +165,75 @@ def test_checkpoint_continuation_is_exact(tmp_path):
     assert rest["tours"] == full["tours"]
 
 
+def test_warmup_stop_and_resume_is_exact():
+    """Stopping anywhere (inside warmup rounds, at round ends) and continuing
+    from the result reproduces the uninterrupted run bit for bit."""
+    log_q, V, sample, m, _ = _field_target(n=3)
+    target = {"ndim": m, "V_theta": V, "sample_reference": sample,
+              "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)]}
+    kw = dict(SMALL, warmup_rounds=(8, 8), step_adapt_sweeps=8, n_reference_draws=256)
+    full = replica_exchange(target, num_sweeps=10, rng_seed=5, **kw)
+    part = replica_exchange(target, num_sweeps=10, rng_seed=5, stop_after_sweeps=5, **kw)
+    assert part["stopped_early"] and part["state"]["phase"] == "warmup"
+    part = replica_exchange(target, num_sweeps=10, continue_from=part, stop_after_sweeps=11,
+                            **kw)
+    assert part["state"]["phase"] == "warmup" and part["state"]["warm"]["round"] == 2
+    rest = replica_exchange(target, num_sweeps=10, continue_from=part, **kw)
+    for k in ("V", "identity", "swap_prob", "samples", "top_summaries", "move_local"):
+        np.testing.assert_array_equal(rest[k], full[k], err_msg=k)
+    for a, b in zip(rest["rounds"], full["rounds"]):
+        np.testing.assert_array_equal(a["betas"], b["betas"])
+        np.testing.assert_array_equal(a["trace"]["V"], b["trace"]["V"])
+    np.testing.assert_array_equal(rest["step_size"], full["step_size"])
+    # a zero budget stops before the first sweep, resumably
+    zero = replica_exchange(target, num_sweeps=10, rng_seed=5, time_budget=0.0, **kw)
+    assert zero["stopped_early"] and zero["state"]["sweep"] == 0
+    again = replica_exchange(target, num_sweeps=10, continue_from=zero, **kw)
+    np.testing.assert_array_equal(again["V"], full["V"])
+
+
+def test_warmup_records_and_first_ladder():
+    """Every warmup sweep is kept (movement split into local and swap), the
+    ladder rejection comes from each round's second half, the first ladder's
+    hot rungs come from reweighted reference draws, and independence
+    proposals run in the hottest replicas."""
+    from spased.fitting.jax_pt import _first_ladder, _pair_rejection
+    log_q, V, sample, m, _ = _field_target(n=3)
+    target = {"ndim": m, "V_theta": V, "sample_reference": sample,
+              "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)]}
+    res = replica_exchange(target, num_sweeps=20, rng_seed=6, **SMALL)
+    r0 = res["rounds"][0]
+    N0 = len(r0["betas"])
+    assert r0["trace"]["move_local"].shape == (16, N0)
+    assert r0["trace"]["V"].shape == (16, N0)
+    assert np.all(r0["attempts"] <= 8) and np.all(r0["attempts"] >= 3)
+    assert r0["independence_slots"] == N0 - 1
+    assert res["move_local"].shape == (20, res["n_replicas"])
+    assert np.all(np.nan_to_num(res["move_local"][:, 1:]) >= 0)
+    assert set(res["timing"]) == {"setup", "compile", "warmup", "production", "reestimation"}
+    assert res["timing"]["compile"] > 0
+    assert len(res["groups"]) == 20 and all(len(g) == 6 for g in res["groups"][0])
+    assert res["first_ladder"]["method"] == "reweighted reference draws"
+    # hot rungs at the target pair rejection
+    rng = np.random.default_rng(0)
+    Vr = -0.5 * (rng.normal(size=2048) * 30.0) ** 2
+    betas, n_hot = _first_ladder(Vr, 16, 0.3, 64)
+    assert n_hot >= 2 and betas[0] == 0 and betas[-1] == 1
+    assert np.all(np.diff(betas) > 0)
+    for a, b in zip(betas[:n_hot], betas[1:n_hot + 1]):
+        assert abs(_pair_rejection(Vr, a, b) - 0.3) < 0.02
+
+
+def test_regularized_blocks():
+    from spased.fitting.jax_pt import _regularized_blocks
+    rng = np.random.default_rng(2)
+    U, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    H = ((U * np.array([-1.0, 1e-6, 4.0])) @ U.T)[None]
+    L = _regularized_blocks(H, np.eye(3)[None], max_stretch=30.0)
+    np.testing.assert_allclose(np.linalg.eigvalsh(L[0] @ L[0].T),
+                               np.sort([1.0, 1 / 900, 4.0]), rtol=1e-6, atol=1e-9)
+
+
 # ---------------------------------------------------------------------------
 # scene model (toy SSP scene, as in test_transport)
 # ---------------------------------------------------------------------------
@@ -287,7 +356,8 @@ def test_feasibility_projection(scene):
     res, proj = pt_feasibility(obs, model, sm, preconditioners="identity", rounds=(4, 4),
                                max_replicas=6, batch_size=4, max_tree_depth=3, verbose=0)
     assert len(proj["Lambda"]) == 2 and proj["n_replicas"] >= 2
-    assert proj["sec_per_replica_sweep"] > 0 and proj["hours_total"] > 0
+    assert proj["method"] == "groups"
+    assert proj["sec_per_sweep"] > 0 and proj["hours_total"] > 0
     assert len(res["V"]) == 0
 
 
@@ -312,3 +382,29 @@ def test_scene_tempered_preconditioners_with_shared_block(scene_shared):
     assert np.all(np.isfinite(res["V"]))
     lo, hi = model.layout.bounds()
     assert np.all((res["samples"] >= lo) & (res["samples"] <= hi))
+
+
+def test_scene_preconditioner_reestimation(scene_shared):
+    """Experimental re-estimation from warmup states: bands are rebuilt
+    (shared block, per-pixel blocks, coarse correction), sampling continues
+    in the new coordinates, and a checkpoint carries the new bands."""
+    from spased.fitting import run_replica_exchange, build_tempered_preconditioners
+    model, obs, sm = scene_shared
+    pcs = build_tempered_preconditioners(obs, model, sm, betas=(1.0, 0.01), patch=2,
+                                         verbose=0)
+    kw = dict(SCENE, warmup_rounds=(4, 4))
+    res = run_replica_exchange(obs, model, sm, preconditioners=pcs, num_sweeps=4,
+                               reestimate={"after_rounds": (0,), "n_states": 2},
+                               verbose=0, **kw)
+    assert res["rounds"][0].get("reestimated_bands")
+    new = res["preconditioners"]
+    assert any(p.get("reestimated_from") for p in new)
+    for p in new:
+        if p.get("reestimated_from"):
+            assert p["coarse_correction"]["n_states"] == p["reestimated_from"]
+            np.testing.assert_allclose(p["coarse_correction"]["u_ref"],
+                                       pcs[0]["coarse_correction"]["u_ref"])
+    assert np.all(np.isfinite(res["V"]))
+    more = run_replica_exchange(obs, model, sm, continue_from=res, num_sweeps=2,
+                                verbose=0, **kw)
+    assert more["V"].shape[0] == 6
