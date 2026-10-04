@@ -1396,13 +1396,18 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
             with np.errstate(divide="ignore", invalid="ignore"):
                 rel = np.abs(np.log(np.maximum(approx, 1e-300)) - np.log(np.maximum(full, 1e-300)))
             rel = np.where(measurable, rel, np.nan)
-            worst = int(np.nanargmax(np.nanmax(dsig, axis=1))) if np.isfinite(dsig).any() else 0
+            # points where no band is faint have no absolute error to rank
+            worst = int(np.argmax(np.max(np.where(np.isfinite(dsig), dsig, -np.inf), axis=1)))
 
             def stats(e, q):
-                with np.errstate(all="ignore"):
-                    return {"median": np.nanmedian(e, axis=0),
-                            "p99": np.nanpercentile(e, 99, axis=0),
-                            "max": np.nanmax(e, axis=0)}[q]
+                import warnings
+                with warnings.catch_warnings(), np.errstate(all="ignore"):
+                    warnings.simplefilter("ignore", RuntimeWarning)   # empty selections -> NaN
+                    if q == "median":
+                        return np.nanmedian(e, axis=0)
+                    if q == "p99":
+                        return np.nanpercentile(e, 99, axis=0)
+                    return np.nanmax(e, axis=0)
 
             out["random"] = {"median": stats(rel, "median"), "p99": stats(rel, "p99"),
                              "max": stats(rel, "max"),
