@@ -2450,7 +2450,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
 
 def estimate_shared_block(observations, model, sps, u_map=None,
                           spatial_priors=None, min_curvature=1.0,
-                          estimation_dtype="float32", verbose=None):
+                          estimation_dtype="float32", beta=1.0, verbose=None):
     """Dense preconditioning block for the free shared parameters.
 
     The per-pixel ``mass_chol`` blocks never include shared parameters, so
@@ -2484,6 +2484,9 @@ def estimate_shared_block(observations, model, sps, u_map=None,
         direction ever gets a larger scale than the identity it has without
         this block, so a flat or locally non-convex direction (e.g. an AGN
         centre with no data dependence) is not blown up. Must be > 0.
+    beta : float, optional
+        Temperature of the target ``prior x likelihood**beta`` (as
+        ``run_jax_nuts(..., beta=...)``). Default 1.
 
     Returns
     -------
@@ -2508,6 +2511,8 @@ def estimate_shared_block(observations, model, sps, u_map=None,
     with use_float_dtype(est_dtype):
         log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
             observations, sps, spatial_priors=spatial_priors)
+        if float(beta) != 1.0:
+            log_posterior_fn = _tempered_log_posterior(log_posterior_fn, float(beta))
         if u_map is None:
             u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
         else:
@@ -2560,6 +2565,7 @@ def estimate_shared_block(observations, model, sps, u_map=None,
         "eigenvalues": ev,
         "n_floored": n_floored,
         "min_curvature": float(min_curvature),
+        "beta": float(beta),
     }
 
 

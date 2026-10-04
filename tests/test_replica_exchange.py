@@ -174,8 +174,7 @@ NODES = np.array([-1.0, -0.5, 0.0])
 LOGAGE = np.linspace(5.5, 10.1, 40)
 
 
-@pytest.fixture
-def scene(tmp_path, monkeypatch):
+def _make_scene(tmp_path, monkeypatch, spatial):
     pytest.importorskip("sedpy")
     from spased.spectral import data, DustAttenuation
     from spased.spectral.base import SpectralModel
@@ -197,7 +196,7 @@ def scene(tmp_path, monkeypatch):
     sm = SpectralModel([SSPStars("smooth", basis="ssp", sfh=DelayedTauSFH()),
                         DustAttenuation("calzetti")])
     shared, spatial = sm.scene_configs(
-        spatial=["logmass", "tage", "tau", "logzsol", "dust2"],
+        spatial=spatial,
         free={"logmass": priors.TopHat(mini=6, maxi=12),
               "tage": priors.TopHat(mini=0.1, maxi=8.0),
               "tau": priors.TopHat(mini=0.1, maxi=10.0),
@@ -217,6 +216,17 @@ def scene(tmp_path, monkeypatch):
                             np.zeros((3, 3), bool), f, psf, 0.1, 0.1)
            for p, f in zip(pred, bands)]
     return model, obs, sm
+
+
+@pytest.fixture
+def scene(tmp_path, monkeypatch):
+    return _make_scene(tmp_path, monkeypatch, ["logmass", "tage", "tau", "logzsol", "dust2"])
+
+
+@pytest.fixture
+def scene_shared(tmp_path, monkeypatch):
+    """tage and tau galaxy-wide (free shared parameters)."""
+    return _make_scene(tmp_path, monkeypatch, ["logmass", "logzsol", "dust2"])
 
 
 SCENE = dict(n_replicas=5, warmup_rounds=(4,), step_adapt_sweeps=4, batch_size=4,
@@ -279,3 +289,19 @@ def test_feasibility_projection(scene):
     assert len(proj["Lambda"]) == 2 and proj["n_replicas"] >= 2
     assert proj["sec_per_replica_sweep"] > 0 and proj["hours_total"] > 0
     assert len(res["V"]) == 0
+
+
+def test_scene_tempered_preconditioners_with_shared_block(scene_shared):
+    """Free shared parameters get a dense shared block in every band."""
+    from spased.fitting import run_replica_exchange, build_tempered_preconditioners
+    model, obs, sm = scene_shared
+    assert "tage" in model.theta_index and "tage" in model.layout.shared_names
+    pcs = build_tempered_preconditioners(obs, model, sm, betas=(1.0, 0.01), patch=2,
+                                         verbose=0)
+    assert all(p["shared_coupling"] is not None for p in pcs)
+    assert pcs[1]["shared_coupling"]["beta"] == 0.01
+    res = run_replica_exchange(obs, model, sm, preconditioners=pcs, num_sweeps=4,
+                               verbose=0, **SCENE)
+    assert np.all(np.isfinite(res["V"]))
+    lo, hi = model.layout.bounds()
+    assert np.all((res["samples"] >= lo) & (res["samples"] <= hi))
