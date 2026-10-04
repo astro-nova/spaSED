@@ -2450,7 +2450,8 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
 
 def estimate_shared_block(observations, model, sps, u_map=None,
                           spatial_priors=None, min_curvature=1.0,
-                          estimation_dtype="float32", beta=1.0, verbose=None):
+                          estimation_dtype="float32", beta=1.0, fd_step=1e-2,
+                          verbose=None):
     """Dense preconditioning block for the free shared parameters.
 
     The per-pixel ``mass_chol`` blocks never include shared parameters, so
@@ -2487,6 +2488,9 @@ def estimate_shared_block(observations, model, sps, u_map=None,
     beta : float, optional
         Temperature of the target ``prior x likelihood**beta`` (as
         ``run_jax_nuts(..., beta=...)``). Default 1.
+    fd_step : float, optional
+        Step in ``u`` for the central gradient differences that replace
+        Hessian rows whose exact (second-order AD) value is not finite.
 
     Returns
     -------
@@ -2533,7 +2537,37 @@ def estimate_shared_block(observations, model, sps, u_map=None,
         for i in shared_idx:
             e = jnp.zeros_like(u_map).at[int(i)].set(1.0)
             rows.append(np.asarray(hvp(e), dtype=np.float64)[shared_idx])
-    H = np.stack(rows)
+        H = np.stack(rows)
+        bad = ~(np.all(np.isfinite(H), axis=1) & np.all(np.isfinite(H), axis=0))
+        if bad.any():
+            # A non-finite second derivative (a kink or 0 * inf in the forward
+            # model's second-order AD) does not affect NUTS, which uses first
+            # derivatives only: replace those rows by central differences of
+            # the gradient, on the posterior centred at u_map (delta-chi2
+            # form, so float32 gradients keep their precision).
+            labels = [f"{name}[{c}]" if model.layout.spec(name).n > 1 else name
+                      for name, c in shared_layout]
+            lp_c, _, _ = model.build_log_posterior_fn(
+                observations, sps, spatial_priors=spatial_priors, u_ref=u_map)
+            if float(beta) != 1.0:
+                lp_c = _tempered_log_posterior(lp_c, float(beta))
+            grad_c = jax.jit(jax.grad(lambda z: -lp_c(z)))
+            z0 = jnp.zeros_like(u_map)
+            for k in np.flatnonzero(bad):
+                e = jnp.zeros_like(u_map).at[int(shared_idx[k])].set(fd_step)
+                row = (np.asarray(grad_c(z0 + e), dtype=np.float64)
+                       - np.asarray(grad_c(z0 - e), dtype=np.float64))[shared_idx]
+                H[k, :] = row / (2.0 * fd_step)
+                H[:, k] = H[k, :]
+            print(f"  WARNING: exact shared Hessian not finite for "
+                  f"{', '.join(labels[k] for k in np.flatnonzero(bad))} "
+                  f"(second-order derivative of the forward model); those rows "
+                  f"use central differences of the gradient (step {fd_step:g} in u)")
+            if not np.all(np.isfinite(H)):
+                raise FloatingPointError(
+                    "estimate_shared_block: the gradient itself is not finite near "
+                    "the reference for " + ", ".join(
+                        labels[k] for k in range(n_s) if not np.all(np.isfinite(H[k]))))
     H = 0.5 * (H + H.T)
     ev, Q = np.linalg.eigh(H)
     n_floored = int(np.sum(ev < min_curvature))
@@ -2655,13 +2689,27 @@ def estimate_coarse_correction(observations, model, sps,
         scale_j = jnp.asarray(scale, dtype=dtype)
         grad_fn = jax.grad(log_posterior_fn)
 
-        @jax.jit
-        def column(j):
+        def _direction(j):
             c = jax.nn.one_hot(j, n_coarse, dtype=dtype)
-            v = jnp.zeros(ndim, dtype=dtype).at[rows_j].set(c[dof_j] * scale_j)
-            av = -jax.jvp(grad_fn, (z0,), (v,))[1]
+            return jnp.zeros(ndim, dtype=dtype).at[rows_j].set(c[dof_j] * scale_j)
+
+        def _project(av):
             return jax.ops.segment_sum(av[rows_j] * scale_j, dof_j,
                                        num_segments=n_coarse)
+
+        @jax.jit
+        def column(j):
+            return _project(-jax.jvp(grad_fn, (z0,), (_direction(j),))[1])
+
+        fd_h = 1e-2
+
+        @jax.jit
+        def fd_column(j):
+            # central difference of the gradient: used where the exact
+            # (second-order AD) product is not finite
+            v = _direction(j)
+            return _project(-(grad_fn(z0 + fd_h * v) - grad_fn(z0 - fd_h * v))
+                            / (2 * fd_h))
 
         if verbose:
             print(f"Coarse correction: {n_coarse} coarse unknowns "
@@ -2670,12 +2718,24 @@ def estimate_coarse_correction(observations, model, sps,
         column(0).block_until_ready()          # compile outside the timer
         S = np.zeros((n_coarse, n_coarse))
         t0 = time.time()
+        n_fd = 0
         for j in range(n_coarse):
             S[:, j] = np.asarray(column(j), dtype=np.float64)
+            if not np.all(np.isfinite(S[:, j])):
+                S[:, j] = np.asarray(fd_column(j), dtype=np.float64)
+                n_fd += 1
+                if not np.all(np.isfinite(S[:, j])):
+                    raise FloatingPointError(
+                        f"estimate_coarse_correction: gradient not finite near the "
+                        f"reference along coarse direction {j}")
             if verbose and j == 9:
                 print(f"  estimated {(time.time() - t0) / 10 * n_coarse / 60:.1f} min")
         duration = time.time() - t0
         u_ref_bare = np.asarray(log_posterior_fn.u_ref)
+        if n_fd:
+            print(f"  WARNING: {n_fd} of {n_coarse} exact Hessian-vector products were "
+                  "not finite (second-order derivative of the forward model); those "
+                  "columns use central differences of the gradient")
 
     S = 0.5 * (S + S.T)
     ev = np.linalg.eigvalsh(S)
