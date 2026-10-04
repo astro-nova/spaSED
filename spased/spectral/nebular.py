@@ -20,7 +20,7 @@ import json
 
 import numpy as np
 
-from .base import Emitter, Parameter, ChannelInfo, Output, LN_FLOOR, matmul
+from .base import Emitter, Parameter, ChannelInfo, Output, LN_FLOOR, matmul, safe_log
 
 __all__ = ["NebularTable", "NebularLines", "NebularContinuum",
            "DEFAULT_NEBULAR_TABLE", "DEFAULT_NEBULAR_CONT_TABLE", "trilinear"]
@@ -250,8 +250,7 @@ class NebularContinuum(_NebularBase):
         # ln SFR, held at SFR_FLOOR below it (no measurable nebular emission):
         # log(0) for an SFH whose recent SFR underflows gave 0 * inf = NaN
         # gradients, and 1/sfr^2 overflowed float32 in second derivatives
-        ok = sfr > SFR_FLOOR
-        ln_sfr = xp.where(ok, xp.log(xp.where(ok, sfr, 1.0)), float(np.log(SFR_FLOOR)))
+        ln_sfr = safe_log(sfr, SFR_FLOOR, xp)
         out = Output()
         for w, ch in enumerate(self.channel_names):
             ln = self.ln_per_sfr(w, x, xp) + ln_sfr[:, w:w + 1]

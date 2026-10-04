@@ -26,7 +26,7 @@ import os
 import numpy as np
 
 from . import data
-from .base import Emitter, Parameter, ChannelInfo, Output, OPTIONAL, LN10, matmul
+from .base import Emitter, Parameter, ChannelInfo, Output, OPTIONAL, LN10, matmul, safe_log
 from .cosmology import age_of_universe_yr
 from .sfh import (BinSFH, ContinuityBins, ParametricSFH, age_grid_weights,
                   window_sfrs_linear, zred_to_agebins)
@@ -366,7 +366,7 @@ class SSPStars(Emitter):
             old = matmul(wo, self.const("_basis_old", xp), xp)
             w = zm.reshape(n_pix, -1)
             qh = xp.sum(w * self.const("_qh_rel", xp)[None, :], axis=1)
-            qo["Q_H"] = xp.log(xp.maximum(qh, 1e-30)) / LN10 + self._lq_max
+            qo["Q_H"] = safe_log(qh, xp=xp) / LN10 + self._lq_max
         qo["sfr_young"] = sfr_young
 
         qo["mass_formed"] = mass
@@ -375,7 +375,8 @@ class SSPStars(Emitter):
         qo["L_bol_star"] = xp.sum(w * self.const("_lbol_tab", xp)[None, :], axis=1)
         total = young + old
         i, f = self._i5500, self._f5500
-        ln5500 = xp.log(xp.maximum(total[:, i - 1] * (1 - f) + total[:, i] * f, 1e-30))
+        # absolute L_nu [Lsun/Hz], ~1e-16 per Msun: the floor is ~10 Msun of stars
+        ln5500 = safe_log(total[:, i - 1] * (1 - f) + total[:, i] * f, xp=xp)
         qo["ln_L5500"] = ln5500
         qo["ln_L5500_intrinsic"] = ln5500
         out.continuum_lin["stellar_young"] = young

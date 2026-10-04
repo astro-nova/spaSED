@@ -611,6 +611,29 @@ def test_nebular_continuum_default_table():
     assert lnu[i - 3] > 1.5 * lnu[i + 3]
 
 
+def test_safe_log_values():
+    from spased.spectral.base import safe_log
+    x = np.array([0.0, 1e-30, 1e-15, 2e-15, 1.0, 1e5])
+    np.testing.assert_allclose(safe_log(x), np.log(np.maximum(x, 1e-15)), rtol=1e-12)
+    np.testing.assert_allclose(safe_log(x, floor=1e-3), np.log(np.maximum(x, 1e-3)), rtol=1e-12)
+
+
+@needs_jax
+def test_safe_log_derivatives_are_finite():
+    """First and second derivatives finite at 0, below and just above the
+    floor, also when the output is masked downstream (zero cotangent: the case
+    that gave 0 * inf = NaN with log(max(x, 1e-30)))."""
+    from spased.spectral.base import safe_log
+    f = lambda x: jnp.maximum(safe_log(x, xp=jnp), -10.0)          # masked below e^-10
+    for x0 in (0.0, 1e-30, 1e-20, 1e-15, 2e-15, 1e-6, 1.0):
+        x = jnp.asarray(x0, jnp.float32)
+        g, h = jax.grad(f)(x), jax.grad(jax.grad(f))(x)
+        assert np.isfinite(float(g)) and np.isfinite(float(h)), x0
+    np.testing.assert_allclose(float(jax.grad(lambda x: safe_log(x, xp=jnp))(jnp.float32(2.0))),
+                               0.5, rtol=1e-6)
+    assert float(jax.grad(lambda x: safe_log(x, xp=jnp))(jnp.float32(0.0))) == 0.0
+
+
 @needs_jax
 def test_nebular_continuum_vanishing_sfr_has_finite_derivatives():
     """An SFH whose recent SFR underflows to zero (old, fast-declining) must not

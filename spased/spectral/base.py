@@ -58,12 +58,28 @@ __all__ = ["Parameter", "OPTIONAL", "Component", "Emitter", "Stage", "is_spectra
            "Derived", "param_quantity", "SpectralModel", "SpectralOutput",
            "ChannelInfo", "Output",
            "get_xp", "is_jax", "pixel_param", "as_float", "backend_const", "LN10",
-           "LN_FLOOR", "matmul"]
+           "LN_FLOOR", "SAFE_LOG_FLOOR", "safe_log", "matmul"]
 
 LN10 = float(np.log(10.0))
 
 # Floor for log-luminosities that would otherwise be -inf (float32 safe).
 LN_FLOOR = -80.0
+# Default floor of safe_log: 1/x^2 stays finite in float32 above it.
+SAFE_LOG_FLOOR = 1e-15
+
+
+def safe_log(x, floor=SAFE_LOG_FLOOR, xp=np):
+    """``ln(max(x, floor))`` with finite derivatives of every order.
+
+    Below ``floor`` the value is ``ln(floor)`` and the derivative zero, so value
+    and derivative agree. The masked branch is evaluated at ``floor``, not at
+    ``x``: ``log(max(x, tiny))`` gives 0 * inf = NaN gradients at ``x = 0`` in
+    reverse mode and overflows float32 in second derivatives (``1/x^2``) for
+    tiny ``x``. ``floor`` must be negligible in the units of ``x``; ~1e-15 or
+    larger keeps second derivatives finite.
+    """
+    ok = x > floor
+    return xp.where(ok, xp.log(xp.where(ok, x, floor)), float(np.log(floor)))
 
 
 class _Optional:

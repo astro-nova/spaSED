@@ -27,7 +27,7 @@ import json
 
 import numpy as np
 
-from .base import Emitter, Parameter, ChannelInfo, Output, LN_FLOOR, LN10
+from .base import Emitter, Parameter, ChannelInfo, Output, LN_FLOOR, LN10, safe_log
 from ..sources.constants import lightspeed
 
 __all__ = ["DustEmission", "DEFAULT_DUST_EMISSION_TABLE", "ln_planck_nu",
@@ -132,7 +132,7 @@ class DustEmission(Emitter):
         # FSPS: mdust = 3.21e-3 / (4 pi) * L_abs / int S dnu  (S in file units)
         mdust = 3.21e-3 / (4 * np.pi) * labs / (norm_s * self._scale)
         return Output(continuum_lin={self.channel: lnu},
-                      quantities={"log_dust_mass": xp.log(xp.maximum(mdust, 1e-30)) / LN10})
+                      quantities={"log_dust_mass": safe_log(mdust, xp=xp) / LN10})
 
 
 # ---------------------------------------------------------------------------
@@ -463,4 +463,4 @@ class NDTemplateDust(_EnergyBalanceEmitter):
     def ln_shape(self, p, xp):
         xs = [p[pn] for pn in self._pnames]
         out = nd_multilinear(self.const("_flat", xp), self._axes, xs, xp, mix=self._mix)
-        return xp.log(xp.maximum(out, 1e-30))
+        return safe_log(out, xp=xp)                    # relative to the template peak

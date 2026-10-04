@@ -30,7 +30,8 @@ import os
 
 import numpy as np
 
-from .base import Emitter, Parameter, ChannelInfo, Output, Derived, LN10, LN_FLOOR, matmul
+from .base import (Emitter, Parameter, ChannelInfo, Output, Derived, LN10, LN_FLOOR, matmul,
+                   safe_log)
 from ..sources.constants import lightspeed
 
 __all__ = ["AGNDisk", "AGNLines", "AGNTorus", "RICHARDSON14_LINES",
@@ -155,7 +156,7 @@ class AGNDisk(Emitter):
             if self.amplitude == "log":
                 ln_f = p["log_fagn_bbb"] * LN10
             else:
-                ln_f = xp.log(xp.maximum(p["fagn_bbb"], 1e-30))
+                ln_f = safe_log(p["fagn_bbb"], xp=xp)
             ln_l5500 = ln_f + q["ln_L5500_intrinsic"]
             log_l = (ln_l5500 - _LN_5500_OVER_C) / LN10
         if self.template == "temple21":
