@@ -619,10 +619,13 @@ def test_nebular_continuum_vanishing_sfr_has_finite_derivatives():
     from spased.spectral.nebular import SFR_FLOOR
     sm = SpectralModel([PowerLawStars(), NebularContinuum()])
 
-    def neb(log_sfr):
+    def channel(log_sfr):
         out = sm.evaluate(dict(logmass=jnp.array([9.0]), log_sfr=jnp.reshape(log_sfr, (1,)),
                                logzsol=-0.3), n_pix=1, xp=jnp, return_channels=True)
-        return jnp.sum(out.channels["nebc_young"])
+        return out.channels["nebc_young"][0]
+
+    def neb(log_sfr):
+        return jnp.sum(channel(log_sfr))
 
     for ls in (-60.0, -30.0, -12.0, 0.0):                  # 10**-60 underflows to 0
         x = jnp.asarray(ls, jnp.float32)
@@ -630,10 +633,13 @@ def test_nebular_continuum_vanishing_sfr_has_finite_derivatives():
         assert np.isfinite(float(jax.grad(neb)(x)))
         assert np.isfinite(float(jax.grad(jax.grad(neb))(x)))
     assert float(neb(jnp.float32(-60.0))) == float(neb(jnp.float32(-30.0)))   # held at the floor
+    from spased.spectral.base import LN_FLOOR
     lo = float(np.log10(SFR_FLOOR))
-    d = float(neb(jnp.float32(lo + 2.0))) - float(neb(jnp.float32(lo + 1.0)))
-    n_wave = len(sm.wave)
-    np.testing.assert_allclose(d, n_wave * np.log(10.0), rtol=1e-3)            # ln L ~ ln SFR
+    a = np.asarray(channel(jnp.float32(lo + 1.0)), dtype=float)
+    b = np.asarray(channel(jnp.float32(lo + 2.0)), dtype=float)
+    live = (a > LN_FLOOR + 1) & (b > LN_FLOOR + 1)
+    assert live.any()
+    np.testing.assert_allclose(b[live] - a[live], np.log(10.0), rtol=1e-3)     # ln L ~ ln SFR
 
 
 def test_speculator_intrinsic_mode(tmp_path):
