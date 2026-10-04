@@ -81,7 +81,7 @@ def spatial_response(observations, model, sps, w_chunk=512, dtype=None):
 
 
 def build_amplitude_map(observations, model, sps, beta=1.0, params="auto",
-                        reference=None, shared="reference", w_chunk=512, verbose=None):
+                        reference=None, shared="current", w_chunk=512, verbose=None):
     """Build the flux-level coordinate for the model's amplitude parameters.
 
     Pass the result as ``model.build_log_posterior_fn(...,
@@ -104,11 +104,14 @@ def build_amplitude_map(observations, model, sps, beta=1.0, params="auto",
     reference : array, optional
         Physical ``theta`` whose galaxy-wide values are frozen in the
         coordinate (default ``model.theta``).
-    shared : "reference" or "current"
-        Galaxy-wide parameters in the flux scale: frozen at ``reference``
-        (cheaper: emulator conditional tables once) or at their current
-        values (the scale follows galaxy-wide attenuation, line ratios,
-        SFH; one more conditional-table evaluation per density evaluation).
+    shared : "current" or "reference"
+        Galaxy-wide parameters in the flux scale: at their current values
+        (default; the scale follows galaxy-wide attenuation, line ratios,
+        SFH; with an emulator its conditional tables are evaluated once per
+        density evaluation and shared with the likelihood) or frozen at
+        ``reference`` (one pixel's own parameters only). On the AGN host
+        "current" moved AGN-related summaries 5-20x faster per minute at a
+        displaced state (mcmc_investigation_new.md, 2026-10-04).
 
     Returns
     -------

@@ -1746,8 +1746,16 @@ class JaxSceneModel:
             theta, _, projection = _sampler_point(u)
             return physical_log_likelihood(theta, projection)
 
+        def sampler_log_prior_and_likelihood(u):
+            """``(log_prior(u), log_likelihood(u))`` from one evaluation of the
+            sampling transform (tempered targets ``a + beta * b``)."""
+            theta, lnp_jacobian, projection = _sampler_point(u)
+            return (physical_log_prior(theta) + lnp_jacobian,
+                    physical_log_likelihood(theta, projection))
+
         log_posterior.log_prior = sampler_log_prior
         log_posterior.log_likelihood = sampler_log_likelihood
+        log_posterior.log_prior_and_likelihood = sampler_log_prior_and_likelihood
 
         physical_log_posterior.lnp_offset = (
             -0.5 * chi2_ref + lnp_parameter_ref + lnp_spatial_ref

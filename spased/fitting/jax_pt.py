@@ -182,10 +182,14 @@ def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, 
     optional collective slice moves in physical coordinates."""
     to_u, to_theta = band["to_u"], band["to_theta"]
     log_ref, V = band["log_ref"], band["V"]
+    tempered = band.get("tempered")       # one transform evaluation for both parts
     imm = jnp.ones(ndim, dtype=dtype)
 
     def one(key, theta, eps, b):
-        logdens = lambda u: log_ref(u) + b * V(u)
+        if tempered is not None:
+            logdens = lambda u: tempered(u, b)
+        else:
+            logdens = lambda u: log_ref(u) + b * V(u)
         kernel = blackjax.nuts(logdens, eps, imm, max_num_doublings=int(max_tree_depth))
         state = blackjax.mcmc.nuts.init(to_u(theta), logdens)
         k_nuts, k_slice = jax.random.split(key)
@@ -660,7 +664,7 @@ def build_tempered_preconditioners(observations, model, sps, spatial_priors=None
         model declares as amplitudes. ``"auto"``: whenever there are any;
         ``True`` raises if there are none.
     amplitude_kwargs : dict, optional
-        Passed to ``build_amplitude_map`` (e.g. ``shared="current"``).
+        Passed to ``build_amplitude_map`` (e.g. ``shared="reference"``).
 
     Returns
     -------
@@ -799,11 +803,20 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
                      a(th) - b(th))
         if R is None:
             log_ref, V = lp.log_prior, lp.log_likelihood
+
+            def tempered(u, b, lp=lp):
+                a, v = lp.log_prior_and_likelihood(u)
+                return a + b * v
         else:
             log_ref = lambda u, lp=lp, con=con: lp.log_prior(u) + R(con(u))
             V = lambda u, lp=lp, con=con: lp.log_likelihood(u) - R(con(u))
+
+            def tempered(u, b, lp=lp, con=con):
+                a, v = lp.log_prior_and_likelihood(u)
+                r = R(con(u))
+                return a + r + b * (v - r)
         bands.append({"beta": float(pc["beta"]), "to_u": uncon, "to_theta": con,
-                      "log_ref": log_ref, "V": V})
+                      "log_ref": log_ref, "V": V, "tempered": tempered})
     if R is None:
         V_theta, phys_log_ref = phys.log_likelihood, phys.log_prior
     else:

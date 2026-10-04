@@ -205,6 +205,9 @@ def test_tempered_preconditioners_with_conditional_emulator(tmp_path, monkeypatc
         ll = float(lp_emu.log_likelihood(u))
         ll_direct = float(lp_emu.physical.log_likelihood(con_emu(u)))
         assert abs(ll - ll_direct) <= 1e-4 * max(1.0, abs(ll_direct)), (ll, ll_direct)
+        a, b = lp_emu.log_prior_and_likelihood(u)
+        np.testing.assert_allclose([float(a), float(b)],
+                                   [float(lp_emu.log_prior(u)), ll], rtol=1e-5, atol=1e-4)
         assert np.all(np.isfinite(np.asarray(jax.grad(lp_emu)(u))))
 
     pcs = build_tempered_preconditioners(obs, model, sm, betas=(1.0, 0.01), patch=2,
