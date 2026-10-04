@@ -14,6 +14,9 @@ try:
     from .jax_smc import (run_tempered_smc, sample_joint_prior,
                           make_region_classifier, load_smc_checkpoint)
     from .jax_batched import run_batched_nuts, compare_starts, global_sampler_preflight
+    from .jax_pt import (replica_exchange, run_replica_exchange,
+                         build_tempered_preconditioners, pt_report, compare_pt_runs,
+                         pt_emulator_check)
     from .jax_transport import (find_degeneracies, build_ridges,
                                 make_transport_moves, region_occupancy,
                                 heat_capacity, transport_move_costs)
@@ -37,6 +40,8 @@ __all__ = ["fit_model", "lnprobfn",
            "find_degeneracies", "build_ridges", "make_transport_moves",
            "region_occupancy", "heat_capacity", "transport_move_costs",
            "run_batched_nuts", "compare_starts", "global_sampler_preflight",
+           "replica_exchange", "run_replica_exchange", "build_tempered_preconditioners",
+           "pt_report", "compare_pt_runs", "pt_emulator_check",
            "profile_forward_model", "diagnose_posterior",
            "compare_chains", "split_rhat",
            # below should all be removed/deprecated

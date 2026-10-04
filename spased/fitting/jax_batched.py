@@ -268,8 +268,10 @@ def compare_starts(result, burn=None, by_beta=True, n_show=8, verbose=True):
     For each temperature (chains with equal ``beta``), the rank-normalized
     split R-hat across chains of every regional summary over the production
     iterations (or after ``burn``), the per-chain means of the worst
-    summaries, and of the log-likelihood. R-hat near 1 for all summaries:
-    the starts no longer matter at that temperature.
+    summaries, and of the log-likelihood. R-hat near 1 indicates agreement
+    in these measured summaries over the retained window, not proof of
+    global exploration or unimodality. Disagreement alone does not establish
+    distinct posterior modes.
 
     Returns
     -------

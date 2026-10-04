@@ -1358,8 +1358,9 @@ def emulator_log_weights(samples, model, observations, sm, emu, batch_size=8,
     -------
     dict
         ``log_weight`` (relative, max 0), ``weight`` (normalized),
-        ``ess_fraction`` (Kish ESS / n) and ``sd`` (sd of the log weights:
-        ~0.1 or less means the emulator posterior is practically exact).
+        ``ess_fraction`` (Kish ESS / n), ``sd`` (sd of the log weights:
+        ~0.1 or less means the emulator posterior is practically exact) and
+        ``log_ratio`` (``lnL_exact - lnL_emu`` per draw, up to one constant).
     """
     if isinstance(samples, dict):
         samples = samples["samples"] if "samples" in samples else samples["trace"]
@@ -1389,6 +1390,7 @@ def emulator_log_weights(samples, model, observations, sm, emu, batch_size=8,
         out.append(np.asarray(diff(jnp.asarray(chunk, dtype=dtype)),
                               dtype=np.float64)[:len(chunk) - pad])
     lw = np.concatenate(out)
+    raw = lw.copy()
     sd = float(np.std(lw))
     lw = lw - lw.max()
     w = np.exp(lw)
@@ -1397,4 +1399,5 @@ def emulator_log_weights(samples, model, observations, sm, emu, batch_size=8,
     if verbose:
         print(f"[emulator] importance weights over {n} draws: sd(log w) = {sd:.3f}, "
               f"ESS = {100 * ess:.0f}%")
-    return {"log_weight": lw, "weight": w, "ess_fraction": float(ess), "sd": sd}
+    return {"log_weight": lw, "weight": w, "ess_fraction": float(ess), "sd": sd,
+            "log_ratio": raw}

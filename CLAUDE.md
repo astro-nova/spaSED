@@ -2,6 +2,25 @@
 
 Spatially-resolved SED fitting: fit all pixels of multi-wavelength galaxy images simultaneously, recovering maps of stellar population properties.
 
+## Current inference development objective
+
+The user wants one adaptive global posterior sampler across images and supported
+priors, without manually identifying regions, sampling them separately, or merging
+them with unknown weights. The current development candidate is non-reversible
+replica exchange using the existing local kernels; its efficiency is still to be
+tested. Follow **Current development decision** at the top of
+`mcmc_investigation_new.md` when older investigation work orders conflict.
+
+Do not make a cold-chain convergence check a prerequisite for building the global
+sampler. Dispersed-start beta=1 checks are optional local-kernel validation: agreement
+does not establish unimodality or complete exploration, and disagreement does not
+establish distinct posterior modes. Multistart may supply geometry and initial
+states; it does not determine how many regions exist or whether global sampling
+is needed. The next deliverable is the replica-exchange driver and correctness
+tests, then a bounded full-ladder pilot on both images with the same adaptation
+rules. Resolve unsupported model/prior components explicitly rather than changing
+the scientific prior to suit the sampler.
+
 ## What This Project Does
 
 A JAX-based framework originally developed from [Prospector](https://github.com/bd-j/prospector), with its own scene model, modular spectral model, spatial priors, and gradient-based inference. It fits an SED at every pixel on a model grid, then for each photometric band: projects through the filter, convolves with that filter's PSF, and resamples to the observation's pixel scale. This handles multi-resolution data natively (e.g., HST at 0.1"/pix + Spitzer at 0.6"/pix) without degrading any image.
@@ -118,6 +137,11 @@ spased/
                             # run_jax_nuts(transport_moves=..., beta=...); region_occupancy, heat_capacity
     jax_batched.py          # run_batched_nuts: B chains in lockstep (vmapped NUTS), per-chain beta and
                             # step size, shared transforms, slice moves; compare_starts (R-hat per beta)
+    jax_pt.py               # adaptive non-reversible replica exchange (development candidate for the
+                            # global sampler): replica_exchange (generic core), run_replica_exchange
+                            # (scene: reference q = exact prior or prior minus unsampleable spatial
+                            # priors), build_tempered_preconditioners, pt_report, compare_pt_runs,
+                            # pt_emulator_check
 ```
 
 ### Parameter System
@@ -130,16 +154,18 @@ Flattening is confined to the numerical boundary, the free-parameter vector `the
 
 For a 10x10 grid, typical ndim ~900. JAX+NUTS is recommended for grids >= 10x10.
 
-### Default fitting pipeline
+### Existing local fitting pipeline (available implementation)
 
-Four separate calls, so each output can be inspected before the next (EXAMPLES.md section 2, docs/guide/fitting/):
+This describes the existing local-sampling API, not the global development goal
+above. Four separate calls allow each output to be inspected before the next
+(EXAMPLES.md section 2, docs/guide/fitting/):
 
 1. `run_multistart_optimize` — staged (logmass first) L-BFGS from the current theta + 9 dispersed galaxy-wide starts (`n_starts=10`), `tol=1e-4`, `n_recenter=1`, `maxiter=5000` (tested: within 2 lnP of tol=1e-6 at ~half the time; tol=1e-4 without recentering stopped ~350 lnP short; tol=1e-3 stopped after 30–100 iterations next to the starts, so all 10 looked distinct); groups optima by regional means (`region_tol=0.2` prior scales), then merges optima whose straight connecting path dips < `barrier_tol=50` (flat ridges such as delayed-τ tage–tau, where runs stop at different points) and prints how many distinct optima (candidate regions) it found with their regional means (`success=False` is common in float32 at a usable optimum).
 2. `prepare_sampling(obs, model, sps, map_result)` — Jacobian-adjusted reference from the best optimum (left in `model.theta`), `mass_chol` + `coarse_correction` there, `assess_inverse_mass_matrix` (cond ~100 good), and `chain_starts` (one per distinct optimum; `n_reference_chains=1` adds a reference + jitter chain, useful with a single optimum).
-3. `run_jax_nuts(..., warmup_only=True)` per chain start (`num_warmup=1000` default: outskirt params need >750 iterations to settle from the reference) → picklable result with `trace`; `compare_chains` on the traces (drift + groups = posterior regions).
+3. `run_jax_nuts(..., warmup_only=True)` per chain start (`num_warmup=1000` default: outskirt params need >750 iterations to settle from the reference) → picklable result with `trace`; `compare_chains` on the traces diagnoses drift and disagreement between starts, which do not by themselves establish distinct posterior regions.
 4. `run_jax_nuts(..., warmup_result=w)` for one chain per region (a second only as a stuck-chain check), extended in chunks with `continue_from=result["continue_from"]` (exact continuation, picklable). Regions are reported separately; their weights can't be computed cheaply (fitted-map/BAR and Laplace both fail by thousands of nats in ~24k dims).
 
-`slice_moves="auto"` (default): collective slice moves on whenever the model has free spatial params (~2× ESS/h on the slowest regional summaries, +7–18% per iteration; they don't cross regions). Budget: one chain saturates the GPU (no batching gain); 69×69 ≈ 2.7 s/iteration with T (~130 leapfrog steps). Background and numbers: `nuts_geometry_investigation.md`.
+`slice_moves="auto"` (default): collective slice moves on whenever the model has free spatial params (~2× ESS/h on the slowest regional summaries, +7–18% per iteration; they don't cross regions). Historical budget before the new photometry emulator: one chain saturated the GPU; 69×69 ≈ 2.7 s/iteration with T (~130 leapfrog steps). The new emulator does benefit from batching; use current measurements in `mcmc_investigation_new.md`. Historical background: `nuts_geometry_investigation.md`.
 
 ### Reparameterizations for HMC (optional)
 

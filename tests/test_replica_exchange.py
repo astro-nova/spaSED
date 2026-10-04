@@ -1,0 +1,271 @@
+"""Adaptive non-reversible replica exchange (spased.fitting.jax_pt).
+
+Correctness on targets with known answers: region probabilities of an
+unequal-weight bimodal posterior and of a spatially coupled field (separated
+far beyond what NUTS crosses), moments of a correlated Gaussian, exchanges
+between replicas in different preconditioner coordinates, ladder
+respacing, checkpoint continuation; then a scene-model smoke test.
+"""
+import pickle
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+pytest.importorskip("blackjax")
+import jax.numpy as jnp
+from jax.scipy.special import logsumexp
+from scipy.stats import norm
+
+from spased.fitting.jax_pt import replica_exchange, _respace_ladder
+
+
+def _linear_band(beta, shift, scale, log_q, V):
+    """A preconditioner band theta = shift + scale * u (constant Jacobian)."""
+    shift = jnp.asarray(shift, dtype=jnp.float32)
+    scale = jnp.asarray(scale, dtype=jnp.float32)
+    to_theta = lambda u: shift + scale @ u if scale.ndim == 2 else shift + scale * u
+    if scale.ndim == 2:
+        inv = jnp.asarray(np.linalg.inv(np.asarray(scale)), dtype=jnp.float32)
+        to_u = lambda th: inv @ (th - shift)
+    else:
+        to_u = lambda th: (th - shift) / scale
+    return {"beta": beta, "to_u": to_u, "to_theta": to_theta,
+            "log_ref": lambda u: log_q(to_theta(u)), "V": lambda u: V(to_theta(u))}
+
+
+def _gaussian_reference(tau, d):
+    log_q = lambda th: -0.5 * jnp.sum(th**2) / tau**2
+    sample = lambda rng, n: tau * rng.standard_normal((n, d))
+    return log_q, sample
+
+
+SMALL = dict(warmup_rounds=(16, 32, 64), step_adapt_sweeps=32, batch_size=16,
+             max_tree_depth=5, keep_every=1, verbose=0)
+
+
+def test_respace_ladder_equalizes_rejection():
+    betas = np.array([0.0, 0.01, 0.1, 1.0])
+    new = _respace_ladder(betas, np.array([0.6, 0.2, 0.1]), 4)
+    np.testing.assert_allclose(new, [0.0, 0.005, 0.01, 1.0], rtol=1e-12)
+    # interpolation in ln beta above the first interval
+    new = _respace_ladder(betas, np.array([0.1, 0.4, 0.1]), 3)
+    np.testing.assert_allclose(new, [0.0, np.sqrt(0.01 * 0.1), 1.0], rtol=1e-12)
+
+
+def test_unequal_bimodal_weights_across_preconditioners():
+    """Two well-separated modes with posterior weights ~1/3 / 2/3; the hot
+    and cold bands use different coordinates. The beta = 1 stream must
+    recover the weights and the within-mode means."""
+    d, tau, sig = 3, 2.0, 0.25
+    mu = np.array([[1.5, 1.5, 1.5], [-1.2, -1.2, -1.2]])
+    w = np.array([0.4, 0.6])
+    log_q, sample = _gaussian_reference(tau, d)
+    mu_j = jnp.asarray(mu, dtype=jnp.float32)
+    lw_j = jnp.asarray(np.log(w), dtype=jnp.float32)
+    V = lambda th: logsumexp(lw_j - 0.5 * jnp.sum((th - mu_j)**2, axis=1) / sig**2)
+    target = {"ndim": d, "V_theta": V, "sample_reference": sample,
+              "bands": [_linear_band(1.0, np.zeros(d), np.full(d, sig), log_q, V),
+                        _linear_band(0.01, np.zeros(d), np.full(d, tau), log_q, V)]}
+    res = replica_exchange(target, num_sweeps=3000, rng_seed=1, **SMALL)
+    # exact posterior region weights: w_k N(mu_k; 0, tau^2 + sig^2) per dimension
+    mass = w * np.prod(norm.pdf(mu, scale=np.sqrt(tau**2 + sig**2)), axis=1)
+    p1 = mass[0] / mass.sum()
+    x = res["samples"]
+    in1 = x.mean(axis=1) > 0
+    assert res["round_trips"] >= 30, res["round_trips"]
+    assert abs(in1.mean() - p1) < 0.07, (in1.mean(), p1)
+    shrink = (1 / sig**2) / (1 / sig**2 + 1 / tau**2)
+    np.testing.assert_allclose(x[in1].mean(axis=0), shrink * mu[0], atol=0.05)
+    np.testing.assert_allclose(x[~in1].mean(axis=0), shrink * mu[1], atol=0.05)
+    # the replica count follows the rule from the last ladder round
+    last = [r for r in res["rounds"] if r["respaced"]][-1]
+    assert res["n_replicas"] == last["n_replicas_next"]
+    assert res["n_replicas"] == int(np.clip(np.ceil(last["Lambda"] / 0.3) + 1, 4, 256))
+    assert set(np.unique(res["band_of_slot"][1:])) == {0, 1}
+    assert not res["exploration_unresolved"]
+
+
+def test_correlated_gaussian_moments():
+    """Gaussian posterior with correlation 0.9: mean and covariance at beta = 1."""
+    d, tau = 4, 3.0
+    rng = np.random.default_rng(0)
+    C = 0.09 * (0.1 * np.eye(d) + 0.9 * np.ones((d, d)))
+    m = rng.normal(size=d)
+    P_like = np.linalg.inv(C)
+    cov = np.linalg.inv(P_like + np.eye(d) / tau**2)
+    mean = cov @ P_like @ m
+    log_q, sample = _gaussian_reference(tau, d)
+    P_j, m_j = jnp.asarray(P_like, jnp.float32), jnp.asarray(m, jnp.float32)
+    V = lambda th: -0.5 * (th - m_j) @ P_j @ (th - m_j)
+    L = np.linalg.cholesky(cov)
+    target = {"ndim": d, "V_theta": V, "sample_reference": sample,
+              "bands": [_linear_band(1.0, mean, L, log_q, V),
+                        _linear_band(0.01, np.zeros(d), np.full(d, tau), log_q, V)]}
+    res = replica_exchange(target, num_sweeps=2000, rng_seed=2, **SMALL)
+    x = res["samples"]
+    sd = np.sqrt(np.diag(cov))
+    assert np.all(np.abs(x.mean(axis=0) - mean) < 0.15 * sd)
+    np.testing.assert_allclose(np.cov(x.T), cov, atol=0.15 * sd.max()**2)
+
+
+def _field_target(n=4, lam=4.0, kappa=0.5, a=(0.6, -0.4), s=0.05):
+    """n x n field with a proper GMRF prior; bimodal likelihood on its mean."""
+    m = n * n
+    Lg = np.zeros((m, m))
+    for i in range(n):
+        for j in range(n):
+            k = i * n + j
+            for di, dj in ((0, 1), (1, 0)):
+                if i + di < n and j + dj < n:
+                    k2 = (i + di) * n + j + dj
+                    Lg[k, k] += 1
+                    Lg[k2, k2] += 1
+                    Lg[k, k2] -= 1
+                    Lg[k2, k] -= 1
+    Q = lam * Lg + kappa * np.eye(m)
+    Lc = np.linalg.cholesky(np.linalg.inv(Q))
+    Q_j = jnp.asarray(Q, jnp.float32)
+    a_j = jnp.asarray(a, jnp.float32)
+    log_q = lambda th: -0.5 * th @ Q_j @ th
+    V = lambda th: logsumexp(-0.5 * (jnp.mean(th) - a_j)**2 / s**2)
+    sample = lambda rng, k: rng.standard_normal((k, m)) @ Lc.T
+    v = 1.0 / (m * kappa)                  # prior variance of the mean (Q 1 = kappa 1)
+    mass = norm.pdf(np.asarray(a), scale=np.sqrt(v + s**2))
+    return log_q, V, sample, m, mass[0] / mass.sum()
+
+
+def test_spatially_coupled_field_region_probability():
+    log_q, V, sample, m, p1 = _field_target()
+    target = {"ndim": m, "V_theta": V, "sample_reference": sample,
+              "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)],
+              "summary_matrix": np.full((m, 1), 1.0 / m), "summary_names": ["mean"]}
+    res = replica_exchange(target, num_sweeps=3000, rng_seed=3, **SMALL)
+    in1 = res["samples"].mean(axis=1) > 0.1
+    assert res["round_trips"] >= 30, res["round_trips"]
+    assert abs(in1.mean() - p1) < 0.07, (in1.mean(), p1)
+    assert res["top_summaries"].shape == (3000, 1)
+    assert res["summaries"].shape == (600, res["n_replicas"], 1)
+
+
+def test_checkpoint_continuation_is_exact(tmp_path):
+    log_q, V, sample, m, _ = _field_target(n=3)
+    target = {"ndim": m, "V_theta": V, "sample_reference": sample,
+              "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)]}
+    kw = dict(SMALL, warmup_rounds=(8, 8), step_adapt_sweeps=8, keep_ladder_every=4)
+    full = replica_exchange(target, num_sweeps=20, rng_seed=4, **kw)
+    path = str(tmp_path / "pt.pkl")
+    replica_exchange(target, num_sweeps=10, rng_seed=4, checkpoint_path=path, **kw)
+    with open(path, "rb") as f:
+        half = pickle.load(f)
+    rest = replica_exchange(target, num_sweeps=10, continue_from=half, **kw)
+    for k in ("V", "identity", "swap_prob", "samples", "top_summaries", "ladder_samples"):
+        np.testing.assert_array_equal(rest[k], full[k], err_msg=k)
+    assert rest["round_trips"] == full["round_trips"]
+    assert rest["tours"] == full["tours"]
+
+
+# ---------------------------------------------------------------------------
+# scene model (toy SSP scene, as in test_transport)
+# ---------------------------------------------------------------------------
+
+WAVE = np.logspace(2.5, 6, 400)
+NODES = np.array([-1.0, -0.5, 0.0])
+LOGAGE = np.linspace(5.5, 10.1, 40)
+
+
+@pytest.fixture
+def scene(tmp_path, monkeypatch):
+    pytest.importorskip("sedpy")
+    from spased.spectral import data, DustAttenuation
+    from spased.spectral.base import SpectralModel
+    from spased.spectral.ssp import SSPStars
+    from spased.spectral.sfh import DelayedTauSFH
+    from spased.models import JaxSceneModel, PixelGrid, priors
+    from spased.observation.image_observation import ImageObservation
+    monkeypatch.setenv("SPASED_DATA", str(tmp_path))
+    lw = np.log10(WAVE)[None, None, :]
+    age = LOGAGE[None, :, None]
+    lnu = ((1 + 0.2 * NODES)[:, None, None]
+           * np.exp(-(lw - (3.4 + 0.12 * (age - 8.0)))**2 / 0.6)
+           * 10**(-0.4 * (age - 8.0))) * 1e-3
+    data.save_table(data.table_path("fsps_ssp", "smooth"),
+                    dict(wave=WAVE, logzsol=NODES, logage=LOGAGE, lnu=lnu,
+                         mass_surviving=np.full((3, 40), 0.8), lbol=np.ones((3, 40)),
+                         log_qh=np.full((3, 40), 45.0)),
+                    {"schema": {"name": "fsps_ssp_grid", "version": 1}, "imf_type": 1})
+    sm = SpectralModel([SSPStars("smooth", basis="ssp", sfh=DelayedTauSFH()),
+                        DustAttenuation("calzetti")])
+    shared, spatial = sm.scene_configs(
+        spatial=["logmass", "tage", "tau", "logzsol", "dust2"],
+        free={"logmass": priors.TopHat(mini=6, maxi=12),
+              "tage": priors.TopHat(mini=0.1, maxi=8.0),
+              "tau": priors.TopHat(mini=0.1, maxi=10.0),
+              "logzsol": priors.TopHat(mini=-1.0, maxi=0.0),
+              "dust2": priors.TopHat(mini=0.0, maxi=2.0)},
+        init={"logmass": np.linspace(8.5, 9.5, 9), "tage": 3.0, "tau": 1.0,
+              "logzsol": -0.5, "dust2": 0.3, "zred": 0.3})
+    grid = PixelGrid(3, 3, 0.1)
+    psf = np.zeros((3, 3))
+    psf[1, 1] = 1.0
+    bands = ("sdss_g0", "sdss_r0", "sdss_i0")
+    obs = [ImageObservation(np.full((3, 3), 1e-9), np.full((3, 3), 1e-10),
+                            np.zeros((3, 3), bool), f, psf, 0.1, 0.1) for f in bands]
+    model = JaxSceneModel(shared, spatial, grid, verbose=False)
+    pred, _ = model.predict(model.theta, obs, sps=sm)
+    obs = [ImageObservation(np.asarray(p, dtype=float), 0.02 * np.asarray(p, dtype=float),
+                            np.zeros((3, 3), bool), f, psf, 0.1, 0.1)
+           for p, f in zip(pred, bands)]
+    return model, obs, sm
+
+
+SCENE = dict(n_replicas=5, warmup_rounds=(4,), step_adapt_sweeps=4, batch_size=4,
+             keep_every=2, keep_ladder_every=3, max_tree_depth=3)
+
+
+def test_scene_replica_exchange_with_tempered_preconditioners(scene):
+    from spased.fitting import (run_replica_exchange, build_tempered_preconditioners,
+                                pt_report)
+    from spased.priors import GMRFPrior
+    model, obs, sm = scene
+    priors = GMRFPrior({"tage": 10.0, "dust2": 10.0})
+    pcs = build_tempered_preconditioners(obs, model, sm, spatial_priors=priors,
+                                         betas=(1.0, 0.01), patch=2, verbose=0)
+    assert [p["beta"] for p in pcs] == [1.0, 0.01]
+    res = run_replica_exchange(obs, model, sm, spatial_priors=priors, preconditioners=pcs,
+                               num_sweeps=6, verbose=0, **SCENE)
+    lo, hi = model.layout.bounds()
+    N = res["n_replicas"]
+    assert N == 5 and res["betas"][0] == 0 and res["betas"][-1] == 1
+    assert res["reference"].startswith("exact joint prior")
+    assert res["samples"].shape == (3, model.ndim)
+    assert res["ladder_samples"].shape == (2, N, model.ndim)
+    assert np.all((res["samples"] >= lo) & (res["samples"] <= hi))
+    assert np.all(np.isfinite(res["V"])) and res["V"].shape == (6, N)
+    assert res["top_summaries"].shape == (6, len(res["summary_names"]))
+    rep = pt_report(res, verbose=False)
+    assert np.isfinite(rep["Lambda"])
+    pickle.loads(pickle.dumps(res))
+    more = run_replica_exchange(obs, model, sm, spatial_priors=priors,
+                                continue_from=res, num_sweeps=2, verbose=0, **SCENE)
+    assert more["V"].shape == (8, N)
+    np.testing.assert_array_equal(more["V"][:6], res["V"])
+
+
+def test_scene_reference_without_unsampleable_prior(scene):
+    """A spatial prior with no exact sampler leaves the reference and is
+    tempered with the likelihood instead of being dropped."""
+    from spased.fitting import run_replica_exchange
+    from spased.priors import GMRFPrior, SpatialPrior
+
+    class Pull(SpatialPrior):
+        def log_prior(self, params, layout):
+            return -0.5 * jnp.sum((params["dust2"] - 0.3)**2) / 0.5**2
+
+    model, obs, sm = scene
+    res = run_replica_exchange(obs, model, sm,
+                               spatial_priors=[GMRFPrior({"tage": 10.0}), Pull()],
+                               preconditioners="identity", slice_moves=None,
+                               num_sweeps=4, verbose=0, **SCENE)
+    assert "without Pull" in res["reference"]
+    assert np.all(np.isfinite(res["V"]))
