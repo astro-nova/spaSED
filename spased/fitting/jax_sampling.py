@@ -2944,6 +2944,9 @@ def _tempered_log_posterior(log_posterior_fn, beta):
     phys = base.physical
 
     def tempered(u):
+        if hasattr(base, "log_prior_and_likelihood"):
+            a, v = base.log_prior_and_likelihood(u)
+            return a + beta * v
         return base.log_prior(u) + beta * base.log_likelihood(u)
 
     def tempered_physical(theta):

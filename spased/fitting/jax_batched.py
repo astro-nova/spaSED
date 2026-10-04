@@ -38,7 +38,7 @@ __all__ = ["run_batched_nuts", "compare_starts", "global_sampler_preflight"]
 
 def run_batched_nuts(observations, model, sps, init_thetas, spatial_priors=None,
                      beta=1.0, mass_chol=None, coarse_correction=None,
-                     num_warmup=300, num_samples=500, initial_step_size=0.05,
+                     shared_coupling=None, amplitude_map=None, num_warmup=300, num_samples=500, initial_step_size=0.05,
                      target_acceptance=0.8, max_tree_depth=10,
                      slice_moves="auto", slice_patterns_per_sweep=5, slice_width=0.1,
                      slice_max_steps=8, regions=None, keep_every=10,
@@ -55,10 +55,11 @@ def run_batched_nuts(observations, model, sps, init_thetas, spatial_priors=None,
         Physical starting points, e.g. multistart optima or exact prior draws.
     beta : float or (B,) array
         Inverse temperature of each chain. Default 1.
-    mass_chol, coarse_correction :
+    mass_chol, coarse_correction, shared_coupling, amplitude_map :
         Shared transforms (``prepare_sampling``); for one temperature far
         from 1 build them with ``beta=`` (``estimate_gn_block_diag_imm_fast``,
-        ``estimate_coarse_correction``).
+        ``estimate_coarse_correction``), or take one band of
+        ``build_tempered_preconditioners``.
     num_warmup, num_samples : int
         Iterations with step-size adaptation (per chain, dual averaging), then
         with the averaged step sizes fixed.
@@ -102,14 +103,19 @@ def run_batched_nuts(observations, model, sps, init_thetas, spatial_priors=None,
 
     lp, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
         observations, sps, spatial_priors=spatial_priors, mass_chol=mass_chol,
-        coarse_correction=coarse_correction, u_ref="init")
-    log_prior, log_like = lp.log_prior, lp.log_likelihood
+        coarse_correction=coarse_correction, shared_coupling=shared_coupling,
+        amplitude_map=amplitude_map, u_ref="init")
+    log_like = lp.log_likelihood
     phys = lp.physical
     lo_m, hi_m = _physical_move_box(phys.bounds)
     imm = jnp.ones(ndim, dtype=dtype)
 
     def logdensity_for(b):
-        return lambda u: log_prior(u) + b * log_like(u)
+        def logdens(u):
+            # one evaluation of the sampling transform for both parts
+            a, v = lp.log_prior_and_likelihood(u)
+            return a + b * v
+        return logdens
 
     def init_one(u, b):
         return blackjax.mcmc.nuts.init(u, logdensity_for(b))
