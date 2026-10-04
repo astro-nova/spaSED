@@ -44,3 +44,20 @@ def test_transform_inverse_and_coarse_curvature():
     Ti = np.eye(n) + V @ ((U * w ** 0.5) @ U.T - np.eye(n_coarse)) @ V.T
     np.testing.assert_allclose(T @ Ti, np.eye(n), atol=1e-10)
     np.testing.assert_allclose(V.T @ T @ A @ T @ V, np.eye(n_coarse), atol=1e-10)
+
+
+def test_coarse_curvature_regularization():
+    """Non-positive eigenvalues keep the per-pixel metric (1); tiny positive
+    ones are floored so no mode is stretched more than max_stretch."""
+    from spased.fitting.jax_sampling import _regularize_coarse_curvature
+    rng = np.random.default_rng(1)
+    U, _ = np.linalg.qr(rng.normal(size=(5, 5)))
+    ev = np.array([-2.0, 0.0, 1e-6, 0.5, 3.0])
+    S = (U * ev) @ U.T
+    S_used, ev_raw, ev_used, n_reset, n_floored, floor = _regularize_coarse_curvature(
+        S, max_stretch=30.0)
+    assert floor == pytest.approx(1 / 900)
+    np.testing.assert_allclose(np.sort(ev_used), np.sort([1.0, 1.0, 1 / 900, 0.5, 3.0]),
+                               rtol=1e-6, atol=1e-9)
+    assert (n_reset, n_floored) == (2, 1)
+    np.testing.assert_allclose(np.linalg.eigvalsh(S_used), np.sort(ev_used), atol=1e-9)

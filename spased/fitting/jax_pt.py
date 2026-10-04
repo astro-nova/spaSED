@@ -638,7 +638,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
 def build_tempered_preconditioners(observations, model, sps, spatial_priors=None,
                                    betas=(1.0, 0.1, 0.01, 0.001), patch=5,
                                    shared_block="auto", amplitude="auto", amplitude_kwargs=None,
-                                   gn_kwargs=None, verbose=None):
+                                   curvature="gauss-newton", gn_kwargs=None, verbose=None):
     """Per-temperature preconditioners for :func:`run_replica_exchange`.
 
     At every ``beta``, for the target ``prior x likelihood**beta`` at
@@ -665,6 +665,14 @@ def build_tempered_preconditioners(observations, model, sps, spatial_priors=None
         ``True`` raises if there are none.
     amplitude_kwargs : dict, optional
         Passed to ``build_amplitude_map`` (e.g. ``shared="reference"``).
+    curvature : {"gauss-newton", "exact"}
+        Curvature of the shared block and coarse correction. Default
+        ``"gauss-newton"``: the likelihood part is PSD by construction and
+        the prior part is PSD-projected, so bands built away from their own
+        mode (every tempered band at ``model.theta``) get a valid metric;
+        coarse modes are stretched at most ``max_stretch`` (30) times beyond
+        the per-pixel blocks. ``"exact"``: Hessian products (only right at a
+        mode).
 
     Returns
     -------
@@ -695,19 +703,22 @@ def build_tempered_preconditioners(observations, model, sps, spatial_priors=None
             observations, model, sps, spatial_priors=spatial_priors, beta=float(b),
             amplitude_map=am, verbose=lvl >= 2, **(gn_kwargs or {}))
         sc = (estimate_shared_block(observations, model, sps, spatial_priors=spatial_priors,
-                                    beta=float(b), amplitude_map=am, verbose=lvl >= 2)
+                                    beta=float(b), amplitude_map=am, curvature=curvature,
+                                    verbose=lvl >= 2)
               if shared_block else None)
         cc = estimate_coarse_correction(
             observations, model, sps, mass_chol=mass_chol, spatial_priors=spatial_priors,
             shared_coupling=sc, patch=patch, beta=float(b), progress=lvl >= 1,
-            amplitude_map=am, verbose=lvl >= 2)
+            amplitude_map=am, curvature=curvature, verbose=lvl >= 2)
         out.append({"beta": float(b), "mass_chol": np.asarray(mass_chol),
                     "shared_coupling": sc, "coarse_correction": cc, "amplitude_map": am})
         if lvl >= 1:
             ev = cc["eigenvalues"]
             print(f"[preconditioners] beta = {b:g}: built in {(time.time() - t0) / 60:.1f} "
                   f"min; coarse curvature eigenvalues {ev[0]:.3g} ... {ev[-1]:.3g}"
-                  + (f", {cc['n_negative']} non-positive" if cc["n_negative"] else "")
+                  + (f", {cc['n_negative']} non-positive (left at the per-pixel metric)"
+                     if cc["n_negative"] else "")
+                  + (f", {cc['n_floored']} floored" if cc.get("n_floored") else "")
                   + (f"; shared block eigenvalues {sc['eigenvalues'][0]:.3g} ... "
                      f"{sc['eigenvalues'][-1]:.3g} ({sc['n_floored']} floored at 1)"
                      if sc is not None else ""))

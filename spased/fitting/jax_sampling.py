@@ -1965,6 +1965,48 @@ def _psd_clip(X):
     return (Q * np.maximum(ev, 0.0)) @ Q.T, clipped
 
 
+def _gn_matvecs(log_posterior_fn, beta):
+    """Curvature products in the sampler coordinates of ``log_posterior_fn``
+    (from ``build_log_posterior_fn``), split for preconditioner estimation
+    away from a mode: ``like(z, v) = beta J^T W J v`` (Gauss-Newton, PSD;
+    first derivatives of the forward model only) and ``prior(z, v)``, the
+    exact Hessian of the negative log prior including the bijection /
+    amplitude-map log-Jacobian (may be indefinite: callers PSD-project the
+    small projected matrix)."""
+    wp = log_posterior_fn.weighted_predictions
+    neg_prior_grad = jax.grad(lambda z: -log_posterior_fn.log_prior(z))
+    b = float(beta)
+
+    def like(z, v):
+        _, jv = jax.jvp(wp, (z,), (v,))
+        _, vjp_fn = jax.vjp(wp, z)
+        return b * vjp_fn(jv)[0]
+
+    def prior(z, v):
+        return jax.jvp(neg_prior_grad, (z,), (v,))[1]
+
+    return like, prior, neg_prior_grad
+
+
+def _regularize_coarse_curvature(S, max_stretch, eig_floor=None):
+    """Eigenvalues of the coarse curvature ``S`` (in ``mass_chol``
+    coordinates, where the per-pixel metric is the identity) made safe for
+    ``S^{-1/2}``: non-positive ones are set to 1 (no change from the
+    per-pixel metric: an indefinite or flat direction is not stretched), and
+    positive ones are floored at ``1 / max_stretch**2`` (or ``eig_floor``),
+    so no coarse mode is stretched more than ``max_stretch`` times beyond the
+    per-pixel blocks. Returns ``(S_used, ev_raw, ev_used, n_reset, n_floored,
+    floor)``."""
+    floor = float(eig_floor) if eig_floor is not None else 1.0 / float(max_stretch) ** 2
+    if not np.isfinite(floor) or floor <= 0:
+        raise ValueError("the eigenvalue floor must be finite and positive")
+    ev, U = np.linalg.eigh(0.5 * (S + S.T))
+    reset = ev <= 0
+    ev_used = np.where(reset, 1.0, np.maximum(ev, floor))
+    n_floored = int(np.sum(~reset & (ev < floor)))
+    return (U * ev_used) @ U.T, ev, ev_used, int(reset.sum()), n_floored, floor
+
+
 def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
                               log_prior_u, G_pix, w_diag,
                               pixel_block_indices, layout, weights, rcond,
@@ -2498,7 +2540,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
 def estimate_shared_block(observations, model, sps, u_map=None,
                           spatial_priors=None, min_curvature=1.0,
                           estimation_dtype="float32", beta=1.0, fd_step=1e-2,
-                          amplitude_map=None, verbose=None):
+                          amplitude_map=None, curvature="exact", verbose=None):
     """Dense preconditioning block for the free shared parameters.
 
     The per-pixel ``mass_chol`` blocks never include shared parameters, so
@@ -2542,6 +2584,13 @@ def estimate_shared_block(observations, model, sps, u_map=None,
         From :func:`~spased.models.amplitude_map.build_amplitude_map`: work in
         its flux-level coordinates for amplitude parameters (the sampler must
         use the same map). Default None.
+    curvature : {"exact", "gauss-newton"}, optional
+        ``"exact"``: the full Hessian (right at a mode of the target).
+        ``"gauss-newton"``: ``beta J^T W J`` for the likelihood (PSD, first
+        derivatives of the forward model only) plus the exact prior and
+        log-Jacobian Hessian, PSD-projected; for a build point that is not a
+        mode of this target (tempered bands, warmup states). Preconditioning
+        only; the sampled density is unchanged.
 
     Returns
     -------
@@ -2554,6 +2603,8 @@ def estimate_shared_block(observations, model, sps, u_map=None,
     verbose = verbosity(verbose, model)
     if not np.isfinite(min_curvature) or min_curvature <= 0:
         raise ValueError("min_curvature must be finite and positive")
+    if curvature not in ("exact", "gauss-newton"):
+        raise ValueError("curvature must be 'exact' or 'gauss-newton'")
     if spatial_priors is not None and not isinstance(spatial_priors,
                                                      SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
@@ -2563,9 +2614,11 @@ def estimate_shared_block(observations, model, sps, u_map=None,
         raise ValueError("the model has no free shared parameters")
 
     est_dtype = _resolve_estimation_dtype(estimation_dtype)
+    prior_clipped = 0.0
     with use_float_dtype(est_dtype):
-        log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
+        base_lp, _, unconstrain_fn = model.build_log_posterior_fn(
             observations, sps, amplitude_map=amplitude_map, spatial_priors=spatial_priors)
+        log_posterior_fn = base_lp
         if float(beta) != 1.0:
             log_posterior_fn = _tempered_log_posterior(log_posterior_fn, float(beta))
         if u_map is None:
@@ -2573,6 +2626,8 @@ def estimate_shared_block(observations, model, sps, u_map=None,
         else:
             u_map = jnp.asarray(u_map, dtype=_float_dtype())
         neg_grad = jax.grad(lambda u: -log_posterior_fn(u))
+        labels = [f"{name}[{c}]" if model.layout.spec(name).n > 1 else name
+                  for name, c in shared_layout]
 
         # Same jitted-HVP pattern as assess_inverse_mass_matrix; one call per
         # shared parameter (sequential, no lax.map).
@@ -2581,14 +2636,42 @@ def estimate_shared_block(observations, model, sps, u_map=None,
             return jax.jvp(neg_grad, (u_map,), (v,))[1]
 
         if verbose:
-            print(f"Shared block: exact Hessian via {n_s} HVPs "
+            print(f"Shared block: {curvature} curvature via {n_s} products "
                   f"(ndim={u_map.shape[0]}, dtype={u_map.dtype})...")
         t0 = time.time()
-        rows = []
-        for i in shared_idx:
-            e = jnp.zeros_like(u_map).at[int(i)].set(1.0)
-            rows.append(np.asarray(hvp(e), dtype=np.float64)[shared_idx])
-        H = np.stack(rows)
+        if curvature == "gauss-newton":
+            like_mv, prior_mv, neg_prior_grad = _gn_matvecs(base_lp, beta)
+            gn_col = jax.jit(lambda v: (like_mv(u_map, v), prior_mv(u_map, v)))
+            prior_grad = jax.jit(neg_prior_grad)
+            rows_l, rows_p = [], []
+            for i in shared_idx:
+                e = jnp.zeros_like(u_map).at[int(i)].set(1.0)
+                l, p = gn_col(e)
+                rows_l.append(np.asarray(l, dtype=np.float64)[shared_idx])
+                p = np.asarray(p, dtype=np.float64)[shared_idx]
+                if not np.all(np.isfinite(p)):
+                    # second derivative of the prior / log-Jacobian not finite:
+                    # central differences of its gradient
+                    d = fd_step * e
+                    p = ((np.asarray(prior_grad(u_map + d), dtype=np.float64)
+                          - np.asarray(prior_grad(u_map - d), dtype=np.float64))
+                         [shared_idx] / (2.0 * fd_step))
+                rows_p.append(p)
+            H_l, H_p = np.stack(rows_l), np.stack(rows_p)
+            if not (np.all(np.isfinite(H_l)) and np.all(np.isfinite(H_p))):
+                raise FloatingPointError(
+                    "estimate_shared_block: Gauss-Newton curvature not finite for "
+                    + ", ".join(labels[k] for k in range(n_s)
+                                if not (np.all(np.isfinite(H_l[k]))
+                                        and np.all(np.isfinite(H_p[k])))))
+            H_p, prior_clipped = _psd_clip(H_p)
+            H = 0.5 * (H_l + H_l.T) + H_p
+        else:
+            rows = []
+            for i in shared_idx:
+                e = jnp.zeros_like(u_map).at[int(i)].set(1.0)
+                rows.append(np.asarray(hvp(e), dtype=np.float64)[shared_idx])
+            H = np.stack(rows)
         # rows = Hessian-vector products along each shared parameter; replacing
         # a row also replaces its column
         bad = ~np.all(np.isfinite(H), axis=1)
@@ -2598,8 +2681,6 @@ def estimate_shared_block(observations, model, sps, u_map=None,
             # derivatives only: replace those rows by central differences of
             # the gradient, on the posterior centred at u_map (delta-chi2
             # form, so float32 gradients keep their precision).
-            labels = [f"{name}[{c}]" if model.layout.spec(name).n > 1 else name
-                      for name, c in shared_layout]
             lp_c, _, _ = model.build_log_posterior_fn(
                 observations, sps, amplitude_map=amplitude_map, spatial_priors=spatial_priors, u_ref=u_map)
             if float(beta) != 1.0:
@@ -2633,7 +2714,9 @@ def estimate_shared_block(observations, model, sps, u_map=None,
                   else name for name, c in shared_layout]
         print(f"  done in {time.time() - t0:.1f}s")
         print(f"  eigenvalues: [{ev[0]:.3e}, {ev[-1]:.3e}]; {n_floored} "
-              f"floored at {min_curvature:g}")
+              f"floored at {min_curvature:g}"
+              + (f"; prior part PSD-projected (clipped {prior_clipped:.3g})"
+                 if prior_clipped > 0 else ""))
         top = Q[:, -1] ** 2
         order = np.argsort(top)[::-1][:4]
         print("  stiffest shared direction: " + ", ".join(
@@ -2653,6 +2736,8 @@ def estimate_shared_block(observations, model, sps, u_map=None,
         "n_floored": n_floored,
         "min_curvature": float(min_curvature),
         "beta": float(beta),
+        "curvature": curvature,
+        "prior_clipped_eigenvalue_sum": float(prior_clipped),
     }
 
 
@@ -2663,11 +2748,13 @@ def estimate_coarse_correction(observations, model, sps,
                                shared_coupling=None,
                                u_ref=None,
                                patch=5,
-                               eig_floor=1e-6,
+                               eig_floor=None,
                                estimation_dtype="float32",
                                beta=1.0,
                                progress=None,
                                amplitude_map=None,
+                               curvature="exact",
+                               max_stretch=30.0,
                                verbose=None):
     """Coarse curvature ``S = V^T A V`` for the coarse-grid correction.
 
@@ -2683,10 +2770,20 @@ def estimate_coarse_correction(observations, model, sps,
     ``build_log_posterior_fn``) together with the **same** ``mass_chol``,
     and sample centered on the same reference (``model.theta``).
 
-    Build it at a point where the sampler density has a clean optimum: when
-    the physical MAP has parameters on prior bounds, use the
-    Jacobian-adjusted optimum from ``run_jax_optimize(..., jacobian=True)``
-    (negative eigenvalues of ``S`` flag a poor reference).
+    With ``curvature="exact"``, build it at a point where the sampler
+    density has a clean optimum: when the physical MAP has parameters on
+    prior bounds, use the Jacobian-adjusted optimum from
+    ``run_jax_optimize(..., jacobian=True)`` (negative eigenvalues of ``S``
+    flag a poor reference). Away from a mode (tempered bands, warmup
+    states) use ``curvature="gauss-newton"``.
+
+    ``S`` is regularized before use (stored as ``S``; the raw matrix as
+    ``S_raw``): in the ``mass_chol`` coordinates the per-pixel metric is the
+    identity, so non-positive eigenvalues are set to 1 (that direction keeps
+    the per-pixel metric) and positive ones are floored at
+    ``1 / max_stretch**2`` (no coarse mode stretched more than
+    ``max_stretch`` times beyond the per-pixel blocks). Preconditioning
+    only; the sampled density is unchanged.
 
     Parameters
     ----------
@@ -2701,8 +2798,16 @@ def estimate_coarse_correction(observations, model, sps,
         Coarse cell size in model pixels. Default 5. Smaller cells resolve
         finer smooth structure at quadratically more HVPs.
     eig_floor : float, optional
-        Eigenvalues of ``S`` below this are raised to it when ``S^{-1/2}`` is
-        formed (stored with the result). Default 1e-6.
+        Floor for the positive eigenvalues of ``S``; default
+        ``1 / max_stretch**2``.
+    max_stretch : float, optional
+        Largest stretch of a coarse mode relative to the per-pixel metric
+        (default 30: eigenvalue floor ~1.1e-3).
+    curvature : {"exact", "gauss-newton"}, optional
+        ``"exact"``: Hessian-vector products of the full target (right at a
+        mode). ``"gauss-newton"``: ``beta J^T W J`` for the likelihood (PSD,
+        first derivatives of the forward model) plus the exact prior and
+        log-Jacobian part, PSD-projected on the coarse space.
     estimation_dtype : {"float32", "float64", None}, optional
         Precision of the HVPs. Default ``"float32"``.
     beta : float, optional
@@ -2719,12 +2824,16 @@ def estimate_coarse_correction(observations, model, sps,
     Returns
     -------
     coarse_correction : dict
-        ``S``, ``patch``, ``grid_shape``, ``block_param_layout``,
-        ``eig_floor``, ``n_coarse``, ``eigenvalues`` (of ``S``),
-        ``n_negative``, ``n_floored``, ``mass_chol_fingerprint``, ``u_ref``
-        and ``duration`` (seconds, excluding compilation).
+        ``S`` (regularized), ``S_raw``, ``patch``, ``grid_shape``,
+        ``block_param_layout``, ``eig_floor``, ``max_stretch``,
+        ``curvature``, ``n_coarse``, ``eigenvalues`` (of ``S_raw``),
+        ``eigenvalues_used``, ``n_negative`` (non-positive, reset to 1),
+        ``n_floored``, ``mass_chol_fingerprint``, ``u_ref`` and ``duration``
+        (seconds, excluding compilation).
     """
     verbose = verbosity(verbose, model)
+    if curvature not in ("exact", "gauss-newton"):
+        raise ValueError("curvature must be 'exact' or 'gauss-newton'")
     from ..models.jax_scene_model import coarse_patch_basis, array_fingerprint
 
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
@@ -2737,6 +2846,7 @@ def estimate_coarse_correction(observations, model, sps,
             whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
             shared_coupling=shared_coupling,
             u_ref="init" if u_ref is None else u_ref)
+        base_lp = log_posterior_fn
         if float(beta) != 1.0:
             log_posterior_fn = _tempered_log_posterior(log_posterior_fn, float(beta))
         block_idx, block_layout = log_posterior_fn.coarse_blocks
@@ -2758,19 +2868,37 @@ def estimate_coarse_correction(observations, model, sps,
             return jax.ops.segment_sum(av[rows_j] * scale_j, dof_j,
                                        num_segments=n_coarse)
 
-        @jax.jit
-        def column(j):
-            return _project(-jax.jvp(grad_fn, (z0,), (_direction(j),))[1])
-
         fd_h = 1e-2
+        gauss_newton = curvature == "gauss-newton"
+        if gauss_newton:
+            like_mv, prior_mv, neg_prior_grad = _gn_matvecs(base_lp, beta)
 
-        @jax.jit
-        def fd_column(j):
-            # central difference of the gradient: used where the exact
-            # (second-order AD) product is not finite
-            v = _direction(j)
-            return _project(-(grad_fn(z0 + fd_h * v) - grad_fn(z0 - fd_h * v))
-                            / (2 * fd_h))
+            @jax.jit
+            def column(j):
+                v = _direction(j)
+                return jnp.stack([_project(like_mv(z0, v)), _project(prior_mv(z0, v))])
+
+            @jax.jit
+            def fd_column(j):
+                # the likelihood part needs first derivatives only; the prior
+                # part by central differences of its gradient
+                v = _direction(j)
+                return jnp.stack([
+                    _project(like_mv(z0, v)),
+                    _project((neg_prior_grad(z0 + fd_h * v)
+                              - neg_prior_grad(z0 - fd_h * v)) / (2 * fd_h))])
+        else:
+            @jax.jit
+            def column(j):
+                return _project(-jax.jvp(grad_fn, (z0,), (_direction(j),))[1])
+
+            @jax.jit
+            def fd_column(j):
+                # central difference of the gradient: used where the exact
+                # (second-order AD) product is not finite
+                v = _direction(j)
+                return _project(-(grad_fn(z0 + fd_h * v) - grad_fn(z0 - fd_h * v))
+                                / (2 * fd_h))
 
         if verbose:
             print(f"Coarse correction: {n_coarse} coarse unknowns "
@@ -2778,20 +2906,25 @@ def estimate_coarse_correction(observations, model, sps,
                   f"on a {grid_shape[0]}x{grid_shape[1]} grid); one HVP each")
         column(0).block_until_ready()          # compile outside the timer
         S = np.zeros((n_coarse, n_coarse))
+        S_p = np.zeros((n_coarse, n_coarse)) if gauss_newton else None
         t0 = time.time()
         n_fd = 0
         show = bool(verbose) if progress is None else bool(progress)
         bar = (_tqdm(total=n_coarse, desc=f"coarse correction (beta {float(beta):g})")
                if show and HAS_TQDM else None)
         for j in range(n_coarse):
-            S[:, j] = np.asarray(column(j), dtype=np.float64)
-            if not np.all(np.isfinite(S[:, j])):
-                S[:, j] = np.asarray(fd_column(j), dtype=np.float64)
+            col = np.asarray(column(j), dtype=np.float64)
+            if not np.all(np.isfinite(col)):
+                col = np.asarray(fd_column(j), dtype=np.float64)
                 n_fd += 1
-                if not np.all(np.isfinite(S[:, j])):
+                if not np.all(np.isfinite(col)):
                     raise FloatingPointError(
                         f"estimate_coarse_correction: gradient not finite near the "
                         f"reference along coarse direction {j}")
+            if gauss_newton:
+                S[:, j], S_p[:, j] = col[0], col[1]
+            else:
+                S[:, j] = col
             if bar is not None:
                 bar.update(1)
             elif verbose and j == 9:
@@ -2806,27 +2939,38 @@ def estimate_coarse_correction(observations, model, sps,
                   "columns use central differences of the gradient")
 
     S = 0.5 * (S + S.T)
-    ev = np.linalg.eigvalsh(S)
-    n_negative = int(np.sum(ev <= 0))
-    n_floored = int(np.sum(ev < eig_floor))
+    prior_clipped = 0.0
+    if gauss_newton:
+        S_p, prior_clipped = _psd_clip(S_p)
+        S = S + S_p
+    S_used, ev, ev_used, n_negative, n_floored, floor = _regularize_coarse_curvature(
+        S, max_stretch, eig_floor)
     if verbose:
-        print(f"  S built in {duration:.0f} s: eigenvalues {ev[0]:.3g} ... "
-              f"{ev[-1]:.3g}; {n_negative} non-positive, {n_floored} raised "
-              f"to eig_floor={eig_floor:g}")
-        if n_negative:
+        print(f"  S ({curvature}) built in {duration:.0f} s: eigenvalues {ev[0]:.3g} ... "
+              f"{ev[-1]:.3g}; {n_negative} non-positive (left at the per-pixel "
+              f"metric), {n_floored} raised to {floor:.3g} (max stretch "
+              f"{1.0 / np.sqrt(floor):.3g})"
+              + (f"; prior part PSD-projected (clipped {prior_clipped:.3g})"
+                 if prior_clipped > 0 else ""))
+        if n_negative and not gauss_newton:
             print("  WARNING: negative coarse curvature: the reference is not a "
                   "clean optimum of the sampler density in these coordinates "
                   "(e.g. a physical MAP with parameters on prior bounds). "
                   "Consider run_jax_optimize(..., jacobian=True) as the "
-                  "reference, then rebuild mass_chol and this correction.")
+                  "reference, or curvature='gauss-newton'.")
     return {
-        "S": S,
+        "S": S_used,
+        "S_raw": S,
         "patch": int(patch),
         "grid_shape": grid_shape,
         "block_param_layout": [tuple(x) for x in block_layout],
-        "eig_floor": float(eig_floor),
+        "eig_floor": float(floor),
+        "max_stretch": float(max_stretch),
+        "curvature": curvature,
+        "prior_clipped_eigenvalue_sum": float(prior_clipped),
         "n_coarse": int(n_coarse),
         "eigenvalues": ev,
+        "eigenvalues_used": ev_used,
         "n_negative": n_negative,
         "n_floored": n_floored,
         "mass_chol_fingerprint": array_fingerprint(mass_chol),

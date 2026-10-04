@@ -300,6 +300,13 @@ def test_scene_tempered_preconditioners_with_shared_block(scene_shared):
                                          verbose=0)
     assert all(p["shared_coupling"] is not None for p in pcs)
     assert pcs[1]["shared_coupling"]["beta"] == 0.01
+    # bands away from their mode: Gauss-Newton curvature, regularized coarse S
+    for p in pcs:
+        assert p["shared_coupling"]["curvature"] == "gauss-newton"
+        cc = p["coarse_correction"]
+        assert cc["curvature"] == "gauss-newton"
+        assert cc["eigenvalues"][0] > -1e-6 * abs(cc["eigenvalues"][-1])
+        assert np.all(cc["eigenvalues_used"] >= cc["eig_floor"] * (1 - 1e-9))
     res = run_replica_exchange(obs, model, sm, preconditioners=pcs, num_sweeps=4,
                                verbose=0, **SCENE)
     assert np.all(np.isfinite(res["V"]))

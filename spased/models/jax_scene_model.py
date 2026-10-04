@@ -1753,9 +1753,21 @@ class JaxSceneModel:
             return (physical_log_prior(theta) + lnp_jacobian,
                     physical_log_likelihood(theta, projection))
 
+        obs_sqrt_w = [jnp.sqrt(jnp.asarray(w, dtype=_float_dtype())) for w in obs_w_list]
+
+        def sampler_weighted_predictions(u):
+            """``sqrt(w) * prediction`` per observation at sampler point ``u``:
+            the Gauss-Newton likelihood curvature is ``J^T J`` of this map
+            (preconditioner estimation away from a mode)."""
+            theta, _, projection = _sampler_point(u)
+            preds = jax_predict(theta, sps, obs_data_list, layout,
+                                combined_filter_matrix if projection is None else projection)
+            return [p * s for p, s in zip(preds, obs_sqrt_w)]
+
         log_posterior.log_prior = sampler_log_prior
         log_posterior.log_likelihood = sampler_log_likelihood
         log_posterior.log_prior_and_likelihood = sampler_log_prior_and_likelihood
+        log_posterior.weighted_predictions = sampler_weighted_predictions
 
         physical_log_posterior.lnp_offset = (
             -0.5 * chi2_ref + lnp_parameter_ref + lnp_spatial_ref

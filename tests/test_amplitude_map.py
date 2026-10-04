@@ -223,3 +223,41 @@ def test_tempered_preconditioners_with_conditional_emulator(tmp_path, monkeypatc
         np.testing.assert_allclose(np.asarray(con(z0)), model.theta, rtol=1e-4, atol=1e-4)
         assert np.all(np.isfinite(np.asarray(jax.grad(lp)(z0))))
     model.emulator = None
+
+
+def test_gauss_newton_curvature(scene):
+    """``weighted_predictions`` gives J^T W J; at zero residual (the scene's
+    data are its own predictions) Gauss-Newton + prior equals the exact
+    Hessian, so the two coarse corrections agree; the stored S is
+    regularized."""
+    from spased.fitting import estimate_gn_block_diag_imm_fast, estimate_coarse_correction
+    from spased.fitting.jax_sampling import _gn_matvecs
+    model, obs, sm = scene
+    lp, _, _ = model.build_log_posterior_fn(obs, sm, u_ref="init")
+    like, prior, _ = _gn_matvecs(lp, 1.0)
+    z0 = jnp.zeros(model.ndim, dtype=jnp.float32)
+
+    def wp_flat(z):
+        return jnp.concatenate([p.ravel() for p in lp.weighted_predictions(z)])
+
+    J = np.asarray(jax.jacfwd(wp_flat)(z0), dtype=np.float64)
+    v = np.random.default_rng(1).normal(size=model.ndim)
+    gn = np.asarray(like(z0, jnp.asarray(v, dtype=jnp.float32)), dtype=np.float64)
+    ref = J.T @ (J @ v)
+    assert np.linalg.norm(gn - ref) <= 1e-3 * np.linalg.norm(ref)
+    hv = np.asarray(jax.jvp(jax.grad(lambda z: -lp(z)), (z0,),
+                            (jnp.asarray(v, dtype=jnp.float32),))[1], dtype=np.float64)
+    pv = np.asarray(prior(z0, jnp.asarray(v, dtype=jnp.float32)), dtype=np.float64)
+    assert np.linalg.norm(gn + pv - hv) <= 1e-2 * np.linalg.norm(hv)
+
+    mc = estimate_gn_block_diag_imm_fast(obs, model, sm, verbose=False)[0]
+    cc_e = estimate_coarse_correction(obs, model, sm, mass_chol=mc, patch=2, verbose=0)
+    cc_g = estimate_coarse_correction(obs, model, sm, mass_chol=mc, patch=2,
+                                      curvature="gauss-newton", verbose=0)
+    assert cc_g["curvature"] == "gauss-newton"
+    assert (np.linalg.norm(cc_g["S_raw"] - cc_e["S_raw"])
+            <= 2e-2 * np.linalg.norm(cc_e["S_raw"]))
+    for cc in (cc_e, cc_g):
+        assert np.all(cc["eigenvalues_used"] >= cc["eig_floor"] * (1 - 1e-9))
+        np.testing.assert_allclose(np.linalg.eigvalsh(cc["S"]),
+                                   np.sort(cc["eigenvalues_used"]), rtol=1e-6, atol=1e-9)
