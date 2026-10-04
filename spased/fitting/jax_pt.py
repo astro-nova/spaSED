@@ -243,6 +243,15 @@ def _ensure_compilation_cache(verbose):
         pass
 
 
+def _note(msg):
+    """Print without breaking an active tqdm bar."""
+    try:
+        from tqdm.auto import tqdm
+        tqdm.write(msg)
+    except ImportError:                                  # pragma: no cover
+        print(msg, flush=True)
+
+
 def _ref_weights(Vr, b):
     """Normalized importance weights of reference draws at temperature ``b``."""
     lw = b * Vr
@@ -493,8 +502,11 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
               else int(n_replicas))
         if n0 < 3:
             raise ValueError("replica_exchange: need at least 3 replicas")
-        draws = np.asarray(target["sample_reference"](rng, max(int(n_reference_draws),
-                                                                batch_size)))
+        n_draw = max(int(n_reference_draws), batch_size)
+        if lvl >= 1:
+            _note(f"[replica exchange] evaluating V at {n_draw} reference draws "
+                  "(first ladder and starts)")
+        draws = np.asarray(target["sample_reference"](rng, n_draw))
         Vr, Sr = observe_all(jnp.asarray(draws, dtype=dtype))
         ok = np.isfinite(Vr)
         sd_ref = np.std(Sr[ok], axis=0) if ok.sum() > 1 else np.ones(Sr.shape[1])
@@ -599,6 +611,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             P = _padded(len(idx), batch_size)
             pidx = np.concatenate([idx, np.full(P - len(idx), idx[-1])])
             k_loc, kg = jax.random.split(k_loc)
+            if lvl >= 1 and (int(band), int(P)) not in seen_shapes:
+                _note(f"[replica exchange] compiling the local move for band beta = "
+                      f"{band_betas[band]:g}, batch {P} (once per shape and band; can take "
+                      f"a few minutes)")
             tg = time.time()
             th_new, a, n, d = local_fns[band](
                 jax.random.split(kg, P), TH[pidx],

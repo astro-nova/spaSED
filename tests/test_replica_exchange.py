@@ -399,11 +399,12 @@ def test_scene_preconditioner_reestimation(scene_shared):
     assert res["rounds"][0].get("reestimated_bands")
     new = res["preconditioners"]
     assert any(p.get("reestimated_from") for p in new)
-    for p in new:
+    for p, p_old in zip(new, pcs):
         if p.get("reestimated_from"):
             assert p["coarse_correction"]["n_states"] == p["reestimated_from"]
+            # same centring point, in that band's own (beta-scaled) coordinates
             np.testing.assert_allclose(p["coarse_correction"]["u_ref"],
-                                       pcs[0]["coarse_correction"]["u_ref"])
+                                       p_old["coarse_correction"]["u_ref"])
     assert np.all(np.isfinite(res["V"]))
     more = run_replica_exchange(obs, model, sm, continue_from=res, num_sweeps=2,
                                 verbose=0, **kw)
