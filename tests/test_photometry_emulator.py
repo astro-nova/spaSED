@@ -210,7 +210,7 @@ def test_shared_parameters_and_conditional_terms(scene):
     assert {"tage", "tau", "dust1"} <= {n for n, _, _ in stars["conditional"]["shared"]}
     assert "agn_blr_fwhm" in emu.covered
     acc = stars["accuracy"]
-    assert acc["p99_ln_flux"] <= 2e-3 or acc["history"][-1][0] * 2 > 2048
+    assert acc["p99_error"] <= 2e-3 or acc["history"][-1][0] * 2 > 2048
     res = validate_photometry_emulator(emu, model, obs, sm, n_random=2048, verbose=False)
     assert np.all(res["random"]["p99"] < 5e-3), res["random"]
     full, _ = model.predict(model.theta, obs, sps=sm)
@@ -229,4 +229,78 @@ def test_shared_parameters_and_conditional_terms(scene):
     for i in model.layout.shared_indices()[0]:
         h = hvp(jnp.zeros_like(u0).at[int(i)].set(1.0))
         assert np.all(np.isfinite(np.asarray(h)))
+    # derivatives describe the function evaluated: autodiff against central
+    # differences of the emulator posterior itself, and against the exact
+    # model's gradient (centred posteriors keep float32 differences precise)
+    lp_c, _, _ = model.build_log_posterior_fn(obs, sm, u_ref="init")
+    z0 = jnp.zeros(model.ndim, dtype=jnp.float32)
+    g_emu = np.asarray(jax.grad(lp_c)(z0), dtype=float)
+    v = np.random.default_rng(3).normal(size=model.ndim)
+    v /= np.linalg.norm(v)
+    vj, hh = jnp.asarray(v, dtype=jnp.float32), 1e-2
+    fd = (float(lp_c(z0 + hh * vj)) - float(lp_c(z0 - hh * vj))) / (2 * hh)
+    assert abs(fd - g_emu @ v) <= 0.03 * abs(g_emu @ v) + 0.05, (fd, g_emu @ v)
     model.emulator = None
+    lp_x, _, _ = model.build_log_posterior_fn(obs, sm, u_ref="init")
+    g_exact = np.asarray(jax.grad(lp_x)(z0), dtype=float)
+    cos = g_emu @ g_exact / (np.linalg.norm(g_emu) * np.linalg.norm(g_exact))
+    assert cos > 0.99 and abs(np.linalg.norm(g_emu) / np.linalg.norm(g_exact) - 1) < 0.05
+    model.emulator = None
+
+
+# ---------------------------------------------------------------------------
+# numerical representation: zeros, steps, non-finite predictions
+# ---------------------------------------------------------------------------
+
+def _one_axis_dev(F, scale):
+    """A one-axis cubic term over nodes 0..n-1 holding fluxes ``F`` (n, n_band)."""
+    from spased.models.photometry_emulator import _pad_cubic
+    Y = np.arcsinh(np.asarray(F, float) / scale)[:, None, :]          # (n, 1, n_band)
+    axes = [{"name": "x", "component": 0, "n_per_pixel": 1, "kind": "cubic",
+             "transform": "lin", "nodes": np.arange(len(F), dtype=float)}]
+    dev = {"table": jnp.asarray(_pad_cubic(Y, 0).reshape(-1, 1, Y.shape[-1]), jnp.float32),
+           "strides": [1], "nodes": [jnp.arange(len(F), dtype=jnp.float32)],
+           "scale": jnp.asarray(scale, jnp.float32)}
+    return dev, axes
+
+
+def test_interpolation_keeps_zero_and_does_not_overshoot():
+    """A dark band stays exactly zero; a step to zero flux neither overshoots
+    nor goes negative (unrestricted cubic interpolation in ln flux turned
+    node fluxes [1, 1, 1, 0, 0] into a peak of ~150 between equal nodes)."""
+    from spased.models.photometry_emulator import _gather
+    F = np.zeros((6, 2))
+    F[:3, 1] = 1.0                                       # band 1: 1, 1, 1, 0, 0, 0
+    dev, axes = _one_axis_dev(F, np.array([1e-3, 1e-3]))
+    x = jnp.linspace(0.0, 5.0, 501)[:, None]
+    f = np.asarray(_gather(dev, axes, x))[:, 0, :]
+    assert np.all(f[:, 0] == 0.0)
+    assert np.all(f[:, 1] >= 0.0) and np.all(f[:, 1] <= 1.0 + 1e-5)
+    np.testing.assert_allclose(f[np.asarray(x[:, 0]) <= 2.0, 1], 1.0, rtol=1e-5)
+    assert np.all(f[np.asarray(x[:, 0]) >= 3.0, 1] == 0.0)
+
+
+def test_interpolation_matches_catmull_rom_on_smooth_data():
+    """Where the data are smooth and monotone the limiter is inactive: the
+    interpolant equals Catmull-Rom (the previous scheme's accuracy)."""
+    from spased.models.photometry_emulator import _limited_hermite
+    y = np.exp(0.3 * np.arange(6.0))
+    t = np.linspace(0, 1, 11)
+    for i in range(1, 4):
+        y0, y1, y2, y3 = y[i - 1:i + 3]
+        cr = ((-t**3 + 2 * t**2 - t) * y0 + (3 * t**3 - 5 * t**2 + 2) * y1
+              + (-3 * t**3 + 4 * t**2 + t) * y2 + (t**3 - t**2) * y3) / 2
+        np.testing.assert_allclose(_limited_hermite(y0, y1, y2, y3, t, xp=np), cr,
+                                   rtol=1e-12)
+
+
+def test_validation_rejects_non_finite_predictions(scene, emu, monkeypatch):
+    from spased.models import validate_photometry_emulator
+    model, obs, sm = scene
+    out = validate_photometry_emulator(emu, model, obs, sm, thetas=[model.theta],
+                                       n_random=0, verbose=False)
+    assert "random" not in out and len(out["thetas"]) == 1
+    monkeypatch.setattr(emu, "photometry",
+                        lambda params, n_pix, **kw: jnp.full((n_pix, 3), jnp.nan))
+    with pytest.raises(FloatingPointError):
+        validate_photometry_emulator(emu, model, obs, sm, n_random=64, verbose=False)

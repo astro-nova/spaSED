@@ -64,7 +64,14 @@ __all__ = ["PhotometryEmulator", "build_photometry_emulator",
            "validate_photometry_emulator", "emulator_log_weights"]
 
 LN10 = float(np.log(10.0))
-LN_FLOOR = -80.0                       # ln table floor relative to the term's max
+# Tables hold y = asinh(F / s_b): linear in the flux F below the per-band scale
+# s_b (zero stays zero, errors there are absolute), logarithmic above it
+# (relative errors). s_b is set from the data: NOISE_SCALE x the band's smallest
+# pixel uncertainty at the term's largest amplitude in the prior box, kept
+# within SCALE_RANGE of the band's brightest table flux.
+TABLE_FORMAT = "asinh-1"
+NOISE_SCALE = 0.1
+SCALE_RANGE = (1e-12, 1e-2)
 # Parameters the photometry is proportional to (scale of the parameter).
 AMPLITUDE_PARAMS = {"logmass": "log10", "mass": "linear",
                     "log_lagn_5500": "log10", "log_ltorus": "log10",
@@ -72,13 +79,53 @@ AMPLITUDE_PARAMS = {"logmass": "log10", "mass": "linear",
 _STELLAR_AMPS = ("logmass", "mass")
 
 
-def _catmull_rom(t):
-    """Weights of nodes i-1, i, i+1, i+2 at fraction ``t`` in [i, i+1]."""
-    t2, t3 = t * t, t * t * t
-    return jnp.stack([(-t3 + 2 * t2 - t) / 2,
-                      (3 * t3 - 5 * t2 + 2) / 2,
-                      (-3 * t3 + 4 * t2 + t) / 2,
-                      (t3 - t2) / 2], axis=-1)
+def _limited_slope(a, b, xp=jnp):
+    """Node slope from the secants ``a`` (left) and ``b`` (right): the
+    centred (Catmull-Rom) slope, zero at a local extremum and at most 3x the
+    smaller secant (Fritsch & Carlson 1980; Hyman 1983)."""
+    c = 0.5 * (a + b)
+    cap = 3.0 * xp.minimum(xp.abs(a), xp.abs(b))
+    return xp.where(a * b > 0, xp.sign(c) * xp.minimum(xp.abs(c), cap), 0.0)
+
+
+def _limited_hermite(y0, y1, y2, y3, t, xp=jnp):
+    """Cubic between ``y1`` and ``y2`` at fraction ``t``, from the stencil
+    ``y0..y3``. Identical to Catmull-Rom where the data are smooth and
+    monotone; never leaves ``[min(y1, y2), max(y1, y2)]`` (no overshoot next
+    to a step, e.g. a band dropping to zero). No divisions: finite first and
+    second derivatives in the table values."""
+    m1 = _limited_slope(y1 - y0, y2 - y1, xp)
+    m2 = _limited_slope(y2 - y1, y3 - y2, xp)
+    t2 = t * t
+    t3 = t2 * t
+    return ((2 * t3 - 3 * t2 + 1) * y1 + (t3 - 2 * t2 + t) * m1
+            + (3 * t2 - 2 * t3) * y2 + (t3 - t2) * m2)
+
+
+def _band_noise(observations):
+    """Smallest positive pixel uncertainty per band (maggies; NaN if none)."""
+    out = []
+    for o in observations:
+        sig = np.asarray(getattr(o, "uncertainty", np.nan), dtype=float)
+        good = np.asarray(getattr(o, "mask", np.ones(np.shape(sig), bool)), dtype=bool)
+        v = sig[good & np.isfinite(sig) & (sig > 0)] if sig.ndim else np.zeros(0)
+        out.append(float(v.min()) if v.size else np.nan)
+    return np.asarray(out)
+
+
+def _flux_scale(F, sigma, amp_max):
+    """Per-band asinh scale ``s_b`` for a table of fluxes ``F`` (..., n_band) in
+    table units, whose amplitude reaches ``amp_max`` table units in the prior
+    box: ``NOISE_SCALE * sigma_b / amp_max``, kept within ``SCALE_RANGE`` of the
+    band's brightest table flux (relative fallback without noise)."""
+    n_band = np.shape(F)[-1]
+    fmax = np.max(np.abs(np.asarray(F, dtype=float)).reshape(-1, n_band), axis=0)
+    sigma = np.broadcast_to(np.asarray(sigma, dtype=float), (n_band,))
+    s = NOISE_SCALE * sigma / max(float(amp_max), 1e-300)
+    lo, hi = SCALE_RANGE[0] * fmax, SCALE_RANGE[1] * fmax
+    s = np.where(np.isfinite(s) & (s > 0), s, 1e-8 * fmax)
+    s = np.where(fmax > 0, np.clip(s, lo, hi), np.where(np.isfinite(s) & (s > 0), s, 1.0))
+    return s.astype(np.float64)
 
 
 def _is_a(obj, name):
@@ -108,8 +155,9 @@ class PhotometryEmulator:
         ``{"kind": "basis", "index"}`` or ``{"kind": "sfr_young"}``),
         ``axes`` (per axis: ``name``, ``component``, ``n_per_pixel``,
         ``kind`` cubic/linear, ``transform`` log/lin, ``nodes`` in transformed
-        units, ``extrapolate``), ``table`` (padded axes..., n_j, n_band; ln
-        flux per unit amplitude minus ``ln_scale``) and ``ln_scale``.
+        units, ``extrapolate``), ``table`` (padded axes..., n_j, n_band;
+        ``asinh(F / flux_scale)`` with ``F`` the flux per unit amplitude) and
+        ``flux_scale`` (n_band,).
     covered : dict
         Free parameter -> prior bounds at build time; every free parameter of
         the model must be here (an axis, an amplitude, consumed by the SFH
@@ -173,7 +221,8 @@ class PhotometryEmulator:
                 acc = t.get("accuracy")
                 ref = ("" if acc is None else
                        f"; refined {' -> '.join(f'{n}' for n, _ in acc['history'])} points, "
-                       f"p99 |d ln flux| {acc['p99_ln_flux']:.1e} at random points")
+                       f"p99 error {acc['p99_error']:.1e} at random points (relative "
+                       "above the noise scale, absolute below)")
                 lines.append(f"  {t['name']}: {what}; per-pixel axes {axes}; recomputed "
                              f"from the exact model at every evaluation on {n_grid} grid "
                              f"points (exact in the shared {sh}){ref}")
@@ -207,6 +256,10 @@ class PhotometryEmulator:
     # ------------------------------------------------------------------
     def _device(self):
         if self._dev is None:
+            if any("flux_scale" not in t for t in self.terms):
+                raise ValueError("this photometry emulator was built by an older version "
+                                 "(ln-flux tables); rebuild it with "
+                                 "build_photometry_emulator")
             # cast in numpy and place eagerly: the first call may come from inside a
             # jit trace, and a cached tracer would leak into later calls
             dtype = np.dtype(_float_dtype())
@@ -228,6 +281,7 @@ class PhotometryEmulator:
                         "strides": [int(s) for s in strides],
                         "nodes": [jax.device_put(np.asarray(a["nodes"], dtype=dtype))
                                   for a in t["axes"]],
+                        "scale": jax.device_put(np.asarray(t["flux_scale"], dtype=dtype)),
                     })
             self._dev = dev
         return self._dev
@@ -279,7 +333,8 @@ class PhotometryEmulator:
     def _conditional_table(self, t, params, sm, projection):
         """A conditional term's table at the current shared values: the exact
         photometry on the grid of its per-pixel axes (differentiable in the
-        shared parameters), as ``(n_grid_padded, 1, n_band)`` ln values."""
+        shared parameters), as ``(n_grid_padded, 1, n_band)`` values of
+        ``asinh(F / flux_scale)``."""
         import dataclasses
         from .jax_scene_model import _spectral_model_fluxes
         c = t["conditional"]
@@ -306,19 +361,11 @@ class PhotometryEmulator:
                 p[name] = jnp.full(np.shape(params[name]), val, dtype=dtype)
         proj = dataclasses.replace(projection, emulator=None)
         F = _spectral_model_fluxes(p, sm, proj, n_grid)              # (n_grid, n_band)
-        # ln F, safe to differentiate twice: relative to each band's brightest
-        # grid flux (a constant for the derivatives), entries below 1e-15 of it
-        # carry no likelihood weight and are not differentiated. Taking the
-        # log of a tiny absolute flux directly makes the second derivative
-        # (1/F^2) overflow float32, giving inf * 0 = NaN in Hessian-vector
-        # products (the first derivative was fine).
-        m = jax.lax.stop_gradient(jnp.maximum(jnp.max(F, axis=0), 1e-37))
-        Fn = F / m
-        big = Fn > 1e-15
-        ln_n = jnp.where(big, jnp.log(jnp.where(big, Fn, 1.0)),
-                         jax.lax.stop_gradient(jnp.log(jnp.maximum(Fn, 1e-37))))
-        ln = jnp.maximum(ln_n + jnp.log(m) - t["ln_scale"], LN_FLOOR)
-        table = ln.reshape(shape + (F.shape[-1],))
+        # asinh(F / s): zero flux is zero, and its derivatives are bounded by
+        # 1/s (ln F had a 1/F^2 second derivative that overflowed float32)
+        inv_s = jnp.asarray(1.0 / np.asarray(t["flux_scale"], dtype=float), dtype=dtype)
+        y = jnp.arcsinh(jnp.maximum(F, 0.0) * inv_s)
+        table = y.reshape(shape + (F.shape[-1],))
         for d, a in enumerate(t["axes"]):
             if a["kind"] == "cubic":
                 table = _pad_cubic(table, d, xp=jnp)
@@ -342,7 +389,7 @@ class PhotometryEmulator:
                 dev = dict(dev, table=self._conditional_table(t, params, sm, projection))
             A = self._amplitudes(t, params, n_pix, cache)
             x = self._axis_values(t["axes"], params, n_pix)
-            f = _term_flux(dev, t["axes"], x, A, chunk_elements) * np.exp(t["ln_scale"])
+            f = _term_flux(dev, t["axes"], x, A, chunk_elements)
             total = f if total is None else total + f
         return total
 
@@ -353,17 +400,17 @@ class PhotometryEmulator:
             raise ValueError("ln_flux_unit needs a single-term, single-element emulator")
         t, dev = self.terms[0], self._device()[0]
         A = jnp.ones((x.shape[0], 1), dtype=_float_dtype())
-        return jnp.log(_term_flux(dev, t["axes"], x, A, 1 << 24)) + t["ln_scale"]
+        return jnp.log(_term_flux(dev, t["axes"], x, A, 1 << 24))
 
 
 def _term_flux(dev, axes, x, A, chunk_elements):
-    """``sum_j A_j exp(lnT_j(x))`` ``(n, n_band)`` for one term."""
+    """``sum_j A_j F_j(x)`` ``(n, n_band)`` for one term, ``F = s sinh(y)``."""
     n = x.shape[0]
     table = dev["table"]                       # (prod axes, n_j, n_band)
     n_j, n_band = table.shape[-2], table.shape[-1]
     d = len(axes)
     if d == 0:
-        return A @ jnp.exp(table[0])
+        return A @ (dev["scale"] * jnp.sinh(table[0]))
     stencil = int(np.prod([4 if a["kind"] == "cubic" else 2 for a in axes]))
     per_pixel = stencil * n_j * n_band
     chunk = int(max(1, min(n, chunk_elements // max(per_pixel, 1))))
@@ -405,7 +452,7 @@ def _gather(dev, axes, x):
             h = nodes[1] - nodes[0]
             p = jnp.clip((xv - nodes[0]) / h, 0.0, m - 1.0)
             i = jnp.clip(jnp.floor(p).astype(jnp.int32), 0, m - 2)
-            w = _catmull_rom(p - i)                       # (n, 4)
+            w = p - i                                     # (n,) fraction in the cell
             # padded table: node j sits at j + 1; stencil i-1..i+2 -> i..i+3
             ii = i[:, None] + jnp.arange(4)[None, :]
         else:
@@ -424,13 +471,14 @@ def _gather(dev, axes, x):
         shape[k + 1] = ii.shape[1]
         flat = flat + ii.reshape(shape)
     vals = table[flat]                                     # (n, s..., n_j, n_band)
-    # cubic axes: weighted sum of ln flux
+    # cubic axes: slope-limited cubic in y = asinh(F / s), one axis at a time
     for k in range(d):
         if kinds[k] == "cubic":
-            shape = [n] + [1] * d + [1, 1]
-            shape[k + 1] = 4
-            vals = jnp.sum(vals * w_parts[k].reshape(shape), axis=k + 1, keepdims=True)
-    f = jnp.exp(vals)
+            shape = [n] + [1] * (d + 2)
+            t = w_parts[k].reshape(shape)
+            y = [jax.lax.slice_in_dim(vals, q, q + 1, axis=k + 1) for q in range(4)]
+            vals = _limited_hermite(y[0], y[1], y[2], y[3], t)
+    f = dev["scale"] * jnp.sinh(vals)
     # linear axes: interpolate in flux (as the model does)
     for k in range(d):
         if kinds[k] == "linear":
@@ -667,6 +715,28 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
         m0, s0 = lean.basis_amplitudes(emu_probe._ssp_params(base, layout.n_pix), jnp)
         n_x, n_win = int(m0.shape[1]), int(s0.shape[1])
         z_name = ssp._param_rename.get("logzsol", "logzsol")
+
+    # asinh scales: the data's noise per band and each term's largest amplitude
+    sigma_b = _band_noise(observations)
+    amp_hi = {}
+    for n in amps:
+        hi_n = np.nan
+        if n in model.theta_index:
+            hi_n = float(hi_all[np.arange(model.ndim)[model.theta_index[n]]].max())
+        amp_hi[n] = hi_n
+
+    def amp_max(spec):
+        """The term's largest amplitude in the prior box, in table units."""
+        if spec["kind"] == "param":
+            n, h = spec["on"], amp_hi[spec["on"]]
+            if not np.isfinite(h):
+                return 1.0
+            return (10.0 ** (h - refs[n]) if AMPLITUDE_PARAMS[n] == "log10"
+                    else max(h / refs[n], 1.0))
+        h = amp_hi.get(stellar_amp, np.nan)
+        m_max = (10.0 ** h if AMPLITUDE_PARAMS.get(stellar_amp) == "log10" else h) \
+            if np.isfinite(h) else 1e13
+        return m_max if spec["kind"] == "basis" else m_max / 1e6    # SFR <= M / 1 Myr
 
     exclude = set(amps)
     cands, covered = _candidates(model, sm, exclude)
@@ -907,13 +977,14 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
                 term = _build_conditional_term(
                     name, spec, pixel_k, shared_k, cands, bps, n_nodes_conditional,
                     z_subdiv_conditional, refs, offs, amps, base_np, layout, evaluate,
-                    base_X, amp_rows, overrides, rng, target_error=target_error,
-                    max_points=max_conditional_points, verbose=verbose)
+                    base_X, amp_rows, overrides, rng, sigma_b, amp_max(spec),
+                    target_error=target_error, max_points=max_conditional_points,
+                    verbose=verbose)
             else:
                 term = _build_term(name, spec, js, axes_k, cands, bps, n_nodes, z_subdiv,
                                    max_table_mb, n_band, ssp if basis_mode else None, z_name
                                    if basis_mode else None, refs, evaluate, base_X,
-                                   amp_rows, overrides, verbose)
+                                   amp_rows, overrides, sigma_b, amp_max(spec), verbose)
             terms.append(term)
 
     if not terms:
@@ -923,7 +994,8 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
         terms, [getattr(o, "filter_name", f"band{k}") for k, o in enumerate(observations)],
         zred, ssp=_lean_ssp(ssp) if basis_mode else None, covered=covered,
         meta={"build_seconds": time.time() - t0, "basis_mode": basis_mode,
-              "wave_points": int(len(sm_eval.wave))})
+              "wave_points": int(len(sm_eval.wave)), "table_format": TABLE_FORMAT,
+              "band_noise": sigma_b})
     if verbose:
         print(f"[emulator] {emu.describe()}\n[emulator] built in "
               f"{emu.meta['build_seconds']:.1f} s")
@@ -958,36 +1030,39 @@ def _grid_of(axes):
     return shape, grid
 
 
-def _interp_grid(axes, lnT, x):
-    """Interpolate a ln table ``shape + (n_band,)`` (unpadded) at physical ``x``:
-    flux ``(n, n_band)`` relative to the table's normalization."""
+def _interp_grid(axes, Y, x, scale):
+    """Interpolate a table ``Y = asinh(F / scale)`` of shape ``shape + (n_band,)``
+    (unpadded) at physical ``x``: flux ``(n, n_band)``."""
     dtype = _float_dtype()
     d = len(axes)
     for k, a in enumerate(axes):
         if a["kind"] == "cubic":
-            lnT = _pad_cubic(lnT, k)
-    shape = lnT.shape[:d]
+            Y = _pad_cubic(Y, k)
+    shape = Y.shape[:d]
     strides = np.cumprod((list(shape[1:d]) + [1])[::-1])[::-1] if d else []
-    dev = {"table": jnp.asarray(lnT.reshape((-1, 1, lnT.shape[-1])), dtype=dtype),
+    dev = {"table": jnp.asarray(Y.reshape((-1, 1, Y.shape[-1])), dtype=dtype),
            "strides": [int(v) for v in strides],
-           "nodes": [jnp.asarray(a["nodes"], dtype=dtype) for a in axes]}
+           "nodes": [jnp.asarray(a["nodes"], dtype=dtype) for a in axes],
+           "scale": jnp.asarray(scale, dtype=dtype)}
     if d == 0:
-        return np.exp(np.asarray(lnT).reshape(1, -1)).repeat(len(x), axis=0)
+        return (np.asarray(scale) * np.sinh(np.asarray(Y).reshape(1, -1))).repeat(len(x), axis=0)
     return np.asarray(_gather(dev, axes, jnp.asarray(x, dtype=dtype)))[:, 0, :]
 
 
 def _build_conditional_term(name, spec, pixel_k, shared_k, cands, bps, n_cubic,
                             z_subdiv, refs, offs, amps, base_np, layout, evaluate,
-                            base_X, amp_rows, overrides, rng, target_error=2e-3,
-                            max_points=2048, n_shared_draws=8, n_test=256, verbose=False):
+                            base_X, amp_rows, overrides, rng, sigma_b, amp_max,
+                            target_error=2e-3, max_points=2048, n_shared_draws=8,
+                            n_test=256, verbose=False):
     """A term whose table over its per-pixel axes is recomputed from the exact
     model at the current shared parameters in every evaluation.
 
     The grid is refined by one rule: measure the term's error against the exact
-    model at random points (random shared values, random per-pixel values; bands
-    carrying >= 1e-6 of the brightest band), and halve the spacing of whichever
-    axis reduces the 99th-percentile |Delta ln flux| most, until it is below
-    ``target_error`` or the grid would exceed ``max_points``.
+    model at random points (random shared values, random per-pixel values, every
+    band) as ``|asinh(F_emu / s) - asinh(F / s)|`` -- relative error above the
+    band's noise scale ``s``, absolute (in units of ``s``) below it -- and
+    halve the spacing of whichever axis reduces its 99th percentile most, until
+    it is below ``target_error`` or the grid would exceed ``max_points``.
     """
     col = {(c["name"], c["component"]): k for k, c in enumerate(cands)}
     axes = [_make_axis(cands[k], n_cubic, bps, z_subdiv) for k in pixel_k]
@@ -1014,21 +1089,24 @@ def _build_conditional_term(name, spec, pixel_k, shared_k, cands, bps, n_cubic,
                        for k in pixel_k], axis=1) if pixel_k else np.zeros((int(n_test), 0))
              for _ in draws]
     truth = [exact(tp, dr) for tp, dr in zip(tests, draws)]
+    # the asinh scale, fixed at build: from the exact fluxes at the base shared
+    # values on the initial grid
+    _, grid0 = _grid_of(axes)
+    scale = _flux_scale(exact(grid0, {}), sigma_b, amp_max)
 
     def error(axes_):
         shape, grid = _grid_of(axes_)
         errs = []
         for dr, tp, Ft in zip(draws, tests, truth):
             Fg = exact(grid, dr)
-            lnF = np.log(np.maximum(Fg, 1e-300))
-            c = float(lnF.max())
-            lnT = np.maximum(lnF - c, LN_FLOOR).reshape(shape + (Fg.shape[-1],))
-            Fe = _interp_grid(axes_, lnT, tp) * np.exp(c)
-            ok = Ft >= 1e-6 * np.max(Ft, axis=1, keepdims=True)
-            e = np.abs(np.log(np.maximum(Fe, 1e-300)) - np.log(np.maximum(Ft, 1e-300)))
-            errs.append(np.where(ok, e, np.nan))
-        with np.errstate(all="ignore"):
-            return float(np.nanmax(np.nanpercentile(np.concatenate(errs), 99, axis=0)))
+            Y = np.arcsinh(np.maximum(Fg, 0.0) / scale).reshape(shape + (Fg.shape[-1],))
+            Fe = _interp_grid(axes_, Y, tp, scale)
+            e = np.abs(np.arcsinh(Fe / scale) - np.arcsinh(np.maximum(Ft, 0.0) / scale))
+            if not np.all(np.isfinite(e)):
+                raise FloatingPointError(f"photometry emulator: non-finite flux while "
+                                         f"refining {name}")
+            errs.append(e)
+        return float(np.max(np.percentile(np.concatenate(errs), 99, axis=0)))
 
     err = error(axes)
     history = [(int(np.prod([len(a["nodes"]) for a in axes] or [1])), err)]
@@ -1061,7 +1139,7 @@ def _build_conditional_term(name, spec, pixel_k, shared_k, cands, bps, n_cubic,
     if verbose:
         steps = " -> ".join(f"{n} pts: {e:.1e}" for n, e in history)
         flag = "" if err <= target_error else f" (target {target_error:g} not reached)"
-        print(f"[emulator] {name}: grid refinement, p99 |d ln flux| {steps}{flag}")
+        print(f"[emulator] {name}: grid refinement, p99 error {steps}{flag}")
 
     shape, grid = _grid_of(axes)
     X = base_X(len(grid))
@@ -1071,7 +1149,6 @@ def _build_conditional_term(name, spec, pixel_k, shared_k, cands, bps, n_cubic,
     F = evaluate(X, amp_rows(len(grid), spec["on"]), m, sfr)
     if not np.all(np.isfinite(F)):
         raise FloatingPointError(f"photometry emulator: non-finite photometry in {name}")
-    ln_scale = float(np.max(np.log(np.maximum(F, 1e-300))))
     spatial_base = {n: np.asarray(base_np[n]).reshape(-1, int(layout.n_per_pixel[n]))[0]
                     for n in layout.spatial_names}
     amp_values = {n: (refs[n] if n == spec["on"] else offs[n]) for n in amps}
@@ -1080,8 +1157,8 @@ def _build_conditional_term(name, spec, pixel_k, shared_k, cands, bps, n_cubic,
     return {"name": name,
             "amp": {"kind": "param", "name": spec["on"],
                     "scale": AMPLITUDE_PARAMS[spec["on"]], "ref": refs[spec["on"]]},
-            "axes": axes, "table": None, "ln_scale": ln_scale,
-            "accuracy": {"p99_ln_flux": err, "history": history},
+            "axes": axes, "table": None, "flux_scale": scale,
+            "accuracy": {"p99_error": err, "history": history},
             "conditional": {"shared": [(cands[k]["name"], cands[k]["component"],
                                         cands[k]["n_per_pixel"]) for k in shared_k],
                             "spatial_base": spatial_base, "amp_values": amp_values,
@@ -1138,7 +1215,8 @@ def _check_linear(spec, evaluate, random_X, amp_rows, overrides, refs, offs, amp
 
 
 def _build_term(name, spec, js, axes_k, cands, bps, n_nodes, z_subdiv, max_table_mb,
-                n_band, ssp, z_name, refs, evaluate, base_X, amp_rows, overrides, verbose):
+                n_band, ssp, z_name, refs, evaluate, base_X, amp_rows, overrides,
+                sigma_b, amp_max, verbose):
     n_j = len(js)
     axes_c = [cands[k] for k in axes_k]
     z_axis = None
@@ -1191,10 +1269,9 @@ def _build_term(name, spec, js, axes_k, cands, bps, n_nodes, z_subdiv, max_table
                  desc=f"[emulator] {name}: {n_grid} grid points x {n_j}")
     if not np.all(np.isfinite(F)):
         raise FloatingPointError(f"photometry emulator: non-finite photometry in {name}")
-    lnF = np.log(np.maximum(F, 1e-300))
-    ln_scale = float(np.max(lnF))
-    lnF = np.maximum(lnF - ln_scale, LN_FLOOR)
-    table = lnF.reshape(shape + (n_j, n_band))
+    F = np.maximum(F, 0.0)
+    scale = _flux_scale(F, sigma_b, amp_max)
+    table = np.arcsinh(F / scale).reshape(shape + (n_j, n_band))
     for d_, a in enumerate(axes):
         if a["kind"] == "cubic":
             table = _pad_cubic(table, d_)
@@ -1208,7 +1285,7 @@ def _build_term(name, spec, js, axes_k, cands, bps, n_nodes, z_subdiv, max_table
     for a in axes:
         a["nodes"] = np.asarray(a["nodes"], dtype=float)
     return {"name": name, "amp": amp, "axes": axes,
-            "table": table.astype(np.float32), "ln_scale": ln_scale}
+            "table": table.astype(np.float32), "flux_scale": scale}
 
 
 # ---------------------------------------------------------------------------
@@ -1220,15 +1297,19 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
     """Accuracy of the emulator against the full forward model.
 
     1. Random pixels with every free parameter uniform over its prior box
-       (SFH, metallicity, dust, AGN, ...; amplitudes too): ``|Delta ln flux|``
-       per band (median, 99th percentile, max).
+       (SFH, metallicity, dust, AGN, ...; amplitudes too), every band:
+       ``|Delta flux| / sigma_b`` with ``sigma_b`` the band's smallest pixel
+       uncertainty (median, 99th percentile, max; ``dsigma_*``), and as a
+       supplement ``|Delta ln flux|`` where the exact flux is at least
+       ``sigma_b`` (``median``, ``p99``, ``max``; ``measurable_fraction``).
+       A non-finite prediction fails the validation (``FloatingPointError``).
     2. For each parameter vector in ``thetas``: predicted images with and
        without the emulator, ``max |Delta| / sigma`` per band, and the
        log-likelihood difference ``lnL_emu - lnL_full`` (good pixels only).
 
-    Returns a dict with ``random`` (per-band statistics) and ``thetas``
-    (per-vector ``max_dsigma`` per band, ``dlnL``, per band ``dlnL_band``
-    and the full model's ``chi2_full_band``).
+    Returns a dict with ``random`` (per-band statistics; absent for
+    ``n_random=0``) and ``thetas`` (per-vector ``max_dsigma`` per band,
+    ``dlnL``, per band ``dlnL_band`` and the full model's ``chi2_full_band``).
     """
     from .jax_scene_model import _spectral_model_fluxes, _unpack_scene_params
 
@@ -1241,6 +1322,7 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
         layout = model.layout
         base, _ = _unpack_scene_params(jnp.asarray(model.theta, dtype=_float_dtype()), layout)
         n = int(n_random)
+        sigma_b = _band_noise(observations)
         rng = np.random.default_rng(1)
         lo, hi = layout.bounds()
         all_idx = np.arange(model.ndim)
@@ -1250,7 +1332,7 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
         spec_shared = {nm for nm in model.theta_index
                        if nm not in layout.spatial_names
                        or getattr(sm.parameters.get(nm), "shared", False)}
-        chunk = n if not spec_shared else min(n, 512)
+        chunk = max(1, n if not spec_shared else min(n, 512))
         n = (n // chunk) * chunk
         drawn = {}
         for name in model.theta_index:
@@ -1283,38 +1365,58 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
                     p[name] = v
             return p
 
-        f_full = jax.jit(lambda q: _spectral_model_fluxes(q, sm, projection, chunk))
-        f_emu = jax.jit(lambda q: emu.photometry(q, chunk, sm=sm, projection=projection))
-        full, approx = [], []
-        for s0 in range(0, n, chunk):
-            q = chunk_params(s0)
-            full.append(np.asarray(f_full(q)))
-            approx.append(np.asarray(f_emu(q)))
-        full = np.log(np.maximum(np.concatenate(full), 1e-38))
-        approx = np.log(np.maximum(np.concatenate(approx), 1e-38))
-        # Compare only where a band carries a meaningful share of the pixel's
-        # light (>= 1e-6 of its brightest band): ln flux of near-zero values
-        # (e.g. a band blueward of the Lyman limit) is meaningless.
-        meaningful = full >= np.max(full, axis=1, keepdims=True) + np.log(1e-6)
-        err = np.where(meaningful, np.abs(approx - full), np.nan)
-        err_any = np.where(np.isfinite(err), err, -np.inf)
-        worst = int(np.argmax(err_any.max(axis=1)))
-        with np.errstate(all="ignore"):
-            out["random"] = {"median": np.nanmedian(err, axis=0),
-                             "p99": np.nanpercentile(err, 99, axis=0),
-                             "max": np.nanmax(err, axis=0),
-                             "excluded_fraction": 1.0 - meaningful.mean(axis=0),
+        if n > 0:
+            f_full = jax.jit(lambda q: _spectral_model_fluxes(q, sm, projection, chunk))
+            f_emu = jax.jit(lambda q: emu.photometry(q, chunk, sm=sm, projection=projection))
+            full, approx = [], []
+            for s0 in range(0, n, chunk):
+                q = chunk_params(s0)
+                full.append(np.asarray(f_full(q), dtype=float))
+                approx.append(np.asarray(f_emu(q), dtype=float))
+            full, approx = np.concatenate(full), np.concatenate(approx)
+            bad = ~np.isfinite(approx)
+            if bad.any():
+                raise FloatingPointError(
+                    "photometry emulator: non-finite predictions at random points, per band "
+                    + str(dict(zip(emu.band_names, bad.sum(axis=0).tolist()))))
+            if not np.all(np.isfinite(full)):
+                raise FloatingPointError("validate_photometry_emulator: the exact model "
+                                         "gave non-finite photometry at random points")
+            sig = np.where(np.isfinite(sigma_b) & (sigma_b > 0), sigma_b, np.nan)
+            dsig = np.abs(approx - full) / sig                        # every point and band
+            measurable = full >= sig
+            with np.errstate(divide="ignore", invalid="ignore"):
+                rel = np.abs(np.log(np.maximum(approx, 1e-300)) - np.log(np.maximum(full, 1e-300)))
+            rel = np.where(measurable, rel, np.nan)
+            worst = int(np.nanargmax(np.nanmax(dsig, axis=1))) if np.isfinite(dsig).any() else 0
+
+            def stats(e, q):
+                with np.errstate(all="ignore"):
+                    return {"median": np.nanmedian(e, axis=0),
+                            "p99": np.nanpercentile(e, 99, axis=0),
+                            "max": np.nanmax(e, axis=0)}[q]
+
+            out["random"] = {"median": stats(rel, "median"), "p99": stats(rel, "p99"),
+                             "max": stats(rel, "max"),
+                             "dsigma_median": stats(dsig, "median"),
+                             "dsigma_p99": stats(dsig, "p99"),
+                             "dsigma_max": stats(dsig, "max"),
+                             "measurable_fraction": measurable.mean(axis=0),
+                             "band_noise": sigma_b,
                              "worst_point": {k: np.round(v[worst], 4)
                                              for k, v in drawn.items()}}
-        if verbose:
-            wp = {k: (float(v[0]) if v.size == 1 else v.tolist())
-                  for k, v in out["random"]["worst_point"].items()}
-            print(f"[emulator] random points, |Delta ln flux| per band where the band "
-                  f"carries >= 1e-6 of the pixel's brightest band (worst at {wp}):")
-            r = out["random"]
-            for b, name in enumerate(emu.band_names):
-                print(f"   {name:>12s}  median {r['median'][b]:.1e}  p99 {r['p99'][b]:.1e}  "
-                      f"max {r['max'][b]:.1e}  (excluded {100 * r['excluded_fraction'][b]:.0f}%)")
+            if verbose:
+                wp = {k: (float(v[0]) if v.size == 1 else v.tolist())
+                      for k, v in out["random"]["worst_point"].items()}
+                print(f"[emulator] random points over the prior box, every band: |Delta flux| "
+                      f"in units of the band's smallest pixel sigma, and |Delta ln flux| "
+                      f"where the flux is >= that sigma (largest error at {wp}):")
+                r = out["random"]
+                for b, name in enumerate(emu.band_names):
+                    print(f"   {name:>12s}  |dF|/sigma median {r['dsigma_median'][b]:.1e} "
+                          f"p99 {r['dsigma_p99'][b]:.1e} max {r['dsigma_max'][b]:.1e};  "
+                          f"|d ln F| p99 {r['p99'][b]:.1e} max {r['max'][b]:.1e} "
+                          f"({100 * r['measurable_fraction'][b]:.0f}% measurable)")
 
         out["thetas"] = []
         for th in ([] if thetas is None else thetas):
@@ -1329,6 +1431,10 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
                 good = np.asarray(getattr(o, "mask", np.ones_like(a, bool)), dtype=bool)
                 sig = np.asarray(o.uncertainty, dtype=float)
                 flux = np.asarray(o.flux, dtype=float)
+                if not np.all(np.isfinite(b[good])):
+                    raise FloatingPointError(
+                        f"photometry emulator: non-finite predicted image "
+                        f"({getattr(o, 'filter_name', '?')}) at theta {len(out['thetas'])}")
                 with np.errstate(invalid="ignore", divide="ignore"):
                     z = np.where(good, np.abs(b - a) / sig, 0.0)
                     ra, rb = (a - flux) / sig, (b - flux) / sig
