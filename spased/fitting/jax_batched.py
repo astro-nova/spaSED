@@ -360,9 +360,11 @@ def global_sampler_preflight(observations, model, sps, spatial_priors=None,
         if out["emulator"] is not None:
             print("[preflight] emulator: " + out["emulator"].describe().replace("\n", "\n    "))
             acc = out["emulator_accuracy"]["random"]
-            print("[preflight] emulator |d ln flux| at random points over the prior box: "
-                  f"median {np.max(acc['median']):.1e}, p99 {np.max(acc['p99']):.1e}, "
-                  f"max {np.max(acc['max']):.1e} (worst band of each)")
+            print("[preflight] emulator |d ln flux| at random points over the prior box, "
+                  "per band (where the band carries >= 1e-6 of the pixel's brightest band):")
+            for b, name in enumerate(out["emulator"].band_names):
+                print(f"   {name:>12s}  median {acc['median'][b]:.1e}  p99 {acc['p99'][b]:.1e}  "
+                      f"max {acc['max'][b]:.1e}  (excluded {100 * acc['excluded_fraction'][b]:.0f}%)")
         elif build_emulator:
             print(f"[preflight] emulator: not available - {out['emulator_error']}")
     return out
