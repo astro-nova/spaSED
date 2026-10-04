@@ -480,9 +480,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         waits for its longest tree). ``"hmc"``: fixed-length HMC, one
         leapfrog count per batch, so no replica waits. Every warmup phase
         starts with NUTS for ``hmc_calibration_fraction`` of its sweeps (at
-        least 2), which measure each replica's integration time ``T`` (median
-        of step size x NUTS leapfrog); then HMC with step-size adaptation
-        restarted. Per batch and sweep the leapfrog count is the
+        least 2; 0: no NUTS sweeps, ``T`` from the latest earlier round with
+        NUTS sweeps, interpolated in ``ln beta``), which measure each
+        replica's integration time ``T`` (median of step size x NUTS
+        leapfrog); then HMC with step-size adaptation restarted. Per batch and sweep the leapfrog count is the
         ``hmc_length_quantile`` of ``hmc_length_scale * T_k / eps_k`` over the
         batch, times ``1 + hmc_jitter * (2 u - 1)``, ``u`` uniform and
         independent of the state; capped at ``2**max_tree_depth - 1``. Exact
@@ -713,6 +714,33 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         T[0] = np.nan
         return np.where(T > 0, T, np.nan)
 
+    def calibrate_previous():
+        """Integration times from the latest earlier round with NUTS sweeps,
+        interpolated in ln beta onto the current ladder."""
+        for rd in reversed(rounds):
+            tr = rd.get("trace")
+            if not tr or not len(tr.get("n_leapfrog", [])):
+                continue
+            nl = np.asarray(tr["n_leapfrog"], dtype=float)
+            hs = tr.get("hmc_steps")
+            nuts = (np.all(np.asarray(hs) == 0, axis=1)
+                    if hs is not None and len(hs) == len(nl) else np.ones(len(nl), bool))
+            if not nuts.any():
+                continue
+            ep = tr.get("step_size")
+            ep = (np.asarray(ep, dtype=float) if ep is not None and len(ep) == len(nl)
+                  else np.broadcast_to(np.asarray(rd["step_size"], dtype=float), nl.shape))
+            T_old = _hmc_times(nl[nuts], ep[nuts])
+            b_old = np.asarray(rd["betas"], dtype=float)
+            ok = np.isfinite(T_old[1:]) & (T_old[1:] > 0)
+            if not ok.any():
+                continue
+            T = np.full(len(betas), np.nan)
+            T[1:] = np.exp(np.interp(np.log(betas[1:]), np.log(b_old[1:][ok]),
+                                     np.log(T_old[1:][ok])))
+            return T
+        return None
+
     def run_sweep(sweep_index, da, hmc_now=False):
         """One sweep (refresh, independence proposals, local moves, DEO swaps)."""
         nonlocal key, TH, V, ident, S_cur
@@ -926,8 +954,12 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 calibrated = False
                 ident = np.arange(N)
                 last_end = np.full(N, -1)
-            n_cal = (min(n_sw, max(2, int(np.ceil(float(hmc_calibration_fraction) * n_sw))))
-                     if use_hmc else n_sw)
+            if not use_hmc:
+                n_cal = n_sw
+            elif float(hmc_calibration_fraction) <= 0:
+                n_cal = 0             # integration times from earlier NUTS rounds
+            else:
+                n_cal = min(n_sw, max(2, int(np.ceil(float(hmc_calibration_fraction) * n_sw))))
             reest = respace and r in reestimate_after
             snap_at = {n_sw // 2, (3 * n_sw) // 4, n_sw - 1} if reest else set()
 
@@ -956,6 +988,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 hmc_now = use_hmc and s >= n_cal
                 if hmc_now and not calibrated:
                     T_new = calibrate(trace)
+                    if T_new is None and T_hmc is None:
+                        T_new = calibrate_previous()
                     if T_new is not None:
                         T_hmc = T_new
                     if T_hmc is None:

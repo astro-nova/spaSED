@@ -221,6 +221,13 @@ def test_switch_to_hmc_from_a_nuts_warmup_checkpoint():
     assert res["settings"]["local_kernel"] == "hmc"
     with pytest.raises(ValueError):
         replica_exchange(target, num_sweeps=2, continue_from=res, local_kernel="nuts", **kw)
+    # at a round boundary with hmc_calibration_fraction=0: integration times
+    # from the previous round's NUTS sweeps, HMC from the first sweep
+    edge = replica_exchange(target, num_sweeps=10, rng_seed=7, stop_after_sweeps=8, **kw)
+    assert edge["state"]["warm"]["round"] == 1 and edge["state"]["warm"]["sweep"] == 0
+    res0 = replica_exchange(target, num_sweeps=4, continue_from=edge, local_kernel="hmc",
+                            hmc_calibration_fraction=0.0, **kw)
+    assert np.all(res0["rounds"][1]["trace"]["hmc_steps"][:, 1:] > 0)
 
 
 def test_warmup_records_and_first_ladder():
