@@ -1141,19 +1141,29 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
             approx.append(np.asarray(f_emu(q)))
         full = np.log(np.maximum(np.concatenate(full), 1e-38))
         approx = np.log(np.maximum(np.concatenate(approx), 1e-38))
-        err = np.abs(approx - full)
-        worst = int(np.argmax(err.max(axis=1)))
-        out["random"] = {"median": np.median(err, axis=0),
-                         "p99": np.percentile(err, 99, axis=0),
-                         "max": err.max(axis=0),
-                         "worst_point": {k: np.round(v[worst], 4) for k, v in drawn.items()}}
+        # Compare only where a band carries a meaningful share of the pixel's
+        # light (>= 1e-6 of its brightest band): ln flux of near-zero values
+        # (e.g. a band blueward of the Lyman limit) is meaningless.
+        meaningful = full >= np.max(full, axis=1, keepdims=True) + np.log(1e-6)
+        err = np.where(meaningful, np.abs(approx - full), np.nan)
+        err_any = np.where(np.isfinite(err), err, -np.inf)
+        worst = int(np.argmax(err_any.max(axis=1)))
+        with np.errstate(all="ignore"):
+            out["random"] = {"median": np.nanmedian(err, axis=0),
+                             "p99": np.nanpercentile(err, 99, axis=0),
+                             "max": np.nanmax(err, axis=0),
+                             "excluded_fraction": 1.0 - meaningful.mean(axis=0),
+                             "worst_point": {k: np.round(v[worst], 4)
+                                             for k, v in drawn.items()}}
         if verbose:
             wp = {k: (float(v[0]) if v.size == 1 else v.tolist())
                   for k, v in out["random"]["worst_point"].items()}
-            print(f"[emulator] random points, |Delta ln flux| per band (worst at {wp}):")
+            print(f"[emulator] random points, |Delta ln flux| per band where the band "
+                  f"carries >= 1e-6 of the pixel's brightest band (worst at {wp}):")
+            r = out["random"]
             for b, name in enumerate(emu.band_names):
-                print(f"   {name:>12s}  median {out['random']['median'][b]:.1e}  "
-                      f"p99 {out['random']['p99'][b]:.1e}  max {out['random']['max'][b]:.1e}")
+                print(f"   {name:>12s}  median {r['median'][b]:.1e}  p99 {r['p99'][b]:.1e}  "
+                      f"max {r['max'][b]:.1e}  (excluded {100 * r['excluded_fraction'][b]:.0f}%)")
 
         out["thetas"] = []
         for th in ([] if thetas is None else thetas):
