@@ -596,14 +596,26 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
     if stellar == "basis" and not basis_possible:
         raise ValueError("stellar='basis' needs an SSPStars emitter (zinterp='reference') "
                          "and a logmass or mass parameter")
+    # Reference amplitudes from the upper part of each prior box (the same rule
+    # for every model): tables are built per unit amplitude at the reference,
+    # and at faint amplitudes components can hit the spectral model's
+    # log-luminosity floor, where they stop scaling (e.g. an AGN map initialized
+    # at the radial prior's "off" value).
     refs, offs = {}, {}
+    lo_all, hi_all = layout.bounds()
     for n in amps:
         v = np.asarray(model.params[n], dtype=float).reshape(-1)
+        a = b = np.nan
+        if n in model.theta_index:
+            idx = np.arange(model.ndim)[model.theta_index[n]]
+            a, b = float(lo_all[idx].min()), float(hi_all[idx].max())
         if AMPLITUDE_PARAMS[n] == "log10":
-            refs[n] = float(np.median(v))
+            refs[n] = (b - 0.1 * (b - a) if np.isfinite(a) and np.isfinite(b)
+                       else float(np.max(v)))
             offs[n] = refs[n] - 40.0
         else:
-            refs[n] = float(np.median(v)) if np.median(v) > 0 else 1.0
+            refs[n] = (0.9 * b if np.isfinite(b) and b > 0
+                       else float(np.max(v)) if np.max(v) > 0 else 1.0)
             offs[n] = refs[n] * 1e-30
     # number of basis elements and windows from one evaluation of the weights
     base, _ = _unpack_scene_params(jnp.asarray(model.theta, dtype=dtype), layout)
