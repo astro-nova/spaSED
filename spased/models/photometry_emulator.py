@@ -163,8 +163,9 @@ class PhotometryEmulator:
                 what = f"x {len(amp['index'])} stellar basis elements"
             else:
                 what = "x young-window SFRs"
-            axes = ", ".join(f"{_axis_label(a)} [{a['kind']}, {len(a['nodes'])}]"
-                             for a in t["axes"]) or "none"
+            axes = ", ".join(
+                f"{_axis_label(a)} [{a['kind']}{', stretched' if a['transform'] == 'logoff' else ''}"
+                f", {len(a['nodes'])}]" for a in t["axes"]) or "none"
             if t.get("conditional"):
                 sh = ", ".join(n if npp == 1 else f"{n}_{c}"
                                for n, c, npp in t["conditional"]["shared"])
@@ -385,6 +386,8 @@ def _gather(dev, axes, x):
         xv = x[:, k].astype(dtype)
         if a["transform"] == "log":
             xv = jnp.log(jnp.maximum(xv, 1e-30))
+        elif a["transform"] == "logoff":
+            xv = jnp.log(jnp.maximum(xv + a["offset"], 1e-30))
         nodes = dev["nodes"][k]
         m = nodes.shape[0]
         if a["kind"] == "cubic":
@@ -513,7 +516,22 @@ def _make_axis(c, n_cubic, breakpoints, z_subdiv):
 
 
 def _physical(a, nodes):
-    return np.exp(nodes) if a["transform"] == "log" else np.asarray(nodes, dtype=float)
+    if a["transform"] == "log":
+        return np.exp(nodes)
+    if a["transform"] == "logoff":
+        return np.exp(nodes) - a["offset"]
+    return np.asarray(nodes, dtype=float)
+
+
+def _stretched(a, frac):
+    """A cubic ``lin`` axis re-spaced uniformly in ``ln(x - lo + x0)``,
+    ``x0 = frac * (hi - lo)``: nodes packed toward the low end (same count)."""
+    t = np.asarray(a["nodes"], dtype=float)
+    lo, hi = float(t[0]), float(t[-1])
+    x0 = frac * (hi - lo)
+    off = x0 - lo
+    nodes = np.linspace(np.log(lo + off), np.log(hi + off), len(t))
+    return dict(a, transform="logoff", offset=float(off), nodes=nodes)
 
 
 def _table_bytes(axes, n_j, n_band):
@@ -1003,6 +1021,18 @@ def _build_conditional_term(name, spec, pixel_k, shared_k, cands, bps, n_cubic,
 
     err = error(axes)
     history = [(int(np.prod([len(a["nodes"]) for a in axes] or [1])), err)]
+    # coordinate choice by measured error (same rule everywhere): a cubic axis
+    # may be re-spaced in ln(x - lo + x0), packing nodes where ln flux bends
+    for d, a in enumerate(list(axes)):
+        if a["kind"] != "cubic" or a["transform"] != "lin":
+            continue
+        for frac in (0.01, 0.03, 0.1):
+            trial = list(axes)
+            trial[d] = _stretched(a, frac)
+            e = error(trial)
+            if e < 0.9 * err:
+                err, axes = e, trial
+    history[0] = (history[0][0], err)
     while err > target_error and axes:
         best = None
         for d in range(len(axes)):
