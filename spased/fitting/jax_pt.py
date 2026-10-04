@@ -144,6 +144,38 @@ def _padded(n, batch_size):
     return min(int(batch_size), int(np.ceil(n / g)) * g)
 
 
+def _make_observer(target, batch_size):
+    """``observe_all(TH) -> (V, summaries)`` in padded batches (NumPy float64;
+    non-finite V as -inf), and the summary names."""
+    dtype = _float_dtype()
+    ndim = int(target["ndim"])
+    V_theta = target["V_theta"]
+    A = target.get("summary_matrix")
+    names = target.get("summary_names")
+    if A is None:
+        A = np.eye(ndim)
+        names = [f"theta[{i}]" for i in range(ndim)]
+    A_j = jnp.asarray(A, dtype=dtype)
+
+    @jax.jit
+    def _observe(TH):
+        return jax.vmap(V_theta)(TH), jnp.matmul(TH, A_j, precision=_HIGHEST)
+
+    def observe_all(TH):
+        n = TH.shape[0]
+        V, S = [], []
+        for i in range(0, n, batch_size):
+            idx = np.arange(i, min(n, i + batch_size))
+            pidx = np.concatenate([idx, np.full(batch_size - len(idx), idx[-1])])
+            v, s = _observe(TH[pidx])
+            V.append(np.asarray(v, dtype=np.float64)[:len(idx)])
+            S.append(np.asarray(s, dtype=np.float64)[:len(idx)])
+        V = np.concatenate(V)
+        return np.where(np.isfinite(V), V, -np.inf), np.concatenate(S)
+
+    return observe_all, list(names)
+
+
 def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, dtype):
     """Vmapped local move for one preconditioner band: ``n_local`` NUTS
     transitions on ``log_ref(u) + beta V(u)`` from the physical state, then
@@ -277,29 +309,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     if np.any(band_betas <= 0):
         raise ValueError("replica_exchange: preconditioner bands need beta > 0")
     V_theta = target["V_theta"]
-    A = target.get("summary_matrix")
-    names = target.get("summary_names")
-    if A is None:
-        A = np.eye(ndim)
-        names = [f"theta[{i}]" for i in range(ndim)]
-    A_j = jnp.asarray(A, dtype=dtype)
     batch_size = int(batch_size)
-
-    @jax.jit
-    def _observe(TH):
-        return jax.vmap(V_theta)(TH), jnp.matmul(TH, A_j, precision=_HIGHEST)
-
-    def observe_all(TH):
-        n = TH.shape[0]
-        V, S = [], []
-        for i in range(0, n, batch_size):
-            idx = np.arange(i, min(n, i + batch_size))
-            pidx = np.concatenate([idx, np.full(batch_size - len(idx), idx[-1])])
-            v, s = _observe(TH[pidx])
-            V.append(np.asarray(v, dtype=np.float64)[:len(idx)])
-            S.append(np.asarray(s, dtype=np.float64)[:len(idx)])
-        V = np.concatenate(V)
-        return np.where(np.isfinite(V), V, -np.inf), np.concatenate(S)
+    observe_all, names = _make_observer(target, batch_size)
 
     local_fns = [_make_local_kernel(b, target.get("slice"), V_theta, int(n_local),
                                     max_tree_depth, ndim, dtype) for b in bands]
@@ -717,70 +728,17 @@ def _scene_reference(model, spatial_priors, reference):
     return q_set, omitted, desc
 
 
-def run_replica_exchange(observations, model, sps, spatial_priors=None,
-                         preconditioners=None, precondition_betas=(1.0, 0.1, 0.01, 0.001),
-                         reference="auto", slice_moves="auto", slice_patterns_per_sweep=5,
-                         slice_width=0.1, slice_max_steps=8, regions=None,
-                         continue_from=None, verbose=None, **kwargs):
-    """Adaptive non-reversible replica exchange for a scene model.
-
-    The same rules on every image: the reference, ladder, replica count,
-    step sizes and per-temperature preconditioners are chosen by the
-    procedure (:func:`replica_exchange`). Set ``model.emulator`` first (the
-    photometry emulator makes batched replicas cheap); ``model.theta`` is the
-    centring reference (e.g. the Jacobian-adjusted optimum from
-    ``prepare_sampling``) and the start of every replica above ``beta = 0``.
-
-    Parameters
-    ----------
-    observations, model, sps, spatial_priors :
-        As for :func:`run_jax_nuts`.
-    preconditioners : list of dict, "identity" or None
-        ``{"beta", "mass_chol", "shared_coupling", "coarse_correction"}`` per
-        band (missing keys: none), e.g. from
-        :func:`build_tempered_preconditioners` (built at ``model.theta``).
-        None builds them at ``precondition_betas``; ``"identity"``: one band,
-        no preconditioning.
-    reference : "auto" or "prior"
-        ``"auto"``: exact joint prior draws when they apply, otherwise the
-        prior without the spatial priors that block exact draws, with those
-        tempered as part of ``V``; raises ``NotImplementedError`` if no such
-        reference exists. ``"prior"``: exact prior draws or an error.
-    slice_moves : "auto", None, True, dict or ndarray
-        Collective slice moves after the NUTS transitions, as in
-        :func:`run_batched_nuts`.
-    regions : dict, optional
-        Regions for the regional-mean summaries.
-    continue_from : dict, optional
-        A previous result: continue production (preconditioners and
-        reference point are taken from it and checked against the model).
-    **kwargs :
-        Passed to :func:`replica_exchange` (``num_sweeps``, ``batch_size``,
-        ``time_budget``, ``checkpoint_path``, ...).
-
-    Returns
-    -------
-    dict
-        As :func:`replica_exchange`, plus ``reference`` (description),
-        ``preconditioners`` and ``theta_ref``.
-    """
-    from .jax_smc import summary_matrix, _as_prior_set, draw_exact_prior
+def _scene_target(observations, model, sps, spatial_priors, preconditioners,
+                  precondition_betas=(1.0, 0.1, 0.01, 0.001), reference="auto",
+                  slice_moves="auto", slice_patterns_per_sweep=5, slice_width=0.1,
+                  slice_max_steps=8, regions=None, verbose=None):
+    """The :func:`replica_exchange` target of a scene model, and the result
+    extras (reference description, preconditioners, reference point)."""
+    from .jax_smc import summary_matrix, draw_exact_prior
     from .jax_sampling import _physical_move_box, make_slice_patterns
     lvl = verbosity(verbose, model)
-    spatial_priors = _as_prior_set(spatial_priors)
     dtype = _float_dtype()
     theta_ref = np.asarray(model.theta, dtype=float)
-    if continue_from is not None:
-        if not np.allclose(np.asarray(continue_from["theta_ref"]), theta_ref,
-                           rtol=0, atol=1e-6):
-            raise ValueError("continue_from: model.theta is not the reference this run "
-                             "was centred on (model.set_parameters(result['theta_ref']))")
-        if preconditioners is None:
-            preconditioners = continue_from["preconditioners"]
-    if lvl >= 1 and getattr(model, "emulator", None) is None:
-        print("[replica exchange] note: no photometry emulator (model.emulator); "
-              "every replica runs the exact spectral model")
-
     q_priors, omitted, ref_desc = _scene_reference(model, spatial_priors, reference)
     if lvl >= 1:
         print(f"[replica exchange] reference: {ref_desc}")
@@ -857,6 +815,77 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
               "summary_names": snames, "slice": slice_cfg}
     extras = {"reference": ref_desc, "preconditioners": preconditioners,
               "theta_ref": theta_ref}
+    return target, extras
+
+
+def run_replica_exchange(observations, model, sps, spatial_priors=None,
+                         preconditioners=None, precondition_betas=(1.0, 0.1, 0.01, 0.001),
+                         reference="auto", slice_moves="auto", slice_patterns_per_sweep=5,
+                         slice_width=0.1, slice_max_steps=8, regions=None,
+                         continue_from=None, verbose=None, **kwargs):
+    """Adaptive non-reversible replica exchange for a scene model.
+
+    The same rules on every image: the reference, ladder, replica count,
+    step sizes and per-temperature preconditioners are chosen by the
+    procedure (:func:`replica_exchange`). Set ``model.emulator`` first (the
+    photometry emulator makes batched replicas cheap); ``model.theta`` is the
+    centring reference (e.g. the Jacobian-adjusted optimum from
+    ``prepare_sampling``) and the start of every replica above ``beta = 0``.
+
+    Parameters
+    ----------
+    observations, model, sps, spatial_priors :
+        As for :func:`run_jax_nuts`.
+    preconditioners : list of dict, "identity" or None
+        ``{"beta", "mass_chol", "shared_coupling", "coarse_correction"}`` per
+        band (missing keys: none), e.g. from
+        :func:`build_tempered_preconditioners` (built at ``model.theta``).
+        None builds them at ``precondition_betas``; ``"identity"``: one band,
+        no preconditioning.
+    reference : "auto" or "prior"
+        ``"auto"``: exact joint prior draws when they apply, otherwise the
+        prior without the spatial priors that block exact draws, with those
+        tempered as part of ``V``; raises ``NotImplementedError`` if no such
+        reference exists. ``"prior"``: exact prior draws or an error.
+    slice_moves : "auto", None, True, dict or ndarray
+        Collective slice moves after the NUTS transitions, as in
+        :func:`run_batched_nuts`.
+    regions : dict, optional
+        Regions for the regional-mean summaries.
+    continue_from : dict, optional
+        A previous result: continue production (preconditioners and
+        reference point are taken from it and checked against the model).
+    **kwargs :
+        Passed to :func:`replica_exchange` (``num_sweeps``, ``batch_size``,
+        ``time_budget``, ``checkpoint_path``, ...).
+
+    Returns
+    -------
+    dict
+        As :func:`replica_exchange`, plus ``reference`` (description),
+        ``preconditioners`` and ``theta_ref``.
+    """
+    from .jax_smc import _as_prior_set
+    lvl = verbosity(verbose, model)
+    spatial_priors = _as_prior_set(spatial_priors)
+    theta_ref = np.asarray(model.theta, dtype=float)
+    if continue_from is not None:
+        if not np.allclose(np.asarray(continue_from["theta_ref"]), theta_ref,
+                           rtol=0, atol=1e-6):
+            raise ValueError("continue_from: model.theta is not the reference this run "
+                             "was centred on (model.set_parameters(result['theta_ref']))")
+        if preconditioners is None:
+            preconditioners = continue_from["preconditioners"]
+    if lvl >= 1 and getattr(model, "emulator", None) is None:
+        print("[replica exchange] note: no photometry emulator (model.emulator); "
+              "every replica runs the exact spectral model")
+
+    target, extras = _scene_target(
+        observations, model, sps, spatial_priors, preconditioners,
+        precondition_betas=precondition_betas, reference=reference,
+        slice_moves=slice_moves, slice_patterns_per_sweep=slice_patterns_per_sweep,
+        slice_width=slice_width, slice_max_steps=slice_max_steps, regions=regions,
+        verbose=lvl)
     return replica_exchange(target, init_theta=theta_ref, continue_from=continue_from,
                             result_extras=extras, verbose=lvl, **kwargs)
 
