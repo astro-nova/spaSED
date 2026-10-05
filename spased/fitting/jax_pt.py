@@ -1150,7 +1150,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 return True
         return False
 
-    def hmc_length(idx):
+    def batch_length(idx):
         """Leapfrog count of one batch: quantile of T_k / eps_k, jittered."""
         Lk = (1.0 if adapt_len else float(hmc_length_scale)) * T_hmc[idx] / eps[idx]
         Lk = Lk[np.isfinite(Lk) & (Lk > 0)]
@@ -1272,7 +1272,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         for band, idx, P in groups:
             pidx = np.concatenate([idx, np.full(P - len(idx), idx[-1])])
             k_loc, kg = jax.random.split(k_loc)
-            L = hmc_length(idx) if (hmc_now and T_hmc is not None) else None
+            L = batch_length(idx) if (hmc_now and T_hmc is not None) else None
             kind = local_kernel if L is not None else "nuts"
             shape = (kind, "shared" if band_P is not None else int(band), int(P), k_rank,
                      collect)
@@ -1288,11 +1288,21 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                     jnp.asarray(eps[pidx], dtype=dtype), jnp.asarray(betas[pidx], dtype=dtype))
             extra_P = ((band_P, jnp.asarray(band_of[pidx], dtype=jnp.int32))
                        if band_P is not None else ())
-            if L is None:
-                res = local_fns[band](*args, *mets, *extra_P)
-            else:
-                res = hmc_fns[band](*args, jnp.asarray(L, dtype=jnp.int32), *mets, *extra_P)
-                hsteps[idx] = L
+            try:
+                if L is None:
+                    res = local_fns[band](*args, *mets, *extra_P)
+                else:
+                    res = hmc_fns[band](*args, jnp.asarray(L, dtype=jnp.int32), *mets,
+                                        *extra_P)
+                    hsteps[idx] = L
+            except Exception as err:            # XLA reports GPU memory as RESOURCE_EXHAUSTED
+                if "RESOURCE_EXHAUSTED" not in str(err):
+                    raise
+                raise MemoryError(
+                    f"replica exchange: out of GPU memory in a batch of {P} replicas "
+                    f"({kind}); pass a smaller batch_size (e.g. {max(1, P // 2)}). The "
+                    "result or checkpoint this call continued from is unchanged; rerun "
+                    "from it.") from err
             th_new, a, n, d = res[:4]
             a, n, d = np.asarray(a, float), np.asarray(n), np.asarray(d)
             S_kernel[idx] = np.asarray(res[4][:len(idx)], dtype=np.float64) @ A_sum

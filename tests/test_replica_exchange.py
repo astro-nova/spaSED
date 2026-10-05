@@ -192,6 +192,8 @@ def test_correlated_gaussian_moments_adaptive_length():
                         _linear_band(0.01, np.zeros(d), np.full(d, tau), log_q, V)]}
     res = replica_exchange(target, num_sweeps=2000, rng_seed=2, local_kernel="hmc",
                            hmc_length="adapt", **SMALL)
+    assert res["settings"]["hmc_length"] == "adapt"
+    pickle.loads(pickle.dumps(res))                              # results stay picklable
     for rd in res["rounds"]:
         assert np.all(rd["trace"]["hmc_steps"][:, 1:] > 0)        # no NUTS sweeps
     assert np.all(res["hmc_steps"][:, 1:] > 0)
