@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-05b"
+DRIVER_REVISION = "2026-10-05c"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -227,9 +227,12 @@ def _metric_maps(sig, U, s):
 
 
 def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect):
-    """Collective slice moves after the gradient-based transitions, then
-    (``collect``) the end state in the band's coordinates and the gradient of
-    the slot's tempered density there (metric adaptation statistics)."""
+    """Collective slice moves after the gradient-based transitions. Extra
+    outputs: the state before the slice moves (to separate the kernel's
+    displacement from the slice moves'), and with ``collect`` the end state
+    in the band's coordinates and the gradient of the slot's tempered
+    density there (metric adaptation statistics)."""
+    theta_kernel = theta
     if slice_cfg is not None:
         from .jax_sampling import _slice_sweep
         phys_ref = slice_cfg["phys_log_ref"]
@@ -238,9 +241,9 @@ def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect):
                                    dens, slice_cfg["lo"], slice_cfg["hi"],
                                    slice_cfg["width"], slice_cfg["max_steps"])
     if not collect:
-        return theta, ()
+        return theta, (theta_kernel,)
     u = band["to_u"](theta)
-    return theta, (u, jax.grad(_band_logdens(band, b))(u))
+    return theta, (theta_kernel, u, jax.grad(_band_logdens(band, b))(u))
 
 
 def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, dtype,
@@ -586,7 +589,7 @@ def _first_ladder(Vr, n_total, target_rejection, min_ess):
 
 _TRACE_KEYS = ("V", "swap_prob", "acceptance", "n_leapfrog", "divergent", "seconds",
                "top_summaries", "move_local", "move_swap", "independence_p", "groups",
-               "step_size", "hmc_steps", "local_change")
+               "step_size", "hmc_steps", "local_change", "kernel_change")
 
 
 def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replicas=16,
@@ -601,7 +604,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                      independence=True, independence_min_acceptance=0.02,
                      reestimate_after=(), n_reestimate_states=3,
                      local_kernel="nuts", hmc_length_scale=1.0, hmc_length_quantile=0.75,
-                     hmc_jitter=0.5, hmc_calibration_fraction=0.25,
+                     hmc_jitter=0.5, hmc_calibration_fraction=0.25, hmc_calibration_min=4,
                      metric="fixed", metric_rank=16, metric_window=32, metric_cutoff=2.0,
                      metric_max_stretch=30.0, metric_shrinkage=5.0, keep_warmup_states=0,
                      stop_after_sweeps=None, call_start=None, compilation_cache=True,
@@ -699,7 +702,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         length rules as ``"hmc"``; the paper's uniform step-count rule
         corresponds to ``hmc_jitter=1``). For both fixed-length kernels: every warmup phase
         starts with NUTS for ``hmc_calibration_fraction`` of its sweeps (at
-        least 4; 0: no NUTS sweeps, ``T`` from the latest earlier round with
+        least ``hmc_calibration_min``, default 4; 0: no NUTS sweeps, ``T`` from the latest earlier round with
         NUTS sweeps, interpolated in ``ln beta``), which measure each
         replica's integration time ``T`` (median of step size x NUTS
         leapfrog over the second half of the NUTS sweeps, transitions with
@@ -732,8 +735,9 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         last ladder round, so production is exact); after a respacing each
         slot takes the metric of its nearest old slot in the same band
         (identity otherwise). Fixed-length kernels recalibrate their
-        integration times with NUTS sweeps after every metric change (4
-        sweeps with ``hmc_calibration_fraction=0``, otherwise its rule).
+        integration times with NUTS sweeps after every metric change
+        (``hmc_calibration_min`` sweeps with ``hmc_calibration_fraction=0``,
+        otherwise its rule).
         All modes run the same compiled kernels (rank-``metric_rank`` metric
         arrays, zero columns when unused), so switching modes between calls
         does not recompile; changing ``metric_rank`` does.
@@ -772,7 +776,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         ``identity``, ``acceptance``, ``n_leapfrog``, ``divergent``,
         ``swap_prob``, ``move_local`` / ``move_swap`` (RMS change of the
         summaries in reference-sd units by the local update / by swaps, per
-        slot), ``independence_p``, ``groups`` (per group call: band, padded
+        slot), ``local_change`` / ``kernel_change`` (per slot and summary, in
+        reference-sd units: the complete local update, i.e. independence
+        proposal, kernel and slice moves, and the gradient-based kernel
+        alone), ``independence_p``, ``groups`` (per group call: band, padded
         size, replicas, max leapfrog, seconds, compiled), ``top_summaries``,
         ``lockstep_efficiency``, ``seconds``; ``summaries``; ``samples``
         with ``sample_sweeps``; ``ladder_samples`` with ``ladder_sweeps``;
@@ -803,6 +810,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
 
     observe_all, names = cached(("observer", batch_size),
                                 lambda: _make_observer(target, batch_size))
+    A_sum = target.get("summary_matrix")
+    A_sum = np.eye(ndim) if A_sum is None else np.asarray(A_sum, dtype=np.float64)
     extras = dict(result_extras or {})
     reestimate_after = tuple(int(r) for r in (reestimate_after or ()))
     if reestimate_after:
@@ -1064,6 +1073,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         th0 = np.asarray(target["sample_reference"](rng, 1))[0]
         TH = TH.at[0].set(jnp.asarray(th0, dtype=dtype))
         S_before = S_cur.copy()
+        S_start = S_cur.copy()                    # at the start of the kernels
+        S_kernel = np.full_like(S_cur, np.nan)    # after the kernels, before slice moves
         indep_p = np.full(N, np.nan)
         if indep_mask.any():
             idx = np.flatnonzero(indep_mask)
@@ -1078,6 +1089,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 a = idx[take]
                 TH = TH.at[jnp.asarray(a)].set(jnp.asarray(prop[take], dtype=dtype))
                 V[a] = Vp[take]
+                S_start[a] = Sp[take]
         acc = np.full(N, np.nan)
         nl = np.zeros(N, dtype=np.int32)
         dv = np.zeros(N, dtype=bool)
@@ -1108,8 +1120,9 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 hsteps[idx] = L
             th_new, a, n, d = res[:4]
             a, n, d = np.asarray(a, float), np.asarray(n), np.asarray(d)
+            S_kernel[idx] = np.asarray(res[4][:len(idx)], dtype=np.float64) @ A_sum
             if buf is not None:
-                Xb, Gb = np.asarray(res[4][:len(idx)]), np.asarray(res[5][:len(idx)])
+                Xb, Gb = np.asarray(res[5][:len(idx)]), np.asarray(res[6][:len(idx)])
                 W = buf["X"].shape[1]
                 for j, slot in enumerate(idx):
                     pos = int(buf["count"][slot] % W)
@@ -1129,10 +1142,14 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         TH_local = TH                                    # after local moves, before swaps
         V, S = observe_all(TH)
         with np.errstate(invalid="ignore"):
-            local_change = (S - S_before) / sd_ref       # per slot and summary
+            # complete local update (independence proposal, kernel, slice
+            # moves) and the gradient-based kernel alone, per slot and summary
+            local_change = (S - S_before) / sd_ref
+            kernel_change = (S_kernel - S_start) / sd_ref
             move_local = np.sqrt(np.mean(local_change ** 2, axis=1))
         move_local[0] = np.nan
         local_change[0] = np.nan
+        kernel_change[0] = np.nan
         if da is not None:
             _da_update(da, acc, float(target_acceptance), np.arange(N) > 0)
             eps[:] = np.exp(da["log_eps"])
@@ -1169,7 +1186,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 "tour": bool(tour), "seconds": sec, "move_local": move_local,
                 "move_swap": move_swap, "independence_p": indep_p, "groups": grp,
                 "step_size": eps_used, "hmc_steps": hsteps,
-                "local_change": local_change.astype(np.float32), "TH_local": TH_local,
+                "local_change": local_change.astype(np.float32),
+                "kernel_change": kernel_change.astype(np.float32), "TH_local": TH_local,
                 "compile_seconds": sum(g[4] for g in grp if g[5])}
 
     def make_result(phase, warm=None):
@@ -1192,6 +1210,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                             "hmc_length_quantile": float(hmc_length_quantile),
                             "hmc_jitter": float(hmc_jitter),
                             "hmc_calibration_fraction": float(hmc_calibration_fraction),
+                            "hmc_calibration_min": int(hmc_calibration_min),
                             "metric": metric, "metric_rank": k_rank,
                             "metric_window": int(metric_window),
                             "metric_cutoff": float(metric_cutoff),
@@ -1317,7 +1336,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                                       # leaving at least one HMC sweep; a forced
                                       # recalibration alone takes the minimum
                 frac = max(float(hmc_calibration_fraction), 0.0)
-                n_cal = min(max(n_sw - 1, 1), max(4, int(np.ceil(frac * n_sw))))
+                n_min = max(int(hmc_calibration_min), 1)
+                n_cal = min(max(n_sw - 1, 1), max(n_min, int(np.ceil(frac * n_sw))))
             reest = respace and r in reestimate_after
             snap_at = {n_sw // 2, (3 * n_sw) // 4, n_sw - 1} if reest else set()
 
@@ -1348,7 +1368,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 if hmc_now and not calibrated:
                     # this phase's settled NUTS sweeps if there are enough,
                     # else the previous round's, else whatever this phase has
-                    T_new = calibrate(trace, min_sweeps=4)
+                    T_new = calibrate(trace, min_sweeps=max(int(hmc_calibration_min), 1))
                     if T_new is None and T_hmc is None:
                         T_new = calibrate_previous()
                     if T_new is None and T_hmc is None:
@@ -1561,7 +1581,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
 
     # ---- production ---------------------------------------------------------
     keys = ("V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob",
-            "move_local", "move_swap", "independence_p", "hmc_steps", "local_change", "groups",
+            "move_local", "move_swap", "independence_p", "hmc_steps", "local_change",
+            "kernel_change", "groups",
             "top_summaries", "lockstep_efficiency", "seconds", "summaries",
             "summary_sweeps", "samples", "sample_sweeps", "ladder_samples",
             "ladder_sweeps")
@@ -1597,11 +1618,12 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             cnt["tours"] += 1
             tour_sweeps.append(j)
         for k in ("V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob",
-                  "move_local", "move_swap", "independence_p", "hmc_steps", "local_change"):
+                  "move_local", "move_swap", "independence_p", "hmc_steps", "local_change",
+                  "kernel_change"):
             rec[k].append(np.asarray(out[k], dtype=np.float32 if k in
                                      ("V", "acceptance", "swap_prob", "move_local",
-                                      "move_swap", "independence_p", "local_change")
-                                     else None))
+                                      "move_swap", "independence_p", "local_change",
+                                      "kernel_change") else None))
         rec["groups"].append(out["groups"])
         rec["top_summaries"].append(np.asarray(out["S"][-1], dtype=np.float32))
         rec["lockstep_efficiency"].append(out["lockstep"])

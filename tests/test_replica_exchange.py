@@ -116,6 +116,11 @@ def test_correlated_gaussian_moments(kernel, metric):
         assert res["state"]["metric"]["version"] >= 1
         assert not np.allclose(res["state"]["metric"]["sig"][1:], 1.0)
     assert res["local_change"].shape == (2000, res["n_replicas"], 4)
+    assert res["kernel_change"].shape == (2000, res["n_replicas"], 4)
+    # no slice moves and no independence proposals at beta = 1: the kernel's
+    # displacement is the whole local update there
+    np.testing.assert_allclose(res["kernel_change"][:, -1], res["local_change"][:, -1],
+                               atol=1e-4)   # host float64 vs device float32 summaries
     x = res["samples"]
     sd = np.sqrt(np.diag(cov))
     assert np.all(np.abs(x.mean(axis=0) - mean) < 0.15 * sd)
