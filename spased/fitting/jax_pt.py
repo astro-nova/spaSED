@@ -916,7 +916,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     max_L = 2 ** int(max_tree_depth) - 1
     if lvl >= 1:
         _note(f"[replica exchange] driver revision {DRIVER_REVISION}, local kernel "
-              f"{local_kernel}, metric {metric}")
+              f"{local_kernel}, metric {metric}, slice moves "
+              f"{'on' if target.get('slice') is not None else 'off'}")
 
     def band_sharing():
         """Every band's arrays stacked on a leading axis when all bands carry
