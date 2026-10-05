@@ -214,9 +214,9 @@ def test_switch_to_hmc_from_a_nuts_warmup_checkpoint():
     tr = res["rounds"][0]["trace"]
     assert np.all(tr["hmc_steps"][:5] == 0)            # the NUTS sweeps before the stop
     assert np.all(tr["hmc_steps"][5:, 1:] > 0)         # calibrated from them, then HMC
-    assert res["rounds"][1]["hmc_calibration_sweeps"] == 2
-    assert np.all(res["rounds"][1]["trace"]["hmc_steps"][:2] == 0)
-    assert np.all(res["rounds"][1]["trace"]["hmc_steps"][2:, 1:] > 0)
+    assert res["rounds"][1]["hmc_calibration_sweeps"] == 4
+    assert np.all(res["rounds"][1]["trace"]["hmc_steps"][:4] == 0)
+    assert np.all(res["rounds"][1]["trace"]["hmc_steps"][4:, 1:] > 0)
     assert np.all(res["hmc_steps"][:, 1:] > 0) and np.all(np.isfinite(res["V"]))
     assert res["settings"]["local_kernel"] == "hmc"
     with pytest.raises(ValueError):
@@ -228,6 +228,68 @@ def test_switch_to_hmc_from_a_nuts_warmup_checkpoint():
     res0 = replica_exchange(target, num_sweeps=4, continue_from=edge, local_kernel="hmc",
                             hmc_calibration_fraction=0.0, **kw)
     assert np.all(res0["rounds"][1]["trace"]["hmc_steps"][:, 1:] > 0)
+    assert res0["settings"]["driver_revision"]
+
+
+def test_dual_averaging_restart_centred_on_adapted_step():
+    """Only a first guess starts at mu = ln(10 eps): an acceptance at the
+    target then gives a 10x step. Re-adaptation starts at the adapted step
+    (the starting one while the average is still noisy)."""
+    from spased.fitting.jax_pt import _da_init, _da_restart, _da_update
+    eps = np.array([0.1, 0.2])
+    on = np.array([True, True])
+    for factor in (10.0, 1.0):
+        da = _da_init(eps, mu_factor=factor)
+        _da_update(da, np.array([0.8, 0.8]), 0.8, on)
+        np.testing.assert_allclose(np.exp(da["log_eps"]), factor * eps, rtol=1e-12)
+    da = _da_init(eps, mu_factor=1.0)
+    _da_update(da, np.array([0.0, 1.0]), 0.8, on)
+    r = _da_restart(da)
+    np.testing.assert_allclose(np.exp(r["log_eps"]), eps, rtol=1e-12)
+    np.testing.assert_allclose(r["mu"], np.log(eps), rtol=1e-12)
+    for a in (0.7, 0.9, 0.75, 0.85):
+        _da_update(da, np.array([a, a]), 0.8, on)
+    r = _da_restart(da)
+    np.testing.assert_allclose(r["log_eps"], da["log_eps_bar"], rtol=1e-12)
+    np.testing.assert_allclose(r["mu"], da["log_eps_bar"], rtol=1e-12)
+
+
+def test_settled_hmc_times_skip_the_restart_transient():
+    """HMC integration times use the second half of the NUTS sweeps and only
+    transitions that accepted without diverging."""
+    from spased.fitting.jax_pt import _settled_hmc_times
+    nl = np.array([[0, 100, 100], [0, 1, 1], [0, 50, 60], [0, 40, 1023]], float)
+    tr = {"n_leapfrog": nl, "step_size": np.full((4, 3), 0.1),
+          "acceptance": np.array([[np.nan, .8, .8], [np.nan, 0., 0.],
+                                  [np.nan, .8, .8], [np.nan, .9, .9]]),
+          "divergent": np.array([[0, 0, 0], [0, 1, 1], [0, 0, 0], [0, 0, 1]], bool),
+          "hmc_steps": np.zeros((4, 3), int)}
+    T = _settled_hmc_times(tr, 0.1)
+    assert np.isnan(T[0])
+    np.testing.assert_allclose(T[1:], [0.1 * 45, 0.1 * 60])
+    assert _settled_hmc_times(tr, 0.1, min_sweeps=5) is None
+    # only the first two sweeps were NUTS: their second half is the spiked
+    # sweep, which qualifies nowhere
+    tr["hmc_steps"] = np.array([[0, 0, 0], [0, 0, 0], [0, 9, 9], [0, 9, 9]])
+    assert np.all(np.isnan(_settled_hmc_times(tr, 0.1)))
+
+
+def test_projection_uses_recent_sweeps_of_the_run_kernel():
+    """The cost projection reads the latest sweeps that ran the result's
+    kernel, including an unfinished round; Lambda only from finished rounds."""
+    from spased.fitting.jax_pt import project_pt_cost, _sweep_records
+    log_q, V, sample, m, _ = _field_target(n=3)
+    target = {"ndim": m, "V_theta": V, "sample_reference": sample,
+              "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)]}
+    kw = dict(SMALL, warmup_rounds=(8, 8), step_adapt_sweeps=8, n_reference_draws=256)
+    mid = replica_exchange(target, num_sweeps=10, rng_seed=7, stop_after_sweeps=11, **kw)
+    assert len(_sweep_records(mid)) == 11            # round 0 + 3 sweeps of round 1
+    proj = project_pt_cost(mid, verbose=False)
+    assert len(proj["Lambda"]) == 1 and "nuts" in proj["cost_from"]
+    res = replica_exchange(target, num_sweeps=6, continue_from=mid, local_kernel="hmc", **kw)
+    proj = project_pt_cost(res, verbose=False)
+    assert "hmc" in proj["cost_from"] and "no hmc" not in proj["cost_from"]
+    assert proj["sec_per_sweep"] > 0
 
 
 def test_warmup_records_and_first_ladder():
@@ -397,6 +459,21 @@ def test_feasibility_projection(scene):
     assert proj["method"] == "groups"
     assert proj["sec_per_sweep"] > 0 and proj["hours_total"] > 0
     assert len(res["V"]) == 0
+
+
+def test_scene_kernels_reused_across_calls(scene):
+    """A continuation in the same session reuses the target and its compiled
+    kernels: no group call of the continued round compiles."""
+    from spased.fitting import pt_feasibility, clear_kernel_cache
+    model, obs, sm = scene
+    clear_kernel_cache()
+    kw = dict(rounds=(4, 4), max_replicas=6, batch_size=4, max_tree_depth=3, verbose=0)
+    part, _ = pt_feasibility(obs, model, sm, preconditioners="identity", stop_after_sweeps=3,
+                             **kw)
+    rest, _ = pt_feasibility(obs, model, sm, continue_from=part, stop_after_sweeps=1, **kw)
+    groups = rest["rounds"][0]["trace"]["groups"]
+    assert len(groups) == 4 and groups[3] and not any(g[5] for g in groups[3])
+    clear_kernel_cache()
 
 
 def test_scene_tempered_preconditioners_with_shared_block(scene_shared):

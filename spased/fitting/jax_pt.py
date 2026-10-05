@@ -64,19 +64,37 @@ from ..utils.verbosity import verbosity
 
 __all__ = ["replica_exchange", "run_replica_exchange", "build_tempered_preconditioners",
            "reestimate_preconditioners", "pt_feasibility", "project_pt_cost", "pt_report", "compare_pt_runs",
-           "pt_emulator_check"]
+           "pt_emulator_check", "clear_kernel_cache", "DRIVER_REVISION"]
 
 _HIGHEST = jax.lax.Precision.HIGHEST
 
 # dual averaging (Hoffman & Gelman 2014; blackjax defaults)
 _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
+# stored in every result's settings and printed at the start of a call, so a
+# run shows which driver code it actually used
+DRIVER_REVISION = "2026-10-05"
 
-def _da_init(eps):
+
+def _da_init(eps, mu_factor=10.0):
+    """Dual-averaging state started at ``eps``. ``mu = ln(mu_factor x eps)``:
+    10 for a first guess (Hoffman & Gelman 2014), 1 when re-adapting from an
+    adapted step. With 10, an acceptance at the target in the first sweep
+    makes the next step exactly 10x larger, which diverges in nearly every
+    replica of the scene targets."""
     eps = np.asarray(eps, dtype=float)
-    return {"mu": np.log(10.0 * eps), "log_eps": np.log(eps),
-            "log_eps_bar": np.log(eps), "h_bar": np.zeros_like(eps),
-            "t": np.zeros_like(eps)}
+    return {"mu": np.log(float(mu_factor) * eps), "log_eps": np.log(eps),
+            "log_eps_bar": np.log(eps), "log_eps0": np.log(eps),
+            "h_bar": np.zeros_like(eps), "t": np.zeros_like(eps)}
+
+
+def _da_restart(da):
+    """Re-adaptation (kernel switch) centred on the step adapted so far: the
+    averaged step where this adaptation has run >= 4 updates, else the step
+    it started from (early iterates are noisy)."""
+    t = np.asarray(da["t"], dtype=float)
+    base = np.where(t >= 4, da["log_eps_bar"], da.get("log_eps0", da["log_eps_bar"]))
+    return _da_init(np.exp(base), mu_factor=1.0)
 
 
 def _da_update(da, acc, target, mask):
@@ -253,24 +271,29 @@ def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype):
             z, lp, g, acc, nl, dv = carry
             k_p, k_u = jax.random.split(k)
             p0 = jax.random.normal(k_p, z.shape, dtype=z.dtype)
+            H0 = -lp + 0.5 * jnp.sum(p0 * p0)
 
             def leap(i, c):
-                z, p, lp, g = c
+                z, p, lp, g, err = c
                 p = p + 0.5 * eps * g
                 z = z + eps * p
                 lp, g = vg(z)
                 p = p + 0.5 * eps * g
-                return z, p, lp, g
+                e = (-lp + 0.5 * jnp.sum(p * p)) - H0
+                return z, p, lp, g, jnp.maximum(err, jnp.where(jnp.isnan(e), jnp.inf, e))
 
-            z1, p1, lp1, g1 = jax.lax.fori_loop(0, L, leap, (z, p0, lp, g))
-            dH = (-lp1 + 0.5 * jnp.sum(p1 * p1)) - (-lp + 0.5 * jnp.sum(p0 * p0))
+            z1, p1, lp1, g1, err = jax.lax.fori_loop(
+                0, L, leap, (z, p0, lp, g, jnp.zeros((), z.dtype)))
+            dH = (-lp1 + 0.5 * jnp.sum(p1 * p1)) - H0
             dH = jnp.where(jnp.isnan(dH), jnp.inf, dH)
             take = jnp.log(jax.random.uniform(k_u, dtype=z.dtype)) < -dH
             z = jnp.where(take, z1, z)
             lp = jnp.where(take, lp1, lp)
             g = jnp.where(take, g1, g)
+            # divergent as in BlackJAX NUTS: energy error > 1000 at any point
+            # of the trajectory (not only at its end)
             return (z, lp, g, acc + jnp.exp(jnp.minimum(0.0, -dH)), nl + L,
-                    dv | (dH > 1000.0)), None
+                    dv | (err > 1000.0)), None
 
         init = (z, lp, g, jnp.zeros((), dtype), jnp.zeros((), jnp.int32),
                 jnp.zeros((), bool))
@@ -290,16 +313,37 @@ def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype):
     return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None)))
 
 
-def _hmc_times(nl, eps):
-    """Per-slot integration time ``T = eps x leapfrog`` (median over the given
-    NUTS sweeps; NaN where none)."""
-    nl = np.asarray(nl, dtype=float)
-    eps = np.asarray(eps, dtype=float)
-    if nl.size == 0:
+def _settled_hmc_times(tr, eps_fallback, min_sweeps=1):
+    """Per-slot integration time ``T = eps x NUTS leapfrog`` from the settled
+    NUTS sweeps of one trace: the second half of its NUTS sweeps, and per
+    slot only transitions that accepted >= 0.5 without diverging (a
+    step-size spike leaves NUTS work counts unrelated to the trajectory
+    length). Median per slot; NaN where nothing qualifies. None with fewer
+    than ``min_sweeps`` NUTS sweeps. NUTS counts tree-building work, so
+    ``T`` is a heuristic HMC length (``hmc_length_scale`` rescales it)."""
+    nl = np.asarray(tr.get("n_leapfrog", []), dtype=float)
+    if nl.ndim != 2 or len(nl) == 0:
         return None
+    hs = tr.get("hmc_steps")
+    nuts = (np.all(np.asarray(hs) == 0, axis=1)
+            if hs is not None and len(hs) == len(nl) else np.ones(len(nl), bool))
+    rows = np.flatnonzero(nuts)
+    if rows.size < max(1, int(min_sweeps)):
+        return None
+    rows = rows[rows.size // 2:]
+    ep = tr.get("step_size")
+    ep = (np.asarray(ep, dtype=float) if ep is not None and len(ep) == len(nl)
+          else np.broadcast_to(np.asarray(eps_fallback, dtype=float), nl.shape))
+    ok = np.ones((len(rows), nl.shape[1]), bool)
+    acc, dv = tr.get("acceptance"), tr.get("divergent")
+    if acc is not None and len(acc) == len(nl):
+        ok &= np.nan_to_num(np.asarray(acc, dtype=float)[rows]) >= 0.5
+    if dv is not None and len(dv) == len(nl):
+        ok &= ~np.asarray(dv, dtype=bool)[rows]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        return np.nanmedian(nl * eps, axis=0)
+        T = np.nanmedian(np.where(ok, nl[rows] * ep[rows], np.nan), axis=0)
+    return np.where(T > 0, T, np.nan)
 
 
 def _ensure_compilation_cache(verbose):
@@ -480,16 +524,24 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         waits for its longest tree). ``"hmc"``: fixed-length HMC, one
         leapfrog count per batch, so no replica waits. Every warmup phase
         starts with NUTS for ``hmc_calibration_fraction`` of its sweeps (at
-        least 2; 0: no NUTS sweeps, ``T`` from the latest earlier round with
+        least 4; 0: no NUTS sweeps, ``T`` from the latest earlier round with
         NUTS sweeps, interpolated in ``ln beta``), which measure each
         replica's integration time ``T`` (median of step size x NUTS
-        leapfrog); then HMC with step-size adaptation restarted. Per batch and sweep the leapfrog count is the
+        leapfrog over the second half of the NUTS sweeps, transitions with
+        acceptance >= 0.5 and no divergence); then HMC with step-size
+        adaptation restarted from the adapted steps. A transition is
+        divergent when the energy error exceeds 1000 anywhere along the
+        trajectory. Per batch and sweep the leapfrog count is the
         ``hmc_length_quantile`` of ``hmc_length_scale * T_k / eps_k`` over the
         batch, times ``1 + hmc_jitter * (2 u - 1)``, ``u`` uniform and
         independent of the state; capped at ``2**max_tree_depth - 1``. Exact
         (momentum refreshed, Metropolis-corrected); in production ``T``,
         step sizes and the jitter rule are frozen. Resuming a checkpoint
-        with another kernel restarts the step-size adaptation (warmup only).
+        with another kernel restarts the step-size adaptation once, centred
+        on the steps adapted so far (warmup only); resuming with the same
+        kernel keeps the adaptation state. Dual averaging starts at ``mu =
+        ln(10 eps)`` only in round 0 (from ``initial_step_size``); every
+        later phase re-adapts around its inherited steps (``mu = ln eps``).
     stop_after_sweeps : int, optional
         Stop (resumably) after this many sweeps in this call.
     checkpoint_path : str, optional
@@ -538,7 +590,18 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         raise ValueError("replica_exchange: preconditioner bands need beta > 0")
     V_theta = target["V_theta"]
     batch_size = int(batch_size)
-    observe_all, names = _make_observer(target, batch_size)
+    # jitted kernels are kept in the target ("_compiled"): a target reused
+    # across calls (run_replica_exchange keeps one per session) skips
+    # recompilation for shapes it has already run
+    cache = target.setdefault("_compiled", {})
+
+    def cached(key, make):
+        if key not in cache:
+            cache[key] = make()
+        return cache[key]
+
+    observe_all, names = cached(("observer", batch_size),
+                                lambda: _make_observer(target, batch_size))
     extras = dict(result_extras or {})
     reestimate_after = tuple(int(r) for r in (reestimate_after or ()))
     if reestimate_after:
@@ -552,18 +615,26 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         raise ValueError("local_kernel must be 'nuts' or 'hmc'")
     use_hmc = local_kernel == "hmc"
     max_L = 2 ** int(max_tree_depth) - 1
+    if lvl >= 1:
+        _note(f"[replica exchange] driver revision {DRIVER_REVISION}, local kernel "
+              f"{local_kernel}")
 
     def kernels():
-        return [_make_local_kernel(b, target.get("slice"), V_theta, int(n_local),
-                                   max_tree_depth, ndim, dtype) for b in bands]
+        return [cached(("nuts", i, int(n_local), int(max_tree_depth)),
+                       lambda b=b: _make_local_kernel(b, target.get("slice"), V_theta,
+                                                      int(n_local), max_tree_depth, ndim,
+                                                      dtype))
+                for i, b in enumerate(bands)]
 
     def hmc_kernels():
-        return ([_make_hmc_kernel(b, target.get("slice"), V_theta, int(n_local), dtype)
-                 for b in bands] if use_hmc else None)
+        return ([cached(("hmc", i, int(n_local)),
+                        lambda b=b: _make_hmc_kernel(b, target.get("slice"), V_theta,
+                                                     int(n_local), dtype))
+                 for i, b in enumerate(bands)] if use_hmc else None)
 
     local_fns = kernels()
     hmc_fns = hmc_kernels()
-    seen_shapes = set()
+    seen_shapes = cache.setdefault("shapes", set())    # (kind, band, batch) already run
 
     # ---- state -------------------------------------------------------------
     warm_state = None
@@ -697,40 +768,25 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         L = L * (1.0 + float(hmc_jitter) * (2.0 * rng.uniform() - 1.0))
         return int(np.clip(np.round(L), 1, max_L))
 
-    def calibrate(trace):
-        """Integration times per slot from this phase's NUTS sweeps."""
-        nl = np.asarray(trace["n_leapfrog"], dtype=float)
-        if nl.size == 0:
+    def calibrate(trace, min_sweeps=1):
+        """Integration times per slot from this phase's settled NUTS sweeps."""
+        T = _settled_hmc_times(trace, eps, min_sweeps)
+        if T is None:
             return None
-        hs = trace.get("hmc_steps") or []
-        nuts = (np.all(np.asarray(hs) == 0, axis=1) if len(hs) == len(nl)
-                else np.ones(len(nl), bool))
-        if not nuts.any():
-            return None
-        ep = trace.get("step_size") or []
-        ep = (np.asarray(ep, dtype=float) if len(ep) == len(nl)
-              else np.broadcast_to(eps, nl.shape))
-        T = _hmc_times(nl[nuts], ep[nuts])
         T[0] = np.nan
-        return np.where(T > 0, T, np.nan)
+        return T if np.isfinite(T[1:]).any() else None
 
     def calibrate_previous():
-        """Integration times from the latest earlier round with NUTS sweeps,
-        interpolated in ln beta onto the current ladder."""
+        """Integration times from the settled NUTS sweeps of the latest
+        earlier round that has them, interpolated in ln beta onto the
+        current ladder."""
         for rd in reversed(rounds):
             tr = rd.get("trace")
-            if not tr or not len(tr.get("n_leapfrog", [])):
+            if not tr:
                 continue
-            nl = np.asarray(tr["n_leapfrog"], dtype=float)
-            hs = tr.get("hmc_steps")
-            nuts = (np.all(np.asarray(hs) == 0, axis=1)
-                    if hs is not None and len(hs) == len(nl) else np.ones(len(nl), bool))
-            if not nuts.any():
+            T_old = _settled_hmc_times(tr, rd["step_size"])
+            if T_old is None:
                 continue
-            ep = tr.get("step_size")
-            ep = (np.asarray(ep, dtype=float) if ep is not None and len(ep) == len(nl)
-                  else np.broadcast_to(np.asarray(rd["step_size"], dtype=float), nl.shape))
-            T_old = _hmc_times(nl[nuts], ep[nuts])
             b_old = np.asarray(rd["betas"], dtype=float)
             ok = np.isfinite(T_old[1:]) & (T_old[1:] > 0)
             if not ok.any():
@@ -866,7 +922,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                             "hmc_length_scale": float(hmc_length_scale),
                             "hmc_length_quantile": float(hmc_length_quantile),
                             "hmc_jitter": float(hmc_jitter),
-                            "hmc_calibration_fraction": float(hmc_calibration_fraction)},
+                            "hmc_calibration_fraction": float(hmc_calibration_fraction),
+                            "driver_revision": DRIVER_REVISION},
                "ladder_capped": any(r.get("capped", False) for r in rounds)}
         if rec is not None:
             for k, v in rec.items():
@@ -946,9 +1003,11 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 trips = int(warm_state["trips"])
                 calibrated = bool(warm_state.get("calibrated", False)) and not kernel_switched
                 if kernel_switched:
-                    da = _da_init(eps)          # step sizes readapt for the new kernel
+                    da = _da_restart(da)        # step sizes readapt for the new kernel
             else:
-                da = _da_init(eps)
+                # round 0 starts from initial_step_size (a guess); later phases
+                # from the previous phase's adapted steps
+                da = _da_init(eps, mu_factor=10.0 if r == 0 else 1.0)
                 trace = {k: [] for k in _TRACE_KEYS}
                 t_round, snaps, s_start, trips = 0.0, [], 0, 0
                 calibrated = False
@@ -958,8 +1017,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 n_cal = n_sw
             elif float(hmc_calibration_fraction) <= 0:
                 n_cal = 0             # integration times from earlier NUTS rounds
-            else:
-                n_cal = min(n_sw, max(2, int(np.ceil(float(hmc_calibration_fraction) * n_sw))))
+            else:                     # >= 4 (calibration uses the second half),
+                                      # leaving at least one HMC sweep
+                n_cal = min(max(n_sw - 1, 1),
+                            max(4, int(np.ceil(float(hmc_calibration_fraction) * n_sw))))
             reest = respace and r in reestimate_after
             snap_at = {n_sw // 2, (3 * n_sw) // 4, n_sw - 1} if reest else set()
 
@@ -987,15 +1048,19 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                     return make_result("warmup", warm(s))
                 hmc_now = use_hmc and s >= n_cal
                 if hmc_now and not calibrated:
-                    T_new = calibrate(trace)
+                    # this phase's settled NUTS sweeps if there are enough,
+                    # else the previous round's, else whatever this phase has
+                    T_new = calibrate(trace, min_sweeps=4)
                     if T_new is None and T_hmc is None:
                         T_new = calibrate_previous()
+                    if T_new is None and T_hmc is None:
+                        T_new = calibrate(trace, min_sweeps=1)
                     if T_new is not None:
                         T_hmc = T_new
                     if T_hmc is None:
                         hmc_now = False
                     else:
-                        da = _da_init(eps)      # HMC-specific step-size adaptation
+                        da = _da_restart(da)    # HMC-specific step-size adaptation
                         calibrated = True
                 out = run_sweep(n_done, da, hmc_now)
                 n_done += 1
@@ -1079,9 +1144,11 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                                       for b, v in sorted(picked.items())))
                 bands, ext = target["rebuild"](picked)
                 extras.update(ext or {})
+                # the target's cached kernels belong to its original bands
+                cache = {("observer", batch_size): (observe_all, names)}
                 local_fns = kernels()
                 hmc_fns = hmc_kernels()
-                seen_shapes.clear()
+                seen_shapes = cache.setdefault("shapes", set())
                 timing["reestimation"] += time.time() - t_re
                 info["reestimated_bands"] = sorted(picked)
             if independence and indep_mask.any():
@@ -1578,11 +1645,44 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
     return target, extras
 
 
+# scene targets (with their compiled kernels) kept from earlier
+# run_replica_exchange calls in this session; a module reload starts empty
+_TARGET_CACHE = []
+_TARGET_CACHE_SIZE = 2
+
+
+def clear_kernel_cache():
+    """Forget the scene targets and compiled kernels kept from earlier
+    :func:`run_replica_exchange` calls. Needed after editing model code in a
+    running session, or after changing the model, observations, priors or
+    preconditioners in place (the reuse check compares objects, not their
+    contents, except ``model.params`` and ``model.theta``)."""
+    _TARGET_CACHE.clear()
+
+
+def _target_key(observations, model, sps, spatial_priors, preconditioners, settings):
+    """Identity of a scene target: the objects it closes over (by identity),
+    the model's current parameter values (by content), dtype and settings."""
+    import hashlib
+    h = hashlib.sha1(np.asarray(model.theta, dtype=np.float64).tobytes())
+    params = getattr(model, "params", None) or {}
+    for k in sorted(params):
+        h.update(str(k).encode())
+        try:
+            h.update(np.ascontiguousarray(np.asarray(params[k], dtype=np.float64)).tobytes())
+        except (TypeError, ValueError):
+            h.update(repr(params[k]).encode())
+    objs = (observations, model, sps, spatial_priors, preconditioners,
+            getattr(model, "emulator", None))
+    return tuple(id(o) for o in objs) + (h.hexdigest(), str(_float_dtype()), settings), objs
+
+
 def run_replica_exchange(observations, model, sps, spatial_priors=None,
                          preconditioners=None, precondition_betas=(1.0, 0.1, 0.01, 0.001),
                          reference="auto", slice_moves="auto", slice_patterns_per_sweep=5,
                          slice_width=0.1, slice_max_steps=8, regions=None,
-                         reestimate=None, continue_from=None, verbose=None, **kwargs):
+                         reestimate=None, continue_from=None, reuse_kernels=True,
+                         verbose=None, **kwargs):
     """Adaptive non-reversible replica exchange for a scene model.
 
     The same rules on every image: the reference, ladder, replica count,
@@ -1621,6 +1721,15 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
         A previous result or checkpoint (warmup or production): continue
         where it stopped (preconditioners, possibly re-estimated, and the
         reference point are taken from it and checked against the model).
+    reuse_kernels : bool
+        Keep the target and its compiled kernels for later calls in this
+        session (the last two targets): a call with the same observations,
+        model, sps, spatial priors, preconditioners (e.g. through
+        ``continue_from``) and emulator objects, the same ``model.params`` /
+        ``model.theta`` and settings skips building and recompiling
+        (~4 min per band kernel otherwise). Not with ``reestimate``.
+        :func:`clear_kernel_cache` forgets them (needed after editing model
+        code in a running session or changing those objects in place).
     **kwargs :
         Passed to :func:`replica_exchange` (``num_sweeps``, ``batch_size``,
         ``time_budget`` (whole call, including building preconditioners),
@@ -1635,6 +1744,7 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
     from .jax_smc import _as_prior_set
     call_start = time.time()
     lvl = verbosity(verbose, model)
+    priors_arg = spatial_priors
     spatial_priors = _as_prior_set(spatial_priors)
     reest = dict(reestimate or {})
     if reestimate is not None:
@@ -1652,12 +1762,41 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
         print("[replica exchange] note: no photometry emulator (model.emulator); "
               "every replica runs the exact spectral model")
 
-    target, extras = _scene_target(
-        observations, model, sps, spatial_priors, preconditioners,
-        precondition_betas=precondition_betas, reference=reference,
-        slice_moves=slice_moves, slice_patterns_per_sweep=slice_patterns_per_sweep,
-        slice_width=slice_width, slice_max_steps=slice_max_steps, regions=regions,
-        reestimate_max_stretch=float(reest.get("max_stretch", 30.0)), verbose=lvl)
+    # reuse the target (and its compiled kernels) of an earlier call in this
+    # session when it was built from the same objects and settings; not with
+    # re-estimation (it changes the target's bands during the run)
+    simple = lambda x: x if x is None or isinstance(x, (str, bool)) else ("id", id(x))
+    settings = (tuple(float(b) for b in precondition_betas), reference, simple(slice_moves),
+                int(slice_patterns_per_sweep), float(slice_width), int(slice_max_steps),
+                simple(regions))
+    reusable = (reuse_kernels and reestimate is None and preconditioners is not None
+                and not isinstance(preconditioners, str))
+    hit = None
+    if reusable:
+        key, _ = _target_key(observations, model, sps, priors_arg, preconditioners, settings)
+        hit = next((e for e in _TARGET_CACHE if e["key"] == key), None)
+    if hit is not None:
+        target, extras = hit["target"], dict(hit["extras"])
+        if lvl >= 1:
+            print(f"[replica exchange] reference: {extras['reference']}")
+            print("[replica exchange] reusing the target and compiled kernels of an earlier "
+                  "call in this session (same model, data, priors and preconditioners; "
+                  "clear_kernel_cache() after editing model code or changing them in place)")
+    else:
+        target, extras = _scene_target(
+            observations, model, sps, spatial_priors, preconditioners,
+            precondition_betas=precondition_betas, reference=reference,
+            slice_moves=slice_moves, slice_patterns_per_sweep=slice_patterns_per_sweep,
+            slice_width=slice_width, slice_max_steps=slice_max_steps, regions=regions,
+            reestimate_max_stretch=float(reest.get("max_stretch", 30.0)), verbose=lvl)
+        if reuse_kernels and reestimate is None:
+            # keyed by the preconditioners actually used (built ones included),
+            # which continue_from passes on to the next call
+            key, objs = _target_key(observations, model, sps, priors_arg,
+                                    extras["preconditioners"], settings)
+            _TARGET_CACHE.insert(0, {"key": key, "target": target, "extras": extras,
+                                     "refs": objs + (slice_moves, regions)})
+            del _TARGET_CACHE[_TARGET_CACHE_SIZE:]
     kwargs.setdefault("call_start", call_start)
     return replica_exchange(target, init_theta=theta_ref, continue_from=continue_from,
                             result_extras=extras, verbose=lvl, **kwargs)
@@ -1667,8 +1806,35 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
 # diagnostics
 # ---------------------------------------------------------------------------
 
+def _sweep_records(result):
+    """Every recorded sweep in order (finished warmup phases, the unfinished
+    round of a stopped warmup, production): dicts with ``groups``, ``nl``
+    (leapfrog per slot), ``hmc`` (HMC sweep), ``seconds``, ``betas`` (the
+    ladder it ran on) and ``source`` (index of the phase)."""
+    srcs = [(rd["trace"], rd["betas"]) for rd in result.get("rounds", []) if rd.get("trace")]
+    warm = (result.get("state") or {}).get("warm") or {}
+    if warm.get("trace"):
+        srcs.append((warm["trace"], result["betas"]))
+    if len(result.get("groups", [])):
+        srcs.append(({k: result.get(k) for k in ("groups", "n_leapfrog", "hmc_steps",
+                                                  "seconds")}, result["betas"]))
+    out = []
+    for s, (tr, b) in enumerate(srcs):
+        g, nl, sec = tr.get("groups"), tr.get("n_leapfrog"), tr.get("seconds")
+        if g is None or nl is None or sec is None or not len(g):
+            continue
+        hs = tr.get("hmc_steps")
+        hs = hs if hs is not None and len(hs) == len(nl) else None
+        b = np.asarray(b, dtype=float)
+        for i in range(min(len(g), len(nl), len(sec))):
+            out.append({"groups": g[i], "nl": np.asarray(nl[i], dtype=float),
+                        "hmc": bool(hs is not None and np.any(np.asarray(hs[i])[1:] > 0)),
+                        "seconds": float(sec[i]), "betas": b, "source": s})
+    return out
+
+
 def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128, 64),
-                    round_trips=10, verbose=True):
+                    round_trips=10, n_recent=32, verbose=True):
     """Projected cost of a full run from the warmup rounds of a short one.
 
     From the last ladder round: the communication barrier ``Lambda`` (a
@@ -1679,14 +1845,19 @@ def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128
     al. 2022; idealized: local moves fully relax between swaps, so real runs
     are slower, and round trips alone do not imply adequate precision).
 
-    Seconds per sweep come from the recorded group calls when the result
-    has them: the ladder respaced to the projected ``N``, its band
-    assignment and batch groups (padded sizes), the measured seconds per
-    padded replica x leapfrog step of each band (calls that did not compile),
-    the 90th percentile of leapfrog steps per slot interpolated in
-    ``ln beta``, the per-sweep overhead outside the group calls (scaled with
-    ``N``), and compilation time for batch shapes not compiled yet. Older
-    results: seconds per replica per sweep of the last round, scaled.
+    ``Lambda`` comes from finished ladder rounds only (partial-round swap
+    rates are biased early in a round). Seconds per sweep come from the
+    ``n_recent`` latest recorded sweeps (unfinished round and production
+    included) that ran the result's ``local_kernel`` without compiling:
+    the ladder respaced to the projected ``N``, its band assignment and
+    batch groups (padded sizes), the measured seconds per padded replica x
+    leapfrog step of each band, the leapfrog steps per slot of the latest
+    of those sweeps interpolated in ``ln beta`` (NUTS: 90th percentile, a
+    batch waits for its longest; HMC: mean, a batch runs the
+    ``hmc_length_quantile`` of its slots), the per-sweep overhead outside
+    the group calls (scaled with ``N``), and compilation time for batch
+    shapes not compiled yet. Older results: seconds per replica per sweep of
+    the last round, scaled.
 
     Returns
     -------
@@ -1694,7 +1865,7 @@ def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128
         ``Lambda`` per round, ``saturated``, ``n_replicas``, ``sec_per_sweep``,
         ``round_trip_rate``, ``sweeps_per_round_trip``, ``hours_compile``,
         ``hours_warmup``, ``hours_per_round_trip``, ``hours_total`` (warmup
-        + ``round_trips``), ``method``.
+        + ``round_trips``), ``method``, ``cost_from``.
     """
     rounds = [r for r in result["rounds"] if r.get("respaced")]
     if not rounds:
@@ -1707,36 +1878,50 @@ def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128
     N = max(3, int(np.ceil(lam / float(target_rejection))) + 1)
     r = lam / max(N - 1, 1)
     rate = 1.0 / (2.0 + 2.0 * (N - 1) * r / (1.0 - r)) if r < 1 else 0.0
-    groups_all = [g for rd in rounds for sweep in rd.get("trace", {}).get("groups", [])
-                  for g in sweep]
+    settings = result.get("settings", {})
+    kernel = settings.get("local_kernel", "nuts")
+    recs = _sweep_records(result)
     hours_compile = 0.0
-    if groups_all:
+    cost_from = None
+    if recs:
         method = "groups"
-        batch = int(result["settings"]["batch_size"])
+        batch = int(settings["batch_size"])
         band_betas = np.asarray(result["band_betas"])
-        exe = [g for g in groups_all if not g[5]] or groups_all
+        clean = [s for s in recs if not any(g[5] for g in s["groups"])] or recs
+        sel = [s for s in clean if s["hmc"] == (kernel == "hmc")]
+        kind = kernel
+        if not sel:                   # e.g. switched to HMC, no HMC sweep yet
+            sel, kind = clean, "nuts"
+        sel = sel[-int(n_recent):]
+        cost_from = (f"{len(sel)} recent {kind} sweeps"
+                     + (f" (no {kernel} sweeps yet)" if kind != kernel else ""))
+        exe = [g for s in sel for g in s["groups"]]
         cost = {}
         for b in set(g[0] for g in exe):
             cost[b] = float(np.median([g[4] / (g[1] * max(g[3], 1)) for g in exe if g[0] == b]))
         c_default = float(np.median(list(cost.values())))
+        # leapfrog per slot on the ladder of the latest sweeps, in ln beta
+        src = [s for s in sel if s["source"] == sel[-1]["source"]]
+        b_src = src[-1]["betas"]
+        NL = np.stack([s["nl"] for s in src])
+        prof = NL.mean(axis=0) if kind == "hmc" else np.percentile(NL, 90, axis=0)
         new = _respace_ladder(betas_last, rej, N)
-        p90 = np.maximum(np.asarray(last.get("n_leapfrog_p90", last["n_leapfrog"]))[1:], 1.0)
-        L_new = np.exp(np.interp(np.log(new[1:]), np.log(betas_last[1:]), np.log(p90)))
+        L_new = np.exp(np.interp(np.log(new[1:]), np.log(b_src[1:]),
+                                 np.log(np.maximum(prof[1:], 1.0))))
+        q_hmc = float(settings.get("hmc_length_quantile", 0.75))
         band_new = _assign_bands(new, band_betas)
         sec_groups, shapes = 0.0, set()
         for band, idx in _groups(band_new, batch):
             P = _padded(len(idx), batch)
             shapes.add((int(band), int(P)))
-            sec_groups += cost.get(int(band), c_default) * P * float(np.max(L_new[idx - 1]))
-        tr = last["trace"]
-        sweep_sec = np.asarray(tr["seconds"], dtype=float)
-        grp_sec = np.array([sum(g[4] for g in sw) for sw in tr["groups"]])
-        clean = np.array([not any(g[5] for g in sw) for sw in tr["groups"]])
-        over = sweep_sec - grp_sec
-        overhead = (float(np.median(over[clean])) if clean.any()
-                    else float(np.median(over))) * N / N_rounds
-        comp = [g[4] for g in groups_all if g[5]]
-        seen = set((int(g[0]), int(g[1])) for g in groups_all)
+            L_g = (np.quantile(L_new[idx - 1], q_hmc) if kind == "hmc"
+                   else np.max(L_new[idx - 1]))
+            sec_groups += cost.get(int(band), c_default) * P * float(L_g)
+        over = [(s["seconds"] - sum(g[4] for g in s["groups"])) / len(s["betas"]) for s in sel]
+        overhead = float(np.median(over)) * N
+        all_groups = [g for s in recs for g in s["groups"]]
+        comp = [g[4] for g in all_groups if g[5]]
+        seen = set((int(g[0]), int(g[1])) for g in all_groups)
         hours_compile = len(shapes - seen) * (float(np.median(comp)) if comp else 0.0) / 3600
         sec_sweep = sec_groups + overhead
     else:
@@ -1750,7 +1935,7 @@ def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128
            "hours_compile": hours_compile,
            "hours_warmup": sec_sweep * sum(warmup_sweeps) / 3600 + hours_compile,
            "hours_per_round_trip": (sec_sweep / rate / 3600) if rate > 0 else np.inf,
-           "method": method, "timing": result.get("timing")}
+           "method": method, "cost_from": cost_from, "timing": result.get("timing")}
     out["hours_total"] = out["hours_warmup"] + int(round_trips) * out["hours_per_round_trip"]
     if verbose:
         acc = np.asarray(last["acceptance"])[1:]
@@ -1766,7 +1951,8 @@ def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128
         if out["timing"]:
             t = out["timing"]
             print("   measured: " + ", ".join(f"{k} {v / 60:.1f} min" for k, v in t.items()))
-        print(f"   projected ({method}): {N} replicas, {sec_sweep:.1f} s per sweep; "
+        print(f"   projected ({method}" + (f", cost from {cost_from}" if cost_from else "")
+              + f"): {N} replicas, {sec_sweep:.1f} s per sweep; "
               f"idealized aggregate round trip every {out['sweeps_per_round_trip']:.0f} "
               f"sweeps -> {out['hours_per_round_trip']:.2f} h per round trip; warmup "
               f"{out['hours_warmup']:.1f} h (compilation {hours_compile:.2f} h); warmup + "

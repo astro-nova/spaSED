@@ -16,7 +16,8 @@ try:
     from .jax_batched import run_batched_nuts, compare_starts, global_sampler_preflight
     from .jax_pt import (replica_exchange, run_replica_exchange,
                          build_tempered_preconditioners, reestimate_preconditioners,
-                         pt_feasibility, project_pt_cost, pt_report, compare_pt_runs, pt_emulator_check)
+                         pt_feasibility, project_pt_cost, pt_report, compare_pt_runs, pt_emulator_check,
+                         clear_kernel_cache)
     from .jax_transport import (find_degeneracies, build_ridges,
                                 make_transport_moves, region_occupancy,
                                 heat_capacity, transport_move_costs)
@@ -42,7 +43,7 @@ __all__ = ["fit_model", "lnprobfn",
            "run_batched_nuts", "compare_starts", "global_sampler_preflight",
            "replica_exchange", "run_replica_exchange", "build_tempered_preconditioners",
            "reestimate_preconditioners", "pt_feasibility", "project_pt_cost",
-           "pt_report", "compare_pt_runs", "pt_emulator_check",
+           "pt_report", "compare_pt_runs", "pt_emulator_check", "clear_kernel_cache",
            "profile_forward_model", "diagnose_posterior",
            "compare_chains", "split_rhat",
            # below should all be removed/deprecated
