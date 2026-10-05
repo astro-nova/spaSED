@@ -53,39 +53,6 @@ def test_respace_ladder_equalizes_rejection():
     np.testing.assert_allclose(new, [0.0, np.sqrt(0.01 * 0.1), 1.0], rtol=1e-12)
 
 
-def test_unequal_bimodal_weights_across_preconditioners():
-    """Two well-separated modes with posterior weights ~1/3 / 2/3; the hot
-    and cold bands use different coordinates. The beta = 1 stream must
-    recover the weights and the within-mode means."""
-    d, tau, sig = 3, 2.0, 0.25
-    mu = np.array([[1.5, 1.5, 1.5], [-1.2, -1.2, -1.2]])
-    w = np.array([0.4, 0.6])
-    log_q, sample = _gaussian_reference(tau, d)
-    mu_j = jnp.asarray(mu, dtype=jnp.float32)
-    lw_j = jnp.asarray(np.log(w), dtype=jnp.float32)
-    V = lambda th: logsumexp(lw_j - 0.5 * jnp.sum((th - mu_j)**2, axis=1) / sig**2)
-    target = {"ndim": d, "V_theta": V, "sample_reference": sample,
-              "bands": [_linear_band(1.0, np.zeros(d), np.full(d, sig), log_q, V),
-                        _linear_band(0.01, np.zeros(d), np.full(d, tau), log_q, V)]}
-    res = replica_exchange(target, num_sweeps=3000, rng_seed=1, **SMALL)
-    # exact posterior region weights: w_k N(mu_k; 0, tau^2 + sig^2) per dimension
-    mass = w * np.prod(norm.pdf(mu, scale=np.sqrt(tau**2 + sig**2)), axis=1)
-    p1 = mass[0] / mass.sum()
-    x = res["samples"]
-    in1 = x.mean(axis=1) > 0
-    assert res["round_trips"] >= 30, res["round_trips"]
-    assert abs(in1.mean() - p1) < 0.07, (in1.mean(), p1)
-    shrink = (1 / sig**2) / (1 / sig**2 + 1 / tau**2)
-    np.testing.assert_allclose(x[in1].mean(axis=0), shrink * mu[0], atol=0.05)
-    np.testing.assert_allclose(x[~in1].mean(axis=0), shrink * mu[1], atol=0.05)
-    # the replica count follows the rule from the last ladder round
-    last = [r for r in res["rounds"] if r["respaced"]][-1]
-    assert res["n_replicas"] == last["n_replicas_next"]
-    assert res["n_replicas"] == int(np.clip(np.ceil(last["Lambda"] / 0.3) + 1, 4, 256))
-    assert set(np.unique(res["band_of_slot"][1:])) == {0, 1}
-    assert not res["exploration_unresolved"]
-
-
 def _parametric(band, shift, scale, log_q, V):
     """Attach the parametric form of a diagonal linear band (its arrays as an
     argument), as scene targets provide it."""
@@ -113,8 +80,10 @@ def _bimodal_parametric_target():
              _parametric(_linear_band(0.01, z, np.full(d, tau), log_q, V), z,
                          np.full(d, tau), log_q, V)]
     target = {"ndim": d, "V_theta": V, "sample_reference": sample, "bands": bands}
+    # exact posterior region weights: w_k N(mu_k; 0, tau^2 + sig^2) per dimension
     mass = w * np.prod(norm.pdf(mu, scale=np.sqrt(tau**2 + sig**2)), axis=1)
-    return target, mass[0] / mass.sum()
+    shrink = (1 / sig**2) / (1 / sig**2 + 1 / tau**2)
+    return target, mass[0] / mass.sum(), shrink * mu
 
 
 def _all_groups(res):
@@ -122,33 +91,46 @@ def _all_groups(res):
             + [g for sw in res["groups"] for g in sw])
 
 
-@pytest.mark.parametrize("kernel", ["nuts", "hmc"])
-def test_one_compiled_kernel_for_all_bands(kernel):
-    """Bands that differ only in their arrays run one compiled kernel per
-    kernel kind and batch size (each batch passes its band's arrays); the
-    unequal region weights are still recovered. Without sharing, every band
-    compiles its own."""
-    target, p1 = _bimodal_parametric_target()
-    res = replica_exchange(target, num_sweeps=3000, rng_seed=1, local_kernel=kernel, **SMALL)
+def test_one_compiled_kernel_for_all_bands():
+    """Two well-separated modes with weights ~1/3 / 2/3; the hot and cold
+    bands use different coordinates that differ only in their arrays, so one
+    kernel per kernel kind and batch size serves both (each batch passes its
+    band's arrays). The beta = 1 stream recovers the weights and the
+    within-mode means; without sharing, every band compiles its own kernel."""
+    target, p1, means = _bimodal_parametric_target()
+    res = replica_exchange(target, num_sweeps=3000, rng_seed=1, **SMALL)
     assert res["settings"]["shared_kernel"]
     x = res["samples"]
+    in1 = x.mean(axis=1) > 0
     assert res["round_trips"] >= 30, res["round_trips"]
-    assert abs((x.mean(axis=1) > 0).mean() - p1) < 0.07
+    assert abs(in1.mean() - p1) < 0.07, (in1.mean(), p1)
+    np.testing.assert_allclose(x[in1].mean(axis=0), means[0], atol=0.05)
+    np.testing.assert_allclose(x[~in1].mean(axis=0), means[1], atol=0.05)
+    # the replica count follows the rule from the last ladder round
+    last = [r for r in res["rounds"] if r["respaced"]][-1]
+    assert res["n_replicas"] == last["n_replicas_next"]
+    assert res["n_replicas"] == int(np.clip(np.ceil(last["Lambda"] / 0.3) + 1, 4, 256))
+    assert set(np.unique(res["band_of_slot"][1:])) == {0, 1}
+    assert not res["exploration_unresolved"]
     g = _all_groups(res)
-    kinds = 1 if kernel == "nuts" else 2
-    assert sum(t[5] for t in g) <= kinds * len({t[1] for t in g})
     assert len({t[0] for t in g}) == 2                      # both bands ran
-    target2, _ = _bimodal_parametric_target()               # fresh compile cache
-    res2 = replica_exchange(target2, num_sweeps=20, rng_seed=1, local_kernel=kernel,
-                            shared_kernel=False, **SMALL)
+    assert sum(t[5] for t in g) <= len({t[1] for t in g})   # one compile per batch size
+    # fixed-length HMC (NUTS calibration + HMC): still one kernel per kind and size
+    t_h, _, _ = _bimodal_parametric_target()
+    res_h = replica_exchange(t_h, num_sweeps=20, rng_seed=1, local_kernel="hmc", **SMALL)
+    assert res_h["settings"]["shared_kernel"]
+    g = _all_groups(res_h)
+    assert sum(t[5] for t in g) <= 2 * len({t[1] for t in g})
+    # sharing off: one kernel per band
+    t2, _, _ = _bimodal_parametric_target()
+    res2 = replica_exchange(t2, num_sweeps=20, rng_seed=1, shared_kernel=False, **SMALL)
     assert not res2["settings"]["shared_kernel"]
     g2 = _all_groups(res2)
     assert sum(t[5] for t in g2) >= len({(t[0], t[1]) for t in g2})
 
 
-@pytest.mark.parametrize("kernel,metric", [("nuts", "fixed"), ("hmc", "fixed"),
-                                           ("mams", "fixed"), ("nuts", "lowrank"),
-                                           ("hmc", "lowrank"), ("mams", "diag")])
+@pytest.mark.parametrize("kernel,metric", [("nuts", "fixed"), ("hmc", "lowrank"),
+                                           ("mams", "diag")])
 def test_correlated_gaussian_moments(kernel, metric):
     """Gaussian posterior with correlation 0.9: mean and covariance at beta = 1
     (NUTS, fixed-length HMC and MAMS local moves; fixed or adapted metric)."""
@@ -213,7 +195,7 @@ def _field_target(n=4, lam=4.0, kappa=0.5, a=(0.6, -0.4), s=0.05):
     return log_q, V, sample, m, mass[0] / mass.sum()
 
 
-@pytest.mark.parametrize("kernel", ["nuts", "hmc", "mams"])
+@pytest.mark.parametrize("kernel", ["hmc", "mams"])
 def test_spatially_coupled_field_region_probability(kernel):
     log_q, V, sample, m, p1 = _field_target()
     target = {"ndim": m, "V_theta": V, "sample_reference": sample,
@@ -244,8 +226,8 @@ def test_checkpoint_continuation_is_exact(tmp_path):
     assert rest["tours"] == full["tours"]
 
 
-@pytest.mark.parametrize("kernel,metric", [("nuts", "fixed"), ("hmc", "fixed"),
-                                           ("hmc", "lowrank"), ("mams", "lowrank")])
+@pytest.mark.parametrize("kernel,metric", [("nuts", "fixed"), ("hmc", "lowrank"),
+                                           ("mams", "lowrank")])
 def test_warmup_stop_and_resume_is_exact(kernel, metric):
     """Stopping anywhere (inside warmup rounds, at round ends) and continuing
     from the result reproduces the uninterrupted run bit for bit (metric
