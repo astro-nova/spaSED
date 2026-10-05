@@ -100,11 +100,8 @@ def _dense_weighted_jacobian(model, obs, sps):
     u0 = unconstrain(jnp.asarray(model.theta))
 
     def weighted_predictions(u):
-        preds = jax_predict(
-            constrain(u), sps, model._obs_data_cache,
-            model._shared_param_names, model._spatial_param_names,
-            model.theta_index, model.config_dict, N_Y, N_X,
-            model._combined_filter_matrix)
+        preds = jax_predict(constrain(u), sps, model._obs_data_cache,
+                            model.layout, model._combined_filter_matrix)
         return jnp.concatenate([(p / o.uncertainty).ravel()
                                 for p, o in zip(preds, obs)])
 
@@ -136,8 +133,8 @@ def _linear_fixture(monkeypatch, eps, sigma_x, sigma_s, seed=0):
     H = (np.einsum("pfb,pbs->pfs", G, K_true)
          + eps * rng.normal(size=(N_PIX, 3, 2)))
 
-    def linear_phot(theta, sps, shared_names, spatial_names, theta_index,
-                    config_dict, combined_filter_matrix, n_pix=None):
+    def linear_phot(theta, sps, layout, combined_filter_matrix, n_pix=None):
+        theta_index = layout.theta_index
         x = jnp.stack([theta[theta_index["a"]], theta[theta_index["b"]]],
                       axis=1)
         s = theta[theta_index["s"]]
