@@ -86,10 +86,12 @@ def test_unequal_bimodal_weights_across_preconditioners():
     assert not res["exploration_unresolved"]
 
 
-@pytest.mark.parametrize("kernel", ["nuts", "hmc"])
-def test_correlated_gaussian_moments(kernel):
+@pytest.mark.parametrize("kernel,metric", [("nuts", "fixed"), ("hmc", "fixed"),
+                                           ("mams", "fixed"), ("nuts", "lowrank"),
+                                           ("hmc", "lowrank"), ("mams", "diag")])
+def test_correlated_gaussian_moments(kernel, metric):
     """Gaussian posterior with correlation 0.9: mean and covariance at beta = 1
-    (NUTS and fixed-length HMC local moves)."""
+    (NUTS, fixed-length HMC and MAMS local moves; fixed or adapted metric)."""
     d, tau = 4, 3.0
     rng = np.random.default_rng(0)
     C = 0.09 * (0.1 * np.eye(d) + 0.9 * np.ones((d, d)))
@@ -104,10 +106,16 @@ def test_correlated_gaussian_moments(kernel):
     target = {"ndim": d, "V_theta": V, "sample_reference": sample,
               "bands": [_linear_band(1.0, mean, L, log_q, V),
                         _linear_band(0.01, np.zeros(d), np.full(d, tau), log_q, V)]}
-    res = replica_exchange(target, num_sweeps=2000, rng_seed=2, local_kernel=kernel, **SMALL)
-    if kernel == "hmc":
+    res = replica_exchange(target, num_sweeps=2000, rng_seed=2, local_kernel=kernel,
+                           metric=metric, **SMALL)
+    if kernel != "nuts":
         assert np.all(res["hmc_steps"][:, 1:] > 0)
         assert np.all(res["n_leapfrog"][:, 1:] == res["hmc_steps"][:, 1:])
+    if metric != "fixed":
+        assert any(r["metric_updated"] for r in res["rounds"])
+        assert res["state"]["metric"]["version"] >= 1
+        assert not np.allclose(res["state"]["metric"]["sig"][1:], 1.0)
+    assert res["local_change"].shape == (2000, res["n_replicas"], 4)
     x = res["samples"]
     sd = np.sqrt(np.diag(cov))
     assert np.all(np.abs(x.mean(axis=0) - mean) < 0.15 * sd)
@@ -140,7 +148,7 @@ def _field_target(n=4, lam=4.0, kappa=0.5, a=(0.6, -0.4), s=0.05):
     return log_q, V, sample, m, mass[0] / mass.sum()
 
 
-@pytest.mark.parametrize("kernel", ["nuts", "hmc"])
+@pytest.mark.parametrize("kernel", ["nuts", "hmc", "mams"])
 def test_spatially_coupled_field_region_probability(kernel):
     log_q, V, sample, m, p1 = _field_target()
     target = {"ndim": m, "V_theta": V, "sample_reference": sample,
@@ -171,15 +179,17 @@ def test_checkpoint_continuation_is_exact(tmp_path):
     assert rest["tours"] == full["tours"]
 
 
-@pytest.mark.parametrize("kernel", ["nuts", "hmc"])
-def test_warmup_stop_and_resume_is_exact(kernel):
+@pytest.mark.parametrize("kernel,metric", [("nuts", "fixed"), ("hmc", "fixed"),
+                                           ("hmc", "lowrank"), ("mams", "lowrank")])
+def test_warmup_stop_and_resume_is_exact(kernel, metric):
     """Stopping anywhere (inside warmup rounds, at round ends) and continuing
-    from the result reproduces the uninterrupted run bit for bit."""
+    from the result reproduces the uninterrupted run bit for bit (metric
+    statistics and kept warmup states included)."""
     log_q, V, sample, m, _ = _field_target(n=3)
     target = {"ndim": m, "V_theta": V, "sample_reference": sample,
               "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)]}
     kw = dict(SMALL, warmup_rounds=(8, 8), step_adapt_sweeps=8, n_reference_draws=256,
-              local_kernel=kernel)
+              local_kernel=kernel, metric=metric, keep_warmup_states=2)
     full = replica_exchange(target, num_sweeps=10, rng_seed=5, **kw)
     part = replica_exchange(target, num_sweeps=10, rng_seed=5, stop_after_sweeps=5, **kw)
     assert part["stopped_early"] and part["state"]["phase"] == "warmup"
@@ -192,7 +202,14 @@ def test_warmup_stop_and_resume_is_exact(kernel):
     for a, b in zip(rest["rounds"], full["rounds"]):
         np.testing.assert_array_equal(a["betas"], b["betas"])
         np.testing.assert_array_equal(a["trace"]["V"], b["trace"]["V"])
+        if "slot_states" in b:
+            np.testing.assert_array_equal(a["slot_states"], b["slot_states"])
+    assert "slot_states" in full["rounds"][0]
     np.testing.assert_array_equal(rest["step_size"], full["step_size"])
+    if metric != "fixed":
+        for k in ("sig", "U", "s"):
+            np.testing.assert_array_equal(rest["state"]["metric"][k],
+                                          full["state"]["metric"][k])
     # a zero budget stops before the first sweep, resumably
     zero = replica_exchange(target, num_sweeps=10, rng_seed=5, time_budget=0.0, **kw)
     assert zero["stopped_early"] and zero["state"]["sweep"] == 0
@@ -272,6 +289,67 @@ def test_settled_hmc_times_skip_the_restart_transient():
     # sweep, which qualifies nowhere
     tr["hmc_steps"] = np.array([[0, 0, 0], [0, 0, 0], [0, 9, 9], [0, 9, 9]])
     assert np.all(np.isnan(_settled_hmc_times(tr, 0.1)))
+
+
+def test_fit_metric_whitens_a_correlated_gaussian():
+    """Draws and gradients of a Gaussian with very different scales and one
+    stretched and one squeezed direction: the diagonal + low-rank correction
+    removes almost all of the anisotropy; on an isotropic target it selects
+    no low-rank direction."""
+    from spased.fitting.jax_pt import _fit_metric
+    rng = np.random.default_rng(0)
+    d, n = 60, 81
+    D = np.exp(rng.uniform(np.log(0.3), np.log(3.0), d))
+    Vd, _ = np.linalg.qr(rng.normal(size=(d, 2)))
+    C = np.eye(d) + Vd @ np.diag([80.0 - 1.0, 1.0 / 80.0 - 1.0]) @ Vd.T
+    Sigma = D[:, None] * C * D[None, :]
+    X = rng.multivariate_normal(np.zeros(d), Sigma, size=n)
+    G = -X @ np.linalg.inv(Sigma)
+    sig, U, s, info = _fit_metric(X, G, rank=4, shrinkage=0.0)
+    A = sig[:, None] * (np.eye(d) + U @ np.diag(s) @ U.T)
+    Ai = np.linalg.inv(A)
+    ev = np.linalg.eigvalsh(Ai @ Sigma @ Ai.T)
+    assert np.linalg.cond(Sigma) > 1e3
+    assert ev.max() / ev.min() < 30, ev
+    lam = info["eigenvalues"]
+    assert lam.max() > 20 and lam.min() < 1 / 20, lam
+    # isotropic: nothing to correct, rank zero
+    Xi = rng.normal(size=(n, d))
+    sig, U, s, info = _fit_metric(Xi, -Xi, rank=4)
+    assert len(info["eigenvalues"]) == 0 and np.all(s == 0)
+    assert np.all(np.abs(np.log(sig)) < 0.5)
+
+
+def test_metric_maps_round_trip():
+    from spased.fitting.jax_pt import _metric_maps
+    rng = np.random.default_rng(1)
+    d = 7
+    U, _ = np.linalg.qr(rng.normal(size=(d, 3)))
+    s = np.array([2.0, -0.5, 0.0])
+    sig = rng.uniform(0.5, 2.0, d)
+    fwd, inv = _metric_maps(*(jnp.asarray(a, jnp.float32) for a in (sig, U, s)))
+    z = jnp.asarray(rng.normal(size=d), jnp.float32)
+    np.testing.assert_allclose(inv(fwd(z)), z, atol=1e-5)
+    A = sig[:, None] * (np.eye(d) + U @ np.diag(s) @ U.T)
+    np.testing.assert_allclose(fwd(z), A @ np.asarray(z), rtol=1e-5, atol=1e-5)
+    f0, i0 = _metric_maps(jnp.ones(d), jnp.zeros((d, 0)), jnp.zeros(0))
+    np.testing.assert_allclose(f0(z), z)
+    np.testing.assert_allclose(i0(z), z)
+
+
+def test_continuing_twice_from_one_result_is_identical():
+    """A run must not modify the result it continues from (two arms from one
+    in-memory checkpoint start from the same state)."""
+    log_q, V, sample, m, _ = _field_target(n=3)
+    target = {"ndim": m, "V_theta": V, "sample_reference": sample,
+              "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)]}
+    kw = dict(SMALL, warmup_rounds=(8, 8), step_adapt_sweeps=8, n_reference_draws=256,
+              metric="lowrank")
+    part = replica_exchange(target, num_sweeps=4, rng_seed=8, stop_after_sweeps=6, **kw)
+    a = replica_exchange(target, num_sweeps=4, continue_from=part, **kw)
+    b = replica_exchange(target, num_sweeps=4, continue_from=part, **kw)
+    np.testing.assert_array_equal(a["V"], b["V"])
+    np.testing.assert_array_equal(a["step_size"], b["step_size"])
 
 
 def test_projection_uses_recent_sweeps_of_the_run_kernel():

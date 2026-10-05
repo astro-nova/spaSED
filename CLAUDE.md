@@ -145,9 +145,11 @@ spased/
                             # global sampler): replica_exchange (generic core: first ladder from
                             # reweighted reference draws, whole-call time budget, exact stop/resume in
                             # warmup and production, per-sweep records incl. local vs swap movement,
-                            # independence proposals, timing split; local_kernel "nuts" or "hmc"
-                            # (fixed length from settled NUTS sweeps); DRIVER_REVISION in result
-                            # settings), run_replica_exchange
+                            # independence proposals, timing split; local_kernel "nuts", "hmc" or
+                            # "mams" (fixed length from settled NUTS sweeps); metric="diag"|
+                            # "lowrank": per-slot draw+gradient metric adaptation (_fit_metric)
+                            # as a linear map outside the kernels; keep_warmup_states;
+                            # DRIVER_REVISION in result settings), run_replica_exchange
                             # (scene: reference q = exact prior or prior minus unsampleable spatial
                             # priors; reestimate= experimental per-band preconditioner re-estimation;
                             # keeps target + compiled kernels for later calls in the session,

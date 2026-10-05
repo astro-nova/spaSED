@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-05"
+DRIVER_REVISION = "2026-10-05b"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -204,22 +204,60 @@ def _make_observer(target, batch_size):
     return observe_all, list(names)
 
 
-def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, dtype):
-    """Vmapped local move for one preconditioner band: ``n_local`` NUTS
-    transitions on ``log_ref(u) + beta V(u)`` from the physical state, then
-    optional collective slice moves in physical coordinates."""
-    to_u, to_theta = band["to_u"], band["to_theta"]
-    log_ref, V = band["log_ref"], band["V"]
+def _band_logdens(band, b):
+    """Tempered log density ``log_ref(u) + b V(u)`` of one band's coordinates."""
     tempered = band.get("tempered")       # one transform evaluation for both parts
+    if tempered is not None:
+        return lambda u: tempered(u, b)
+    log_ref, V = band["log_ref"], band["V"]
+    return lambda u: log_ref(u) + b * V(u)
+
+
+def _metric_maps(sig, U, s):
+    """Adapted metric as a linear change of coordinates on top of a band's:
+    ``u = sig * (z + U (s * U^T z))`` (``U`` orthonormal columns, ``s =
+    sqrt(lambda) - 1``), i.e. inverse mass matrix ``diag(sig) (I + U (Lambda -
+    I) U^T) diag(sig)`` in the band coordinates. Constant Jacobian. ``U``
+    with zero columns and ``sig = 1``: the identity."""
+    def proj(v, c):
+        return v + jnp.matmul(U, c * jnp.matmul(U.T, v, precision=_HIGHEST),
+                              precision=_HIGHEST)
+    s_inv = 1.0 / (1.0 + s) - 1.0
+    return (lambda z: sig * proj(z, s)), (lambda u: proj(u / sig, s_inv))
+
+
+def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect):
+    """Collective slice moves after the gradient-based transitions, then
+    (``collect``) the end state in the band's coordinates and the gradient of
+    the slot's tempered density there (metric adaptation statistics)."""
+    if slice_cfg is not None:
+        from .jax_sampling import _slice_sweep
+        phys_ref = slice_cfg["phys_log_ref"]
+        dens = lambda th: phys_ref(th) + b * V_theta(th)
+        theta, _, _ = _slice_sweep(key, theta, slice_cfg["patterns"], slice_cfg["n_per"],
+                                   dens, slice_cfg["lo"], slice_cfg["hi"],
+                                   slice_cfg["width"], slice_cfg["max_steps"])
+    if not collect:
+        return theta, ()
+    u = band["to_u"](theta)
+    return theta, (u, jax.grad(_band_logdens(band, b))(u))
+
+
+def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, dtype,
+                       collect=False):
+    """Vmapped local move for one preconditioner band: ``n_local`` NUTS
+    transitions on ``log_ref(u) + beta V(u)`` from the physical state (in the
+    replica's adapted metric, :func:`_metric_maps`), then optional collective
+    slice moves in physical coordinates."""
+    to_u, to_theta = band["to_u"], band["to_theta"]
     imm = jnp.ones(ndim, dtype=dtype)
 
-    def one(key, theta, eps, b):
-        if tempered is not None:
-            logdens = lambda u: tempered(u, b)
-        else:
-            logdens = lambda u: log_ref(u) + b * V(u)
-        kernel = blackjax.nuts(logdens, eps, imm, max_num_doublings=int(max_tree_depth))
-        state = blackjax.mcmc.nuts.init(to_u(theta), logdens)
+    def one(key, theta, eps, b, sig, U, s):
+        fwd, inv = _metric_maps(sig, U, s)
+        logdens = _band_logdens(band, b)
+        lz = lambda z: logdens(fwd(z))
+        kernel = blackjax.nuts(lz, eps, imm, max_num_doublings=int(max_tree_depth))
+        state = blackjax.mcmc.nuts.init(inv(to_u(theta)), lz)
         k_nuts, k_slice = jax.random.split(key)
 
         def body(carry, k):
@@ -233,37 +271,26 @@ def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, 
                 jnp.zeros((), bool))
         (state, acc, nl, dv), _ = jax.lax.scan(
             body, init, jax.random.split(k_nuts, int(n_local)))
-        theta = to_theta(state.position)
-        if slice_cfg is not None:
-            from .jax_sampling import _slice_sweep
-            phys_ref = slice_cfg["phys_log_ref"]
-            dens = lambda th: phys_ref(th) + b * V_theta(th)
-            theta, _, _ = _slice_sweep(k_slice, theta, slice_cfg["patterns"],
-                                       slice_cfg["n_per"], dens, slice_cfg["lo"],
-                                       slice_cfg["hi"], slice_cfg["width"],
-                                       slice_cfg["max_steps"])
-        return theta, acc / n_local, nl, dv
+        theta, extra = _finish_local(k_slice, to_theta(fwd(state.position)), b, slice_cfg,
+                                     V_theta, band, collect)
+        return (theta, acc / n_local, nl, dv) + extra
 
     return jax.jit(jax.vmap(one))
 
 
-def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype):
+def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False):
     """Like :func:`_make_local_kernel`, with ``n_local`` fixed-length HMC
     transitions: fresh momentum, ``L`` leapfrog steps (one ``L`` for the
     whole batch, so no replica waits for another), Metropolis correction on
     the Hamiltonian. ``L`` is an argument (no recompilation when it
     changes); exact for any ``L`` chosen independently of the state."""
     to_u, to_theta = band["to_u"], band["to_theta"]
-    log_ref, V = band["log_ref"], band["V"]
-    tempered = band.get("tempered")
 
-    def one(key, theta, eps, b, L):
-        if tempered is not None:
-            logdens = lambda u: tempered(u, b)
-        else:
-            logdens = lambda u: log_ref(u) + b * V(u)
-        vg = jax.value_and_grad(logdens)
-        z = to_u(theta)
+    def one(key, theta, eps, b, L, sig, U, s):
+        fwd, inv = _metric_maps(sig, U, s)
+        logdens = _band_logdens(band, b)
+        vg = jax.value_and_grad(lambda z: logdens(fwd(z)))
+        z = inv(to_u(theta))
         lp, g = vg(z)
         k_hmc, k_slice = jax.random.split(key)
 
@@ -299,18 +326,157 @@ def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype):
                 jnp.zeros((), bool))
         (z, lp, g, acc, nl, dv), _ = jax.lax.scan(
             body, init, jax.random.split(k_hmc, int(n_local)))
-        theta = to_theta(z)
-        if slice_cfg is not None:
-            from .jax_sampling import _slice_sweep
-            phys_ref = slice_cfg["phys_log_ref"]
-            dens = lambda th: phys_ref(th) + b * V_theta(th)
-            theta, _, _ = _slice_sweep(k_slice, theta, slice_cfg["patterns"],
-                                       slice_cfg["n_per"], dens, slice_cfg["lo"],
-                                       slice_cfg["hi"], slice_cfg["width"],
-                                       slice_cfg["max_steps"])
-        return theta, acc / n_local, nl, dv
+        theta, extra = _finish_local(k_slice, to_theta(fwd(z)), b, slice_cfg, V_theta,
+                                     band, collect)
+        return (theta, acc / n_local, nl, dv) + extra
 
-    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None)))
+    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, 0, 0, 0)))
+
+
+def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False):
+    """Like :func:`_make_hmc_kernel`, with Metropolis-adjusted microcanonical
+    (isokinetic) dynamics (MAMS; Robnik, Cohn-Gordon & Seljak 2025): the
+    velocity has unit norm, a full refresh per trajectory, leapfrog
+    ``B(eps/2) A(eps) B(eps/2)`` with the ESH velocity update (as in
+    BlackJAX's ``esh_dynamics_momentum_update_one_step``), and Metropolis
+    correction on ``-ln p`` plus the accumulated kinetic-energy change.
+    ``eps`` is in HMC-equivalent units (distance per step ``eps sqrt(d)``),
+    so step sizes, integration times and leapfrog counts are comparable with
+    HMC; ``L`` steps for the whole batch."""
+    to_u, to_theta = band["to_u"], band["to_theta"]
+
+    def one(key, theta, eps, b, L, sig, U, s):
+        fwd, inv = _metric_maps(sig, U, s)
+        logdens = _band_logdens(band, b)
+        vg = jax.value_and_grad(lambda z: logdens(fwd(z)))
+        z = inv(to_u(theta))
+        lp, g = vg(z)
+        d = z.shape[0]
+        step = eps * jnp.sqrt(jnp.asarray(d, z.dtype))
+        k_mams, k_slice = jax.random.split(key)
+
+        def esh(u, g, h):
+            """Isokinetic velocity update over time ``h``; kinetic-energy change."""
+            gn = jnp.linalg.norm(g)
+            e = jnp.where(gn > 1e-13, g / jnp.where(gn > 1e-13, gn, 1.0), g)
+            ue = jnp.dot(u, e)
+            delta = h * gn / (d - 1)
+            zeta = jnp.exp(-delta)
+            new = e * (1 - zeta) * (1 + zeta + ue * (1 - zeta)) + 2 * zeta * u
+            new = new / jnp.linalg.norm(new)
+            s_plus = 0.5 * jnp.sum((u + e) ** 2)
+            dk = (delta - jnp.log(2.0) + jnp.log(s_plus * (1 - zeta ** 2) + 2 * zeta ** 2)) \
+                * (d - 1)
+            return new, dk
+
+        def body(carry, k):
+            z, lp, g, acc, nl, dv = carry
+            k_p, k_u = jax.random.split(k)
+            v0 = jax.random.normal(k_p, z.shape, dtype=z.dtype)
+            v0 = v0 / jnp.linalg.norm(v0)
+
+            def leap(i, c):
+                z, v, lp_i, g, dK, err = c
+                v, k1 = esh(v, g, 0.5 * step)
+                z = z + step * v
+                lp_i, g = vg(z)
+                v, k2 = esh(v, g, 0.5 * step)
+                dK = dK + k1 + k2
+                e = dK - (lp_i - lp)
+                return z, v, lp_i, g, dK, jnp.maximum(err, jnp.where(jnp.isnan(e), jnp.inf, e))
+
+            zero = jnp.zeros((), z.dtype)
+            z1, _, lp1, g1, dK, err = jax.lax.fori_loop(0, L, leap, (z, v0, lp, g, zero, zero))
+            dH = dK - (lp1 - lp)
+            # a degenerate velocity update can give a non-finite state with
+            # dK = -inf: never accept it
+            bad = jnp.isnan(dH) | ~jnp.all(jnp.isfinite(z1)) | ~jnp.isfinite(lp1)
+            dH = jnp.where(bad, jnp.inf, dH)
+            take = jnp.log(jax.random.uniform(k_u, dtype=z.dtype)) < -dH
+            z = jnp.where(take, z1, z)
+            lp = jnp.where(take, lp1, lp)
+            g = jnp.where(take, g1, g)
+            return (z, lp, g, acc + jnp.exp(jnp.minimum(0.0, -dH)), nl + L,
+                    dv | (err > 1000.0)), None
+
+        init = (z, lp, g, jnp.zeros((), dtype), jnp.zeros((), jnp.int32),
+                jnp.zeros((), bool))
+        (z, lp, g, acc, nl, dv), _ = jax.lax.scan(
+            body, init, jax.random.split(k_mams, int(n_local)))
+        theta, extra = _finish_local(k_slice, to_theta(fwd(z)), b, slice_cfg, V_theta,
+                                     band, collect)
+        return (theta, acc / n_local, nl, dv) + extra
+
+    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, 0, 0, 0)))
+
+
+def _fit_metric(X, G, rank, cutoff=2.0, max_stretch=30.0, shrinkage=5.0):
+    """Metric correction from draws and gradients of one temperature slot
+    (Fisher-divergence / nutpie-style estimators), in the band's coordinates.
+
+    Diagonal: ``sig^2 = sqrt(Var x / Var g)`` (exact for a Gaussian: the
+    variances). Low rank, in the diagonally scaled coordinates: candidate
+    directions are the leading singular vectors of the centred draws
+    (stretched directions) and of the centred gradients (squeezed ones), at
+    most ``(n - 1) // 2`` in all so that the projected covariances are well
+    determined by the ``n`` draws; on their span the covariance ``Sigma``
+    solving ``Sigma C_g Sigma = C_x`` (the matrix geometric mean of ``C_x``
+    and ``C_g^{-1}``, exact for a Gaussian on an invariant subspace); its
+    eigenvalues further than ``cutoff`` from 1 (at most ``rank``, largest
+    ``|ln lambda|`` first) give ``U`` and ``lambda``. Regularized toward the
+    current coordinates in log space: ``ln sig`` and ``ln lambda`` scaled
+    by ``n / (n + shrinkage)`` (no bias toward 1 that grows with the
+    stretch, unlike shrinking the covariances), ``sig`` and
+    ``sqrt(lambda)`` clipped to ``[1/max_stretch, max_stretch]``.
+
+    Returns ``(sig (d,), U (d, rank), s (rank,), info)`` with ``s = sqrt(lambda)
+    - 1`` (zero-padded columns are inert).
+    """
+    X = np.asarray(X, dtype=np.float64)
+    G = np.asarray(G, dtype=np.float64)
+    n, d = X.shape
+    w = n / (n + float(shrinkage))
+    xc, gc = X - X.mean(axis=0), G - G.mean(axis=0)
+    dof = max(n - 1, 1)
+    vx = (xc ** 2).sum(axis=0) / dof
+    vg = (gc ** 2).sum(axis=0) / dof
+    tiny = 1e-30
+    log_sig = 0.25 * w * (np.log(vx + tiny) - np.log(vg + tiny))
+    log_sig = np.where((vx > 0) & (vg > 0), log_sig, 0.0)
+    sig = np.exp(np.clip(log_sig, -np.log(max_stretch), np.log(max_stretch)))
+    U = np.zeros((d, int(rank)))
+    s = np.zeros(int(rank))
+    info = {"n": n, "sig_min": float(sig.min()), "sig_max": float(sig.max()),
+            "eigenvalues": np.zeros(0)}
+    r_c = min(2 * int(rank), (n - 1) // 2)
+    if rank > 0 and r_c >= 1:
+        xt, gt = xc / sig, gc * sig
+        r_x = (r_c + 1) // 2
+        _, _, Vx = np.linalg.svd(xt, full_matrices=False)
+        _, _, Vg = np.linalg.svd(gt, full_matrices=False)
+        Q, R = np.linalg.qr(np.concatenate([Vx[:r_x], Vg[:r_c - r_x]]).T)
+        Q = Q[:, np.abs(np.diag(R)) > 1e-8]                # (d, m) orthonormal
+        m = Q.shape[1]
+        px, pg = xt @ Q, gt @ Q
+        Cx, Cg = px.T @ px / dof, pg.T @ pg / dof
+        Cx += 1e-10 * np.trace(Cx) / m * np.eye(m)
+        Cg += 1e-10 * np.trace(Cg) / m * np.eye(m)
+        wg, Vgm = np.linalg.eigh(Cg)
+        wg = np.maximum(wg, 1e-300)
+        Cg_h, Cg_ih = (Vgm * np.sqrt(wg)) @ Vgm.T, (Vgm / np.sqrt(wg)) @ Vgm.T
+        wm, Vm = np.linalg.eigh(Cg_h @ Cx @ Cg_h)
+        mid = (Vm * np.sqrt(np.maximum(wm, 0.0))) @ Vm.T
+        Sig = Cg_ih @ mid @ Cg_ih
+        lam, V = np.linalg.eigh(0.5 * (Sig + Sig.T))
+        lam = np.exp(np.clip(w * np.log(np.maximum(lam, 1e-300)),
+                             -2 * np.log(max_stretch), 2 * np.log(max_stretch)))
+        keep = np.flatnonzero((lam > cutoff) | (lam < 1.0 / cutoff))
+        keep = keep[np.argsort(-np.abs(np.log(lam[keep])))][:int(rank)]
+        r = len(keep)
+        U[:, :r] = Q @ V[:, keep]
+        s[:r] = np.sqrt(lam[keep]) - 1.0
+        info["eigenvalues"] = lam[keep]
+    return sig.astype(np.float32), U.astype(np.float32), s.astype(np.float32), info
 
 
 def _settled_hmc_times(tr, eps_fallback, min_sweeps=1):
@@ -420,14 +586,14 @@ def _first_ladder(Vr, n_total, target_rejection, min_ess):
 
 _TRACE_KEYS = ("V", "swap_prob", "acceptance", "n_leapfrog", "divergent", "seconds",
                "top_summaries", "move_local", "move_swap", "independence_p", "groups",
-               "step_size", "hmc_steps")
+               "step_size", "hmc_steps", "local_change")
 
 
 def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replicas=16,
                      target_rejection=0.3, min_replicas=4, max_replicas=256,
                      warmup_rounds=(16, 32, 64, 128), step_adapt_sweeps=64,
                      num_sweeps=1000, n_local=1, initial_step_size=0.05,
-                     target_acceptance=0.8, max_tree_depth=10, batch_size=32,
+                     target_acceptance=None, max_tree_depth=10, batch_size=32,
                      keep_every=10, keep_ladder_every=None, trace_every=5,
                      min_round_trips=10, time_budget=None, checkpoint_path=None,
                      checkpoint_every=50, continue_from=None, result_extras=None,
@@ -436,6 +602,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                      reestimate_after=(), n_reestimate_states=3,
                      local_kernel="nuts", hmc_length_scale=1.0, hmc_length_quantile=0.75,
                      hmc_jitter=0.5, hmc_calibration_fraction=0.25,
+                     metric="fixed", metric_rank=16, metric_window=32, metric_cutoff=2.0,
+                     metric_max_stretch=30.0, metric_shrinkage=5.0, keep_warmup_states=0,
                      stop_after_sweeps=None, call_start=None, compilation_cache=True,
                      rng_seed=0, verbose=1):
     """Adaptive non-reversible replica exchange on a generic target.
@@ -519,10 +687,17 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         production) and ``stopped_early``; a single operation in progress
         (a compilation, a preconditioner build) is not interrupted, and the
         overrun is reported (``budget_overrun`` seconds).
-    local_kernel : {"nuts", "hmc"}
+    target_acceptance : float, optional
+        Dual-averaging target: 0.8 for ``"nuts"`` and ``"hmc"``, 0.9 for
+        ``"mams"`` (the MAMS paper's setting) by default.
+    local_kernel : {"nuts", "hmc", "mams"}
         Local move of the replicas. ``"nuts"``: batched NUTS (each batch
         waits for its longest tree). ``"hmc"``: fixed-length HMC, one
-        leapfrog count per batch, so no replica waits. Every warmup phase
+        leapfrog count per batch, so no replica waits. ``"mams"``:
+        fixed-length Metropolis-adjusted microcanonical dynamics
+        (:func:`_make_mams_kernel`; step sizes in HMC-equivalent units, same
+        length rules as ``"hmc"``; the paper's uniform step-count rule
+        corresponds to ``hmc_jitter=1``). For both fixed-length kernels: every warmup phase
         starts with NUTS for ``hmc_calibration_fraction`` of its sweeps (at
         least 4; 0: no NUTS sweeps, ``T`` from the latest earlier round with
         NUTS sweeps, interpolated in ``ln beta``), which measure each
@@ -542,6 +717,32 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         kernel keeps the adaptation state. Dual averaging starts at ``mu =
         ln(10 eps)`` only in round 0 (from ``initial_step_size``); every
         later phase re-adapts around its inherited steps (``mu = ln eps``).
+    metric : {"fixed", "diag", "lowrank"}
+        Mass-matrix adaptation on top of the bands' preconditioners.
+        ``"fixed"``: the band coordinates as they are. ``"diag"`` /
+        ``"lowrank"``: per temperature slot (statistics belong to slots, not
+        to travelling replicas), from the end states of the local moves in
+        the second half of each ladder round (at most ``metric_window``
+        sweeps) and the gradients of the slot's tempered density there,
+        :func:`_fit_metric` fits a diagonal (plus, for ``"lowrank"``, up to
+        ``metric_rank`` eigen-directions further than ``metric_cutoff`` from
+        1) correction, regularized toward the band coordinates
+        (``metric_shrinkage`` pseudo-draws, stretch <= ``metric_max_stretch``).
+        Applied from the next phase on (fixed within a phase, frozen after the
+        last ladder round, so production is exact); after a respacing each
+        slot takes the metric of its nearest old slot in the same band
+        (identity otherwise). Fixed-length kernels recalibrate their
+        integration times with NUTS sweeps after every metric change (4
+        sweeps with ``hmc_calibration_fraction=0``, otherwise its rule).
+        All modes run the same compiled kernels (rank-``metric_rank`` metric
+        arrays, zero columns when unused), so switching modes between calls
+        does not recompile; changing ``metric_rank`` does.
+    keep_warmup_states : int
+        If > 0, every ``keep_warmup_states``-th sweep of each ladder round's
+        second half keeps every slot's physical state after the local moves
+        (before swaps) in ``rounds[i]["slot_states"]`` ``(n_kept, N, ndim)``
+        float32, with ``slot_state_sweeps`` (e.g. for evaluating transport
+        maps on held-out states; ~N x ndim x 4 bytes per kept sweep).
     stop_after_sweeps : int, optional
         Stop (resumably) after this many sweeps in this call.
     checkpoint_path : str, optional
@@ -611,25 +812,36 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             raise ValueError("reestimate_after: leave at least one ladder round after "
                              "the last re-estimation")
 
-    if local_kernel not in ("nuts", "hmc"):
-        raise ValueError("local_kernel must be 'nuts' or 'hmc'")
-    use_hmc = local_kernel == "hmc"
+    if local_kernel not in ("nuts", "hmc", "mams"):
+        raise ValueError("local_kernel must be 'nuts', 'hmc' or 'mams'")
+    use_hmc = local_kernel != "nuts"          # a fixed-length kernel (hmc or mams)
+    if target_acceptance is None:
+        target_acceptance = 0.9 if local_kernel == "mams" else 0.8
+    if metric not in ("fixed", "diag", "lowrank"):
+        raise ValueError("metric must be 'fixed', 'diag' or 'lowrank'")
+    # every metric mode runs the same compiled kernels (rank-k metric arrays,
+    # zero columns when unused; end states + gradients always returned), so
+    # switching modes between calls never recompiles
+    adapt = metric != "fixed"                 # collect statistics and fit
+    collect = True
+    k_rank = int(metric_rank)
     max_L = 2 ** int(max_tree_depth) - 1
     if lvl >= 1:
         _note(f"[replica exchange] driver revision {DRIVER_REVISION}, local kernel "
-              f"{local_kernel}")
+              f"{local_kernel}, metric {metric}")
 
     def kernels():
-        return [cached(("nuts", i, int(n_local), int(max_tree_depth)),
+        return [cached(("nuts", i, int(n_local), int(max_tree_depth), k_rank, collect),
                        lambda b=b: _make_local_kernel(b, target.get("slice"), V_theta,
                                                       int(n_local), max_tree_depth, ndim,
-                                                      dtype))
+                                                      dtype, collect))
                 for i, b in enumerate(bands)]
 
     def hmc_kernels():
-        return ([cached(("hmc", i, int(n_local)),
-                        lambda b=b: _make_hmc_kernel(b, target.get("slice"), V_theta,
-                                                     int(n_local), dtype))
+        make = _make_mams_kernel if local_kernel == "mams" else _make_hmc_kernel
+        return ([cached((local_kernel, i, int(n_local), k_rank, collect),
+                        lambda b=b: make(b, target.get("slice"), V_theta, int(n_local),
+                                         dtype, collect))
                  for i, b in enumerate(bands)] if use_hmc else None)
 
     local_fns = kernels()
@@ -647,12 +859,14 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         rng = np.random.default_rng()
         rng.bit_generator.state = st["rng_state"]
         key = jnp.asarray(st["key"])
-        betas = np.asarray(continue_from["betas"], dtype=float)
-        eps = np.asarray(continue_from["step_size"], dtype=float)
+        # copies throughout: the run updates these in place, and several runs
+        # may continue from the same in-memory result
+        betas = np.array(continue_from["betas"], dtype=float)
+        eps = np.array(continue_from["step_size"], dtype=float)
         TH = jnp.asarray(st["theta"], dtype=dtype)
-        V = np.asarray(st["V"], dtype=float)
+        V = np.array(st["V"], dtype=float)
         if "S" in st:
-            S_cur = np.asarray(st["S"], dtype=float)
+            S_cur = np.array(st["S"], dtype=float)
             sd_ref = np.asarray(st["sd_ref"], dtype=float)
             indep_mask = np.asarray(st["independence_mask"], dtype=bool)
         else:                                   # result of an older version
@@ -740,6 +954,45 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     for k in ("setup", "compile", "warmup", "production", "reestimation"):
         timing.setdefault(k, 0.0)
 
+    # ---- adapted metric per slot (identity = the band coordinates) ----------
+    def identity_metric(n):
+        return {"sig": np.ones((n, ndim), np.float32),
+                "U": np.zeros((n, ndim, k_rank), np.float32),
+                "s": np.zeros((n, k_rank), np.float32)}
+
+    met, met_version = identity_metric(len(betas)), 0
+    met_reset = False                         # coordinates changed at this resume
+    if continue_from is not None:
+        prev_metric = continue_from.get("settings", {}).get("metric", "fixed")
+        if prev_metric != metric and continue_from["state"]["phase"] == "production":
+            raise ValueError("continue_from: production runs with the metric mode it was "
+                             "warmed up with (frozen)")
+        stored = continue_from["state"].get("metric") or {}
+        met_version = int(stored.get("version", 0))
+        if stored.get("sig") is not None:
+            if prev_metric == metric and np.shape(stored["U"])[-1] == k_rank:
+                met = {k: np.array(stored[k], np.float32) for k in ("sig", "U", "s")}
+            else:                             # an adapted metric is dropped
+                met_reset, met_version = True, met_version + 1
+                if lvl >= 1:
+                    _note(f"[replica exchange] metric {prev_metric} -> {metric}: starting "
+                          "from the band coordinates")
+        if met_reset:
+            T_hmc = None                      # integration times belong to the old metric
+    met_dev = [None]
+
+    def push_metric():
+        met_dev[0] = tuple(jnp.asarray(met[k], dtype=dtype) for k in ("sig", "U", "s"))
+
+    push_metric()
+
+    def new_buffer(n):
+        if not adapt:
+            return None
+        W = max(1, int(metric_window))
+        return {"X": np.zeros((n, W, ndim), np.float32), "G": np.zeros((n, W, ndim), np.float32),
+                "count": np.zeros(n, np.int64)}
+
     cnt = {"round_trips": 0, "tours": 0, "sweeps": 0}
     tour_sweeps = []
     rec = None
@@ -782,8 +1035,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         current ladder."""
         for rd in reversed(rounds):
             tr = rd.get("trace")
-            if not tr:
-                continue
+            if not tr or rd.get("metric_version", 0) != met_version:
+                continue                    # none, or measured in other coordinates
             T_old = _settled_hmc_times(tr, rd["step_size"])
             if T_old is None:
                 continue
@@ -797,8 +1050,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             return T
         return None
 
-    def run_sweep(sweep_index, da, hmc_now=False):
-        """One sweep (refresh, independence proposals, local moves, DEO swaps)."""
+    def run_sweep(sweep_index, da, hmc_now=False, buf=None):
+        """One sweep (refresh, independence proposals, local moves, DEO swaps).
+        ``buf``: metric statistics buffer to fill (end states and gradients of
+        the local moves, per slot)."""
         nonlocal key, TH, V, ident, S_cur
         if first_sweep[0]:
             timing["setup"] += time.time() - call_start
@@ -835,21 +1090,31 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             pidx = np.concatenate([idx, np.full(P - len(idx), idx[-1])])
             k_loc, kg = jax.random.split(k_loc)
             L = hmc_length(idx) if (hmc_now and T_hmc is not None) else None
-            kind = "hmc" if L is not None else "nuts"
-            shape = (kind, int(band), int(P))
+            kind = local_kernel if L is not None else "nuts"
+            shape = (kind, int(band), int(P), k_rank, collect)
             if lvl >= 1 and shape not in seen_shapes:
                 _note(f"[replica exchange] compiling the local move ({kind}) for band "
                       f"beta = {band_betas[band]:g}, batch {P} (once per shape and band; "
                       f"can take a few minutes)")
             tg = time.time()
+            jp = jnp.asarray(pidx)
+            mets = tuple(m[jp] for m in met_dev[0])
             args = (jax.random.split(kg, P), TH[pidx],
                     jnp.asarray(eps[pidx], dtype=dtype), jnp.asarray(betas[pidx], dtype=dtype))
             if L is None:
-                th_new, a, n, d = local_fns[band](*args)
+                res = local_fns[band](*args, *mets)
             else:
-                th_new, a, n, d = hmc_fns[band](*args, jnp.asarray(L, dtype=jnp.int32))
+                res = hmc_fns[band](*args, jnp.asarray(L, dtype=jnp.int32), *mets)
                 hsteps[idx] = L
+            th_new, a, n, d = res[:4]
             a, n, d = np.asarray(a, float), np.asarray(n), np.asarray(d)
+            if buf is not None:
+                Xb, Gb = np.asarray(res[4][:len(idx)]), np.asarray(res[5][:len(idx)])
+                W = buf["X"].shape[1]
+                for j, slot in enumerate(idx):
+                    pos = int(buf["count"][slot] % W)
+                    buf["X"][slot, pos], buf["G"][slot, pos] = Xb[j], Gb[j]
+                    buf["count"][slot] += 1
             dt = time.time() - tg
             compiled = shape not in seen_shapes
             seen_shapes.add(shape)
@@ -861,10 +1126,13 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             useful += int(n[:k].sum())
             padded += int(P * max(int(n.max()), 1))
             grp.append((int(band), int(P), int(k), int(n.max()), float(dt), bool(compiled)))
+        TH_local = TH                                    # after local moves, before swaps
         V, S = observe_all(TH)
         with np.errstate(invalid="ignore"):
-            move_local = np.sqrt(np.mean(((S - S_before) / sd_ref) ** 2, axis=1))
+            local_change = (S - S_before) / sd_ref       # per slot and summary
+            move_local = np.sqrt(np.mean(local_change ** 2, axis=1))
         move_local[0] = np.nan
+        local_change[0] = np.nan
         if da is not None:
             _da_update(da, acc, float(target_acceptance), np.arange(N) > 0)
             eps[:] = np.exp(da["log_eps"])
@@ -901,6 +1169,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 "tour": bool(tour), "seconds": sec, "move_local": move_local,
                 "move_swap": move_swap, "independence_p": indep_p, "groups": grp,
                 "step_size": eps_used, "hmc_steps": hsteps,
+                "local_change": local_change.astype(np.float32), "TH_local": TH_local,
                 "compile_seconds": sum(g[4] for g in grp if g[5])}
 
     def make_result(phase, warm=None):
@@ -923,6 +1192,12 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                             "hmc_length_quantile": float(hmc_length_quantile),
                             "hmc_jitter": float(hmc_jitter),
                             "hmc_calibration_fraction": float(hmc_calibration_fraction),
+                            "metric": metric, "metric_rank": k_rank,
+                            "metric_window": int(metric_window),
+                            "metric_cutoff": float(metric_cutoff),
+                            "metric_max_stretch": float(metric_max_stretch),
+                            "metric_shrinkage": float(metric_shrinkage),
+                            "keep_warmup_states": int(keep_warmup_states),
                             "driver_revision": DRIVER_REVISION},
                "ladder_capped": any(r.get("capped", False) for r in rounds)}
         if rec is not None:
@@ -956,6 +1231,9 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                         "identity": ident.copy(), "last_end": last_end.copy(),
                         "independence_mask": indep_mask.copy(),
                         "T_hmc": None if T_hmc is None else np.asarray(T_hmc),
+                        "metric": {"version": met_version,
+                                   **({k: met[k].copy() for k in ("sig", "U", "s")}
+                                      if adapt else {"sig": None})},
                         "key": np.asarray(key), "rng_state": rng.bit_generator.state,
                         "sweep": n_done, "warm": warm}
         out["stopped_early"] = stopped
@@ -993,7 +1271,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 continue
             N = len(betas)
             if warm_state is not None and r == r0 and not warm_state.get("fresh"):
-                da = warm_state["da"]
+                da = {k: np.array(v, copy=True) for k, v in warm_state["da"].items()}
                 trace = {k: list(v) for k, v in warm_state["trace"].items()}
                 for k in _TRACE_KEYS:
                     trace.setdefault(k, [])
@@ -1001,9 +1279,20 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 snaps = list(warm_state["snapshots"])
                 s_start = int(warm_state["sweep"])
                 trips = int(warm_state["trips"])
-                calibrated = bool(warm_state.get("calibrated", False)) and not kernel_switched
+                calibrated = (bool(warm_state.get("calibrated", False)) and not kernel_switched
+                              and not met_reset)
                 if kernel_switched:
                     da = _da_restart(da)        # step sizes readapt for the new kernel
+                kept = list(warm_state.get("slot_states", []))
+                kept_at = list(warm_state.get("slot_state_sweeps", []))
+                buf = warm_state.get("metric_buf")
+                if buf is not None:
+                    buf = {k: np.array(v, copy=True) for k, v in buf.items()}
+                if adapt and (buf is None or buf["X"].shape[0] != N
+                              or buf["X"].shape[1] != max(1, int(metric_window))):
+                    buf = new_buffer(N)
+                if not adapt:
+                    buf = None
             else:
                 # round 0 starts from initial_step_size (a guess); later phases
                 # from the previous phase's adapted steps
@@ -1013,21 +1302,30 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 calibrated = False
                 ident = np.arange(N)
                 last_end = np.full(N, -1)
+                buf = new_buffer(N)
+                kept, kept_at = [], []
+            phase_version = met_version
+            # coordinates changed since the integration times were measured:
+            # recalibrate with NUTS sweeps in this phase
+            force_cal = bool((rounds and rounds[-1].get("metric_updated"))
+                             or (met_reset and r == r0))
             if not use_hmc:
                 n_cal = n_sw
-            elif float(hmc_calibration_fraction) <= 0:
+            elif float(hmc_calibration_fraction) <= 0 and not force_cal:
                 n_cal = 0             # integration times from earlier NUTS rounds
             else:                     # >= 4 (calibration uses the second half),
-                                      # leaving at least one HMC sweep
-                n_cal = min(max(n_sw - 1, 1),
-                            max(4, int(np.ceil(float(hmc_calibration_fraction) * n_sw))))
+                                      # leaving at least one HMC sweep; a forced
+                                      # recalibration alone takes the minimum
+                frac = max(float(hmc_calibration_fraction), 0.0)
+                n_cal = min(max(n_sw - 1, 1), max(4, int(np.ceil(frac * n_sw))))
             reest = respace and r in reestimate_after
             snap_at = {n_sw // 2, (3 * n_sw) // 4, n_sw - 1} if reest else set()
 
             def warm(s):
                 return {"round": r, "sweep": s, "da": da, "trace": trace,
                         "round_seconds": t_round, "snapshots": snaps, "trips": trips,
-                        "calibrated": calibrated}
+                        "calibrated": calibrated, "metric_buf": buf,
+                        "slot_states": kept, "slot_state_sweeps": kept_at}
 
             rbar = None
             if lvl >= 1:
@@ -1062,7 +1360,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                     else:
                         da = _da_restart(da)    # HMC-specific step-size adaptation
                         calibrated = True
-                out = run_sweep(n_done, da, hmc_now)
+                collect_now = buf is not None and respace and s >= n_sw // 2
+                out = run_sweep(n_done, da, hmc_now, buf if collect_now else None)
                 n_done += 1
                 t_round += out["seconds"]
                 timing["warmup"] += out["seconds"] - out["compile_seconds"]
@@ -1074,6 +1373,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                     else:
                         trace[k].append(out[k])
                 trips += out["trip"]
+                ks = int(keep_warmup_states)
+                if ks > 0 and respace and s >= n_sw // 2 and (s - n_sw // 2) % ks == 0:
+                    kept.append(np.asarray(out["TH_local"], dtype=np.float32))
+                    kept_at.append(s)
                 if s in snap_at:
                     snaps.append((np.asarray(TH, dtype=np.float32), band_of.copy()))
                 if rbar is not None:
@@ -1126,7 +1429,11 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                     "local_kernel": local_kernel, "hmc_calibration_sweeps":
                     int(n_cal) if use_hmc else 0,
                     "hmc_time": None if T_hmc is None else np.asarray(T_hmc).copy(),
+                    "metric_version": phase_version, "metric_updated": False,
                     "respaced": respace, "trace": tr}
+            if kept:
+                info["slot_states"] = np.stack(kept)
+                info["slot_state_sweeps"] = np.asarray(kept_at)
             if reest:
                 t_re = time.time()
                 states = {}
@@ -1151,6 +1458,41 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 seen_shapes = cache.setdefault("shapes", set())
                 timing["reestimation"] += time.time() - t_re
                 info["reestimated_bands"] = sorted(picked)
+                # new band coordinates: the adapted metric starts over
+                met = identity_metric(N)
+                info["metric_updated"] = True
+            elif buf is not None and respace:
+                fits = {}
+                W = buf["X"].shape[1]
+                for k in range(1, N):
+                    c = int(min(buf["count"][k], W))
+                    if c < 4:
+                        continue
+                    r_fit = k_rank if metric == "lowrank" else 0
+                    sg, Uk, sk, fi = _fit_metric(buf["X"][k, :c], buf["G"][k, :c], r_fit,
+                                                 cutoff=float(metric_cutoff),
+                                                 max_stretch=float(metric_max_stretch),
+                                                 shrinkage=float(metric_shrinkage))
+                    met["sig"][k] = sg
+                    met["U"][k], met["s"][k] = 0.0, 0.0
+                    met["U"][k][:, :r_fit], met["s"][k][:r_fit] = Uk, sk
+                    fits[k] = fi
+                if fits:
+                    info["metric_updated"] = True
+                    info["metric_fits"] = fits
+                    if lvl >= 1:
+                        nlr = [len(f["eigenvalues"]) for f in fits.values()]
+                        lam = np.concatenate([f["eigenvalues"] for f in fits.values()])
+                        print(f"[replica exchange] metric ({metric}) fitted in {len(fits)} "
+                              f"slots from <= {W} states each: diagonal "
+                              f"{min(f['sig_min'] for f in fits.values()):.3g} - "
+                              f"{max(f['sig_max'] for f in fits.values()):.3g}"
+                              + (f"; low-rank directions per slot median {np.median(nlr):.0f}"
+                                 + (f", eigenvalues {lam.min():.3g} - {lam.max():.3g}"
+                                    if lam.size else "") if metric == "lowrank" else ""))
+            if info["metric_updated"]:
+                met_version += 1
+                T_hmc = None              # integration times belong to the old metric
             if independence and indep_mask.any():
                 k = 1
                 while k < N and indep_mask[k] and np.isfinite(ind[k]) \
@@ -1179,10 +1521,17 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 TH = TH[jnp.asarray(src)]
                 V = V[src]
                 S_cur = S_cur[src]
+                band_old = band_of
                 betas, eps = new, eps_new
                 band_of = _assign_bands(betas, band_betas)
                 groups = _groups(band_of, batch_size)
+                # each new slot takes the metric of its nearest old slot when it
+                # stays in the same band (identity otherwise)
+                met = {k: v[src].copy() for k, v in met.items()}
+                other = np.flatnonzero(band_of != band_old[src])
+                met["sig"][other], met["U"][other], met["s"][other] = 1.0, 0.0, 0.0
                 info["n_replicas_next"] = N_new
+            push_metric()
             if independence and indep_mask.any():
                 indep_mask = (betas > 0) & (betas <= beta_ind)
             elif len(indep_mask) != len(betas):
@@ -1212,7 +1561,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
 
     # ---- production ---------------------------------------------------------
     keys = ("V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob",
-            "move_local", "move_swap", "independence_p", "hmc_steps", "groups",
+            "move_local", "move_swap", "independence_p", "hmc_steps", "local_change", "groups",
             "top_summaries", "lockstep_efficiency", "seconds", "summaries",
             "summary_sweeps", "samples", "sample_sweeps", "ladder_samples",
             "ladder_sweeps")
@@ -1233,7 +1582,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         except ImportError:
             pass
     if use_hmc and int(num_sweeps) > 0 and T_hmc is None:
-        raise ValueError("local_kernel='hmc': no integration times calibrated in warmup")
+        raise ValueError(f"local_kernel={local_kernel!r}: no integration times calibrated "
+                         "in warmup")
     for s in range(int(num_sweeps)):
         if out_of_time():
             stopped = True
@@ -1247,10 +1597,11 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             cnt["tours"] += 1
             tour_sweeps.append(j)
         for k in ("V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob",
-                  "move_local", "move_swap", "independence_p", "hmc_steps"):
+                  "move_local", "move_swap", "independence_p", "hmc_steps", "local_change"):
             rec[k].append(np.asarray(out[k], dtype=np.float32 if k in
                                      ("V", "acceptance", "swap_prob", "move_local",
-                                      "move_swap", "independence_p") else None))
+                                      "move_swap", "independence_p", "local_change")
+                                     else None))
         rec["groups"].append(out["groups"])
         rec["top_summaries"].append(np.asarray(out["S"][-1], dtype=np.float32))
         rec["lockstep_efficiency"].append(out["lockstep"])
@@ -1888,10 +2239,10 @@ def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128
         batch = int(settings["batch_size"])
         band_betas = np.asarray(result["band_betas"])
         clean = [s for s in recs if not any(g[5] for g in s["groups"])] or recs
-        sel = [s for s in clean if s["hmc"] == (kernel == "hmc")]
+        sel = [s for s in clean if s["hmc"] == (kernel != "nuts")]
         kind = kernel
         if not sel:                   # e.g. switched to HMC, no HMC sweep yet
-            sel, kind = clean, "nuts"
+            sel, kind = [s for s in clean if not s["hmc"]] or clean, "nuts"
         sel = sel[-int(n_recent):]
         cost_from = (f"{len(sel)} recent {kind} sweeps"
                      + (f" (no {kernel} sweeps yet)" if kind != kernel else ""))
@@ -1904,7 +2255,7 @@ def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128
         src = [s for s in sel if s["source"] == sel[-1]["source"]]
         b_src = src[-1]["betas"]
         NL = np.stack([s["nl"] for s in src])
-        prof = NL.mean(axis=0) if kind == "hmc" else np.percentile(NL, 90, axis=0)
+        prof = NL.mean(axis=0) if kind != "nuts" else np.percentile(NL, 90, axis=0)
         new = _respace_ladder(betas_last, rej, N)
         L_new = np.exp(np.interp(np.log(new[1:]), np.log(b_src[1:]),
                                  np.log(np.maximum(prof[1:], 1.0))))
@@ -1914,7 +2265,7 @@ def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128
         for band, idx in _groups(band_new, batch):
             P = _padded(len(idx), batch)
             shapes.add((int(band), int(P)))
-            L_g = (np.quantile(L_new[idx - 1], q_hmc) if kind == "hmc"
+            L_g = (np.quantile(L_new[idx - 1], q_hmc) if kind != "nuts"
                    else np.max(L_new[idx - 1]))
             sec_groups += cost.get(int(band), c_default) * P * float(L_g)
         over = [(s["seconds"] - sum(g[4] for g in s["groups"])) / len(s["betas"]) for s in sel]
