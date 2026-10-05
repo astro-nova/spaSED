@@ -94,9 +94,10 @@ def _all_groups(res):
 def test_one_compiled_kernel_for_all_bands():
     """Two well-separated modes with weights ~1/3 / 2/3; the hot and cold
     bands use different coordinates that differ only in their arrays, so one
-    kernel per kernel kind and batch size serves both (each batch passes its
-    band's arrays). The beta = 1 stream recovers the weights and the
-    within-mode means; without sharing, every band compiles its own kernel."""
+    kernel per kernel kind and batch size serves both, and batches of
+    consecutive temperatures mix the bands (each replica selects its band's
+    arrays). The beta = 1 stream recovers the weights and the within-mode
+    means; without sharing, every band compiles its own kernel."""
     target, p1, means = _bimodal_parametric_target()
     res = replica_exchange(target, num_sweeps=3000, rng_seed=1, **SMALL)
     assert res["settings"]["shared_kernel"]
@@ -113,8 +114,11 @@ def test_one_compiled_kernel_for_all_bands():
     assert set(np.unique(res["band_of_slot"][1:])) == {0, 1}
     assert not res["exploration_unresolved"]
     g = _all_groups(res)
-    assert len({t[0] for t in g}) == 2                      # both bands ran
     assert sum(t[5] for t in g) <= len({t[1] for t in g})   # one compile per batch size
+    # equal batches of consecutive temperatures, across the band boundary
+    sizes = [t[1] for t in res["groups"][-1]]
+    assert len(sizes) == int(np.ceil((res["n_replicas"] - 1) / SMALL["batch_size"]))
+    assert len(set(sizes)) == 1
     # fixed-length HMC (NUTS calibration + HMC): still one kernel per kind and size
     t_h, _, _ = _bimodal_parametric_target()
     res_h = replica_exchange(t_h, num_sweeps=20, rng_seed=1, local_kernel="hmc", **SMALL)

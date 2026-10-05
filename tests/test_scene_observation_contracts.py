@@ -96,12 +96,8 @@ def test_free_redshift_band_ratio_and_gradient(zred):
 
     def ratio_at(z):
         varied = jnp.asarray(theta).at[model.theta_index["zred"]].set(z)
-        images = jax_predict(
-            varied, sps, model._obs_data_cache,
-            model._shared_param_names, model._spatial_param_names,
-            model.theta_index, model.config_dict,
-            model.pixel_grid.n_y, model.pixel_grid.n_x,
-            model._combined_filter_matrix)
+        images = jax_predict(varied, sps, model._obs_data_cache, model.layout,
+                             model._combined_filter_matrix)
         return images[0][0, 0] / images[1][0, 0]
 
     gradient = jax.grad(ratio_at)(jnp.asarray(zred))

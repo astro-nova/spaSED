@@ -151,8 +151,9 @@ spased/
                             # "mams" (fixed length from settled NUTS sweeps); metric="diag"|
                             # "lowrank": per-slot draw+gradient metric adaptation (_fit_metric)
                             # as a linear map outside the kernels; keep_warmup_states;
-                            # shared_kernel: one compiled kernel per kind for all bands, each
-                            # batch passing its band's arrays (log_posterior.parametric);
+                            # shared_kernel: one compiled kernel per kind for all bands, equal
+                            # batches of consecutive temperatures across bands, each replica
+                            # selecting its band's arrays (log_posterior.parametric);
                             # DRIVER_REVISION in result settings), run_replica_exchange
                             # (scene: reference q = exact prior or prior minus unsampleable spatial
                             # priors; reestimate= experimental per-band preconditioner re-estimation;

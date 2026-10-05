@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-05d"
+DRIVER_REVISION = "2026-10-05e"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -165,6 +165,25 @@ def _groups(band_of, batch_size):
     return groups
 
 
+def _batches(band_of, batch_size, shared=False):
+    """Local-move batches ``(band, slots, padded size)``. Per band (``shared``
+    False): consecutive slots of one band in chunks of at most ``batch_size``,
+    padded by :func:`_padded`. With one shared kernel: the ``n`` replicas in
+    ``ceil(n / batch_size)`` equal batches of consecutive slots across band
+    boundaries (one compiled size per ladder, padding < 1 replica per batch);
+    ``band`` is then the band of the batch's first slot (records only)."""
+    if not shared:
+        return [(b, idx, _padded(len(idx), batch_size))
+                for b, idx in _groups(band_of, batch_size)]
+    slots = np.arange(1, len(band_of))
+    n = len(slots)
+    if n == 0:
+        return []
+    m = int(np.ceil(n / int(batch_size)))
+    size = int(np.ceil(n / m))
+    return [(int(band_of[slots[i]]), slots[i:i + size], size) for i in range(0, n, size)]
+
+
 def _padded(n, batch_size):
     """Batch size used for ``n`` replicas: a multiple of ``batch_size / 4``
     (bounds the number of compiled sizes per band to four)."""
@@ -204,9 +223,18 @@ def _make_observer(target, batch_size):
     return observe_all, list(names)
 
 
+def _replica_band(band, P_all, bidx):
+    """The band's functions bound to replica's own band arrays: ``P_all`` holds
+    every band's arrays stacked on a leading axis (shared by the batch),
+    ``bidx`` the replica's band (shared kernels; None: ``band`` as it is)."""
+    if P_all is None:
+        return band
+    return _bind_band(band, jax.tree.map(lambda a: a[bidx], P_all))
+
+
 def _bind_band(band, P):
     """The band's functions with its arrays ``P`` bound (shared kernels: the
-    functions come from one band, ``P`` from the band a batch belongs to)."""
+    functions come from one band, ``P`` from the replica's band)."""
     if P is None:
         return band
     pb = band["parametric"]
@@ -262,12 +290,13 @@ def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, 
     transitions on ``log_ref(u) + beta V(u)`` from the physical state (in the
     replica's adapted metric, :func:`_metric_maps`), then optional collective
     slice moves in physical coordinates. ``parametric``: one kernel for every
-    band with the same structure, the band's arrays ``P`` a last argument
-    (shared by the batch)."""
+    band with the same structure; last arguments: every band's arrays stacked
+    (shared by the batch) and each replica's band index, so a batch can mix
+    bands."""
     imm = jnp.ones(ndim, dtype=dtype)
 
-    def one(key, theta, eps, b, sig, U, s, P=None):
-        bd = _bind_band(band, P)
+    def one(key, theta, eps, b, sig, U, s, P_all=None, bidx=None):
+        bd = _replica_band(band, P_all, bidx)
         to_u, to_theta = bd["to_u"], bd["to_theta"]
         fwd, inv = _metric_maps(sig, U, s)
         logdens = _band_logdens(bd, b)
@@ -291,7 +320,7 @@ def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, 
                                      V_theta, bd, collect)
         return (theta, acc / n_local, nl, dv) + extra
 
-    return jax.jit(jax.vmap(one, in_axes=(0,) * 7 + ((None,) if parametric else ())))
+    return jax.jit(jax.vmap(one, in_axes=(0,) * 7 + ((None, 0) if parametric else ())))
 
 
 def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
@@ -302,8 +331,8 @@ def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
     the Hamiltonian. ``L`` is an argument (no recompilation when it
     changes); exact for any ``L`` chosen independently of the state."""
 
-    def one(key, theta, eps, b, L, sig, U, s, P=None):
-        bd = _bind_band(band, P)
+    def one(key, theta, eps, b, L, sig, U, s, P_all=None, bidx=None):
+        bd = _replica_band(band, P_all, bidx)
         to_u, to_theta = bd["to_u"], bd["to_theta"]
         fwd, inv = _metric_maps(sig, U, s)
         logdens = _band_logdens(bd, b)
@@ -349,7 +378,7 @@ def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
         return (theta, acc / n_local, nl, dv) + extra
 
     return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, 0, 0, 0)
-                            + ((None,) if parametric else ())))
+                            + ((None, 0) if parametric else ())))
 
 
 def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
@@ -364,8 +393,8 @@ def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
     so step sizes, integration times and leapfrog counts are comparable with
     HMC; ``L`` steps for the whole batch."""
 
-    def one(key, theta, eps, b, L, sig, U, s, P=None):
-        bd = _bind_band(band, P)
+    def one(key, theta, eps, b, L, sig, U, s, P_all=None, bidx=None):
+        bd = _replica_band(band, P_all, bidx)
         to_u, to_theta = bd["to_u"], bd["to_theta"]
         fwd, inv = _metric_maps(sig, U, s)
         logdens = _band_logdens(bd, b)
@@ -429,7 +458,7 @@ def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
         return (theta, acc / n_local, nl, dv) + extra
 
     return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, 0, 0, 0)
-                            + ((None,) if parametric else ())))
+                            + ((None, 0) if parametric else ())))
 
 
 def _fit_metric(X, G, rank, cutoff=2.0, max_stretch=30.0, shrinkage=5.0):
@@ -682,8 +711,12 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     n_local : int
         NUTS transitions per replica per sweep.
     batch_size : int
-        Replicas evaluated together (GPU memory bound); groups never mix
-        preconditioner bands.
+        Maximum replicas evaluated together (GPU memory bound). With one
+        shared kernel (``shared_kernel``) the replicas form
+        ``ceil(n / batch_size)`` equal batches of consecutive temperatures
+        across band boundaries: one compiled size per ladder, padding below
+        one replica per batch. Otherwise batches stay within a band, padded
+        to a multiple of ``batch_size / 4``.
     keep_every, keep_ladder_every, trace_every : int
         Production storage: the ``beta = 1`` state every ``keep_every``
         sweeps, every replica's state every ``keep_ladder_every`` (None:
@@ -766,8 +799,9 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         preconditioner bands when every band carries a ``parametric`` form
         (``{"P", "signature", "to_u", "to_theta", "tempered", ...}``, the
         functions taking the band's arrays ``P`` as an argument; scene targets
-        provide it) and the signatures and array shapes agree; each batch
-        passes its band's ``P``. Otherwise (or False) one kernel per band.
+        provide it) and the signatures and array shapes agree: every band's
+        ``P`` is stacked and each replica selects its own, so a batch can mix
+        bands (see ``batch_size``). Otherwise (or False) one kernel per band.
     keep_warmup_states : int
         If > 0, every ``keep_warmup_states``-th sweep of each ladder round's
         second half keeps every slot's physical state after the local moves
@@ -867,8 +901,9 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
               f"{local_kernel}, metric {metric}")
 
     def band_sharing():
-        """One kernel for every band (each batch passes its band's arrays) when
-        all bands carry a parametric form with one structure; else None."""
+        """Every band's arrays stacked on a leading axis when all bands carry
+        a parametric form with one structure (one kernel for all bands, each
+        replica selecting its band's arrays); else None."""
         if not shared_kernel or len(bands) < 2:
             return None
         par = [b.get("parametric") for b in bands]
@@ -879,7 +914,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                   for p in par]
         if any(sh != shapes[0] for sh in shapes):
             return None
-        return [jax.tree.map(lambda a: jnp.asarray(a), p["P"]) for p in par]
+        return jax.tree.map(lambda *xs: jnp.stack([jnp.asarray(x) for x in xs]),
+                            *[p["P"] for p in par])
 
     band_P = band_sharing()
 
@@ -1160,8 +1196,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         grp = []
         hsteps = np.zeros(N, dtype=np.int32)
         eps_used = eps.copy()
-        for band, idx in groups:
-            P = _padded(len(idx), batch_size)
+        for band, idx, P in groups:
             pidx = np.concatenate([idx, np.full(P - len(idx), idx[-1])])
             k_loc, kg = jax.random.split(k_loc)
             L = hmc_length(idx) if (hmc_now and T_hmc is not None) else None
@@ -1178,7 +1213,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             mets = tuple(m[jp] for m in met_dev[0])
             args = (jax.random.split(kg, P), TH[pidx],
                     jnp.asarray(eps[pidx], dtype=dtype), jnp.asarray(betas[pidx], dtype=dtype))
-            extra_P = (band_P[band],) if band_P is not None else ()
+            extra_P = ((band_P, jnp.asarray(band_of[pidx], dtype=jnp.int32))
+                       if band_P is not None else ())
             if L is None:
                 res = local_fns[band](*args, *mets, *extra_P)
             else:
@@ -1344,7 +1380,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
 
     n_done = 0 if prev is None else int(prev["state"]["sweep"])
     band_of = _assign_bands(betas, band_betas)
-    groups = _groups(band_of, batch_size)
+    groups = _batches(band_of, batch_size, band_P is not None)
 
     # ---- warmup: ladder rounds, then step sizes on the final ladder ---------
     phases = [(int(n), True) for n in warmup_rounds] + [(int(step_adapt_sweeps), False)]
@@ -1541,6 +1577,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 # the target's cached kernels belong to its original bands
                 cache = {("observer", batch_size): (observe_all, names)}
                 band_P = band_sharing()
+                groups = _batches(band_of, batch_size, band_P is not None)
                 local_fns = kernels()
                 hmc_fns = hmc_kernels()
                 seen_shapes = cache.setdefault("shapes", set())
@@ -1612,7 +1649,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 band_old = band_of
                 betas, eps = new, eps_new
                 band_of = _assign_bands(betas, band_betas)
-                groups = _groups(band_of, batch_size)
+                groups = _batches(band_of, batch_size, band_P is not None)
                 # each new slot takes the metric of its nearest old slot when it
                 # stays in the same band (identity otherwise)
                 met = {k: v[src].copy() for k, v in met.items()}
@@ -2376,9 +2413,9 @@ def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128
         q_hmc = float(settings.get("hmc_length_quantile", 0.75))
         band_new = _assign_bands(new, band_betas)
         sec_groups, shapes = 0.0, set()
-        for band, idx in _groups(band_new, batch):
-            P = _padded(len(idx), batch)
-            shapes.add((int(band), int(P)))
+        shared = bool(settings.get("shared_kernel", False))
+        for band, idx, P in _batches(band_new, batch, shared):
+            shapes.add((int(band) if not shared else -1, int(P)))
             L_g = (np.quantile(L_new[idx - 1], q_hmc) if kind != "nuts"
                    else np.max(L_new[idx - 1]))
             sec_groups += cost.get(int(band), c_default) * P * float(L_g)
@@ -2386,7 +2423,7 @@ def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128
         overhead = float(np.median(over)) * N
         all_groups = [g for s in recs for g in s["groups"]]
         comp = [g[4] for g in all_groups if g[5]]
-        seen = set((int(g[0]), int(g[1])) for g in all_groups)
+        seen = set((int(g[0]) if not shared else -1, int(g[1])) for g in all_groups)
         hours_compile = len(shapes - seen) * (float(np.median(comp)) if comp else 0.0) / 3600
         sec_sweep = sec_groups + overhead
     else:

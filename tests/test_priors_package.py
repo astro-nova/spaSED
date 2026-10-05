@@ -34,17 +34,27 @@ def test_spatial_priors_old_and_new_paths():
 
 def test_custom_spatial_prior_in_set():
     jnp = pytest.importorskip("jax").numpy
+    from spased.models.parameter_layout import ParameterLayout
 
     class CentralMassPrior(priors.SpatialPrior):
         """Toy: the central pixel of logmass pulled towards 10."""
 
-        def log_prior(self, theta, theta_index, spatial_param_names,
-                      spatial_n_per_pixel, n_y, n_x, config_dict=None):
-            m = self.field(theta, theta_index, "logmass", 1, n_y, n_x)
-            return -0.5 * (m[n_y // 2, n_x // 2, 0] - 10.0)**2
+        def log_prior(self, params, layout):
+            n_y, n_x = layout.grid_shape
+            return -0.5 * (params["logmass"][n_y // 2, n_x // 2] - 10.0)**2
 
+    layout = ParameterLayout({}, {"logmass": {"N": 1, "isfree": True, "init": 10.0,
+                                              "prior": priors.TopHat(mini=6.0, maxi=16.0)}},
+                             (3, 3))
     theta = jnp.arange(9.0) + 6.0            # 3x3 logmass map, centre = 10
-    index = {"logmass": slice(0, 9)}
     s = priors.SpatialPriorSet([CentralMassPrior()])
-    assert float(s.log_prior(theta, index, ["logmass"], {"logmass": 1}, 3, 3)) == 0.0
-    assert float(s.log_prior(theta + 1, index, ["logmass"], {"logmass": 1}, 3, 3)) == -0.5
+    assert float(s.log_prior(layout.unpack(theta), layout)) == 0.0
+    assert float(s.log_prior(layout.unpack(theta + 1), layout)) == -0.5
+
+    class OldStyle(priors.SpatialPrior):
+        def log_prior(self, theta, theta_index, spatial_param_names,
+                      spatial_n_per_pixel, n_y, n_x):
+            return 0.0
+
+    with pytest.raises(TypeError, match="old flat interface"):
+        priors.SpatialPriorSet([OldStyle()])
