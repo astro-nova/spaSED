@@ -1454,8 +1454,16 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             if lvl >= 1:
                 try:
                     from tqdm.auto import tqdm
-                    rbar = tqdm(total=n_sw, initial=s_start,
-                                desc=(f"PT round {r} ({N} replicas)" if respace
+                    # the bar ends where this call will stop (stop_after_sweeps),
+                    # not at the nominal round length
+                    end = n_sw
+                    if stop_after_sweeps is not None:
+                        end = min(n_sw, s_start + max(int(stop_after_sweeps)
+                                                      - cnt["sweeps"], 0))
+                    rbar = tqdm(total=end, initial=s_start,
+                                desc=(f"PT round {r} ({N} replicas"
+                                      + (f", stops at sweep {end} of {n_sw}" if end < n_sw
+                                         else "") + ")" if respace
                                       else f"PT step sizes ({N} replicas)"))
                 except ImportError:
                     pass
@@ -1704,7 +1712,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     if lvl >= 1:
         try:
             from tqdm.auto import tqdm
-            bar = tqdm(total=int(num_sweeps), desc=f"replica exchange ({len(betas)} replicas)")
+            n_bar = int(num_sweeps)
+            if stop_after_sweeps is not None:
+                n_bar = min(n_bar, max(int(stop_after_sweeps) - cnt["sweeps"], 0))
+            bar = tqdm(total=n_bar, desc=f"replica exchange ({len(betas)} replicas)")
         except ImportError:
             pass
     if use_hmc and int(num_sweeps) > 0 and T_hmc is None:
