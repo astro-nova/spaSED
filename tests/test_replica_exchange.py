@@ -86,6 +86,66 @@ def test_unequal_bimodal_weights_across_preconditioners():
     assert not res["exploration_unresolved"]
 
 
+def _parametric(band, shift, scale, log_q, V):
+    """Attach the parametric form of a diagonal linear band (its arrays as an
+    argument), as scene targets provide it."""
+    P = {"shift": jnp.asarray(shift, jnp.float32), "scale": jnp.asarray(scale, jnp.float32)}
+    th = lambda u, P: P["shift"] + P["scale"] * u
+    band["parametric"] = {"P": P, "signature": ("diag-linear", len(shift)),
+                          "to_theta": th, "to_u": lambda x, P: (x - P["shift"]) / P["scale"],
+                          "log_ref": lambda u, P: log_q(th(u, P)),
+                          "V": lambda u, P: V(th(u, P)),
+                          "tempered": lambda u, b, P: log_q(th(u, P)) + b * V(th(u, P))}
+    return band
+
+
+def _bimodal_parametric_target():
+    d, tau, sig = 3, 2.0, 0.25
+    mu = np.array([[1.5, 1.5, 1.5], [-1.2, -1.2, -1.2]])
+    w = np.array([0.4, 0.6])
+    log_q, sample = _gaussian_reference(tau, d)
+    mu_j = jnp.asarray(mu, dtype=jnp.float32)
+    lw_j = jnp.asarray(np.log(w), dtype=jnp.float32)
+    V = lambda th: logsumexp(lw_j - 0.5 * jnp.sum((th - mu_j)**2, axis=1) / sig**2)
+    z = np.zeros(d)
+    bands = [_parametric(_linear_band(1.0, z, np.full(d, sig), log_q, V), z,
+                         np.full(d, sig), log_q, V),
+             _parametric(_linear_band(0.01, z, np.full(d, tau), log_q, V), z,
+                         np.full(d, tau), log_q, V)]
+    target = {"ndim": d, "V_theta": V, "sample_reference": sample, "bands": bands}
+    mass = w * np.prod(norm.pdf(mu, scale=np.sqrt(tau**2 + sig**2)), axis=1)
+    return target, mass[0] / mass.sum()
+
+
+def _all_groups(res):
+    return ([g for rd in res["rounds"] for sw in rd["trace"]["groups"] for g in sw]
+            + [g for sw in res["groups"] for g in sw])
+
+
+@pytest.mark.parametrize("kernel", ["nuts", "hmc"])
+def test_one_compiled_kernel_for_all_bands(kernel):
+    """Bands that differ only in their arrays run one compiled kernel per
+    kernel kind and batch size (each batch passes its band's arrays); the
+    unequal region weights are still recovered. Without sharing, every band
+    compiles its own."""
+    target, p1 = _bimodal_parametric_target()
+    res = replica_exchange(target, num_sweeps=3000, rng_seed=1, local_kernel=kernel, **SMALL)
+    assert res["settings"]["shared_kernel"]
+    x = res["samples"]
+    assert res["round_trips"] >= 30, res["round_trips"]
+    assert abs((x.mean(axis=1) > 0).mean() - p1) < 0.07
+    g = _all_groups(res)
+    kinds = 1 if kernel == "nuts" else 2
+    assert sum(t[5] for t in g) <= kinds * len({t[1] for t in g})
+    assert len({t[0] for t in g}) == 2                      # both bands ran
+    target2, _ = _bimodal_parametric_target()               # fresh compile cache
+    res2 = replica_exchange(target2, num_sweeps=20, rng_seed=1, local_kernel=kernel,
+                            shared_kernel=False, **SMALL)
+    assert not res2["settings"]["shared_kernel"]
+    g2 = _all_groups(res2)
+    assert sum(t[5] for t in g2) >= len({(t[0], t[1]) for t in g2})
+
+
 @pytest.mark.parametrize("kernel,metric", [("nuts", "fixed"), ("hmc", "fixed"),
                                            ("mams", "fixed"), ("nuts", "lowrank"),
                                            ("hmc", "lowrank"), ("mams", "diag")])
@@ -499,6 +559,7 @@ def test_scene_replica_exchange_with_tempered_preconditioners(scene):
     lo, hi = model.layout.bounds()
     N = res["n_replicas"]
     assert N == 5 and res["betas"][0] == 0 and res["betas"][-1] == 1
+    assert res["settings"]["shared_kernel"]          # one kernel for both bands
     assert res["reference"].startswith("exact joint prior")
     assert res["samples"].shape == (3, model.ndim)
     assert res["ladder_samples"].shape == (2, N, model.ndim)
@@ -512,6 +573,40 @@ def test_scene_replica_exchange_with_tempered_preconditioners(scene):
                                 continue_from=res, num_sweeps=2, verbose=0, **SCENE)
     assert more["V"].shape == (8, N)
     np.testing.assert_array_equal(more["V"][:6], res["V"])
+
+
+def test_scene_shared_kernel_reproduces_each_band(scene):
+    """With band k's arrays, the parametric form (built with band 0's static
+    parts) gives band k's own transforms, gradient and density up to a
+    constant (the delta-chi2 reference point)."""
+    from spased.fitting import build_tempered_preconditioners
+    from spased.fitting.jax_pt import _scene_target
+    from spased.fitting.jax_smc import _as_prior_set
+    from spased.priors import GMRFPrior
+    model, obs, sm = scene
+    priors = _as_prior_set(GMRFPrior({"tage": 10.0, "dust2": 10.0}))
+    pcs = build_tempered_preconditioners(obs, model, sm, spatial_priors=priors,
+                                         betas=(1.0, 0.01), patch=2, verbose=0)
+    target, _ = _scene_target(obs, model, sm, priors, pcs, slice_moves=None, verbose=0)
+    bands = target["bands"]
+    par0 = bands[0]["parametric"]
+    assert all(b["parametric"]["signature"] == par0["signature"] for b in bands)
+    assert "ln_beta" in par0["P"] and "mass_chol" in par0["P"]
+    rng = np.random.default_rng(0)
+    u0 = jnp.zeros(model.ndim, jnp.float32)
+    u1 = jnp.asarray(0.05 * rng.normal(size=model.ndim), jnp.float32)
+    for band in bands:
+        P, beta = band["parametric"]["P"], band["beta"]
+        own = lambda u: band["tempered"](u, beta)
+        shared = lambda u: par0["tempered"](u, beta, P)
+        d_own, d_sh = float(own(u1) - own(u0)), float(shared(u1) - shared(u0))
+        assert abs(d_sh - d_own) <= 1e-3 * max(1.0, abs(d_own)), (d_sh, d_own)
+        g_own, g_sh = np.asarray(jax.grad(own)(u1)), np.asarray(jax.grad(shared)(u1))
+        np.testing.assert_allclose(g_sh, g_own, rtol=1e-3, atol=1e-3 * np.abs(g_own).max())
+        np.testing.assert_allclose(par0["to_theta"](u1, P), band["to_theta"](u1),
+                                   rtol=1e-5, atol=1e-6)
+        th = band["to_theta"](u1)
+        np.testing.assert_allclose(par0["to_u"](th, P), band["to_u"](th), rtol=1e-4, atol=1e-4)
 
 
 def test_scene_reference_without_unsampleable_prior(scene):

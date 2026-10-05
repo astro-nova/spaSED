@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-05c"
+DRIVER_REVISION = "2026-10-05d"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -204,6 +204,16 @@ def _make_observer(target, batch_size):
     return observe_all, list(names)
 
 
+def _bind_band(band, P):
+    """The band's functions with its arrays ``P`` bound (shared kernels: the
+    functions come from one band, ``P`` from the band a batch belongs to)."""
+    if P is None:
+        return band
+    pb = band["parametric"]
+    return {"to_u": lambda th: pb["to_u"](th, P), "to_theta": lambda u: pb["to_theta"](u, P),
+            "tempered": lambda u, b: pb["tempered"](u, b, P)}
+
+
 def _band_logdens(band, b):
     """Tempered log density ``log_ref(u) + b V(u)`` of one band's coordinates."""
     tempered = band.get("tempered")       # one transform evaluation for both parts
@@ -247,17 +257,20 @@ def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect):
 
 
 def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, dtype,
-                       collect=False):
+                       collect=False, parametric=False):
     """Vmapped local move for one preconditioner band: ``n_local`` NUTS
     transitions on ``log_ref(u) + beta V(u)`` from the physical state (in the
     replica's adapted metric, :func:`_metric_maps`), then optional collective
-    slice moves in physical coordinates."""
-    to_u, to_theta = band["to_u"], band["to_theta"]
+    slice moves in physical coordinates. ``parametric``: one kernel for every
+    band with the same structure, the band's arrays ``P`` a last argument
+    (shared by the batch)."""
     imm = jnp.ones(ndim, dtype=dtype)
 
-    def one(key, theta, eps, b, sig, U, s):
+    def one(key, theta, eps, b, sig, U, s, P=None):
+        bd = _bind_band(band, P)
+        to_u, to_theta = bd["to_u"], bd["to_theta"]
         fwd, inv = _metric_maps(sig, U, s)
-        logdens = _band_logdens(band, b)
+        logdens = _band_logdens(bd, b)
         lz = lambda z: logdens(fwd(z))
         kernel = blackjax.nuts(lz, eps, imm, max_num_doublings=int(max_tree_depth))
         state = blackjax.mcmc.nuts.init(inv(to_u(theta)), lz)
@@ -275,23 +288,25 @@ def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, 
         (state, acc, nl, dv), _ = jax.lax.scan(
             body, init, jax.random.split(k_nuts, int(n_local)))
         theta, extra = _finish_local(k_slice, to_theta(fwd(state.position)), b, slice_cfg,
-                                     V_theta, band, collect)
+                                     V_theta, bd, collect)
         return (theta, acc / n_local, nl, dv) + extra
 
-    return jax.jit(jax.vmap(one))
+    return jax.jit(jax.vmap(one, in_axes=(0,) * 7 + ((None,) if parametric else ())))
 
 
-def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False):
+def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
+                     parametric=False):
     """Like :func:`_make_local_kernel`, with ``n_local`` fixed-length HMC
     transitions: fresh momentum, ``L`` leapfrog steps (one ``L`` for the
     whole batch, so no replica waits for another), Metropolis correction on
     the Hamiltonian. ``L`` is an argument (no recompilation when it
     changes); exact for any ``L`` chosen independently of the state."""
-    to_u, to_theta = band["to_u"], band["to_theta"]
 
-    def one(key, theta, eps, b, L, sig, U, s):
+    def one(key, theta, eps, b, L, sig, U, s, P=None):
+        bd = _bind_band(band, P)
+        to_u, to_theta = bd["to_u"], bd["to_theta"]
         fwd, inv = _metric_maps(sig, U, s)
-        logdens = _band_logdens(band, b)
+        logdens = _band_logdens(bd, b)
         vg = jax.value_and_grad(lambda z: logdens(fwd(z)))
         z = inv(to_u(theta))
         lp, g = vg(z)
@@ -330,13 +345,15 @@ def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False):
         (z, lp, g, acc, nl, dv), _ = jax.lax.scan(
             body, init, jax.random.split(k_hmc, int(n_local)))
         theta, extra = _finish_local(k_slice, to_theta(fwd(z)), b, slice_cfg, V_theta,
-                                     band, collect)
+                                     bd, collect)
         return (theta, acc / n_local, nl, dv) + extra
 
-    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, 0, 0, 0)))
+    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, 0, 0, 0)
+                            + ((None,) if parametric else ())))
 
 
-def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False):
+def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
+                      parametric=False):
     """Like :func:`_make_hmc_kernel`, with Metropolis-adjusted microcanonical
     (isokinetic) dynamics (MAMS; Robnik, Cohn-Gordon & Seljak 2025): the
     velocity has unit norm, a full refresh per trajectory, leapfrog
@@ -346,11 +363,12 @@ def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False):
     ``eps`` is in HMC-equivalent units (distance per step ``eps sqrt(d)``),
     so step sizes, integration times and leapfrog counts are comparable with
     HMC; ``L`` steps for the whole batch."""
-    to_u, to_theta = band["to_u"], band["to_theta"]
 
-    def one(key, theta, eps, b, L, sig, U, s):
+    def one(key, theta, eps, b, L, sig, U, s, P=None):
+        bd = _bind_band(band, P)
+        to_u, to_theta = bd["to_u"], bd["to_theta"]
         fwd, inv = _metric_maps(sig, U, s)
-        logdens = _band_logdens(band, b)
+        logdens = _band_logdens(bd, b)
         vg = jax.value_and_grad(lambda z: logdens(fwd(z)))
         z = inv(to_u(theta))
         lp, g = vg(z)
@@ -407,10 +425,11 @@ def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False):
         (z, lp, g, acc, nl, dv), _ = jax.lax.scan(
             body, init, jax.random.split(k_mams, int(n_local)))
         theta, extra = _finish_local(k_slice, to_theta(fwd(z)), b, slice_cfg, V_theta,
-                                     band, collect)
+                                     bd, collect)
         return (theta, acc / n_local, nl, dv) + extra
 
-    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, 0, 0, 0)))
+    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, 0, 0, 0)
+                            + ((None,) if parametric else ())))
 
 
 def _fit_metric(X, G, rank, cutoff=2.0, max_stretch=30.0, shrinkage=5.0):
@@ -607,6 +626,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                      hmc_jitter=0.5, hmc_calibration_fraction=0.25, hmc_calibration_min=4,
                      metric="fixed", metric_rank=16, metric_window=32, metric_cutoff=2.0,
                      metric_max_stretch=30.0, metric_shrinkage=5.0, keep_warmup_states=0,
+                     shared_kernel=True,
                      stop_after_sweeps=None, call_start=None, compilation_cache=True,
                      rng_seed=0, verbose=1):
     """Adaptive non-reversible replica exchange on a generic target.
@@ -741,6 +761,13 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         All modes run the same compiled kernels (rank-``metric_rank`` metric
         arrays, zero columns when unused), so switching modes between calls
         does not recompile; changing ``metric_rank`` does.
+    shared_kernel : bool
+        Compile one kernel per kernel kind (and batch size) for all
+        preconditioner bands when every band carries a ``parametric`` form
+        (``{"P", "signature", "to_u", "to_theta", "tempered", ...}``, the
+        functions taking the band's arrays ``P`` as an argument; scene targets
+        provide it) and the signatures and array shapes agree; each batch
+        passes its band's ``P``. Otherwise (or False) one kernel per band.
     keep_warmup_states : int
         If > 0, every ``keep_warmup_states``-th sweep of each ladder round's
         second half keeps every slot's physical state after the local moves
@@ -839,7 +866,30 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         _note(f"[replica exchange] driver revision {DRIVER_REVISION}, local kernel "
               f"{local_kernel}, metric {metric}")
 
+    def band_sharing():
+        """One kernel for every band (each batch passes its band's arrays) when
+        all bands carry a parametric form with one structure; else None."""
+        if not shared_kernel or len(bands) < 2:
+            return None
+        par = [b.get("parametric") for b in bands]
+        if any(p is None for p in par) or any(p["signature"] != par[0]["signature"]
+                                              for p in par):
+            return None
+        shapes = [jax.tree.map(lambda a: (np.shape(a), str(jnp.asarray(a).dtype)), p["P"])
+                  for p in par]
+        if any(sh != shapes[0] for sh in shapes):
+            return None
+        return [jax.tree.map(lambda a: jnp.asarray(a), p["P"]) for p in par]
+
+    band_P = band_sharing()
+
     def kernels():
+        if band_P is not None:
+            k = cached(("nuts", "shared", int(n_local), int(max_tree_depth), k_rank, collect),
+                       lambda: _make_local_kernel(bands[0], target.get("slice"), V_theta,
+                                                  int(n_local), max_tree_depth, ndim, dtype,
+                                                  collect, parametric=True))
+            return [k] * len(bands)
         return [cached(("nuts", i, int(n_local), int(max_tree_depth), k_rank, collect),
                        lambda b=b: _make_local_kernel(b, target.get("slice"), V_theta,
                                                       int(n_local), max_tree_depth, ndim,
@@ -847,12 +897,25 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 for i, b in enumerate(bands)]
 
     def hmc_kernels():
+        if not use_hmc:
+            return None
         make = _make_mams_kernel if local_kernel == "mams" else _make_hmc_kernel
-        return ([cached((local_kernel, i, int(n_local), k_rank, collect),
-                        lambda b=b: make(b, target.get("slice"), V_theta, int(n_local),
-                                         dtype, collect))
-                 for i, b in enumerate(bands)] if use_hmc else None)
+        if band_P is not None:
+            k = cached((local_kernel, "shared", int(n_local), k_rank, collect),
+                       lambda: make(bands[0], target.get("slice"), V_theta, int(n_local),
+                                    dtype, collect, parametric=True))
+            return [k] * len(bands)
+        return [cached((local_kernel, i, int(n_local), k_rank, collect),
+                       lambda b=b: make(b, target.get("slice"), V_theta, int(n_local),
+                                        dtype, collect))
+                for i, b in enumerate(bands)]
 
+    if lvl >= 1 and len(bands) > 1:
+        _note("[replica exchange] " + ("one compiled kernel per kernel kind for all "
+                                       f"{len(bands)} preconditioner bands" if band_P is not None
+                                       else "one compiled kernel per preconditioner band"
+                                       + (" (bands differ in structure)" if shared_kernel
+                                          else "")))
     local_fns = kernels()
     hmc_fns = hmc_kernels()
     seen_shapes = cache.setdefault("shapes", set())    # (kind, band, batch) already run
@@ -1103,20 +1166,23 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             k_loc, kg = jax.random.split(k_loc)
             L = hmc_length(idx) if (hmc_now and T_hmc is not None) else None
             kind = local_kernel if L is not None else "nuts"
-            shape = (kind, int(band), int(P), k_rank, collect)
+            shape = (kind, "shared" if band_P is not None else int(band), int(P), k_rank,
+                     collect)
             if lvl >= 1 and shape not in seen_shapes:
-                _note(f"[replica exchange] compiling the local move ({kind}) for band "
-                      f"beta = {band_betas[band]:g}, batch {P} (once per shape and band; "
-                      f"can take a few minutes)")
+                _note(f"[replica exchange] compiling the local move ({kind}) for "
+                      + ("all bands" if band_P is not None
+                         else f"band beta = {band_betas[band]:g}")
+                      + f", batch {P} (once per shape; can take a few minutes)")
             tg = time.time()
             jp = jnp.asarray(pidx)
             mets = tuple(m[jp] for m in met_dev[0])
             args = (jax.random.split(kg, P), TH[pidx],
                     jnp.asarray(eps[pidx], dtype=dtype), jnp.asarray(betas[pidx], dtype=dtype))
+            extra_P = (band_P[band],) if band_P is not None else ()
             if L is None:
-                res = local_fns[band](*args, *mets)
+                res = local_fns[band](*args, *mets, *extra_P)
             else:
-                res = hmc_fns[band](*args, jnp.asarray(L, dtype=jnp.int32), *mets)
+                res = hmc_fns[band](*args, jnp.asarray(L, dtype=jnp.int32), *mets, *extra_P)
                 hsteps[idx] = L
             th_new, a, n, d = res[:4]
             a, n, d = np.asarray(a, float), np.asarray(n), np.asarray(d)
@@ -1217,6 +1283,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                             "metric_max_stretch": float(metric_max_stretch),
                             "metric_shrinkage": float(metric_shrinkage),
                             "keep_warmup_states": int(keep_warmup_states),
+                            "shared_kernel": band_P is not None,
                             "driver_revision": DRIVER_REVISION},
                "ladder_capped": any(r.get("capped", False) for r in rounds)}
         if rec is not None:
@@ -1473,6 +1540,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 extras.update(ext or {})
                 # the target's cached kernels belong to its original bands
                 cache = {("observer", batch_size): (observe_all, names)}
+                band_P = band_sharing()
                 local_fns = kernels()
                 hmc_fns = hmc_kernels()
                 seen_shapes = cache.setdefault("shapes", set())
@@ -1958,8 +2026,32 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
                     a, v = lp.log_prior_and_likelihood(u)
                     r = R(con(u))
                     return a + r + b * (v - r)
-            out.append({"beta": float(pc["beta"]), "to_u": uncon, "to_theta": con,
-                        "log_ref": log_ref, "V": V, "tempered": tempered})
+            band = {"beta": float(pc["beta"]), "to_u": uncon, "to_theta": con,
+                    "log_ref": log_ref, "V": V, "tempered": tempered}
+            par = getattr(lp, "parametric", None)
+            if par is not None:
+                # the same density with the band's arrays as an argument: one
+                # compiled kernel serves every band with the same structure
+                f_pl, f_con = par["log_prior_and_likelihood"], par["to_theta"]
+                if R is None:
+                    def tempered_p(u, b, P, f=f_pl):
+                        a, v = f(u, P)
+                        return a + b * v
+                    log_ref_p, V_p = par["log_prior"], par["log_likelihood"]
+                else:
+                    def tempered_p(u, b, P, f=f_pl, con=f_con):
+                        a, v = f(u, P)
+                        r = R(con(u, P))
+                        return a + r + b * (v - r)
+                    log_ref_p = (lambda u, P, f=par["log_prior"], con=f_con:
+                                 f(u, P) + R(con(u, P)))
+                    V_p = (lambda u, P, f=par["log_likelihood"], con=f_con:
+                           f(u, P) - R(con(u, P)))
+                band["parametric"] = {"P": par["params"],
+                                      "signature": (par["signature"], R is None),
+                                      "to_u": par["to_u"], "to_theta": f_con,
+                                      "log_ref": log_ref_p, "V": V_p, "tempered": tempered_p}
+            out.append(band)
         return out
 
     bands = make_bands(preconditioners)

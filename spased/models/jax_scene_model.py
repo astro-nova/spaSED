@@ -1365,6 +1365,21 @@ class JaxSceneModel:
         def spatial_log_prior(theta):
             return spatial_priors.log_prior(layout.unpack(theta), layout)
 
+        # ---- Band parameters ----
+        # The arrays that distinguish one preconditioner from another (the
+        # amplitude map's temperature, mass_chol, shared coupling, coarse
+        # correction, reference point and the log-Jacobian there) live in one
+        # pytree ``P_self``. The sampling functions take it as an argument
+        # (``*_p(..., P)``) and the usual closures bind this build's own, so
+        # builds that differ only in these arrays (replica-exchange bands)
+        # can run one function, compiled once, with each build's arrays as
+        # data (``log_posterior.parametric``).
+        P_self = {}
+        sig_parts = {"grid": tuple(int(g) for g in layout.grid_shape), "ndim": int(layout.ndim),
+                     "jacobian": bool(include_transform_jacobian)}
+        base_constrain, base_unconstrain = constrain, unconstrain
+        base_log_det_jacobian = log_det_jacobian
+
         # ---- Flux-level coordinate for amplitude parameters ----
         # Replaces the bare coordinate of each mapped entry (triangular in the
         # pixel's other parameters; see models/amplitude_map.py). Everything
@@ -1374,29 +1389,51 @@ class JaxSceneModel:
                 raise NotImplementedError(
                     "amplitude_map needs a SpectralModel (not a legacy basis)")
             from .amplitude_map import make_amplitude_transform
-            base_constrain, base_unconstrain = constrain, unconstrain
             amp_constrain_ldj, amp_unconstrain, _ = make_amplitude_transform(
                 amplitude_map, layout, ttype, safe_lo, safe_hi, widths,
                 lambda th: _unpack_scene_params(th, layout)[0],
                 lambda p, proj: _spectral_model_fluxes(p, sps, proj, n_pix),
                 combined_filter_matrix, sps, len(observations))
+            P_self["ln_beta"] = jnp.asarray(np.log(float(amplitude_map["beta"])),
+                                            dtype=_float_dtype())
+            sig_parts["amplitude_map"] = (
+                tuple(amplitude_map["names"]), amplitude_map.get("shared", "reference"),
+                tuple(sorted((k, float(v)) for k, v in amplitude_map["x_d"].items())),
+                array_fingerprint(amplitude_map["sqrt_w"]),
+                tuple(sorted((k, array_fingerprint(v))
+                             for k, v in amplitude_map.get("shared_values", {}).items())))
 
-            def constrain_ldj(u):
+            def constrain_ldj_p(u, P):
                 # (theta, ldj, projection or None): a projection whose emulator
                 # tables the map already evaluated, for the likelihood to reuse
-                return amp_constrain_ldj(u, base_constrain, ldj_terms)
+                return amp_constrain_ldj(u, base_constrain, ldj_terms, ln_beta=P["ln_beta"])
 
-            def constrain(u):
-                return constrain_ldj(u)[0]
+            def constrain_p(u, P):
+                return constrain_ldj_p(u, P)[0]
 
-            def unconstrain(theta):
-                return amp_unconstrain(theta, base_unconstrain)
-
-            def log_det_jacobian(u):
-                return constrain_ldj(u)[1]
+            def unconstrain_p(theta, P):
+                return amp_unconstrain(theta, base_unconstrain, ln_beta=P["ln_beta"])
         else:
-            def constrain_ldj(u):
-                return constrain(u), log_det_jacobian(u), None
+            def constrain_ldj_p(u, P):
+                return base_constrain(u), base_log_det_jacobian(u), None
+
+            def constrain_p(u, P):
+                return base_constrain(u)
+
+            def unconstrain_p(theta, P):
+                return base_unconstrain(theta)
+
+        def constrain_ldj(u):
+            return constrain_ldj_p(u, P_self)
+
+        def constrain(u):
+            return constrain_p(u, P_self)
+
+        def unconstrain(theta):
+            return unconstrain_p(theta, P_self)
+
+        def log_det_jacobian(u):
+            return constrain_ldj(u)[1]
 
         # ---- Whitening reparameterization for GMRF-coupled spatial params ----
         whiten_gmrf = whiten_gmrf or {}
@@ -1429,6 +1466,8 @@ class JaxSceneModel:
                         for name, lam in whiten_gmrf.items()]
         mu_dct = gmrf_dct_eigenvalues(n_y, n_x) if whiten_items else None
         whiten_slices = {name: theta_index[name] for name, _, _ in whiten_items}
+        sig_parts["whiten"] = tuple((name, array_fingerprint(np.asarray(lam)), npp)
+                                    for name, lam, npp in whiten_items)
 
         # ---- Block-diagonal mass-matrix transform (per-pixel) ----
         # Two layouts supported, auto-detected from mass_chol.shape[1]:
@@ -1469,6 +1508,8 @@ class JaxSceneModel:
                     f"mass_chol shape {tuple(mass_chol.shape)} does not match "
                     f"expected ({n_pix}, {n_block}, {n_block}).")
             pixel_block_indices_j = jnp.asarray(pixel_block_indices)
+            P_self["mass_chol"] = mass_chol
+            sig_parts["mass_chol"] = (int(n_block), tuple(tuple(x) for x in block_layout))
         else:
             pixel_block_indices_j = None
             n_block = 0
@@ -1513,8 +1554,9 @@ class JaxSceneModel:
                     "shared_coupling: L_S must be a finite lower-triangular "
                     f"({n_shared}, {n_shared}) matrix with positive diagonal")
             sc_indices_j = jnp.asarray(sc_indices)
-            sc_K_j = jnp.asarray(sc_K, dtype=_float_dtype())
-            sc_L_j = jnp.asarray(sc_L, dtype=_float_dtype())
+            P_self["sc_K"] = jnp.asarray(sc_K, dtype=_float_dtype())
+            P_self["sc_L"] = jnp.asarray(sc_L, dtype=_float_dtype())
+            sig_parts["shared_coupling"] = tuple(int(i) for i in sc_indices)
 
         # ---- Coarse-grid correction (sampling space, before mass_chol) ----
         # Its basis spans the same per-pixel block entries mass_chol acts on
@@ -1558,10 +1600,12 @@ class JaxSceneModel:
             ev_c, U_c = np.linalg.eigh(0.5 * (S_c + S_c.T))
             ev_c = np.maximum(ev_c, float(cc.get("eig_floor", 1e-6)))
             eye_c = np.eye(n_coarse)
-            cc_C_j = jnp.asarray((U_c * ev_c ** -0.5) @ U_c.T - eye_c,
-                                 dtype=_float_dtype())
-            cc_Ci_j = jnp.asarray((U_c * ev_c ** 0.5) @ U_c.T - eye_c,
-                                  dtype=_float_dtype())
+            P_self["cc_C"] = jnp.asarray((U_c * ev_c ** -0.5) @ U_c.T - eye_c,
+                                         dtype=_float_dtype())
+            P_self["cc_Ci"] = jnp.asarray((U_c * ev_c ** 0.5) @ U_c.T - eye_c,
+                                          dtype=_float_dtype())
+            sig_parts["coarse"] = (cc_patch, int(n_coarse),
+                                   tuple(tuple(x) for x in coarse_blocks[1]))
             cc_rows_j = jnp.asarray(cc_rows)
             cc_dof_j = jnp.asarray(cc_dof)
             cc_scale_j = jnp.asarray(cc_scale, dtype=_float_dtype())
@@ -1573,13 +1617,13 @@ class JaxSceneModel:
             c = jnp.matmul(M, vt_y, precision=jax.lax.Precision.HIGHEST)
             return y.at[cc_rows_j].add(c[cc_dof_j] * cc_scale_j)
 
-        def apply_coarse(y):
+        def apply_coarse(y, P):
             """Sampling y -> z = T y (identity without a coarse correction)."""
-            return _coarse_apply(y, cc_C_j) if coarse else y
+            return _coarse_apply(y, P["cc_C"]) if coarse else y
 
-        def apply_inverse_coarse(z):
+        def apply_inverse_coarse(z, P):
             """z -> y = T^{-1} z; exact since V^T V = I."""
-            return _coarse_apply(z, cc_Ci_j) if coarse else z
+            return _coarse_apply(z, P["cc_Ci"]) if coarse else z
 
         def apply_whitening(u):
             """Replace whitened-z slices in u with their inverse-whitened values."""
@@ -1591,7 +1635,7 @@ class JaxSceneModel:
                 u = u.at[idx].set(x)
             return u
 
-        def apply_mass_transform(u):
+        def apply_mass_transform(u, P):
             """Apply per-pixel u_spatial = L^{-T} w_spatial (sampling -> existing u)."""
             if mass_chol is None:
                 return u
@@ -1600,19 +1644,19 @@ class JaxSceneModel:
             # u_pix = L^{-T} w_pix  per pixel; vmap over pixels.
             u_pix = jax.vmap(
                 lambda L, w: jax.scipy.linalg.solve_triangular(
-                    L, w, lower=True, trans="T"))(mass_chol, w_pix)
+                    L, w, lower=True, trans="T"))(P["mass_chol"], w_pix)
             if coupled:
                 # u_s = L_S^{-T} w_s; each pixel then moves by -K_i u_s so a
                 # shared step follows the compensating per-pixel change.
                 u_s = jax.scipy.linalg.solve_triangular(
-                    sc_L_j, u[sc_indices_j], lower=True, trans="T")
+                    P["sc_L"], u[sc_indices_j], lower=True, trans="T")
                 u_pix = u_pix - jnp.einsum(
-                    "pbs,s->pb", sc_K_j, u_s,
+                    "pbs,s->pb", P["sc_K"], u_s,
                     precision=jax.lax.Precision.HIGHEST)
                 u = u.at[sc_indices_j].set(u_s)
             return u.at[pixel_block_indices_j].set(u_pix)
 
-        def apply_inverse_mass_transform(u):
+        def apply_inverse_mass_transform(u, P):
             """Apply per-pixel w_spatial = L^T u_spatial (existing u -> sampling)."""
             if mass_chol is None:
                 return u
@@ -1620,10 +1664,10 @@ class JaxSceneModel:
             if coupled:
                 u_s = u[sc_indices_j]
                 u_pix = u_pix + jnp.einsum(
-                    "pbs,s->pb", sc_K_j, u_s,
+                    "pbs,s->pb", P["sc_K"], u_s,
                     precision=jax.lax.Precision.HIGHEST)
-                u = u.at[sc_indices_j].set(sc_L_j.T @ u_s)
-            w_pix = jax.vmap(lambda L, x: L.T @ x)(mass_chol, u_pix)
+                u = u.at[sc_indices_j].set(P["sc_L"].T @ u_s)
+            w_pix = jax.vmap(lambda L, x: L.T @ x)(P["mass_chol"], u_pix)
             return u.at[pixel_block_indices_j].set(w_pix)
 
         def apply_inverse_whitening(u):
@@ -1659,6 +1703,7 @@ class JaxSceneModel:
             preds_ref = jax_predict(theta_ref, sps, obs_data_list, layout,
                                     combined_filter_matrix)
             ldj_ref = float(log_det_jacobian(u_ref_j))
+            P_self["u_ref"] = u_ref_j
             lnp_parameter_ref = float(parameter_log_prior(theta_ref))
             if spatial_priors is not None:
                 lnp_spatial_ref = float(spatial_log_prior(theta_ref))
@@ -1669,6 +1714,8 @@ class JaxSceneModel:
                 r = pred_r - flux
                 a_ref_list.append(w * r)
                 chi2_ref += float(jnp.sum(w * r * r))
+        P_self["ldj_ref"] = jnp.asarray(ldj_ref, dtype=_float_dtype())
+        sig_parts["centered"] = bool(centered)
 
         def physical_log_likelihood(theta, projection=None):
             # --- Forward model (operates on physical theta) ---
@@ -1719,39 +1766,54 @@ class JaxSceneModel:
             # MAP optimization, including at an exact physical boundary.
             return physical_log_prior(theta) + physical_log_likelihood(theta, projection)
 
-        def _sampler_point(u):
+        def _sampler_point_p(u, P):
             # Coarse correction, mass transform, whitening, reference shift.
-            u_eff = apply_whitening(apply_mass_transform(apply_coarse(u)))
+            u_eff = apply_whitening(apply_mass_transform(apply_coarse(u, P), P))
             if centered:
-                u_eff = u_ref_j + u_eff
+                u_eff = P["u_ref"] + u_eff
             if not include_transform_jacobian:
-                return constrain(u_eff), 0.0, None
-            theta, ldj, projection = constrain_ldj(u_eff)
-            return theta, ldj - ldj_ref, projection
+                return constrain_p(u_eff, P), 0.0, None
+            theta, ldj, projection = constrain_ldj_p(u_eff, P)
+            return theta, ldj - P["ldj_ref"], projection
+
+        def _sampler_point(u):
+            return _sampler_point_p(u, P_self)
+
+        def log_posterior_p(u, P):
+            theta, lnp_jacobian, projection = _sampler_point_p(u, P)
+            return physical_log_posterior(theta, projection) + lnp_jacobian
+
+        def sampler_log_prior_p(u, P):
+            theta, lnp_jacobian, _ = _sampler_point_p(u, P)
+            return physical_log_prior(theta) + lnp_jacobian
+
+        def sampler_log_likelihood_p(u, P):
+            theta, _, projection = _sampler_point_p(u, P)
+            return physical_log_likelihood(theta, projection)
+
+        def sampler_log_prior_and_likelihood_p(u, P):
+            theta, lnp_jacobian, projection = _sampler_point_p(u, P)
+            return (physical_log_prior(theta) + lnp_jacobian,
+                    physical_log_likelihood(theta, projection))
 
         def log_posterior(u):
-            theta, lnp_jacobian, projection = _sampler_point(u)
-            return physical_log_posterior(theta, projection) + lnp_jacobian
+            return log_posterior_p(u, P_self)
 
         def sampler_log_prior(u):
             """Prior part of ``log_posterior(u)``: parameter + spatial
             priors + bijection log-Jacobian, relative to the reference."""
-            theta, lnp_jacobian, _ = _sampler_point(u)
-            return physical_log_prior(theta) + lnp_jacobian
+            return sampler_log_prior_p(u, P_self)
 
         def sampler_log_likelihood(u):
             """Data part of ``log_posterior(u)`` (-0.5 chi2, in delta-chi2
             form when centered). ``log_prior(u) + log_likelihood(u)`` equals
             ``log_posterior(u)``; tempered samplers use the split."""
-            theta, _, projection = _sampler_point(u)
-            return physical_log_likelihood(theta, projection)
+            return sampler_log_likelihood_p(u, P_self)
 
         def sampler_log_prior_and_likelihood(u):
             """``(log_prior(u), log_likelihood(u))`` from one evaluation of the
             sampling transform (tempered targets ``a + beta * b``)."""
-            theta, lnp_jacobian, projection = _sampler_point(u)
-            return (physical_log_prior(theta) + lnp_jacobian,
-                    physical_log_likelihood(theta, projection))
+            return sampler_log_prior_and_likelihood_p(u, P_self)
 
         obs_sqrt_w = [jnp.sqrt(jnp.asarray(w, dtype=_float_dtype())) for w in obs_w_list]
 
@@ -1814,21 +1876,37 @@ class JaxSceneModel:
         has_reparam = (bool(whiten_items) or (mass_chol is not None) or centered
                        or coarse)
 
+        def constrain_with_reparam_p(u, P):
+            u_eff = apply_mass_transform(apply_coarse(u, P), P)
+            u_eff = apply_whitening(u_eff)
+            if centered:
+                u_eff = P["u_ref"] + u_eff
+            return constrain_p(u_eff, P)
+
+        def unconstrain_with_reparam_p(theta, P):
+            u_eff = unconstrain_p(theta, P)
+            if centered:
+                u_eff = u_eff - P["u_ref"]
+            u_eff = apply_inverse_whitening(u_eff)
+            u_eff = apply_inverse_mass_transform(u_eff, P)
+            return apply_inverse_coarse(u_eff, P)
+
+        log_posterior.parametric = {
+            "params": dict(P_self),
+            "signature": tuple(sorted(sig_parts.items())),
+            "log_posterior": log_posterior_p,
+            "log_prior": sampler_log_prior_p,
+            "log_likelihood": sampler_log_likelihood_p,
+            "log_prior_and_likelihood": sampler_log_prior_and_likelihood_p,
+            "to_theta": constrain_with_reparam_p if has_reparam else constrain_p,
+            "to_u": unconstrain_with_reparam_p if has_reparam else unconstrain_p}
+
         if has_reparam:
             def constrain_with_reparam(u):
-                u_eff = apply_mass_transform(apply_coarse(u))
-                u_eff = apply_whitening(u_eff)
-                if centered:
-                    u_eff = u_ref_j + u_eff
-                return constrain(u_eff)
+                return constrain_with_reparam_p(u, P_self)
 
             def unconstrain_with_reparam(theta):
-                u_eff = unconstrain(theta)
-                if centered:
-                    u_eff = u_eff - u_ref_j
-                u_eff = apply_inverse_whitening(u_eff)
-                u_eff = apply_inverse_mass_transform(u_eff)
-                return apply_inverse_coarse(u_eff)
+                return unconstrain_with_reparam_p(theta, P_self)
 
             def u_to_z(u):
                 """Map bare-bijection u-space to sampler-space z (forward reparam).
@@ -1840,12 +1918,12 @@ class JaxSceneModel:
                 if centered:
                     u = u - u_ref_j
                 z = apply_inverse_whitening(u)
-                z = apply_inverse_mass_transform(z)
-                return apply_inverse_coarse(z)
+                z = apply_inverse_mass_transform(z, P_self)
+                return apply_inverse_coarse(z, P_self)
 
             def z_to_u(z):
                 """Map sampler-space z to bare-bijection u-space (inverse reparam)."""
-                u = apply_mass_transform(apply_coarse(z))
+                u = apply_mass_transform(apply_coarse(z, P_self), P_self)
                 u = apply_whitening(u)
                 if centered:
                     u = u_ref_j + u

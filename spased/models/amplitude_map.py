@@ -239,8 +239,11 @@ def make_amplitude_transform(amap, layout, ttype, lo, hi, width, unpack, photome
     ``build_log_posterior_fn``); ``unpack(theta) -> params`` and
     ``photometry(params, projection) -> (n_pix, n_filters)`` the scene's own.
 
-    Returns ``constrain_ldj(u, base_constrain, base_ldj_terms) -> (theta,
-    ldj, projection)`` and ``unconstrain(theta, base_unconstrain) -> u``.
+    Returns ``constrain_ldj(u, base_constrain, base_ldj_terms, ln_beta=None)
+    -> (theta, ldj, projection)`` and ``unconstrain(theta, base_unconstrain,
+    ln_beta=None) -> u``. ``ln_beta`` overrides the map's temperature (a
+    traced value: maps that differ only in ``beta`` share one function, e.g.
+    one compiled kernel for several preconditioner bands).
     ``projection`` is not None with ``shared="current"`` and an emulator with
     conditional terms: the projection whose tables the scale already
     evaluated at ``theta``'s galaxy-wide values, for the likelihood to reuse.
@@ -259,7 +262,7 @@ def make_amplitude_transform(amap, layout, ttype, lo, hi, width, unpack, photome
     xd_fields = {n: jnp.full((n_pix,), amap["x_d"][n], dtype=dtype) for n in names}
     xd_a = jnp.concatenate([xd_fields[n] for n in names])
     sqrt_w = jnp.asarray(amap["sqrt_w"], dtype=dtype)
-    ln_beta = float(np.log(amap["beta"]))
+    ln_beta_default = float(np.log(amap["beta"]))
 
     current = amap.get("shared", "reference") == "current"
     emu = getattr(projection, "emulator", None)
@@ -284,7 +287,7 @@ def make_amplitude_transform(amap, layout, ttype, lo, hi, width, unpack, photome
         tables = emu.conditional_tables(dict(unpack(theta)), sps, projection)
         return dataclasses.replace(projection, emulator=_EmulatorWithTables(emu, tables))
 
-    def ln_scale(theta, proj_c):
+    def ln_scale(theta, proj_c, ln_b):
         """``C`` per amplitude entry: ``ln a = ln10 (x - x_d) + C``."""
         params = dict(unpack(theta))
         params.update(shared)
@@ -298,7 +301,7 @@ def make_amplitude_transform(amap, layout, ttype, lo, hi, width, unpack, photome
         S = jnp.concatenate(S)
         ok = S > _S_FLOOR
         ln_S = jnp.where(ok, jnp.log(jnp.where(ok, S, _S_FLOOR)), float(np.log(_S_FLOOR)))
-        return 0.5 * (ln_beta + ln_S) - _LN_LN10
+        return 0.5 * (ln_b + ln_S) - _LN_LN10
 
     # --- the bare bijection on the amplitude entries (as build_log_posterior_fn) ---
     def b(v):
@@ -366,11 +369,11 @@ def make_amplitude_transform(amap, layout, ttype, lo, hi, width, unpack, photome
         dadC = jnp.where(raw < _ELL_MAX, jnp.exp(jnp.minimum(raw, _ELL_MAX)), 0.0)
         return v, (dy - dadC * dC) / jnp.exp(log_gprime(v, C))
 
-    def constrain_ldj(u, base_constrain, base_ldj_terms):
+    def constrain_ldj(u, base_constrain, base_ldj_terms, ln_beta=None):
         theta0 = base_constrain(u)
         # galaxy-wide values of theta0 are final (only amplitude entries change)
         proj = projection_at(theta0)
-        C = ln_scale(theta0, proj)
+        C = ln_scale(theta0, proj, ln_beta_default if ln_beta is None else ln_beta)
         v = solve_v(u[idx_j], C)
         theta = theta0.at[idx_j].set(b(v))
         # dx/dy = b'(v) / g'(v); base_ldj_terms gives ln b'(v) at the entries
@@ -378,9 +381,10 @@ def make_amplitude_transform(amap, layout, ttype, lo, hi, width, unpack, photome
         return (theta, jnp.sum(terms) - jnp.sum(log_gprime(v, C)),
                 proj if share_tables else None)
 
-    def unconstrain(theta, base_unconstrain):
+    def unconstrain(theta, base_unconstrain, ln_beta=None):
         u0 = base_unconstrain(theta)
-        C = ln_scale(theta, projection_at(theta))
+        C = ln_scale(theta, projection_at(theta),
+                     ln_beta_default if ln_beta is None else ln_beta)
         x = theta[idx_j]
         a = jnp.exp(jnp.minimum(LN10 * (x - xd_a) + C, _ELL_MAX))
         return u0.at[idx_j].add(a)
