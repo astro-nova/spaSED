@@ -148,7 +148,8 @@ spased/
                             # reweighted reference draws, whole-call time budget, exact stop/resume in
                             # warmup and production, per-sweep records incl. local vs swap movement,
                             # independence proposals, timing split; local_kernel "nuts", "hmc" or
-                            # "mams" (fixed length from settled NUTS sweeps); metric="diag"|
+                            # "mams" (length from settled NUTS sweeps, or hmc_length="adapt":
+                            # from the length jitter, no NUTS); metric="diag"|
                             # "lowrank": per-slot draw+gradient metric adaptation (_fit_metric)
                             # as a linear map outside the kernels; keep_warmup_states;
                             # shared_kernel: one compiled kernel per kind for all bands, equal

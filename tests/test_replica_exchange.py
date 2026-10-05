@@ -173,6 +173,36 @@ def test_correlated_gaussian_moments(kernel, metric):
     np.testing.assert_allclose(np.cov(x.T), cov, atol=0.15 * sd.max()**2)
 
 
+def test_correlated_gaussian_moments_adaptive_length():
+    """hmc_length="adapt": no NUTS sweep anywhere (lengths start at pi/2 and
+    adapt from the jittered HMC sweeps in warmup, frozen for production);
+    the beta = 1 moments are still correct."""
+    d, tau = 4, 3.0
+    rng = np.random.default_rng(0)
+    C = 0.09 * (0.1 * np.eye(d) + 0.9 * np.ones((d, d)))
+    m = rng.normal(size=d)
+    P_like = np.linalg.inv(C)
+    cov = np.linalg.inv(P_like + np.eye(d) / tau**2)
+    mean = cov @ P_like @ m
+    log_q, sample = _gaussian_reference(tau, d)
+    P_j, m_j = jnp.asarray(P_like, jnp.float32), jnp.asarray(m, jnp.float32)
+    V = lambda th: -0.5 * (th - m_j) @ P_j @ (th - m_j)
+    target = {"ndim": d, "V_theta": V, "sample_reference": sample,
+              "bands": [_linear_band(1.0, mean, np.linalg.cholesky(cov), log_q, V),
+                        _linear_band(0.01, np.zeros(d), np.full(d, tau), log_q, V)]}
+    res = replica_exchange(target, num_sweeps=2000, rng_seed=2, local_kernel="hmc",
+                           hmc_length="adapt", **SMALL)
+    for rd in res["rounds"]:
+        assert np.all(rd["trace"]["hmc_steps"][:, 1:] > 0)        # no NUTS sweeps
+    assert np.all(res["hmc_steps"][:, 1:] > 0)
+    T_end = np.asarray(res["rounds"][-1]["trace"]["hmc_T"][-1])[1:]
+    assert np.all(np.isfinite(T_end)) and not np.allclose(T_end, np.pi / 2)
+    x = res["samples"]
+    sd = np.sqrt(np.diag(cov))
+    assert np.all(np.abs(x.mean(axis=0) - mean) < 0.15 * sd)
+    np.testing.assert_allclose(np.cov(x.T), cov, atol=0.15 * sd.max()**2)
+
+
 def _field_target(n=4, lam=4.0, kappa=0.5, a=(0.6, -0.4), s=0.05):
     """n x n field with a proper GMRF prior; bimodal likelihood on its mean."""
     m = n * n
@@ -230,9 +260,10 @@ def test_checkpoint_continuation_is_exact(tmp_path):
     assert rest["tours"] == full["tours"]
 
 
-@pytest.mark.parametrize("kernel,metric", [("nuts", "fixed"), ("hmc", "lowrank"),
-                                           ("mams", "lowrank")])
-def test_warmup_stop_and_resume_is_exact(kernel, metric):
+@pytest.mark.parametrize("kernel,metric,length", [("nuts", "fixed", "nuts"),
+                                                  ("hmc", "lowrank", "nuts"),
+                                                  ("mams", "lowrank", "adapt")])
+def test_warmup_stop_and_resume_is_exact(kernel, metric, length):
     """Stopping anywhere (inside warmup rounds, at round ends) and continuing
     from the result reproduces the uninterrupted run bit for bit (metric
     statistics and kept warmup states included)."""
@@ -240,7 +271,8 @@ def test_warmup_stop_and_resume_is_exact(kernel, metric):
     target = {"ndim": m, "V_theta": V, "sample_reference": sample,
               "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)]}
     kw = dict(SMALL, warmup_rounds=(8, 8), step_adapt_sweeps=8, n_reference_draws=256,
-              local_kernel=kernel, metric=metric, keep_warmup_states=2)
+              local_kernel=kernel, metric=metric, keep_warmup_states=2,
+              hmc_length=length)
     full = replica_exchange(target, num_sweeps=10, rng_seed=5, **kw)
     part = replica_exchange(target, num_sweeps=10, rng_seed=5, stop_after_sweeps=5, **kw)
     assert part["stopped_early"] and part["state"]["phase"] == "warmup"
@@ -401,6 +433,24 @@ def test_continuing_twice_from_one_result_is_identical():
     b = replica_exchange(target, num_sweeps=4, continue_from=part, **kw)
     np.testing.assert_array_equal(a["V"], b["V"])
     np.testing.assert_array_equal(a["step_size"], b["step_size"])
+
+
+def test_lowrank_to_diag_keeps_the_fitted_diagonal():
+    """Continuing a low-rank checkpoint with metric="diag" is the diagonal-only
+    counterpart: same diagonal, no low-rank directions (not the band
+    coordinates)."""
+    log_q, V, sample, m, _ = _field_target(n=3)
+    target = {"ndim": m, "V_theta": V, "sample_reference": sample,
+              "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)]}
+    kw = dict(SMALL, warmup_rounds=(8, 8), step_adapt_sweeps=8, n_reference_draws=256)
+    part = replica_exchange(target, num_sweeps=4, rng_seed=9, stop_after_sweeps=8,
+                            metric="lowrank", **kw)          # stops after round 0's fit
+    sig0 = part["state"]["metric"]["sig"]
+    assert not np.allclose(sig0[1:], 1.0)
+    res = replica_exchange(target, num_sweeps=4, continue_from=part, stop_after_sweeps=1,
+                           metric="diag", **kw)
+    np.testing.assert_array_equal(res["state"]["metric"]["sig"], sig0)
+    assert np.all(res["state"]["metric"]["U"] == 0) and np.all(res["state"]["metric"]["s"] == 0)
 
 
 def test_projection_uses_recent_sweeps_of_the_run_kernel():

@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-05e"
+DRIVER_REVISION = "2026-10-05f"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -637,7 +637,7 @@ def _first_ladder(Vr, n_total, target_rejection, min_ess):
 
 _TRACE_KEYS = ("V", "swap_prob", "acceptance", "n_leapfrog", "divergent", "seconds",
                "top_summaries", "move_local", "move_swap", "independence_p", "groups",
-               "step_size", "hmc_steps", "local_change", "kernel_change")
+               "step_size", "hmc_steps", "local_change", "kernel_change", "hmc_T")
 
 
 def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replicas=16,
@@ -653,6 +653,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                      reestimate_after=(), n_reestimate_states=3,
                      local_kernel="nuts", hmc_length_scale=1.0, hmc_length_quantile=0.75,
                      hmc_jitter=0.5, hmc_calibration_fraction=0.25, hmc_calibration_min=4,
+                     hmc_length="nuts", hmc_length_init=float(np.pi / 2),
+                     hmc_length_window=10, hmc_length_rate=0.3,
                      metric="fixed", metric_rank=16, metric_window=32, metric_cutoff=2.0,
                      metric_max_stretch=30.0, metric_shrinkage=5.0, keep_warmup_states=0,
                      shared_kernel=True,
@@ -773,6 +775,19 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         kernel keeps the adaptation state. Dual averaging starts at ``mu =
         ln(10 eps)`` only in round 0 (from ``initial_step_size``); every
         later phase re-adapts around its inherited steps (``mu = ln eps``).
+    hmc_length : {"nuts", "adapt"}
+        Integration times of the fixed-length kernels. ``"nuts"``: calibrated
+        from NUTS sweeps (above), times ``hmc_length_scale``. ``"adapt"``: no
+        NUTS at all; every slot starts at ``hmc_length_init`` (pi/2, the half
+        period of a unit Gaussian in well-whitened coordinates) and after
+        every warmup sweep each batch's time moves by
+        ``exp(hmc_length_rate * clip(a - 1, -1, 1))``, ``a`` the growth
+        exponent of the slower half of the summaries' squared kernel
+        displacement with the jittered leapfrog count over the last
+        ``hmc_length_window`` sweeps (:func:`adapt_T` in the driver):
+        longer while the slow directions still move ballistically, shorter
+        once they saturate. Warmup only (frozen for production); a metric
+        change keeps the adapted times. ``hmc_length_scale`` is ignored.
     metric : {"fixed", "diag", "lowrank"}
         Mass-matrix adaptation on top of the bands' preconditioners.
         ``"fixed"``: the band coordinates as they are. ``"diag"`` /
@@ -887,6 +902,9 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     use_hmc = local_kernel != "nuts"          # a fixed-length kernel (hmc or mams)
     if target_acceptance is None:
         target_acceptance = 0.9 if local_kernel == "mams" else 0.8
+    if hmc_length not in ("nuts", "adapt"):
+        raise ValueError("hmc_length must be 'nuts' or 'adapt'")
+    adapt_len = use_hmc and hmc_length == "adapt"
     if metric not in ("fixed", "diag", "lowrank"):
         raise ValueError("metric must be 'fixed', 'diag' or 'lowrank'")
     # every metric mode runs the same compiled kernels (rank-k metric arrays,
@@ -1078,8 +1096,21 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         stored = continue_from["state"].get("metric") or {}
         met_version = int(stored.get("version", 0))
         if stored.get("sig") is not None:
-            if prev_metric == metric and np.shape(stored["U"])[-1] == k_rank:
+            same_rank = np.shape(stored["U"])[-1] == k_rank
+            if prev_metric == metric and same_rank:
                 met = {k: np.array(stored[k], np.float32) for k in ("sig", "U", "s")}
+            elif {prev_metric, metric} == {"diag", "lowrank"} and same_rank:
+                # the diagonal of a low-rank fit is the diagonal-only fit
+                # (same estimator): keep it, drop the low-rank directions
+                met = {"sig": np.array(stored["sig"], np.float32),
+                       "U": np.zeros_like(np.asarray(stored["U"], np.float32)),
+                       "s": np.zeros_like(np.asarray(stored["s"], np.float32))}
+                if metric == "diag" and np.any(np.asarray(stored["s"]) != 0):
+                    met_reset, met_version = True, met_version + 1
+                if lvl >= 1:
+                    _note(f"[replica exchange] metric {prev_metric} -> {metric}: keeping the "
+                          "fitted diagonal" + (", dropping the low-rank directions"
+                                               if metric == "diag" else ""))
             else:                             # an adapted metric is dropped
                 met_reset, met_version = True, met_version + 1
                 if lvl >= 1:
@@ -1121,13 +1152,55 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
 
     def hmc_length(idx):
         """Leapfrog count of one batch: quantile of T_k / eps_k, jittered."""
-        Lk = float(hmc_length_scale) * T_hmc[idx] / eps[idx]
+        Lk = (1.0 if adapt_len else float(hmc_length_scale)) * T_hmc[idx] / eps[idx]
         Lk = Lk[np.isfinite(Lk) & (Lk > 0)]
         if Lk.size == 0:
             return None
         L = np.ceil(np.quantile(Lk, float(hmc_length_quantile)))
         L = L * (1.0 + float(hmc_jitter) * (2.0 * rng.uniform() - 1.0))
         return int(np.clip(np.round(L), 1, max_L))
+
+    def adapt_T(trace, T):
+        """``hmc_length="adapt"``: one multiplicative step of each batch's
+        integration time from this phase's recent fixed-length sweeps. The
+        per-sweep length jitter is the experiment: per summary, the slope
+        ``a`` of log(mean squared kernel displacement over the batch's
+        replicas) on log(leapfrog count) over the last ``hmc_length_window``
+        sweeps (displacement^2 ~ L^a, movement per gradient ~ L^(a-1));
+        ``a`` averaged over the slower half of the summaries (fast
+        directions saturate first and would favour short trajectories);
+        ``T *= exp(hmc_length_rate * clip(a - 1, -1, 1))``."""
+        hs, kc, ss = trace["hmc_steps"], trace["kernel_change"], trace["step_size"]
+        n = min(len(hs), len(kc), len(ss))
+        if n < 4:
+            return T
+        w = min(n, int(hmc_length_window))
+        H = np.asarray(hs[len(hs) - w:], dtype=float)
+        KC = np.asarray(kc[len(kc) - w:], dtype=float)
+        EP = np.asarray(ss[len(ss) - w:], dtype=float)
+        T = np.array(T, dtype=float)
+        for band, idx, P in groups:
+            rows = np.flatnonzero(H[:, idx[0]] > 0)
+            if rows.size < 4:
+                continue
+            # integration time of the batch per sweep (step sizes still adapt)
+            x = np.log(H[rows, idx[0]] * np.median(EP[np.ix_(rows, idx)], axis=1))
+            if np.ptp(x) < 0.05:
+                continue
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                msd = np.nanmean(KC[np.ix_(rows, idx)] ** 2, axis=1)   # (rows, n_summ)
+            ok = np.all(np.isfinite(msd) & (msd > 0), axis=0)
+            if not ok.any():
+                continue
+            y = np.log(msd[:, ok])
+            xc = x - x.mean()
+            a = (xc @ (y - y.mean(axis=0))) / (xc @ xc)
+            rate = (y - x[:, None]).mean(axis=0)
+            slow = rate <= np.median(rate)
+            g = float(np.clip(np.mean(a[slow]) - 1.0, -1.0, 1.0))
+            T[idx] = T[idx] * np.exp(float(hmc_length_rate) * g)
+        return T
 
     def calibrate(trace, min_sweeps=1):
         """Integration times per slot from this phase's settled NUTS sweeps."""
@@ -1290,6 +1363,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 "step_size": eps_used, "hmc_steps": hsteps,
                 "local_change": local_change.astype(np.float32),
                 "kernel_change": kernel_change.astype(np.float32), "TH_local": TH_local,
+                "hmc_T": (np.full(N, np.nan) if T_hmc is None
+                          else np.asarray(T_hmc, dtype=float).copy()),
                 "compile_seconds": sum(g[4] for g in grp if g[5])}
 
     def make_result(phase, warm=None):
@@ -1313,6 +1388,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                             "hmc_jitter": float(hmc_jitter),
                             "hmc_calibration_fraction": float(hmc_calibration_fraction),
                             "hmc_calibration_min": int(hmc_calibration_min),
+                            "hmc_length": hmc_length,
+                            "hmc_length_init": float(hmc_length_init),
+                            "hmc_length_window": int(hmc_length_window),
+                            "hmc_length_rate": float(hmc_length_rate),
                             "metric": metric, "metric_rank": k_rank,
                             "metric_window": int(metric_window),
                             "metric_cutoff": float(metric_cutoff),
@@ -1433,6 +1512,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                              or (met_reset and r == r0))
             if not use_hmc:
                 n_cal = n_sw
+            elif adapt_len:
+                n_cal = 0             # lengths adapt from the HMC sweeps themselves
             elif float(hmc_calibration_fraction) <= 0 and not force_cal:
                 n_cal = 0             # integration times from earlier NUTS rounds
             else:                     # >= 4 (calibration uses the second half),
@@ -1477,15 +1558,21 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                     return make_result("warmup", warm(s))
                 hmc_now = use_hmc and s >= n_cal
                 if hmc_now and not calibrated:
-                    # this phase's settled NUTS sweeps if there are enough,
-                    # else the previous round's, else whatever this phase has
-                    T_new = calibrate(trace, min_sweeps=max(int(hmc_calibration_min), 1))
-                    if T_new is None and T_hmc is None:
-                        T_new = calibrate_previous()
-                    if T_new is None and T_hmc is None:
-                        T_new = calibrate(trace, min_sweeps=1)
-                    if T_new is not None:
-                        T_hmc = T_new
+                    if adapt_len:
+                        # no NUTS: start at T0 (or keep the adapted times)
+                        if T_hmc is None or len(T_hmc) != N:
+                            T_hmc = np.full(N, float(hmc_length_init))
+                            T_hmc[0] = np.nan
+                    else:
+                        # this phase's settled NUTS sweeps if there are enough,
+                        # else the previous round's, else whatever this phase has
+                        T_new = calibrate(trace, min_sweeps=max(int(hmc_calibration_min), 1))
+                        if T_new is None and T_hmc is None:
+                            T_new = calibrate_previous()
+                        if T_new is None and T_hmc is None:
+                            T_new = calibrate(trace, min_sweeps=1)
+                        if T_new is not None:
+                            T_hmc = T_new
                     if T_hmc is None:
                         hmc_now = False
                     else:
@@ -1504,6 +1591,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                     else:
                         trace[k].append(out[k])
                 trips += out["trip"]
+                if adapt_len and hmc_now:
+                    T_hmc = adapt_T(trace, T_hmc)
                 ks = int(keep_warmup_states)
                 if ks > 0 and respace and s >= n_sw // 2 and (s - n_sw // 2) % ks == 0:
                     kept.append(np.asarray(out["TH_local"], dtype=np.float32))
@@ -1625,7 +1714,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                                     if lam.size else "") if metric == "lowrank" else ""))
             if info["metric_updated"]:
                 met_version += 1
-                T_hmc = None              # integration times belong to the old metric
+                if not adapt_len:
+                    T_hmc = None          # integration times belong to the old metric
             if independence and indep_mask.any():
                 k = 1
                 while k < N and indep_mask[k] and np.isfinite(ind[k]) \
