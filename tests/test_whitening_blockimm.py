@@ -23,28 +23,31 @@ def test_gmrf_whitening_roundtrip():
 
 
 def test_gmrf_whitening_makes_prior_isotropic():
-    """The GMRF log-prior on x = inverse_whiten(z) should equal -0.5 ||z||^2 + const."""
-    from spased.models.spatial_priors import (
-      gmrf_whiten_inverse, GMRFPrior)
+    """The GMRF log-prior on x = inverse_whiten(z) should equal -0.5 ||z||^2 + const.
+
+    The GMRF ``lambda`` is dimensionless (in units of the prior scale); the
+    whitening takes the physical precision ``GMRFPrior.precision``, which for
+    a unit Normal prior (scale 1) equals ``lambda``."""
+    from spased.models.parameter_layout import ParameterLayout
+    from spased.priors.distributions import Normal
+    from spased.priors.gmrf_prior import GMRFPrior, gmrf_whiten_inverse
 
     n_y, n_x = 6, 5
     n_pix = n_y * n_x
     lam = 1.7
 
-    # Synthetic context: a single spatial param "f" with index slice [0, n_pix)
-    theta_index = {"f": slice(0, n_pix)}
-    spatial_npp = {"f": 1}
-    spatial_names = ["f"]
+    layout = ParameterLayout({}, {"f": {"N": 1, "isfree": True, "init": 0.0,
+                                        "prior": Normal(mean=0.0, sigma=1.0)}},
+                             (n_y, n_x))
     gmrf = GMRFPrior(smoothing={"f": lam})
+    q = float(np.ravel(gmrf.precision("f", layout))[0])
+    assert q == pytest.approx(lam, rel=1e-6)
 
     rng = np.random.default_rng(42)
     z = jnp.asarray(rng.standard_normal(n_pix), dtype=jnp.float32)
 
-    x = gmrf_whiten_inverse(z, lam, n_y, n_x)
-    theta = jnp.zeros(n_pix).at[:].set(x)
-
-    lnp_gmrf_x = float(gmrf.log_prior(theta, theta_index, spatial_names,
-                                       spatial_npp, n_y, n_x))
+    x = gmrf_whiten_inverse(z, q, n_y, n_x)
+    lnp_gmrf_x = float(gmrf.log_prior(layout.unpack(x), layout))
     # Expected: -0.5 * sum(z^2) for non-zero modes; the (0,0) mode contributes
     # 0 to the GMRF prior (constant offset has no penalty).
     # In whitened coords, the constant mode is simply scaled by sqrt(zero_mode_var)=1,
