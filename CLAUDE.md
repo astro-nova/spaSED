@@ -155,6 +155,8 @@ spased/
                             # shared_kernel: one compiled kernel per kind for all bands, equal
                             # batches of consecutive temperatures across bands, each replica
                             # selecting its band's arrays (log_posterior.parametric);
+                            # transport=family: transport-assisted swaps mixed with plain
+                            # ones (exact; recorded per pair);
                             # DRIVER_REVISION in result settings), run_replica_exchange
                             # (scene: reference q = exact prior or prior minus unsampleable spatial
                             # priors; reestimate= experimental per-band preconditioner re-estimation;
@@ -163,6 +165,12 @@ spased/
                             # build_tempered_preconditioners (Gauss-Newton curvature, amplitude map),
                             # reestimate_preconditioners, pt_report, project_pt_cost, compare_pt_runs,
                             # pt_emulator_check
+    jax_pt_transport.py     # transport swaps for replica exchange (experimental, stage 1 affine):
+                            # temperature-indexed affine family in one band's coordinates
+                            # (identity = plain swap), fitted from kept warmup states (fit /
+                            # select / test time blocks; gradient control-variate means, shared
+                            # low-rank basis, smoothed over slots, shrunk toward the identity):
+                            # fit_pt_transport, fit_scene_pt_transport, evaluate_pt_transport
 ```
 
 ### Parameter System

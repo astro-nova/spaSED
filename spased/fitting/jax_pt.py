@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-05g"
+DRIVER_REVISION = "2026-10-05i"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -249,6 +249,55 @@ def _band_logdens(band, b):
         return lambda u: tempered(u, b)
     log_ref, V = band["log_ref"], band["V"]
     return lambda u: log_ref(u) + b * V(u)
+
+
+def _band_parts(band):
+    """``u -> (log_ref(u), V(u))`` of one band (one transform evaluation when
+    the band provides ``parts``)."""
+    parts = band.get("parts")
+    if parts is not None:
+        return parts
+    log_ref, V = band["log_ref"], band["V"]
+    return lambda u: (log_ref(u), V(u))
+
+
+def _make_transport_pairs(band):
+    """Vmapped transport swap proposal for neighbour pairs, in the common
+    coordinates ``w`` of one band (``jax_pt_transport``). Per pair: physical
+    states ``x`` (slot ``i``) and ``y`` (slot ``j``), each slot's affine map
+    ``A_k(z) = m_k + diag(sig_k) (I + U C_k U^T) z`` (``Ci_k``: the inverse's
+    correction, ``(I + C_k)^-1 - I``) and temperatures. With ``T = A_j A_i^-1``
+    the proposal is ``x' = T^-1 (y)`` at slot ``i`` and ``y' = T(x)`` at slot
+    ``j``; ``ln r = l_i(T^-1 y) + l_j(T x) - l_i(x) - l_j(y)``, ``l_k(w) =
+    log_ref(w) + beta_k V(w)`` the tempered density in ``w`` (band Jacobian
+    included; the affine determinants cancel). The identity (all ``m``
+    equal, ``sig = 1``, ``C = 0``) is the plain swap. Returns ``(ln r,
+    theta for slot i, theta for slot j)``; non-finite ``ln r`` as ``-inf``."""
+    parts = _band_parts(band)
+    to_u, to_theta = band["to_u"], band["to_theta"]
+
+    def apply(sig, C, U, z):
+        return sig * (z + jnp.matmul(U, jnp.matmul(C, jnp.matmul(U.T, z, precision=_HIGHEST),
+                                                   precision=_HIGHEST), precision=_HIGHEST))
+
+    def solve(sig, Ci, U, w):
+        v = w / sig
+        return v + jnp.matmul(U, jnp.matmul(Ci, jnp.matmul(U.T, v, precision=_HIGHEST),
+                                            precision=_HIGHEST), precision=_HIGHEST)
+
+    def one(x, y, mi, si, Ci_, Ii, mj, sj, Cj, Ij, bi, bj, U):
+        wx, wy = to_u(x), to_u(y)
+        wx2 = mj + apply(sj, Cj, U, solve(si, Ii, U, wx - mi))       # T(x) -> slot j
+        wy2 = mi + apply(si, Ci_, U, solve(sj, Ij, U, wy - mj))      # T^-1(y) -> slot i
+        ax, vx = parts(wx)
+        ay, vy = parts(wy)
+        ax2, vx2 = parts(wx2)
+        ay2, vy2 = parts(wy2)
+        logr = (ax2 + bj * vx2) + (ay2 + bi * vy2) - (ax + bi * vx) - (ay + bj * vy)
+        logr = jnp.where(jnp.isfinite(logr), logr, -jnp.inf)
+        return logr, to_theta(wy2), to_theta(wx2)
+
+    return jax.jit(jax.vmap(one, in_axes=(0,) * 12 + (None,)))
 
 
 def _metric_maps(sig, U, s):
@@ -637,7 +686,9 @@ def _first_ladder(Vr, n_total, target_rejection, min_ess):
 
 _TRACE_KEYS = ("V", "swap_prob", "acceptance", "n_leapfrog", "divergent", "seconds",
                "top_summaries", "move_local", "move_swap", "independence_p", "groups",
-               "step_size", "hmc_steps", "local_change", "kernel_change", "hmc_T")
+               "step_size", "hmc_steps", "local_change", "kernel_change", "hmc_T",
+               "swap_prob_plain", "swap_prob_transport", "swap_transport",
+               "transport_seconds")
 
 
 def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replicas=16,
@@ -657,7 +708,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                      hmc_length_window=10, hmc_length_rate=0.3,
                      metric="fixed", metric_rank=16, metric_window=32, metric_cutoff=2.0,
                      metric_max_stretch=30.0, metric_shrinkage=5.0, keep_warmup_states=0,
-                     shared_kernel=True,
+                     shared_kernel=True, transport="inherit", transport_probability=0.5,
                      stop_after_sweeps=None, call_start=None, compilation_cache=True,
                      rng_seed=0, verbose=1):
     """Adaptive non-reversible replica exchange on a generic target.
@@ -817,6 +868,22 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         provide it) and the signatures and array shapes agree: every band's
         ``P`` is stacked and each replica selects its own, so a batch can mix
         bands (see ``batch_size``). Otherwise (or False) one kernel per band.
+    transport : "inherit", dict or None
+        Transport-assisted swaps (experimental): a temperature-indexed affine
+        family from :func:`spased.fitting.jax_pt_transport.fit_pt_transport`,
+        frozen for the call. Every attempted DEO pair then proposes, with
+        probability ``transport_probability`` (fixed, independent of the
+        state), the transport swap ``(x, y) -> (T^-1 y, T x)`` of
+        :func:`_make_transport_pairs` instead of the plain swap; both are
+        exact, so the mixture is. The transported states' ``V`` and summaries
+        are recomputed on acceptance. Both acceptance probabilities are
+        computed for every attempted pair (``swap_prob_plain``,
+        ``swap_prob_transport`` per sweep; ``swap_transport``: which was
+        attempted); ``swap_prob`` (respacing, ``Lambda``) is the mixture's
+        expected acceptance. Costs four evaluations of the band's density
+        (no gradient) per pair, i.e. two per replica, per sweep
+        (``transport_seconds``). ``"inherit"``: the family of
+        ``continue_from`` if it has one, else none; None: plain swaps only.
     keep_warmup_states : int
         If > 0, every ``keep_warmup_states``-th sweep of each ladder round's
         second half keeps every slot's physical state after the local moves
@@ -914,10 +981,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     collect = True
     k_rank = int(metric_rank)
     max_L = 2 ** int(max_tree_depth) - 1
+    slices_on = "on" if target.get("slice") is not None else "off"
     if lvl >= 1:
         _note(f"[replica exchange] driver revision {DRIVER_REVISION}, local kernel "
-              f"{local_kernel}, metric {metric}, slice moves "
-              f"{'on' if target.get('slice') is not None else 'off'}")
+              f"{local_kernel}, metric {metric}, slice moves {slices_on}")
 
     def band_sharing():
         """Every band's arrays stacked on a leading axis when all bands carry
@@ -1126,6 +1193,78 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
 
     push_metric()
 
+    # ---- transport-assisted swaps (one frozen family per call) --------------
+    if isinstance(transport, str):
+        if transport != "inherit":
+            raise ValueError("transport must be 'inherit', a fitted family or None")
+        family = (continue_from or {}).get("transport")
+    else:
+        family = transport
+    tr_fn, c_tr, U_tr = None, None, None
+    tr_chunk = max(1, batch_size // 2)       # four density evaluations per pair
+    if family is not None:
+        c_tr = int(family["band"])
+        if (int(family["ndim"]) != ndim or c_tr >= len(bands)
+                or not np.isclose(float(family["band_beta"]), band_betas[c_tr])):
+            raise ValueError("transport: the family was fitted for other preconditioner "
+                             "bands or another dimension")
+        if not 0.0 < float(transport_probability) <= 1.0:
+            raise ValueError("transport_probability must be in (0, 1]")
+        if reestimate_after:
+            raise ValueError("transport with reestimate_after: re-estimation changes the "
+                             "band coordinates the family was fitted in")
+        tr_fn = cached(("transport", c_tr), lambda: _make_transport_pairs(bands[c_tr]))
+        U_tr = jnp.asarray(family["U"], dtype=dtype)
+        if lvl >= 1:
+            _note(f"[replica exchange] transport swaps with probability "
+                  f"{float(transport_probability):g} per pair (affine, rank "
+                  f"{np.shape(family['U'])[1]}, coordinates of band beta = "
+                  f"{band_betas[c_tr]:g}; strength mean {family['alpha_mean']:g}, "
+                  f"scale {family['alpha_scale']:g})")
+    tr_slots = {"key": None, "arr": None}
+
+    def transport_slots():
+        """The family's per-slot maps on the current ladder (recomputed when
+        the temperatures change)."""
+        k = np.asarray(betas, dtype=float).tobytes()
+        if tr_slots["key"] != k:
+            from .jax_pt_transport import transport_slot_arrays
+            sl = transport_slot_arrays(family, betas)
+            tr_slots["arr"] = {n: jnp.asarray(v, dtype=dtype) for n, v in sl.items()}
+            tr_slots["key"] = k
+        return tr_slots["arr"]
+
+    def transport_pairs(pairs):
+        """Transport proposals for the pairs ``(k, k + 1)``: ``ln r``, the
+        proposed physical states for slots ``k`` and ``k + 1``, and the
+        compilation seconds spent."""
+        sl = transport_slots()
+        n = len(pairs)
+        lr = np.empty(n)
+        th_i, th_j = [], []
+        comp = 0.0
+        for a in range(0, n, tr_chunk):
+            sel = pairs[a:a + tr_chunk]
+            pad = np.concatenate([sel, np.full(tr_chunk - len(sel), sel[-1])])
+            i, j = jnp.asarray(pad), jnp.asarray(pad + 1)
+            shape = ("transport", c_tr, tr_chunk)
+            if lvl >= 1 and shape not in seen_shapes:
+                _note(f"[replica exchange] compiling the transport swap, batch {tr_chunk} "
+                      "pairs (once per shape)")
+            tg = time.time()
+            r_, ti, tj = tr_fn(TH[i], TH[j], sl["m"][i], sl["sig"][i], sl["C"][i], sl["Ci"][i],
+                               sl["m"][j], sl["sig"][j], sl["C"][j], sl["Ci"][j],
+                               jnp.asarray(betas[pad], dtype=dtype),
+                               jnp.asarray(betas[pad + 1], dtype=dtype), U_tr)
+            lr[a:a + len(sel)] = np.asarray(r_, dtype=np.float64)[:len(sel)]
+            th_i.append(ti[:len(sel)])
+            th_j.append(tj[:len(sel)])
+            if shape not in seen_shapes:
+                comp += time.time() - tg
+                timing["compile"] += time.time() - tg
+                seen_shapes.add(shape)
+        return lr, jnp.concatenate(th_i), jnp.concatenate(th_j), comp
+
     def new_buffer(n):
         if not adapt:
             return None
@@ -1324,7 +1463,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             acc[idx], nl[idx], dv[idx] = a[:k], n[:k], d[:k]
             useful += int(n[:k].sum())
             padded += int(P * max(int(n.max()), 1))
-            grp.append((int(band), int(P), int(k), int(n.max()), float(dt), bool(compiled)))
+            grp.append((int(band), int(P), int(k), int(n.max()), float(dt), bool(compiled),
+                        kind, f"{kind}|{metric}|slices {slices_on}"))
         TH_local = TH                                    # after local moves, before swaps
         V, S = observe_all(TH)
         with np.errstate(invalid="ignore"):
@@ -1344,20 +1484,53 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         logr = (betas[pairs + 1] - betas[pairs]) * (V[pairs] - V[pairs + 1])
         logr = np.where(np.isfinite(logr), logr, -np.inf)
         p_acc = np.exp(np.minimum(0.0, logr))
-        accept = rng.uniform(size=len(pairs)) < p_acc
+        swap_prob = np.full(N - 1, np.nan)
+        sp_plain, sp_tr, sw_tr = swap_prob.copy(), swap_prob.copy(), swap_prob.copy()
+        sp_plain[pairs] = p_acc
         S_pre = S
-        if accept.any():
-            perm = np.arange(N)
-            i = pairs[accept]
-            perm[i], perm[i + 1] = i + 1, i
-            TH = TH[jnp.asarray(perm)]
-            V, S, ident = V[perm], S[perm], ident[perm]
+        t_tr = comp_tr = 0.0
+        if family is None:
+            accept = rng.uniform(size=len(pairs)) < p_acc
+            if accept.any():
+                perm = np.arange(N)
+                i = pairs[accept]
+                perm[i], perm[i + 1] = i + 1, i
+                TH = TH[jnp.asarray(perm)]
+                V, S, ident = V[perm], S[perm], ident[perm]
+            swap_prob[pairs] = p_acc
+        else:
+            # mixture per pair: transport with a fixed probability, else plain
+            # (both exact); both acceptance probabilities recorded
+            t_tr = time.time()
+            lr_t, th_i, th_j, comp_tr = transport_pairs(pairs)
+            p_t = np.exp(np.minimum(0.0, lr_t))
+            use_t = rng.uniform(size=len(pairs)) < float(transport_probability)
+            accept = rng.uniform(size=len(pairs)) < np.where(use_t, p_t, p_acc)
+            if accept.any():
+                # states move to the neighbour slot (identities follow them);
+                # transported ones are then replaced by their images
+                perm = np.arange(N)
+                i = pairs[accept]
+                perm[i], perm[i + 1] = i + 1, i
+                TH = TH[jnp.asarray(perm)]
+                V, S, ident = V[perm], S[perm], ident[perm]
+                acc_t = accept & use_t
+                if acc_t.any():
+                    k = np.flatnonzero(acc_t)
+                    slots = np.concatenate([pairs[k], pairs[k] + 1])
+                    th_new = jnp.concatenate([th_i[jnp.asarray(k)], th_j[jnp.asarray(k)]])
+                    TH = TH.at[jnp.asarray(slots)].set(th_new.astype(dtype))
+                    V_new, S_new = observe_all(th_new)
+                    V[slots], S[slots] = V_new, S_new
+            pt_ = float(transport_probability)
+            swap_prob[pairs] = pt_ * p_t + (1.0 - pt_) * p_acc
+            sp_tr[pairs] = p_t
+            sw_tr[pairs] = use_t
+            t_tr = time.time() - t_tr
         with np.errstate(invalid="ignore"):
             move_swap = np.sqrt(np.mean(((S - S_pre) / sd_ref) ** 2, axis=1))
         move_swap[0] = np.nan
         S_cur = S
-        swap_prob = np.full(N - 1, np.nan)
-        swap_prob[pairs] = p_acc
         # temperature paths
         bottom, top = ident[0], ident[-1]
         trip = last_end[bottom] == 1
@@ -1376,7 +1549,9 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 "kernel_change": kernel_change.astype(np.float32), "TH_local": TH_local,
                 "hmc_T": (np.full(N, np.nan) if T_hmc is None
                           else np.asarray(T_hmc, dtype=float).copy()),
-                "compile_seconds": sum(g[4] for g in grp if g[5])}
+                "swap_prob_plain": sp_plain, "swap_prob_transport": sp_tr,
+                "swap_transport": sw_tr, "transport_seconds": float(t_tr),
+                "compile_seconds": sum(g[4] for g in grp if g[5]) + comp_tr}
 
     def make_result(phase, warm=None):
         out = {"betas": betas.copy(), "n_replicas": len(betas),
@@ -1410,7 +1585,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                             "metric_shrinkage": float(metric_shrinkage),
                             "keep_warmup_states": int(keep_warmup_states),
                             "shared_kernel": band_P is not None,
+                            "transport": family is not None,
+                            "transport_probability": float(transport_probability),
                             "driver_revision": DRIVER_REVISION},
+               "transport": family,
                "ladder_capped": any(r.get("capped", False) for r in rounds)}
         if rec is not None:
             for k, v in rec.items():
@@ -1662,6 +1840,16 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                     "hmc_time": None if T_hmc is None else np.asarray(T_hmc).copy(),
                     "metric_version": phase_version, "metric_updated": False,
                     "respaced": respace, "trace": tr}
+            if family is not None and len(tr["swap_prob_transport"]) == len(tr["swap_prob"]):
+                # both moves' second-half rejection per pair (rejection above is
+                # the mixture's, which the respacing uses)
+                with np.errstate(invalid="ignore"), warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    info["rejection_plain"] = 1.0 - np.nanmean(tr["swap_prob_plain"][half],
+                                                               axis=0)
+                    info["rejection_transport"] = 1.0 - np.nanmean(
+                        tr["swap_prob_transport"][half], axis=0)
+                info["transport_seconds"] = float(np.sum(tr["transport_seconds"]))
             if kept:
                 info["slot_states"] = np.stack(kept)
                 info["slot_state_sweeps"] = np.asarray(kept_at)
@@ -1785,6 +1973,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                          if use_hmc and np.any(tr["hmc_steps"][n_cal:] > 0) else "")
                       + (f"; independence accepts in {int(indep_mask.sum())} hottest"
                          if independence else "")
+                      + (f"; Lambda if all swaps were plain {np.nansum(info['rejection_plain']):.2f}"
+                         f" / all transport {np.nansum(info['rejection_transport']):.2f}, "
+                         f"transport {info['transport_seconds'] / max(t_round, 1e-9):.0%} of "
+                         "the time" if "rejection_transport" in info else "")
                       + (f" -> {len(betas)} replicas" if respace else "")
                       + (" (capped)" if info.get("capped") else ""))
             warm_state = None
@@ -1796,7 +1988,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     # ---- production ---------------------------------------------------------
     keys = ("V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob",
             "move_local", "move_swap", "independence_p", "hmc_steps", "local_change",
-            "kernel_change", "groups",
+            "kernel_change", "swap_prob_plain", "swap_prob_transport", "swap_transport",
+            "transport_seconds", "groups",
             "top_summaries", "lockstep_efficiency", "seconds", "summaries",
             "summary_sweeps", "samples", "sample_sweeps", "ladder_samples",
             "ladder_sweeps")
@@ -1836,11 +2029,13 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             tour_sweeps.append(j)
         for k in ("V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob",
                   "move_local", "move_swap", "independence_p", "hmc_steps", "local_change",
-                  "kernel_change"):
+                  "kernel_change", "swap_prob_plain", "swap_prob_transport",
+                  "swap_transport", "transport_seconds"):
             rec[k].append(np.asarray(out[k], dtype=np.float32 if k in
                                      ("V", "acceptance", "swap_prob", "move_local",
                                       "move_swap", "independence_p", "local_change",
-                                      "kernel_change") else None))
+                                      "kernel_change", "swap_prob_plain",
+                                      "swap_prob_transport", "swap_transport") else None))
         rec["groups"].append(out["groups"])
         rec["top_summaries"].append(np.asarray(out["S"][-1], dtype=np.float32))
         rec["lockstep_efficiency"].append(out["lockstep"])
@@ -2163,6 +2358,7 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
                          a(th) - b(th))
             if R is None:
                 log_ref, V = lp.log_prior, lp.log_likelihood
+                parts = lp.log_prior_and_likelihood
 
                 def tempered(u, b, lp=lp):
                     a, v = lp.log_prior_and_likelihood(u)
@@ -2171,12 +2367,17 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
                 log_ref = lambda u, lp=lp, con=con: lp.log_prior(u) + R(con(u))
                 V = lambda u, lp=lp, con=con: lp.log_likelihood(u) - R(con(u))
 
+                def parts(u, lp=lp, con=con):
+                    a, v = lp.log_prior_and_likelihood(u)
+                    r = R(con(u))
+                    return a + r, v - r
+
                 def tempered(u, b, lp=lp, con=con):
                     a, v = lp.log_prior_and_likelihood(u)
                     r = R(con(u))
                     return a + r + b * (v - r)
             band = {"beta": float(pc["beta"]), "to_u": uncon, "to_theta": con,
-                    "log_ref": log_ref, "V": V, "tempered": tempered}
+                    "log_ref": log_ref, "V": V, "tempered": tempered, "parts": parts}
             par = getattr(lp, "parametric", None)
             if par is not None:
                 # the same density with the band's arrays as an argument: one
@@ -2291,6 +2492,52 @@ def _target_key(observations, model, sps, spatial_priors, preconditioners, setti
     return tuple(id(o) for o in objs) + (h.hexdigest(), str(_float_dtype()), settings), objs
 
 
+def _cached_scene_target(observations, model, sps, priors_arg, spatial_priors,
+                         preconditioners, precondition_betas=(1.0, 0.1, 0.01, 0.001),
+                         reference="auto", slice_moves="auto", slice_patterns_per_sweep=5,
+                         slice_width=0.1, slice_max_steps=8, regions=None, reestimate=None,
+                         reuse_kernels=True, lvl=1):
+    """The scene target, reused (with its compiled kernels) from an earlier
+    call in this session when it was built from the same objects and
+    settings; not with re-estimation (it changes the target's bands during
+    the run). ``priors_arg``: the spatial priors as passed (the key compares
+    objects); ``spatial_priors``: as a prior set."""
+    reest = dict(reestimate or {})
+    simple = lambda x: x if x is None or isinstance(x, (str, bool)) else ("id", id(x))
+    settings = (tuple(float(b) for b in precondition_betas), reference, simple(slice_moves),
+                int(slice_patterns_per_sweep), float(slice_width), int(slice_max_steps),
+                simple(regions))
+    reusable = (reuse_kernels and reestimate is None and preconditioners is not None
+                and not isinstance(preconditioners, str))
+    hit = None
+    if reusable:
+        key, _ = _target_key(observations, model, sps, priors_arg, preconditioners, settings)
+        hit = next((e for e in _TARGET_CACHE if e["key"] == key), None)
+    if hit is not None:
+        target, extras = hit["target"], dict(hit["extras"])
+        if lvl >= 1:
+            print(f"[replica exchange] reference: {extras['reference']}")
+            print("[replica exchange] reusing the target and compiled kernels of an earlier "
+                  "call in this session (same model, data, priors and preconditioners; "
+                  "clear_kernel_cache() after editing model code or changing them in place)")
+        return target, extras
+    target, extras = _scene_target(
+        observations, model, sps, spatial_priors, preconditioners,
+        precondition_betas=precondition_betas, reference=reference,
+        slice_moves=slice_moves, slice_patterns_per_sweep=slice_patterns_per_sweep,
+        slice_width=slice_width, slice_max_steps=slice_max_steps, regions=regions,
+        reestimate_max_stretch=float(reest.get("max_stretch", 30.0)), verbose=lvl)
+    if reuse_kernels and reestimate is None:
+        # keyed by the preconditioners actually used (built ones included),
+        # which continue_from passes on to the next call
+        key, objs = _target_key(observations, model, sps, priors_arg,
+                                extras["preconditioners"], settings)
+        _TARGET_CACHE.insert(0, {"key": key, "target": target, "extras": extras,
+                                 "refs": objs + (slice_moves, regions)})
+        del _TARGET_CACHE[_TARGET_CACHE_SIZE:]
+    return target, extras
+
+
 def run_replica_exchange(observations, model, sps, spatial_priors=None,
                          preconditioners=None, precondition_betas=(1.0, 0.1, 0.01, 0.001),
                          reference="auto", slice_moves="auto", slice_patterns_per_sweep=5,
@@ -2376,41 +2623,10 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
         print("[replica exchange] note: no photometry emulator (model.emulator); "
               "every replica runs the exact spectral model")
 
-    # reuse the target (and its compiled kernels) of an earlier call in this
-    # session when it was built from the same objects and settings; not with
-    # re-estimation (it changes the target's bands during the run)
-    simple = lambda x: x if x is None or isinstance(x, (str, bool)) else ("id", id(x))
-    settings = (tuple(float(b) for b in precondition_betas), reference, simple(slice_moves),
-                int(slice_patterns_per_sweep), float(slice_width), int(slice_max_steps),
-                simple(regions))
-    reusable = (reuse_kernels and reestimate is None and preconditioners is not None
-                and not isinstance(preconditioners, str))
-    hit = None
-    if reusable:
-        key, _ = _target_key(observations, model, sps, priors_arg, preconditioners, settings)
-        hit = next((e for e in _TARGET_CACHE if e["key"] == key), None)
-    if hit is not None:
-        target, extras = hit["target"], dict(hit["extras"])
-        if lvl >= 1:
-            print(f"[replica exchange] reference: {extras['reference']}")
-            print("[replica exchange] reusing the target and compiled kernels of an earlier "
-                  "call in this session (same model, data, priors and preconditioners; "
-                  "clear_kernel_cache() after editing model code or changing them in place)")
-    else:
-        target, extras = _scene_target(
-            observations, model, sps, spatial_priors, preconditioners,
-            precondition_betas=precondition_betas, reference=reference,
-            slice_moves=slice_moves, slice_patterns_per_sweep=slice_patterns_per_sweep,
-            slice_width=slice_width, slice_max_steps=slice_max_steps, regions=regions,
-            reestimate_max_stretch=float(reest.get("max_stretch", 30.0)), verbose=lvl)
-        if reuse_kernels and reestimate is None:
-            # keyed by the preconditioners actually used (built ones included),
-            # which continue_from passes on to the next call
-            key, objs = _target_key(observations, model, sps, priors_arg,
-                                    extras["preconditioners"], settings)
-            _TARGET_CACHE.insert(0, {"key": key, "target": target, "extras": extras,
-                                     "refs": objs + (slice_moves, regions)})
-            del _TARGET_CACHE[_TARGET_CACHE_SIZE:]
+    target, extras = _cached_scene_target(
+        observations, model, sps, priors_arg, spatial_priors, preconditioners,
+        precondition_betas, reference, slice_moves, slice_patterns_per_sweep, slice_width,
+        slice_max_steps, regions, reestimate, reuse_kernels, lvl)
     kwargs.setdefault("call_start", call_start)
     return replica_exchange(target, init_theta=theta_ref, continue_from=continue_from,
                             result_extras=extras, verbose=lvl, **kwargs)
@@ -2447,6 +2663,22 @@ def _sweep_records(result):
     return out
 
 
+def _batch_cost_model(L, y):
+    """Fixed and per-step cost ``(c0, c1)`` of a batch call, ``y = c0 + c1 L``
+    (seconds per padded replica against its leapfrog steps), least squares
+    with both non-negative. Without a usable spread in ``L`` all of the time
+    counts as per-step (conservative when trajectories get longer)."""
+    L, y = np.asarray(L, float), np.asarray(y, float)
+    if len(L) < 4 or np.std(np.log(L)) < 0.1:
+        return 0.0, float(np.median(y / L))
+    c0, c1 = np.linalg.lstsq(np.stack([np.ones_like(L), L], axis=1), y, rcond=None)[0]
+    if c1 <= 0:
+        return float(np.mean(y)), 0.0
+    if c0 < 0:
+        return 0.0, float(np.sum(L * y) / np.sum(L * L))
+    return float(c0), float(c1)
+
+
 def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128, 64),
                     round_trips=10, n_recent=32, verbose=True):
     """Projected cost of a full run from the warmup rounds of a short one.
@@ -2462,10 +2694,15 @@ def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128
     ``Lambda`` comes from finished ladder rounds only (partial-round swap
     rates are biased early in a round). Seconds per sweep come from the
     ``n_recent`` latest recorded sweeps (unfinished round and production
-    included) that ran the result's ``local_kernel`` without compiling:
-    the ladder respaced to the projected ``N``, its band assignment and
-    batch groups (padded sizes), the measured seconds per padded replica x
-    leapfrog step of each band, the leapfrog steps per slot of the latest
+    included) without compiling that ran the active configuration: the
+    result's ``local_kernel`` with the metric mode and slice moves of its
+    latest such sweep (records from before revision 2026-10-05h carry the
+    kernel kind only). From them: the ladder respaced to the projected
+    ``N``, its band assignment and batch groups (padded sizes), the seconds
+    per padded replica of each batch call fitted as fixed + per-step cost
+    against its leapfrog steps (:func:`_batch_cost_model`; per band, or
+    pooled with the shared kernel: slice moves and the potential do not
+    scale with the trajectory length), the leapfrog steps per slot of the latest
     of those sweeps interpolated in ``ln beta`` (NUTS: 90th percentile, a
     batch waits for its longest; HMC: mean, a batch runs the
     ``hmc_length_quantile`` of its slots), the per-sweep overhead outside
@@ -2502,18 +2739,36 @@ def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128
         batch = int(settings["batch_size"])
         band_betas = np.asarray(result["band_betas"])
         clean = [s for s in recs if not any(g[5] for g in s["groups"])] or recs
-        sel = [s for s in clean if s["hmc"] == (kernel != "nuts")]
-        kind = kernel
-        if not sel:                   # e.g. switched to HMC, no HMC sweep yet
-            sel, kind = [s for s in clean if not s["hmc"]] or clean, "nuts"
+        shared = bool(settings.get("shared_kernel", False))
+        # the active configuration (kernel, metric mode, slice moves): that of
+        # the latest sweep run with the result's kernel; older records carry
+        # only whether a sweep used the fixed-length kernel
+        conf = lambda s: (s["groups"][0][7] if s["groups"] and len(s["groups"][0]) > 7
+                          else None)
+        latest = [conf(s) for s in clean
+                  if conf(s) is not None and s["groups"][0][6] == kernel]
+        if latest:
+            sel, kind = [s for s in clean if conf(s) == latest[-1]], kernel
+            k_, m_, s_ = latest[-1].split("|")
+            label = f"{k_}, metric {m_}, {s_}"
+        else:
+            sel = [s for s in clean if s["hmc"] == (kernel != "nuts")]
+            kind, label = kernel, f"{kernel} (older records: configuration not recorded)"
+            if not sel:               # e.g. switched to HMC, no HMC sweep yet
+                sel, kind = [s for s in clean if not s["hmc"]] or clean, "nuts"
+                label = f"nuts (no {kernel} sweeps yet)"
         sel = sel[-int(n_recent):]
-        cost_from = (f"{len(sel)} recent {kind} sweeps"
-                     + (f" (no {kernel} sweeps yet)" if kind != kernel else ""))
+        cost_from = f"{len(sel)} recent sweeps of {label}"
         exe = [g for s in sel for g in s["groups"]]
+        # seconds per padded replica = fixed + per_step * leapfrog: slice
+        # moves, the potential and the metric map do not scale with the
+        # trajectory length (fitted over the batches' length spread)
+        key = (lambda g: -1) if shared else (lambda g: int(g[0]))
         cost = {}
-        for b in set(g[0] for g in exe):
-            cost[b] = float(np.median([g[4] / (g[1] * max(g[3], 1)) for g in exe if g[0] == b]))
-        c_default = float(np.median(list(cost.values())))
+        for b in set(key(g) for g in exe):
+            gs = [g for g in exe if key(g) == b]
+            cost[b] = _batch_cost_model([max(g[3], 1) for g in gs], [g[4] / g[1] for g in gs])
+        c_default = tuple(np.median(np.array(list(cost.values())), axis=0))
         # leapfrog per slot on the ladder of the latest sweeps, in ln beta
         src = [s for s in sel if s["source"] == sel[-1]["source"]]
         b_src = src[-1]["betas"]
@@ -2525,12 +2780,12 @@ def project_pt_cost(result, target_rejection=0.3, warmup_sweeps=(16, 32, 64, 128
         q_hmc = float(settings.get("hmc_length_quantile", 0.75))
         band_new = _assign_bands(new, band_betas)
         sec_groups, shapes = 0.0, set()
-        shared = bool(settings.get("shared_kernel", False))
         for band, idx, P in _batches(band_new, batch, shared):
             shapes.add((int(band) if not shared else -1, int(P)))
             L_g = (np.quantile(L_new[idx - 1], q_hmc) if kind != "nuts"
                    else np.max(L_new[idx - 1]))
-            sec_groups += cost.get(int(band), c_default) * P * float(L_g)
+            c0, c1 = cost.get(-1 if shared else int(band), c_default)
+            sec_groups += P * (c0 + c1 * float(L_g))
         over = [(s["seconds"] - sum(g[4] for g in s["groups"])) / len(s["betas"]) for s in sel]
         overhead = float(np.median(over)) * N
         all_groups = [g for s in recs for g in s["groups"]]

@@ -470,7 +470,21 @@ def test_projection_uses_recent_sweeps_of_the_run_kernel():
     res = replica_exchange(target, num_sweeps=6, continue_from=mid, local_kernel="hmc", **kw)
     proj = project_pt_cost(res, verbose=False)
     assert "hmc" in proj["cost_from"] and "no hmc" not in proj["cost_from"]
+    assert "metric fixed" in proj["cost_from"] and "slices off" in proj["cost_from"]
     assert proj["sec_per_sweep"] > 0
+
+
+def test_batch_cost_model_separates_fixed_work():
+    """Batch time with a fixed part (slice moves, potential) is not charged
+    to the leapfrog steps; without a length spread all time is per-step."""
+    from spased.fitting.jax_pt import _batch_cost_model
+    rng = np.random.default_rng(0)
+    L = rng.uniform(20, 60, 40)
+    c0, c1 = _batch_cost_model(L, 0.5 + 0.01 * L + rng.normal(0, 1e-3, 40))
+    assert c0 == pytest.approx(0.5, rel=0.02) and c1 == pytest.approx(0.01, rel=0.05)
+    assert _batch_cost_model(L, np.full(40, 0.7)) == pytest.approx((0.7, 0.0), abs=1e-6)
+    c0, c1 = _batch_cost_model(np.full(10, 30.0), np.full(10, 0.6))
+    assert c0 == 0.0 and c1 == pytest.approx(0.02)
 
 
 def test_warmup_records_and_first_ladder():

@@ -18,6 +18,8 @@ try:
                          build_tempered_preconditioners, reestimate_preconditioners,
                          pt_feasibility, project_pt_cost, pt_report, compare_pt_runs, pt_emulator_check,
                          clear_kernel_cache)
+    from .jax_pt_transport import (fit_pt_transport, fit_scene_pt_transport,
+                                   evaluate_pt_transport)
     from .jax_transport import (find_degeneracies, build_ridges,
                                 make_transport_moves, region_occupancy,
                                 heat_capacity, transport_move_costs)
@@ -44,6 +46,7 @@ __all__ = ["fit_model", "lnprobfn",
            "replica_exchange", "run_replica_exchange", "build_tempered_preconditioners",
            "reestimate_preconditioners", "pt_feasibility", "project_pt_cost",
            "pt_report", "compare_pt_runs", "pt_emulator_check", "clear_kernel_cache",
+           "fit_pt_transport", "fit_scene_pt_transport", "evaluate_pt_transport",
            "profile_forward_model", "diagnose_posterior",
            "compare_chains", "split_rhat",
            # below should all be removed/deprecated
