@@ -61,7 +61,8 @@ import jax.numpy as jnp
 from ..utils.jax_dtype import float_dtype as _float_dtype
 
 __all__ = ["fit_pt_transport", "fit_scene_pt_transport", "evaluate_pt_transport",
-           "transport_slot_arrays"]
+           "transport_slot_arrays", "curvature_family", "build_scene_curvature_transport",
+           "select_transport_strength"]
 
 
 # ---------------------------------------------------------------------------
@@ -99,10 +100,38 @@ def _sym_fun(L, f):
     return (V * f(w)[..., None, :]) @ np.swapaxes(V, -1, -2)
 
 
+def family_kind(family):
+    """``"affine"`` (stage 1, fitted from states) or ``"blocks"`` (per-pixel
+    curvature maps)."""
+    return family.get("kind", "affine")
+
+
+def family_coords(family):
+    """``(what, index)`` of the coordinate band (see
+    :func:`spased.fitting.jax_pt._coordinate_band`)."""
+    c = family.get("coords")
+    return ("band", int(family["band"])) if c is None else (str(c[0]), int(c[1]))
+
+
+def family_static(family, dtype):
+    """The family's arrays shared by every slot (device): ``U`` or the pixel
+    block indices."""
+    if family_kind(family) == "blocks":
+        return jnp.asarray(family["pixel_blocks"], dtype=jnp.int32)
+    return jnp.asarray(family["U"], dtype=dtype)
+
+
 def transport_slot_arrays(family, betas):
-    """Each slot's affine map on a ladder: ``m`` (N, d), ``sig`` (N, d), ``C``
-    and ``Ci`` (N, r, r) with ``A(z) = m + sig * (z + U C U^T z)`` and
-    ``(I + C)^-1 = I + Ci`` (float32)."""
+    """Each slot's map on a ladder (NumPy float32, leading axis = slot), as
+    :func:`spased.fitting.jax_pt._transport_maps` takes them."""
+    if family_kind(family) == "blocks":
+        return _block_slot_arrays(family, betas)
+    return _affine_slot_arrays(family, betas)
+
+
+def _affine_slot_arrays(family, betas):
+    """``m`` (N, d), ``sig`` (N, d), ``C`` and ``Ci`` (N, r, r) with ``A(z) =
+    m + sig * (z + U C U^T z)`` and ``(I + C)^-1 = I + Ci``."""
     s = _temperature_coordinate(family["betas"], family["s"], betas)
     m_rows = (np.asarray(family["m_base"], dtype=np.float64)
               + float(family["gamma"]) * np.asarray(family["m_cv"], dtype=np.float64))
@@ -121,6 +150,93 @@ def transport_slot_arrays(family, betas):
         C = Ci = np.zeros((N, 0, 0))
     return {"m": m.astype(np.float32), "sig": np.exp(log_sig).astype(np.float32),
             "C": C.astype(np.float32), "Ci": Ci.astype(np.float32)}
+
+
+def transport_strength(family, betas):
+    """Strength ``alpha(beta)`` of a curvature family: linear in ``ln beta``
+    between its nodes, constant beyond them (``beta = 0`` takes the hottest
+    node's value)."""
+    nodes = np.log(np.asarray(family["alpha_betas"], dtype=float))
+    vals = np.asarray(family["alpha_values"], dtype=float)
+    b = np.asarray(betas, dtype=float)
+    out = np.full(b.shape, vals[0])
+    pos = b > 0
+    out[pos] = np.interp(np.log(b[pos]), nodes, vals)
+    return out
+
+
+def _block_surrogate(family, betas, alpha):
+    """Per slot and pixel the surrogate precision ``P`` (N, n_pix, k, k) and
+    linear term ``b`` (N, n_pix, k): ``Q + beta H`` and ``g_q + beta g_V``,
+    each interpolated toward the ``beta = 1`` surrogate by ``1 - alpha``."""
+    Q = np.asarray(family["Q"], dtype=np.float64)
+    H = np.asarray(family["H"], dtype=np.float64)
+    gq = np.asarray(family["g_q"], dtype=np.float64)
+    gV = np.asarray(family["g_V"], dtype=np.float64)
+    b = np.asarray(betas, dtype=float)[:, None, None, None]
+    a = np.asarray(alpha, dtype=float)[:, None, None, None]
+    beff = 1.0 + a * (b - 1.0)                # alpha = 0: every slot at beta = 1
+    P = Q[None] + beff * H[None]
+    lin = gq[None] + beff[..., 0] * gV[None]
+    return P, lin
+
+
+def _block_slot_arrays(family, betas):
+    """``mu`` (N, d), ``G`` and ``F`` (N, n_pix, k, k): per pixel the
+    surrogate Gaussian ``N(mu_p, P_p^-1)``, ``G = L^-T`` (``P = L L^T``) and
+    ``F = G^-1 = L^T``; eigenvalues of ``P`` floored at ``floor`` times the
+    largest. Outside the pixel blocks ``mu`` is 0 and the maps are the
+    identity. Interpolating the surrogate's temperature (``beta_eff = 1 +
+    alpha (beta - 1)``) keeps centre and scale from the same surrogate at
+    every strength; ``alpha = 0`` gives every slot the same map (plain
+    swaps)."""
+    betas = np.asarray(betas, dtype=float)
+    alpha = transport_strength(family, betas)
+    P, lin = _block_surrogate(family, betas, alpha)
+    w, V = np.linalg.eigh(0.5 * (P + np.swapaxes(P, -1, -2)))
+    floor = float(family.get("eig_floor", 1e-6))
+    w = np.maximum(w, floor * np.maximum(w.max(axis=-1, keepdims=True), 1e-300))
+    # P^-1 lin (centre), and a square root with G G^T = P^-1: G = V diag(w^-1/2) V^T
+    Vt = np.swapaxes(V, -1, -2)
+    mu_b = np.einsum("...jk,...k->...j", V, np.einsum("...jk,...k->...j", Vt, lin) / w)
+    y0 = np.asarray(family["y0"], dtype=np.float64)
+    idx = np.asarray(family["pixel_blocks"])
+    N = len(betas)
+    mu = np.zeros((N, int(family["ndim"])))
+    mu[:, idx] = y0[idx][None] + mu_b
+    G = (V / np.sqrt(w)[..., None, :]) @ Vt
+    F = (V * np.sqrt(w)[..., None, :]) @ Vt
+    return {"mu": mu.astype(np.float32), "G": G.astype(np.float32),
+            "F": F.astype(np.float32)}
+
+
+def curvature_family(Q, H, g_q, g_V, y0, pixel_blocks, ndim, coords,
+                     alpha_betas=(1e-4, 1e-2, 1.0), alpha_values=None, eig_floor=1e-6):
+    """A per-pixel curvature transport family (``kind="blocks"``).
+
+    The surrogate of the tempered target at ``beta``, per pixel block ``p``
+    in the common coordinates ``y`` (expanded at the reference ``y0``):
+    precision ``P_p = Q_p + beta H_p`` (prior/Jacobian and likelihood
+    curvature) and linear term ``g_q + beta g_V`` (gradients at ``y0``), so
+    centre ``mu_p = y0_p + P_p^-1 (g_q + beta g_V)_p`` (one Newton step) and
+    scale ``P_p^-1`` come from the same model. Maps between temperatures
+    ``T_p(y) = mu_j + L_j^-T L_i^T (y - mu_i)``; coordinates outside the
+    blocks (shared parameters) are left unchanged. Exact as proposals for
+    any surrogate (Metropolis on the actual target); a good surrogate makes
+    them accepted.
+
+    ``alpha_betas`` / ``alpha_values``: strengths at a few temperatures
+    (interpolated in ``ln beta``); default 1 everywhere."""
+    pb = np.asarray(pixel_blocks)
+    vals = np.ones(len(alpha_betas)) if alpha_values is None else alpha_values
+    return {"version": 1, "kind": "blocks", "coords": tuple(coords), "ndim": int(ndim),
+            "Q": np.asarray(Q, np.float32), "H": np.asarray(H, np.float32),
+            "g_q": np.asarray(g_q, np.float32).reshape(pb.shape),
+            "g_V": np.asarray(g_V, np.float32).reshape(pb.shape),
+            "y0": np.asarray(y0, np.float32), "pixel_blocks": pb.astype(np.int32),
+            "alpha_betas": np.asarray(alpha_betas, float),
+            "alpha_values": np.asarray(vals, float), "eig_floor": float(eig_floor),
+            "band_beta": np.nan}
 
 
 def _with(family, **kw):
@@ -211,14 +327,15 @@ def _batched(fn, args, bs):
     return [np.concatenate(o) for o in outs]
 
 
-def _band_functions(target, c):
-    """Jitted ``theta -> w`` and ``(w, beta) -> (ln pi_beta(w), gradient)`` of
-    band ``c``, and the driver's transport pair function (shared with
-    :func:`replica_exchange` through the target's compiled cache)."""
-    from .jax_pt import _band_parts, _make_transport_pairs
+def _coords_functions(target, coords, kind):
+    """Jitted ``theta -> w`` and ``(w, beta) -> (ln pi_beta(w), gradient)`` in
+    the coordinate band ``coords``, and the driver's transport pair function
+    for maps of ``kind`` (shared with :func:`replica_exchange` through the
+    target's compiled cache)."""
+    from .jax_pt import _band_parts, _make_transport_pairs, _coordinate_band
     cache = target.setdefault("_compiled", {})
-    band = target["bands"][c]
-    key = ("transport_fit", c)
+    band = _coordinate_band(target, coords)
+    key = ("transport_fit",) + tuple(coords)
     if key not in cache:
         parts = _band_parts(band)
 
@@ -228,19 +345,29 @@ def _band_functions(target, c):
 
         cache[key] = {"to_u": jax.jit(jax.vmap(band["to_u"])),
                       "vg": jax.jit(jax.vmap(jax.value_and_grad(lp)))}
-    if ("transport", c) not in cache:
-        cache[("transport", c)] = _make_transport_pairs(band)
-    return cache[key], cache[("transport", c)]
+    pkey = ("transport", kind) + tuple(coords)
+    if pkey not in cache:
+        cache[pkey] = _make_transport_pairs(band, kind)
+    return cache[key], cache[pkey]
 
 
-def _edge_acceptance(family, pair_fn, X, betas, bs):
-    """Transport-swap acceptance of every edge ``(k, k + 1)`` of the ladder
-    ``betas`` at every kept sweep of ``X`` (n, N, d): (n, N - 1), and the
-    mean ``min(0, ln r)``. The pairs are the states the slots held at the
-    same sweep (what a swap there would have seen)."""
+def _plain(family):
+    """The same family at zero strength: identical maps, i.e. plain swaps."""
+    if family_kind(family) == "blocks":
+        return _with(family, alpha_values=np.zeros_like(np.asarray(family["alpha_values"],
+                                                                   dtype=float)))
+    return _with(family, alpha_mean=0.0, alpha_scale=0.0)
+
+
+def _edge_lr(family, pair_fn, X, betas, bs):
+    """Transport log ratio of every edge ``(k, k + 1)`` of the ladder
+    ``betas`` at every kept sweep of ``X`` (n, N, d): (n, N - 1). The pairs
+    are the states the slots held at the same sweep (what a swap there
+    would have seen)."""
     dtype = _float_dtype()
-    sl = transport_slot_arrays(family, betas)
-    U = jnp.asarray(family["U"], dtype=dtype)
+    sl = {k_: jnp.asarray(v, dtype=dtype)
+          for k_, v in transport_slot_arrays(family, betas).items()}
+    static = family_static(family, dtype)
     n, N, d = X.shape
     t = np.repeat(np.arange(n), N - 1)
     k = np.tile(np.arange(N - 1), n)
@@ -250,13 +377,19 @@ def _edge_acceptance(family, pair_fn, X, betas, bs):
         sel = np.arange(a, min(len(k), a + bs))
         p = np.concatenate([sel, np.full(bs - len(sel), sel[-1])])
         i, j, tt = k[p], k[p] + 1, t[p]
-        r_, _, _ = pair_fn(X[tt, i], X[tt, j], sl["m"][i], sl["sig"][i], sl["C"][i],
-                           sl["Ci"][i], sl["m"][j], sl["sig"][j], sl["C"][j], sl["Ci"][j],
-                           b[i], b[j], U)
+        ij, jj = jnp.asarray(i), jnp.asarray(j)
+        r_, _, _ = pair_fn(X[tt, i], X[tt, j], {k_: v[ij] for k_, v in sl.items()},
+                           {k_: v[jj] for k_, v in sl.items()}, b[i], b[j], static)
         lr[sel] = np.asarray(r_, dtype=np.float64)[:len(sel)]
-    lr = np.where(np.isfinite(lr), lr, -np.inf)
-    acc = np.exp(np.minimum(0.0, lr)).reshape(n, N - 1)
-    return acc, float(np.mean(np.maximum(np.minimum(0.0, lr), -50.0)))
+    return np.where(np.isfinite(lr), lr, -np.inf).reshape(n, N - 1)
+
+
+def _edge_acceptance(family, pair_fn, X, betas, bs):
+    """Acceptance per kept sweep and edge (n, N - 1), and the mean ``min(0,
+    ln r)`` (each pair clipped at -50)."""
+    lr = _edge_lr(family, pair_fn, X, betas, bs)
+    return (np.exp(np.minimum(0.0, lr)),
+            float(np.mean(np.maximum(np.minimum(0.0, lr), -50.0))))
 
 
 def evaluate_pt_transport(family, result, target, round_index=-1, sweeps=None,
@@ -277,9 +410,8 @@ def evaluate_pt_transport(family, result, target, round_index=-1, sweeps=None,
     if sweeps is not None:
         X = X[np.asarray(sweeps)]
     betas = np.asarray(rd["betas"], dtype=float)
-    _, pair_fn = _band_functions(target, int(family["band"]))
-    plain = _with(family, alpha_mean=0.0, alpha_scale=0.0)
-    a_p, l_p = _edge_acceptance(plain, pair_fn, X, betas, batch_size)
+    _, pair_fn = _coords_functions(target, family_coords(family), family_kind(family))
+    a_p, l_p = _edge_acceptance(_plain(family), pair_fn, X, betas, batch_size)
     a_t, l_t = _edge_acceptance(family, pair_fn, X, betas, batch_size)
     return {"betas": betas, "acceptance_plain": a_p.mean(axis=0),
             "acceptance_transport": a_t.mean(axis=0),
@@ -369,7 +501,7 @@ def fit_pt_transport(result, target, round_index=-1, band="auto", rank=8,
         print(f"[transport] round {round_index if round_index >= 0 else len(result['rounds']) + round_index}"
               f": {n} kept sweeps x {N} slots (fit {n_fit}, select {n_sel}, test {n_test}); "
               f"coordinates of band beta = {target['bands'][c]['beta']:g}")
-    fns, pair_fn = _band_functions(target, c)
+    fns, pair_fn = _coords_functions(target, ("band", c), "affine")
 
     # ---- per-slot estimates on the fitting block ----------------------------
     Xf = X[:n_fit].reshape(-1, d)
@@ -439,7 +571,7 @@ def fit_pt_transport(result, target, round_index=-1, band="auto", rank=8,
             L_s = 0.5 * (L_s + np.swapaxes(L_s, 1, 2))
             L_s = np.clip(L_s, -2 * np.log(max_stretch), 2 * np.log(max_stretch))
 
-    family = {"version": 1, "ndim": d, "band": c,
+    family = {"version": 1, "kind": "affine", "coords": ("band", c), "ndim": d, "band": c,
               "band_beta": float(target["bands"][c]["beta"]),
               "betas": betas.copy(), "s": s_fit,
               "m_base": m_base.astype(np.float32), "m_cv": m_cv.astype(np.float32),
@@ -488,8 +620,7 @@ def fit_pt_transport(result, target, round_index=-1, band="auto", rank=8,
 
     # ---- untouched test block -------------------------------------------------
     X_test = X[n_fit + n_sel:]
-    plain = _with(family, alpha_mean=0.0, alpha_scale=0.0)
-    a_pl, l_pl = _edge_acceptance(plain, pair_fn, X_test, betas, batch_size)
+    a_pl, l_pl = _edge_acceptance(_plain(family), pair_fn, X_test, betas, batch_size)
     a_tr, l_tr = _edge_acceptance(family, pair_fn, X_test, betas, batch_size)
     sel_plain = next((t for t in table if t["alpha_mean"] == 0 and t["alpha_scale"] == 0),
                      None)
@@ -539,3 +670,185 @@ def fit_scene_pt_transport(result, observations, model, sps, spatial_priors=None
                                      _as_prior_set(spatial_priors), result["preconditioners"],
                                      lvl=int(bool(verbose)), **ts)
     return fit_pt_transport(result, target, verbose=verbose, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# curvature transport (per-pixel blocks)
+# ---------------------------------------------------------------------------
+
+def _auto_band(result, round_index, n_bands):
+    """The preconditioner band whose slots carried the largest summed
+    plain-swap rejection in a round."""
+    rd = result["rounds"][round_index]
+    rej = np.asarray(rd.get("rejection_plain", rd["rejection"]), dtype=float)
+    rej = np.clip(np.where(np.isfinite(rej), rej, 1.0), 0.0, 1.0)
+    band_of = np.asarray(rd["band_of_slot"])
+    score = np.zeros(n_bands)
+    for k in range(len(rej)):
+        score[int(band_of[k + 1])] += rej[k]
+    return int(np.argmax(score))
+
+
+def build_scene_curvature_transport(result, observations, model, sps, spatial_priors=None,
+                                    band="auto", round_index=-1, target_settings=None,
+                                    alpha_betas=(1e-4, 1e-2, 1.0), eig_floor=1e-6,
+                                    verbose=True):
+    """Per-pixel curvature transport family for a scene run (no fitting to
+    sampled states).
+
+    Common coordinates: band ``band``'s amplitude map alone (unconstrained
+    parameters, amplitudes at flux level), centred at the reference
+    ``model.theta`` -- the same for every temperature. At the reference,
+    the per-pixel blocks of the likelihood Gauss-Newton curvature ``H`` and
+    of the prior/Jacobian curvature ``Q`` come from
+    :func:`~spased.fitting.jax_sampling.estimate_gn_block_diag_imm_fast`
+    (data term only, prior terms only; exact for the block-diagonal part,
+    cross-pixel couplings omitted), the gradients of both parts from one
+    reverse pass; :func:`curvature_family` assembles them. Strengths start
+    at 1; choose them with :func:`select_transport_strength`.
+
+    Returns
+    -------
+    (dict, dict)
+        The family and an info dict (band, seconds, curvature summary).
+    """
+    from .jax_smc import _as_prior_set
+    from .jax_pt import _cached_scene_target
+    from .jax_sampling import estimate_gn_block_diag_imm_fast
+    t0 = time.time()
+    lvl = int(bool(verbose))
+    if not np.allclose(np.asarray(result["theta_ref"]), np.asarray(model.theta),
+                       rtol=0, atol=1e-6):
+        raise ValueError("build_scene_curvature_transport: model.theta is not the "
+                         "result's reference (model.set_parameters(result['theta_ref']))")
+    target, _ = _cached_scene_target(observations, model, sps, spatial_priors,
+                                     _as_prior_set(spatial_priors), result["preconditioners"],
+                                     lvl=lvl, **dict(target_settings or {}))
+    pcs = result["preconditioners"]
+    c = _auto_band(result, round_index, len(pcs)) if band == "auto" else int(band)
+    am = pcs[c].get("amplitude_map")
+    if lvl:
+        print(f"[transport] curvature family in the coordinates of band beta = "
+              f"{pcs[c]['beta']:g} (its amplitude map, no linear preconditioner)")
+    _, _, info_h = estimate_gn_block_diag_imm_fast(
+        observations, model, sps, spatial_priors=spatial_priors, beta=1.0,
+        amplitude_map=am, add_prior_diag=False, verbose=lvl >= 2)
+    _, _, info_q = estimate_gn_block_diag_imm_fast(
+        observations, model, sps, spatial_priors=spatial_priors, beta=0.0,
+        amplitude_map=am, add_prior_diag=True, verbose=lvl >= 2)
+    H = np.asarray(info_h["hessian_blocks"], dtype=np.float64)
+    Q = np.asarray(info_q["hessian_blocks"], dtype=np.float64)
+    pb = np.asarray(info_h["pixel_block_indices"])
+    cb = target["coordinate_bands"][c]
+    dtype = _float_dtype()
+    y0 = jax.jit(cb["to_u"])(jnp.asarray(model.theta, dtype=dtype))
+    parts = cb["parts"]
+    grads = jax.jit(jax.jacrev(lambda y: jnp.stack(parts(y))))(y0)      # (2, d)
+    g = np.asarray(grads, dtype=np.float64)
+    if not np.all(np.isfinite(g)):
+        raise FloatingPointError("build_scene_curvature_transport: non-finite gradient "
+                                 "at the reference")
+    family = curvature_family(Q, H, g[0][pb], g[1][pb], np.asarray(y0), pb, model.ndim,
+                              ("coordinate_band", c), alpha_betas=alpha_betas,
+                              eig_floor=eig_floor)
+    ev_q = np.linalg.eigvalsh(0.5 * (Q + np.swapaxes(Q, 1, 2)))
+    ev_h = np.linalg.eigvalsh(0.5 * (H + np.swapaxes(H, 1, 2)))
+    info = {"band": c, "seconds": time.time() - t0,
+            "Q_eigenvalues": (float(ev_q.min()), float(np.median(ev_q)), float(ev_q.max())),
+            "H_eigenvalues": (float(ev_h.min()), float(np.median(ev_h)), float(ev_h.max())),
+            "Q_nonpositive_fraction": float(np.mean(ev_q <= 0)),
+            "gradient_norm": (float(np.linalg.norm(g[0])), float(np.linalg.norm(g[1])),
+                              float(np.linalg.norm(g[0] + g[1])))}
+    if lvl:
+        print(f"[transport] curvature blocks {pb.shape} built in {info['seconds'] / 60:.1f} min; "
+              f"Q eigenvalues {info['Q_eigenvalues'][0]:.3g} / {info['Q_eigenvalues'][1]:.3g} / "
+              f"{info['Q_eigenvalues'][2]:.3g} (min / median / max; "
+              f"{100 * info['Q_nonpositive_fraction']:.1f}% <= 0, floored), H "
+              f"{info['H_eigenvalues'][0]:.3g} / {info['H_eigenvalues'][1]:.3g} / "
+              f"{info['H_eigenvalues'][2]:.3g}; |g_q|, |g_V|, |g_q + g_V| = "
+              + ", ".join(f"{x:.3g}" for x in info["gradient_norm"]))
+    return family, info
+
+
+def select_transport_strength(family, result, target, round_index=-1, select_sweeps=None,
+                              eval_sweeps=None, grid=(0.0, 0.25, 0.5, 0.75, 1.0), passes=1,
+                              batch_size=16, verbose=True):
+    """Regional strengths of a curvature family on held-out sweeps.
+
+    Coordinate-wise over the strength nodes (coldest first), starting from
+    zero strength (plain swaps): each node takes the grid value with the
+    smallest summed rejection over the ladder's edges on ``select_sweeps``
+    (indices into the round's kept sweeps; default every second sweep of
+    the first half), ties to the smaller value. Then plain vs the selected
+    family on ``eval_sweeps`` (default the second half).
+
+    Returns
+    -------
+    (dict, dict)
+        The family with the selected ``alpha_values`` and a report: the
+        selection table, per-edge acceptance plain vs transport and
+        ``Lambda`` on the evaluation sweeps, mean ``min(0, ln r)``, seconds.
+    """
+    t0 = time.time()
+    rd = result["rounds"][round_index]
+    if rd.get("slot_states") is None:
+        raise ValueError("select_transport_strength: that round kept no states")
+    X = np.asarray(rd["slot_states"], dtype=np.float32)
+    n = X.shape[0]
+    betas = np.asarray(rd["betas"], dtype=float)
+    sel = np.arange(0, n // 2, 2) if select_sweeps is None else np.asarray(select_sweeps)
+    ev = np.arange(n // 2, n) if eval_sweeps is None else np.asarray(eval_sweeps)
+    if len(np.intersect1d(sel, ev)):
+        raise ValueError("select_transport_strength: selection and evaluation sweeps overlap")
+    _, pair_fn = _coords_functions(target, family_coords(family), family_kind(family))
+    nodes = np.asarray(family["alpha_betas"], dtype=float)
+    vals = np.zeros(len(nodes))
+    done, table = {}, []
+    bar = None
+    if verbose:
+        try:
+            from tqdm.auto import tqdm
+            bar = tqdm(total=int(passes) * len(nodes) * (len(grid) - 1) + 1,
+                       desc="[transport] strengths")
+        except ImportError:
+            pass
+
+    def lam(v):
+        key = tuple(float(x) for x in v)
+        if key not in done:
+            acc, mlog = _edge_acceptance(_with(family, alpha_values=np.asarray(key)), pair_fn,
+                                         X[sel], betas, batch_size)
+            done[key] = float(np.sum(1.0 - acc.mean(axis=0)))
+            table.append({"alpha_values": key, "Lambda": done[key], "mean_log_acceptance": mlog})
+            if bar is not None:
+                bar.update(1)
+        return done[key]
+
+    lam(vals)
+    for _ in range(int(passes)):
+        for q in np.argsort(-nodes):                       # coldest node first
+            best = min(grid, key=lambda a: (lam(np.where(np.arange(len(vals)) == q, a, vals)), a))
+            vals = np.where(np.arange(len(vals)) == q, best, vals)
+    if bar is not None:
+        bar.close()
+    fam = _with(family, alpha_values=vals.astype(float))
+    a_p, l_p = _edge_acceptance(_plain(fam), pair_fn, X[ev], betas, batch_size)
+    a_t, l_t = _edge_acceptance(fam, pair_fn, X[ev], betas, batch_size)
+    report = {"selection": table, "alpha_betas": nodes, "alpha_values": vals,
+              "select_sweeps": sel, "eval_sweeps": ev, "betas": betas,
+              "select_Lambda_plain": done[tuple(0.0 for _ in vals)],
+              "select_Lambda_transport": lam(vals),
+              "eval_acceptance_plain": a_p.mean(axis=0),
+              "eval_acceptance_transport": a_t.mean(axis=0),
+              "eval_Lambda_plain": float(np.sum(1.0 - a_p.mean(axis=0))),
+              "eval_Lambda_transport": float(np.sum(1.0 - a_t.mean(axis=0))),
+              "eval_mean_log_acceptance": {"plain": l_p, "transport": l_t},
+              "seconds": time.time() - t0}
+    if verbose:
+        print(f"[transport] strengths at beta " + ", ".join(f"{b:g}" for b in nodes) + ": "
+              + ", ".join(f"{v:g}" for v in vals)
+              + f"; Lambda on the selection sweeps plain {report['select_Lambda_plain']:.2f} "
+              f"-> {report['select_Lambda_transport']:.2f}; evaluation sweeps plain "
+              f"{report['eval_Lambda_plain']:.2f} -> {report['eval_Lambda_transport']:.2f} "
+              f"({report['seconds'] / 60:.1f} min)")
+    return fam, report

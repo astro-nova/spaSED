@@ -19,7 +19,8 @@ try:
                          pt_feasibility, project_pt_cost, pt_report, compare_pt_runs, pt_emulator_check,
                          clear_kernel_cache, DRIVER_REVISION)
     from .jax_pt_transport import (fit_pt_transport, fit_scene_pt_transport,
-                                   evaluate_pt_transport)
+                                   evaluate_pt_transport, build_scene_curvature_transport,
+                                   select_transport_strength)
     from .jax_transport import (find_degeneracies, build_ridges,
                                 make_transport_moves, region_occupancy,
                                 heat_capacity, transport_move_costs)
@@ -48,6 +49,7 @@ __all__ = ["fit_model", "lnprobfn",
            "pt_report", "compare_pt_runs", "pt_emulator_check", "clear_kernel_cache",
            "DRIVER_REVISION",
            "fit_pt_transport", "fit_scene_pt_transport", "evaluate_pt_transport",
+           "build_scene_curvature_transport", "select_transport_strength",
            "profile_forward_model", "diagnose_posterior",
            "compare_chains", "split_rhat",
            # below should all be removed/deprecated

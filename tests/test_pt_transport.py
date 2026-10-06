@@ -17,7 +17,9 @@ import jax.numpy as jnp
 
 from spased.fitting.jax_pt import replica_exchange, _make_transport_pairs
 from spased.fitting.jax_pt_transport import (transport_slot_arrays, fit_pt_transport,
-                                             evaluate_pt_transport)
+                                             evaluate_pt_transport, family_kind,
+                                             family_static, curvature_family,
+                                             select_transport_strength)
 
 SMALL = dict(warmup_rounds=(16, 32, 64), step_adapt_sweeps=32, batch_size=16,
              max_tree_depth=5, keep_every=1, verbose=0)
@@ -80,12 +82,12 @@ def _family(moments, betas, d, rank=0, rng=None, mean_shift=0.0, log_sig_shift=0
 
 
 def _pairs(fam, band, x, y, i, j, betas):
+    """The driver's pair function on explicit pairs (slots i -> j)."""
     sl = transport_slot_arrays(fam, betas)
-    fn = _make_transport_pairs(band)
+    fn = _make_transport_pairs(band, family_kind(fam))
     b = np.asarray(betas, np.float32)
-    return fn(x, y, sl["m"][i], sl["sig"][i], sl["C"][i], sl["Ci"][i], sl["m"][j],
-              sl["sig"][j], sl["C"][j], sl["Ci"][j], b[i], b[j],
-              jnp.asarray(fam["U"], jnp.float32))
+    return fn(x, y, {k: v[i] for k, v in sl.items()}, {k: v[j] for k, v in sl.items()},
+              b[i], b[j], family_static(fam, jnp.float32))
 
 
 LADDER = np.concatenate([[0.0], np.geomspace(1e-3, 1.0, 12)])
@@ -232,3 +234,173 @@ def test_fit_transport_on_held_out_sweeps():
     used = np.isfinite(np.asarray(more["swap_prob_transport"]))
     assert (np.nanmean(np.asarray(more["swap_prob_transport"])[used])
             > np.nanmean(np.asarray(more["swap_prob_plain"])[used]))
+
+
+# ---------------------------------------------------------------------------
+# per-pixel curvature maps ("blocks")
+# ---------------------------------------------------------------------------
+
+def _block_target(n_pix=6, k=2, n_shared=1, seed=20, nonlinear=False):
+    """Shared coordinate(s) ~ N(0, 1) (prior only), and per pixel a k-vector
+    with Gaussian prior N(0, Q_p^-1) and Gaussian likelihood of precision H_p
+    around m_p: every tempered target is Gaussian per pixel, precision
+    Q_p + beta H_p, mean (Q_p + beta H_p)^-1 beta H_p m_p. Parameter-major
+    layout (as the scene's theta). Local moves in a band whitening the
+    beta = 1 posterior; transport in ``coordinate_bands[0]``: the identity
+    (or theta = a sinh(y), a nonlinear coordinate with its Jacobian)."""
+    rng = np.random.default_rng(seed)
+    d = n_shared + n_pix * k
+    pb = n_shared + np.arange(k)[None, :] * n_pix + np.arange(n_pix)[:, None]   # (n_pix, k)
+
+    def spd(scale):
+        A = rng.normal(size=(n_pix, k, k))
+        return scale * (A @ np.swapaxes(A, 1, 2) + 0.5 * np.eye(k))
+
+    Q, H = spd(0.3), spd(30.0)
+    m = rng.normal(size=(n_pix, k))
+    Qf, Hf = np.zeros((d, d)), np.zeros((d, d))
+    Qf[:n_shared, :n_shared] = np.eye(n_shared)
+    mf = np.zeros(d)
+    for p in range(n_pix):
+        Qf[np.ix_(pb[p], pb[p])] = Q[p]
+        Hf[np.ix_(pb[p], pb[p])] = H[p]
+        mf[pb[p]] = m[p]
+    Q_j, H_j, m_j = (jnp.asarray(a, jnp.float32) for a in (Qf, Hf, mf))
+    log_q = lambda th: -0.5 * th @ Q_j @ th
+    V = lambda th: -0.5 * (th - m_j) @ H_j @ (th - m_j)
+    Lq = np.linalg.cholesky(np.linalg.inv(Qf))
+    sample = lambda r, n: r.standard_normal((n, d)) @ Lq.T
+
+    def moments(beta):
+        P = Qf + beta * Hf
+        C = np.linalg.inv(P)
+        return C @ (beta * Hf @ mf), C
+
+    m1, C1 = moments(1.0)
+    S1 = np.linalg.cholesky(C1)
+    Si = jnp.asarray(np.linalg.inv(S1), jnp.float32)
+    S1j, m1j = jnp.asarray(S1, jnp.float32), jnp.asarray(m1, jnp.float32)
+    cold = {"beta": 1.0, "to_theta": lambda u: m1j + S1j @ u,
+            "to_u": lambda th: Si @ (th - m1j),
+            "log_ref": lambda u: log_q(m1j + S1j @ u), "V": lambda u: V(m1j + S1j @ u)}
+    tau = 3.0
+    hot = {"beta": 0.01, "to_theta": lambda u: tau * u, "to_u": lambda th: th / tau,
+           "log_ref": lambda u: log_q(tau * u), "V": lambda u: V(tau * u)}
+    if nonlinear:
+        a = 0.8
+        to_theta = lambda y: a * jnp.sinh(y)
+        to_u = lambda th: jnp.arcsinh(th / a)
+        coord = {"beta": 1.0, "to_theta": to_theta, "to_u": to_u,
+                 "log_ref": lambda y: log_q(to_theta(y)) + jnp.sum(jnp.log(a * jnp.cosh(y))),
+                 "V": lambda y: V(to_theta(y))}
+    else:
+        coord = {"beta": 1.0, "to_theta": lambda y: y, "to_u": lambda th: th,
+                 "log_ref": log_q, "V": V}
+    target = {"ndim": d, "V_theta": V, "sample_reference": sample, "bands": [cold, hot],
+              "coordinate_bands": [coord]}
+    fam = curvature_family(Q, H, np.zeros((n_pix, k)), np.einsum("pjk,pk->pj", H, m),
+                           np.zeros(d), pb, d, ("coordinate_band", 0))
+    return target, fam, moments
+
+
+def test_block_zero_strength_is_the_plain_swap():
+    """Curvature family at zero strength: identical maps everywhere, so the
+    transport ratio is the plain one and states only change slots (nonlinear
+    coordinates)."""
+    target, fam, _ = _block_target(nonlinear=True)
+    fam = dict(fam, alpha_values=np.zeros(3))
+    rng = np.random.default_rng(21)
+    n, d = 8, target["ndim"]
+    i = rng.integers(0, len(LADDER) - 1, n)
+    j = i + 1
+    x = (0.5 * rng.normal(size=(n, d))).astype(np.float32)
+    y = (0.5 * rng.normal(size=(n, d))).astype(np.float32)
+    lr, th_i, th_j = _pairs(fam, target["coordinate_bands"][0], x, y, i, j, LADDER)
+    V = jax.vmap(target["V_theta"])
+    plain = (LADDER[j] - LADDER[i]) * (np.asarray(V(x)) - np.asarray(V(y)))
+    np.testing.assert_allclose(np.asarray(lr), plain, rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(np.asarray(th_i), y, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(th_j), x, atol=1e-5)
+
+
+def test_block_transport_is_an_involution():
+    """Per-pixel maps at partial strength in nonlinear coordinates: applying
+    the proposal twice returns the pair, and ln r changes sign."""
+    target, fam, _ = _block_target(nonlinear=True)
+    fam = dict(fam, alpha_values=np.array([0.3, 0.7, 1.0]))
+    rng = np.random.default_rng(22)
+    n, d = 8, target["ndim"]
+    i = rng.integers(0, len(LADDER) - 1, n)
+    j = i + 1
+    x = (0.3 * rng.normal(size=(n, d))).astype(np.float32)
+    y = (0.3 * rng.normal(size=(n, d))).astype(np.float32)
+    band = target["coordinate_bands"][0]
+    lr, a, b = _pairs(fam, band, x, y, i, j, LADDER)
+    lr2, x2, y2 = _pairs(fam, band, np.asarray(a), np.asarray(b), i, j, LADDER)
+    assert np.all(np.isfinite(np.asarray(lr)))
+    np.testing.assert_allclose(np.asarray(x2), x, atol=1e-4)
+    np.testing.assert_allclose(np.asarray(y2), y, atol=1e-4)
+    np.testing.assert_allclose(np.asarray(lr2), -np.asarray(lr), rtol=1e-4, atol=5e-3)
+
+
+def test_block_exact_gaussian_transport_is_always_accepted():
+    """With the exact per-pixel curvature and gradients, centres and scales
+    from the same surrogate are the exact tempered Gaussians: pairs drawn
+    from their own temperatures are always accepted (the shared coordinate
+    is left as it is, which is exact for it); plain swaps mostly fail."""
+    target, fam, moments = _block_target()
+    band = target["coordinate_bands"][0]
+    rng = np.random.default_rng(23)
+    n, d = 64, target["ndim"]
+    i = rng.integers(0, len(LADDER) - 1, n)
+    j = i + 1
+
+    def draw(k):
+        out = []
+        for q in k:
+            mu, C = moments(LADDER[q])
+            out.append(mu + np.linalg.cholesky(C) @ rng.standard_normal(d))
+        return np.stack(out).astype(np.float32)
+
+    x, y = draw(i), draw(j)
+    lr, _, _ = _pairs(fam, band, x, y, i, j, LADDER)
+    np.testing.assert_allclose(np.asarray(lr), 0.0, atol=2e-2)
+    lp, _, _ = _pairs(dict(fam, alpha_values=np.zeros(3)), band, x, y, i, j, LADDER)
+    assert np.mean(np.exp(np.minimum(0.0, np.asarray(lp)))) < 0.6
+
+
+def test_block_transport_moments_in_the_sampler():
+    """Curvature maps from a wrong surrogate (likelihood curvature 3x with the
+    gradient unchanged, so wrong centres and scales) mixed with plain swaps in
+    the driver: beta = 1 moments exact, caches consistent, transport swaps
+    attempted and partly accepted."""
+    target, fam, moments = _block_target(seed=24)
+    fam = dict(fam, H=3.0 * fam["H"], g_V=fam["g_V"] + 0.5)
+    res = replica_exchange(target, num_sweeps=2500, rng_seed=25, transport=fam,
+                           transport_probability=0.5, **SMALL)
+    used = np.asarray(res["swap_transport"]) == 1
+    assert used.sum() > 1000
+    p_t = np.asarray(res["swap_prob_transport"])[used]
+    assert 0.05 < np.mean(p_t) < 0.97                    # the maps are really wrong
+    x = res["samples"]
+    m1, C1 = moments(1.0)
+    sd = np.sqrt(np.diag(C1))
+    assert np.all(np.abs(x.mean(axis=0) - m1) < 0.15 * sd)
+    np.testing.assert_allclose(x.std(axis=0), sd, rtol=0.12)
+    th = np.asarray(res["state"]["theta"])
+    np.testing.assert_allclose(res["state"]["V"], np.asarray(jax.vmap(target["V_theta"])(th)),
+                               rtol=1e-4, atol=1e-3)
+    pickle.loads(pickle.dumps(res))
+
+
+def test_select_curvature_strength_on_held_out_sweeps():
+    """Strength selection on a warmup round's kept states: the exact
+    curvature family is chosen at nonzero strength and cuts the summed
+    rejection on the evaluation sweeps."""
+    target, fam, _ = _block_target(seed=26)
+    kw = dict(SMALL, warmup_rounds=(16, 32, 64), step_adapt_sweeps=0)
+    res = replica_exchange(target, num_sweeps=0, rng_seed=27, keep_warmup_states=1, **kw)
+    fam2, rep = select_transport_strength(fam, res, target, batch_size=16, verbose=False)
+    assert np.any(rep["alpha_values"] > 0)
+    assert rep["eval_Lambda_transport"] < 0.6 * rep["eval_Lambda_plain"], rep
+    assert len(np.intersect1d(rep["select_sweeps"], rep["eval_sweeps"])) == 0

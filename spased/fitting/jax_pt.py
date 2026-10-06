@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-05i"
+DRIVER_REVISION = "2026-10-05j"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -261,34 +261,58 @@ def _band_parts(band):
     return lambda u: (log_ref(u), V(u))
 
 
-def _make_transport_pairs(band):
+def _transport_maps(kind):
+    """``(forward, inverse)`` of one slot's map ``A`` in the common
+    coordinates, as functions ``(S, static, z) -> w`` / ``(S, static, w) ->
+    z`` of the slot's arrays ``S`` (a dict) and the family's shared arrays.
+
+    ``"affine"``: ``A(z) = m + sig * (z + U C U^T z)``, ``S = {m, sig, C,
+    Ci}`` with ``(I + C)^-1 = I + Ci``, static ``U``. ``"blocks"``: per
+    pixel ``A(z)_p = mu_p + G_p z_p`` on the pixel blocks ``static[p]``
+    (indices into ``w``; the coordinates outside every block, e.g. shared
+    parameters, are left as they are), ``S = {mu, F, G}`` with ``F_p =
+    G_p^-1``."""
+    mm = lambda a, b: jnp.matmul(a, b, precision=_HIGHEST)
+    if kind == "affine":
+        def fwd(S, U, z):
+            return S["m"] + S["sig"] * (z + mm(U, mm(S["C"], mm(U.T, z))))
+
+        def inv(S, U, w):
+            v = (w - S["m"]) / S["sig"]
+            return v + mm(U, mm(S["Ci"], mm(U.T, v)))
+    elif kind == "blocks":
+        def fwd(S, idx, z):
+            zb = jnp.einsum("pjk,pk->pj", S["G"], z[idx], precision=_HIGHEST)
+            return z.at[idx].set(S["mu"][idx] + zb)
+
+        def inv(S, idx, w):
+            wb = jnp.einsum("pjk,pk->pj", S["F"], (w - S["mu"])[idx], precision=_HIGHEST)
+            return w.at[idx].set(wb)
+    else:
+        raise ValueError(f"transport: unknown map kind {kind!r}")
+    return fwd, inv
+
+
+def _make_transport_pairs(band, kind="affine"):
     """Vmapped transport swap proposal for neighbour pairs, in the common
-    coordinates ``w`` of one band (``jax_pt_transport``). Per pair: physical
-    states ``x`` (slot ``i``) and ``y`` (slot ``j``), each slot's affine map
-    ``A_k(z) = m_k + diag(sig_k) (I + U C_k U^T) z`` (``Ci_k``: the inverse's
-    correction, ``(I + C_k)^-1 - I``) and temperatures. With ``T = A_j A_i^-1``
-    the proposal is ``x' = T^-1 (y)`` at slot ``i`` and ``y' = T(x)`` at slot
-    ``j``; ``ln r = l_i(T^-1 y) + l_j(T x) - l_i(x) - l_j(y)``, ``l_k(w) =
-    log_ref(w) + beta_k V(w)`` the tempered density in ``w`` (band Jacobian
-    included; the affine determinants cancel). The identity (all ``m``
-    equal, ``sig = 1``, ``C = 0``) is the plain swap. Returns ``(ln r,
-    theta for slot i, theta for slot j)``; non-finite ``ln r`` as ``-inf``."""
+    coordinates ``w`` of ``band`` (``jax_pt_transport``). Per pair: physical
+    states ``x`` (slot ``i``) and ``y`` (slot ``j``), each slot's map arrays
+    ``Si``, ``Sj`` (dicts, :func:`_transport_maps`), temperatures, and the
+    family's shared arrays ``static``. With ``T = A_j A_i^-1`` the proposal is
+    ``x' = T^-1 (y)`` at slot ``i`` and ``y' = T(x)`` at slot ``j``; ``ln r =
+    l_i(T^-1 y) + l_j(T x) - l_i(x) - l_j(y)``, ``l_k(w) = log_ref(w) +
+    beta_k V(w)`` the tempered density in ``w`` (band Jacobian included;
+    the maps are affine, so their determinants cancel). Identical maps for
+    every slot give the plain swap. Returns ``(ln r, theta for slot i,
+    theta for slot j)``; non-finite ``ln r`` as ``-inf``."""
     parts = _band_parts(band)
     to_u, to_theta = band["to_u"], band["to_theta"]
+    fwd, inv = _transport_maps(kind)
 
-    def apply(sig, C, U, z):
-        return sig * (z + jnp.matmul(U, jnp.matmul(C, jnp.matmul(U.T, z, precision=_HIGHEST),
-                                                   precision=_HIGHEST), precision=_HIGHEST))
-
-    def solve(sig, Ci, U, w):
-        v = w / sig
-        return v + jnp.matmul(U, jnp.matmul(Ci, jnp.matmul(U.T, v, precision=_HIGHEST),
-                                            precision=_HIGHEST), precision=_HIGHEST)
-
-    def one(x, y, mi, si, Ci_, Ii, mj, sj, Cj, Ij, bi, bj, U):
+    def one(x, y, Si, Sj, bi, bj, static):
         wx, wy = to_u(x), to_u(y)
-        wx2 = mj + apply(sj, Cj, U, solve(si, Ii, U, wx - mi))       # T(x) -> slot j
-        wy2 = mi + apply(si, Ci_, U, solve(sj, Ij, U, wy - mj))      # T^-1(y) -> slot i
+        wx2 = fwd(Sj, static, inv(Si, static, wx))          # T(x) -> slot j
+        wy2 = fwd(Si, static, inv(Sj, static, wy))          # T^-1(y) -> slot i
         ax, vx = parts(wx)
         ay, vy = parts(wy)
         ax2, vx2 = parts(wx2)
@@ -297,7 +321,18 @@ def _make_transport_pairs(band):
         logr = jnp.where(jnp.isfinite(logr), logr, -jnp.inf)
         return logr, to_theta(wy2), to_theta(wx2)
 
-    return jax.jit(jax.vmap(one, in_axes=(0,) * 12 + (None,)))
+    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, 0, 0, None)))
+
+
+def _coordinate_band(target, coords):
+    """The band whose coordinates a transport family uses: ``("band", c)``
+    (a preconditioner band) or ``("coordinate_band", c)`` (scene targets:
+    band ``c``'s amplitude map without its linear preconditioner)."""
+    what, c = coords[0], int(coords[1])
+    pool = target["bands"] if what == "band" else target.get("coordinate_bands")
+    if pool is None or c >= len(pool):
+        raise ValueError(f"transport: the target has no {what} {c}")
+    return pool[c]
 
 
 def _metric_maps(sig, U, s):
@@ -1201,27 +1236,30 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         family = (continue_from or {}).get("transport")
     else:
         family = transport
-    tr_fn, c_tr, U_tr = None, None, None
+    tr_fn, tr_key, tr_static = None, None, None
     tr_chunk = max(1, batch_size // 2)       # four density evaluations per pair
     if family is not None:
-        c_tr = int(family["band"])
-        if (int(family["ndim"]) != ndim or c_tr >= len(bands)
-                or not np.isclose(float(family["band_beta"]), band_betas[c_tr])):
+        from .jax_pt_transport import family_kind, family_coords, family_static
+        kind, coords = family_kind(family), family_coords(family)
+        cb = _coordinate_band(target, coords)
+        if int(family["ndim"]) != ndim:
+            raise ValueError("transport: the family was fitted for another dimension")
+        if coords[0] == "band" and not np.isclose(float(family["band_beta"]),
+                                                  band_betas[int(coords[1])]):
             raise ValueError("transport: the family was fitted for other preconditioner "
-                             "bands or another dimension")
+                             "bands")
         if not 0.0 < float(transport_probability) <= 1.0:
             raise ValueError("transport_probability must be in (0, 1]")
         if reestimate_after:
             raise ValueError("transport with reestimate_after: re-estimation changes the "
                              "band coordinates the family was fitted in")
-        tr_fn = cached(("transport", c_tr), lambda: _make_transport_pairs(bands[c_tr]))
-        U_tr = jnp.asarray(family["U"], dtype=dtype)
+        tr_key = ("transport", kind) + tuple(coords)
+        tr_fn = cached(tr_key, lambda: _make_transport_pairs(cb, kind))
+        tr_static = family_static(family, dtype)
         if lvl >= 1:
-            _note(f"[replica exchange] transport swaps with probability "
-                  f"{float(transport_probability):g} per pair (affine, rank "
-                  f"{np.shape(family['U'])[1]}, coordinates of band beta = "
-                  f"{band_betas[c_tr]:g}; strength mean {family['alpha_mean']:g}, "
-                  f"scale {family['alpha_scale']:g})")
+            _note(f"[replica exchange] transport swaps ({kind}) with probability "
+                  f"{float(transport_probability):g} per pair, coordinates {coords[0]} "
+                  f"{int(coords[1])} (beta = {band_betas[int(coords[1])]:g})")
     tr_slots = {"key": None, "arr": None}
 
     def transport_slots():
@@ -1248,15 +1286,15 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             sel = pairs[a:a + tr_chunk]
             pad = np.concatenate([sel, np.full(tr_chunk - len(sel), sel[-1])])
             i, j = jnp.asarray(pad), jnp.asarray(pad + 1)
-            shape = ("transport", c_tr, tr_chunk)
+            shape = tr_key + (tr_chunk,)
             if lvl >= 1 and shape not in seen_shapes:
                 _note(f"[replica exchange] compiling the transport swap, batch {tr_chunk} "
                       "pairs (once per shape)")
             tg = time.time()
-            r_, ti, tj = tr_fn(TH[i], TH[j], sl["m"][i], sl["sig"][i], sl["C"][i], sl["Ci"][i],
-                               sl["m"][j], sl["sig"][j], sl["C"][j], sl["Ci"][j],
+            r_, ti, tj = tr_fn(TH[i], TH[j], {k_: v[i] for k_, v in sl.items()},
+                               {k_: v[j] for k_, v in sl.items()},
                                jnp.asarray(betas[pad], dtype=dtype),
-                               jnp.asarray(betas[pad + 1], dtype=dtype), U_tr)
+                               jnp.asarray(betas[pad + 1], dtype=dtype), tr_static)
             lr[a:a + len(sel)] = np.asarray(r_, dtype=np.float64)[:len(sel)]
             th_i.append(ti[:len(sel)])
             th_j.append(tj[:len(sel)])
@@ -2406,6 +2444,31 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
         return out
 
     bands = make_bands(preconditioners)
+
+    def make_coordinate_bands(pcs):
+        """Each band's amplitude map alone (no linear preconditioner),
+        centred at the reference: the common coordinates of curvature
+        transport families (``("coordinate_band", c)``). Closures only;
+        compiled on first use."""
+        out = []
+        for pc in pcs:
+            lp, con, uncon = model.build_log_posterior_fn(
+                observations, sps, spatial_priors=spatial_priors,
+                amplitude_map=pc.get("amplitude_map"), u_ref="init")
+            if R is None:
+                parts = lp.log_prior_and_likelihood
+            else:
+                def parts(u, lp=lp, con=con):
+                    a, v = lp.log_prior_and_likelihood(u)
+                    r = R(con(u))
+                    return a + r, v - r
+            out.append({"beta": float(pc["beta"]), "to_u": uncon, "to_theta": con,
+                        "parts": parts,
+                        "log_ref": lambda u, f=parts: f(u)[0],
+                        "V": lambda u, f=parts: f(u)[1]})
+        return out
+
+    coordinate_bands = make_coordinate_bands(preconditioners)
     if R is None:
         V_theta, phys_log_ref = phys.log_likelihood, phys.log_prior
     else:
@@ -2440,7 +2503,8 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
     A, snames = summary_matrix(model, regions=regions)
     target = {"ndim": model.ndim, "bands": bands, "V_theta": V_theta,
               "sample_reference": sample_reference, "summary_matrix": A,
-              "summary_names": snames, "slice": slice_cfg}
+              "summary_names": snames, "slice": slice_cfg,
+              "coordinate_bands": coordinate_bands}
     current = {"pcs": preconditioners}
 
     def rebuild(states_by_band):

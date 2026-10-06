@@ -171,6 +171,10 @@ spased/
                             # select / test time blocks; gradient control-variate means, shared
                             # low-rank basis, smoothed over slots, shrunk toward the identity):
                             # fit_pt_transport, fit_scene_pt_transport, evaluate_pt_transport
+                            # (stage 1, negative on the AGN host); curvature prototype:
+                            # build_scene_curvature_transport (per-pixel GN/prior curvature
+                            # blocks, centres and scales from one surrogate),
+                            # select_transport_strength (regional strengths, held-out sweeps)
 ```
 
 ### Parameter System
