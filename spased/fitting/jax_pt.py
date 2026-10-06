@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-05j"
+DRIVER_REVISION = "2026-10-05k"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -296,14 +296,15 @@ def _transport_maps(kind):
 def _make_transport_pairs(band, kind="affine"):
     """Vmapped transport swap proposal for neighbour pairs, in the common
     coordinates ``w`` of ``band`` (``jax_pt_transport``). Per pair: physical
-    states ``x`` (slot ``i``) and ``y`` (slot ``j``), each slot's map arrays
-    ``Si``, ``Sj`` (dicts, :func:`_transport_maps`), temperatures, and the
+    states ``x`` (slot ``i``) and ``y`` (slot ``j``), the pair's two maps
+    ``Si``, ``Sj`` (dicts, :func:`_transport_maps`; from
+    ``jax_pt_transport.transport_pair_arrays``), temperatures, and the
     family's shared arrays ``static``. With ``T = A_j A_i^-1`` the proposal is
     ``x' = T^-1 (y)`` at slot ``i`` and ``y' = T(x)`` at slot ``j``; ``ln r =
     l_i(T^-1 y) + l_j(T x) - l_i(x) - l_j(y)``, ``l_k(w) = log_ref(w) +
     beta_k V(w)`` the tempered density in ``w`` (band Jacobian included;
-    the maps are affine, so their determinants cancel). Identical maps for
-    every slot give the plain swap. Returns ``(ln r, theta for slot i,
+    the maps are affine, so their determinants cancel). ``Si = Sj`` gives
+    the plain swap. Returns ``(ln r, theta for slot i,
     theta for slot j)``; non-finite ``ln r`` as ``-inf``."""
     parts = _band_parts(band)
     to_u, to_theta = band["to_u"], band["to_theta"]
@@ -1263,13 +1264,14 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     tr_slots = {"key": None, "arr": None}
 
     def transport_slots():
-        """The family's per-slot maps on the current ladder (recomputed when
+        """The family's maps of every neighbour pair on the current ladder,
+        ``(left, right)`` indexed by the pair's lower slot (recomputed when
         the temperatures change)."""
         k = np.asarray(betas, dtype=float).tobytes()
         if tr_slots["key"] != k:
-            from .jax_pt_transport import transport_slot_arrays
-            sl = transport_slot_arrays(family, betas)
-            tr_slots["arr"] = {n: jnp.asarray(v, dtype=dtype) for n, v in sl.items()}
+            from .jax_pt_transport import transport_pair_arrays
+            tr_slots["arr"] = tuple({n: jnp.asarray(v, dtype=dtype) for n, v in d_.items()}
+                                    for d_ in transport_pair_arrays(family, betas))
             tr_slots["key"] = k
         return tr_slots["arr"]
 
@@ -1277,7 +1279,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         """Transport proposals for the pairs ``(k, k + 1)``: ``ln r``, the
         proposed physical states for slots ``k`` and ``k + 1``, and the
         compilation seconds spent."""
-        sl = transport_slots()
+        left, right = transport_slots()
         n = len(pairs)
         lr = np.empty(n)
         th_i, th_j = [], []
@@ -1291,8 +1293,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 _note(f"[replica exchange] compiling the transport swap, batch {tr_chunk} "
                       "pairs (once per shape)")
             tg = time.time()
-            r_, ti, tj = tr_fn(TH[i], TH[j], {k_: v[i] for k_, v in sl.items()},
-                               {k_: v[j] for k_, v in sl.items()},
+            r_, ti, tj = tr_fn(TH[i], TH[j], {k_: v[i] for k_, v in left.items()},
+                               {k_: v[i] for k_, v in right.items()},
                                jnp.asarray(betas[pad], dtype=dtype),
                                jnp.asarray(betas[pad + 1], dtype=dtype), tr_static)
             lr[a:a + len(sel)] = np.asarray(r_, dtype=np.float64)[:len(sel)]

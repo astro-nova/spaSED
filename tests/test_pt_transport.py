@@ -16,7 +16,7 @@ pytest.importorskip("blackjax")
 import jax.numpy as jnp
 
 from spased.fitting.jax_pt import replica_exchange, _make_transport_pairs
-from spased.fitting.jax_pt_transport import (transport_slot_arrays, fit_pt_transport,
+from spased.fitting.jax_pt_transport import (transport_pair_arrays, fit_pt_transport,
                                              evaluate_pt_transport, family_kind,
                                              family_static, curvature_family,
                                              select_transport_strength)
@@ -82,11 +82,13 @@ def _family(moments, betas, d, rank=0, rng=None, mean_shift=0.0, log_sig_shift=0
 
 
 def _pairs(fam, band, x, y, i, j, betas):
-    """The driver's pair function on explicit pairs (slots i -> j)."""
-    sl = transport_slot_arrays(fam, betas)
+    """The driver's pair function on explicit neighbour pairs (slots i ->
+    j = i + 1; the maps are indexed by the pair's lower slot)."""
+    assert np.all(np.asarray(j) == np.asarray(i) + 1)
+    L, R = transport_pair_arrays(fam, betas)
     fn = _make_transport_pairs(band, family_kind(fam))
     b = np.asarray(betas, np.float32)
-    return fn(x, y, {k: v[i] for k, v in sl.items()}, {k: v[j] for k, v in sl.items()},
+    return fn(x, y, {k: v[i] for k, v in L.items()}, {k: v[i] for k, v in R.items()},
               b[i], b[j], family_static(fam, jnp.float32))
 
 

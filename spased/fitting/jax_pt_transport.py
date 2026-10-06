@@ -61,7 +61,7 @@ import jax.numpy as jnp
 from ..utils.jax_dtype import float_dtype as _float_dtype
 
 __all__ = ["fit_pt_transport", "fit_scene_pt_transport", "evaluate_pt_transport",
-           "transport_slot_arrays", "curvature_family", "build_scene_curvature_transport",
+           "transport_pair_arrays", "curvature_family", "build_scene_curvature_transport",
            "select_transport_strength"]
 
 
@@ -121,12 +121,17 @@ def family_static(family, dtype):
     return jnp.asarray(family["U"], dtype=dtype)
 
 
-def transport_slot_arrays(family, betas):
-    """Each slot's map on a ladder (NumPy float32, leading axis = slot), as
-    :func:`spased.fitting.jax_pt._transport_maps` takes them."""
+def transport_pair_arrays(family, betas):
+    """The maps of every neighbour pair ``(k, k + 1)`` of a ladder: ``(left,
+    right)``, dicts of NumPy float32 arrays with leading axis ``k`` (N - 1),
+    as :func:`spased.fitting.jax_pt._transport_maps` takes them; the pair's
+    transport is ``T = A_right A_left^-1``. Affine families: each slot's own
+    map. Curvature families: the surrogate at ``beta_k`` and at ``beta_k +
+    alpha (beta_{k+1} - beta_k)`` with the pair's strength ``alpha``."""
     if family_kind(family) == "blocks":
-        return _block_slot_arrays(family, betas)
-    return _affine_slot_arrays(family, betas)
+        return _block_pair_arrays(family, betas)
+    sl = _affine_slot_arrays(family, betas)
+    return ({k: v[:-1] for k, v in sl.items()}, {k: v[1:] for k, v in sl.items()})
 
 
 def _affine_slot_arrays(family, betas):
@@ -165,49 +170,53 @@ def transport_strength(family, betas):
     return out
 
 
-def _block_surrogate(family, betas, alpha):
-    """Per slot and pixel the surrogate precision ``P`` (N, n_pix, k, k) and
-    linear term ``b`` (N, n_pix, k): ``Q + beta H`` and ``g_q + beta g_V``,
-    each interpolated toward the ``beta = 1`` surrogate by ``1 - alpha``."""
+def _block_maps(family, betas):
+    """Per temperature (leading axis) and pixel the surrogate Gaussian
+    ``N(mu_p, P_p^-1)`` with ``P = Q + beta H`` and centre ``y0 + P^-1 (g_q +
+    beta g_V)``: ``mu`` (n, d; ``y0`` outside the blocks), ``G`` = the
+    symmetric ``P^-1/2`` and ``F = G^-1`` (n, n_pix, k, k); eigenvalues of
+    ``P`` floored at ``eig_floor`` times the largest."""
     Q = np.asarray(family["Q"], dtype=np.float64)
     H = np.asarray(family["H"], dtype=np.float64)
     gq = np.asarray(family["g_q"], dtype=np.float64)
     gV = np.asarray(family["g_V"], dtype=np.float64)
-    b = np.asarray(betas, dtype=float)[:, None, None, None]
-    a = np.asarray(alpha, dtype=float)[:, None, None, None]
-    beff = 1.0 + a * (b - 1.0)                # alpha = 0: every slot at beta = 1
-    P = Q[None] + beff * H[None]
-    lin = gq[None] + beff[..., 0] * gV[None]
-    return P, lin
-
-
-def _block_slot_arrays(family, betas):
-    """``mu`` (N, d), ``G`` and ``F`` (N, n_pix, k, k): per pixel the
-    surrogate Gaussian ``N(mu_p, P_p^-1)``, ``G = L^-T`` (``P = L L^T``) and
-    ``F = G^-1 = L^T``; eigenvalues of ``P`` floored at ``floor`` times the
-    largest. Outside the pixel blocks ``mu`` is 0 and the maps are the
-    identity. Interpolating the surrogate's temperature (``beta_eff = 1 +
-    alpha (beta - 1)``) keeps centre and scale from the same surrogate at
-    every strength; ``alpha = 0`` gives every slot the same map (plain
-    swaps)."""
-    betas = np.asarray(betas, dtype=float)
-    alpha = transport_strength(family, betas)
-    P, lin = _block_surrogate(family, betas, alpha)
+    b = np.asarray(betas, dtype=float)
+    P = Q[None] + b[:, None, None, None] * H[None]
+    lin = gq[None] + b[:, None, None] * gV[None]
     w, V = np.linalg.eigh(0.5 * (P + np.swapaxes(P, -1, -2)))
     floor = float(family.get("eig_floor", 1e-6))
     w = np.maximum(w, floor * np.maximum(w.max(axis=-1, keepdims=True), 1e-300))
-    # P^-1 lin (centre), and a square root with G G^T = P^-1: G = V diag(w^-1/2) V^T
     Vt = np.swapaxes(V, -1, -2)
     mu_b = np.einsum("...jk,...k->...j", V, np.einsum("...jk,...k->...j", Vt, lin) / w)
     y0 = np.asarray(family["y0"], dtype=np.float64)
     idx = np.asarray(family["pixel_blocks"])
-    N = len(betas)
-    mu = np.zeros((N, int(family["ndim"])))
+    mu = np.repeat(y0[None], len(b), axis=0)
     mu[:, idx] = y0[idx][None] + mu_b
     G = (V / np.sqrt(w)[..., None, :]) @ Vt
     F = (V * np.sqrt(w)[..., None, :]) @ Vt
     return {"mu": mu.astype(np.float32), "G": G.astype(np.float32),
             "F": F.astype(np.float32)}
+
+
+def _pair_betas(betas):
+    """A representative temperature per neighbour pair for its strength:
+    the geometric mean, or the upper temperature when the lower is 0."""
+    b = np.asarray(betas, dtype=float)
+    lo, hi = b[:-1], b[1:]
+    return np.where(lo > 0, np.sqrt(np.maximum(lo, 1e-300) * hi), hi)
+
+
+def _block_pair_arrays(family, betas):
+    """Pair ``k``: the surrogate at ``beta_k`` (left) and at ``beta_k + alpha_k
+    (beta_{k+1} - beta_k)`` (right), ``alpha_k`` the strength at the pair's
+    temperature. ``alpha = 1``: the surrogate's full transport from
+    ``beta_k`` to ``beta_{k+1}``; ``alpha = 0``: the identity (plain swap);
+    in between, part of the way (monotone in ``alpha``)."""
+    b = np.asarray(betas, dtype=float)
+    a = np.clip(transport_strength(family, _pair_betas(b)), 0.0, 1.0)
+    left = _block_maps(family, b[:-1])
+    right = _block_maps(family, b[:-1] + a * (b[1:] - b[:-1]))
+    return left, right
 
 
 def curvature_family(Q, H, g_q, g_V, y0, pixel_blocks, ndim, coords,
@@ -226,7 +235,9 @@ def curvature_family(Q, H, g_q, g_V, y0, pixel_blocks, ndim, coords,
     them accepted.
 
     ``alpha_betas`` / ``alpha_values``: strengths at a few temperatures
-    (interpolated in ``ln beta``); default 1 everywhere."""
+    (interpolated in ``ln beta``; default 1 everywhere): a pair ``(k, k + 1)``
+    uses the surrogate's transport from ``beta_k`` to ``beta_k + alpha
+    (beta_{k+1} - beta_k)`` (:func:`transport_pair_arrays`)."""
     pb = np.asarray(pixel_blocks)
     vals = np.ones(len(alpha_betas)) if alpha_values is None else alpha_values
     return {"version": 1, "kind": "blocks", "coords": tuple(coords), "ndim": int(ndim),
@@ -365,8 +376,8 @@ def _edge_lr(family, pair_fn, X, betas, bs):
     are the states the slots held at the same sweep (what a swap there
     would have seen)."""
     dtype = _float_dtype()
-    sl = {k_: jnp.asarray(v, dtype=dtype)
-          for k_, v in transport_slot_arrays(family, betas).items()}
+    L, R = ({k_: jnp.asarray(v, dtype=dtype) for k_, v in d_.items()}
+            for d_ in transport_pair_arrays(family, betas))
     static = family_static(family, dtype)
     n, N, d = X.shape
     t = np.repeat(np.arange(n), N - 1)
@@ -377,9 +388,9 @@ def _edge_lr(family, pair_fn, X, betas, bs):
         sel = np.arange(a, min(len(k), a + bs))
         p = np.concatenate([sel, np.full(bs - len(sel), sel[-1])])
         i, j, tt = k[p], k[p] + 1, t[p]
-        ij, jj = jnp.asarray(i), jnp.asarray(j)
-        r_, _, _ = pair_fn(X[tt, i], X[tt, j], {k_: v[ij] for k_, v in sl.items()},
-                           {k_: v[jj] for k_, v in sl.items()}, b[i], b[j], static)
+        ij = jnp.asarray(i)                     # pair index = lower slot
+        r_, _, _ = pair_fn(X[tt, i], X[tt, j], {k_: v[ij] for k_, v in L.items()},
+                           {k_: v[ij] for k_, v in R.items()}, b[i], b[j], static)
         lr[sel] = np.asarray(r_, dtype=np.float64)[:len(sel)]
     return np.where(np.isfinite(lr), lr, -np.inf).reshape(n, N - 1)
 
