@@ -6,20 +6,32 @@ Spatially-resolved SED fitting: fit all pixels of multi-wavelength galaxy images
 
 The user wants one adaptive global posterior sampler across images and supported
 priors, without manually identifying regions, sampling them separately, or merging
-them with unknown weights. The current development candidate is non-reversible
-replica exchange using the existing local kernels; its efficiency is still to be
-tested. Follow **Current development decision** at the top of
-`mcmc_investigation_new.md` when older investigation work orders conflict.
+them with unknown weights. **`new_plan.md` is the active sampler work order:**
+continue its current stage and follow its stage gates. Investigation documents
+(`mcmc_investigation_new.md`, its full archive, and the geometry investigations)
+and the local-fitting recipe below provide background, not competing next steps.
+The replica-exchange driver, correctness tests and initial AGN host pilot already
+exist; the active experiment is state-dependent compensated collective moves
+inside replica exchange, evaluated on both images before production adoption.
+
+Preserve the plan's HMC/amplitude-map/low-rank-metric baseline, emulator and
+scientific priors. Keep the ladder as the global exploration mechanism; changes
+to the ladder or reference and an NCMC wrapper follow the scope gates in
+`new_plan.md`. Use the same adaptation and evaluation rules on both images.
+Known basin labels may be used for diagnostics, but must not determine the
+proposal menu or require a catalogue of previously discovered basins.
+Freeze adapted settings for production; state-dependent compensation must still
+be recomputed at the current state, not frozen at a reference point.
 
 Do not make a cold-chain convergence check a prerequisite for building the global
-sampler. Dispersed-start beta=1 checks are optional local-kernel validation: agreement
-does not establish unimodality or complete exploration, and disagreement does not
-establish distinct posterior modes. Multistart may supply geometry and initial
-states; it does not determine how many regions exist or whether global sampling
-is needed. The next deliverable is the replica-exchange driver and correctness
-tests, then a bounded full-ladder pilot on both images with the same adaptation
-rules. Resolve unsupported model/prior components explicitly rather than changing
-the scientific prior to suit the sampler.
+sampler or require proof that cold NUTS fails before pursuing global exploration.
+This does not waive the comparative kernel tests in `new_plan.md` (including
+E1–E3 when their stage is reached). Agreement across starts does not establish
+unimodality or complete exploration, and disagreement does not establish distinct
+posterior modes. Multistart may supply geometry and initial states; it does not
+determine how many regions exist or whether global sampling is needed. Resolve
+unsupported model/prior components explicitly rather than changing the scientific
+prior to suit the sampler.
 
 ## What This Project Does
 
@@ -193,14 +205,16 @@ For a 10x10 grid, typical ndim ~900. JAX+NUTS is recommended for grids >= 10x10.
 
 ### Existing local fitting pipeline (available implementation)
 
-This describes the existing local-sampling API, not the global development goal
-above. Four separate calls allow each output to be inspected before the next
-(EXAMPLES.md section 2, docs/guide/fitting/):
+This describes the available local-sampling API and its historical regional
+workflow. Separate regional inference is not the deliverable or a fallback for
+the active global-sampler task; follow `new_plan.md`. These calls remain useful
+for initialization and local diagnostics (EXAMPLES.md section 2,
+docs/guide/fitting/):
 
 1. `run_multistart_optimize` — staged (logmass first) L-BFGS from the current theta + 9 dispersed galaxy-wide starts (`n_starts=10`), `tol=1e-4`, `n_recenter=1`, `maxiter=5000` (tested: within 2 lnP of tol=1e-6 at ~half the time; tol=1e-4 without recentering stopped ~350 lnP short; tol=1e-3 stopped after 30–100 iterations next to the starts, so all 10 looked distinct); groups optima by regional means (`region_tol=0.2` prior scales), then merges optima whose straight connecting path dips < `barrier_tol=50` (flat ridges such as delayed-τ tage–tau, where runs stop at different points) and prints how many distinct optima (candidate regions) it found with their regional means (`success=False` is common in float32 at a usable optimum).
 2. `prepare_sampling(obs, model, sps, map_result)` — Jacobian-adjusted reference from the best optimum (left in `model.theta`), `mass_chol` + `coarse_correction` there, `assess_inverse_mass_matrix` (cond ~100 good), and `chain_starts` (one per distinct optimum; `n_reference_chains=1` adds a reference + jitter chain, useful with a single optimum).
 3. `run_jax_nuts(..., warmup_only=True)` per chain start (`num_warmup=1000` default: outskirt params need >750 iterations to settle from the reference) → picklable result with `trace`; `compare_chains` on the traces diagnoses drift and disagreement between starts, which do not by themselves establish distinct posterior regions.
-4. `run_jax_nuts(..., warmup_result=w)` for one chain per region (a second only as a stuck-chain check), extended in chunks with `continue_from=result["continue_from"]` (exact continuation, picklable). Regions are reported separately; their weights can't be computed cheaply (fitted-map/BAR and Laplace both fail by thousands of nats in ~24k dims).
+4. `run_jax_nuts(..., warmup_result=w)`, extended in chunks with `continue_from=result["continue_from"]` (exact continuation, picklable). Historically, one chain per region was reported separately (a second was used as a stuck-chain check); this did not provide global posterior weights. Fitted-map/BAR and Laplace weight estimates failed by thousands of nats in ~24k dims. Use the active plan's chain counts, starts and evaluation protocol for current experiments.
 
 `slice_moves="auto"` (default): collective slice moves on whenever the model has free spatial params (~2× ESS/h on the slowest regional summaries, +7–18% per iteration; they don't cross regions). Historical budget before the new photometry emulator: one chain saturated the GPU; 69×69 ≈ 2.7 s/iteration with T (~130 leapfrog steps). The new emulator does benefit from batching; use current measurements in `mcmc_investigation_new.md`. Historical background: `nuts_geometry_investigation.md`.
 
@@ -212,6 +226,7 @@ above. Four separate calls allow each output to be inspected before the next
 - **`mass_chol`**: per-pixel block-diagonal stretch `u = L^{-T} w` on the spatial parameter axis. Captures intra-pixel parameter correlations (mass-age-dust degeneracies). Estimate via `estimate_block_diag_inverse_mass_matrix` in `jax_sampling.py` (Hutchinson with structured Rademacher: `E[(Hv)_i v_i^T] = H_ii`, then per-pixel Cholesky). When `mass_chol` is supplied without an explicit IMM, `run_jax_nuts` defaults to identity IMM with step-size-only adaptation.
 
 - **`shared_coupling`** (experimental, requires `mass_chol`, not with `whiten_gmrf`): extends the block transform to the free shared params: `u_s = L_S^{-T} w_s`, `u_i = L_i^{-T} w_i - K_i u_s`. `K_i` is the per-pixel change that compensates a shared change at the **photometry level** (damped weighted LS `G_i K_i ≈ h_i`; exact before the PSF ⇒ exact in every image), so shared steps follow the global shared/pixel degeneracy (e.g. mass-to-light). `L_S = chol(S)`, with `S` the Rayleigh-Ritz curvature along `e_s - K e_s` (GN Gram matrix of the residual photometry through PSF+rebin, plus exact prior HVPs, PSD-clipped). Never use `A - B^T D_block^{-1} B`: with block-diagonal `D` it is not a Schur complement (PSF/GMRF couple pixels) and is indefinite by ~the PSF area. Build with `estimate_gn_block_diag_imm_fast(..., shared_coupling=True)` → `info["shared_coupling"]` (diagnostics: `step_gain`, `residual_fraction`, `k_regularized_fraction`). `S ≥ S_true` only within that curvature model — no guarantee on the full geometry; A/B on ESS/s. `run_jax_nuts` stores the full transform in `warmup_result` and reuses/validates it on resume.
+  **Measured status (2026-10-06):** the fixed K ≠ 0 photometric coupling was neutral against K = 0 in the AGN host relaxation screen at β ≈ 0.02 and 1. It remains experimental, not the production default. This fixed-reference transform is distinct from the state-dependent compensated moves proposed in `new_plan.md`; its API description is not a work order to repeat the completed comparison.
 - **`coarse_correction`**: coarse-grid (two-level) correction in front of `mass_chol`, `z = T y`, `T = I + V (S^{-1/2} - I) V^T`, with `V` piecewise constant over `patch x patch` cells (one column per block slot and cell, `coarse_patch_basis`) and `S = V^T A V` the coarse curvature in the `mass_chol` coordinates (`estimate_coarse_correction`, one HVP per coarse unknown, ~1000 for 5 params on 69x69; `curvature="gauss-newton"` (default in `build_tempered_preconditioners`) uses `J^T W J` + PSD-projected prior/Jacobian for builds away from a mode; `S` is regularized: non-positive eigenvalues keep the per-pixel metric, positive ones floored at `1/max_stretch²`, default stretch ≤ 30). Per-pixel blocks miss curvature that adds up over many pixels (PSF-coupled smooth modes, GMRF-held soft modes in faint regions); in the investigated fit `mass_chol` alone left cond >= 3.8e3 and saturated trees, with T cond ~120. Build `mass_chol` and T at the same reference; stored/validated in `warmup_result`.
 - **`u_ref`** (or `center_at_init=True` in `run_jax_nuts`): affine recentering of the sampling space on a reference point plus delta-chi2 evaluation of the data term. Pure numerics — see the Precision section. Composition order: `u = u_ref + whiten(mass_transform(T(s)))`.
 - **Reference point**: when the physical MAP puts parameters on prior bounds (common for prior-dominated spatial params), use `run_jax_optimize(..., jacobian=True)` started from the MAP: the optimum of the sampler-coordinate density, interior, with clean geometry. Find the MAP itself with `run_multistart_optimize` (staged, dispersed starts): a single run from the pipeline init can stop in a narrow local optimum. Compare chains from distinct optima/dispersed starts with `diagnostics.compare_chains`; NUTS does not cross between well-separated posterior regions.

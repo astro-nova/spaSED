@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-06b"
+DRIVER_REVISION = "2026-10-06c"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -2742,6 +2742,42 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
     kwargs.setdefault("call_start", call_start)
     return replica_exchange(target, init_theta=theta_ref, continue_from=continue_from,
                             result_extras=extras, verbose=lvl, **kwargs)
+
+
+def tempered_transition_log_ratio(betas, V_down, V_up):
+    """Log acceptance ratio of a tempered transition (Neal 1996).
+
+    For tempered densities ``p_i ∝ q exp(beta_i V)`` along an excursion
+    ``betas[0]`` (the current temperature) ... ``betas[n]`` (the turning
+    point): ``x̂_0 = x``, ``x̂_i = T_i(x̂_{i-1})`` for ``i = 1..n``,
+    ``x̌_n = x̂_n``, ``x̌_{i-1} = T_i(x̌_i)`` for ``i = n..1``, proposal
+    ``x̌_0``; each ``T_i`` reversible with respect to ``p_i`` (the same
+    kernel on both legs; for a composition, the reverse order on the way
+    back). The ratio is
+    ``prod_{i=0}^{n-1} p_{i+1}(x̂_i)/p_i(x̂_i) * prod_{i=1}^{n} p_{i-1}(x̌_i)/p_i(x̌_i)``;
+    the normalizing constants cancel.
+
+    Parameters
+    ----------
+    betas : (n + 1,)
+    V_down : (n, ...)
+        ``V(x̂_0) .. V(x̂_{n-1})``: each state before its downward kernel.
+    V_up : (n, ...)
+        ``V(x̌_n) .. V(x̌_1)``: each state before its upward kernel, in the
+        order applied.
+
+    Returns
+    -------
+    log ratio, shape ``(...)``: accept ``x̌_0`` with ``min(1, exp(.))``.
+    """
+    b = np.asarray(betas, dtype=float)
+    db = np.diff(b)                                   # beta_i - beta_{i-1}, i = 1..n
+    V_down = np.asarray(V_down, dtype=float)
+    V_up = np.asarray(V_up, dtype=float)
+    if V_down.shape[0] != db.size or V_up.shape[0] != db.size:
+        raise ValueError("V_down and V_up need one entry per step of the excursion")
+    return (np.tensordot(db, V_down, axes=(0, 0))
+            + np.tensordot(-db[::-1], V_up, axes=(0, 0)))
 
 
 # per-sweep production records and statistics derived from them (not carried

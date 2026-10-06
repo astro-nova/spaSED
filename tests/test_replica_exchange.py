@@ -484,6 +484,53 @@ def test_fixed_temperature_chains_without_exchange():
     assert np.all(np.abs(x.mean(axis=0) - mean) < 0.3 * sd)
 
 
+def test_tempered_transition_log_ratio():
+    """Neal's tempered transitions with the log ratio: identity kernels give
+    ratio 1; with reversible random-walk kernels the move alone samples an
+    unequal-weight bimodal posterior (separated far beyond the random walk's
+    reach at beta = 1) with the right weights."""
+    from spased.fitting.jax_pt import tempered_transition_log_ratio
+    tau, mu, s, w = 4.0, 3.0, 0.25, np.array([0.3, 0.7])
+    V = lambda x: np.log(w[0] * np.exp(-0.5 * ((x + mu) / s) ** 2)
+                         + w[1] * np.exp(-0.5 * ((x - mu) / s) ** 2))
+    betas = np.geomspace(1.0, 1e-3, 30)
+    # identity kernels: x̌_0 = x and the ratio is exactly 1
+    x = np.array([2.9, -3.1])
+    n = len(betas) - 1
+    np.testing.assert_allclose(
+        tempered_transition_log_ratio(betas, np.tile(V(x), (n, 1)), np.tile(V(x), (n, 1))),
+        0.0, atol=1e-12)
+    rng = np.random.default_rng(0)
+    m = 2000                                          # chains in parallel
+
+    def kernel(x, b, steps=10):
+        """random-walk Metropolis, reversible for q exp(b V), q = N(0, tau^2)"""
+        sd = 1.0 / np.sqrt(1.0 / tau**2 + b / s**2)
+        for _ in range(steps):
+            y = x + 2.0 * sd * rng.standard_normal(x.shape)
+            lr = (-0.5 * (y**2 - x**2) / tau**2) + b * (V(y) - V(x))
+            x = np.where(np.log(rng.uniform(size=x.shape)) < lr, y, x)
+        return x
+
+    x = np.where(rng.uniform(size=m) < 0.5, -mu, mu) + s * rng.standard_normal(m)
+    for _ in range(80):
+        xh, Vd = x.copy(), []
+        for i in range(1, n + 1):
+            Vd.append(V(xh)); xh = kernel(xh, betas[i])
+        xc, Vu = xh, []
+        for i in range(n, 0, -1):
+            Vu.append(V(xc)); xc = kernel(xc, betas[i])
+        lr = tempered_transition_log_ratio(betas, Vd, Vu)
+        acc = np.log(rng.uniform(size=m)) < lr
+        x = np.where(acc, xc, x)
+        x = kernel(x, 1.0, steps=2)                   # ordinary moves at beta = 1
+    p1 = np.mean(x > 0)
+    exact = w[1] / w.sum()          # equal prior mass at +-mu: weights carry over
+    assert abs(p1 - exact) < 0.04, (p1, exact)
+    with pytest.raises(ValueError):
+        tempered_transition_log_ratio(betas, Vd[:-1], Vu)
+
+
 def test_lowrank_to_diag_keeps_the_fitted_diagonal():
     """Continuing a low-rank checkpoint with metric="diag" is the diagonal-only
     counterpart: same diagonal, no low-rank directions (not the band
