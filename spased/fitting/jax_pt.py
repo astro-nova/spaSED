@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-05k"
+DRIVER_REVISION = "2026-10-06a"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -745,6 +745,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                      metric="fixed", metric_rank=16, metric_window=32, metric_cutoff=2.0,
                      metric_max_stretch=30.0, metric_shrinkage=5.0, keep_warmup_states=0,
                      shared_kernel=True, transport="inherit", transport_probability=0.5,
+                     exchange=True,
                      stop_after_sweeps=None, call_start=None, compilation_cache=True,
                      rng_seed=0, verbose=1):
     """Adaptive non-reversible replica exchange on a generic target.
@@ -920,6 +921,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         (no gradient) per pair, i.e. two per replica, per sweep
         (``transport_seconds``). ``"inherit"``: the family of
         ``continue_from`` if it has one, else none; None: plain swaps only.
+    exchange : bool
+        False: no swaps (diagnostic; production only, e.g. fixed-temperature
+        chains from :func:`fixed_temperature_start`): every slot keeps its
+        temperature and only the local update runs.
     keep_warmup_states : int
         If > 0, every ``keep_warmup_states``-th sweep of each ladder round's
         second half keeps every slot's physical state after the local moves
@@ -1095,12 +1100,18 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         betas = np.array(continue_from["betas"], dtype=float)
         eps = np.array(continue_from["step_size"], dtype=float)
         TH = jnp.asarray(st["theta"], dtype=dtype)
-        V = np.array(st["V"], dtype=float)
-        if "S" in st:
+        if st.get("V") is None:                 # new states (fixed_temperature_start)
+            V, S_cur = observe_all(TH)
+            V, S_cur = np.array(V, dtype=float), np.array(S_cur, dtype=float)
+            sd_ref = np.asarray(st["sd_ref"], dtype=float)
+            indep_mask = np.asarray(st["independence_mask"], dtype=bool)
+        elif "S" in st:
+            V = np.array(st["V"], dtype=float)
             S_cur = np.array(st["S"], dtype=float)
             sd_ref = np.asarray(st["sd_ref"], dtype=float)
             indep_mask = np.asarray(st["independence_mask"], dtype=bool)
         else:                                   # result of an older version
+            V = np.array(st["V"], dtype=float)
             _, S_cur = observe_all(TH)
             sd_ref = np.ones(S_cur.shape[1])
             indep_mask = np.zeros(len(betas), bool)
@@ -1521,7 +1532,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             _da_update(da, acc, float(target_acceptance), np.arange(N) > 0)
             eps[:] = np.exp(da["log_eps"])
         # DEO swaps
-        pairs = np.arange(sweep_index % 2, N - 1, 2)
+        pairs = (np.arange(sweep_index % 2, N - 1, 2) if exchange
+                 else np.zeros(0, dtype=int))
         logr = (betas[pairs + 1] - betas[pairs]) * (V[pairs] - V[pairs + 1])
         logr = np.where(np.isfinite(logr), logr, -np.inf)
         p_acc = np.exp(np.minimum(0.0, logr))
@@ -1628,6 +1640,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                             "shared_kernel": band_P is not None,
                             "transport": family is not None,
                             "transport_probability": float(transport_probability),
+                            "exchange": bool(exchange),
                             "driver_revision": DRIVER_REVISION},
                "transport": family,
                "ladder_capped": any(r.get("capped", False) for r in rounds)}
@@ -1694,6 +1707,9 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     # ---- warmup: ladder rounds, then step sizes on the final ladder ---------
     phases = [(int(n), True) for n in warmup_rounds] + [(int(step_adapt_sweeps), False)]
     in_warmup = continue_from is None or warm_state is not None
+    if in_warmup and not exchange:
+        raise ValueError("exchange=False is a production diagnostic: continue from a "
+                         "production result (e.g. fixed_temperature_start)")
     if in_warmup:
         r0 = 0 if warm_state is None else int(warm_state["round"])
         for r in range(r0, len(phases)):
@@ -2697,6 +2713,87 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
     kwargs.setdefault("call_start", call_start)
     return replica_exchange(target, init_theta=theta_ref, continue_from=continue_from,
                             result_extras=extras, verbose=lvl, **kwargs)
+
+
+# per-sweep production records and statistics derived from them (not carried
+# into a fixed-temperature start)
+_PRODUCTION_RECORDS = (
+    "V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob", "move_local",
+    "move_swap", "independence_p", "hmc_steps", "local_change", "kernel_change",
+    "swap_prob_plain", "swap_prob_transport", "swap_transport", "transport_seconds",
+    "groups", "top_summaries", "lockstep_efficiency", "seconds", "summaries",
+    "summary_sweeps", "samples", "sample_sweeps", "ladder_samples", "ladder_sweeps",
+    "rejection", "Lambda", "round_trips", "tours", "tour_sweeps", "exploration_unresolved",
+    "unresolved_reasons", "stopped_early", "budget_overrun", "band_of_slot")
+
+
+def fixed_temperature_start(result, slots, theta, match_steps=True, burn_in=0):
+    """Fixed-temperature chains from a production result (diagnostic).
+
+    Returns a production-phase ``continue_from`` whose replicas are chains at
+    the temperatures of ``slots`` of ``result`` (repeats allowed; slot 0, the
+    reference, is kept as slot 0), started from ``theta`` (one row per
+    chain), each with its slot's step size, adapted metric and integration
+    time. Continue it with ``exchange=False`` to measure local relaxation
+    alone (no swaps, no independence proposals); per-sweep records start
+    empty, the frozen ladder and rounds are kept.
+
+    Parameters
+    ----------
+    result : dict
+        A production result or checkpoint of :func:`run_replica_exchange`.
+    slots : array of int
+        Source slot of each chain (>= 1, non-decreasing in beta).
+    theta : array (n_chains, ndim)
+        Starting states (e.g. rows of ``result["ladder_samples"]``).
+    match_steps : bool
+        Set each chain's integration time so that ``hmc_length_scale`` as in
+        ``result`` reproduces the median leapfrog count its slot used in
+        ``result``'s production (batches there mix temperatures, so a
+        per-slot batch would otherwise use a different count). A different
+        ``hmc_length_scale`` then scales that count.
+    burn_in : int
+        Production sweeps of ``result`` skipped for ``match_steps``.
+    """
+    st = result["state"]
+    if st.get("phase") != "production":
+        raise ValueError("fixed_temperature_start: needs a production result")
+    slots = np.asarray(slots, dtype=int).ravel()
+    theta = np.atleast_2d(np.asarray(theta))
+    betas = np.asarray(result["betas"], dtype=float)
+    if slots.size == 0 or slots.min() < 1 or slots.max() >= len(betas):
+        raise ValueError("fixed_temperature_start: slots must lie in 1 .. n_replicas - 1")
+    if np.any(np.diff(betas[slots]) < 0):
+        raise ValueError("fixed_temperature_start: slots must be ordered by beta")
+    if theta.shape[0] != slots.size:
+        raise ValueError("fixed_temperature_start: one theta row per slot")
+    if st.get("T_hmc") is None:
+        raise ValueError("fixed_temperature_start: the result has no HMC integration times")
+    keep = np.concatenate([[0], slots])
+    eps = np.asarray(result["step_size"], dtype=float)[keep]
+    T = np.asarray(st["T_hmc"], dtype=float)[keep].copy()
+    if match_steps and len(result.get("hmc_steps", [])):
+        L = np.asarray(result["hmc_steps"], dtype=float)[int(burn_in):]
+        scale = float(result["settings"]["hmc_length_scale"])
+        T[1:] = np.median(L[:, slots], axis=0) * eps[1:] / scale
+    met = dict(st.get("metric") or {})
+    if met.get("sig") is not None:
+        met = {"version": met.get("version", 0),
+               **{k: np.asarray(met[k])[keep] for k in ("sig", "U", "s")}}
+    th_all = np.asarray(st["theta"])
+    n = len(keep)
+    state = {"phase": "production",
+             "theta": np.concatenate([th_all[:1], theta.astype(th_all.dtype)]),
+             "V": None, "S": None, "sd_ref": np.asarray(st["sd_ref"]),
+             "identity": np.arange(n), "last_end": np.full(n, -1),
+             "independence_mask": np.zeros(n, bool), "T_hmc": T, "metric": met,
+             "key": st["key"], "rng_state": st["rng_state"], "sweep": 0, "warm": None}
+    out = {k: v for k, v in result.items()
+           if k not in _PRODUCTION_RECORDS and k not in ("state", "betas", "step_size",
+                                                          "n_replicas", "timing")}
+    out.update(betas=betas[keep], step_size=eps, n_replicas=n, timing={}, state=state,
+               source_slots=slots)
+    return out
 
 
 # ---------------------------------------------------------------------------

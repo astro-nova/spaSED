@@ -17,7 +17,8 @@ try:
     from .jax_pt import (replica_exchange, run_replica_exchange,
                          build_tempered_preconditioners, reestimate_preconditioners,
                          pt_feasibility, project_pt_cost, pt_report, compare_pt_runs, pt_emulator_check,
-                         clear_kernel_cache, DRIVER_REVISION)
+                         clear_kernel_cache, fixed_temperature_start,
+                         DRIVER_REVISION)
     from .jax_pt_transport import (fit_pt_transport, fit_scene_pt_transport,
                                    evaluate_pt_transport, build_scene_curvature_transport,
                                    select_transport_strength)
@@ -44,7 +45,7 @@ __all__ = ["fit_model", "lnprobfn",
            "find_degeneracies", "build_ridges", "make_transport_moves",
            "region_occupancy", "heat_capacity", "transport_move_costs",
            "run_batched_nuts", "compare_starts", "global_sampler_preflight",
-           "replica_exchange", "run_replica_exchange", "build_tempered_preconditioners",
+           "replica_exchange", "run_replica_exchange", "fixed_temperature_start", "build_tempered_preconditioners",
            "reestimate_preconditioners", "pt_feasibility", "project_pt_cost",
            "pt_report", "compare_pt_runs", "pt_emulator_check", "clear_kernel_cache",
            "DRIVER_REVISION",

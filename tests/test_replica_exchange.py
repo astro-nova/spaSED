@@ -437,6 +437,53 @@ def test_continuing_twice_from_one_result_is_identical():
     np.testing.assert_array_equal(a["step_size"], b["step_size"])
 
 
+def test_fixed_temperature_chains_without_exchange():
+    """fixed_temperature_start + exchange=False: chains keep their source
+    slots' temperatures, step sizes and (matched) leapfrog counts, nothing
+    swaps, and the beta = 1 chains sample the posterior; exchange=False
+    refuses a run that would start in warmup."""
+    from spased.fitting.jax_pt import fixed_temperature_start
+    d, tau = 4, 3.0
+    rng = np.random.default_rng(0)
+    C = 0.09 * (0.1 * np.eye(d) + 0.9 * np.ones((d, d)))
+    m = rng.normal(size=d)
+    P_like = np.linalg.inv(C)
+    cov = np.linalg.inv(P_like + np.eye(d) / tau**2)
+    mean = cov @ P_like @ m
+    log_q, sample = _gaussian_reference(tau, d)
+    P_j, m_j = jnp.asarray(P_like, jnp.float32), jnp.asarray(m, jnp.float32)
+    V = lambda th: -0.5 * (th - m_j) @ P_j @ (th - m_j)
+    target = {"ndim": d, "V_theta": V, "sample_reference": sample,
+              "bands": [_linear_band(1.0, mean, np.linalg.cholesky(cov), log_q, V),
+                        _linear_band(0.01, np.zeros(d), np.full(d, tau), log_q, V)]}
+    kw = dict(SMALL, local_kernel="hmc", metric="lowrank")
+    base = replica_exchange(target, num_sweeps=200, rng_seed=3, **kw)
+    N = base["n_replicas"]
+    k_mid = N // 2
+    slots = np.array([k_mid] * 4 + [N - 1] * 4)
+    th = np.asarray(base["state"]["theta"])[np.array([k_mid] * 4 + [k_mid] * 4)]
+    start = fixed_temperature_start(base, slots, th)
+    with pytest.raises(ValueError):
+        replica_exchange(target, num_sweeps=5, exchange=False,
+                         **dict(kw, batch_size=4))
+    res = replica_exchange(target, num_sweeps=400, continue_from=start, exchange=False,
+                           trace_every=1, **dict(kw, batch_size=4))
+    assert not res["settings"]["exchange"]
+    np.testing.assert_array_equal(res["betas"][1:], base["betas"][slots])
+    np.testing.assert_array_equal(res["step_size"][1:], base["step_size"][slots])
+    assert np.all(res["identity"] == np.arange(len(slots) + 1))
+    assert np.all(np.isnan(res["swap_prob"]))
+    # one batch per source slot: each chain runs its slot's median leapfrog count
+    L_base = np.median(base["hmc_steps"][:, slots], axis=0)
+    L_run = np.median(res["hmc_steps"][:, 1:], axis=0)
+    np.testing.assert_allclose(L_run, L_base, rtol=0.25)
+    # beta = 1 chains (started at a hotter slot's states) sample the posterior
+    S = np.asarray(res["summaries"])[100:, 5:]              # summaries are theta here
+    x = S.reshape(-1, d)
+    sd = np.sqrt(np.diag(cov))
+    assert np.all(np.abs(x.mean(axis=0) - mean) < 0.3 * sd)
+
+
 def test_lowrank_to_diag_keeps_the_fitted_diagonal():
     """Continuing a low-rank checkpoint with metric="diag" is the diagonal-only
     counterpart: same diagonal, no low-rank directions (not the band

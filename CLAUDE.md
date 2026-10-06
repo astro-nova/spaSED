@@ -157,6 +157,8 @@ spased/
                             # selecting its band's arrays (log_posterior.parametric);
                             # transport=family: transport-assisted swaps mixed with plain
                             # ones (exact; recorded per pair);
+                            # exchange=False + fixed_temperature_start: fixed-beta
+                            # chains from stored states (local relaxation diagnostic);
                             # DRIVER_REVISION in result settings), run_replica_exchange
                             # (scene: reference q = exact prior or prior minus unsampleable spatial
                             # priors; reestimate= experimental per-band preconditioner re-estimation;
