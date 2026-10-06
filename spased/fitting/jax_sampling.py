@@ -2010,14 +2010,22 @@ def _regularize_coarse_curvature(S, max_stretch, eig_floor=None):
 def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
                               log_prior_u, G_pix, w_diag,
                               pixel_block_indices, layout, weights, rcond,
-                              verbose):
+                              verbose, beta=1.0, min_curvature=None, bij_diag=None):
     """Shared-spatial coupling ``K`` and combined-direction curvature ``S``.
 
     Backs ``estimate_gn_block_diag_imm_fast(..., shared_coupling=True)``;
     see its docstring for the construction. All small linear algebra runs in
     float64 on the host; only the derivative passes and the imaging operator
-    run on the device at the estimation dtype.
+    run on the device at the estimation dtype. ``beta`` scales every data
+    term (the compensation fit and ``S``; priors unchanged).
+    ``min_curvature``: floor the eigenvalues of ``S`` there (as
+    :func:`estimate_shared_block`) instead of the relative jitter, so a
+    weakly constrained shared direction keeps unit scale. ``bij_diag``: the
+    per-pixel bijection curvature already computed by the caller (with the
+    amplitude map's own bijection where it applies); recomputed for the plain
+    bijection if None.
     """
+    beta = float(beta)
     from ..models.jax_scene_model import _compute_filter_fluxes, _project_image
 
     param_layout = model.layout
@@ -2070,6 +2078,7 @@ def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
 
     # --- K_i: damped weighted least squares, G_i K_i ~= h_i per pixel ---
     G = np.asarray(G_pix, dtype=np.float64)  # (n_pix, n_f, n_block)
+    omega = beta * omega                     # tempered data weight
     M = np.einsum("pfj,pf,pfk->pjk", G, omega, G)
     B = np.einsum("pfj,pf,pfs->pjs", G, omega, h)
     # Damping: the pixel-local prior curvature (parameter prior, clipped at
@@ -2080,9 +2089,12 @@ def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
     # floor (rcond * mean data diagonal) guards data-free pixels.
     prior_blocks = _gn_parameter_prior_blocks(model, constrain_fn, u_map,
                                               pixel_block_indices)
-    _, bij_add = _gn_prior_diag_contributions(
-        model, u_map, None, model.theta_index, n_y, n_x,
-        pixel_block_indices, layout)
+    if bij_diag is None:
+        _, bij_add = _gn_prior_diag_contributions(
+            model, u_map, None, model.theta_index, n_y, n_x,
+            pixel_block_indices, layout)
+    else:
+        bij_add = bij_diag
     damp = (np.maximum(np.einsum("pbb->pb", prior_blocks), 0.0)
             + np.asarray(bij_add, dtype=np.float64))
     diag_scale = np.einsum("pbb->p", M) / n_block
@@ -2136,9 +2148,9 @@ def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
         return np.concatenate(rows, axis=1)
 
     J_r = weighted_images(r)
-    S_data = J_r @ J_r.T
+    S_data = beta * (J_r @ J_r.T)
     J_h = weighted_images(h)
-    A_data = J_h @ J_h.T  # conditional (all pixels fixed), for diagnostics
+    A_data = beta * (J_h @ J_h.T)  # conditional (all pixels fixed), for diagnostics
 
     # --- Prior curvature along the same directions (exact HVPs) ---
     V = np.zeros((n_s, ndim), dtype=np.float64)
@@ -2175,19 +2187,30 @@ def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
 
     S = S_data + S_prior
     A_cond = A_data + A_prior
-    ev_S = np.linalg.eigvalsh(0.5 * (S + S.T))
-    jitter = rcond * max(float(ev_S[-1]), np.finfo(np.float64).tiny)
-    eye = np.eye(n_s)
-    L_S = None
-    for _ in range(8):
-        try:
-            L_S = np.linalg.cholesky(0.5 * (S + S.T) + jitter * eye)
-            break
-        except np.linalg.LinAlgError:
-            jitter *= 10.0
-    if L_S is None:
-        raise np.linalg.LinAlgError("shared-coupling curvature S is not "
-                                    "positive definite even with jitter")
+    ev_S, Q_S = np.linalg.eigh(0.5 * (S + S.T))
+    n_floored = 0
+    if min_curvature is not None:
+        # unit scale for weak directions (e.g. a parameter the data do not
+        # constrain), as the uncoupled shared block
+        floor_S = float(min_curvature)
+        if not np.isfinite(floor_S) or floor_S <= 0:
+            raise ValueError("min_curvature must be finite and positive")
+        n_floored = int(np.sum(ev_S < floor_S))
+        L_S = np.linalg.cholesky((Q_S * np.maximum(ev_S, floor_S)) @ Q_S.T)
+        jitter = 0.0
+    else:
+        jitter = rcond * max(float(ev_S[-1]), np.finfo(np.float64).tiny)
+        eye = np.eye(n_s)
+        L_S = None
+        for _ in range(8):
+            try:
+                L_S = np.linalg.cholesky(0.5 * (S + S.T) + jitter * eye)
+                break
+            except np.linalg.LinAlgError:
+                jitter *= 10.0
+        if L_S is None:
+            raise np.linalg.LinAlgError("shared-coupling curvature S is not "
+                                        "positive definite even with jitter")
     step_gain = np.sqrt(np.diag(A_cond)
                         / np.maximum(np.diag(S), np.finfo(np.float64).tiny))
     cond_S = float(ev_S[-1] / ev_S[0]) if ev_S[0] > 0 else np.inf
@@ -2203,7 +2226,9 @@ def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
             print(f"    projected prior: clipped negative eigenvalues "
                   f"(sum {prior_clipped:.3e})")
         print(f"    S eigenvalues: [{ev_S[0]:.3e}, {ev_S[-1]:.3e}] "
-              f"(cond {cond_S:.3e}, jitter {jitter:.1e})")
+              f"(cond {cond_S:.3e}, "
+              + (f"{n_floored} floored at {float(min_curvature):g})"
+                 if min_curvature is not None else f"jitter {jitter:.1e})"))
         print("    step gain sqrt(A_cond / S) per shared param:")
         for lab, g in zip(labels, step_gain):
             print(f"      {lab:>24s}: {g:8.2f}")
@@ -2215,7 +2240,7 @@ def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
             "parameter; float32 rounding of the derivatives may then limit "
             "S. Treat that parameter's step_gain as approximate (S itself "
             "stays PSD by construction).", stacklevel=3)
-    if not np.isfinite(cond_S) or cond_S > 1e8:
+    if min_curvature is None and (not np.isfinite(cond_S) or cond_S > 1e8):
         warnings.warn(
             f"shared_coupling: S is nearly singular (cond {cond_S:.1e}); its "
             "weakest direction gets a very large sampling scale. Check the "
@@ -2239,6 +2264,10 @@ def _estimate_shared_coupling(observations, model, sps, u_map, constrain_fn,
         "k_rank_deficient_fraction": frac_rank_deficient,
         "prior_clipped_eigenvalue_sum": prior_clipped,
         "S_jitter": jitter,
+        "eigenvalues": ev_S,
+        "n_floored": n_floored,
+        "min_curvature": None if min_curvature is None else float(min_curvature),
+        "beta": beta,
     }
 
 
@@ -2287,6 +2316,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
                                     shared_coupling=False,
                                     coupling_weights="coherent",
                                     coupling_rcond=1e-6,
+                                    coupling_min_curvature=None,
                                     beta=1.0,
                                     amplitude_map=None,
                                     verbose=None):
@@ -2375,11 +2405,18 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
     coupling_rcond : float, optional
         Relative regularization floor for the per-pixel ``K`` solve and the
         Cholesky of ``S``. Default 1e-6.
+    coupling_min_curvature : float, optional
+        Floor the eigenvalues of ``S`` at this value (as
+        :func:`estimate_shared_block`'s ``min_curvature``) instead of the
+        relative jitter: a shared direction with (nearly) no curvature, e.g.
+        a parameter the data do not constrain, keeps unit scale rather than a
+        very large one. Default None (relative jitter).
     beta : float, optional
         Temperature of the target ``prior x likelihood**beta``: the data
         Gauss-Newton term is scaled by ``beta`` (priors unchanged), for
         sampling a tempered posterior (``run_jax_nuts(..., beta=...)``).
-        Default 1.
+        With ``shared_coupling`` it also weights the data in the
+        compensation fit and in ``S``. Default 1.
     amplitude_map : dict, optional
         From :func:`~spased.models.amplitude_map.build_amplitude_map`: work in
         its flux-level coordinates for amplitude parameters (the sampler must
@@ -2404,8 +2441,6 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
         raise ValueError("coupling_weights must be 'coherent' or 'diagonal', "
                          f"got {coupling_weights!r}")
     beta = float(beta)
-    if shared_coupling and beta != 1.0:
-        raise NotImplementedError("shared_coupling with beta != 1")
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
@@ -2493,18 +2528,21 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
 
     H_blocks = np.asarray(H_blocks, dtype=np.float64)
 
+    bij_diag = None
     _add_gmrf = add_prior_diag if add_gmrf_diag is None else add_gmrf_diag
     _add_bij = add_prior_diag if add_bijection_diag is None else add_bijection_diag
     if add_prior_diag:
         H_blocks += _gn_parameter_prior_blocks(
             model, constrain_fn, u_map, pixel_block_indices)
-    if _add_gmrf or _add_bij:
+    if _add_gmrf or _add_bij or shared_coupling:
         gmrf_add, bij_add = _gn_prior_diag_contributions(
             model, u_map, spatial_priors, theta_index, n_y, n_x,
             pixel_block_indices, layout,
             bijection_override=_amplitude_bijection_override(
                 model, amplitude_map, constrain_fn,
                 bare_log_posterior.log_det_jacobian_u, u_map))
+        bij_diag = np.asarray(bij_add, dtype=np.float64)
+    if _add_gmrf or _add_bij:
         diag_add = ((gmrf_add if _add_gmrf else 0.0)
                     + (bij_add if _add_bij else 0.0))
         diag_idx = np.arange(n_block)
@@ -2533,7 +2571,8 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
                 observations, model, sps, u_map, constrain_fn,
                 bare_log_posterior.log_prior_u, G_pix, w,
                 pixel_block_indices, layout, coupling_weights,
-                coupling_rcond, verbose)
+                coupling_rcond, verbose, beta=beta,
+                min_curvature=coupling_min_curvature, bij_diag=bij_diag)
     return chol.astype(np.float32), inv_blocks.astype(np.float32), info
 
 

@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-06a"
+DRIVER_REVISION = "2026-10-06b"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -922,9 +922,11 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         (``transport_seconds``). ``"inherit"``: the family of
         ``continue_from`` if it has one, else none; None: plain swaps only.
     exchange : bool
-        False: no swaps (diagnostic; production only, e.g. fixed-temperature
-        chains from :func:`fixed_temperature_start`): every slot keeps its
-        temperature and only the local update runs.
+        False: no swaps (diagnostic for fixed-temperature chains from
+        :func:`fixed_temperature_start`): every slot keeps its temperature
+        and only the local update runs. In warmup the ladder is then fixed
+        (no respacing, no replica count change); ladder rounds still adapt
+        step sizes, integration times and the metric.
     keep_warmup_states : int
         If > 0, every ``keep_warmup_states``-th sweep of each ladder round's
         second half keeps every slot's physical state after the local moves
@@ -1707,9 +1709,9 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     # ---- warmup: ladder rounds, then step sizes on the final ladder ---------
     phases = [(int(n), True) for n in warmup_rounds] + [(int(step_adapt_sweeps), False)]
     in_warmup = continue_from is None or warm_state is not None
-    if in_warmup and not exchange:
-        raise ValueError("exchange=False is a production diagnostic: continue from a "
-                         "production result (e.g. fixed_temperature_start)")
+    if not exchange and continue_from is None:
+        raise ValueError("exchange=False is a diagnostic for fixed-temperature chains: "
+                         "continue from fixed_temperature_start(...)")
     if in_warmup:
         r0 = 0 if warm_state is None else int(warm_state["round"])
         for r in range(r0, len(phases)):
@@ -1978,7 +1980,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                         and ind[k] >= float(independence_min_acceptance):
                     k += 1
                 beta_ind = betas[k - 1] if k > 1 else 0.0
-            if respace:
+            if respace and exchange:
                 if n_replicas == "auto":
                     want = int(np.ceil(Lam / float(target_rejection))) + 1
                     N_new = int(np.clip(want, max(3, int(min_replicas)), int(max_replicas)))
@@ -2131,7 +2133,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
 def build_tempered_preconditioners(observations, model, sps, spatial_priors=None,
                                    betas=(1.0, 0.1, 0.01, 0.001), patch=5,
                                    shared_block="auto", amplitude="auto", amplitude_kwargs=None,
-                                   curvature="gauss-newton", gn_kwargs=None, verbose=None):
+                                   curvature="gauss-newton", gn_kwargs=None,
+                                   shared_coupling="block", verbose=None):
     """Per-temperature preconditioners for :func:`run_replica_exchange`.
 
     At every ``beta``, for the target ``prior x likelihood**beta`` at
@@ -2166,6 +2169,19 @@ def build_tempered_preconditioners(observations, model, sps, spatial_priors=None
         coarse modes are stretched at most ``max_stretch`` (30) times beyond
         the per-pixel blocks. ``"exact"``: Hessian products (only right at a
         mode).
+    shared_coupling : {"block", "photometric"}
+        How the free shared parameters enter (with ``shared_block``).
+        ``"block"`` (default): :func:`~spased.fitting.jax_sampling.estimate_shared_block`,
+        their conditional curvature (pixels held fixed, ``K = 0``): the
+        shared-pixel ridge is left to the sampler. ``"photometric"``
+        (experimental): ``K != 0`` from
+        ``estimate_gn_block_diag_imm_fast(..., shared_coupling=True)`` at each
+        temperature, so a shared step carries every pixel's compensating
+        change (matched at the photometry level, in the amplitude-map
+        coordinates); ``S`` along the coupled directions is Gauss-Newton plus
+        the PSD-projected exact prior (as ``curvature="gauss-newton"``), its
+        eigenvalues floored at 1 like the uncoupled block. With ``K = 0`` the
+        two agree up to the prior's projection.
 
     Returns
     -------
@@ -2178,6 +2194,8 @@ def build_tempered_preconditioners(observations, model, sps, spatial_priors=None
     lvl = verbosity(verbose, model)
     if shared_block == "auto":
         shared_block = any(n in model.theta_index for n in model.layout.shared_names)
+    if shared_coupling not in ("block", "photometric"):
+        raise ValueError("shared_coupling must be 'block' or 'photometric'")
     amap = None
     if amplitude:
         amap = build_amplitude_map(observations, model, sps, beta=1.0, verbose=lvl >= 1,
@@ -2192,13 +2210,19 @@ def build_tempered_preconditioners(observations, model, sps, spatial_priors=None
         t0 = time.time()
         # the spatial response does not depend on beta; only the scale does
         am = None if amap is None else dict(amap, beta=float(b))
-        mass_chol, _, _ = estimate_gn_block_diag_imm_fast(
+        coupled = bool(shared_block) and shared_coupling == "photometric"
+        mass_chol, _, gn_info = estimate_gn_block_diag_imm_fast(
             observations, model, sps, spatial_priors=spatial_priors, beta=float(b),
-            amplitude_map=am, verbose=lvl >= 2, **(gn_kwargs or {}))
-        sc = (estimate_shared_block(observations, model, sps, spatial_priors=spatial_priors,
-                                    beta=float(b), amplitude_map=am, curvature=curvature,
-                                    verbose=lvl >= 2)
-              if shared_block else None)
+            amplitude_map=am, verbose=lvl >= 2, shared_coupling=coupled,
+            **({"coupling_min_curvature": 1.0} if coupled else {}), **(gn_kwargs or {}))
+        if coupled:
+            sc = gn_info["shared_coupling"]
+        elif shared_block:
+            sc = estimate_shared_block(observations, model, sps, spatial_priors=spatial_priors,
+                                       beta=float(b), amplitude_map=am, curvature=curvature,
+                                       verbose=lvl >= 2)
+        else:
+            sc = None
         cc = estimate_coarse_correction(
             observations, model, sps, mass_chol=mass_chol, spatial_priors=spatial_priors,
             shared_coupling=sc, patch=patch, beta=float(b), progress=lvl >= 1,
@@ -2212,9 +2236,14 @@ def build_tempered_preconditioners(observations, model, sps, spatial_priors=None
                   + (f", {cc['n_negative']} non-positive (left at the per-pixel metric)"
                      if cc["n_negative"] else "")
                   + (f", {cc['n_floored']} floored" if cc.get("n_floored") else "")
-                  + (f"; shared block eigenvalues {sc['eigenvalues'][0]:.3g} ... "
+                  + (f"; shared {'coupled (K != 0)' if coupled else 'block'} eigenvalues "
+                     f"{sc['eigenvalues'][0]:.3g} ... "
                      f"{sc['eigenvalues'][-1]:.3g} ({sc['n_floored']} floored at 1)"
-                     if sc is not None else ""))
+                     if sc is not None else "")
+                  + (f"; compensation residual |h - GK|/|h| median "
+                     f"{np.nanmedian(sc['residual_fraction']):.2g}, step gain "
+                     f"{np.nanmin(sc['step_gain']):.2g} - {np.nanmax(sc['step_gain']):.2g}"
+                     if coupled else ""))
     return out
 
 
@@ -2727,16 +2756,29 @@ _PRODUCTION_RECORDS = (
     "unresolved_reasons", "stopped_early", "budget_overrun", "band_of_slot")
 
 
-def fixed_temperature_start(result, slots, theta, match_steps=True, burn_in=0):
+def fixed_temperature_start(result, slots, theta, match_steps=True, burn_in=0,
+                            phase="production"):
     """Fixed-temperature chains from a production result (diagnostic).
 
-    Returns a production-phase ``continue_from`` whose replicas are chains at
-    the temperatures of ``slots`` of ``result`` (repeats allowed; slot 0, the
+    Returns a ``continue_from`` whose replicas are chains at the
+    temperatures of ``slots`` of ``result`` (repeats allowed; slot 0, the
     reference, is kept as slot 0), started from ``theta`` (one row per
-    chain), each with its slot's step size, adapted metric and integration
-    time. Continue it with ``exchange=False`` to measure local relaxation
-    alone (no swaps, no independence proposals); per-sweep records start
-    empty, the frozen ladder and rounds are kept.
+    chain). Continue it with ``exchange=False`` (no swaps, no independence
+    proposals).
+
+    ``phase="production"``: each chain takes its slot's step size, adapted
+    metric and integration time; per-sweep records start empty, the frozen
+    ladder and rounds are kept. Measures local relaxation in the result's
+    own coordinates.
+
+    ``phase="warmup"``: the chains start a fresh warmup on the fixed ladder
+    (round 0; no metric, no integration times, no earlier rounds; step sizes
+    as a starting guess), for coordinates the result's adaptation does not
+    apply to (e.g. new ``preconditioners=`` passed to the continuing call).
+    Run it with ``exchange=False``, ``warmup_rounds`` (metric fits at their
+    ends), ``step_adapt_sweeps`` and ``hmc_calibration_fraction > 0`` (NUTS
+    sweeps calibrate the integration times), then start measurement chains
+    from its production-phase result with ``phase="production"``.
 
     Parameters
     ----------
@@ -2758,6 +2800,8 @@ def fixed_temperature_start(result, slots, theta, match_steps=True, burn_in=0):
     st = result["state"]
     if st.get("phase") != "production":
         raise ValueError("fixed_temperature_start: needs a production result")
+    if phase not in ("production", "warmup"):
+        raise ValueError("phase must be 'production' or 'warmup'")
     slots = np.asarray(slots, dtype=int).ravel()
     theta = np.atleast_2d(np.asarray(theta))
     betas = np.asarray(result["betas"], dtype=float)
@@ -2767,32 +2811,38 @@ def fixed_temperature_start(result, slots, theta, match_steps=True, burn_in=0):
         raise ValueError("fixed_temperature_start: slots must be ordered by beta")
     if theta.shape[0] != slots.size:
         raise ValueError("fixed_temperature_start: one theta row per slot")
-    if st.get("T_hmc") is None:
+    if st.get("T_hmc") is None and phase == "production":
         raise ValueError("fixed_temperature_start: the result has no HMC integration times")
     keep = np.concatenate([[0], slots])
     eps = np.asarray(result["step_size"], dtype=float)[keep]
-    T = np.asarray(st["T_hmc"], dtype=float)[keep].copy()
-    if match_steps and len(result.get("hmc_steps", [])):
+    T = (None if st.get("T_hmc") is None
+         else np.asarray(st["T_hmc"], dtype=float)[keep].copy())
+    if phase == "production" and match_steps and len(result.get("hmc_steps", [])):
         L = np.asarray(result["hmc_steps"], dtype=float)[int(burn_in):]
         scale = float(result["settings"]["hmc_length_scale"])
         T[1:] = np.median(L[:, slots], axis=0) * eps[1:] / scale
     met = dict(st.get("metric") or {})
-    if met.get("sig") is not None:
+    if phase == "warmup":
+        met, T = {"version": met.get("version", 0), "sig": None}, None
+    elif met.get("sig") is not None:
         met = {"version": met.get("version", 0),
                **{k: np.asarray(met[k])[keep] for k in ("sig", "U", "s")}}
     th_all = np.asarray(st["theta"])
     n = len(keep)
-    state = {"phase": "production",
+    state = {"phase": phase,
              "theta": np.concatenate([th_all[:1], theta.astype(th_all.dtype)]),
              "V": None, "S": None, "sd_ref": np.asarray(st["sd_ref"]),
              "identity": np.arange(n), "last_end": np.full(n, -1),
              "independence_mask": np.zeros(n, bool), "T_hmc": T, "metric": met,
-             "key": st["key"], "rng_state": st["rng_state"], "sweep": 0, "warm": None}
+             "key": st["key"], "rng_state": st["rng_state"], "sweep": 0,
+             "warm": {"round": 0, "fresh": True} if phase == "warmup" else None}
     out = {k: v for k, v in result.items()
            if k not in _PRODUCTION_RECORDS and k not in ("state", "betas", "step_size",
                                                           "n_replicas", "timing")}
     out.update(betas=betas[keep], step_size=eps, n_replicas=n, timing={}, state=state,
                source_slots=slots)
+    if phase == "warmup":
+        out["rounds"] = []
     return out
 
 

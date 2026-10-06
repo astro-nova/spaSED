@@ -158,13 +158,15 @@ spased/
                             # transport=family: transport-assisted swaps mixed with plain
                             # ones (exact; recorded per pair);
                             # exchange=False + fixed_temperature_start: fixed-beta
-                            # chains from stored states (local relaxation diagnostic);
+                            # chains from stored states, in the run's adaptation or
+                            # re-adapted without swaps (local relaxation diagnostic);
                             # DRIVER_REVISION in result settings), run_replica_exchange
                             # (scene: reference q = exact prior or prior minus unsampleable spatial
                             # priors; reestimate= experimental per-band preconditioner re-estimation;
                             # keeps target + compiled kernels for later calls in the session,
                             # clear_kernel_cache() after editing model code),
-                            # build_tempered_preconditioners (Gauss-Newton curvature, amplitude map),
+                            # build_tempered_preconditioners (Gauss-Newton curvature, amplitude map;
+                            # shared_coupling="photometric": K != 0 per temperature, experimental),
                             # reestimate_preconditioners, pt_report, project_pt_cost, compare_pt_runs,
                             # pt_emulator_check
     jax_pt_transport.py     # transport swaps for replica exchange (experimental, stage 1 affine):

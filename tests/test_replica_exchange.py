@@ -441,7 +441,7 @@ def test_fixed_temperature_chains_without_exchange():
     """fixed_temperature_start + exchange=False: chains keep their source
     slots' temperatures, step sizes and (matched) leapfrog counts, nothing
     swaps, and the beta = 1 chains sample the posterior; exchange=False
-    refuses a run that would start in warmup."""
+    refuses a run without a fixed-temperature start."""
     from spased.fitting.jax_pt import fixed_temperature_start
     d, tau = 4, 3.0
     rng = np.random.default_rng(0)
@@ -777,6 +777,58 @@ def test_scene_tempered_preconditioners_with_shared_block(scene_shared):
     assert np.all(np.isfinite(res["V"]))
     lo, hi = model.layout.bounds()
     assert np.all((res["samples"] >= lo) & (res["samples"] <= hi))
+
+
+def test_scene_tempered_photometric_shared_coupling(scene_shared):
+    """shared_coupling="photometric": K != 0 at every temperature (the data
+    weight scales with beta), S eigenvalues floored at 1, the same per-pixel
+    blocks as the uncoupled build; replica exchange runs in the coupled
+    coordinates, and fixed-temperature chains adapt in them from a warmup
+    start (no swaps, fixed ladder)."""
+    from spased.fitting import (run_replica_exchange, build_tempered_preconditioners,
+                                fixed_temperature_start)
+    model, obs, sm = scene_shared
+    kw = dict(betas=(1.0, 0.01), patch=2, verbose=0)
+    pcs0 = build_tempered_preconditioners(obs, model, sm, **kw)
+    pcs = build_tempered_preconditioners(obs, model, sm, shared_coupling="photometric", **kw)
+    for p, p0 in zip(pcs, pcs0):
+        sc = p["shared_coupling"]
+        np.testing.assert_allclose(p["mass_chol"], p0["mass_chol"], rtol=1e-5, atol=1e-7)
+        assert sc["beta"] == p["beta"] and sc["min_curvature"] == 1.0
+        assert np.all(np.isfinite(sc["K"])) and np.any(sc["K"] != 0)
+        assert np.all(np.isfinite(sc["L_S"]))
+        assert np.all(np.linalg.eigvalsh(sc["L_S"] @ sc["L_S"].T) >= 1.0 - 1e-6)
+    # the compensation is weaker where the data weigh less
+    assert np.abs(pcs[1]["shared_coupling"]["K"]).sum() < np.abs(pcs[0]["shared_coupling"]["K"]).sum()
+    with pytest.raises(ValueError):
+        build_tempered_preconditioners(obs, model, sm, shared_coupling="other", **kw)
+    res = run_replica_exchange(obs, model, sm, preconditioners=pcs, num_sweeps=4,
+                               local_kernel="hmc", hmc_calibration_fraction=0.5,
+                               verbose=0, **SCENE)
+    assert np.all(np.isfinite(res["V"]))
+    lo, hi = model.layout.bounds()
+    assert np.all((res["samples"] >= lo) & (res["samples"] <= hi))
+    # fixed-temperature warmup from that run's states, in the uncoupled coordinates
+    N = res["n_replicas"]
+    slots = np.array([N - 1] * 3)
+    start = fixed_temperature_start(res, slots, np.asarray(res["state"]["theta"])[slots],
+                                    phase="warmup")
+    assert start["state"]["phase"] == "warmup" and start["rounds"] == []
+    w = run_replica_exchange(obs, model, sm, continue_from=start, preconditioners=pcs0,
+                             num_sweeps=0, exchange=False, local_kernel="hmc",
+                             hmc_calibration_fraction=0.5,
+                             **dict(SCENE, warmup_rounds=(8,), step_adapt_sweeps=6),
+                             verbose=0)
+    assert w["state"]["phase"] == "production"
+    np.testing.assert_array_equal(w["betas"], start["betas"])      # ladder fixed
+    assert np.all(np.isfinite(w["state"]["T_hmc"][1:]))
+    assert len(w["rounds"]) == 2 and not w["rounds"][-1]["respaced"]
+    m = fixed_temperature_start(w, np.arange(1, 4), np.asarray(w["state"]["theta"])[1:])
+    out = run_replica_exchange(obs, model, sm, continue_from=m, num_sweeps=5,
+                               exchange=False, local_kernel="hmc", verbose=0,
+                               **dict(SCENE, warmup_rounds=(8,), step_adapt_sweeps=6))
+    assert np.all(out["identity"] == np.arange(4))
+    assert np.all(np.isfinite(out["V"]))
 
 
 def test_scene_preconditioner_reestimation(scene_shared):
