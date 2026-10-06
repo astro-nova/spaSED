@@ -923,7 +923,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         reference-sd units: the complete local update, i.e. independence
         proposal, kernel and slice moves, and the gradient-based kernel
         alone), ``independence_p``, ``groups`` (per group call: band, padded
-        size, replicas, max leapfrog, seconds, compiled), ``top_summaries``,
+        size, replicas, max leapfrog, seconds, compiled, kernel kind,
+        configuration ``"kernel|metric|slices on/off"``), ``top_summaries``,
         ``lockstep_efficiency``, ``seconds``; ``summaries``; ``samples``
         with ``sample_sweeps``; ``ladder_samples`` with ``ladder_sweeps``;
         ``exploration_unresolved`` and ``unresolved_reasons``; ``state``

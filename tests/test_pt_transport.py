@@ -57,21 +57,24 @@ def _gauss_target(d=3, tau=3.0, s_lo=0.05, s_hi=0.5, seed=0, nonlinear=False):
 def _family(moments, betas, d, rank=0, rng=None, mean_shift=0.0, log_sig_shift=0.0,
             L_scale=0.0):
     """The exact affine family of a Gaussian ladder in identity coordinates,
-    optionally made wrong (shifted means / scales, a random low-rank part)."""
+    optionally made wrong: shifted means / scales and a low-rank part. With
+    ``rng`` the errors differ from slot to slot (errors common to all slots
+    cancel in ``T = A_j A_i^-1``); without, they are common (an exact map)."""
     m = np.stack([moments(b)[0] for b in betas])
     sd = np.stack([moments(b)[1] for b in betas])
     N = len(betas)
+    wob = (lambda: rng.standard_normal((N, d))) if rng is not None else (lambda: 1.0)
     U = np.zeros((d, rank))
     L = np.zeros((N, rank, rank))
     if rank:
         U, _ = np.linalg.qr(rng.standard_normal((d, rank)))
-        A = rng.standard_normal((rank, rank))
-        L[:] = L_scale * (A + A.T)
+        A = rng.standard_normal((N, rank, rank))
+        L[:] = L_scale * (A + np.swapaxes(A, 1, 2))
     return {"version": 1, "ndim": d, "band": 0, "band_beta": 1.0,
             "betas": np.asarray(betas, float), "s": np.linspace(0.0, 1.0, N),
-            "m_base": (m + mean_shift * sd).astype(np.float32),
+            "m_base": (m + mean_shift * sd * wob()).astype(np.float32),
             "m_cv": np.zeros_like(m, dtype=np.float32),
-            "log_sig": (np.log(sd) + log_sig_shift).astype(np.float32),
+            "log_sig": (np.log(sd) + log_sig_shift * wob()).astype(np.float32),
             "U": U.astype(np.float32), "L": L.astype(np.float32),
             "gamma": 0.0, "alpha_mean": 1.0, "alpha_scale": 1.0}
 
@@ -170,7 +173,7 @@ def test_transport_moments_under_imperfect_maps():
     used = np.asarray(res["swap_transport"]) == 1
     assert used.sum() > 1000
     p_t = np.asarray(res["swap_prob_transport"])[used]
-    assert 0.05 < np.mean(p_t) < 0.999
+    assert 0.05 < np.mean(p_t) < 0.95                    # the maps are really wrong
     x = res["samples"]
     m1, sd1 = moments(1.0)
     assert np.all(np.abs(x.mean(axis=0) - m1) < 0.15 * sd1)

@@ -507,7 +507,10 @@ def test_warmup_records_and_first_ladder():
     assert np.all(np.nan_to_num(res["move_local"][:, 1:]) >= 0)
     assert set(res["timing"]) == {"setup", "compile", "warmup", "production", "reestimation"}
     assert res["timing"]["compile"] > 0
-    assert len(res["groups"]) == 20 and all(len(g) == 6 for g in res["groups"][0])
+    # per group call: band, padded size, replicas, max leapfrog, seconds,
+    # compiled, kernel kind, configuration (kernel|metric|slices)
+    assert len(res["groups"]) == 20 and all(len(g) == 8 for g in res["groups"][0])
+    assert all(g[6] == "nuts" and g[7] == "nuts|fixed|slices off" for g in res["groups"][0])
     assert res["first_ladder"]["method"] == "reweighted reference draws"
     # hot rungs at the target pair rejection
     rng = np.random.default_rng(0)
