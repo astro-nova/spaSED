@@ -39,7 +39,11 @@ def _toy(seed=0):
                        np.full((n_pix, n_band), 10.0), fol_fields=["a", "y"],
                        sh_names=["s1", "s2"], amplitude_names=["a"])
     kern = make_kernels(ctx)
-    P = rng.normal(size=(n_pix, 2, n_band))
+    # feature rows as the settings build them (P = U^T J^T W at a state), so each
+    # pixel block A = P J is well conditioned; random rows give near-singular blocks
+    probe = _spec(kern, U=np.broadcast_to(np.eye(2), (n_pix, 2, 2)).copy())
+    Jp = np.asarray(kern.factors_at(jnp.asarray(th0, jnp.float32), probe)["Jp"])
+    P = np.swapaxes(Jp, 1, 2) * (1.0 + 0.2 * rng.normal(size=(n_pix, 2, n_band)))
     V = np.zeros((n_pix, kern.M, n_band))
     V[:, 0] = rng.normal(size=(n_pix, n_band))
     base = dict(U=np.broadcast_to(np.eye(2), (n_pix, 2, 2)).copy(), P=P, act=np.ones((n_pix, 2)),
