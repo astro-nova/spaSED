@@ -182,7 +182,8 @@ spased/
                             # reestimate_preconditioners, pt_report, project_pt_cost, compare_pt_runs,
                             # pt_emulator_check
     jax_compensated.py      # compensated collective moves (experimental F2 prototype, new_plan.md
-                            # map B draft 3): feature-preserving map (per-pixel Newton solve, optional
+                            # map B draft 3): feature-preserving map (per-pixel Newton solve on damped
+                            # features P log f + Lambda c, stability screen of the settings, optional
                             # bordered shared followers, start-minus-end log|det M| weights, link-wise
                             # reverse check), explicit map A and frozen arms, settings from the
                             # data-vs-prior eigenproblems (setup_feature_moves), numerical error

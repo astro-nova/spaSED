@@ -16,7 +16,7 @@ combinations of the pre-PSF model fluxes stay constant:
   response fades (``damping = 0``: plain feature preservation);
 - optionally (the border), ``m`` stiff shared directions ``U_s`` (bijection
   coordinates u) keep the global linear-flux features
-  ``G = sum_p V_p f_p / sigma`` fixed.
+  ``G = sum_p V_p f_p / sigma`` fixed (damped the same way: ``G + damp_s c_s``).
 
 Chart per menu entry: ``q = (d, c, a)`` (driver, follower coefficients,
 unchanged complement); one link is ``(d, c, a) -> (d + h, c', a)``. For exact
@@ -242,7 +242,7 @@ def make_kernels(ctx):
         # compensated response per pixel first, then the sum over pixels
         comp = Js - jnp.einsum("pbk,pkm->pbm", Jp, AinvB)
         S = (jnp.einsum("pmb,pbn->mn", sp["V"], fh[..., None] * comp)
-             + jnp.diag(1.0 - sp["act_s"]))
+             + jnp.diag(sp["damp_s"] * sp["act_s"] + 1.0 - sp["act_s"]))
         Cb = jnp.einsum("pmb,pbk->pmk", sp["V"], fh[..., None] * Jp)
         logdet = jnp.sum(jnp.linalg.slogdet(A)[1]) + jnp.linalg.slogdet(S)[1]
         return dict(l=l, fh=fh, Jp=Jp, Js=Js, A=A, S=S, Ainv=Ainv, AinvB=AinvB,
@@ -253,7 +253,8 @@ def make_kernels(ctx):
         fh = sqrt_w * jnp.exp(l)
         Rp = (jnp.einsum("pkb,pb->pk", sp["P"], l - l0)
               + (sp["damp"] * sp["act"] + 1.0 - sp["act"]) * cp)
-        RG = jnp.einsum("pmb,pb->m", sp["V"], fh - fh0) + (1.0 - sp["act_s"]) * cs
+        RG = (jnp.einsum("pmb,pb->m", sp["V"], fh - fh0)
+              + (sp["damp_s"] * sp["act_s"] + 1.0 - sp["act_s"]) * cs)
         return Rp, RG
 
     def newton_delta(fac, Rp, RG):
@@ -381,6 +382,29 @@ def make_kernels(ctx):
 
         return jnp.moveaxis(jax.lax.map(col, jnp.arange(n_fol)), 0, 1)
 
+    if ctx.get("grid_shape"):
+        nyx = tuple(ctx["grid_shape"])
+        rr, cc = np.divmod(np.arange(n_pix), nyx[1])
+        color = jnp.asarray((rr % 3) * 3 + cc % 3)
+    else:
+        color = jnp.asarray(np.arange(n_pix) % 9)
+
+    def prior_diag(th):
+        """-(d^2 log prior / dx_i^2) per pixel and column: (n_pix, n_fol), exact for
+        spatial couplings within 2 pixels (9-colouring: same-colour pixels are
+        at least 3 apart)."""
+        g = jax.grad(log_prior)
+
+        def one(jc):
+            j, c = jc // 9, jc % 9
+            idx = jnp.take(pbi, j, axis=1)
+            sel = color == c
+            t = jnp.zeros_like(th).at[idx].set(sel.astype(th.dtype))
+            return jnp.where(sel, -jax.jvp(g, (th,), (t,))[1][idx], 0.0)
+
+        out = jax.lax.map(one, jnp.arange(n_fol * 9)).reshape(n_fol, 9, n_pix).sum(1)
+        return jnp.moveaxis(out, 0, 1)
+
     def theta_tangents(th, sp, dc, es):
         """theta-tangents of (cp, cs) -> theta_of(th, 0, cp, cs): (n_t, ndim)."""
         f = lambda a, b: theta_of(th, 0.0, a, b, sp)
@@ -451,7 +475,7 @@ def make_kernels(ctx):
         link=j(link), log_parts=j(log_parts),
         frozen_point=j(frozen_point), A_point=j(A_point),
         unit_flux=j(unit_flux, static_argnums=1), flux=j(flux),
-        prior_rowsums=j(prior_rowsums), theta_tangents=j(theta_tangents),
+        prior_rowsums=j(prior_rowsums), prior_diag=j(prior_diag), theta_tangents=j(theta_tangents),
         prior_curv_along=j(prior_curv_along), shared_prior_diag=j(shared_prior_diag),
         solver_logdet_pixel=j(solver_logdet_pixel), solver_logdet_dense=j(solver_logdet_dense),
         # unjitted pieces, for composing (e.g. orbit_window_step)
@@ -469,7 +493,7 @@ def _spec(kern, **kw):
     sp = dict(U=np.zeros((n_pix, n_fol, K)), P=np.zeros((n_pix, K, n_band)),
               act=np.zeros((n_pix, K)), damp=np.zeros((n_pix, K)),
               Us=np.zeros((n_sh, M)), V=np.zeros((n_pix, M, n_band)),
-              act_s=np.zeros(M), e_sh=np.zeros(n_sh), pattern=np.zeros(n_pix),
+              act_s=np.zeros(M), damp_s=np.zeros(M), e_sh=np.zeros(n_sh), pattern=np.zeros(n_pix),
               drv_col=np.zeros(n_fol), beta=1.0, s_floor=0.0)
     sp.update(kw)
     return {k: jnp.asarray(v, dt) for k, v in sp.items()}
@@ -490,7 +514,8 @@ def _scaled_cond(A, act):
     return np.where(act.sum(1) > 0, sv[:, 0] / np.maximum(sv[:, -1], 1e-300), 1.0)
 
 
-def _pixel_settings(kern, states, beta, drv_cols, lam_cut, union_cut, damping, screen_cond):
+def _pixel_settings(kern, states, beta, drv_cols, lam_cut, union_cut, damping, screen_cond,
+                    damping_curvature="level"):
     """Per-pixel follower subspaces U_p, feature rows P_p (union over states) and
     damping; then a stability screen: while a pixel's damped block is worse
     conditioned than ``screen_cond`` at any fit state, its weakest direction
@@ -501,7 +526,7 @@ def _pixel_settings(kern, states, beta, drv_cols, lam_cut, union_cut, damping, s
     zcol[list(drv_cols)] = 0.0
     probe = _spec(kern, U=np.broadcast_to(np.diag(zcol), (n_pix, n_fol, n_fol)).copy(),
                   drv_col=1.0 - zcol)
-    Js, Wls, Qs = [], [], []
+    Js, Wls, Qs, Qds = [], [], [], []
     for th in states:
         fac = _np(kern.factors_at(jnp.asarray(th, kern.dtype), probe))
         x = np.asarray(th, float)[ctx["pbi"]]
@@ -510,6 +535,9 @@ def _pixel_settings(kern, states, beta, drv_cols, lam_cut, union_cut, damping, s
         Js.append(fac["Jp"] * zcol[None, None, :])
         Wls.append(fac["fh"] ** 2)
         Qs.append(np.maximum(q, 0.0) * hz ** 2)
+        if damping_curvature == "pixel":
+            qd = np.asarray(kern.prior_diag(jnp.asarray(th, kern.dtype)), float)
+            Qds.append(np.maximum(qd, 0.0) * hz ** 2)
     Qt = np.mean(Qs, axis=0) + 1.0 / ctx["fol_scale"] ** 2
     rq = 1.0 / np.sqrt(Qt)
     proj = np.zeros((n_pix, n_fol, n_fol))
@@ -530,8 +558,16 @@ def _pixel_settings(kern, states, beta, drv_cols, lam_cut, union_cut, damping, s
     JtW = np.mean([np.einsum("pbf,pb->pfb", J, Wl) for J, Wl in zip(Js, Wls)], axis=0)
     P = np.einsum("pfk,pfb->pkb", U, JtW)
     # U is prior-whitened (U^T diag(Q~) U = I), so P J U ~ (beta J^T W J) / beta in
-    # the prior's units: damping / beta adds the prior-level curvature.
-    lam_d = np.full((n_pix, n_fol), damping / beta)
+    # the prior's units: damping / beta adds the prior-level curvature ("level";
+    # a uniform shift of the field, blind to spatial roughness). "pixel": the
+    # prior curvature of one pixel's coordinate with its neighbours held fixed.
+    if damping_curvature == "level":
+        lam_d = np.full((n_pix, n_fol), damping / beta)
+    elif damping_curvature == "pixel":
+        Qd = np.mean(Qds, axis=0) + 1.0 / ctx["fol_scale"] ** 2
+        lam_d = damping / beta * np.einsum("pfk,pf->pk", U ** 2, Qd)
+    else:
+        raise ValueError(f"damping_curvature must be 'level' or 'pixel', not {damping_curvature!r}")
     idx = np.arange(n_fol)
     blocks = [np.einsum("pkb,pbf,pfj->pkj", P, J, U) for J in Js]
     n_screened = 0
@@ -591,12 +627,14 @@ def _shared_split(kern, states, beta, pix, lam_cut, rank_cut):
                 soft=vec[:, ~stiff], Rs=Rs, GNw=GNw)
 
 
-def _border(kern, split, e_w, rank_cut):
-    """Shared followers for one entry (driver direction removed), V_p, s_floor."""
+def _border(kern, split, e_w, rank_cut, damp):
+    """Shared followers for one entry (driver direction removed), V_p, damping
+    (``damp`` in the whitened shared coordinates: the global features are
+    ``G + damp c_s``, as for the pixels), s_floor."""
     ctx, M = kern.ctx, kern.M
     n_pix, n_sh, n_band = ctx["n_pix"], ctx["n_sh"], ctx["n_band"]
     out = dict(Us=np.zeros((n_sh, M)), V=np.zeros((n_pix, M, n_band)), act_s=np.zeros(M),
-               s_floor=0.0, m=0)
+               damp_s=np.zeros(M), s_floor=0.0, m=0)
     if split is None or not split["follow"].any():
         return out
     F = split["vec"][:, split["follow"]]
@@ -616,13 +654,15 @@ def _border(kern, split, e_w, rank_cut):
     out["Us"][:, :m] = Us
     out["V"][:, :m] = V
     out["act_s"][:m] = 1.0
+    out["damp_s"][:m] = damp
     out.update(s_floor=1e-3 * smin, m=m)
     return out
 
 
 def setup_feature_moves(kern, fit_states, beta, drivers, h_states, *, h_frac=0.5,
                         lam_cut=1.0, union_cut=0.5, rank_cut=1.0, n_rotated=2,
-                        damping=1.0, screen_cond=100.0, verbose=True):
+                        damping=1.0, damping_curvature="level", screen_cond=100.0,
+                        verbose=True):
     """Menu entries for one temperature.
 
     Parameters
@@ -638,6 +678,11 @@ def setup_feature_moves(kern, fit_states, beta, drivers, h_states, *, h_frac=0.5
     damping : float
         Prior-level damping of the pixel features (1: the followers' linearized
         conditional-mode shift; 0: exact feature preservation).
+    damping_curvature : {"level", "pixel"}
+        Prior curvature in the damping: of a uniform shift of the follower field
+        ("level") or of one pixel with its neighbours fixed ("pixel", which
+        includes the spatial priors' roughness penalty). The border is damped
+        at the level (``damping / beta`` in its whitened coordinates).
     screen_cond : float
         Stability screen: a pixel keeps a follower direction only while its
         damped block (Jacobi-scaled) is conditioned better than this at every
@@ -659,7 +704,7 @@ def setup_feature_moves(kern, fit_states, beta, drivers, h_states, *, h_frac=0.5
         key = tuple(drv_cols)
         if key not in pix_cache:
             pix_cache[key] = _pixel_settings(kern, fit_states, beta, drv_cols, lam_cut, union_cut,
-                                             damping, screen_cond)
+                                             damping, screen_cond, damping_curvature)
             split_cache[key] = _shared_split(kern, fit_states, beta, pix_cache[key], lam_cut, rank_cut)
         return pix_cache[key], split_cache[key]
 
@@ -731,10 +776,11 @@ def setup_feature_moves(kern, fit_states, beta, drivers, h_states, *, h_frac=0.5
             drv_col = np.zeros(n_fol)
             if col is not None:
                 drv_col[col] = 1.0
-            bd = _border(kern, split, e_w, rank_cut)
+            bd = _border(kern, split, e_w, rank_cut, damping / beta)
             base = dict(U=pix["U"], P=pix["P"], act=pix["act"], damp=pix["damp"], e_sh=e_u,
                         pattern=pattern, drv_col=drv_col, beta=beta)
-            spec = _spec(kern, Us=bd["Us"], V=bd["V"], act_s=bd["act_s"], s_floor=bd["s_floor"], **base)
+            spec = _spec(kern, Us=bd["Us"], V=bd["V"], act_s=bd["act_s"], damp_s=bd["damp_s"],
+                         s_floor=bd["s_floor"], **base)
             spec0 = _spec(kern, **base)
             info = dict(k_mean=float(pix["n_act"].mean()),
                         k_hist=np.bincount(pix["n_act"], minlength=n_fol + 1),

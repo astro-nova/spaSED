@@ -103,6 +103,9 @@ def test_logdet_formula_matches_solver():
     exact_d, formula_d = kern.solver_logdet_pixel(th0, jnp.float32(0.05), damped, 8, 2)
     assert abs(float(exact_d - formula_d)) < 2e-3
     assert abs(float(formula_d - formula0)) > 1e-5                      # the damping changes the map
+    border_d = dict(border, damp=damped["damp"], damp_s=jnp.asarray([1.5, 0.0], jnp.float32)[:kern.M])
+    dense_d, formula_bd = kern.solver_logdet_dense(th0, jnp.float32(0.05), border_d, 8, 2, pix)
+    assert abs(float(dense_d - formula_bd)) < 2e-3
 
 
 def test_damped_features_preserved():
