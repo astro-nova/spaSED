@@ -181,6 +181,14 @@ spased/
                             # shared_coupling="photometric": K != 0 per temperature, experimental),
                             # reestimate_preconditioners, pt_report, project_pt_cost, compare_pt_runs,
                             # pt_emulator_check
+    jax_compensated.py      # compensated collective moves (experimental F2 prototype, new_plan.md
+                            # map B draft 3): feature-preserving map (per-pixel Newton solve, optional
+                            # bordered shared followers, start-minus-end log|det M| weights, link-wise
+                            # reverse check), explicit map A and frozen arms, settings from the
+                            # data-vs-prior eigenproblems (setup_feature_moves), numerical error
+                            # contract (solver_logdet_pixel/_dense: autodiff through the actual
+                            # solver), orbit_window_step (random-offset window rule); not used by
+                            # the samplers yet
     jax_pt_transport.py     # transport swaps for replica exchange (experimental, stage 1 affine):
                             # temperature-indexed affine family in one band's coordinates
                             # (identity = plain swap), fitted from kept warmup states (fit /

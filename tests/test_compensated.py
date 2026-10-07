@@ -1,0 +1,124 @@
+"""Feature-preserving map (map B) and the orbit window rule on toy problems."""
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+jnp = jax.numpy
+
+from spased.fitting.jax_compensated import (make_context, make_kernels, edge_z, edge_x,
+                                            edge_logh, orbit_window_step, _spec)
+
+
+def _toy(seed=0):
+    n_pix, n_band = 5, 4
+    rng = np.random.default_rng(seed)
+    c, d, e2 = rng.normal(size=n_band), rng.normal(size=n_band), 0.5 * rng.normal(size=n_band)
+    g = 0.3 * rng.normal(size=n_band)
+    shi = np.array([0, 1])
+    pbi = np.stack([2 + np.arange(n_pix), 2 + n_pix + np.arange(n_pix)], 1)
+    lo = np.r_[-1.0, 0.0, np.full(n_pix, 4.0), np.full(n_pix, -2.0)]
+    hi = np.r_[1.0, 3.0, np.full(n_pix, 12.0), np.full(n_pix, 2.0)]
+
+    def flux(th):
+        a, y = th[pbi[:, 0]][:, None], th[pbi[:, 1]][:, None]
+        lf = ((a - 8.0) * np.log(10.0) + c * y + d * th[0] + e2 * th[1] + g * y * th[0]
+              + 0.2 * jnp.sin(y + jnp.arange(n_band)))
+        return jnp.exp(lf)
+
+    th0 = np.r_[0.2, 1.1, 8.0 + 0.1 * rng.normal(size=n_pix), 0.3 * rng.normal(size=n_pix)]
+    data = np.asarray(flux(jnp.asarray(th0, jnp.float32)))
+
+    def log_prior(th):
+        return -0.5 * th[0] ** 2 - 0.5 * (th[1] - 1.0) ** 2 - 0.5 * jnp.sum(jnp.diff(th[pbi[:, 1]]) ** 2)
+
+    def log_like(th):
+        return -0.5 * jnp.sum(100.0 * (flux(th) - data) ** 2)
+
+    ctx = make_context(flux, log_prior, log_like, lo, hi, 0.34 * (hi - lo), pbi, shi,
+                       np.full((n_pix, n_band), 10.0), fol_fields=["a", "y"],
+                       sh_names=["s1", "s2"], amplitude_names=["a"])
+    kern = make_kernels(ctx)
+    P = rng.normal(size=(n_pix, 2, n_band))
+    V = np.zeros((n_pix, kern.M, n_band))
+    V[:, 0] = rng.normal(size=(n_pix, n_band))
+    base = dict(U=np.broadcast_to(np.eye(2), (n_pix, 2, 2)).copy(), P=P, act=np.ones((n_pix, 2)),
+                e_sh=np.array([1.0, 0.0]))
+    border = _spec(kern, Us=np.array([[0.0, 0.0], [1.0, 0.0]]), V=V,
+                   act_s=np.array([1.0, 0.0]), **base)
+    noborder = _spec(kern, **base)
+    return kern, jnp.asarray(th0, jnp.float32), border, noborder
+
+
+TOL = {"c": jnp.float32(1e-3), "rt": jnp.float32(1e-4), "cond": jnp.float32(1e7)}
+
+
+def test_edge_coordinates():
+    lo, hi, e = 4.0, 12.0, 0.16
+    x = jnp.asarray([4.0 + 1e-4, 4.05, 4.16, 7.0, 11.9, 12.0 - 1e-3], jnp.float32)
+    z = edge_z(x, lo, hi, e)
+    np.testing.assert_allclose(edge_x(z, lo, hi, e), x, rtol=0, atol=2e-6)
+    dxdz = jax.vmap(jax.grad(lambda zz: edge_x(zz, lo, hi, e)))(z)
+    np.testing.assert_allclose(np.log(dxdz), edge_logh(x, lo, hi, e), atol=1e-4)
+
+
+@pytest.mark.parametrize("which", ["border", "noborder"])
+def test_link_round_trip(which):
+    kern, th0, border, noborder = _toy()
+    sp = border if which == "border" else noborder
+    fac0 = kern.factors_at(th0, sp)
+    th1, fac1, ok, info = kern.link(th0, fac0, jnp.float32(0.05), sp, 6, 2, TOL)
+    assert bool(ok), info
+    assert float(info["rt"]) < 1e-4
+    th1b, _, ok_b, _ = kern.link(th1, fac1, jnp.float32(-0.05), sp, 6, 2, TOL)
+    assert bool(ok_b)
+    np.testing.assert_allclose(np.asarray(th1b), np.asarray(th0), atol=2e-5)
+
+
+def test_features_preserved():
+    kern, th0, border, _ = _toy()
+    fac0 = kern.factors_at(th0, border)
+    th1, fac1, ok, _ = kern.link(th0, fac0, jnp.float32(0.05), border, 6, 2, TOL)
+    P, V = np.asarray(border["P"]), np.asarray(border["V"])
+    l0, l1 = np.asarray(fac0["l"]), np.asarray(fac1["l"])
+    np.testing.assert_allclose(np.einsum("pkb,pb->pk", P, l1 - l0), 0.0, atol=2e-4)
+    G = lambda fac: np.einsum("pmb,pb->m", V, np.asarray(fac["fh"]))[0]
+    assert abs(G(fac1) - G(fac0)) < 1e-3 * abs(G(fac0)) + 1e-3
+    assert abs(float(th1[1] - th0[1])) > 1e-4                           # the shared follower moved
+
+
+def test_logdet_formula_matches_solver():
+    kern, th0, border, noborder = _toy()
+    pix = jnp.arange(kern.ctx["n_pix"])
+    dense, formula = kern.solver_logdet_dense(th0, jnp.float32(0.05), border, 8, 2, pix)
+    assert abs(float(formula)) > 1e-4                                   # non-trivial Jacobian
+    assert abs(float(dense - formula)) < 2e-3
+    exact, formula0 = kern.solver_logdet_pixel(th0, jnp.float32(0.05), noborder, 8, 2)
+    assert abs(float(exact - formula0)) < 2e-3
+
+
+def test_orbit_window_stationary():
+    """Lattice orbit with planted failed links: the window rule samples the
+    weights within the start's component."""
+    lw = lambda k: -0.5 * (k / 1.2) ** 2 + 0.3 * k
+
+    def link_fn(st, sign):
+        k = st["theta"][0]
+        k1 = k + sign
+        lo = jnp.minimum(k, k1)
+        bad = (lo == 1.0) | (lo == -3.0)                                # edges 1-2 and -3..-2 fail
+        return dict(theta=st["theta"] + sign, logw=lw(k1)), ~bad
+
+    def step(st, key):
+        th, _, _ = orbit_window_step(key, st, link_fn, 3)
+        return dict(theta=th, logw=lw(th[0])), th[0]
+
+    st0 = dict(theta=jnp.zeros(1, jnp.float32), logw=lw(jnp.float32(0.0)))
+    _, ks = jax.lax.scan(step, st0, jax.random.split(jax.random.PRNGKey(0), 40000))
+    ks = np.asarray(ks)
+    comp = np.arange(-2, 2)
+    assert set(np.unique(ks)) <= set(comp.tolist())
+    w = np.exp(lw(comp.astype(float)))
+    w /= w.sum()
+    freq = np.array([(ks == k).mean() for k in comp])
+    np.testing.assert_allclose(freq, w, atol=0.015)
