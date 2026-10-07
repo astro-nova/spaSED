@@ -51,7 +51,8 @@ def _toy(seed=0):
     border = _spec(kern, Us=np.array([[0.0, 0.0], [1.0, 0.0]]), V=V,
                    act_s=np.array([1.0, 0.0]), **base)
     noborder = _spec(kern, **base)
-    return kern, jnp.asarray(th0, jnp.float32), border, noborder
+    damped = _spec(kern, damp=np.full((n_pix, 2), 2.0), **base)
+    return kern, jnp.asarray(th0, jnp.float32), border, noborder, damped
 
 
 TOL = {"c": jnp.float32(1e-3), "rt": jnp.float32(1e-4), "cond": jnp.float32(1e7)}
@@ -66,10 +67,10 @@ def test_edge_coordinates():
     np.testing.assert_allclose(np.log(dxdz), edge_logh(x, lo, hi, e), atol=1e-4)
 
 
-@pytest.mark.parametrize("which", ["border", "noborder"])
+@pytest.mark.parametrize("which", ["border", "noborder", "damped"])
 def test_link_round_trip(which):
-    kern, th0, border, noborder = _toy()
-    sp = border if which == "border" else noborder
+    kern, th0, border, noborder, damped = _toy()
+    sp = dict(border=border, noborder=noborder, damped=damped)[which]
     fac0 = kern.factors_at(th0, sp)
     th1, fac1, ok, info = kern.link(th0, fac0, jnp.float32(0.05), sp, 6, 2, TOL)
     assert bool(ok), info
@@ -80,7 +81,7 @@ def test_link_round_trip(which):
 
 
 def test_features_preserved():
-    kern, th0, border, _ = _toy()
+    kern, th0, border, _, _ = _toy()
     fac0 = kern.factors_at(th0, border)
     th1, fac1, ok, _ = kern.link(th0, fac0, jnp.float32(0.05), border, 6, 2, TOL)
     P, V = np.asarray(border["P"]), np.asarray(border["V"])
@@ -92,13 +93,31 @@ def test_features_preserved():
 
 
 def test_logdet_formula_matches_solver():
-    kern, th0, border, noborder = _toy()
+    kern, th0, border, noborder, damped = _toy()
     pix = jnp.arange(kern.ctx["n_pix"])
     dense, formula = kern.solver_logdet_dense(th0, jnp.float32(0.05), border, 8, 2, pix)
     assert abs(float(formula)) > 1e-4                                   # non-trivial Jacobian
     assert abs(float(dense - formula)) < 2e-3
     exact, formula0 = kern.solver_logdet_pixel(th0, jnp.float32(0.05), noborder, 8, 2)
     assert abs(float(exact - formula0)) < 2e-3
+    exact_d, formula_d = kern.solver_logdet_pixel(th0, jnp.float32(0.05), damped, 8, 2)
+    assert abs(float(exact_d - formula_d)) < 2e-3
+    assert abs(float(formula_d - formula0)) > 1e-5                      # the damping changes the map
+
+
+def test_damped_features_preserved():
+    kern, th0, _, _, damped = _toy()
+    fac0 = kern.factors_at(th0, damped)
+    th1, fac1, ok, _ = kern.link(th0, fac0, jnp.float32(0.05), damped, 6, 2, TOL)
+    assert bool(ok)
+    P, U = np.asarray(damped["P"]), np.asarray(damped["U"])
+    # follower coordinates: U is the identity here, so c = z of (a, y)
+    pbi = kern.ctx["pbi"]
+    lo, hi, e = (np.broadcast_to(kern.ctx[k], pbi.shape) for k in ("fol_lo", "fol_hi", "fol_e"))
+    z = lambda th: np.asarray(edge_z(jnp.asarray(np.asarray(th)[pbi]), lo, hi, e))
+    phi = lambda th, fac: (np.einsum("pkb,pb->pk", P, np.asarray(fac["l"]))
+                           + np.asarray(damped["damp"]) * z(th))
+    np.testing.assert_allclose(phi(th1, fac1) - phi(th0, fac0), 0.0, atol=3e-4)
 
 
 def test_orbit_window_stationary():

@@ -7,7 +7,13 @@ field times a pattern) and *followers* are solved for so that fixed feature
 combinations of the pre-PSF model fluxes stay constant:
 
 - per pixel, ``k_p`` follower directions ``U_p`` (edge-damped coordinates z of
-  the pixel's other parameters) keep ``P_p log f_p`` fixed;
+  the pixel's other parameters) keep the damped features
+  ``P_p log f_p + Lambda_p c_p`` fixed, where ``c_p`` are the follower
+  coordinates (``U_p`` is prior-whitened, so ``Lambda_p = damping / beta`` is
+  the prior-level curvature on the scale of ``P_p J_p``): followers compensate
+  fully where the data dominate and partly where the prior does, and the pixel
+  block ``P_p J_p + Lambda_p`` stays invertible when a weak direction's data
+  response fades (``damping = 0``: plain feature preservation);
 - optionally (the border), ``m`` stiff shared directions ``U_s`` (bijection
   coordinates u) keep the global linear-flux features
   ``G = sum_p V_p f_p / sigma`` fixed.
@@ -228,7 +234,8 @@ def make_kernels(ctx):
         Jp = jnp.moveaxis(out[:K], 0, -1)                  # (n_pix, n_band, K)
         Js = jnp.moveaxis(out[K:], 0, -1)                  # (n_pix, n_band, M)
         fh = sqrt_w * jnp.exp(l)
-        A = jnp.einsum("pkb,pbj->pkj", sp["P"], Jp) + jax.vmap(jnp.diag)(1.0 - sp["act"])
+        A = (jnp.einsum("pkb,pbj->pkj", sp["P"], Jp)
+             + jax.vmap(jnp.diag)(sp["damp"] * sp["act"] + 1.0 - sp["act"]))
         B = jnp.einsum("pkb,pbm->pkm", sp["P"], Js)
         Ainv = jnp.linalg.inv(A)
         AinvB = Ainv @ B
@@ -244,7 +251,8 @@ def make_kernels(ctx):
     def residual(th0, l0, fh0, h, cp, cs, sp):
         l = lflux(theta_of(th0, h, cp, cs, sp))
         fh = sqrt_w * jnp.exp(l)
-        Rp = jnp.einsum("pkb,pb->pk", sp["P"], l - l0) + (1.0 - sp["act"]) * cp
+        Rp = (jnp.einsum("pkb,pb->pk", sp["P"], l - l0)
+              + (sp["damp"] * sp["act"] + 1.0 - sp["act"]) * cp)
         RG = jnp.einsum("pmb,pb->m", sp["V"], fh - fh0) + (1.0 - sp["act_s"]) * cs
         return Rp, RG
 
@@ -278,8 +286,14 @@ def make_kernels(ctx):
         return cp, cs, d
 
     def conditioning(fac, sp):
+        """Pixel blocks: condition number after Jacobi scaling (diagonal to
+        magnitude 1), so a wide but benign spread of curvatures between
+        follower directions does not count; border: smallest singular value."""
         act = sp["act"]
-        sv = jnp.linalg.svd(fac["A"] * act[:, :, None] * act[:, None, :], compute_uv=False)
+        Am = fac["A"] * act[:, :, None] * act[:, None, :]
+        dg = jnp.sqrt(jnp.abs(jnp.diagonal(Am, axis1=1, axis2=2)))
+        dg = jnp.where(act > 0, jnp.maximum(dg, 1e-30), 1.0)
+        sv = jnp.linalg.svd(Am / (dg[:, :, None] * dg[:, None, :]), compute_uv=False)
         n_act = jnp.sum(act, axis=1).astype(jnp.int32)
         smin = jnp.take_along_axis(sv, jnp.maximum(n_act - 1, 0)[:, None], axis=1)[:, 0]
         condA = jnp.where(n_act > 0, sv[:, 0] / jnp.maximum(smin, 1e-37), 1.0)
@@ -453,7 +467,8 @@ def _spec(kern, **kw):
     ctx, K, M, dt = kern.ctx, kern.K, kern.M, kern.dtype
     n_pix, n_fol, n_sh, n_band = ctx["n_pix"], ctx["n_fol"], ctx["n_sh"], ctx["n_band"]
     sp = dict(U=np.zeros((n_pix, n_fol, K)), P=np.zeros((n_pix, K, n_band)),
-              act=np.zeros((n_pix, K)), Us=np.zeros((n_sh, M)), V=np.zeros((n_pix, M, n_band)),
+              act=np.zeros((n_pix, K)), damp=np.zeros((n_pix, K)),
+              Us=np.zeros((n_sh, M)), V=np.zeros((n_pix, M, n_band)),
               act_s=np.zeros(M), e_sh=np.zeros(n_sh), pattern=np.zeros(n_pix),
               drv_col=np.zeros(n_fol), beta=1.0, s_floor=0.0)
     sp.update(kw)
@@ -464,8 +479,22 @@ def _np(tree):
     return jax.tree_util.tree_map(lambda a: np.asarray(a, float), tree)
 
 
-def _pixel_settings(kern, states, beta, drv_cols, lam_cut, union_cut):
-    """Per-pixel follower subspaces U_p and feature rows P_p (union over states)."""
+def _scaled_cond(A, act):
+    """Condition numbers of the active pixel blocks after Jacobi scaling (numpy)."""
+    K = A.shape[-1]
+    both = (act[:, :, None] > 0) & (act[:, None, :] > 0)
+    Am = np.where(both, A, np.eye(K)[None])
+    dg = np.sqrt(np.abs(np.einsum("pkk->pk", Am)))
+    dg = np.where(dg > 0, dg, 1e-30)
+    sv = np.linalg.svd(Am / (dg[:, :, None] * dg[:, None, :]), compute_uv=False)
+    return np.where(act.sum(1) > 0, sv[:, 0] / np.maximum(sv[:, -1], 1e-300), 1.0)
+
+
+def _pixel_settings(kern, states, beta, drv_cols, lam_cut, union_cut, damping, screen_cond):
+    """Per-pixel follower subspaces U_p, feature rows P_p (union over states) and
+    damping; then a stability screen: while a pixel's damped block is worse
+    conditioned than ``screen_cond`` at any fit state, its weakest direction
+    (smallest mean diagonal) is dropped."""
     ctx = kern.ctx
     n_pix, n_fol, n_band = ctx["n_pix"], ctx["n_fol"], ctx["n_band"]
     zcol = np.ones(n_fol)
@@ -500,7 +529,30 @@ def _pixel_settings(kern, states, beta, drv_cols, lam_cut, union_cut):
     U = rq[:, :, None] * evec * keep[:, None, :] * zcol[None, :, None]
     JtW = np.mean([np.einsum("pbf,pb->pfb", J, Wl) for J, Wl in zip(Js, Wls)], axis=0)
     P = np.einsum("pfk,pfb->pkb", U, JtW)
-    return dict(U=U, P=P, act=keep, zcol=zcol, n_act=n_keep, lam_max=lam_max)
+    # U is prior-whitened (U^T diag(Q~) U = I), so P J U ~ (beta J^T W J) / beta in
+    # the prior's units: damping / beta adds the prior-level curvature.
+    lam_d = np.full((n_pix, n_fol), damping / beta)
+    idx = np.arange(n_fol)
+    blocks = [np.einsum("pkb,pbf,pfj->pkj", P, J, U) for J in Js]
+    n_screened = 0
+    for _ in range(n_fol):
+        conds, diag = [], np.zeros((n_pix, n_fol))
+        for Ab in blocks:
+            A = Ab.copy()
+            A[:, idx, idx] += lam_d * keep
+            conds.append(_scaled_cond(A, keep))
+            diag += np.abs(A[:, idx, idx]) / len(blocks)
+        bad = (np.max(conds, axis=0) > screen_cond) & (keep.sum(1) > 0)
+        if not bad.any():
+            break
+        weakest = np.argmin(np.where(keep > 0, diag, np.inf), axis=1)
+        keep[np.flatnonzero(bad), weakest[bad]] = 0.0
+        n_screened += int(bad.sum())
+    U = U * keep[:, None, :]
+    P = P * keep[:, :, None]
+    n_keep = keep.sum(1).astype(int)
+    return dict(U=U, P=P, act=keep, damp=lam_d * keep, zcol=zcol, n_act=n_keep,
+                lam_max=lam_max, n_screened=n_screened)
 
 
 def _shared_split(kern, states, beta, pix, lam_cut, rank_cut):
@@ -509,8 +561,8 @@ def _shared_split(kern, states, beta, pix, lam_cut, rank_cut):
     n_sh, M = ctx["n_sh"], kern.M
     if n_sh == 0:
         return None
-    probe = _spec(kern, U=pix["U"], P=pix["P"], act=pix["act"], Us=np.eye(n_sh, M),
-                  drv_col=1.0 - pix["zcol"])
+    probe = _spec(kern, U=pix["U"], P=pix["P"], act=pix["act"], damp=pix["damp"],
+                  Us=np.eye(n_sh, M), drv_col=1.0 - pix["zcol"])
     Rs, GNs, Kc, Qs = [], [], [], []
     for th in states:
         th_j = jnp.asarray(th, kern.dtype)
@@ -570,7 +622,7 @@ def _border(kern, split, e_w, rank_cut):
 
 def setup_feature_moves(kern, fit_states, beta, drivers, h_states, *, h_frac=0.5,
                         lam_cut=1.0, union_cut=0.5, rank_cut=1.0, n_rotated=2,
-                        verbose=True):
+                        damping=1.0, screen_cond=100.0, verbose=True):
     """Menu entries for one temperature.
 
     Parameters
@@ -583,6 +635,13 @@ def setup_feature_moves(kern, fit_states, beta, drivers, h_states, *, h_frac=0.5
         single-component spatial field, constant pattern).
     h_states : (n, ndim) states of this temperature for the driver step sizes
         (``h = h_frac`` x the sd of the driver coordinate).
+    damping : float
+        Prior-level damping of the pixel features (1: the followers' linearized
+        conditional-mode shift; 0: exact feature preservation).
+    screen_cond : float
+        Stability screen: a pixel keeps a follower direction only while its
+        damped block (Jacobi-scaled) is conditioned better than this at every
+        fit state.
 
     Returns
     -------
@@ -599,7 +658,8 @@ def setup_feature_moves(kern, fit_states, beta, drivers, h_states, *, h_frac=0.5
     def settings(drv_cols):
         key = tuple(drv_cols)
         if key not in pix_cache:
-            pix_cache[key] = _pixel_settings(kern, fit_states, beta, drv_cols, lam_cut, union_cut)
+            pix_cache[key] = _pixel_settings(kern, fit_states, beta, drv_cols, lam_cut, union_cut,
+                                             damping, screen_cond)
             split_cache[key] = _shared_split(kern, fit_states, beta, pix_cache[key], lam_cut, rank_cut)
         return pix_cache[key], split_cache[key]
 
@@ -672,13 +732,13 @@ def setup_feature_moves(kern, fit_states, beta, drivers, h_states, *, h_frac=0.5
             if col is not None:
                 drv_col[col] = 1.0
             bd = _border(kern, split, e_w, rank_cut)
-            base = dict(U=pix["U"], P=pix["P"], act=pix["act"], e_sh=e_u, pattern=pattern,
-                        drv_col=drv_col, beta=beta)
+            base = dict(U=pix["U"], P=pix["P"], act=pix["act"], damp=pix["damp"], e_sh=e_u,
+                        pattern=pattern, drv_col=drv_col, beta=beta)
             spec = _spec(kern, Us=bd["Us"], V=bd["V"], act_s=bd["act_s"], s_floor=bd["s_floor"], **base)
             spec0 = _spec(kern, **base)
             info = dict(k_mean=float(pix["n_act"].mean()),
                         k_hist=np.bincount(pix["n_act"], minlength=n_fol + 1),
-                        m=bd["m"], h=float(h))
+                        m=bd["m"], h=float(h), n_screened=pix["n_screened"])
             if split is not None:
                 info.update(shared_lam=split["lam"], shared_rank=split["rank_q"],
                             n_stiff=int(split["stiff"].sum()), n_follow=int(split["follow"].sum()))
@@ -691,7 +751,8 @@ def setup_feature_moves(kern, fit_states, beta, drivers, h_states, *, h_frac=0.5
         for e in entries:
             inf = e["info"]
             print(f"  {e['name']:42s} h {e['h']:.3g}; pixel followers k_p: mean {inf['k_mean']:.2f} "
-                  f"(hist {inf['k_hist'].tolist()}); shared followers {inf['m']}")
+                  f"(hist {inf['k_hist'].tolist()}; {inf['n_screened']} directions screened out); "
+                  f"shared followers {inf['m']}")
     return entries
 
 
