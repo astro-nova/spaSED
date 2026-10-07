@@ -12,12 +12,11 @@ import numpy as np
 
 import jax
 import jax.numpy as jnp
-from jax.scipy.signal import fftconvolve
 
 from ..models.jax_scene_model import (
     jax_predict, _filter_project_all, _unpack_scene_params,
     _rebin, _luminosity_distance_mpc, PreparedFilterProjection,
-    _spectral_model_fluxes,
+    _spectral_model_fluxes, _fftconvolve_same,
 )
 from ..likelihood.image_noise import image_noise
 from ..priors import SpatialPriorSet
@@ -155,9 +154,9 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
         model_image = all_phot[:, i].reshape(n_y, n_x)
 
         _time(f"obs{i}_psf_convolve",
-              lambda: fftconvolve(model_image, psf, mode='same'))
+              lambda: _fftconvolve_same(model_image, psf, obs_d.get("psf_rfft")))
 
-        convolved = fftconvolve(model_image, psf, mode='same')
+        convolved = _fftconvolve_same(model_image, psf, obs_d.get("psf_rfft"))
 
         if obs_d.get("block_shape") is not None:
             _time(f"obs{i}_rebin",

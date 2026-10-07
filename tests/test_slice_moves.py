@@ -61,3 +61,22 @@ def test_slice_update_outside_box_does_nothing():
     new, a = _slice_line_update(jax.random.PRNGKey(2), th, jnp.array([0.0, 1.0]),
                                 _log_density, lo, hi, 0.1, 8)
     assert float(new[0]) == float(th[0])
+
+
+def test_slice_sweep_carried_density():
+    """The density carried between lines (and returned with ``has_aux``) is the
+    density at the end state; the moves are those of the plain sweep."""
+    lo, hi = jnp.zeros(2), jnp.ones(2)
+    patterns = jnp.asarray(DIRS, dtype=jnp.float32)
+    dens_aux = lambda th: (_log_density(th), th[0])
+    for seed in range(20):
+        key = jax.random.PRNGKey(seed)
+        th0 = jnp.array([0.3, 0.6], jnp.float32)
+        th_a, a_a, idx_a = _slice_sweep(key, th0, patterns, 4, _log_density, lo, hi,
+                                        jnp.float32(0.1), 8)
+        th_b, a_b, idx_b, (val, aux) = _slice_sweep(key, th0, patterns, 4, dens_aux, lo, hi,
+                                                    jnp.float32(0.1), 8, has_aux=True)
+        np.testing.assert_allclose(np.asarray(th_a), np.asarray(th_b), atol=1e-7)
+        np.testing.assert_array_equal(np.asarray(idx_a), np.asarray(idx_b))
+        np.testing.assert_allclose(float(val), float(_log_density(th_b)), rtol=1e-5, atol=1e-5)
+        assert float(aux) == float(th_b[0])

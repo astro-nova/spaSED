@@ -5,7 +5,6 @@ from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
-from jax.scipy.signal import fftconvolve
 
 from .parameter_layout import (ParameterLayout, pixel_block_indices,
                                free_shared_indices)
@@ -599,15 +598,83 @@ def _compute_filter_fluxes(theta, sps, layout, combined_filter_matrix,
     return all_phot
 
 
-def _project_image(model_image, obs_data):
-    """Apply the band's linear convolution and physical pixel integration."""
-    convolved = fftconvolve(model_image, obs_data["psf"], mode="same")
+def _fast_len(n):
+    """Smallest 2-3-5-7-smooth integer >= ``n`` (a fast FFT length)."""
+    m = max(int(n), 1)
+    while True:
+        k = m
+        for p in (2, 3, 5, 7):
+            while k % p == 0:
+                k //= p
+        if k == 1:
+            return m
+        m += 1
+
+
+def _fft_shape(image_shape, psf_shape):
+    """FFT grid for a linear convolution: at least the full output size (no
+    wrap-around), rounded up to fast lengths."""
+    return tuple(_fast_len(a + b - 1) for a, b in zip(image_shape, psf_shape))
+
+
+def psf_spectrum(psf, image_shape):
+    """``rfft2`` of ``psf`` on the FFT grid used for images of ``image_shape``
+    (precomputed once per band in ``prepare_obs``)."""
+    return jnp.fft.rfft2(psf, s=_fft_shape(image_shape, psf.shape))
+
+
+def _fftconvolve_same(image, psf, psf_rfft=None):
+    """``fftconvolve(image, psf, mode="same")`` on fast FFT lengths.
+
+    Zero padding to at least the full linear-convolution size keeps it an
+    exact linear convolution; the crop is ``mode="same"``'s (centred on the
+    full output, offset ``(k - 1) // 2`` for a kernel of size ``k``). With
+    ``psf_rfft`` (from :func:`psf_spectrum`) the PSF transform is reused.
+    """
+    shape = _fft_shape(image.shape, psf.shape)
+    if psf_rfft is None:
+        psf_rfft = jnp.fft.rfft2(psf, s=shape)
+    full = jnp.fft.irfft2(jnp.fft.rfft2(image, s=shape) * psf_rfft, s=shape)
+    y0, x0 = (psf.shape[0] - 1) // 2, (psf.shape[1] - 1) // 2
+    return full[y0:y0 + image.shape[0], x0:x0 + image.shape[1]]
+
+
+def _convolve_all(images, obs_data_list):
+    """Every band's PSF convolution; bands whose PSFs share a shape (and so an
+    FFT grid) go through one batched transform."""
+    out = [None] * len(images)
+    groups = {}
+    for i, od in enumerate(obs_data_list):
+        if od.get("psf_rfft") is None:
+            out[i] = _fftconvolve_same(images[i], od["psf"])
+        else:
+            groups.setdefault(tuple(od["psf"].shape), []).append(i)
+    for kshape, idx in groups.items():
+        imgs = jnp.stack([images[i] for i in idx])
+        shape = _fft_shape(imgs.shape[1:], kshape)
+        spec = jnp.stack([obs_data_list[i]["psf_rfft"] for i in idx])
+        full = jnp.fft.irfft2(jnp.fft.rfft2(imgs, s=shape) * spec, s=shape)
+        y0, x0 = (kshape[0] - 1) // 2, (kshape[1] - 1) // 2
+        conv = full[:, y0:y0 + imgs.shape[1], x0:x0 + imgs.shape[2]]
+        for j, i in enumerate(idx):
+            out[i] = conv[j]
+    return out
+
+
+def _integrate_pixels(convolved, obs_data):
+    """The band's physical pixel integration of a convolved model image."""
     block_shape = obs_data.get("block_shape")
     if block_shape is not None:
         return convolved.reshape(block_shape).sum(axis=(1, 3))
     if obs_data["rebin_wy"] is not None:
         return _rebin(convolved, obs_data["rebin_wy"], obs_data["rebin_wx"])
     return convolved
+
+
+def _project_image(model_image, obs_data):
+    """Apply the band's linear convolution and physical pixel integration."""
+    return _integrate_pixels(
+        _fftconvolve_same(model_image, obs_data["psf"], obs_data.get("psf_rfft")), obs_data)
 
 
 def jax_predict(theta, sps, obs_data_list, layout,
@@ -643,13 +710,10 @@ def jax_predict(theta, sps, obs_data_list, layout,
     all_phot = _compute_filter_fluxes(theta, sps, layout,
                                       combined_filter_matrix)
 
-    # Per-observation PSF convolution and rebinning
-    predictions = []
-    for i, obs_d in enumerate(obs_data_list):
-        model_image = all_phot[:, i].reshape(n_y, n_x)
-        predictions.append(_project_image(model_image, obs_d))
-
-    return predictions
+    # PSF convolution (batched over bands with equal PSF shapes) and rebinning
+    images = [all_phot[:, i].reshape(n_y, n_x) for i in range(len(obs_data_list))]
+    convolved = _convolve_all(images, obs_data_list)
+    return [_integrate_pixels(c, od) for c, od in zip(convolved, obs_data_list)]
 
 
 def jax_predict_on_grid(theta, sps, n_filters, layout,
@@ -980,8 +1044,10 @@ class JaxSceneModel:
                 if (np.allclose(wy, np.repeat(np.eye(out_shape[0]), fy, axis=1), rtol=0, atol=1e-12)
                         and np.allclose(wx, np.repeat(np.eye(out_shape[1]), fx, axis=1), rtol=0, atol=1e-12)):
                     block_shape = (out_shape[0], fy, out_shape[1], fx)
+            psf_j = jnp.array(obs.psf, dtype=_float_dtype())
             obs_data_list.append({
-                "psf": jnp.array(obs.psf, dtype=_float_dtype()),
+                "psf": psf_j,
+                "psf_rfft": psf_spectrum(psf_j, (n_y, n_x)),
                 "filter_weights": norm_fit,
                 "output_shape": out_shape,
                 "rebin_wy": rebin_wy,

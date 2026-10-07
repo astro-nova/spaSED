@@ -68,7 +68,8 @@ For float64, enable at the top of your script **before importing the model**: `i
    spectra and SED extraction keep the full grid. `SSPStars(wave_range=...)` trims explicitly.
 2. For each filter/observation:
    a. Project continuum (F_nu weights) and lines (delta functions) through the filter → model flux image
-   b. Convolve with PSF on the fine model grid
+   b. Convolve with PSF on the fine model grid (exact linear convolution on fast FFT lengths;
+      PSF spectra precomputed in `prepare_obs`; bands with equal PSF shapes batched)
    c. Resample to observation pixel scale (exact flux-conserving area overlap)
 3. Compare to observed images via chi-squared likelihood
 
@@ -159,7 +160,9 @@ spased/
                             # global sampler): replica_exchange (generic core: first ladder from
                             # reweighted reference draws, whole-call time budget, exact stop/resume in
                             # warmup and production, per-sweep records incl. local vs swap movement,
-                            # independence proposals, timing split; local_kernel "nuts", "hmc" or
+                            # independence proposals, timing split; the local kernels return V and
+                            # the summaries at their end state (slice moves carry their density;
+                            # emulator tables once per slice sweep); local_kernel "nuts", "hmc" or
                             # "mams" (length from settled NUTS sweeps, or hmc_length="adapt":
                             # from the length jitter, no NUTS); metric="diag"|
                             # "lowrank": per-slot draw+gradient metric adaptation (_fit_metric)
@@ -183,7 +186,9 @@ spased/
                             # pt_emulator_check
     jax_compensated.py      # compensated collective moves (experimental F2 prototype, new_plan.md
                             # map B draft 3): feature-preserving map (per-pixel Newton solve on damped
-                            # features P log f + Lambda c, stability screen of the settings, optional
+                            # features P log f + Lambda c, stability screen of the settings; separate
+                            # builds with/without the border (no shared tangents without it; emulator
+                            # tables once per solve), single-loop window schedule, optional
                             # bordered shared followers, start-minus-end log|det M| weights, link-wise
                             # reverse check), explicit map A and frozen arms, settings from the
                             # data-vs-prior eigenproblems (setup_feature_moves), numerical error

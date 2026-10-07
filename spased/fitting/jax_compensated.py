@@ -118,21 +118,37 @@ def scene_context(model, sps, physical, sqrt_w, eps=0.02, amplitude_names=()):
         ``sqrt(spatial_response(...))``).
     amplitude_names : spatial log10 amplitudes (followers of the explicit map A).
     """
+    import dataclasses
     from ..models.jax_scene_model import _compute_filter_fluxes
+    from ..models.amplitude_map import _EmulatorWithTables
     lay = model.layout
     cfm = model._combined_filter_matrix
     n_pix = int(lay.n_pix)
+    emu = getattr(cfm, "emulator", None)
+    conditional = emu is not None and any(t.get("conditional") for t in emu.terms)
 
-    def flux(theta):
-        return _compute_filter_fluxes(theta, sps, lay, cfm, n_pix=n_pix)
+    def projection(tables):
+        return (cfm if tables is None
+                else dataclasses.replace(cfm, emulator=_EmulatorWithTables(emu, tables)))
+
+    def flux(theta, tables=None):
+        return _compute_filter_fluxes(theta, sps, lay, projection(tables), n_pix=n_pix)
+
+    def log_like(theta, tables=None):
+        return physical.log_likelihood(theta, None if tables is None else projection(tables))
+
+    def prepare(theta):
+        """The emulator's conditional tables at ``theta``'s shared values."""
+        return emu.conditional_tables(dict(lay.unpack(theta)), sps, cfm)
 
     lo, hi = (np.asarray(b, float) for b in lay.bounds())
     pbi, pb_layout = lay.pixel_blocks()
     shi, sh_layout = lay.shared_indices()
     name = lambda n, c: n if lay.spec(n).n == 1 else f"{n}[{c}]"
     return make_context(
-        flux, physical.log_prior, physical.log_likelihood, lo, hi,
+        flux, physical.log_prior, log_like, lo, hi,
         np.asarray(lay.prior_scales(), float), pbi, shi, sqrt_w, eps=eps,
+        prepare=prepare if conditional else None,
         fol_names=[name(n, c) for n, c in pb_layout],
         fol_fields=[n for n, _ in pb_layout],
         sh_names=[name(n, c) for n, c in sh_layout],
@@ -141,13 +157,21 @@ def scene_context(model, sps, physical, sqrt_w, eps=0.02, amplitude_names=()):
 
 def make_context(flux, log_prior, log_like, lo, hi, scale, pbi, shi, sqrt_w, eps=0.02,
                  fol_names=None, fol_fields=None, sh_names=None, amplitude_names=(),
-                 grid_shape=None):
+                 grid_shape=None, prepare=None):
     """Context from plain functions (scene or toy).
 
     ``flux(theta) -> (n_pix, n_band)`` pre-PSF fluxes (> 0); ``pbi`` the
     ``(n_pix, n_fol)`` theta indices of each pixel's coordinates, ``shi`` the
-    free shared indices.
+    free shared indices. ``prepare(theta) -> tables``: work that depends only on
+    the shared values (the emulator's conditional tables), reused by
+    ``flux(theta, tables)`` and ``log_like(theta, tables)`` while the shared
+    values stay fixed; None: ``flux`` and ``log_like`` take ``theta`` only.
     """
+    if prepare is None:
+        flux_t = lambda th, tables=None, f=flux: f(th)
+        like_t = lambda th, tables=None, f=log_like: f(th)
+    else:
+        flux_t, like_t = flux, log_like
     pbi = np.asarray(pbi, np.int32)
     shi = np.asarray(shi, np.int32).reshape(-1)
     lo, hi, scale = (np.asarray(a, float) for a in (lo, hi, scale))
@@ -162,7 +186,8 @@ def make_context(flux, log_prior, log_like, lo, hi, scale, pbi, shi, sqrt_w, eps
     fol_fields = list(fol_fields) if fol_fields is not None else [f"f{j}" for j in range(n_fol)]
     amp_cols = tuple(j for j, f in enumerate(fol_fields) if f in set(amplitude_names))
     return dict(
-        flux=flux, log_prior=log_prior, log_like=log_like,
+        flux=lambda th: flux_t(th, None), log_prior=log_prior,
+        log_like=lambda th: like_t(th, None), flux_t=flux_t, log_like_t=like_t, prepare=prepare,
         lo=lo, hi=hi, scale=scale, pbi=pbi, shi=shi,
         n_pix=int(n_pix), n_fol=int(n_fol), n_sh=int(shi.size),
         n_band=int(np.asarray(sqrt_w).shape[1]),
@@ -182,12 +207,19 @@ def make_context(flux, log_prior, log_like, lo, hi, scale, pbi, shi, sqrt_w, eps
 # ---------------------------------------------------------------------------
 
 def make_kernels(ctx):
-    """Jitted kernels for one context. Specs are pytrees of arrays with fixed
-    shapes (``K = n_fol`` pixel slots, ``M = max(n_sh, 1)`` shared slots), so
-    one compilation serves every menu entry of an image."""
+    """Jitted kernels for one context.
+
+    Specs are pytrees of arrays with fixed shapes: ``K = n_fol`` pixel slots
+    and either ``M = max(n_sh, 1)`` shared slots (bordered specs,
+    ``_spec(kern)``) or none (``_spec(kern, bordered=False)``). Every public
+    function dispatches on the spec's shapes, so one compilation serves every
+    menu entry of each kind. The unbordered build carries no shared-follower
+    tangents or Schur-complement work, and evaluates the emulator's
+    conditional tables once per solve (the shared values are fixed along it).
+    """
     dt = _float_dtype()
     n_pix, n_fol, n_sh, n_band = ctx["n_pix"], ctx["n_fol"], ctx["n_sh"], ctx["n_band"]
-    K, M = n_fol, max(n_sh, 1)
+    K, M_full = n_fol, max(n_sh, 1)
     pbi = jnp.asarray(ctx["pbi"])
     pbi_flat = pbi.reshape(-1)
     shi = jnp.asarray(ctx["shi"])
@@ -197,13 +229,9 @@ def make_kernels(ctx):
     sfin = jnp.asarray(ctx["sh_fin"])
     sqrt_w = jnp.asarray(ctx["sqrt_w"], dt)
     scale = jnp.asarray(ctx["scale"], dt)
-    flux, log_prior, log_like = ctx["flux"], ctx["log_prior"], ctx["log_like"]
+    flux_t, like_t, prepare = ctx["flux_t"], ctx["log_like_t"], ctx.get("prepare")
+    log_prior = ctx["log_prior"]
     amp_cols = ctx["amp_cols"]
-    eyeK, eyeM = jnp.eye(K, dtype=dt), jnp.eye(M, dtype=dt)
-    TP = jnp.concatenate([jnp.broadcast_to(eyeK[:, None, :], (K, n_pix, K)),
-                          jnp.zeros((M, n_pix, K), dt)])
-    TS = jnp.concatenate([jnp.zeros((K, M), dt), eyeM])
-    zp, zs = jnp.zeros((n_pix, K), dt), jnp.zeros((M,), dt)
 
     def theta_of(th0, h, cp, cs, sp):
         """State after driver step ``h`` and follower shifts ``(cp, cs)``."""
@@ -223,73 +251,10 @@ def make_kernels(ctx):
             th = th.at[shi].set(jnp.where(mv, _bij_x(us, slo, shh, sfin), xs0))
         return th
 
-    def lflux(th):
-        return jnp.log(jnp.maximum(flux(th), _TINY_FLUX))
-
-    def factors(th0, h, cp, cs, sp):
-        """Feature Jacobian blocks at ``theta_of(th0, h, cp, cs)``."""
-        fn = lambda a, b: lflux(theta_of(th0, h, a, b, sp))
-        prim, out = jax.vmap(lambda a, b: jax.jvp(fn, (cp, cs), (a, b)))(TP, TS)
-        l = prim[0]
-        Jp = jnp.moveaxis(out[:K], 0, -1)                  # (n_pix, n_band, K)
-        Js = jnp.moveaxis(out[K:], 0, -1)                  # (n_pix, n_band, M)
-        fh = sqrt_w * jnp.exp(l)
-        A = (jnp.einsum("pkb,pbj->pkj", sp["P"], Jp)
-             + jax.vmap(jnp.diag)(sp["damp"] * sp["act"] + 1.0 - sp["act"]))
-        B = jnp.einsum("pkb,pbm->pkm", sp["P"], Js)
-        Ainv = jnp.linalg.inv(A)
-        AinvB = Ainv @ B
-        # compensated response per pixel first, then the sum over pixels
-        comp = Js - jnp.einsum("pbk,pkm->pbm", Jp, AinvB)
-        S = (jnp.einsum("pmb,pbn->mn", sp["V"], fh[..., None] * comp)
-             + jnp.diag(sp["damp_s"] * sp["act_s"] + 1.0 - sp["act_s"]))
-        Cb = jnp.einsum("pmb,pbk->pmk", sp["V"], fh[..., None] * Jp)
-        logdet = jnp.sum(jnp.linalg.slogdet(A)[1]) + jnp.linalg.slogdet(S)[1]
-        return dict(l=l, fh=fh, Jp=Jp, Js=Js, A=A, S=S, Ainv=Ainv, AinvB=AinvB,
-                    Cb=Cb, Sinv=jnp.linalg.inv(S), comp=comp, logdet=logdet)
-
-    def residual(th0, l0, fh0, h, cp, cs, sp):
-        l = lflux(theta_of(th0, h, cp, cs, sp))
-        fh = sqrt_w * jnp.exp(l)
-        Rp = (jnp.einsum("pkb,pb->pk", sp["P"], l - l0)
-              + (sp["damp"] * sp["act"] + 1.0 - sp["act"]) * cp)
-        RG = (jnp.einsum("pmb,pb->m", sp["V"], fh - fh0)
-              + (sp["damp_s"] * sp["act_s"] + 1.0 - sp["act_s"]) * cs)
-        return Rp, RG
-
-    def newton_delta(fac, Rp, RG):
-        AinvR = jnp.einsum("pkj,pj->pk", fac["Ainv"], Rp)
-        ds = fac["Sinv"] @ (-RG + jnp.einsum("pmk,pk->m", fac["Cb"], AinvR))
-        dp = -(AinvR + jnp.einsum("pkm,m->pk", fac["AinvB"], ds))
-        return dp, ds
-
-    def solve(th0, fac0, h, sp, n_newton, n_chord):
-        """Fixed schedule: one step with the start's exact Jacobian (linear
-        predictor), ``n_newton - 1`` Newton steps, ``n_chord`` chord steps."""
-        l0, fh0 = fac0["l"], fac0["fh"]
-
-        def step(fac, cp, cs):
-            Rp, RG = residual(th0, l0, fh0, h, cp, cs, sp)
-            dp, ds = newton_delta(fac, Rp, RG)
-            return cp + dp, cs + ds, jnp.maximum(jnp.max(jnp.abs(dp)), jnp.max(jnp.abs(ds)))
-
-        cp, cs, d = step(fac0, zp, zs)
-
-        def newton(i, c):
-            cp, cs, d, _ = c
-            fac = factors(th0, h, cp, cs, sp)
-            cp, cs, d = step(fac, cp, cs)
-            return cp, cs, d, fac
-
-        cp, cs, d, fac = jax.lax.fori_loop(0, n_newton - 1, newton, (cp, cs, d, fac0))
-        cp, cs, d = jax.lax.fori_loop(0, n_chord, lambda i, c: step(fac, c[0], c[1]),
-                                      (cp, cs, d))
-        return cp, cs, d
-
-    def conditioning(fac, sp):
+    def conditioning_A(fac, sp):
         """Pixel blocks: condition number after Jacobi scaling (diagonal to
         magnitude 1), so a wide but benign spread of curvatures between
-        follower directions does not count; border: smallest singular value."""
+        follower directions does not count."""
         act = sp["act"]
         Am = fac["A"] * act[:, :, None] * act[:, None, :]
         dg = jnp.sqrt(jnp.abs(jnp.diagonal(Am, axis1=1, axis2=2)))
@@ -297,12 +262,7 @@ def make_kernels(ctx):
         sv = jnp.linalg.svd(Am / (dg[:, :, None] * dg[:, None, :]), compute_uv=False)
         n_act = jnp.sum(act, axis=1).astype(jnp.int32)
         smin = jnp.take_along_axis(sv, jnp.maximum(n_act - 1, 0)[:, None], axis=1)[:, 0]
-        condA = jnp.where(n_act > 0, sv[:, 0] / jnp.maximum(smin, 1e-37), 1.0)
-        a_s = sp["act_s"]
-        svS = jnp.linalg.svd(fac["S"] * a_s[:, None] * a_s[None, :], compute_uv=False)
-        m_act = jnp.sum(a_s).astype(jnp.int32)
-        sminS = jnp.where(m_act > 0, svS[jnp.maximum(m_act - 1, 0)], jnp.inf)
-        return jnp.max(condA), sminS
+        return jnp.max(jnp.where(n_act > 0, sv[:, 0] / jnp.maximum(smin, 1e-37), 1.0))
 
     def inside_moved(th1, th0):
         x1, x0 = th1[pbi], th0[pbi]
@@ -311,27 +271,6 @@ def make_kernels(ctx):
             s1, s0 = th1[shi], th0[shi]
             ok = ok & jnp.all(jnp.where(s1 != s0, ~sfin | ((s1 > slo) & (s1 < shh)), True))
         return ok
-
-    def link(th0, fac0, h, sp, n_newton, n_chord, tol):
-        """One link ``th0 -> th1`` with its reverse check. ``ok`` depends on the
-        pair only: both solves converge, the reverse solve returns ``th0``,
-        followers stay inside, and conditioning holds at both ends."""
-        cp, cs, d = solve(th0, fac0, h, sp, n_newton, n_chord)
-        th1 = theta_of(th0, h, cp, cs, sp)
-        fac1 = factors(th1, 0.0, zp, zs, sp)
-        bp, bs, db = solve(th1, fac1, -h, sp, n_newton, n_chord)
-        rt = jnp.max(jnp.abs(theta_of(th1, -h, bp, bs, sp) - th0) / scale)
-        cA0, sS0 = conditioning(fac0, sp)
-        cA1, sS1 = conditioning(fac1, sp)
-        ins = inside_moved(th1, th0)
-        fin = (jnp.isfinite(fac1["logdet"]) & jnp.all(jnp.isfinite(th1))
-               & jnp.isfinite(d) & jnp.isfinite(db) & jnp.isfinite(rt))
-        conv = (d < tol["c"]) & (db < tol["c"])
-        cond = (jnp.maximum(cA0, cA1) < tol["cond"]) & (jnp.minimum(sS0, sS1) > sp["s_floor"])
-        ok = fin & ins & conv & (rt < tol["rt"]) & cond
-        info = dict(d=d, db=db, rt=rt, condA=jnp.maximum(cA0, cA1),
-                    sminS=jnp.minimum(sS0, sS1), inside=ins, finite=fin)
-        return th1, fac1, ok, info
 
     def coord_logfactor(th, sp):
         x = th[pbi]
@@ -343,32 +282,227 @@ def make_kernels(ctx):
             out = out + jnp.sum(_bij_logdxdu(_bij_u(th[shi], slo, shh, sfin), slo, shh, sfin))
         return out
 
-    def log_parts(th, sp):
-        """(log prior, log likelihood, chart coordinate factor)."""
-        return log_prior(th), log_like(th), coord_logfactor(th, sp)
+    def log_parts(th, sp, tables=None):
+        """(log prior, log likelihood, chart coordinate factor); ``tables``: the
+        emulator's conditional tables at ``th``'s shared values, if at hand."""
+        return log_prior(th), like_t(th, tables), coord_logfactor(th, sp)
+
+    def build(M):
+        """The kernels for specs with ``M`` shared-follower slots."""
+        bordered = M > 0
+        eyeK = jnp.eye(K, dtype=dt)
+        TP = jnp.concatenate([jnp.broadcast_to(eyeK[:, None, :], (K, n_pix, K)),
+                              jnp.zeros((M, n_pix, K), dt)])
+        TS = jnp.concatenate([jnp.zeros((K, M), dt), jnp.eye(M, dtype=dt)])
+        zp, zs = jnp.zeros((n_pix, K), dt), jnp.zeros((M,), dt)
+
+        def tables_at(th):
+            # with shared followers the shared values move inside a solve
+            return None if (bordered or prepare is None) else prepare(th)
+
+        def lflux(th, tb):
+            return jnp.log(jnp.maximum(flux_t(th, tb), _TINY_FLUX))
+
+        def factors(th0, h, cp, cs, sp, tb):
+            """Feature Jacobian blocks at ``theta_of(th0, h, cp, cs)``."""
+            fn = lambda a, b: lflux(theta_of(th0, h, a, b, sp), tb)
+            if bordered:
+                prim, out = jax.vmap(lambda a, b: jax.jvp(fn, (cp, cs), (a, b)))(TP, TS)
+            else:
+                prim, out = jax.vmap(lambda a: jax.jvp(lambda c: fn(c, cs), (cp,), (a,)))(TP)
+            l = prim[0]
+            Jp = jnp.moveaxis(out[:K], 0, -1)                  # (n_pix, n_band, K)
+            fh = sqrt_w * jnp.exp(l)
+            A = (jnp.einsum("pkb,pbj->pkj", sp["P"], Jp)
+                 + jax.vmap(jnp.diag)(sp["damp"] * sp["act"] + 1.0 - sp["act"]))
+            Ainv = jnp.linalg.inv(A)
+            fac = dict(l=l, fh=fh, Jp=Jp, A=A, Ainv=Ainv, tables=tb)
+            logdet = jnp.sum(jnp.linalg.slogdet(A)[1])
+            if bordered:
+                Js = jnp.moveaxis(out[K:], 0, -1)              # (n_pix, n_band, M)
+                AinvB = Ainv @ jnp.einsum("pkb,pbm->pkm", sp["P"], Js)
+                # compensated response per pixel first, then the sum over pixels
+                comp = Js - jnp.einsum("pbk,pkm->pbm", Jp, AinvB)
+                S = (jnp.einsum("pmb,pbn->mn", sp["V"], fh[..., None] * comp)
+                     + jnp.diag(sp["damp_s"] * sp["act_s"] + 1.0 - sp["act_s"]))
+                Cb = jnp.einsum("pmb,pbk->pmk", sp["V"], fh[..., None] * Jp)
+                logdet = logdet + jnp.linalg.slogdet(S)[1]
+                fac.update(Js=Js, S=S, AinvB=AinvB, Cb=Cb, Sinv=jnp.linalg.inv(S), comp=comp)
+            fac["logdet"] = logdet
+            return fac
+
+        fac_keys = (("l", "fh", "Jp", "A", "Ainv", "tables", "logdet")
+                    + (("Js", "S", "AinvB", "Cb", "Sinv", "comp") if bordered else ()))
+
+        def conditioning(fac, sp):
+            """(pixel condition number, smallest border singular value)."""
+            if not bordered:
+                return conditioning_A(fac, sp), jnp.asarray(jnp.inf, dt)
+            a_s = sp["act_s"]
+            svS = jnp.linalg.svd(fac["S"] * a_s[:, None] * a_s[None, :], compute_uv=False)
+            m_act = jnp.sum(a_s).astype(jnp.int32)
+            return (conditioning_A(fac, sp),
+                    jnp.where(m_act > 0, svS[jnp.maximum(m_act - 1, 0)], jnp.inf))
+
+        def residual_from(l, fh, l0, fh0, cp, cs, sp):
+            Rp = (jnp.einsum("pkb,pb->pk", sp["P"], l - l0)
+                  + (sp["damp"] * sp["act"] + 1.0 - sp["act"]) * cp)
+            if not bordered:
+                return Rp, zs
+            RG = (jnp.einsum("pmb,pb->m", sp["V"], fh - fh0)
+                  + (sp["damp_s"] * sp["act_s"] + 1.0 - sp["act_s"]) * cs)
+            return Rp, RG
+
+        def residual(th0, l0, fh0, h, cp, cs, sp, tb):
+            l = lflux(theta_of(th0, h, cp, cs, sp), tb)
+            return residual_from(l, sqrt_w * jnp.exp(l), l0, fh0, cp, cs, sp)
+
+        def update(fac, Rp, RG, cp, cs):
+            AinvR = jnp.einsum("pkj,pj->pk", fac["Ainv"], Rp)
+            if not bordered:
+                return cp - AinvR, cs, jnp.max(jnp.abs(AinvR))
+            ds = fac["Sinv"] @ (-RG + jnp.einsum("pmk,pk->m", fac["Cb"], AinvR))
+            dp = -(AinvR + jnp.einsum("pkm,m->pk", fac["AinvB"], ds))
+            return cp + dp, cs + ds, jnp.maximum(jnp.max(jnp.abs(dp)), jnp.max(jnp.abs(ds)))
+
+        def solve(th0, fac0, h, sp, n_newton, n_chord):
+            """Fixed schedule: one step with the start's exact Jacobian (linear
+            predictor), ``n_newton - 1`` Newton steps, ``n_chord`` chord steps.
+            Returns ``(cp, cs, last update, tables at the end's shared values)``."""
+            l0, fh0 = fac0["l"], fac0["fh"]
+            tb = tables_at(theta_of(th0, h, zp, zs, sp))
+            cp, cs, d = update(fac0, *residual(th0, l0, fh0, h, zp, zs, sp, tb), zp, zs)
+
+            def newton(i, c):
+                cp, cs, d, _ = c
+                fac = factors(th0, h, cp, cs, sp, tb)
+                # the fresh factors carry the flux at this point
+                cp, cs, d = update(fac, *residual_from(fac["l"], fac["fh"], l0, fh0, cp, cs, sp),
+                                   cp, cs)
+                return cp, cs, d, fac
+
+            fac_init = {k: fac0[k] for k in fac_keys}
+            cp, cs, d, fac = jax.lax.fori_loop(0, n_newton - 1, newton, (cp, cs, d, fac_init))
+            cp, cs, d = jax.lax.fori_loop(
+                0, n_chord,
+                lambda i, c: update(fac, *residual(th0, l0, fh0, h, c[0], c[1], sp, tb), c[0], c[1]),
+                (cp, cs, d))
+            return cp, cs, d, tb
+
+        def factors_at(th, sp):
+            """Factors at ``th`` with their conditioning (carried along links)."""
+            fac = factors(th, 0.0, zp, zs, sp, tables_at(th))
+            cA, sS = conditioning(fac, sp)
+            return dict(fac, condA=cA, sminS=sS)
+
+        def link(th0, fac0, h, sp, n_newton, n_chord, tol):
+            """One link ``th0 -> th1`` with its reverse check. ``ok`` depends on
+            the pair only: both solves converge, the reverse solve returns
+            ``th0``, followers stay inside, and conditioning holds at both ends.
+            ``fac0`` from :func:`factors_at` or a previous link."""
+            cp, cs, d, tb1 = solve(th0, fac0, h, sp, n_newton, n_chord)
+            th1 = theta_of(th0, h, cp, cs, sp)
+            fac1 = factors(th1, 0.0, zp, zs, sp, tb1)
+            bp, bs, db, _ = solve(th1, fac1, -h, sp, n_newton, n_chord)
+            rt = jnp.max(jnp.abs(theta_of(th1, -h, bp, bs, sp) - th0) / scale)
+            cA0, sS0 = fac0["condA"], fac0["sminS"]
+            cA1, sS1 = conditioning(fac1, sp)
+            fac1 = dict(fac1, condA=cA1, sminS=sS1)
+            ins = inside_moved(th1, th0)
+            fin = (jnp.isfinite(fac1["logdet"]) & jnp.all(jnp.isfinite(th1))
+                   & jnp.isfinite(d) & jnp.isfinite(db) & jnp.isfinite(rt))
+            conv = (d < tol["c"]) & (db < tol["c"])
+            cond = (jnp.maximum(cA0, cA1) < tol["cond"]) & (jnp.minimum(sS0, sS1) > sp["s_floor"])
+            ok = fin & ins & conv & (rt < tol["rt"]) & cond
+            info = dict(d=d, db=db, rt=rt, condA=jnp.maximum(cA0, cA1),
+                        sminS=jnp.minimum(sS0, sS1), inside=ins, finite=fin)
+            return th1, fac1, ok, info
+
+        def frozen_point(th0, h, sp):
+            return theta_of(th0, h, zp, zs, sp)
+
+        def A_point(th0, h, sp, Uhat, pin):
+            """Map A: amplitude followers shift by pin * [ln g(phi) - ln g(phi')] / ln 10
+            in z (explicit, unit Jacobian in z; continuous family)."""
+            thd = theta_of(th0, h, zp, zs, sp)
+            x0, x = th0[pbi], thd[pbi]
+            for k, col in enumerate(amp_cols):
+                lg0 = jnp.log(jnp.maximum(jnp.sum(Uhat * unit_flux(th0, k), axis=1), 1e-35))
+                lg1 = jnp.log(jnp.maximum(jnp.sum(Uhat * unit_flux(thd, k), axis=1), 1e-35))
+                l_, h_, e_ = flo[:, col], fhi[:, col], fe[:, col]
+                xk = edge_x(edge_z(x0[:, col], l_, h_, e_) + pin[k] * (lg0 - lg1) / LN10, l_, h_, e_)
+                x = x.at[:, col].set(xk)
+            return thd.at[pbi_flat].set(x.reshape(-1))
+
+        def theta_tangents(th, sp, dc, es):
+            """theta-tangents of (cp, cs) -> theta_of(th, 0, cp, cs): (n_t, ndim)."""
+            f = lambda a, b: theta_of(th, 0.0, a, b, sp)
+            return jax.vmap(lambda a, b: jax.jvp(f, (zp, zs), (a, b))[1])(dc, es)
+
+        # --- numerical error contract -------------------------------------------
+        def _phi(th0, h, sp, n_newton, n_chord):
+            def phi(cp_in, cs_in):
+                th_in = theta_of(th0, 0.0, cp_in, cs_in, sp)
+                fac = factors(th_in, 0.0, zp, zs, sp, tables_at(th_in))
+                cp, cs, _, _ = solve(th_in, fac, h, sp, n_newton, n_chord)
+                return cp_in + cp, cs_in + cs
+            return phi
+
+        def _formula(th0, h, sp, n_newton, n_chord):
+            fac0 = factors(th0, 0.0, zp, zs, sp, tables_at(th0))
+            cp, cs, _, tb1 = solve(th0, fac0, h, sp, n_newton, n_chord)
+            fac1 = factors(theta_of(th0, h, cp, cs, sp), 0.0, zp, zs, sp, tb1)
+            return fac0["logdet"] - fac1["logdet"]
+
+        def solver_logdet_pixel(th0, h, sp, n_newton, n_chord):
+            """Exact log|det| of the implemented map over all pixels, valid
+            without the border (pixels independent): K jvps through the actual
+            solver. Returns (through-solver, endpoint formula)."""
+            phi = _phi(th0, h, sp, n_newton, n_chord)
+
+            def col(j):
+                t = jnp.broadcast_to(jax.nn.one_hot(j, K, dtype=dt), (n_pix, K))
+                return jax.jvp(lambda a: phi(a, zs)[0], (zp,), (t,))[1]
+
+            Jm = jnp.transpose(jax.lax.map(col, jnp.arange(K)), (1, 2, 0))   # (p, out i, in j)
+            return jnp.sum(jnp.linalg.slogdet(Jm)[1]), _formula(th0, h, sp, n_newton, n_chord)
+
+        def solver_logdet_dense(th0, h, sp, n_newton, n_chord, pix):
+            """Dense log|det| of the implemented map on a spec whose active
+            pixels are ``pix`` (all others inactive), border included."""
+            n_sub = pix.shape[0]
+            phi = _phi(th0, h, sp, n_newton, n_chord)
+
+            def phi_vec(v):
+                cp_in = zp.at[pix].set(v[:n_sub * K].reshape(n_sub, K))
+                a, b = phi(cp_in, v[n_sub * K:])
+                return jnp.concatenate([a[pix].reshape(-1), b])
+
+            D = n_sub * K + M
+            cols = jax.lax.map(lambda t: jax.jvp(phi_vec, (jnp.zeros(D, dt),), (t,))[1],
+                               jnp.eye(D, dtype=dt))
+            return jnp.linalg.slogdet(cols.T)[1], _formula(th0, h, sp, n_newton, n_chord)
+
+        return dict(factors_at=factors_at, link=link, frozen_point=frozen_point,
+                    A_point=A_point, theta_tangents=theta_tangents,
+                    solver_logdet_pixel=solver_logdet_pixel,
+                    solver_logdet_dense=solver_logdet_dense)
+
+    builds = {M_full: build(M_full), 0: build(0)}
+
+    def dispatch(name):
+        """Public function ``name``: the build matching the spec's border width."""
+        def f(*args):
+            sp = next(a for a in args if isinstance(a, dict) and "V" in a)
+            return builds[int(sp["V"].shape[1])][name](*args)
+        return f
 
     # --- explicit maps: frozen and A -------------------------------------------
     def unit_flux(th, k):
         x = th[pbi]
         for i, col in enumerate(amp_cols):
             x = x.at[:, col].set(0.0 if i == k else -30.0)
-        return flux(th.at[pbi_flat].set(x.reshape(-1)))
-
-    def frozen_point(th0, h, sp):
-        return theta_of(th0, h, zp, zs, sp)
-
-    def A_point(th0, h, sp, Uhat, pin):
-        """Map A: amplitude followers shift by pin * [ln g(phi) - ln g(phi')] / ln 10
-        in z (explicit, unit Jacobian in z; continuous family)."""
-        thd = theta_of(th0, h, zp, zs, sp)
-        x0, x = th0[pbi], thd[pbi]
-        for k, col in enumerate(amp_cols):
-            lg0 = jnp.log(jnp.maximum(jnp.sum(Uhat * unit_flux(th0, k), axis=1), 1e-35))
-            lg1 = jnp.log(jnp.maximum(jnp.sum(Uhat * unit_flux(thd, k), axis=1), 1e-35))
-            l_, h_, e_ = flo[:, col], fhi[:, col], fe[:, col]
-            xk = edge_x(edge_z(x0[:, col], l_, h_, e_) + pin[k] * (lg0 - lg1) / LN10, l_, h_, e_)
-            x = x.at[:, col].set(xk)
-        return thd.at[pbi_flat].set(x.reshape(-1))
+        return flux_t(th.at[pbi_flat].set(x.reshape(-1)), None)
 
     # --- setup helpers ---------------------------------------------------------
     def prior_rowsums(th):
@@ -405,11 +539,6 @@ def make_kernels(ctx):
         out = jax.lax.map(one, jnp.arange(n_fol * 9)).reshape(n_fol, 9, n_pix).sum(1)
         return jnp.moveaxis(out, 0, 1)
 
-    def theta_tangents(th, sp, dc, es):
-        """theta-tangents of (cp, cs) -> theta_of(th, 0, cp, cs): (n_t, ndim)."""
-        f = lambda a, b: theta_of(th, 0.0, a, b, sp)
-        return jax.vmap(lambda a, b: jax.jvp(f, (zp, zs), (a, b))[1])(dc, es)
-
     def prior_curv_along(th, T):
         g = jax.grad(log_prior)
         HT = jax.vmap(lambda t: jax.jvp(g, (th,), (t,))[1])(T)
@@ -424,71 +553,29 @@ def make_kernels(ctx):
         q = -jax.vmap(lambda t: jax.jvp(g, (th,), (t,))[1])(E)[jnp.arange(n_sh), shi]
         return q, jnp.exp(_bij_logdxdu(_bij_u(th[shi], slo, shh, sfin), slo, shh, sfin))
 
-    # --- numerical error contract ---------------------------------------------
-    def _phi(th0, h, sp, n_newton, n_chord):
-        def phi(cp_in, cs_in):
-            th_in = theta_of(th0, 0.0, cp_in, cs_in, sp)
-            fac = factors(th_in, 0.0, zp, zs, sp)
-            cp, cs, _ = solve(th_in, fac, h, sp, n_newton, n_chord)
-            return cp_in + cp, cs_in + cs
-        return phi
-
-    def _formula(th0, h, sp, n_newton, n_chord):
-        fac0 = factors(th0, 0.0, zp, zs, sp)
-        cp, cs, _ = solve(th0, fac0, h, sp, n_newton, n_chord)
-        fac1 = factors(theta_of(th0, h, cp, cs, sp), 0.0, zp, zs, sp)
-        return fac0["logdet"] - fac1["logdet"]
-
-    def solver_logdet_pixel(th0, h, sp, n_newton, n_chord):
-        """Exact log|det| of the implemented map over all pixels, valid without
-        the border (pixels independent): K jvps through the actual solver.
-        Returns (through-solver, endpoint formula)."""
-        phi = _phi(th0, h, sp, n_newton, n_chord)
-
-        def col(j):
-            t = jnp.broadcast_to(jax.nn.one_hot(j, K, dtype=dt), (n_pix, K))
-            return jax.jvp(lambda a: phi(a, zs)[0], (zp,), (t,))[1]
-
-        Jm = jnp.transpose(jax.lax.map(col, jnp.arange(K)), (1, 2, 0))   # (p, out i, in j)
-        return jnp.sum(jnp.linalg.slogdet(Jm)[1]), _formula(th0, h, sp, n_newton, n_chord)
-
-    def solver_logdet_dense(th0, h, sp, n_newton, n_chord, pix):
-        """Dense log|det| of the implemented map on a spec whose active pixels
-        are ``pix`` (all others inactive), border included."""
-        n_sub = pix.shape[0]
-        phi = _phi(th0, h, sp, n_newton, n_chord)
-
-        def phi_vec(v):
-            cp_in = zp.at[pix].set(v[:n_sub * K].reshape(n_sub, K))
-            a, b = phi(cp_in, v[n_sub * K:])
-            return jnp.concatenate([a[pix].reshape(-1), b])
-
-        D = n_sub * K + M
-        cols = jax.lax.map(lambda t: jax.jvp(phi_vec, (jnp.zeros(D, dt),), (t,))[1],
-                           jnp.eye(D, dtype=dt))
-        return jnp.linalg.slogdet(cols.T)[1], _formula(th0, h, sp, n_newton, n_chord)
-
     j = jax.jit
+    names = ("factors_at", "link", "frozen_point", "A_point", "theta_tangents",
+             "solver_logdet_pixel", "solver_logdet_dense")
+    pub = {n: dispatch(n) for n in names}
     return types.SimpleNamespace(
-        ctx=ctx, K=K, M=M, dtype=dt,
-        theta_of=j(theta_of), factors_at=j(lambda th, sp: factors(th, 0.0, zp, zs, sp)),
-        link=j(link), log_parts=j(log_parts),
-        frozen_point=j(frozen_point), A_point=j(A_point),
-        unit_flux=j(unit_flux, static_argnums=1), flux=j(flux),
-        prior_rowsums=j(prior_rowsums), prior_diag=j(prior_diag), theta_tangents=j(theta_tangents),
+        ctx=ctx, K=K, M=M_full, dtype=dt,
+        theta_of=j(theta_of), log_parts=j(log_parts),
+        unit_flux=j(unit_flux, static_argnums=1), flux=j(lambda th: flux_t(th, None)),
+        prior_rowsums=j(prior_rowsums), prior_diag=j(prior_diag),
         prior_curv_along=j(prior_curv_along), shared_prior_diag=j(shared_prior_diag),
-        solver_logdet_pixel=j(solver_logdet_pixel), solver_logdet_dense=j(solver_logdet_dense),
+        **{n: j(f) for n, f in pub.items()},
         # unjitted pieces, for composing (e.g. orbit_window_step)
-        _link=link, _factors=factors, _log_parts=log_parts)
+        _link=pub["link"], _factors_at=pub["factors_at"], _log_parts=log_parts)
 
 
 # ---------------------------------------------------------------------------
 # settings (fitted per temperature, frozen)
 # ---------------------------------------------------------------------------
 
-def _spec(kern, **kw):
-    """A full spec with defaults (no followers, no driver)."""
-    ctx, K, M, dt = kern.ctx, kern.K, kern.M, kern.dtype
+def _spec(kern, bordered=True, **kw):
+    """A full spec with defaults (no followers, no driver); ``bordered=False``:
+    no shared-follower slots (the cheaper build)."""
+    ctx, K, M, dt = kern.ctx, kern.K, (kern.M if bordered else 0), kern.dtype
     n_pix, n_fol, n_sh, n_band = ctx["n_pix"], ctx["n_fol"], ctx["n_sh"], ctx["n_band"]
     sp = dict(U=np.zeros((n_pix, n_fol, K)), P=np.zeros((n_pix, K, n_band)),
               act=np.zeros((n_pix, K)), damp=np.zeros((n_pix, K)),
@@ -524,7 +611,8 @@ def _pixel_settings(kern, states, beta, drv_cols, lam_cut, union_cut, damping, s
     n_pix, n_fol, n_band = ctx["n_pix"], ctx["n_fol"], ctx["n_band"]
     zcol = np.ones(n_fol)
     zcol[list(drv_cols)] = 0.0
-    probe = _spec(kern, U=np.broadcast_to(np.diag(zcol), (n_pix, n_fol, n_fol)).copy(),
+    probe = _spec(kern, bordered=False,
+                  U=np.broadcast_to(np.diag(zcol), (n_pix, n_fol, n_fol)).copy(),
                   drv_col=1.0 - zcol)
     Js, Wls, Qs, Qds = [], [], [], []
     for th in states:
@@ -779,9 +867,9 @@ def setup_feature_moves(kern, fit_states, beta, drivers, h_states, *, h_frac=0.5
             bd = _border(kern, split, e_w, rank_cut, damping / beta)
             base = dict(U=pix["U"], P=pix["P"], act=pix["act"], damp=pix["damp"], e_sh=e_u,
                         pattern=pattern, drv_col=drv_col, beta=beta)
-            spec = _spec(kern, Us=bd["Us"], V=bd["V"], act_s=bd["act_s"], damp_s=bd["damp_s"],
-                         s_floor=bd["s_floor"], **base)
-            spec0 = _spec(kern, **base)
+            spec0 = _spec(kern, bordered=False, **base)
+            spec = (_spec(kern, Us=bd["Us"], V=bd["V"], act_s=bd["act_s"], damp_s=bd["damp_s"],
+                          s_floor=bd["s_floor"], **base) if bd["m"] > 0 else spec0)
             info = dict(k_mean=float(pix["n_act"].mean()),
                         k_hist=np.bincount(pix["n_act"], minlength=n_fol + 1),
                         m=bd["m"], h=float(h), n_screened=pix["n_screened"])
@@ -806,7 +894,7 @@ def setup_feature_moves(kern, fit_states, beta, drivers, h_states, *, h_frac=0.5
 # orbit sampler (window rule from the exactness review)
 # ---------------------------------------------------------------------------
 
-def orbit_window_step(key, state, link_fn, L):
+def orbit_window_step(key, state, link_fn, L, offset=None):
     """One move along stored iterates with a random-offset window.
 
     ``r`` uniform in ``{0, ..., L-1}``; at most ``r`` backward and ``L-1-r``
@@ -816,55 +904,73 @@ def orbit_window_step(key, state, link_fn, L):
     links are exact mutual inverses whose validity depends only on the pair and
     ``logw`` includes the map's cumulative Jacobian (``rho_beta / |det M|``).
 
+    Both sides run in one loop of at most ``L - 1`` rounds with one link call
+    each: the backward side first, then the forward side from the start. Under
+    ``vmap`` a batch therefore waits for at most ``L - 1`` rounds, instead of
+    ``max(r) + max(L - 1 - r)`` with one loop per side; the reached points and
+    their weights are the same.
+
     Parameters
     ----------
     state : dict pytree with ``theta`` and ``logw`` (and whatever ``link_fn``
         carries, e.g. the feature Jacobian factors).
     link_fn : ``(state, sign) -> (state_new, ok)``, ``sign`` = +1 / -1.
     L : int, window length (fixed, independent of the state).
+    offset : optional fixed ``r`` (tests); default drawn from ``key``.
 
     Returns
     -------
     (theta_new, displacement in links, ok_any_move)
     """
     k_r, k_pick = jax.random.split(key)
-    r = jax.random.randint(k_r, (), 0, L)
-    th0 = state["theta"]
-
-    def walk(sign, n_max):
-        bt = jnp.zeros((max(L - 1, 1),) + th0.shape, th0.dtype)
-        bl = jnp.full((max(L - 1, 1),), -jnp.inf, state["logw"].dtype)
-
-        def cond(c):
-            i, _, alive, _, _ = c
-            return alive & (i < n_max)
-
-        def body(c):
-            i, st, _, bt, bl = c
-            st1, ok = link_fn(st, sign)
-            bt = bt.at[i].set(jnp.where(ok, st1["theta"], bt[i]))
-            bl = bl.at[i].set(jnp.where(ok, st1["logw"], -jnp.inf))
-            st = jax.tree_util.tree_map(lambda a, b: jnp.where(ok, a, b), st1, st)
-            return i + 1, st, ok, bt, bl
-
-        _, _, _, bt, bl = jax.lax.while_loop(cond, body, (jnp.int32(0), state, jnp.bool_(True), bt, bl))
-        return bt, bl
-
-    bt_b, bl_b = walk(-1.0, r)
-    bt_f, bl_f = walk(1.0, L - 1 - r)
+    r = jax.random.randint(k_r, (), 0, L) if offset is None else jnp.asarray(offset, jnp.int32)
+    bt_b, bl_b, bt_f, bl_f = _orbit_window(state, link_fn, L, r)
+    nbuf = bl_b.shape[0]
     lws = jnp.concatenate([bl_b, state["logw"][None], bl_f])
-    ths = jnp.concatenate([bt_b, th0[None], bt_f])
-    nb = bl_b.shape[0]
-    disp = jnp.concatenate([-(jnp.arange(nb) + 1), jnp.zeros(1, jnp.int32), jnp.arange(nb) + 1])
+    ths = jnp.concatenate([bt_b, state["theta"][None], bt_f])
+    disp = jnp.concatenate([-(jnp.arange(nbuf) + 1), jnp.zeros(1, jnp.int32), jnp.arange(nbuf) + 1])
     pick = jax.random.categorical(k_pick, lws)
     return ths[pick], disp[pick], jnp.isfinite(jnp.max(jnp.concatenate([bl_b, bl_f])))
+
+
+def _orbit_window(state, link_fn, L, r):
+    """The window's points: ``(theta, logw)`` buffers of the backward and the
+    forward side (``-inf`` where not reached), in link order."""
+    n_f = L - 1 - r
+    th0 = state["theta"]
+    nbuf = max(L - 1, 1)
+    sel = lambda c, a, b: jax.tree_util.tree_map(lambda x, y: jnp.where(c, x, y), a, b)
+
+    def cond(c):
+        nb, nf, b_alive, f_alive = c[:4]
+        return (b_alive & (nb < r)) | (f_alive & (nf < n_f))
+
+    def body(c):
+        nb, nf, b_alive, f_alive, fwd, st, bt_b, bl_b, bt_f, bl_f = c
+        back = b_alive & (nb < r)
+        st_in = sel(back | fwd, st, state)            # the forward side starts at the start
+        st1, ok = link_fn(st_in, jnp.where(back, -1.0, 1.0))
+        ok_b, ok_f = back & ok, ~back & ok
+        bt_b = bt_b.at[nb].set(jnp.where(ok_b, st1["theta"], bt_b[nb]))
+        bl_b = bl_b.at[nb].set(jnp.where(ok_b, st1["logw"], bl_b[nb]))
+        bt_f = bt_f.at[nf].set(jnp.where(ok_f, st1["theta"], bt_f[nf]))
+        bl_f = bl_f.at[nf].set(jnp.where(ok_f, st1["logw"], bl_f[nf]))
+        return (nb + back, nf + ~back, b_alive & ~(back & ~ok), f_alive & ~(~back & ~ok),
+                fwd | ~back, sel(ok, st1, st_in), bt_b, bl_b, bt_f, bl_f)
+
+    bt = jnp.zeros((nbuf,) + th0.shape, th0.dtype)
+    bl = jnp.full((nbuf,), -jnp.inf, state["logw"].dtype)
+    init = (jnp.int32(0), jnp.int32(0), jnp.bool_(True), jnp.bool_(True), jnp.bool_(False),
+            state, bt, bl, bt, bl)
+    _, _, _, _, _, _, bt_b, bl_b, bt_f, bl_f = jax.lax.while_loop(cond, body, init)
+    return bt_b, bl_b, bt_f, bl_f
 
 
 def make_window_link(kern, sp, h, n_newton, n_chord, tol):
     """``link_fn`` for :func:`orbit_window_step` from a B spec: the state carries
     ``theta``, ``fac`` (feature Jacobian factors) and ``logw``."""
     def logw(th, fac):
-        lp, ll, cf = kern._log_parts(th, sp)
+        lp, ll, cf = kern._log_parts(th, sp, fac["tables"])
         return sp["beta"] * ll + lp + cf - fac["logdet"]
 
     def link_fn(state, sign):
@@ -873,8 +979,7 @@ def make_window_link(kern, sp, h, n_newton, n_chord, tol):
         return dict(theta=th1, fac=fac1, logw=logw(th1, fac1)), ok
 
     def init(theta):
-        fac = kern._factors(theta, 0.0, jnp.zeros((kern.ctx["n_pix"], kern.K), kern.dtype),
-                            jnp.zeros((kern.M,), kern.dtype), sp)
+        fac = kern._factors_at(theta, sp)
         return dict(theta=theta, fac=fac, logw=logw(theta, fac))
 
     return link_fn, init

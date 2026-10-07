@@ -6,8 +6,10 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
 
+import itertools
+
 from spased.fitting.jax_compensated import (make_context, make_kernels, edge_z, edge_x,
-                                            edge_logh, orbit_window_step, _spec)
+                                            edge_logh, orbit_window_step, _orbit_window, _spec)
 
 
 def _toy(seed=0):
@@ -148,3 +150,69 @@ def test_orbit_window_stationary():
     w /= w.sum()
     freq = np.array([(ks == k).mean() for k in comp])
     np.testing.assert_allclose(freq, w, atol=0.015)
+
+
+def test_unbordered_build_matches_padded_spec():
+    """The build without shared-follower slots gives the same link as a
+    bordered-shape spec whose border is inactive."""
+    kern, th0, _, noborder, _ = _toy()
+    nb0 = dict(noborder, Us=jnp.zeros((2, 0), jnp.float32), V=jnp.zeros((5, 0, 4), jnp.float32),
+               act_s=jnp.zeros((0,), jnp.float32), damp_s=jnp.zeros((0,), jnp.float32))
+    out = []
+    for sp in (noborder, nb0):
+        fac0 = kern.factors_at(th0, sp)
+        out.append(kern.link(th0, fac0, jnp.float32(0.05), sp, 6, 2, TOL) + (fac0,))
+    (t_a, f_a, ok_a, _, g_a), (t_b, f_b, ok_b, _, g_b) = out
+    assert bool(ok_a) and bool(ok_b)
+    np.testing.assert_allclose(np.asarray(t_a), np.asarray(t_b), atol=1e-6)
+    np.testing.assert_allclose(float(g_a["logdet"] - f_a["logdet"]),
+                               float(g_b["logdet"] - f_b["logdet"]), atol=1e-5)
+
+
+def _window_oracle(start, bad, L, r, n_states=7):
+    """The window rule on a path: at most r links back and L-1-r forward from
+    the start, each side stopping at its first failed edge."""
+    back, k = [], start
+    for _ in range(r):
+        if k - 1 < 0 or bad[k - 1]:
+            break
+        k -= 1
+        back.append(k)
+    fwd, k = [], start
+    for _ in range(L - 1 - r):
+        if k + 1 > n_states - 1 or bad[k]:
+            break
+        k += 1
+        fwd.append(k)
+    return back, fwd
+
+
+@pytest.mark.parametrize("L", range(1, 10))
+def test_window_matches_oracle(L):
+    """Single-loop schedule: the same reached points as the rule, for every
+    failed-edge pattern on a 7-state path, every start and every offset."""
+    grid = [(p, s, r) for p in itertools.product([False, True], repeat=6)
+            for s in range(7) for r in range(L)]
+    P = jnp.asarray([g[0] for g in grid])
+    S = jnp.asarray([g[1] for g in grid], jnp.float32)
+    R = jnp.asarray([g[2] for g in grid], jnp.int32)
+
+    def one(bad, s, r):
+        def link_fn(st, sign):
+            k = st["theta"][0]
+            k1 = k + sign
+            lo = jnp.clip(jnp.minimum(k, k1), 0, 5).astype(jnp.int32)
+            ok = (k1 >= 0) & (k1 <= 6) & ~bad[lo]
+            return dict(theta=st["theta"] + sign, logw=k1), ok
+        return _orbit_window(dict(theta=s[None], logw=s), link_fn, L, r)
+
+    bt_b, bl_b, bt_f, bl_f = (np.asarray(a) for a in jax.jit(jax.vmap(one))(P, S, R))
+    for i, (bad, s, r) in enumerate(grid):
+        back, fwd = _window_oracle(s, bad, L, r)
+        got_b = [int(v) for v in bl_b[i] if np.isfinite(v)]
+        got_f = [int(v) for v in bl_f[i] if np.isfinite(v)]
+        assert (got_b, got_f) == (back, fwd), (bad, s, r)
+        assert np.all(np.isinf(bl_b[i][len(back):])) and np.all(np.isinf(bl_f[i][len(fwd):]))
+        np.testing.assert_array_equal(bt_b[i][:len(back), 0], back)
+        np.testing.assert_array_equal(bt_f[i][:len(fwd), 0], fwd)
+

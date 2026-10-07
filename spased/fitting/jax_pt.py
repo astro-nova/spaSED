@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-06c"
+DRIVER_REVISION = "2026-10-07a"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -213,7 +213,8 @@ def _make_observer(target, batch_size):
         V, S = [], []
         for i in range(0, n, batch_size):
             idx = np.arange(i, min(n, i + batch_size))
-            pidx = np.concatenate([idx, np.full(batch_size - len(idx), idx[-1])])
+            # few states (e.g. the refreshed reference state): a smaller padded size
+            pidx = np.concatenate([idx, np.full(_padded(len(idx), batch_size) - len(idx), idx[-1])])
             v, s = _observe(TH[pidx])
             V.append(np.asarray(v, dtype=np.float64)[:len(idx)])
             S.append(np.asarray(s, dtype=np.float64)[:len(idx)])
@@ -349,28 +350,49 @@ def _metric_maps(sig, U, s):
     return (lambda z: sig * proj(z, s)), (lambda u: proj(u / sig, s_inv))
 
 
-def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect):
+def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None):
     """Collective slice moves after the gradient-based transitions. Extra
     outputs: the state before the slice moves (to separate the kernel's
-    displacement from the slice moves'), and with ``collect`` the end state
-    in the band's coordinates and the gradient of the slot's tempered
-    density there (metric adaptation statistics)."""
+    displacement from the slice moves'); ``V`` and the summaries ``theta @
+    summary`` at the end state (for the swaps and records; with slice moves,
+    ``V`` comes from their last accepted evaluation, so it costs nothing
+    extra); with ``collect`` the end state in the band's coordinates and the
+    gradient of the slot's tempered density there (metric adaptation
+    statistics).
+
+    With ``slice_cfg["prepare"]`` (emulator conditional tables; only set when
+    no slice pattern moves a shared parameter) the tables are evaluated once
+    at the start and reused by every slice trial."""
     theta_kernel = theta
     if slice_cfg is not None:
         from .jax_sampling import _slice_sweep
         phys_ref = slice_cfg["phys_log_ref"]
-        dens = lambda th: phys_ref(th) + b * V_theta(th)
-        theta, _, _ = _slice_sweep(key, theta, slice_cfg["patterns"], slice_cfg["n_per"],
-                                   dens, slice_cfg["lo"], slice_cfg["hi"],
-                                   slice_cfg["width"], slice_cfg["max_steps"])
+        prepare = slice_cfg.get("prepare")
+        if prepare is not None:
+            tables = prepare(theta)
+            V_fn = lambda th: slice_cfg["V_tables"](th, tables)
+        else:
+            V_fn = V_theta
+
+        def dens(th):
+            v = V_fn(th)
+            return phys_ref(th) + b * v, v
+
+        theta, _, _, (_, V_end) = _slice_sweep(
+            key, theta, slice_cfg["patterns"], slice_cfg["n_per"], dens, slice_cfg["lo"],
+            slice_cfg["hi"], slice_cfg["width"], slice_cfg["max_steps"], has_aux=True)
+    else:
+        V_end = V_theta(theta)
+    S_end = theta if summary is None else jnp.matmul(theta, summary, precision=_HIGHEST)
+    extra = (theta_kernel, V_end, S_end)
     if not collect:
-        return theta, (theta_kernel,)
+        return theta, extra
     u = band["to_u"](theta)
-    return theta, (theta_kernel, u, jax.grad(_band_logdens(band, b))(u))
+    return theta, extra + (u, jax.grad(_band_logdens(band, b))(u))
 
 
 def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, dtype,
-                       collect=False, parametric=False):
+                       collect=False, parametric=False, summary=None):
     """Vmapped local move for one preconditioner band: ``n_local`` NUTS
     transitions on ``log_ref(u) + beta V(u)`` from the physical state (in the
     replica's adapted metric, :func:`_metric_maps`), then optional collective
@@ -402,14 +424,14 @@ def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, 
         (state, acc, nl, dv), _ = jax.lax.scan(
             body, init, jax.random.split(k_nuts, int(n_local)))
         theta, extra = _finish_local(k_slice, to_theta(fwd(state.position)), b, slice_cfg,
-                                     V_theta, bd, collect)
+                                     V_theta, bd, collect, summary)
         return (theta, acc / n_local, nl, dv) + extra
 
     return jax.jit(jax.vmap(one, in_axes=(0,) * 7 + ((None, 0) if parametric else ())))
 
 
 def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
-                     parametric=False):
+                     parametric=False, summary=None):
     """Like :func:`_make_local_kernel`, with ``n_local`` fixed-length HMC
     transitions: fresh momentum, ``L`` leapfrog steps (one ``L`` for the
     whole batch, so no replica waits for another), Metropolis correction on
@@ -459,7 +481,7 @@ def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
         (z, lp, g, acc, nl, dv), _ = jax.lax.scan(
             body, init, jax.random.split(k_hmc, int(n_local)))
         theta, extra = _finish_local(k_slice, to_theta(fwd(z)), b, slice_cfg, V_theta,
-                                     bd, collect)
+                                     bd, collect, summary)
         return (theta, acc / n_local, nl, dv) + extra
 
     return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, 0, 0, 0)
@@ -467,7 +489,7 @@ def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
 
 
 def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
-                      parametric=False):
+                      parametric=False, summary=None):
     """Like :func:`_make_hmc_kernel`, with Metropolis-adjusted microcanonical
     (isokinetic) dynamics (MAMS; Robnik, Cohn-Gordon & Seljak 2025): the
     velocity has unit norm, a full refresh per trajectory, leapfrog
@@ -539,7 +561,7 @@ def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
         (z, lp, g, acc, nl, dv), _ = jax.lax.scan(
             body, init, jax.random.split(k_mams, int(n_local)))
         theta, extra = _finish_local(k_slice, to_theta(fwd(z)), b, slice_cfg, V_theta,
-                                     bd, collect)
+                                     bd, collect, summary)
         return (theta, acc / n_local, nl, dv) + extra
 
     return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, 0, 0, 0)
@@ -999,6 +1021,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                                 lambda: _make_observer(target, batch_size))
     A_sum = target.get("summary_matrix")
     A_sum = np.eye(ndim) if A_sum is None else np.asarray(A_sum, dtype=np.float64)
+    A_dev = jnp.asarray(A_sum, dtype=dtype)       # V and summaries come out of the local kernels
     extras = dict(result_extras or {})
     reestimate_after = tuple(int(r) for r in (reestimate_after or ()))
     if reestimate_after:
@@ -1054,12 +1077,12 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             k = cached(("nuts", "shared", int(n_local), int(max_tree_depth), k_rank, collect),
                        lambda: _make_local_kernel(bands[0], target.get("slice"), V_theta,
                                                   int(n_local), max_tree_depth, ndim, dtype,
-                                                  collect, parametric=True))
+                                                  collect, parametric=True, summary=A_dev))
             return [k] * len(bands)
         return [cached(("nuts", i, int(n_local), int(max_tree_depth), k_rank, collect),
                        lambda b=b: _make_local_kernel(b, target.get("slice"), V_theta,
                                                       int(n_local), max_tree_depth, ndim,
-                                                      dtype, collect))
+                                                      dtype, collect, summary=A_dev))
                 for i, b in enumerate(bands)]
 
     def hmc_kernels():
@@ -1069,11 +1092,11 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         if band_P is not None:
             k = cached((local_kernel, "shared", int(n_local), k_rank, collect),
                        lambda: make(bands[0], target.get("slice"), V_theta, int(n_local),
-                                    dtype, collect, parametric=True))
+                                    dtype, collect, parametric=True, summary=A_dev))
             return [k] * len(bands)
         return [cached((local_kernel, i, int(n_local), k_rank, collect),
                        lambda b=b: make(b, target.get("slice"), V_theta, int(n_local),
-                                        dtype, collect))
+                                        dtype, collect, summary=A_dev))
                 for i, b in enumerate(bands)]
 
     if lvl >= 1 and len(bands) > 1:
@@ -1461,6 +1484,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         dv = np.zeros(N, dtype=bool)
         useful = padded = 0
         grp = []
+        V_loc = np.full(N, np.nan)                # V and summaries after the local moves
+        S_loc = np.full((N, A_sum.shape[1]), np.nan)
         hsteps = np.zeros(N, dtype=np.int32)
         eps_used = eps.copy()
         for band, idx, P in groups:
@@ -1500,8 +1525,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             th_new, a, n, d = res[:4]
             a, n, d = np.asarray(a, float), np.asarray(n), np.asarray(d)
             S_kernel[idx] = np.asarray(res[4][:len(idx)], dtype=np.float64) @ A_sum
+            V_loc[idx] = np.asarray(res[5][:len(idx)], dtype=np.float64)
+            S_loc[idx] = np.asarray(res[6][:len(idx)], dtype=np.float64)
             if buf is not None:
-                Xb, Gb = np.asarray(res[5][:len(idx)]), np.asarray(res[6][:len(idx)])
+                Xb, Gb = np.asarray(res[7][:len(idx)]), np.asarray(res[8][:len(idx)])
                 W = buf["X"].shape[1]
                 for j, slot in enumerate(idx):
                     pos = int(buf["count"][slot] % W)
@@ -1520,7 +1547,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             grp.append((int(band), int(P), int(k), int(n.max()), float(dt), bool(compiled),
                         kind, f"{kind}|{metric}|slices {slices_on}"))
         TH_local = TH                                    # after local moves, before swaps
-        V, S = observe_all(TH)
+        # every slot but the refreshed reference state (slot 0) came out of a local kernel
+        V0, S0 = observe_all(TH[:1])
+        V_loc[0], S_loc[0] = V0[0], S0[0]
+        V, S = np.where(np.isfinite(V_loc), V_loc, -np.inf), S_loc
         with np.errstate(invalid="ignore"):
             # complete local update (independence proposal, kernel, slice
             # moves) and the gradient-based kernel alone, per slot and summary
@@ -2393,6 +2423,34 @@ def reestimate_preconditioners(observations, model, sps, preconditioners, states
     return out
 
 
+def _slice_tables(model, sps, phys, R, patterns):
+    """Slice moves that leave every shared parameter unchanged keep the
+    emulator's conditional tables fixed: ``prepare(theta) -> tables`` and
+    ``V_tables(theta, tables)`` (the same V with those tables), evaluated once
+    per slice sweep instead of once per trial. Empty when the model has no
+    conditional emulator terms or a pattern moves a shared parameter."""
+    import dataclasses
+    from ..models.amplitude_map import _EmulatorWithTables
+    cfm = getattr(model, "_combined_filter_matrix", None)
+    emu = getattr(cfm, "emulator", None)
+    if emu is None or not any(t.get("conditional") for t in emu.terms):
+        return {}
+    lay = model.layout
+    shi = np.asarray(lay.shared_indices()[0], dtype=int).reshape(-1)
+    if shi.size and np.any(np.asarray(patterns)[:, shi] != 0):
+        return {}
+
+    def prepare(theta):
+        return emu.conditional_tables(dict(lay.unpack(theta)), sps, cfm)
+
+    def V_tables(theta, tables):
+        proj = dataclasses.replace(cfm, emulator=_EmulatorWithTables(emu, tables))
+        v = phys.log_likelihood(theta, proj)
+        return v if R is None else v - R(theta)
+
+    return {"prepare": prepare, "V_tables": V_tables}
+
+
 def _scene_target(observations, model, sps, spatial_priors, preconditioners,
                   precondition_betas=(1.0, 0.1, 0.01, 0.001), reference="auto",
                   slice_moves="auto", slice_patterns_per_sweep=5, slice_width=0.1,
@@ -2546,6 +2604,7 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
                      "width": jnp.asarray(slice_width, dtype=dtype),
                      "max_steps": int(slice_max_steps), "lo": lo_m, "hi": hi_m,
                      "phys_log_ref": phys_log_ref}
+        slice_cfg.update(_slice_tables(model, sps, phys, R, P))
 
     A, snames = summary_matrix(model, regions=regions)
     target = {"ndim": model.ndim, "bands": bands, "V_theta": V_theta,

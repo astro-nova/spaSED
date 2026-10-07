@@ -245,6 +245,30 @@ def test_spatially_coupled_field_region_probability(kernel):
     assert res["summaries"].shape == (600, res["n_replicas"], 1)
 
 
+def test_slice_moves_with_fused_observation():
+    """With slice moves, the local kernels return V and the summaries at the
+    end state (V from the slice moves' last accepted evaluation; slot 0 from
+    the observer): the stored V matches V_theta at the stored states, and the
+    field's region probability is unchanged."""
+    log_q, V, sample, m, p1 = _field_target()
+    P = np.zeros((3, m), np.float32)
+    P[0] = 1.0 / np.sqrt(m)
+    P[1, :m // 2] = 1.0
+    P[2, m // 2:] = 1.0
+    slice_cfg = {"patterns": jnp.asarray(P), "n_per": 2, "width": jnp.float32(0.3),
+                 "max_steps": 8, "lo": jnp.full(m, -1e6, jnp.float32),
+                 "hi": jnp.full(m, 1e6, jnp.float32), "phys_log_ref": log_q}
+    target = {"ndim": m, "V_theta": V, "sample_reference": sample, "slice": slice_cfg,
+              "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)],
+              "summary_matrix": np.full((m, 1), 1.0 / m), "summary_names": ["mean"]}
+    res = replica_exchange(target, num_sweeps=3000, rng_seed=5, local_kernel="hmc", **SMALL)
+    th, Vs = np.asarray(res["state"]["theta"]), np.asarray(res["state"]["V"])
+    V_ref = np.array([float(V(jnp.asarray(t))) for t in th])
+    np.testing.assert_allclose(Vs, V_ref, rtol=1e-4, atol=1e-3)
+    in1 = res["samples"].mean(axis=1) > 0.1
+    assert abs(in1.mean() - p1) < 0.07, (in1.mean(), p1)
+
+
 def test_checkpoint_continuation_is_exact(tmp_path):
     log_q, V, sample, m, _ = _field_target(n=3)
     target = {"ndim": m, "V_theta": V, "sample_reference": sample,
