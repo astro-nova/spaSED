@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-07a"
+DRIVER_REVISION = "2026-10-07b"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -746,7 +746,7 @@ _TRACE_KEYS = ("V", "swap_prob", "acceptance", "n_leapfrog", "divergent", "secon
                "top_summaries", "move_local", "move_swap", "independence_p", "groups",
                "step_size", "hmc_steps", "local_change", "kernel_change", "hmc_T",
                "swap_prob_plain", "swap_prob_transport", "swap_transport",
-               "transport_seconds")
+               "transport_seconds", "extra_seconds")
 
 
 def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replicas=16,
@@ -767,7 +767,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                      metric="fixed", metric_rank=16, metric_window=32, metric_cutoff=2.0,
                      metric_max_stretch=30.0, metric_shrinkage=5.0, keep_warmup_states=0,
                      shared_kernel=True, transport="inherit", transport_probability=0.5,
-                     exchange=True,
+                     exchange=True, extra_move=None,
                      stop_after_sweeps=None, call_start=None, compilation_cache=True,
                      rng_seed=0, verbose=1):
     """Adaptive non-reversible replica exchange on a generic target.
@@ -949,6 +949,19 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         and only the local update runs. In warmup the ladder is then fixed
         (no respacing, no replica count change); ladder rounds still adapt
         step sizes, integration times and the metric.
+    extra_move : callable, optional
+        An additional move after the local kernels of every sweep (e.g. the
+        compensated collective moves of :mod:`.jax_compensated`):
+        ``extra_move(key, theta, betas, active) -> (theta_new, info)`` with
+        ``theta`` the physical states ``(N, ndim)`` (device array), ``betas``
+        and ``active`` (False for slot 0, which must not change) per slot.
+        Each replica's update must leave its tempered target
+        ``q * exp(beta * V)`` invariant. Changed replicas are observed again
+        (V and summaries). ``info`` (any picklable value) is recorded per
+        production sweep in ``extra_info``, its seconds in ``extra_seconds``
+        (also in warmup traces). Not part of the checkpoint: pass the same
+        callable when continuing. With it, every sweep draws one more JAX
+        key, so runs with and without it follow different random streams.
     keep_warmup_states : int
         If > 0, every ``keep_warmup_states``-th sweep of each ladder round's
         second half keeps every slot's physical state after the local moves
@@ -1546,6 +1559,18 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             padded += int(P * max(int(n.max()), 1))
             grp.append((int(band), int(P), int(k), int(n.max()), float(dt), bool(compiled),
                         kind, f"{kind}|{metric}|slices {slices_on}"))
+        x_sec, x_info = 0.0, None
+        if extra_move is not None:
+            t_x = time.time()
+            key, k_x = jax.random.split(key)
+            TH_x, x_info = extra_move(k_x, TH, betas.copy(), np.arange(N) > 0)
+            TH_x = jnp.asarray(TH_x, dtype=dtype).at[0].set(TH[0])
+            changed = np.flatnonzero(np.any(np.asarray(TH_x != TH), axis=1))
+            TH = TH_x
+            if changed.size:
+                Vc, Sc = observe_all(TH[jnp.asarray(changed)])
+                V_loc[changed], S_loc[changed] = Vc, Sc
+            x_sec = time.time() - t_x
         TH_local = TH                                    # after local moves, before swaps
         # every slot but the refreshed reference state (slot 0) came out of a local kernel
         V0, S0 = observe_all(TH[:1])
@@ -1636,6 +1661,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                           else np.asarray(T_hmc, dtype=float).copy()),
                 "swap_prob_plain": sp_plain, "swap_prob_transport": sp_tr,
                 "swap_transport": sw_tr, "transport_seconds": float(t_tr),
+                "extra_seconds": float(x_sec), "extra_info": x_info,
                 "compile_seconds": sum(g[4] for g in grp if g[5]) + comp_tr}
 
     def make_result(phase, warm=None):
@@ -1682,7 +1708,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                     out[k] = (np.stack(v) if v else
                               np.zeros((0,) + ((ndim,) if k == "samples"
                                                else (len(betas), ndim)), np.float32))
-                elif k == "groups":
+                elif k in ("groups", "extra_info"):
                     out[k] = list(v)
                 else:
                     out[k] = np.asarray(v)
@@ -2078,7 +2104,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     keys = ("V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob",
             "move_local", "move_swap", "independence_p", "hmc_steps", "local_change",
             "kernel_change", "swap_prob_plain", "swap_prob_transport", "swap_transport",
-            "transport_seconds", "groups",
+            "transport_seconds", "extra_seconds", "extra_info", "groups",
             "top_summaries", "lockstep_efficiency", "seconds", "summaries",
             "summary_sweeps", "samples", "sample_sweeps", "ladder_samples",
             "ladder_sweeps")
@@ -2119,13 +2145,14 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         for k in ("V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob",
                   "move_local", "move_swap", "independence_p", "hmc_steps", "local_change",
                   "kernel_change", "swap_prob_plain", "swap_prob_transport",
-                  "swap_transport", "transport_seconds"):
+                  "swap_transport", "transport_seconds", "extra_seconds"):
             rec[k].append(np.asarray(out[k], dtype=np.float32 if k in
                                      ("V", "acceptance", "swap_prob", "move_local",
                                       "move_swap", "independence_p", "local_change",
                                       "kernel_change", "swap_prob_plain",
                                       "swap_prob_transport", "swap_transport") else None))
         rec["groups"].append(out["groups"])
+        rec["extra_info"].append(out["extra_info"])
         rec["top_summaries"].append(np.asarray(out["S"][-1], dtype=np.float32))
         rec["lockstep_efficiency"].append(out["lockstep"])
         rec["seconds"].append(out["seconds"])
@@ -2845,7 +2872,7 @@ _PRODUCTION_RECORDS = (
     "V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob", "move_local",
     "move_swap", "independence_p", "hmc_steps", "local_change", "kernel_change",
     "swap_prob_plain", "swap_prob_transport", "swap_transport", "transport_seconds",
-    "groups", "top_summaries", "lockstep_efficiency", "seconds", "summaries",
+    "extra_seconds", "extra_info", "groups", "top_summaries", "lockstep_efficiency", "seconds", "summaries",
     "summary_sweeps", "samples", "sample_sweeps", "ladder_samples", "ladder_sweeps",
     "rejection", "Lambda", "round_trips", "tours", "tour_sweeps", "exploration_unresolved",
     "unresolved_reasons", "stopped_early", "budget_overrun", "band_of_slot")

@@ -508,6 +508,68 @@ def test_fixed_temperature_chains_without_exchange():
     assert np.all(np.abs(x.mean(axis=0) - mean) < 0.3 * sd)
 
 
+def _rwm_extra_move(log_q, V, step=0.2):
+    """An exact extra move: one random-walk Metropolis step per replica on its
+    tempered target q * exp(beta * V)."""
+    def mh(key, th, b):
+        k1, k2 = jax.random.split(key)
+        prop = th + step * jax.random.normal(k1, th.shape, th.dtype)
+        lr = log_q(prop) + b * V(prop) - log_q(th) - b * V(th)
+        acc = jnp.log(jax.random.uniform(k2)) < lr
+        return jnp.where(acc, prop, th), acc
+
+    mh_all = jax.jit(jax.vmap(mh))
+
+    def move(key, TH, betas, active):
+        new, acc = mh_all(jax.random.split(key, TH.shape[0]), TH,
+                          jnp.asarray(betas, TH.dtype))
+        new = jnp.where(jnp.asarray(active)[:, None], new, TH)
+        return new, {"accepted": int(np.sum(np.asarray(acc) & active))}
+    return move
+
+
+def test_extra_move_keeps_the_posterior_and_resumes_exactly(tmp_path):
+    """extra_move: an exact per-replica move after the local kernels keeps the
+    beta = 1 moments, is recorded per sweep, leaves slot 0 alone, and a run
+    continued from a checkpoint (same callable) is identical to an unbroken
+    one."""
+    d, tau = 4, 3.0
+    rng = np.random.default_rng(0)
+    C = 0.09 * (0.1 * np.eye(d) + 0.9 * np.ones((d, d)))
+    m = rng.normal(size=d)
+    P_like = np.linalg.inv(C)
+    cov = np.linalg.inv(P_like + np.eye(d) / tau**2)
+    mean = cov @ P_like @ m
+    log_q, sample = _gaussian_reference(tau, d)
+    P_j, m_j = jnp.asarray(P_like, jnp.float32), jnp.asarray(m, jnp.float32)
+    V = lambda th: -0.5 * (th - m_j) @ P_j @ (th - m_j)
+    target = {"ndim": d, "V_theta": V, "sample_reference": sample,
+              "bands": [_linear_band(1.0, mean, np.linalg.cholesky(cov), log_q, V),
+                        _linear_band(0.01, np.zeros(d), np.full(d, tau), log_q, V)]}
+    move = _rwm_extra_move(log_q, V)
+    kw = dict(SMALL, local_kernel="hmc", extra_move=move)
+    res = replica_exchange(target, num_sweeps=2000, rng_seed=2, **kw)
+    assert len(res["extra_info"]) == 2000 and len(res["extra_seconds"]) == 2000
+    assert sum(i["accepted"] for i in res["extra_info"]) > 0
+    assert np.all(np.isfinite(res["V"]))
+    x = res["samples"]
+    sd = np.sqrt(np.diag(cov))
+    assert np.all(np.abs(x.mean(axis=0) - mean) < 0.15 * sd)
+    np.testing.assert_allclose(np.cov(x.T), cov, atol=0.15 * sd.max()**2)
+    # exact continuation with the same callable
+    kw = dict(kw, warmup_rounds=(8, 8), step_adapt_sweeps=8)
+    full = replica_exchange(target, num_sweeps=20, rng_seed=4, **kw)
+    path = str(tmp_path / "ck.pkl")
+    replica_exchange(target, num_sweeps=10, rng_seed=4, checkpoint_path=path, **kw)
+    with open(path, "rb") as f:
+        half = pickle.load(f)
+    rest = replica_exchange(target, num_sweeps=10, continue_from=half, **kw)
+    np.testing.assert_array_equal(rest["identity"], full["identity"])
+    np.testing.assert_allclose(rest["V"], full["V"], rtol=0, atol=0)
+    assert [i["accepted"] for i in rest["extra_info"]] == \
+        [i["accepted"] for i in full["extra_info"]]
+
+
 def test_tempered_transition_log_ratio():
     """Neal's tempered transitions with the log ratio: identity kernels give
     ratio 1; with reversible random-walk kernels the move alone samples an

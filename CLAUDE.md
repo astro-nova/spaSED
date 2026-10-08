@@ -10,9 +10,11 @@ them with unknown weights. **`todo/new_plan.md` is the active sampler work order
 continue its current stage and follow its stage gates. Investigation documents
 (`todo/mcmc_investigation_new.md`, its full archive, and the geometry investigations)
 and the local-fitting recipe below provide background, not competing next steps.
-The replica-exchange driver, correctness tests and initial AGN host pilot already
-exist; the active experiment is state-dependent compensated collective moves
-inside replica exchange, evaluated on both images before production adoption.
+The replica-exchange driver, correctness tests and plain-swap pilots on both
+images already exist. The active work has two lines, each evaluated on both
+images before production adoption: state-dependent compensated collective moves
+inside replica exchange (for slow local relaxation), and a stabilized
+variational reference (to shorten the tempering path).
 
 Preserve the plan's HMC/amplitude-map/low-rank-metric baseline, emulator and
 scientific priors. Keep the ladder as the global exploration mechanism; changes
@@ -175,7 +177,9 @@ spased/
                             # exchange=False + fixed_temperature_start: fixed-beta
                             # chains from stored states, in the run's adaptation or
                             # re-adapted without swaps (local relaxation diagnostic);
-                            # DRIVER_REVISION in result settings), run_replica_exchange
+                            # extra_move: an exact extra per-sweep move after the local
+                            # kernels, e.g. compensated moves; DRIVER_REVISION in result
+                            # settings), run_replica_exchange
                             # (scene: reference q = exact prior or prior minus unsampleable spatial
                             # priors; reestimate= experimental per-band preconditioner re-estimation;
                             # keeps target + compiled kernels for later calls in the session,
@@ -194,7 +198,7 @@ spased/
                             # data-vs-prior eigenproblems (setup_feature_moves), numerical error
                             # contract (solver_logdet_pixel/_dense: autodiff through the actual
                             # solver), orbit_window_step (random-offset window rule); not used by
-                            # the samplers yet
+                            # the samplers except through jax_pt's extra_move hook
     jax_pt_transport.py     # transport swaps for replica exchange (experimental, stage 1 affine):
                             # temperature-indexed affine family in one band's coordinates
                             # (identity = plain swap), fitted from kept warmup states (fit /
