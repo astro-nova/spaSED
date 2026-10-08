@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-08a"
+DRIVER_REVISION = "2026-10-08b"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -431,12 +431,15 @@ def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, 
 
 
 def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
-                     parametric=False, summary=None):
+                     parametric=False, summary=None, per_lane=False):
     """Like :func:`_make_local_kernel`, with ``n_local`` fixed-length HMC
     transitions: fresh momentum, ``L`` leapfrog steps (one ``L`` for the
     whole batch, so no replica waits for another), Metropolis correction on
     the Hamiltonian. ``L`` is an argument (no recompilation when it
-    changes); exact for any ``L`` chosen independently of the state."""
+    changes); exact for any ``L`` chosen independently of the state.
+    ``per_lane``: ``L`` per replica (simulated tempering, where a batch mixes
+    the whole ladder); the batch runs to its largest ``L``, finished lanes
+    masked."""
 
     def one(key, theta, eps, b, L, sig, U, s, P_all=None, bidx=None):
         bd = _replica_band(band, P_all, bidx)
@@ -484,12 +487,12 @@ def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
                                      bd, collect, summary)
         return (theta, acc / n_local, nl, dv) + extra
 
-    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, 0, 0, 0)
+    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, 0 if per_lane else None, 0, 0, 0)
                             + ((None, 0) if parametric else ())))
 
 
 def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
-                      parametric=False, summary=None):
+                      parametric=False, summary=None, per_lane=False):
     """Like :func:`_make_hmc_kernel`, with Metropolis-adjusted microcanonical
     (isokinetic) dynamics (MAMS; Robnik, Cohn-Gordon & Seljak 2025): the
     velocity has unit norm, a full refresh per trajectory, leapfrog
@@ -498,7 +501,7 @@ def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
     correction on ``-ln p`` plus the accumulated kinetic-energy change.
     ``eps`` is in HMC-equivalent units (distance per step ``eps sqrt(d)``),
     so step sizes, integration times and leapfrog counts are comparable with
-    HMC; ``L`` steps for the whole batch."""
+    HMC; ``L`` steps for the whole batch (``per_lane``: per replica)."""
 
     def one(key, theta, eps, b, L, sig, U, s, P_all=None, bidx=None):
         bd = _replica_band(band, P_all, bidx)
@@ -564,7 +567,7 @@ def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
                                      bd, collect, summary)
         return (theta, acc / n_local, nl, dv) + extra
 
-    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, 0, 0, 0)
+    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, 0 if per_lane else None, 0, 0, 0)
                             + ((None, 0) if parametric else ())))
 
 
@@ -1169,6 +1172,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         first_ladder = continue_from.get("first_ladder")
         timing = dict(continue_from.get("timing", {}))
         prev = continue_from
+        warmup_end = continue_from.get("warmup_end")
         if st["phase"] == "warmup":
             warm_state = st["warm"]
     else:
@@ -1226,6 +1230,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         kernel_switched = False
         rounds = []
         prev = None
+        warmup_end = None
         timing = {}
         if lvl >= 1:
             print(f"[replica exchange] first ladder: {n0} replicas, "
@@ -1702,7 +1707,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                             "transport_probability": float(transport_probability),
                             "exchange": bool(exchange),
                             "driver_revision": DRIVER_REVISION},
-               "transport": family,
+               "transport": family, "warmup_end": warmup_end,
                "ladder_capped": any(r.get("capped", False) for r in rounds)}
         if rec is not None:
             for k, v in rec.items():
@@ -2102,6 +2107,12 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             save("warmup", {"round": r + 1, "fresh": True})
         ident = np.arange(len(betas))
         last_end = np.full(len(betas), -1)
+        # every slot's state at the end of warmup (e.g. the start of simulated
+        # tempering, jax_st.st_start_from_pt; ladder_samples[0] comes after
+        # the first production sweep)
+        if exchange:
+            warmup_end = {"theta": np.asarray(TH, dtype=np.float32), "V": V.copy(),
+                          "S": np.asarray(S_cur, dtype=np.float32), "betas": betas.copy()}
 
     # ---- production ---------------------------------------------------------
     keys = ("V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob",
@@ -3002,7 +3013,8 @@ def fixed_temperature_start(result, slots, theta, match_steps=True, burn_in=0,
              "warm": {"round": 0, "fresh": True} if phase == "warmup" else None}
     out = {k: v for k, v in result.items()
            if k not in _PRODUCTION_RECORDS and k not in ("state", "betas", "step_size",
-                                                          "n_replicas", "timing")}
+                                                          "n_replicas", "timing",
+                                                          "warmup_end")}
     out.update(betas=betas[keep], step_size=eps, n_replicas=n, timing={}, state=state,
                source_slots=slots)
     if phase == "warmup":

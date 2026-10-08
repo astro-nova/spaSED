@@ -189,6 +189,14 @@ spased/
                             # shared_coupling="photometric": K != 0 per temperature, experimental),
                             # reestimate_preconditioners, pt_report, project_pt_cost, compare_pt_runs,
                             # pt_emulator_check
+    jax_st.py               # non-reversible simulated tempering (N3, experimental; design
+                            # todo/n3_nrst_design.md): st_start_from_pt (NRPT result -> level
+                            # subset at edge rejection 0.5, BAR weights, per-level settings
+                            # inherited, dispersed chains), simulated_tempering (M chains,
+                            # lifted level walk, per-chain leapfrog counts; weights by
+                            # Rao-Blackwellized SA, frozen validation via directional
+                            # acceptance, production frozen; regeneration at (0, -1)),
+                            # run_simulated_tempering, ratio_ess, compare_tempering, st_report
     jax_compensated.py      # compensated collective moves (experimental F2 prototype, todo/new_plan.md
                             # map B draft 3): feature-preserving map (per-pixel Newton solve on damped
                             # features P log f + Lambda c, stability screen of the settings; separate
