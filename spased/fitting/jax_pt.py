@@ -572,8 +572,10 @@ def _fit_metric(X, G, rank, cutoff=2.0, max_stretch=30.0, shrinkage=5.0):
     """Metric correction from draws and gradients of one temperature slot
     (Fisher-divergence / nutpie-style estimators), in the band's coordinates.
 
-    Diagonal: ``sig^2 = sqrt(Var x / Var g)`` (exact for a Gaussian: the
-    variances). Low rank, in the diagonally scaled coordinates: candidate
+    Diagonal: ``sig^2 = sqrt(Var x / Var g)``; for a Gaussian this is
+    ``sqrt(Sigma_ii / (Sigma^-1)_ii)``, the marginal variance only when the
+    coordinates are uncorrelated (a good metric, not a variance estimate: at
+    correlation 0.9 it gives 0.44 of the marginal variance). Low rank, in the diagonally scaled coordinates: candidate
     directions are the leading singular vectors of the centred draws
     (stretched directions) and of the centred gradients (squeezed ones), at
     most ``(n - 1) // 2`` in all so that the projected covariances are well
@@ -1713,7 +1715,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 else:
                     out[k] = np.asarray(v)
             rej_n = out["swap_prob"]
-            with np.errstate(invalid="ignore"):
+            with warnings.catch_warnings():          # no swaps (exchange=False): all NaN
+                warnings.simplefilter("ignore", RuntimeWarning)
                 out["rejection"] = (1.0 - np.nanmean(rej_n, axis=0)
                                     if len(rej_n) else np.full(len(betas) - 1, np.nan))
             out["Lambda"] = float(np.nansum(out["rejection"]))
