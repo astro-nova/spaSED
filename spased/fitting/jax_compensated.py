@@ -483,10 +483,60 @@ def make_kernels(ctx):
                                jnp.eye(D, dtype=dt))
             return jnp.linalg.slogdet(cols.T)[1], _formula(th0, h, sp, n_newton, n_chord)
 
+        def solve_safeguarded(th0, h, sp, n_cont, n_iter):
+            """Diagnostic only (not used by links): the unbordered forward solve
+            by continuation over ``n_cont`` driver substeps, each with
+            ``n_iter`` Newton steps and per-pixel backtracking (step halved up
+            to 20 times until the pixel's residual norm decreases). Pixels are
+            independent here, so one pixel's trouble does not shrink another's
+            steps. Returns ``(theta, residual norm per pixel, smallest accepted
+            step fraction per pixel)``; a fraction of 0 means no decrease was
+            found at some iteration."""
+            if bordered:
+                raise NotImplementedError("solve_safeguarded: unbordered specs only")
+            l0 = factors(th0, 0.0, zp, zs, sp, tables_at(th0))["l"]
+            dmp = sp["damp"] * sp["act"] + 1.0 - sp["act"]
+
+            def resid(t, cp, tb):
+                l = lflux(theta_of(th0, t, cp, zs, sp), tb)
+                return jnp.einsum("pkb,pb->pk", sp["P"], l - l0) + dmp * cp
+
+            def substep(i, c):
+                cp, lam_min = c
+                t = h * (i + 1.0) / n_cont
+                tb = tables_at(theta_of(th0, t, zp, zs, sp))
+
+                def newton(j, c2):
+                    cp, lam_min = c2
+                    fac = factors(th0, t, cp, zs, sp, tb)
+                    r = resid(t, cp, tb)
+                    dc = -jnp.einsum("pkj,pj->pk", fac["Ainv"], r)
+                    n0 = jnp.sum(r * r, axis=1)
+
+                    def halve(k, c3):
+                        lam, done = c3
+                        rn = resid(t, cp + lam[:, None] * dc, tb)
+                        ok = ((jnp.sum(rn * rn, axis=1) <= (1.0 - 1e-4 * lam) * n0 + 1e-30)
+                              & jnp.all(jnp.isfinite(rn), axis=1))
+                        done = done | ok
+                        return jnp.where(done, lam, 0.5 * lam), done
+
+                    lam, done = jax.lax.fori_loop(0, 20, halve,
+                                                  (jnp.ones((n_pix,), dt), jnp.zeros((n_pix,), bool)))
+                    lam = jnp.where(done, lam, 0.0)
+                    return cp + lam[:, None] * dc, jnp.minimum(lam_min, lam)
+
+                return jax.lax.fori_loop(0, n_iter, newton, (cp, lam_min))
+
+            cp, lam_min = jax.lax.fori_loop(0, n_cont, substep, (zp, jnp.ones((n_pix,), dt)))
+            r = resid(h, cp, tables_at(theta_of(th0, h, zp, zs, sp)))
+            return theta_of(th0, h, cp, zs, sp), jnp.sqrt(jnp.sum(r * r, axis=1)), lam_min
+
         return dict(factors_at=factors_at, link=link, frozen_point=frozen_point,
                     A_point=A_point, theta_tangents=theta_tangents,
                     solver_logdet_pixel=solver_logdet_pixel,
-                    solver_logdet_dense=solver_logdet_dense)
+                    solver_logdet_dense=solver_logdet_dense,
+                    solve_safeguarded=solve_safeguarded)
 
     builds = {M_full: build(M_full), 0: build(0)}
 
@@ -555,7 +605,7 @@ def make_kernels(ctx):
 
     j = jax.jit
     names = ("factors_at", "link", "frozen_point", "A_point", "theta_tangents",
-             "solver_logdet_pixel", "solver_logdet_dense")
+             "solver_logdet_pixel", "solver_logdet_dense", "solve_safeguarded")
     pub = {n: dispatch(n) for n in names}
     return types.SimpleNamespace(
         ctx=ctx, K=K, M=M_full, dtype=dt,

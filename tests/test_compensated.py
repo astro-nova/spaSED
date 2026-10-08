@@ -216,3 +216,17 @@ def test_window_matches_oracle(L):
         np.testing.assert_array_equal(bt_b[i][:len(back), 0], back)
         np.testing.assert_array_equal(bt_f[i][:len(fwd), 0], fwd)
 
+
+
+def test_safeguarded_solve_finds_the_link_root():
+    """The diagnostic continuation + backtracking solve reaches the same root
+    as a converged link on a well-posed toy (unbordered, damped)."""
+    kern, th0, _, noborder, damped = _toy()
+    for sp in (noborder, damped):
+        nb0 = dict(sp, Us=jnp.zeros((2, 0), jnp.float32), V=jnp.zeros((5, 0, 4), jnp.float32),
+                   act_s=jnp.zeros((0,), jnp.float32), damp_s=jnp.zeros((0,), jnp.float32))
+        th1, _, ok, _ = kern.link(th0, kern.factors_at(th0, nb0), jnp.float32(0.05), nb0, 6, 2, TOL)
+        th_s, res, lam = kern.solve_safeguarded(th0, jnp.float32(0.05), nb0, 4, 6)
+        assert bool(ok)
+        np.testing.assert_allclose(np.asarray(th_s), np.asarray(th1), atol=2e-5)
+        assert float(jnp.max(res)) < 1e-3 and float(jnp.min(lam)) > 0
