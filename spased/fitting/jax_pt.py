@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-07b"
+DRIVER_REVISION = "2026-10-07c"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -2490,7 +2490,13 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
     lvl = verbosity(verbose, model)
     dtype = _float_dtype()
     theta_ref = np.asarray(model.theta, dtype=float)
-    q_priors, omitted, ref_desc = _scene_reference(model, spatial_priors, reference)
+    gauss = isinstance(reference, dict)
+    if gauss:
+        q_priors, omitted = None, []
+        ref_desc = ("diagonal Gaussian in a band's sampler coordinates (experimental; "
+                    "V = ln p + ln L - ln q)")
+    else:
+        q_priors, omitted, ref_desc = _scene_reference(model, spatial_priors, reference)
     if lvl >= 1:
         print(f"[replica exchange] reference: {ref_desc}")
     if preconditioners is None:
@@ -2506,6 +2512,26 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
     if omitted:
         lp_q, _, _ = model.build_log_posterior_fn(observations, sps,
                                                   spatial_priors=q_priors, u_ref="init")
+    if gauss:
+        # q(theta) = N(u(theta); mu, var) |du/dtheta| in the chosen band's coordinates;
+        # R = ln q - ln p enters exactly as the omitted-prior terms do (reference
+        # ln p + R = ln q, V = ln L - R = ln p + ln L - ln q)
+        b_q = float(reference.get("band_beta", max(float(pc["beta"]) for pc in preconditioners)))
+        pc_q = next(pc for pc in preconditioners if float(pc["beta"]) == b_q)
+        lp_g, con_g, uncon_g = model.build_log_posterior_fn(
+            observations, sps, spatial_priors=spatial_priors, mass_chol=pc_q.get("mass_chol"),
+            shared_coupling=pc_q.get("shared_coupling"),
+            coarse_correction=pc_q.get("coarse_correction"),
+            amplitude_map=pc_q.get("amplitude_map"), u_ref="init")
+        mu_q, var_q = (np.asarray(x, dtype=float) for x in reference["gaussian_u"])
+        if mu_q.shape != (model.ndim,) or var_q.shape != (model.ndim,) or np.any(var_q <= 0):
+            raise ValueError("reference['gaussian_u']: (mu, var) of shape (ndim,), var > 0")
+        mu_j, ivar_j = jnp.asarray(mu_q, dtype=dtype), jnp.asarray(1.0 / var_q, dtype=dtype)
+
+        def R(th):
+            u = uncon_g(th)
+            return -0.5 * jnp.sum((u - mu_j) ** 2 * ivar_j) - lp_g.log_prior(u)
+        con_g_v = jax.jit(jax.vmap(con_g))
     phys = None
 
     def make_bands(pcs):
@@ -2611,7 +2637,11 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
     lo_np, hi_np = np.asarray(lo_m, dtype=float), np.asarray(hi_m, dtype=float)
 
     def sample_reference(rng, n):
-        th, _ = draw_exact_prior(model, q_priors, int(n), rng)
+        if gauss:
+            u = mu_q + np.sqrt(var_q) * rng.standard_normal((int(n), model.ndim))
+            th = np.asarray(con_g_v(jnp.asarray(u, dtype=dtype)), dtype=float)
+        else:
+            th, _ = draw_exact_prior(model, q_priors, int(n), rng)
         # endpoints have no finite sampling coordinate: stay a hair inside
         return np.clip(th, lo_np, hi_np)
 
@@ -2702,7 +2732,7 @@ def _cached_scene_target(observations, model, sps, priors_arg, spatial_priors,
     objects); ``spatial_priors``: as a prior set."""
     reest = dict(reestimate or {})
     simple = lambda x: x if x is None or isinstance(x, (str, bool)) else ("id", id(x))
-    settings = (tuple(float(b) for b in precondition_betas), reference, simple(slice_moves),
+    settings = (tuple(float(b) for b in precondition_betas), simple(reference), simple(slice_moves),
                 int(slice_patterns_per_sweep), float(slice_width), int(slice_max_steps),
                 simple(regions))
     reusable = (reuse_kernels and reestimate is None and preconditioners is not None
@@ -2761,11 +2791,18 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
         :func:`build_tempered_preconditioners` (built at ``model.theta``).
         None builds them at ``precondition_betas``; ``"identity"``: one band,
         no preconditioning.
-    reference : "auto" or "prior"
+    reference : "auto", "prior" or dict
         ``"auto"``: exact joint prior draws when they apply, otherwise the
         prior without the spatial priors that block exact draws, with those
         tempered as part of ``V``; raises ``NotImplementedError`` if no such
         reference exists. ``"prior"``: exact prior draws or an error.
+        Experimental (a single-leg pilot of the variational reference,
+        ``todo/v0_variational_reference.md``): ``{"gaussian_u": (mu, var)}``,
+        a diagonal Gaussian in the sampler coordinates of the band with the
+        largest beta (or ``"band_beta"``), exactly sampleable; the ladder
+        then runs from it to the posterior with ``V = ln p + ln L - ln q``
+        (the coordinate Jacobian of that band included). Pass only the
+        bands the posterior-like path should use (e.g. the beta = 1 band).
     slice_moves : "auto", None, True, dict or ndarray
         Collective slice moves after the NUTS transitions, as in
         :func:`run_batched_nuts`.
