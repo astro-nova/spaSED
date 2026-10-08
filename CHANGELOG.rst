@@ -2,7 +2,7 @@
 
 Unreleased (NUTS geometry and pipeline tools, 2026-10-01)
 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-From the NUTS geometry investigation (``nuts_geometry_investigation.md``).
+From the NUTS geometry investigation (``todo/history.md``, full record in ``todo/archive/``).
 
 - New ``spased.spectral.builders.ssp_grid.save_ssp_grid``: writes an SSP
   table (``fsps_ssp_grid`` schema) from another library's arrays (e.g. BC03,

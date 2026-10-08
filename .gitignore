@@ -1,3 +1,7 @@
+# Custom things
+archive/*
+todo/*
+
 # Notebooks
 *.ipynb
 

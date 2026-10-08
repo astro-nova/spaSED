@@ -4,7 +4,7 @@ jax_transport.py -- ridge-transport moves along per-pixel degeneracies (experime
 Collective Metropolis moves that slide a whole spatial pattern of pixels along
 their photometric degeneracy ridges (young-dusty <-> old-clear, the delayed-tau
 tage-tau ridge, ...) in one step. Written for the region-crossing test in
-mcmc_investigation_full.md (step 3); production defaults do not use it.
+todo/mcmc_investigation_full.md (step 3); production defaults do not use it.
 
 Pipeline:
 

@@ -7,7 +7,7 @@ Sequential Monte Carlo along the path
 
 starting from particles that are exact draws of ``exp(base)``, with
 Metropolis-corrected HMC rejuvenation at every temperature. Written for the
-"tempered SMC versus regional NUTS" test in nuts_geometry_investigation.md;
+"tempered SMC versus regional NUTS" test (see todo/history.md);
 production defaults do not use it.
 
 - One particle already saturates the GPU, so particles are moved in small

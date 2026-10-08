@@ -2,7 +2,7 @@
 jax_pt.py -- adaptive non-reversible replica exchange (experimental).
 
 One global sampler for posteriors with several separated regions, adapting
-itself by the same rules on every image (mcmc_investigation_new.md, current
+itself by the same rules on every image (todo/mcmc_investigation_new.md, current
 development decision and section 8). ``N`` replicas at inverse temperatures
 ``0 = beta_0 < ... < beta_{N-1} = 1`` target
 

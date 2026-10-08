@@ -11,7 +11,7 @@ GPU evaluates many chains for little more than the cost of one (69x69:
 3.2 ms per chain at B = 1, 0.62 at B = 16).
 
 Written for the fixed-temperature exploration test in
-mcmc_investigation_new.md: at which temperature, if any, do chains from
+todo/mcmc_investigation_new.md: at which temperature, if any, do chains from
 different starts explore the same distribution of the regional summaries?
 :func:`compare_starts` answers that from the result.
 

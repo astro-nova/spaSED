@@ -111,7 +111,7 @@ def build_amplitude_map(observations, model, sps, beta=1.0, params="auto",
         density evaluation and shared with the likelihood) or frozen at
         ``reference`` (one pixel's own parameters only). On the AGN host
         "current" moved AGN-related summaries 5-20x faster per minute at a
-        displaced state (mcmc_investigation_new.md, 2026-10-04).
+        displaced state (todo/mcmc_investigation_new.md, 2026-10-04).
 
     Returns
     -------

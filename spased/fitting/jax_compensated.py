@@ -1,7 +1,7 @@
 """Compensated collective moves: the feature-preserving map (experimental).
 
-Prototype of map B in ``new_plan.md`` (draft 3, after the exactness review in
-``new_plan_draft2_exactness_review.md``). A *driver* moves (a free shared
+Prototype of map B in ``todo/new_plan.md`` (draft 3, after the exactness review
+summarised there under "Exactness notes"). A *driver* moves (a free shared
 parameter, a fixed direction in the shared bijection coordinates, or a spatial
 field times a pattern) and *followers* are solved for so that fixed feature
 combinations of the pre-PSF model fluxes stay constant:
@@ -33,7 +33,7 @@ from several states per temperature and frozen; the solves always run at the
 current state. Everything is derived from the model, the data and the priors;
 nothing is keyed to a named parameter.
 
-Not used by the samplers yet: F2 prototype (see ``new_plan.md``).
+Not used by the samplers yet: F2 prototype (see ``todo/new_plan.md``).
 """
 
 import time
