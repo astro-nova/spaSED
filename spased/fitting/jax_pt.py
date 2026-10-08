@@ -2642,7 +2642,9 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
     def sample_reference(rng, n):
         if gauss:
             u = mu_q + np.sqrt(var_q) * rng.standard_normal((int(n), model.ndim))
-            th = np.asarray(con_g_v(jnp.asarray(u, dtype=dtype)), dtype=float)
+            # in chunks: the amplitude-map inverse holds ~40 MB per draw on the device
+            th = np.concatenate([np.asarray(con_g_v(jnp.asarray(u[i:i + 32], dtype=dtype)),
+                                            dtype=float) for i in range(0, len(u), 32)])
         else:
             th, _ = draw_exact_prior(model, q_priors, int(n), rng)
         # endpoints have no finite sampling coordinate: stay a hair inside
