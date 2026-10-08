@@ -185,8 +185,12 @@ def test_conversion_weights_and_edges():
     kept edges respect the rejection target; an unreachable target flags
     the edges."""
     target, tau2, logz, sig = _gauss_target()
-    pt = replica_exchange(target, num_sweeps=5, rng_seed=2, local_kernel="hmc", **SMALL)
+    # a longer last warmup phase: the weights come from its V records (SMALL's
+    # 32 sweeps leave 24 correlated draws per slot, ~0.5-1 nat at the endpoint)
+    pt = replica_exchange(target, num_sweeps=5, rng_seed=2, local_kernel="hmc",
+                          **{**SMALL, "step_adapt_sweeps": 256})
     start = st_start_from_pt(pt, n_chains=8, verbose=False)
+    assert start["start_info"]["n_weight_sweeps"] == 192
     truth = logz(start["betas"]) - logz(0.0)
     assert abs(start["c"][-1] - truth[-1]) < 1.0, (start["c"][-1], truth[-1])
     e = start["start_info"]["edges"]
