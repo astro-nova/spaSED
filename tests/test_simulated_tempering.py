@@ -272,11 +272,12 @@ def test_bar_and_ratio_estimator():
 
 def test_flat_occupancy_does_not_validate_region_occupancy():
     """Two symmetric, well-separated modes; every chain starts in the + mode
-    and the run is too short for any chain to go from the reference to
-    beta = 1. The weights are exact for both the full and the restricted
-    (one-mode) path, so the frozen occupancy check passes, yet every beta = 1
-    draw is in the + mode (truth: half). The run is flagged by its tour count,
-    not by the occupancy check."""
+    and the run is too short for any chain to go from the reference to the
+    cold levels. By symmetry the full path's normalizers are the restricted
+    (one-mode) path's up to a constant, so exact weights, and the uniform
+    occupancy they give, are the same whether or not the chains ever reach
+    the other mode; yet every cold-level draw is in the + mode (truth: half).
+    The run is flagged by its tour count, not by its weights or occupancy."""
     d, tau, sig, a = 2, 2.0, 0.1, 2.5
     log_q, sample = _gaussian_reference(tau, d)
     mu = jnp.asarray([[a, a], [-a, -a]], jnp.float32)
@@ -290,16 +291,21 @@ def test_flat_occupancy_does_not_validate_region_occupancy():
     m2 = 2 * a ** 2
     lz = lambda b: (0.5 * d * np.log(tau2(b) / tau ** 2) - np.asarray(b) * np.log(2.0)
                     - 0.5 * m2 * np.asarray(b) / sig ** 2 * (1 - np.asarray(b) * tau2(b) / sig ** 2))
-    M = 8
+    M = 16
     lev = np.round(np.arange(M) * (K - 1) / (M - 1)).astype(int)
     th = np.zeros((M, d)) + (a * (betas[lev] / sig ** 2) * tau2(betas[lev]))[:, None]
-    start = _manual_start(betas, lz(betas) - lz(0.0), M, tau2, sig, d, theta=th)
-    n = K // 2                                                # < K - 1 sweeps in all
-    res = simulated_tempering(target, start, weight_rounds=(), validate_sweeps=8,
-                              num_sweeps=n - 8, rng_seed=7, **RUN)
-    v = res["validation"]
-    assert np.all(np.abs(v["log_occupancy_implied"]) - 2 * v["log_occupancy_se"] < np.log(2.0))
-    x = res["samples"]
+    c = lz(betas) - lz(0.0)
+    start = _manual_start(betas, c, M, tau2, sig, d, theta=th)
+    # cold levels: beta >= 0.6 (index >= 34), where the modes cannot exchange states.
+    # 30 sweeps in all: a chain needs >= 34 to climb there from the reference (and
+    # 39 to reach beta = 1), while the chain starting at beta = 1 is still at a
+    # level >= 37 when production starts (2 validation sweeps)
+    cold = int(np.argmax(betas >= 0.6))
+    res = simulated_tempering(target, start, weight_rounds=(), validate_sweeps=2,
+                              num_sweeps=28, keep_ladder_every=1, rng_seed=7, **RUN)
+    np.testing.assert_allclose(res["c"], c)                 # exact (frozen) weights
+    L, X = res["ladder_levels"], res["ladder_samples"]      # (sweeps, M), (sweeps, M, d)
+    x = X[L >= cold]
     assert len(x) > 0 and np.all(x.mean(axis=1) > 0)
     assert res["tours"] == 0 and res["exploration_unresolved"]
     assert any("tours" in r for r in res["unresolved_reasons"])
