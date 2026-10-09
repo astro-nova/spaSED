@@ -408,8 +408,9 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
         directional acceptance is within ``occupancy_range`` times uniform at
         every level (beyond 2 standard errors counts as outside). On failure:
         one more last-stage round of double length and validation again, up
-        to ``max_extensions``; then ``weights_unsettled`` (production runs as
-        a diagnostic). The directly measured occupancy in
+        to ``max_extensions`` (only when this run adapted the weights; weights
+        given without ``weight_rounds`` stay as given); then
+        ``weights_unsettled`` (production runs as a diagnostic). The directly measured occupancy in
         ``occupancy_groups`` level groups and the origin-memory monitor are
         reported, flagged beyond ``occupancy_range`` and
         ``memory_threshold`` (sd units), not gated.
@@ -838,11 +839,12 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
             info["passed"] = not reasons
             info["reasons"] = reasons
             validation = info
+            adapted = [p_ for p_ in warm["plan"][:warm["pos"]] if p_["kind"] == "adapt"]
             if not reasons:
                 unsettled = False
-            elif warm["extensions"] < int(max_extensions):
-                last_n = next((p_["n"] for p_ in reversed(warm["plan"][:warm["pos"]])
-                               if p_["kind"] == "adapt"), 128)
+            elif adapted and warm["extensions"] < int(max_extensions):
+                # (weights given without adaptation rounds stay as given)
+                last_n = adapted[-1]["n"]
                 warm["plan"][warm["pos"] + 1:warm["pos"] + 1] = [
                     {"kind": "adapt", "n": 2 * int(last_n), "stage2": True, "extension": True},
                     {"kind": "validate", "n": int(ph["n"])}]

@@ -287,14 +287,15 @@ def test_flat_occupancy_does_not_validate_region_occupancy():
     betas = np.concatenate([[0.0], np.geomspace(0.01, 1.0, 39)])
     K = len(betas)
     tau2 = lambda b: 1.0 / (1.0 / tau ** 2 + np.asarray(b) / sig ** 2)
-    # ln Z of one mode: the same for both, and the path's weights up to a constant
+    # ln Z of one mode (with V's -ln 2): the same for both modes; above beta ~ 0.01 the
+    # modes are separate, so the full path's ln Z is this + ln 2 (and 0 at beta = 0)
     m2 = 2 * a ** 2
     lz = lambda b: (0.5 * d * np.log(tau2(b) / tau ** 2) - np.asarray(b) * np.log(2.0)
                     - 0.5 * m2 * np.asarray(b) / sig ** 2 * (1 - np.asarray(b) * tau2(b) / sig ** 2))
     M = 16
     lev = np.round(np.arange(M) * (K - 1) / (M - 1)).astype(int)
     th = np.zeros((M, d)) + (a * (betas[lev] / sig ** 2) * tau2(betas[lev]))[:, None]
-    c = lz(betas) - lz(0.0)
+    c = lz(betas) - lz(0.0) + np.log(2.0) * (betas > 0)
     start = _manual_start(betas, c, M, tau2, sig, d, theta=th)
     # cold levels: beta >= 0.6 (index >= 34), where the modes cannot exchange states.
     # 30 sweeps in all: a chain needs >= 34 to climb there from the reference (and
@@ -303,7 +304,9 @@ def test_flat_occupancy_does_not_validate_region_occupancy():
     cold = int(np.argmax(betas >= 0.6))
     res = simulated_tempering(target, start, weight_rounds=(), validate_sweeps=2,
                               num_sweeps=28, keep_ladder_every=1, rng_seed=7, **RUN)
-    np.testing.assert_allclose(res["c"], c)                 # exact (frozen) weights
+    # given weights are never adapted (the 2-sweep validation fails: no extension)
+    np.testing.assert_allclose(res["c"], c)
+    assert len(res["level"]) == 28 and [r["kind"] for r in res["rounds"]] == ["validate"]
     L, X = res["ladder_levels"], res["ladder_samples"]      # (sweeps, M), (sweeps, M, d)
     x = X[L >= cold]
     assert len(x) > 0 and np.all(x.mean(axis=1) > 0)
