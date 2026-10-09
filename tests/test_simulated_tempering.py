@@ -20,7 +20,7 @@ from jax.scipy.special import logsumexp
 
 from spased.fitting.jax_pt import replica_exchange, _make_hmc_kernel
 from spased.fitting.jax_st import (simulated_tempering, st_start_from_pt, bar_log_ratio,
-                                   ratio_ess)
+                                   ratio_ess, _cluster_ess)
 from test_replica_exchange import (_linear_band, _gaussian_reference,
                                    _bimodal_parametric_target, SMALL)
 
@@ -138,8 +138,11 @@ def test_online_weights_reach_the_analytic_normalizers(method):
 def test_bar_weights_survive_chains_slower_than_the_ladder():
     """Chains that cannot cross the ladder during adaptation (tiny step
     sizes): BAR rounds keep good starting weights good, since every visited
-    state is a draw from its level; occupancy SA moves them by following
-    where the chains happen to be (N3a on the TNG galaxy)."""
+    state is a draw from its level, provided the strongly correlated visits
+    are weighted by their effective sample size (unweighted, they swamp the
+    conversion samples: 0.75 nat here, and above 0.5 nat in about a third
+    of seeds in a numpy replica); occupancy SA moves the weights by
+    following where the chains happen to be (N3a on the TNG galaxy)."""
     target, tau2, logz, sig = _gauss_target()
     truth = logz(BETAS) - logz(0.0)
     errs = {}
@@ -283,6 +286,14 @@ def test_bar_and_ratio_estimator():
     x0, x1 = rng.standard_normal(4000), s * rng.standard_normal(4000)
     w = lambda x: -0.5 * x ** 2 / s ** 2 + 0.5 * x ** 2
     assert abs(bar_log_ratio(w(x0), w(x1)) - np.log(s)) < 0.03
+    # equal weights change nothing; cluster ESS: independent draws ~ n, draws
+    # frozen within clusters ~ the number of clusters, one cluster counts once
+    assert abs(bar_log_ratio(w(x0), w(x1), a0=np.full(4000, 0.1), a1=np.full(4000, 0.1))
+               - bar_log_ratio(w(x0), w(x1))) < 1e-9
+    cl = np.repeat(np.arange(8), 500)
+    assert 2000 < _cluster_ess(x0, cl) <= 4000
+    assert 4 < _cluster_ess(np.repeat(rng.standard_normal(8), 500), cl) < 20
+    assert _cluster_ess(x0, np.zeros(4000)) == 1.0
     # ratio estimator: variable and empty blocks, AR(1) signal; its variance
     # estimate against the replicate variance of the mean
     est, means = [], []

@@ -9,7 +9,7 @@ import spased.fitting.jax_pt as jpt
 import spased.fitting.jax_st as jst
 
 assert TAG == "tng"
-assert jpt.DRIVER_REVISION >= "2026-10-09a", jpt.DRIVER_REVISION
+assert jpt.DRIVER_REVISION >= "2026-10-09b", jpt.DRIVER_REVISION
 assert getattr(model, "emulator", None) is not None, "set model.emulator as for the pilot"
 with open(f"pt_pilot_{TAG}.pkl", "rb") as f:
     pt = pickle.load(f)
@@ -56,7 +56,8 @@ c0 = np.asarray(start["c"], float)
 for r in res["rounds"]:
     if r["kind"] == "adapt":
         print(f"weight round: moved max {r['delta_c_max']:.2f} / rms {r['delta_c_rms']:.2f} nat; "
-              f"BAR draws per level min {int(r['bar_samples'].min())}; now vs conversion: max "
+              f"BAR draws per level min {int(r['bar_samples'].min())} (effective "
+              f"{r['bar_ess'].min():.0f}); now vs conversion: max "
               f"|c - c0| {np.max(np.abs(r['c_end'] - c0)):.2f} nat")
 v = res["validation"]
 if v is not None:

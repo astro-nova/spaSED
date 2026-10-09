@@ -11,7 +11,7 @@ import spased.fitting.jax_pt as jpt
 import spased.fitting.jax_st as jst
 
 assert TAG == "tng"
-assert jpt.DRIVER_REVISION >= "2026-10-09a", jpt.DRIVER_REVISION
+assert jpt.DRIVER_REVISION >= "2026-10-09b", jpt.DRIVER_REVISION
 assert getattr(model, "emulator", None) is not None, "set model.emulator as for the pilot"
 CK, TOTAL_HOURS, CALL_MIN = f"st_screen_{TAG}.pkl", 3.0, 60
 with open(f"pt_pilot_{TAG}.pkl", "rb") as f:

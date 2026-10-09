@@ -63,27 +63,32 @@ __all__ = ["st_start_from_pt", "simulated_tempering", "run_simulated_tempering",
 # conversion from a replica-exchange run
 # ---------------------------------------------------------------------------
 
-def bar_log_ratio(w0, w1, iters=200):
+def bar_log_ratio(w0, w1, iters=200, a0=None, a1=None):
     """Bennett acceptance ratio estimate of ``ln(Z_1 / Z_0)``.
 
     ``w0``: ``ln(pi~_1 / pi~_0)`` at draws from ``pi_0``; ``w1``: the same
     log ratio at draws from ``pi_1`` (``-inf`` allowed: a draw outside the
-    other density's support). Solves
-    ``sum_0 expit(w - d - m) = sum_1 expit(d - w + m)``, ``m = ln(n0 / n1)``,
-    by bisection (the left side falls and the right side rises with ``d``)."""
+    other density's support). ``a0``, ``a1``: optional weights per draw
+    (effective-sample weights for correlated draws; default 1). Solves
+    ``sum_0 a expit(w - d - m) = sum_1 a expit(d - w + m)``,
+    ``m = ln(sum a0 / sum a1)``, by bisection (the left side falls and the
+    right side rises with ``d``)."""
     w0 = np.asarray(w0, dtype=float).ravel()
     w1 = np.asarray(w1, dtype=float).ravel()
-    w0, w1 = w0[~np.isnan(w0)], w1[~np.isnan(w1)]
+    a0 = np.ones_like(w0) if a0 is None else np.asarray(a0, dtype=float).ravel()
+    a1 = np.ones_like(w1) if a1 is None else np.asarray(a1, dtype=float).ravel()
+    ok0, ok1 = ~np.isnan(w0), ~np.isnan(w1)
+    w0, w1, a0, a1 = w0[ok0], w1[ok1], a0[ok0], a1[ok1]
     if w0.size == 0 or w1.size == 0:
         raise ValueError("bar_log_ratio: needs draws from both densities")
     fin = np.concatenate([w0[np.isfinite(w0)], w1[np.isfinite(w1)]])
     if fin.size == 0:
         raise ValueError("bar_log_ratio: no finite log ratio")
-    m = np.log(w0.size / w1.size)
+    m = np.log(a0.sum() / a1.sum())
     lo, hi = fin.min() - 50.0, fin.max() + 50.0
     for _ in range(int(iters)):
         mid = 0.5 * (lo + hi)
-        if expit(w0 - mid - m).sum() - expit(mid - w1 + m).sum() > 0:
+        if (a0 * expit(w0 - mid - m)).sum() - (a1 * expit(mid - w1 + m)).sum() > 0:
             lo = mid
         else:
             hi = mid
@@ -347,38 +352,84 @@ def _memory(a, names, min_n=5):
     return {"memory": out, "memory_summary": which}
 
 
-def _level_samples(pt_V, bar, K):
-    """``V`` draws per level: the conversion's replica-exchange samples
-    (columns of ``pt_V``) and every state visited at the level in the weight
-    rounds (``bar``: per sweep, each chain's level before the level move and
-    its ``V`` after the local moves)."""
-    out = [list(pt_V[:, k][~np.isnan(pt_V[:, k])]) if len(pt_V) else [] for k in range(K)]
-    if bar["lev"]:
-        L = np.concatenate(bar["lev"]).astype(int)
-        Vs = np.concatenate(bar["V"]).astype(np.float64)
+def _cluster_ess(v, cluster):
+    """Effective sample size of the mean of ``v`` from the cluster-robust
+    variance (clusters independent, any correlation within a cluster):
+    ``n^2 var(v) / sum_j n_j^2 (mean_j - mean)^2``, in ``[1, n]``. Draws that
+    barely move within a cluster count about once per cluster; a single
+    cluster, which gives no check, counts once."""
+    v = np.asarray(v, dtype=np.float64)
+    n = v.size
+    if n < 2:
+        return float(n)
+    ids, inv, n_j = np.unique(cluster, return_inverse=True, return_counts=True)
+    m = v.mean()
+    s2 = np.mean((v - m) ** 2)
+    mean_j = np.bincount(inv, weights=v) / n_j
+    num = np.sum((n_j * (mean_j - m)) ** 2)
+    if s2 <= 0.0 or num <= 0.0:
+        return float(len(ids)) if s2 > 0.0 or len(ids) == 1 else float(n)
+    return float(np.clip(s2 * n * n / num, 1.0, n))
+
+
+def _level_samples(pt_V, bar, K, pt_blocks=10):
+    """``V`` draws per level with effective-sample weights: the conversion's
+    replica-exchange samples (columns of ``pt_V``; clusters: ``pt_blocks``
+    consecutive blocks of sweeps) and every state visited at the level in
+    the weight rounds (``bar``: per sweep, each chain's level before the
+    level move and its ``V`` after the local moves; clusters: chains). Each
+    source's draws at a level share the weight ``ESS / n`` (``_cluster_ess``):
+    states visited by chains slower than the ladder are draws from their
+    level but strongly correlated, and unweighted they swamp the conversion's
+    samples (N3a; ``test_bar_weights_survive_chains_slower_than_the_ladder``).
+    Returns per level ``(V, weights)``."""
+    vals = [[] for _ in range(K)]
+    wts = [[] for _ in range(K)]
+
+    def add(k, v, cl):
+        ok = ~np.isnan(v)
+        v, cl = v[ok], cl[ok]
+        if v.size:
+            vals[k].append(v)
+            wts[k].append(np.full(v.size, _cluster_ess(v, cl) / v.size))
+
+    n_pt = len(pt_V)
+    if n_pt:
+        blk = np.arange(n_pt) * int(pt_blocks) // n_pt
         for k in range(K):
-            out[k].extend(Vs[L == k][~np.isnan(Vs[L == k])])
-    return [np.asarray(x, dtype=np.float64) for x in out]
+            add(k, np.asarray(pt_V[:, k], dtype=np.float64), blk)
+    if bar["lev"]:
+        L = np.stack(bar["lev"]).astype(int)                 # (sweeps, M)
+        Vs = np.stack(bar["V"]).astype(np.float64)
+        chain = np.broadcast_to(np.arange(L.shape[1]), L.shape)
+        for k in range(K):
+            s = L == k
+            add(k, Vs[s], chain[s])
+    cat = lambda xs: np.concatenate(xs) if xs else np.zeros(0)
+    return [(cat(vals[k]), cat(wts[k])) for k in range(K)]
 
 
 def _bar_weights(betas, samples, c_prev, min_n=2):
-    """Level log-weights ``c`` (``c_0 = 0``) by BAR between adjacent levels;
-    an edge without ``min_n`` draws at both ends (or without a finite log
-    ratio) keeps its previous difference. Returns ``(c, draws per level)``."""
+    """Level log-weights ``c`` (``c_0 = 0``) by weighted BAR between adjacent
+    levels (``samples``: per level ``(V, weights)``, ``_level_samples``); an
+    edge without ``min_n`` draws at both ends (or without a finite log ratio)
+    keeps its previous difference. Returns ``(c, draws per level, effective
+    draws per level)``."""
     K = len(betas)
     c = np.zeros(K)
     for e in range(K - 1):
-        a, b = samples[e], samples[e + 1]
+        (a, wa), (b, wb) = samples[e], samples[e + 1]
         d = c_prev[e + 1] - c_prev[e]
         if len(a) >= min_n and len(b) >= min_n:
             db = betas[e + 1] - betas[e]
             try:
                 with np.errstate(invalid="ignore"):
-                    d = bar_log_ratio(db * a, db * b)
+                    d = bar_log_ratio(db * a, db * b, a0=wa, a1=wb)
             except ValueError:
                 pass
         c[e + 1] = c[e] + d
-    return c, np.array([len(x) for x in samples])
+    return (c, np.array([len(x) for x, _ in samples]),
+            np.array([float(np.sum(w)) for _, w in samples]))
 
 
 def _copy_prod(prod):
@@ -436,7 +487,11 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
         replica-exchange samples (``start["pt_V"]``). The conditional at a
         level does not depend on the weights, so these are draws from each
         level whatever the weights were when they were taken; the estimate
-        needs no traversal of the ladder. ``"sa"``: Rao-Blackwellized
+        needs no traversal of the ladder. Each source's draws at a level are
+        weighted by its cluster effective sample size over its draw count
+        (chains for the visited states, blocks of sweeps for the conversion
+        samples): chains slower than the ladder carry nearly the same state
+        across many visits. ``"sa"``: Rao-Blackwellized
         stochastic approximation on occupancy (Tan 2017): after every sweep
         ``c_k += gamma_t K (mean_j p_j(k) - 1/K)``, ``p_j(k) =
         softmax_k(beta_k V_j - c_k)``, gain ``gamma_0 (1 + t / t0)^-0.6``
@@ -871,9 +926,9 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
                     if a["c_n"]:
                         c[:] = info["c_polyak"] - info["c_polyak"][0]
             else:
-                c_new, n_lev = _bar_weights(betas, _level_samples(pt_V, warm["bar"], K), c)
+                c_new, n_lev, ess_lev = _bar_weights(betas, _level_samples(pt_V, warm["bar"], K), c)
                 c[:] = c_new
-                info["c_bar"], info["bar_samples"] = c_new.copy(), n_lev
+                info["c_bar"], info["bar_samples"], info["bar_ess"] = c_new.copy(), n_lev, ess_lev
             info["c_end"] = c.copy()
             dc = c - ref_c
             info["delta_c_max"] = float(np.max(np.abs(dc)))
@@ -883,7 +938,8 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
             if lvl >= 1:
                 print(f"[simulated tempering] weight round ("
                       + (f"BAR from {int(info['bar_samples'].min())} - "
-                         f"{int(np.median(info['bar_samples']))} draws per level (min - median)"
+                         f"{int(np.median(info['bar_samples']))} draws per level (min - median), "
+                         f"effective {info['bar_ess'].min():.0f} - {np.median(info['bar_ess']):.0f}"
                          if weight_method == "bar" else
                          ('occupancy SA, last stage' if ph.get('stage2') else 'occupancy SA, first stage'))
                       + (", extension" if info["extension"] else "")

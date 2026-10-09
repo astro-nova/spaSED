@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-09a"
+DRIVER_REVISION = "2026-10-09b"
 
 
 def _da_init(eps, mu_factor=10.0):
