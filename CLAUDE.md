@@ -4,17 +4,33 @@ Spatially-resolved SED fitting: fit all pixels of multi-wavelength galaxy images
 
 ## Current inference development objective
 
-The user wants one adaptive global posterior sampler across images and supported
-priors, without manually identifying regions, sampling them separately, or merging
-them with unknown weights. **`todo/new_plan.md` is the active sampler work order:**
-continue its current stage and follow its stage gates. Investigation documents
-(`todo/mcmc_investigation_new.md`, its full archive, and the geometry investigations)
-and the local-fitting recipe below provide background, not competing next steps.
-The replica-exchange driver, correctness tests and plain-swap pilots on both
-images already exist. The active work has two lines, each evaluated on both
-images before production adoption: state-dependent compensated collective moves
-inside replica exchange (for slow local relaxation), and a stabilized
-variational reference (to shorten the tempering path).
+The user wants a **general global sampling pipeline**: one adaptive procedure that
+samples the full posterior of a spaSED scene fit across images, models, filter sets
+and supported priors, without manually identifying regions, sampling them
+separately, or merging them with unknown weights. **`todo/new_plan.md` is the active
+work order:** continue its current stage and follow its gates; `todo/history.md`
+records everything tried. Investigation documents (`todo/mcmc_investigation_new.md`,
+its full archive, and the geometry investigations) and the local-fitting recipe
+below provide background, not competing next steps.
+
+State (2026-10-09):
+- **Local machinery in place, kept as the baseline:** exact prior draws for the
+  reference, the photometry emulator, amplitude-map coordinates, fixed-length HMC
+  with per-temperature low-rank metrics, collective slice moves, and the
+  execution speedups. No tested change yet gives adequate global mixing.
+- **Driver:** non-reversible replica exchange (`jax_pt.py`). Non-reversible
+  simulated tempering (`jax_st.py`, N3) is the candidate under screening.
+- **The two test images fail for different reasons:**
+  - the TNG galaxy is limited by the tempering path's length;
+  - the AGN host by a galaxy-wide level that relaxes too slowly at a bottleneck
+    temperature.
+- **Open lines:**
+  - N3;
+  - the AGN bottleneck (A3: fixed-temperature relaxation tests and a
+    bound-anchored scale move);
+  - a structured variational reference (V2).
+- **Adoption:** nothing is adopted for production without the plan's
+  matched-wall-time comparisons on both images (E1–E5).
 
 Preserve the plan's HMC/amplitude-map/low-rank-metric baseline, emulator and
 scientific priors. Keep the ladder as the global exploration mechanism; changes
@@ -193,9 +209,10 @@ spased/
                             # todo/n3_nrst_design.md): st_start_from_pt (NRPT result -> level
                             # subset at edge rejection 0.5, BAR weights, per-level settings
                             # inherited, dispersed chains), simulated_tempering (M chains,
-                            # lifted level walk, per-chain leapfrog counts; weights by
-                            # Rao-Blackwellized SA, frozen validation via directional
-                            # acceptance, production frozen; regeneration at (0, -1)),
+                            # lifted level walk, per-chain leapfrog counts, sorted batches;
+                            # weights by BAR rounds over visited states (or occupancy SA),
+                            # frozen validation via directional acceptance over tested edges,
+                            # production frozen; regeneration at (0, -1)),
                             # run_simulated_tempering, ratio_ess, compare_tempering, st_report
     jax_compensated.py      # compensated collective moves (experimental F2 prototype, todo/new_plan.md
                             # map B draft 3): feature-preserving map (per-pixel Newton solve on damped

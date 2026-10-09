@@ -109,21 +109,54 @@ def test_wrong_weights_skew_occupancy_but_keep_the_target():
     np.testing.assert_allclose(var, tau2(1.0), rtol=0.2)
 
 
-def test_online_weights_reach_the_analytic_normalizers():
+@pytest.mark.parametrize("method", ["bar", "sa"])
+def test_online_weights_reach_the_analytic_normalizers(method):
+    """From weights 1 nat off per level: BAR rounds (pooled visits per level)
+    and occupancy SA both reach the analytic ln Z; the weights freeze at the
+    last round's BAR estimate / Polyak mean."""
     target, tau2, logz, sig = _gauss_target()
     truth = logz(BETAS) - logz(0.0)
     rng = np.random.default_rng(3)
     c0 = truth + rng.normal(0.0, 1.0, len(BETAS))
     c0[0] = 0.0
+    rounds = (64, 128, 256) if method == "bar" else (256, 512, 1024)
     res = simulated_tempering(target, _manual_start(BETAS, c0, 8, tau2, sig, 3),
-                              weight_rounds=(256, 512, 1024), validate_sweeps=256,
+                              weight_rounds=rounds, weight_method=method, validate_sweeps=256,
                               num_sweeps=10, rng_seed=3, **RUN)
     err = np.abs(res["c"] - truth)
     assert err.max() < 0.5, err
     adapt = [r for r in res["rounds"] if r["kind"] == "adapt"]
-    assert adapt[-1]["frozen"] and np.allclose(res["c"], adapt[-1]["c_polyak"]
-                                               - adapt[-1]["c_polyak"][0])
+    assert adapt[-1]["frozen"]
+    if method == "sa":
+        assert np.allclose(res["c"], adapt[-1]["c_polyak"] - adapt[-1]["c_polyak"][0])
+    else:
+        np.testing.assert_allclose(res["c"], adapt[-1]["c_bar"])
+        assert adapt[-1]["bar_samples"].min() > 0
     assert res["validation"]["passed"], res["validation"]["reasons"]
+
+
+def test_bar_weights_survive_chains_slower_than_the_ladder():
+    """Chains that cannot cross the ladder during adaptation (tiny step
+    sizes): BAR rounds keep good starting weights good, since every visited
+    state is a draw from its level; occupancy SA moves them by following
+    where the chains happen to be (N3a on the TNG galaxy)."""
+    target, tau2, logz, sig = _gauss_target()
+    truth = logz(BETAS) - logz(0.0)
+    errs = {}
+    rng = np.random.default_rng(9)
+    # conversion samples, as st_start_from_pt stores them: 40 exact draws per level
+    pt_V = np.stack([-0.5 * np.sum((rng.standard_normal((40, 3)) * np.sqrt(tau2(b))) ** 2, 1)
+                     / sig ** 2 for b in BETAS], 1)
+    for method in ("bar", "sa"):
+        start = _manual_start(BETAS, truth, 8, tau2, sig, 3)
+        start["step_size"] = start["step_size"] * 0.05          # very slow local moves,
+        start["T_hmc"] = start["T_hmc"] * 0.05                  # same leapfrog count
+        start["pt_V"] = pt_V
+        res = simulated_tempering(target, start, weight_rounds=(32, 64), weight_method=method,
+                                  validate_sweeps=0, num_sweeps=1, rng_seed=8, **RUN)
+        errs[method] = np.max(np.abs(res["c"] - truth))
+    assert errs["bar"] < 0.5, errs
+    assert errs["sa"] > errs["bar"], errs
 
 
 def test_flat_path_lifted_walk_regenerations_and_tours():

@@ -256,6 +256,7 @@ def st_start_from_pt(pt_result, n_chains=16, edge_rejection=0.5, burn_fraction=0
                           ("local_kernel", "hmc_length", "hmc_length_scale", "hmc_jitter",
                            "n_local", "max_tree_depth", "metric", "metric_rank")},
              "theta": np.asarray(TH_all[slots[lev]], dtype=np.float32),
+             "pt_V": Vtr[:, slots].astype(np.float32),
              "level": lev, "direction": dirn,
              "start_info": {"state_source": source, "pt_production_from": pt_from,
                             "pt_slots": slots, "pt_betas": betas, "pt_log_z": logz,
@@ -346,6 +347,40 @@ def _memory(a, names, min_n=5):
     return {"memory": out, "memory_summary": which}
 
 
+def _level_samples(pt_V, bar, K):
+    """``V`` draws per level: the conversion's replica-exchange samples
+    (columns of ``pt_V``) and every state visited at the level in the weight
+    rounds (``bar``: per sweep, each chain's level before the level move and
+    its ``V`` after the local moves)."""
+    out = [list(pt_V[:, k][~np.isnan(pt_V[:, k])]) if len(pt_V) else [] for k in range(K)]
+    if bar["lev"]:
+        L = np.concatenate(bar["lev"]).astype(int)
+        Vs = np.concatenate(bar["V"]).astype(np.float64)
+        for k in range(K):
+            out[k].extend(Vs[L == k][~np.isnan(Vs[L == k])])
+    return [np.asarray(x, dtype=np.float64) for x in out]
+
+
+def _bar_weights(betas, samples, c_prev, min_n=2):
+    """Level log-weights ``c`` (``c_0 = 0``) by BAR between adjacent levels;
+    an edge without ``min_n`` draws at both ends (or without a finite log
+    ratio) keeps its previous difference. Returns ``(c, draws per level)``."""
+    K = len(betas)
+    c = np.zeros(K)
+    for e in range(K - 1):
+        a, b = samples[e], samples[e + 1]
+        d = c_prev[e + 1] - c_prev[e]
+        if len(a) >= min_n and len(b) >= min_n:
+            db = betas[e + 1] - betas[e]
+            try:
+                with np.errstate(invalid="ignore"):
+                    d = bar_log_ratio(db * a, db * b)
+            except ValueError:
+                pass
+        c[e + 1] = c[e] + d
+    return c, np.array([len(x) for x in samples])
+
+
 def _copy_prod(prod):
     """Production bookkeeping copied for a continuation (the run updates its
     arrays in place and appends to its lists; several runs may continue from
@@ -368,9 +403,10 @@ _REC_KEYS = ("level", "direction", "V", "level_p", "proposed", "acceptance", "n_
 
 
 def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(64, 128, 256),
-                        validate_sweeps=256, num_sweeps=1000, batch_size=16, keep_every=5,
-                        keep_ladder_every=None, trace_every=5, gain=0.3, occupancy_groups=8,
-                        occupancy_range=(0.5, 2.0), max_extensions=1, memory_threshold=1.0,
+                        weight_method="bar", validate_sweeps=256, num_sweeps=1000, batch_size=8,
+                        keep_every=5, keep_ladder_every=None, trace_every=5, gain=0.3,
+                        occupancy_groups=8, occupancy_range=(0.5, 2.0), min_tested_fraction=0.5,
+                        max_extensions=1, memory_threshold=1.0,
                         min_tours=10, time_budget=None, checkpoint_path=None,
                         checkpoint_every=100, stop_after_sweeps=None, call_start=None,
                         compilation_cache=True, result_extras=None, rng_seed=0, verbose=1):
@@ -391,22 +427,34 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
         (in weight adaptation, validation or production; ``num_sweeps``
         production sweeps in this call).
     weight_rounds : sequence of int
-        Sweeps of the weight-adaptation rounds. After every sweep's local
-        moves each chain gives ``p_j(k) = softmax_k(beta_k V_j - c_k)`` and
-        ``c_k += gamma_t K (mean_j p_j(k) - 1/K)``, ``c -= c_0``. Gain, with
-        ``t`` the adaptation sweeps so far and ``t0 = K / M``: ``gamma_0 (1 +
-        t / t0)^-0.6`` (``gamma_0 = gain M / K``) in every round but the last;
-        from the start ``t_s`` of the last round ``1 / (1 / gamma_{t_s} + t -
-        t_s)``. The weights then freeze at their mean over the last round's
-        second half. Adaptation equalizes occupancy under the dynamics the
-        chains actually follow: where they explore only part of a level's
-        distribution, the weights follow that part's normalizers.
+        Sweeps of the weight-adaptation rounds; the weights freeze after the
+        last one.
+    weight_method : {"bar", "sa"}
+        ``"bar"`` (default): at the end of every round, ``c`` is re-estimated
+        by BAR between adjacent levels from every state visited at each level
+        so far (``V`` after the local moves), pooled with the conversion's
+        replica-exchange samples (``start["pt_V"]``). The conditional at a
+        level does not depend on the weights, so these are draws from each
+        level whatever the weights were when they were taken; the estimate
+        needs no traversal of the ladder. ``"sa"``: Rao-Blackwellized
+        stochastic approximation on occupancy (Tan 2017): after every sweep
+        ``c_k += gamma_t K (mean_j p_j(k) - 1/K)``, ``p_j(k) =
+        softmax_k(beta_k V_j - c_k)``, gain ``gamma_0 (1 + t / t0)^-0.6``
+        (``gamma_0 = gain M / K``, ``t0 = K / M``) and ``1 / (1 / gamma_{t_s}
+        + t - t_s)`` in the last round, frozen at the mean over its second
+        half. With chains slower than the ladder (the TNG galaxy, N3a) the
+        occupancy update follows where the chains happen to be and degrades
+        good weights. Both follow the states the chains actually visit:
+        origin memory biases either.
     validate_sweeps : int
         Sweeps with the frozen weights before production (not production
-        samples). Passes when every edge was attempted both ways, both ends
-        were reached by level moves, and the occupancy implied by the
-        directional acceptance is within ``occupancy_range`` times uniform at
-        every level (beyond 2 standard errors counts as outside). On failure:
+        samples). Passes when at least ``min_tested_fraction`` of the edges
+        were attempted both ways and the occupancy implied by the directional
+        acceptance over those edges is within ``occupancy_range`` times
+        uniform at every level (beyond 2 standard errors counts as outside);
+        untested edges and whether level moves reached both ends are
+        reported (chains slower than the ladder need not cross it in a short
+        validation). On failure:
         one more last-stage round of double length and validation again, up
         to ``max_extensions`` (only when this run adapted the weights; weights
         given without ``weight_rounds`` stay as given); then
@@ -418,7 +466,11 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
         Production sweeps in this call.
     batch_size : int
         Maximum chains per kernel call; ``ceil(M / batch_size)`` equal
-        batches of chains sorted by level, padded to one compiled size.
+        batches of chains sorted by level, padded to one compiled size. Each
+        batch runs to its longest chain's leapfrog count, so splitting the
+        ladder into sorted batches keeps the hot levels from waiting for the
+        cold ones (N3a, TNG galaxy: one batch of 16 had lockstep efficiency
+        0.35).
     keep_every, keep_ladder_every, trace_every : int
         Production storage: every ``keep_every``-th ``beta = 1`` visit of
         each chain (state, sweep, chain), every chain's state and level every
@@ -505,6 +557,10 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
     with np.errstate(invalid="ignore", divide="ignore"):
         L_base = scale * T_l / eps_l                 # level 0 runs no kernel
 
+    if weight_method not in ("bar", "sa"):
+        raise ValueError("weight_method must be 'bar' or 'sa'")
+    pt_V = np.asarray(src.get("pt_V", np.zeros((0, K))), dtype=np.float64).reshape(-1, K)
+
     band_P = _stacked_band_arrays(bands)
     make = _make_mams_kernel if kind == "mams" else _make_hmc_kernel
     local_fn = cached((kind, "lanes", "shared" if band_P is not None else 0, n_local),
@@ -547,7 +603,8 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
         if int(validate_sweeps) > 0:
             plan.append({"kind": "validate", "n": int(validate_sweeps)})
         warm = {"plan": plan, "pos": 0, "sweep": 0, "acc": None,
-                "sa": {"t": 0, "t_s": None, "g_s": None}, "extensions": 0}
+                "sa": {"t": 0, "t_s": None, "g_s": None}, "extensions": 0,
+                "bar": {"lev": [], "V": []}}
         phase = "warmup" if plan else "production"
         rounds, validation, unsettled = [], None, False
         prod = None
@@ -568,6 +625,7 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
         c = np.array(stt["c"], dtype=float)
         last_end = np.array(stt["last_end"], dtype=int)
         warm = copy.deepcopy(stt["warm"])
+        warm.setdefault("bar", {"lev": [], "V": []})
         phase = stt["phase"]
         rounds = list(continue_from.get("rounds", []))
         validation = continue_from.get("validation")
@@ -726,7 +784,7 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
             grp.append((int(P), int(k), int(n_.max()), float(dt), bool(compiled)))
         V[:] = np.where(np.isfinite(V), V, -np.inf)
         # 4. weight adaptation (warmup only)
-        if adapt_stage is not None:
+        if adapt_stage is not None and weight_method == "sa":
             sa_update(bool(adapt_stage))
         # 5. lifted level move
         prop_l = lev0 + dir0
@@ -802,21 +860,32 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
                                    > float(memory_threshold))
         nxt = warm["plan"][warm["pos"] + 1] if warm["pos"] + 1 < len(warm["plan"]) else None
         if ph["kind"] == "adapt":
-            info["c_start"], info["c_end"] = a["c_start"], c.copy()
+            info["c_start"] = a["c_start"]
             prev_adapt = next((r for r in reversed(rounds) if r["kind"] == "adapt"), None)
             ref_c = prev_adapt["c_end"] if prev_adapt is not None else a["c_start"]
+            if weight_method == "sa":
+                info["gain"] = sa_gain(bool(ph.get("stage2")))
+                if a["c_n"]:
+                    info["c_polyak"] = a["c_sum"] / a["c_n"]
+                if nxt is None or nxt["kind"] == "validate":
+                    if a["c_n"]:
+                        c[:] = info["c_polyak"] - info["c_polyak"][0]
+            else:
+                c_new, n_lev = _bar_weights(betas, _level_samples(pt_V, warm["bar"], K), c)
+                c[:] = c_new
+                info["c_bar"], info["bar_samples"] = c_new.copy(), n_lev
+            info["c_end"] = c.copy()
             dc = c - ref_c
             info["delta_c_max"] = float(np.max(np.abs(dc)))
             info["delta_c_rms"] = float(np.sqrt(np.mean(dc ** 2)))
-            info["gain"] = sa_gain(bool(ph.get("stage2")))
-            if a["c_n"]:
-                info["c_polyak"] = a["c_sum"] / a["c_n"]
             if nxt is None or nxt["kind"] == "validate":
-                if a["c_n"]:
-                    c[:] = info["c_polyak"] - info["c_polyak"][0]
                 info["frozen"] = True
             if lvl >= 1:
-                print(f"[simulated tempering] weight round ({'last stage' if ph.get('stage2') else 'first stage'}"
+                print(f"[simulated tempering] weight round ("
+                      + (f"BAR from {int(info['bar_samples'].min())} - "
+                         f"{int(np.median(info['bar_samples']))} draws per level (min - median)"
+                         if weight_method == "bar" else
+                         ('occupancy SA, last stage' if ph.get('stage2') else 'occupancy SA, first stage'))
                       + (", extension" if info["extension"] else "")
                       + f"): {ph['n']} sweeps in {a['seconds'] / 60:.1f} min; weights moved "
                       f"max {info['delta_c_max']:.2f} / rms {info['delta_c_rms']:.2f} nat; "
@@ -825,17 +894,17 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
         else:
             reasons = []
             tested = info["edge_tested"]
-            if not tested.all():
-                reasons.append(f"{int((~tested).sum())} edges not attempted in both directions")
+            info["tested_fraction"] = float(tested.mean())
+            info["ends_reached"] = (a["arrive_bottom"] > 0, a["arrive_top"] > 0)
+            if tested.mean() < float(min_tested_fraction):
+                reasons.append(f"only {int(tested.sum())} of {len(tested)} edges attempted in both "
+                               f"directions (< {float(min_tested_fraction):g})")
             lo_, se = info["log_occupancy_implied"], info["log_occupancy_se"]
             bad = (lo_ - 2 * se > np.log(occ_hi)) | (lo_ + 2 * se < np.log(occ_lo))
             if bad.any():
                 reasons.append(f"occupancy implied by directional acceptance outside "
                                f"[{occ_lo:g}, {occ_hi:g}] x uniform at {int(bad.sum())} levels "
                                f"(range {np.exp(lo_.min()):.2f} - {np.exp(lo_.max()):.2f})")
-            if a["arrive_bottom"] == 0 or a["arrive_top"] == 0:
-                reasons.append("no level move reached " + ("the reference" if a["arrive_bottom"] == 0
-                                                           else "beta = 1"))
             info["passed"] = not reasons
             info["reasons"] = reasons
             validation = info
@@ -855,7 +924,11 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
                 print(f"[simulated tempering] validation ({ph['n']} sweeps, frozen weights): "
                       + ("passed" if not reasons else "FAILED: " + "; ".join(reasons))
                       + f"; implied occupancy {np.exp(lo_.min()):.2f} - {np.exp(lo_.max()):.2f} "
-                      f"x uniform; measured per group {np.round(info['occupancy_groups'], 2).tolist()}"
+                      f"x uniform over {int(tested.sum())}/{len(tested)} tested edges; ends reached "
+                      f"{'reference ' if info['ends_reached'][0] else ''}"
+                      f"{'beta=1' if info['ends_reached'][1] else ''}"
+                      f"{'' if any(info['ends_reached']) else 'neither'}; measured per group "
+                      f"{np.round(info['occupancy_groups'], 2).tolist()}"
                       + (f"; origin memory up to {np.nanmax(np.abs(info['memory'])):.2f} sd"
                          if np.isfinite(info["memory"]).any() else "")
                       + ("; extending the last weight round" if reasons and not unsettled
@@ -868,7 +941,10 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
                "T_hmc": T_l, "band_of_level": band_l, "independence": indep_l,
                "metric": {"sig": sig_l, "U": U_l, "s": s_l},
                "sd_ref": np.asarray(src["sd_ref"], dtype=float), "ndim": ndim,
+               "pt_V": pt_V.astype(np.float32),
                "settings": {**cfg, "batch_size": batch_size, "weight_rounds": list(weight_rounds),
+                            "weight_method": weight_method,
+                            "min_tested_fraction": float(min_tested_fraction),
                             "validate_sweeps": int(validate_sweeps), "gain": float(gain),
                             "occupancy_groups": G, "occupancy_range": [occ_lo, occ_hi],
                             "max_extensions": int(max_extensions),
@@ -962,6 +1038,9 @@ def simulated_tempering(target, start=None, continue_from=None, weight_rounds=(6
                 return make_result()
             out = run_sweep(bool(ph.get("stage2")) if adapting else None)
             n_done += 1
+            if adapting:
+                warm["bar"]["lev"].append(out["lev0"].astype(np.int16))
+                warm["bar"]["V"].append(V.astype(np.float32))
             timing["warmup"] += out["seconds"] - out["compile_seconds"]
             accumulate(a, out, polyak=adapting and s >= n_ph // 2)
             update_last_end()

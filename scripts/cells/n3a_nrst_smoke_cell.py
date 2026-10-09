@@ -1,15 +1,15 @@
-# === N3a: NRST smoke run on the TNG galaxy (GPU, ~25 min; only after the AGN pilot has finished) ===
+# === N3a: NRST smoke run on the TNG galaxy (GPU, ~25 min) ===
 # Converts the TNG pilot to simulated tempering (16 chains, levels at edge rejection 0.5, BAR weights,
 # per-level settings inherited) and runs a short weight round, a frozen validation and 50 production
 # sweeps. Checks: compilation, seconds per sweep with per-chain leapfrog counts (S3a measured 2.94 s
-# for 16 chains with the batch-quantile rule; this rule runs each batch to its longest lane), the
+# for 16 chains with the batch-quantile rule; per-chain counts run each batch to its longest lane), the
 # conversion, and that weights and chains move. Not a test of exploration (too short).
 import pickle, numpy as np
 import spased.fitting.jax_pt as jpt
 import spased.fitting.jax_st as jst
 
 assert TAG == "tng"
-assert jpt.DRIVER_REVISION >= "2026-10-08b", jpt.DRIVER_REVISION
+assert jpt.DRIVER_REVISION >= "2026-10-09a", jpt.DRIVER_REVISION
 assert getattr(model, "emulator", None) is not None, "set model.emulator as for the pilot"
 with open(f"pt_pilot_{TAG}.pkl", "rb") as f:
     pt = pickle.load(f)
@@ -27,9 +27,12 @@ print("ln(up/down) per edge (weight error at conversion):",
       np.round(np.log(e["accept_up"] / e["accept_down"]), 2).tolist())
 print("chain levels:", start["level"].tolist(), "| states from", start["start_info"]["state_source"])
 
+# rerun after N3a's first try: BAR weight rounds (default; occupancy SA degraded good weights when
+# chains are slower than the ladder) and two batches of 8 sorted by level (one batch of 16 had
+# lockstep efficiency 0.35)
 res = jst.run_simulated_tempering(obs_list, model, sm, spatial_priors, start=start,
-                                  weight_rounds=(32, 64), validate_sweeps=64, num_sweeps=50,
-                                  batch_size=int(s_["batch_size"]), keep_every=5,
+                                  weight_rounds=(32, 64), weight_method="bar", validate_sweeps=64,
+                                  num_sweeps=50, batch_size=8, keep_every=5,
                                   time_budget=30 * 60, checkpoint_path=f"st_smoke_{TAG}.pkl")
 
 t = res["timing"]
@@ -42,20 +45,24 @@ if len(res.get("seconds", [])):
     lmax = np.array([max(x[2] for x in sw) for sw in g if sw])
     work = nl.sum(axis=1)
     eff = work / np.array([sum(x[0] * x[2] for x in sw) for sw in g if sw])
-    print(f"production: median {np.median(sec):.2f} s/sweep (S3a, batch-quantile rule: 2.94); "
+    print(f"production: median {np.median(sec):.2f} s/sweep (first try, 1 batch of 16: 3.51; S3a: 2.94); "
           f"leapfrog per sweep: batch max median {np.median(lmax):.0f}, per chain median "
           f"{np.median(nl[nl > 0]):.0f}; lockstep efficiency {np.median(eff):.2f}")
 lev_all = np.concatenate([r["trace"]["level"] for r in res["rounds"]]
                          + ([np.asarray(res["level"])] if len(res.get("level", [])) else []))
 span = lev_all.max(axis=0) - lev_all.min(axis=0)
 print(f"levels visited per chain over the run (range): {span.tolist()} of {res['n_levels']}")
+c0 = np.asarray(start["c"], float)
 for r in res["rounds"]:
     if r["kind"] == "adapt":
-        print(f"weight round: max |dc| {r['delta_c_max']:.2f}, rms {r['delta_c_rms']:.2f} nat")
+        print(f"weight round: moved max {r['delta_c_max']:.2f} / rms {r['delta_c_rms']:.2f} nat; "
+              f"BAR draws per level min {int(r['bar_samples'].min())}; now vs conversion: max "
+              f"|c - c0| {np.max(np.abs(r['c_end'] - c0)):.2f} nat")
 v = res["validation"]
 if v is not None:
     lo = v["log_occupancy_implied"]
-    print(f"validation {'passed' if v['passed'] else 'failed: ' + '; '.join(v['reasons'])}; implied "
+    print(f"validation {'passed' if v['passed'] else 'failed: ' + '; '.join(v['reasons'])}; ends reached "
+          f"{v['ends_reached']}; implied "
           f"occupancy {np.exp(lo.min()):.2f} - {np.exp(lo.max()):.2f} x uniform; edges tested "
           f"{int(v['edge_tested'].sum())}/{len(v['edge_tested'])}")
 jst.st_report(res)
