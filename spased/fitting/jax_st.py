@@ -363,12 +363,16 @@ def _cluster_ess(v, cluster):
     if n < 2:
         return float(n)
     ids, inv, n_j = np.unique(cluster, return_inverse=True, return_counts=True)
+    if len(ids) == 1:
+        return 1.0
     m = v.mean()
     s2 = np.mean((v - m) ** 2)
+    if s2 <= 0.0:
+        return float(n)
     mean_j = np.bincount(inv, weights=v) / n_j
     num = np.sum((n_j * (mean_j - m)) ** 2)
-    if s2 <= 0.0 or num <= 0.0:
-        return float(len(ids)) if s2 > 0.0 or len(ids) == 1 else float(n)
+    if num <= 0.0:
+        return float(len(ids))
     return float(np.clip(s2 * n * n / num, 1.0, n))
 
 
