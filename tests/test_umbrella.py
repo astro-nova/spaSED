@@ -140,6 +140,29 @@ def test_relaxing_or_slow_summaries_are_not_hysteresis():
     assert any("too slow" in r or "stationary" in r for r in out["reasons"])
 
 
+def test_kappa_rule_ignores_chains_in_transit():
+    """A window with one settled chain and one still far away is not raised;
+    a window whose chains both sit displaced is."""
+    from spased.fitting.jax_umbrella import window_check, adjust_kappa
+    rng = np.random.default_rng(5)
+    n = 20
+    c = np.array([0.0, 0.0, 1.0, 1.0])     # window spacing 1; chains 0, 1 in window 0, 2, 3 in window 1
+    s = c[None, :] + 0.02 * rng.standard_normal((n, 4))
+    s[:, 1] += 2.5                          # window 0: one chain in transit, one settled
+    s[:, 2:] += 2.0                         # window 1: both displaced by two spacings
+    S = np.zeros((n, 5, 1))
+    S[:, 1:, 0] = s
+    res = {"bias": {"cv": np.array([0]), "center": np.concatenate([[0.0], c])[:, None],
+                    "kappa": np.concatenate([[0.0], np.ones(4)])[:, None],
+                    "window": np.array([-1, 0, 0, 1, 1]), "group": np.array([-1, 0, 1, 0, 1])},
+           "summaries": S, "acceptance": np.full((n, 5), 0.9), "seconds": np.ones(n),
+           "step_size": np.full(5, 0.05)}
+    chk = window_check(res, verbose=False)
+    kap, raised = adjust_kappa(chk)
+    assert raised.tolist() == [1], raised
+    np.testing.assert_allclose(kap[1], 2.0 * 2.0, rtol=0.05)       # 2 kappa |d| / ds
+
+
 def _synthetic_pt_record(seed=3, n=4000, N=6):
     """Replica identities with origin groups, per-slot summaries in which
     summary 1 carries the origin at slot 2, and a slow summary 2 at beta = 1."""

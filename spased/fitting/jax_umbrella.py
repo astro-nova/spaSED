@@ -416,8 +416,15 @@ def window_check(result, settle=0, verbose=True):
     acc = np.asarray(result.get("acceptance", np.full((1, len(c) + 1), np.nan)), float)[int(settle):, 1:]
     sec = np.asarray(result.get("seconds", [np.nan]), float)[int(settle):]
     eps = np.asarray(result["step_size"], float)[1:]
+    # per chain, over the second half: a chain still in transit from a far start does not measure
+    # the force, so the kappa rule uses each window's best-settled chain
+    late = s[s.shape[0] // 2:]
+    disp_chain = (late.mean(axis=0) - c) / ds
+    disp_settled = np.array([disp_chain[win == w][np.argmin(np.abs(disp_chain[win == w]))]
+                             for w in range(W)])
     out = {"centers": cen, "spacing": ds, "mean_s": mean_s, "sd_s": sd_s, "kappa": kap,
            "mean_force": force, "displacement": (mean_s - cen) / ds,
+           "displacement_chain": disp_chain, "displacement_settled": disp_settled,
            "acceptance": np.nanmean(acc, axis=0) if acc.size else np.full(len(c), np.nan),
            "step_size": eps, "seconds_per_sweep": float(np.median(sec)) if sec.size else np.nan,
            "n_sweeps": int(s.shape[0])}
@@ -439,10 +446,14 @@ def adjust_kappa(check, threshold=1.0):
     """The plan's frozen kappa rule from the short test: where the mean force
     exceeds ``kappa ds`` (the restrained mean sits more than ``threshold``
     spacings from its centre), raise kappa so that the same force would
-    displace it by half a spacing: ``kappa <- 2 kappa |d| / ds``. Returns the
-    new kappa per window and the windows raised."""
+    displace it by half a spacing: ``kappa <- 2 kappa |d| / ds``. ``d`` is
+    the window's best-settled chain's displacement over the second half of
+    the test (``displacement_settled``): a chain still being pulled in from a
+    far start does not measure the force (U2's first timing test raised 7
+    windows up to 11x from such transits). Returns the new kappa per window
+    and the windows raised."""
     kap = np.asarray(check["kappa"], float).copy()
-    d = np.abs(np.asarray(check["displacement"], float))
+    d = np.abs(np.asarray(check.get("displacement_settled", check["displacement"]), float))
     raise_ = d > float(threshold)
     kap[raise_] = 2.0 * kap[raise_] * d[raise_]
     return kap, np.flatnonzero(raise_)
