@@ -621,9 +621,11 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
     drift_w = np.zeros((W, n_s), bool)
     for w in range(W):
         drift_w[w] = drifting[window == w].any(axis=0)
-    persisting = flag & (np.abs(gap_late) >= float(relax_ratio) * np.abs(gap_early)) & ~drift_w
+    gap_holds = np.abs(gap_late) >= float(relax_ratio) * np.abs(gap_early)
+    persisting = flag & gap_holds & ~drift_w
     bad = np.argwhere(persisting)
-    relaxing = np.argwhere(flag & ~persisting)
+    relaxing = np.argwhere(flag & ~gap_holds)                 # the gap shrinks
+    drift_held = np.argwhere(flag & gap_holds & drift_w)      # the gap holds, chains still drift
 
     # 2. profiles: pooled, per start set, per half; block bootstrap
     lo, hi = cen_w.min(), cen_w.max()
@@ -741,6 +743,10 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
     if len(relaxing):
         reasons.append(f"{len(relaxing)} start disagreement(s) beyond errors but still relaxing "
                        "(late gap < " + f"{relax_ratio} x early), led by " + lead(relaxing))
+    if len(drift_held):
+        reasons.append(f"{len(drift_held)} start disagreement(s) beyond errors with the gap holding, "
+                       "in windows whose chains still drift (not yet a hysteresis reading), led by "
+                       + lead(drift_held))
     slow = np.flatnonzero(~assessable & np.isfinite(tau))      # (constant summaries: no test)
     n_drift = int(drifting.sum())
     if n_drift:
@@ -766,7 +772,8 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
         reasons.append(f"fewer than two blocks of {block} sweeps (2 tau of the CV)")
     verdict = ("fail" if hysteresis else
                "pass" if (starts_ok and halves_ok and overlap_ok and nb >= 2 and not len(relaxing)
-                          and not len(slow) and not n_drift) else "inconclusive")
+                          and not len(drift_held) and not len(slow) and not n_drift)
+               else "inconclusive")
     out = {"verdict": verdict, "reasons": reasons, "edges": edges, "F": F_pool,
            "F_sd": sd_pool, "F_start": F_g, "F_start_sd": sd_g, "F_half": F_h,
            "z_starts": z_starts, "z_halves": z_halves, "z_limit_profiles": zc_prof,
@@ -784,7 +791,8 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
         print(f"   within-window start agreement: {n_tests} tests on {int(assessable.sum())} assessable "
               f"summaries, max |z| {np.nanmax(np.abs(z)) if n_tests else np.nan:.2f} (limit "
               f"{z_crit:.2f}); beyond it: {int(flag.sum())}, of which persisting {len(bad)}, "
-              f"relaxing {len(relaxing)}; drifting chain x summary pairs {int(drifting.sum())}")
+              f"relaxing {len(relaxing)}, gap holding but chains drifting {len(drift_held)}; "
+              f"drifting chain x summary pairs {int(drifting.sum())}")
         print(f"   profiles: start sets max |z| {z_starts:.2f}, halves {z_halves:.2f} "
               f"(limit {zc_prof:.2f}); neighbour overlap min "
               f"{neigh.min() if len(neigh) else np.nan:.3f}")
@@ -803,4 +811,11 @@ def analyze_umbrella_run(result, settle=100, **kw):
     if int(result["settings"].get("trace_every", 1)) != 1:
         raise ValueError("analyze_umbrella_run: run with trace_every=1 (every sweep's summaries)")
     S, cv, c, k, win, grp = _run_arrays(result, settle)
-    return umbrella_analysis(S, cv, c, k, win, grp, names=result["summary_names"], **kw)
+    names = list(result["summary_names"])
+    V = np.asarray(result.get("V", []), dtype=float)
+    if V.ndim == 2 and len(V) == len(S) + int(settle):
+        # the unbiased V of every chain as one more unrestrained summary: start sets that differ
+        # in fit quality at the same CV (unrelaxed, or a competing configuration) show here
+        S = np.concatenate([S, V[int(settle):, 1:, None]], axis=2)
+        names = names + ["V"]
+    return umbrella_analysis(S, cv, c, k, win, grp, names=names, **kw)
