@@ -98,13 +98,23 @@ def _tau_from_acf(ac, c=5.0):
     return float(max(tau, 1.0))
 
 
-def pooled_tau(S, c=5.0):
+def pooled_tau(S, c=5.0, n_batch=2):
     """Integrated autocorrelation time per summary from many short chains
-    ``S`` ``(n_sweeps, n_chains, n_summ)``: each chain centred on its own mean,
-    autocorrelations averaged over chains (weighted by their variance), then
-    Sokal's window. Far more stable than per-chain estimates on short runs;
-    it can still underestimate tau when the chains are shorter than a few
-    tau (a reported n_eff close to the threshold is not reassuring)."""
+    ``S`` ``(n_sweeps, n_chains, n_summ)``: the larger of two estimates.
+
+    - Sokal's window on the autocorrelations averaged over chains (each chain
+      centred on its own mean, weighted by its variance): stable for summaries
+      much faster than the run, but it underestimates tau badly once tau
+      approaches the run length (the window never reaches it).
+    - Batch means with ``n_batch`` long batches of length ``b`` (default 2,
+      the two halves): ``tau ~ b Var(batch means) / Var(x)``, pooled over
+      chains (``M (n_batch - 1)`` degrees of freedom; the factor ``n_batch /
+      (n_batch - 1)`` undoes centring on each chain's own mean). It cannot
+      miss slowness on the scale of the run: a summary that only drifts gets
+      ``tau`` of order ``n / 2``, so ``n / tau`` stays near 2, below any
+      useful ``min_neff`` (with more batches its ceiling ``n / tau`` rises to
+      ~``n_batch``, which is why two are used).
+    """
     S = np.asarray(S, dtype=float)
     n = S.shape[0]
     X = S - S.mean(axis=0, keepdims=True)
@@ -114,6 +124,13 @@ def pooled_tau(S, c=5.0):
     for j in range(S.shape[2]):
         if ac[0, j] > 0:
             out[j] = _tau_from_acf(ac[:, j] / ac[0, j], c)
+    b = n // int(n_batch)
+    if b >= 2:
+        Bm = X[:b * n_batch].reshape(n_batch, b, *X.shape[1:]).mean(axis=1)   # (n_batch, M, n_s)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            tau_bm = (b * (Bm ** 2).sum(axis=(0, 1)) / (n_batch - 1)
+                      / ((X ** 2).sum(axis=(0, 1)) / n))
+        out = np.where(np.isfinite(tau_bm), np.fmax(out, tau_bm), out)
     return out
 
 
