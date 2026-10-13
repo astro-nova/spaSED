@@ -9,13 +9,37 @@
 # Reported: V and the scan's CV per chain against the pilot's beta = 1 distribution, early vs late.
 # Unsettled chains are not a failure of anything: they say the pool needs more sweeps (or the
 # adapt stage's settling must absorb it).
-import os, pickle, numpy as np
+import os, glob, time, pickle, numpy as np
 import spased.fitting.jax_pt as jpt
-from spased.fitting.jax_smc import summary_matrix
 
-REF, N_CHAINS, N_RELAX, BUDGET_MIN = f"ref_{TAG}.pkl", 16, 150, 25
+REF = None              # path of saved multistart optima; None: search the usual names below
+RUN_MULTISTART = False  # True: compute them now (run_multistart_optimize, the documented step 1) and
+                        # save as ref_{TAG}.pkl; GPU time unknown on this image -> ask before a long run
+N_STARTS, N_CHAINS, N_RELAX, BUDGET_MIN = 10, 16, 150, 25
 with open(f"pt_pilot_{TAG}.pkl", "rb") as f:
     pt = pickle.load(f)
+if REF is None:
+    found = [p for p in (f"ref_{TAG}.pkl", f"ref_{TAG}_native.pkl") if os.path.exists(p)]
+    REF = found[0] if found else None
+if REF is None and RUN_MULTISTART:
+    from spased.fitting.jax_sampling import run_multistart_optimize
+    model.set_parameters(pt["theta_ref"])
+    t0 = time.time()
+    ref = run_multistart_optimize(obs_list, model, sm, spatial_priors=spatial_priors,
+                                  n_starts=N_STARTS, set_best=False)
+    REF = f"ref_{TAG}.pkl"
+    with open(REF, "wb") as f:
+        pickle.dump({"distinct": [{k: r[k] for k in ("theta_map", "log_posterior")}
+                                  for r in ref["distinct"]],
+                     "n_distinct": ref["n_distinct"],
+                     "optima_lnp": [r["log_posterior"] for r in ref["distinct"]]}, f)
+    print(f"multistart: {(time.time() - t0) / 60:.1f} min, {ref['n_distinct']} distinct optima; saved {REF}")
+if REF is None:
+    cand = sorted(set(glob.glob(f"*{TAG}*.pkl")) - {f"pt_pilot_{TAG}.pkl"})
+    raise FileNotFoundError(
+        f"no multistart optima for TAG={TAG!r} (looked for ref_{TAG}.pkl, ref_{TAG}_native.pkl). "
+        f"Set REF to the file that holds them (a run_multistart_optimize result, or a dict with an "
+        f"(n, ndim) array), or RUN_MULTISTART = True. .pkl files here with '{TAG}' in the name: {cand}")
 with open(REF, "rb") as f:
     ref = pickle.load(f)
 model.set_parameters(pt["theta_ref"])

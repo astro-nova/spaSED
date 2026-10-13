@@ -222,6 +222,10 @@ def test_restrained_windows_sample_the_biased_target():
     starts = {"theta": th, "window": np.array([0, 0, 1, 1]), "group": np.array([0, 1, 0, 1])}
     # the start lives at the top slot of base; fixed_temperature_start takes a production result
     start = umbrella_start(base, N - 1, starts, centers, kappa, cv=4, phase="warmup")
+    # the re-adaptation starts from the slot's adapted metric and integration time
+    assert start["state"]["metric"].get("sig") is not None
+    assert start["state"]["T_hmc"] is not None
+    assert start["state"]["warm"]["inherit_adaptation"]
     with pytest.raises(ValueError):          # a restraint on the reference slot
         bad = dict(start, bias=dict(start["bias"], kappa=np.ones((5, 1))))
         replica_exchange(target, continue_from=bad, exchange=False, num_sweeps=2, **kw)

@@ -81,7 +81,13 @@ if STAGE == "plan":
     # independently started states for a group the pilot lacks near the target (u_{TAG}_pool{g}.npy,
     # physical states (n, ndim)); otherwise the pilot's states within a factor 2 in beta
     POOLS = {g: np.load(f"u_{TAG}_pool{g}.npy") for g in (0, 1) if os.path.exists(f"u_{TAG}_pool{g}.npy")}
-    starts = ju.window_starts(pt, slot, lambda X: X @ a, centers, burn=BURN, pools=POOLS)
+    try:
+        starts = ju.window_starts(pt, slot, lambda X: X @ a, centers, burn=BURN, pools=POOLS)
+    except ValueError as err:
+        if os.path.exists(PLAN):
+            os.remove(PLAN)                        # never let a later stage use a stale plan
+        raise RuntimeError(f"{err}\n-> run scripts/cells/u_pool_cell.py first (it writes "
+                           f"u_{TAG}_pool0.npy), then this 'plan' stage again; removed any old {PLAN}")
     for g in (0, 1):
         m = starts["group"] == g
         src = starts["source_slot"][m]

@@ -1895,6 +1895,9 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                          "continue from fixed_temperature_start(...)")
     if in_warmup:
         r0 = 0 if warm_state is None else int(warm_state["round"])
+        # a fixed-temperature warmup that starts from a result's adapted settings
+        # (fixed_temperature_start(keep_adaptation=True)) re-adapts around them
+        inherited = bool(warm_state is not None and warm_state.get("inherit_adaptation"))
         for r in range(r0, len(phases)):
             n_sw, respace = phases[r]
             if n_sw <= 0:
@@ -1926,7 +1929,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             else:
                 # round 0 starts from initial_step_size (a guess); later phases
                 # from the previous phase's adapted steps
-                da = _da_init(eps, mu_factor=10.0 if r == 0 else 1.0)
+                da = _da_init(eps, mu_factor=10.0 if (r == 0 and not inherited) else 1.0)
                 trace = {k: [] for k in _TRACE_KEYS}
                 t_round, snaps, s_start, trips = 0.0, [], 0, 0
                 calibrated = False
@@ -2309,7 +2312,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     save("production")
     if stopped:
         stop_message("production")
-    if lvl >= 1 and int(num_sweeps) > 0 and len(rec["V"]):
+    if lvl >= 1 and int(num_sweeps) > 0 and len(rec["V"]) and exchange:
+        # (fixed-temperature runs have no ladder, tours or beta = 1 stream to report)
         pt_report(result)
     return result
 
@@ -3049,7 +3053,7 @@ _PRODUCTION_RECORDS = (
 
 
 def fixed_temperature_start(result, slots, theta, match_steps=True, burn_in=0,
-                            phase="production"):
+                            phase="production", keep_adaptation=False):
     """Fixed-temperature chains from a production result (diagnostic).
 
     Returns a ``continue_from`` whose replicas are chains at the
@@ -3071,6 +3075,14 @@ def fixed_temperature_start(result, slots, theta, match_steps=True, burn_in=0,
     ends), ``step_adapt_sweeps`` and ``hmc_calibration_fraction > 0`` (NUTS
     sweeps calibrate the integration times), then start measurement chains
     from its production-phase result with ``phase="production"``.
+
+    ``phase="warmup", keep_adaptation=True``: the same fresh warmup, but
+    starting from each slot's step size, adapted metric and integration time
+    (dual averaging centred on the inherited step, ``mu = ln eps``), for
+    targets in the result's own coordinates that differ a little from the
+    slot's (e.g. CV restraints, :mod:`.jax_umbrella`): the rounds re-fit the
+    metric and integration times instead of finding them from the band
+    coordinates, which at hot slots needs long NUTS trajectories.
 
     Parameters
     ----------
@@ -3103,36 +3115,38 @@ def fixed_temperature_start(result, slots, theta, match_steps=True, burn_in=0,
         raise ValueError("fixed_temperature_start: slots must be ordered by beta")
     if theta.shape[0] != slots.size:
         raise ValueError("fixed_temperature_start: one theta row per slot")
-    if st.get("T_hmc") is None and phase == "production":
+    if st.get("T_hmc") is None and (phase == "production" or keep_adaptation):
         raise ValueError("fixed_temperature_start: the result has no HMC integration times")
-    keep = np.concatenate([[0], slots])
-    eps = np.asarray(result["step_size"], dtype=float)[keep]
+    keep = phase == "production" or bool(keep_adaptation)
+    sel = np.concatenate([[0], slots])
+    eps = np.asarray(result["step_size"], dtype=float)[sel]
     T = (None if st.get("T_hmc") is None
-         else np.asarray(st["T_hmc"], dtype=float)[keep].copy())
-    if phase == "production" and match_steps and len(result.get("hmc_steps", [])):
+         else np.asarray(st["T_hmc"], dtype=float)[sel].copy())
+    if keep and match_steps and len(result.get("hmc_steps", [])):
         L = np.asarray(result["hmc_steps"], dtype=float)[int(burn_in):]
         scale = float(result["settings"]["hmc_length_scale"])
         T[1:] = np.median(L[:, slots], axis=0) * eps[1:] / scale
     met = dict(st.get("metric") or {})
-    if phase == "warmup":
+    if not keep:
         met, T = {"version": met.get("version", 0), "sig": None}, None
     elif met.get("sig") is not None:
         met = {"version": met.get("version", 0),
-               **{k: np.asarray(met[k])[keep] for k in ("sig", "U", "s")}}
+               **{k: np.asarray(met[k])[sel] for k in ("sig", "U", "s")}}
     th_all = np.asarray(st["theta"])
-    n = len(keep)
+    n = len(sel)
     state = {"phase": phase,
              "theta": np.concatenate([th_all[:1], theta.astype(th_all.dtype)]),
              "V": None, "S": None, "sd_ref": np.asarray(st["sd_ref"]),
              "identity": np.arange(n), "last_end": np.full(n, -1),
              "independence_mask": np.zeros(n, bool), "T_hmc": T, "metric": met,
              "key": st["key"], "rng_state": st["rng_state"], "sweep": 0,
-             "warm": {"round": 0, "fresh": True} if phase == "warmup" else None}
+             "warm": ({"round": 0, "fresh": True, "inherit_adaptation": bool(keep_adaptation)}
+                      if phase == "warmup" else None)}
     out = {k: v for k, v in result.items()
            if k not in _PRODUCTION_RECORDS and k not in ("state", "betas", "step_size",
                                                           "n_replicas", "timing",
                                                           "warmup_end", "bias")}
-    out.update(betas=betas[keep], step_size=eps, n_replicas=n, timing={}, state=state,
+    out.update(betas=betas[sel], step_size=eps, n_replicas=n, timing={}, state=state,
                source_slots=slots)
     if phase == "warmup":
         out["rounds"] = []

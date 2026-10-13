@@ -253,11 +253,14 @@ def window_starts(result, slot, cv_values_fn, centers, burn=0.2, min_states=None
             "source_slot": np.asarray(srcs), "start_cv": np.asarray(scv), "halfwidth": hw}
 
 
-def umbrella_start(result, slot, starts, centers, kappa, cv, phase="warmup"):
+def umbrella_start(result, slot, starts, centers, kappa, cv, phase="warmup",
+                   keep_adaptation=True):
     """A ``continue_from`` for the restrained chains: every chain at the
     temperature of ``slot`` (:func:`~spased.fitting.jax_pt.fixed_temperature_start`;
     ``phase="warmup"``: step sizes, metric and integration times re-adapted
-    per window, as the plan asks), with its window's restraint on summary
+    per window, as the plan asks, starting from the slot's adapted ones with
+    ``keep_adaptation``; from scratch without it, which at hot slots costs
+    ~10x per sweep in long NUTS/HMC trajectories), with its window's restraint on summary
     column ``cv`` (``kappa`` per window). Run it with
     ``run_replica_exchange(..., continue_from=start, exchange=False,
     trace_every=1)``; the bias is inherited. The chain labels (``window``,
@@ -266,7 +269,8 @@ def umbrella_start(result, slot, starts, centers, kappa, cv, phase="warmup"):
     th = np.asarray(starts["theta"])
     win = np.asarray(starts["window"], dtype=int)
     n = len(th)
-    start = fixed_temperature_start(result, np.full(n, int(slot)), th, phase=phase)
+    start = fixed_temperature_start(result, np.full(n, int(slot)), th, phase=phase,
+                                    keep_adaptation=keep_adaptation and phase == "warmup")
     c = np.concatenate([[0.0], np.asarray(centers, float)[win]])[:, None]
     k = np.concatenate([[0.0], np.asarray(kappa, float)[win]])[:, None]
     start["bias"] = {"cv": np.array([int(cv)]), "center": c, "kappa": k,
