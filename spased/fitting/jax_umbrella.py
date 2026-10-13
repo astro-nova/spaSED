@@ -624,14 +624,27 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
     n_tests = int(np.isfinite(z).sum())
     z_crit = float(norm.isf(alpha / 2 / max(n_tests, 1)))
     flag = np.abs(np.nan_to_num(z)) > z_crit
-    # stationarity per chain and summary (Geweke: first 10% vs last 50%, each segment's own
-    # sd^2 tau / n); a drifting chain cannot show equilibrium agreement or hysteresis
-    nA, nB = max(n_t // 10, 2), max(n_t // 2, 2)
-    A_, B_ = S[:nA], S[n_t - nB:]
-    vA = A_.var(axis=0, ddof=1) * pooled_tau(A_)[None, :] / nA
+    # stationarity per chain and summary (Geweke: an early segment vs the last 50%, each with its
+    # own sd^2 tau / n); a drifting chain cannot show equilibrium agreement or hysteresis. The early
+    # segment is the first 10%, but at least 5 tau of that summary: a segment shorter than a few tau
+    # underestimates its own error (U2: 50-sweep segments at tau ~ 40 flagged stationary chains).
+    # Where 5 tau does not fit before the last half, stationarity is not testable for that summary.
+    nB = max(n_t // 2, 2)
+    B_ = S[n_t - nB:]
     vB = B_.var(axis=0, ddof=1) * pooled_tau(B_)[None, :] / nB
-    with np.errstate(divide="ignore", invalid="ignore"):
-        z_geweke = (A_.mean(0) - B_.mean(0)) / np.sqrt(vA + vB)          # (M, n_s)
+    z_geweke = np.full((M, n_s), np.nan)
+    untestable = np.zeros(n_s, bool)
+    for j in range(n_s):
+        if not np.isfinite(tau[j]):
+            continue
+        nA = int(max(n_t // 10, np.ceil(5 * tau[j]), 2))
+        if nA > n_t - nB:
+            untestable[j] = True
+            continue
+        A_ = S[:nA, :, j:j + 1]
+        vA = A_.var(axis=0, ddof=1)[:, 0] * pooled_tau(A_)[0] / nA
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z_geweke[:, j] = (A_.mean(0)[:, 0] - B_.mean(0)[:, j]) / np.sqrt(vA + vB[:, j])
     n_g = int(np.isfinite(z_geweke).sum())
     zg_crit = float(norm.isf(alpha / 2 / max(n_g, 1)))
     drifting = np.abs(np.nan_to_num(z_geweke)) > zg_crit                 # (M, n_s)
@@ -768,9 +781,13 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
     n_drift = int(drifting.sum())
     if n_drift:
         dj = np.flatnonzero(drifting.any(axis=0))
-        reasons.append(f"not stationary: {n_drift} chain x summary pairs drift between the first 10% and "
-                       f"the last 50% (Geweke |z| > {zg_crit:.2f}), in "
-                       + ", ".join(f"{names[j]} ({int(drifting[:, j].sum())} chains)" for j in dj[:6]))
+        reasons.append(f"not stationary: {n_drift} chain x summary pairs drift between an early "
+                       f"segment (>= 10%, >= 5 tau) and the last 50% (Geweke |z| > {zg_crit:.2f}), in "
+                       + ", ".join(f"{names[j]} ({', '.join(f'w{window[c]}g{group[c]}' for c in np.flatnonzero(drifting[:, j]))})"
+                                   for j in dj[:6]))
+    if untestable.any():
+        reasons.append("stationarity not testable (5 tau does not fit before the last half) for "
+                       + ", ".join(f"{names[j]} (tau {tau[j]:.0f})" for j in np.flatnonzero(untestable)[:6]))
     if len(slow):
         reasons.append(f"{len(slow)} summaries too slow to assess (n/tau < {min_neff}): "
                        + ", ".join(f"{names[j]} (tau {tau[j]:.0f})"
@@ -789,13 +806,14 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
         reasons.append(f"fewer than two blocks of {block} sweeps (2 tau of the CV)")
     verdict = ("fail" if hysteresis else
                "pass" if (starts_ok and halves_ok and overlap_ok and nb >= 2 and not len(relaxing)
-                          and not len(drift_held) and not len(slow) and not n_drift)
+                          and not len(drift_held) and not len(slow) and not n_drift
+                          and not untestable.any())
                else "inconclusive")
     out = {"verdict": verdict, "reasons": reasons, "edges": edges, "F": F_pool,
            "F_sd": sd_pool, "F_start": F_g, "F_start_sd": sd_g, "F_half": F_h,
            "z_starts": z_starts, "z_halves": z_halves, "z_limit_profiles": zc_prof,
            "within_z": z, "within_diff": diff, "gap_early": gap_early, "gap_late": gap_late,
-           "z_limit_within": z_crit, "z_geweke": z_geweke, "drifting": drifting, "tau": tau, "n_eff": neff, "assessable": assessable,
+           "z_limit_within": z_crit, "z_geweke": z_geweke, "drifting": drifting, "stationarity_untestable": untestable, "tau": tau, "n_eff": neff, "assessable": assessable,
            "block": block, "overlap": O, "neighbour_overlap": neigh, "boundaries": bounds,
            "prob": p, "prob_sd": p_sd, "effect": effect, "effect_sd": eff_sd,
            "names": names, "cv": int(cv), "centers": cen_w, "kappa": kap_w}

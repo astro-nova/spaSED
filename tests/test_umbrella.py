@@ -128,8 +128,10 @@ def test_relaxing_or_slow_summaries_are_not_hysteresis():
     out = umbrella_analysis(np.stack([s, y], 2), 0, centers[win], kappa[win], win, grp,
                             names=["s", "y"], block=20, n_boot=40, verbose=False)
     assert out["verdict"] == "inconclusive", out["reasons"]
-    assert any("stationary" in r or "relaxing" in r for r in out["reasons"])
-    assert out["drifting"][:, 1].any()
+    assert any(k in r for r in out["reasons"]
+               for k in ("stationary", "relaxing", "too slow", "not testable"))
+    assert (out["drifting"][:, 1].any() or out["stationarity_untestable"][1]
+            or not out["assessable"][1])
     # slow: an AR(1) summary with tau ~ 400 sweeps (about the run length), same law for both sets
     ar = np.zeros((n, 2 * W))
     for i in range(1, n):
@@ -138,6 +140,30 @@ def test_relaxing_or_slow_summaries_are_not_hysteresis():
                             names=["s", "slow"], block=20, n_boot=40, verbose=False)
     assert out["verdict"] == "inconclusive", out["reasons"]
     assert any("too slow" in r or "stationary" in r for r in out["reasons"])
+
+
+def test_stationary_slow_summary_is_not_flagged_as_drift():
+    """Calibration of the stationarity check: stationary AR(1) chains with tau ~ 40 sweeps
+    (n = 500, 32 chains; U2's situation) are not flagged as drifting, and the scan passes."""
+    rng = np.random.default_rng(6)
+    W, n = 16, 500
+    centers = np.linspace(-2.0, 2.0, W)
+    kappa = np.full(W, 1.0 / (centers[1] - centers[0]) ** 2)
+    win = np.repeat(np.arange(W), 2)
+    grp = np.tile([0, 1], W)
+    s_grid = np.linspace(-5, 5, 10001)
+    s = np.concatenate([_window_draws(rng, s_grid, -0.5 * s_grid ** 2, centers, kappa, n)
+                        for _ in (0, 1)]).reshape(2, W, n).transpose(1, 0, 2).reshape(2 * W, n).T
+    phi = 0.95                                     # tau = (1 + phi) / (1 - phi) = 39
+    ar = np.zeros((n, 2 * W))
+    ar[0] = rng.standard_normal(2 * W)            # started in the stationary distribution
+    for i in range(1, n):
+        ar[i] = phi * ar[i - 1] + np.sqrt(1 - phi ** 2) * rng.standard_normal(2 * W)
+    out = umbrella_analysis(np.stack([s, ar], 2), 0, centers[win], kappa[win], win, grp,
+                            names=["s", "ar"], block=25, n_boot=40, verbose=False)
+    assert 15 < out["tau"][1] < 100, out["tau"]
+    assert not out["drifting"].any(), out["reasons"]
+    assert out["verdict"] == "pass", out["reasons"]
 
 
 def test_kappa_rule_ignores_chains_in_transit():
