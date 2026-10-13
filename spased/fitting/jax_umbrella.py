@@ -1,0 +1,661 @@
+"""
+jax_umbrella.py -- restrained windows along a collective variable (U0).
+
+Evaluation tooling for todo/new_plan.md Phase 3c (U0-U2): fixed-temperature
+chains, each restrained to a window ``c_k`` of one linear CV ``s = theta @
+A[:, j]`` (``A`` the run's summary matrix: regional field means in physical
+coordinates and shared parameters), reweighted by MBAR into the CV's free
+energy ``F(s)`` at that temperature, with the checks the plan's verdict needs.
+
+The restrained chains themselves run in :func:`spased.fitting.jax_pt.replica_exchange`
+(``exchange=False`` with ``bias=...``; one compiled kernel serves every
+window). This module is NumPy only:
+
+- :func:`origin_labels`, :func:`front_slot`: origin groups of a replica-exchange
+  result (last end visited) and the slot where P1's ``f_up`` is closest to 0.5;
+- :func:`select_cv`: the automatic CV rule (largest standardized origin-group
+  difference at the target slot; where the groups are degenerate, as at
+  ``beta = 1``, the largest integrated autocorrelation time there);
+- :func:`window_centers`, :func:`window_starts`, :func:`umbrella_start`:
+  windows over the CV's 1st-99th percentile plus one spacing, ``kappa =
+  1 / ds^2``, and dispersed starts (one per window and origin group);
+- :func:`mbar`, :func:`overlap_matrix`: MBAR (Shirts & Chodera 2008) for
+  biases that depend only on ``s``;
+- :func:`window_check` and :func:`adjust_kappa`: the short timing/scale test
+  (restraint displacement, mean force, the frozen kappa rule, cost);
+- :func:`umbrella_analysis` / :func:`analyze_umbrella_run`: profiles per start
+  set and per half, block-bootstrap errors, overlap, within-window agreement
+  of every unrestrained summary between the two starts, region probabilities
+  with their effect on reported means, and the pass / fail / inconclusive
+  verdict.
+
+Scans are evaluation evidence, never a stop rule: a single well along one CV
+does not exclude regions that differ only in coordinates the CV does not see,
+and MBAR cannot reveal a state that every window missed.
+"""
+
+import numpy as np
+
+__all__ = ["origin_labels", "front_slot", "tau_int", "select_cv", "window_centers",
+           "window_starts", "umbrella_start", "mbar", "overlap_matrix", "window_check",
+           "adjust_kappa", "umbrella_analysis", "analyze_umbrella_run"]
+
+
+# ---------------------------------------------------------------------------
+# origin groups, the front slot and the CV rule
+# ---------------------------------------------------------------------------
+
+def origin_labels(result):
+    """Per production sweep and slot, the origin group of the replica there:
+    0 if its last end visited was the reference (slot 0), 1 if ``beta = 1``,
+    -1 before it reached either. ``(n_sweeps, N)``."""
+    ID = np.asarray(result["identity"])
+    N = ID.shape[1]
+    last = np.full(N, -1)
+    LAB = np.empty_like(ID)
+    for t in range(len(ID)):
+        last[ID[t, 0]] = 0
+        last[ID[t, -1]] = 1
+        LAB[t] = last[ID[t]]
+    return LAB
+
+
+def front_slot(result, burn=0.2):
+    """P1's ``f_up`` per slot (fraction of labelled replicas whose last end
+    was the reference, production after ``burn``) and the slot where it is
+    closest to 0.5 (slots 1 .. N-2)."""
+    LAB = origin_labels(result)
+    L = LAB[int(burn * len(LAB)):]
+    ok = L >= 0
+    with np.errstate(invalid="ignore"):
+        fup = np.where(ok.sum(0) > 0, (L == 0).sum(0) / np.maximum(ok.sum(0), 1), np.nan)
+    inner = np.arange(1, len(fup) - 1)
+    k = int(inner[np.nanargmin(np.abs(fup[inner] - 0.5))])
+    return k, fup
+
+
+def tau_int(x, c=5.0):
+    """Integrated autocorrelation time of a 1-D series (FFT autocorrelation,
+    Sokal's adaptive window ``M >= c tau``); in sweeps."""
+    x = np.asarray(x, dtype=float)
+    x = x[np.isfinite(x)]
+    n = len(x)
+    if n < 8 or np.std(x) == 0:
+        return np.nan
+    x = x - x.mean()
+    f = np.fft.rfft(x, n=2 * n)
+    ac = np.fft.irfft(f * np.conj(f))[:n]
+    ac = ac / ac[0]
+    taus = 1.0 + 2.0 * np.cumsum(ac[1:])                 # tau with window m = 1 .. n-1
+    m = np.arange(1, n)
+    ok = np.flatnonzero(m >= c * taus)
+    tau = taus[ok[0]] if ok.size else taus[-1]
+    return float(max(tau, 1.0))
+
+
+def _slot_records(result, slot, burn):
+    """Summary records at ``slot`` after ``burn`` and their origin groups."""
+    S = np.asarray(result["summaries"], dtype=float)          # (n_rec, N, n_summ)
+    sw = np.asarray(result["summary_sweeps"], dtype=int)
+    LAB = origin_labels(result)
+    keep = sw >= int(burn * len(LAB))
+    return S[keep, slot], LAB[sw[keep], slot]
+
+
+def select_cv(result, slot, burn=0.2, min_records=10, tie=0.05, exclude=()):
+    """The automatic CV rule (the same on every image).
+
+    Primary score per recorded summary: the standardized origin-group
+    difference at ``slot`` (A3a's memory statistic, ``|mean_0 - mean_1| /
+    sd`` over the slot's records) when both groups have at least
+    ``min_records`` records there. Where they do not (``beta = 1``, where
+    every replica's last end is ``beta = 1``), the primary score is the
+    integrated autocorrelation time at the slot (the top slot's per-sweep
+    summaries when ``slot`` is the top). Ties (within ``tie`` of the best,
+    relative) are broken by the integrated autocorrelation time at ``beta =
+    1``. ``exclude``: summary names or indices never chosen.
+
+    Returns a dict: ``index``, ``name``, ``rule`` (``"origin"`` or
+    ``"tau_int"``), ``score`` and ``tau_beta1`` per summary, group sizes.
+    """
+    names = list(result["summary_names"])
+    S, lab = _slot_records(result, slot, burn)
+    top = np.asarray(result["top_summaries"], dtype=float)
+    top = top[int(burn * len(top)):]
+    tau1 = np.array([tau_int(top[:, j]) for j in range(top.shape[1])])
+    n0, n1 = int(np.sum(lab == 0)), int(np.sum(lab == 1))
+    N = np.asarray(result["identity"]).shape[1]
+    if n0 >= min_records and n1 >= min_records and slot < N - 1:
+        sd = np.maximum(S[lab >= 0].std(0), 1e-12)
+        score = np.abs(S[lab == 0].mean(0) - S[lab == 1].mean(0)) / sd
+        rule = "origin"
+    else:
+        if slot == N - 1:
+            score = tau1.copy()
+        else:
+            score = np.array([tau_int(S[:, j]) for j in range(S.shape[1])])
+        rule = "tau_int"
+    ex = {names.index(e) if isinstance(e, str) else int(e) for e in exclude}
+    sc = np.where(np.isfinite(score), score, -np.inf)
+    sc[list(ex)] = -np.inf
+    best = np.max(sc)
+    close = np.flatnonzero(sc >= best - tie * abs(best))
+    j = int(close[np.nanargmax(np.nan_to_num(tau1[close], nan=-np.inf))]) if len(close) > 1 \
+        else int(np.argmax(sc))
+    return {"index": j, "name": names[j], "rule": rule, "score": score, "tau_beta1": tau1,
+            "n_records": (n0, n1), "slot": int(slot)}
+
+
+# ---------------------------------------------------------------------------
+# windows and starts
+# ---------------------------------------------------------------------------
+
+def window_centers(result, slot, cv, n_windows=16, q=(0.01, 0.99), burn=0.2, cv_range=None):
+    """Window centres: ``n_windows`` evenly spaced over the CV's ``q``
+    percentiles in the slot's labelled records (both origin groups), plus one
+    spacing of margin at each end; ``kappa = 1 / ds^2``. ``cv_range``: the
+    CV's support (e.g. from the prior box); the margins are clipped to it.
+
+    Returns ``(centers, kappa, ds)``.
+    """
+    S, lab = _slot_records(result, slot, burn)
+    s = S[lab >= 0, int(cv)] if np.any(lab >= 0) else S[:, int(cv)]
+    lo, hi = np.quantile(s, q)
+    if not hi > lo:
+        raise ValueError("window_centers: the CV does not vary at this slot")
+    n = int(n_windows)
+    ds = (hi - lo) / (n - 3) if n > 3 else (hi - lo) / max(n - 1, 1)
+    a, b = (lo - ds, hi + ds) if n > 3 else (lo, hi)
+    if cv_range is not None:
+        a, b = max(a, cv_range[0] + 0.25 * ds), min(b, cv_range[1] - 0.25 * ds)
+        ds = (b - a) / (n - 1)
+    centers = np.linspace(a, b, n)
+    return centers, np.full(n, 1.0 / ds ** 2), float(ds)
+
+
+def window_starts(result, slot, cv_values_fn, centers, burn=0.2, min_states=None,
+                  max_halfwidth=None):
+    """Dispersed starts: for every window, one state from each origin group,
+    the one whose CV is nearest the centre (each state used once while
+    unused ones remain). States are the result's kept ladder states
+    (``ladder_samples``) after ``burn``, labelled by origin. A group with
+    fewer than ``min_states`` (default: the number of windows) states at
+    ``slot`` takes states from the nearest slots as well (index distance 1, 2,
+    ... up to ``max_halfwidth``); the source slots are returned.
+
+    ``cv_values_fn(theta (n, ndim)) -> (n,)``: the CV of physical states
+    (``theta @ A[:, cv]``).
+
+    Returns a dict: ``theta`` ``(2 W, ndim)`` (window-major: window 0 group 0,
+    window 0 group 1, ...), ``window``, ``group``, ``source_slot``,
+    ``start_cv``, ``halfwidth`` per group.
+    """
+    LS = np.asarray(result["ladder_samples"])
+    lsw = np.asarray(result["ladder_sweeps"], dtype=int)
+    LAB = origin_labels(result)
+    keep = lsw >= int(burn * len(LAB))
+    LS, lsw = LS[keep], lsw[keep]
+    N = LS.shape[1]
+    W = len(centers)
+    need = W if min_states is None else int(min_states)
+    hmax = N if max_halfwidth is None else int(max_halfwidth)
+    pools, hw = {}, {}
+    for g in (0, 1):
+        for h in range(0, hmax + 1):
+            ks = [k for k in range(max(1, slot - h), min(N - 1, slot + h) + 1)]
+            X, src = [], []
+            for i, t in enumerate(lsw):
+                for k in ks:
+                    if LAB[t, k] == g:
+                        X.append(LS[i, k])
+                        src.append(k)
+            if len(X) >= need or h == hmax:
+                break
+        if not X:
+            raise ValueError(f"window_starts: no states of origin group {g} near slot {slot}")
+        X = np.asarray(X)
+        pools[g] = (X, np.asarray(src), np.asarray(cv_values_fn(X), dtype=float))
+        hw[g] = h
+    theta, win, grp, srcs, scv = [], [], [], [], []
+    used = {0: np.zeros(len(pools[0][0]), bool), 1: np.zeros(len(pools[1][0]), bool)}
+    for w, c in enumerate(centers):
+        for g in (0, 1):
+            X, src, s = pools[g]
+            d = np.abs(s - c)
+            if not used[g].all():
+                d = np.where(used[g], np.inf, d)
+            i = int(np.argmin(d))
+            used[g][i] = True
+            theta.append(X[i])
+            win.append(w)
+            grp.append(g)
+            srcs.append(src[i])
+            scv.append(s[i])
+    return {"theta": np.asarray(theta), "window": np.asarray(win), "group": np.asarray(grp),
+            "source_slot": np.asarray(srcs), "start_cv": np.asarray(scv), "halfwidth": hw}
+
+
+def umbrella_start(result, slot, starts, centers, kappa, cv, phase="warmup"):
+    """A ``continue_from`` for the restrained chains: every chain at the
+    temperature of ``slot`` (:func:`~spased.fitting.jax_pt.fixed_temperature_start`;
+    ``phase="warmup"``: step sizes, metric and integration times re-adapted
+    per window, as the plan asks), with its window's restraint on summary
+    column ``cv`` (``kappa`` per window). Run it with
+    ``run_replica_exchange(..., continue_from=start, exchange=False,
+    trace_every=1)``; the bias is inherited. The chain labels (``window``,
+    ``group``) travel in the bias record."""
+    from .jax_pt import fixed_temperature_start
+    th = np.asarray(starts["theta"])
+    win = np.asarray(starts["window"], dtype=int)
+    n = len(th)
+    start = fixed_temperature_start(result, np.full(n, int(slot)), th, phase=phase)
+    c = np.concatenate([[0.0], np.asarray(centers, float)[win]])[:, None]
+    k = np.concatenate([[0.0], np.asarray(kappa, float)[win]])[:, None]
+    start["bias"] = {"cv": np.array([int(cv)]), "center": c, "kappa": k,
+                     "window": np.concatenate([[-1], win]),
+                     "group": np.concatenate([[-1], np.asarray(starts["group"], int)])}
+    return start
+
+
+# ---------------------------------------------------------------------------
+# MBAR
+# ---------------------------------------------------------------------------
+
+def _logsumexp(a, axis=None, b=None):
+    a = np.asarray(a, dtype=float)
+    m = np.max(a, axis=axis, keepdims=True)
+    m = np.where(np.isfinite(m), m, 0.0)
+    e = np.exp(a - m) if b is None else b * np.exp(a - m)
+    out = np.log(np.sum(e, axis=axis, keepdims=True)) + m
+    return np.squeeze(out, axis=axis) if axis is not None else out.item()
+
+
+def mbar(u_kn, N_k, tol=1e-10, max_iter=10000):
+    """MBAR free energies for states with reduced potentials ``u_kn`` ``(K,
+    n)`` evaluated at every pooled sample (Shirts & Chodera 2008),
+    self-consistent iteration in log space. ``N_k``: samples drawn from each
+    state (the pooled samples are their union). Returns ``f_k`` (``f_0 =
+    0``) and the log weights ``ln W_n`` of the samples for the unbiased
+    state (``u = 0``), normalized to sum to one."""
+    u = np.asarray(u_kn, dtype=float)
+    Nk = np.asarray(N_k, dtype=float)
+    lN = np.log(np.maximum(Nk, 1e-300))
+    f = np.zeros(u.shape[0])
+    for _ in range(int(max_iter)):
+        log_den = _logsumexp(lN[:, None] + f[:, None] - u, axis=0)       # (n,)
+        f_new = -_logsumexp(-u - log_den[None, :], axis=1)
+        f_new -= f_new[0]
+        if np.max(np.abs(f_new - f)) < tol:
+            f = f_new
+            break
+        f = f_new
+    log_den = _logsumexp(lN[:, None] + f[:, None] - u, axis=0)
+    lw = -log_den
+    lw -= _logsumexp(lw)
+    return f, lw
+
+
+def overlap_matrix(u_kn, N_k, f_k):
+    """MBAR overlap matrix ``O_ij = sum_n W_ni W_nj N_j`` (rows sum to one);
+    a neighbour overlap below ~0.03 means the windows do not connect."""
+    u = np.asarray(u_kn, dtype=float)
+    Nk = np.asarray(N_k, dtype=float)
+    log_den = _logsumexp(np.log(np.maximum(Nk, 1e-300))[:, None] + f_k[:, None] - u, axis=0)
+    W = np.exp(f_k[:, None] - u - log_den[None, :])                     # (K, n)
+    return (W @ W.T) * Nk[None, :]
+
+
+def _restraint_u(s, centers, kappa):
+    """Reduced potentials ``u_kn = -B_k(s_n) = kappa_k (s_n - c_k)^2 / 2``."""
+    s = np.asarray(s, dtype=float)
+    return 0.5 * np.asarray(kappa, float)[:, None] * (s[None, :] - np.asarray(centers, float)[:, None]) ** 2
+
+
+# ---------------------------------------------------------------------------
+# short timing / scale test
+# ---------------------------------------------------------------------------
+
+def _run_arrays(result, settle=0):
+    """Per-chain production arrays of a restrained run: summaries ``(n, M,
+    n_summ)``, the CV column, centres, kappa, window and group per chain
+    (slot 0 dropped)."""
+    b = result.get("bias")
+    if b is None:
+        raise ValueError("not a restrained run (no 'bias' in the result)")
+    S = np.asarray(result["summaries"], dtype=float)[int(settle):, 1:]
+    cv = int(np.atleast_1d(b["cv"])[0])
+    c = np.asarray(b["center"], float)[1:, 0]
+    k = np.asarray(b["kappa"], float)[1:, 0]
+    win = np.asarray(b.get("window", np.arange(len(c) + 1) - 1))[1:]
+    grp = np.asarray(b.get("group", np.zeros(len(c) + 1, int)))[1:]
+    return S, cv, c, k, win.astype(int), grp.astype(int)
+
+
+def window_check(result, settle=0, verbose=True):
+    """The short timing and scale test of a restrained run: per window, the
+    mean CV against its centre (displacement ``d`` in spacings), the mean
+    force ``kappa (c - <s>)``, the within-window sd of ``s`` in spacings
+    (overlap needs it near 1), acceptance and step size per chain, and
+    seconds per sweep. Returns a dict (also printed)."""
+    S, cv, c, k, win, grp = _run_arrays(result, settle)
+    s = S[:, :, cv]
+    W = int(win.max()) + 1
+    cen = np.array([c[win == w][0] for w in range(W)])
+    ds = float(np.median(np.diff(np.sort(cen)))) if W > 1 else np.nan
+    mean_s = np.array([s[:, win == w].mean() for w in range(W)])
+    sd_s = np.array([s[:, win == w].std() for w in range(W)])
+    kap = np.array([k[win == w][0] for w in range(W)])
+    force = kap * (cen - mean_s)
+    acc = np.asarray(result.get("acceptance", np.full((1, len(c) + 1), np.nan)), float)[int(settle):, 1:]
+    sec = np.asarray(result.get("seconds", [np.nan]), float)[int(settle):]
+    eps = np.asarray(result["step_size"], float)[1:]
+    out = {"centers": cen, "spacing": ds, "mean_s": mean_s, "sd_s": sd_s, "kappa": kap,
+           "mean_force": force, "displacement": (mean_s - cen) / ds,
+           "acceptance": np.nanmean(acc, axis=0) if acc.size else np.full(len(c), np.nan),
+           "step_size": eps, "seconds_per_sweep": float(np.median(sec)) if sec.size else np.nan,
+           "n_sweeps": int(s.shape[0])}
+    if verbose:
+        print(f"[umbrella] {W} windows, spacing {ds:.4g}, {s.shape[0]} sweeps after {settle} "
+              f"settling; {out['seconds_per_sweep']:.2f} s/sweep")
+        print("   window  centre     <s>   (s-c)/ds  sd/ds   force    acc(g0/g1)  eps(g0/g1)")
+        for w in range(W):
+            i0 = np.flatnonzero((win == w) & (grp == 0))
+            i1 = np.flatnonzero((win == w) & (grp == 1))
+            a = [f"{out['acceptance'][i[0]]:.2f}" if len(i) else "  - " for i in (i0, i1)]
+            e = [f"{eps[i[0]]:.3g}" if len(i) else "-" for i in (i0, i1)]
+            print(f"   {w:5d} {cen[w]:8.4g} {mean_s[w]:8.4g} {out['displacement'][w]:+8.2f} "
+                  f"{sd_s[w] / ds:6.2f} {force[w]:+8.3g}   {a[0]}/{a[1]}   {e[0]}/{e[1]}")
+    return out
+
+
+def adjust_kappa(check, threshold=1.0):
+    """The plan's frozen kappa rule from the short test: where the mean force
+    exceeds ``kappa ds`` (the restrained mean sits more than ``threshold``
+    spacings from its centre), raise kappa so that the same force would
+    displace it by half a spacing: ``kappa <- 2 kappa |d| / ds``. Returns the
+    new kappa per window and the windows raised."""
+    kap = np.asarray(check["kappa"], float).copy()
+    d = np.abs(np.asarray(check["displacement"], float))
+    raise_ = d > float(threshold)
+    kap[raise_] = 2.0 * kap[raise_] * d[raise_]
+    return kap, np.flatnonzero(raise_)
+
+
+# ---------------------------------------------------------------------------
+# analysis and verdict
+# ---------------------------------------------------------------------------
+
+def _block_means(x, block):
+    """Means of consecutive blocks along axis 0 (a trailing partial block dropped)."""
+    nb = len(x) // block
+    return x[:nb * block].reshape((nb, block) + x.shape[1:]).mean(axis=1)
+
+
+def _profile(s, lw, edges):
+    """``F`` per bin (``-ln p``, min 0; NaN where empty) from weighted samples."""
+    idx = np.digitize(s, edges) - 1
+    ok = (idx >= 0) & (idx < len(edges) - 1)
+    p = np.zeros(len(edges) - 1)
+    np.add.at(p, idx[ok], np.exp(lw[ok]))
+    with np.errstate(divide="ignore"):
+        F = -np.log(p)
+    F[~np.isfinite(F)] = np.nan
+    return F - np.nanmin(F)
+
+
+def _mbar_set(s, chain_win, centers, kappa):
+    """MBAR on the samples ``s`` (n,) whose windows are ``chain_win`` (n,)."""
+    W = len(centers)
+    Nk = np.bincount(chain_win, minlength=W).astype(float)
+    use = Nk > 0
+    u = _restraint_u(s, np.asarray(centers)[use], np.asarray(kappa)[use])
+    f, lw = mbar(u, Nk[use])
+    return f, lw, u, Nk[use]
+
+
+def _wells(F, centers_grid, min_barrier=1.0):
+    """Region boundaries on a profile: local minima separated by a barrier of
+    at least ``min_barrier`` nats on both sides; boundaries at the maxima
+    between consecutive retained minima."""
+    good = np.isfinite(F)
+    x, y = centers_grid[good], F[good]
+    if len(y) < 3:
+        return np.array([])
+    mins = [i for i in range(len(y)) if (i == 0 or y[i] <= y[i - 1]) and
+            (i == len(y) - 1 or y[i] <= y[i + 1])]
+    keep = [mins[0]]
+    for i in mins[1:]:
+        j = keep[-1]
+        top = np.max(y[j:i + 1])
+        if top - y[j] >= min_barrier and top - y[i] >= min_barrier:
+            keep.append(i)
+        elif y[i] < y[j]:
+            keep[-1] = i
+    bounds = []
+    for a, b in zip(keep[:-1], keep[1:]):
+        bounds.append(x[a + int(np.argmax(y[a:b + 1]))])
+    return np.asarray(bounds)
+
+
+def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
+                      n_boot=200, n_bins=40, alpha=0.01, min_overlap=0.03,
+                      min_barrier=1.0, rng_seed=0, verbose=True):
+    """Analysis and verdict of one restrained scan (plan U1/U2).
+
+    Parameters
+    ----------
+    S : (n_sweeps, n_chains, n_summ)
+        Every summary of every chain per sweep, settling already removed.
+    cv : int
+        The restrained summary column.
+    center, kappa, window, group : (n_chains,)
+        Each chain's restraint, window index and start set (0 / 1).
+    block : int
+        Block length (sweeps) for errors: block means within each window and
+        start, and the block bootstrap of the profiles.
+
+    Checks (Bonferroni over all tests of a kind at level ``alpha``):
+
+    1. **within-window agreement** of every summary (the CV included) between
+       the two starts: block-mean difference over its standard error;
+    2. **profiles per start set** (MBAR on one start set's chains only) agree
+       within block-bootstrap errors, and **early vs late halves** agree;
+    3. **overlap**: every neighbour overlap of the pooled windows >=
+       ``min_overlap``.
+
+    Verdict (the plan's): ``"fail"`` (hysteresis: a hidden slow coordinate)
+    if any within-window start disagreement is beyond errors; ``"pass"`` if
+    every check passes; ``"inconclusive"`` otherwise. Only a pass reports
+    region probabilities as weights; they are always computed (pooled MBAR)
+    for inspection.
+
+    Returns a dict with the profiles (``edges``, ``F`` pooled / per start set
+    / per half, bootstrap sd), the within-window z table, the overlap, the
+    regions (``boundaries``, ``prob`` with sd), the effect of each region on
+    every summary's mean (``p (mu_R - mu_rest)`` with sd), and the verdict
+    with its reasons.
+    """
+    rng = np.random.default_rng(int(rng_seed))
+    S = np.asarray(S, dtype=float)
+    n_t, M, n_s = S.shape
+    names = list(names) if names is not None else [f"s{j}" for j in range(n_s)]
+    center, kappa = np.asarray(center, float), np.asarray(kappa, float)
+    window, group = np.asarray(window, int), np.asarray(group, int)
+    W = int(window.max()) + 1
+    cen_w = np.array([center[window == w][0] for w in range(W)])
+    kap_w = np.array([kappa[window == w][0] for w in range(W)])
+    s = S[:, :, cv]
+
+    # 1. within-window agreement between the two starts (block means)
+    nb = n_t // block
+    z = np.full((W, n_s), np.nan)
+    diff = np.full((W, n_s), np.nan)
+    for w in range(W):
+        i0 = np.flatnonzero((window == w) & (group == 0))
+        i1 = np.flatnonzero((window == w) & (group == 1))
+        if not len(i0) or not len(i1) or nb < 2:
+            continue
+        b0 = _block_means(S[:, i0].mean(1), block)                         # (nb, n_s)
+        b1 = _block_means(S[:, i1].mean(1), block)
+        se = np.sqrt(b0.var(0, ddof=1) / nb + b1.var(0, ddof=1) / nb)
+        diff[w] = b0.mean(0) - b1.mean(0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z[w] = diff[w] / se
+    n_tests = int(np.isfinite(z).sum())
+    from scipy.stats import norm
+    z_crit = float(norm.isf(alpha / 2 / max(n_tests, 1)))
+    bad = np.argwhere(np.abs(np.nan_to_num(z)) > z_crit)
+
+    # 2. profiles: pooled, per start set, per half; block bootstrap
+    lo, hi = cen_w.min(), cen_w.max()
+    edges = np.linspace(lo, hi, int(n_bins) + 1)
+    mid = 0.5 * (edges[1:] + edges[:-1])
+    win_of = np.broadcast_to(window, (n_t, M))
+
+    def prof(t_idx, chains):
+        ss = s[np.ix_(t_idx, chains)].ravel()
+        ww = win_of[np.ix_(t_idx, chains)].ravel()
+        f, lw, u, Nk = _mbar_set(ss, ww, cen_w, kap_w)
+        return _profile(ss, lw, edges), ss, lw, u, Nk, (t_idx, chains)
+
+    all_t, all_c = np.arange(n_t), np.arange(M)
+    F_pool, s_pool, lw_pool, u_pool, Nk_pool, _ = prof(all_t, all_c)
+    F_g = {g: prof(all_t, np.flatnonzero(group == g))[0] for g in (0, 1)
+           if np.any(group == g)}
+    half = n_t // 2
+    F_h = {"early": prof(np.arange(half), all_c)[0], "late": prof(np.arange(half, n_t), all_c)[0]}
+
+    def boot_profiles(chains):
+        out = []
+        starts = np.arange(0, nb * block, block)
+        for _ in range(int(n_boot)):
+            pick = rng.choice(starts, size=len(starts), replace=True)
+            t_idx = (pick[:, None] + np.arange(block)).ravel()
+            out.append(prof(t_idx, chains)[0])
+        return np.asarray(out)
+
+    if nb >= 2:
+        B_g = {g: boot_profiles(np.flatnonzero(group == g)) for g in F_g}
+        sd_g = {g: np.nanstd(B, axis=0) for g, B in B_g.items()}
+        B_pool = boot_profiles(all_c)
+        sd_pool = np.nanstd(B_pool, axis=0)
+    else:
+        sd_g = {g: np.full(len(mid), np.nan) for g in F_g}
+        sd_pool = np.full(len(mid), np.nan)
+
+    def compare(Fa, Fb, sa, sb):
+        """max |z| of two profiles (aligned by their weighted mean on common bins)."""
+        ok = np.isfinite(Fa) & np.isfinite(Fb) & np.isfinite(sa) & np.isfinite(sb) & \
+            (sa + sb > 0)
+        if ok.sum() < 3:
+            return np.nan, 0
+        w = 1.0 / (sa[ok] ** 2 + sb[ok] ** 2)
+        off = np.sum(w * (Fa[ok] - Fb[ok])) / np.sum(w)
+        zz = (Fa[ok] - Fb[ok] - off) * np.sqrt(w)
+        return float(np.max(np.abs(zz))), int(ok.sum())
+
+    if 0 in F_g and 1 in F_g:
+        z_starts, n_bins_s = compare(F_g[0], F_g[1], sd_g[0], sd_g[1])
+    else:
+        z_starts, n_bins_s = np.nan, 0
+    # halves: errors of half the run each, approximated by the pooled profile's
+    # bootstrap sd x sqrt 2 (a second bootstrap per half would double the cost)
+    z_halves, n_bins_h = compare(F_h["early"], F_h["late"], np.sqrt(2) * sd_pool,
+                                 np.sqrt(2) * sd_pool)
+    zc_prof = float(norm.isf(alpha / 2 / max(n_bins_s, n_bins_h, 1)))
+
+    # 3. overlap of the pooled windows (sorted by centre)
+    f_pool = mbar(u_pool, Nk_pool)[0]
+    O = overlap_matrix(u_pool, Nk_pool, f_pool)
+    order = np.argsort(cen_w[np.bincount(window, minlength=W) > 0])
+    neigh = np.array([O[order[i], order[i + 1]] for i in range(len(order) - 1)])
+
+    # regions on the pooled profile, probabilities and effects on the means
+    bounds = _wells(F_pool, mid, float(min_barrier))
+    reg = np.digitize(s_pool, bounds) if len(bounds) else np.zeros(len(s_pool), int)
+    n_reg = len(bounds) + 1
+    S_pool = S.reshape(-1, n_s)
+    p = np.array([np.exp(lw_pool[reg == r]).sum() if np.any(reg == r) else 0.0
+                  for r in range(n_reg)])
+    wts = np.exp(lw_pool)
+    effect = np.zeros((n_reg, n_s))
+    for r in range(n_reg):
+        inr = reg == r
+        if 0 < p[r] < 1:
+            mu_r = (wts[inr, None] * S_pool[inr]).sum(0) / p[r]
+            mu_o = (wts[~inr, None] * S_pool[~inr]).sum(0) / (1 - p[r])
+            effect[r] = p[r] * (mu_r - mu_o)
+    p_boot, eff_boot = [], []
+    if nb >= 2 and n_reg > 1:
+        starts = np.arange(0, nb * block, block)
+        for _ in range(int(n_boot)):
+            pick = rng.choice(starts, size=len(starts), replace=True)
+            t_idx = (pick[:, None] + np.arange(block)).ravel()
+            _, ss, lw, _, _, _ = prof(t_idx, all_c)
+            Sb = S[t_idx].reshape(-1, n_s)
+            rg = np.digitize(ss, bounds)
+            wb = np.exp(lw)
+            pb = np.array([wb[rg == r].sum() for r in range(n_reg)])
+            eb = np.zeros((n_reg, n_s))
+            for r in range(n_reg):
+                inr = rg == r
+                if 0 < pb[r] < 1:
+                    eb[r] = pb[r] * ((wb[inr, None] * Sb[inr]).sum(0) / pb[r]
+                                     - (wb[~inr, None] * Sb[~inr]).sum(0) / (1 - pb[r]))
+            p_boot.append(pb)
+            eff_boot.append(eb)
+    p_sd = np.std(p_boot, axis=0) if p_boot else np.full(n_reg, np.nan)
+    eff_sd = np.std(eff_boot, axis=0) if eff_boot else np.full((n_reg, n_s), np.nan)
+
+    # verdict
+    reasons = []
+    hysteresis = len(bad) > 0
+    if hysteresis:
+        reasons.append(f"start sets disagree within {len(np.unique(bad[:, 0]))} window(s) "
+                       f"beyond errors (|z| > {z_crit:.2f}), led by "
+                       + ", ".join(f"{names[j]} (w{w}, z {z[w, j]:+.1f})"
+                                   for w, j in bad[np.argsort(-np.abs(z[bad[:, 0], bad[:, 1]]))][:4]))
+    starts_ok = np.isfinite(z_starts) and z_starts <= zc_prof
+    halves_ok = np.isfinite(z_halves) and z_halves <= zc_prof
+    overlap_ok = len(neigh) > 0 and np.all(neigh >= float(min_overlap))
+    if not starts_ok:
+        reasons.append(f"start-set profiles: max |z| {z_starts:.2f} (limit {zc_prof:.2f})")
+    if not halves_ok:
+        reasons.append(f"early vs late profiles: max |z| {z_halves:.2f} (limit {zc_prof:.2f})")
+    if not overlap_ok:
+        reasons.append(f"neighbour overlap min {neigh.min() if len(neigh) else np.nan:.3f} "
+                       f"< {min_overlap}")
+    if nb < 2:
+        reasons.append(f"fewer than two blocks of {block} sweeps")
+    verdict = ("fail" if hysteresis else
+               "pass" if (starts_ok and halves_ok and overlap_ok and nb >= 2) else "inconclusive")
+    out = {"verdict": verdict, "reasons": reasons, "edges": edges, "F": F_pool,
+           "F_sd": sd_pool, "F_start": F_g, "F_start_sd": sd_g, "F_half": F_h,
+           "z_starts": z_starts, "z_halves": z_halves, "z_limit_profiles": zc_prof,
+           "within_z": z, "within_diff": diff, "z_limit_within": z_crit,
+           "overlap": O, "neighbour_overlap": neigh, "boundaries": bounds,
+           "prob": p, "prob_sd": p_sd, "effect": effect, "effect_sd": eff_sd,
+           "names": names, "cv": int(cv), "centers": cen_w, "kappa": kap_w}
+    if verbose:
+        print(f"[umbrella] CV {names[cv]}: {W} windows x starts, {n_t} sweeps, blocks of {block}")
+        print(f"   within-window start agreement: {n_tests} tests, max |z| "
+              f"{np.nanmax(np.abs(z)) if n_tests else np.nan:.2f} (limit {z_crit:.2f})")
+        print(f"   profiles: start sets max |z| {z_starts:.2f}, halves {z_halves:.2f} "
+              f"(limit {zc_prof:.2f}); neighbour overlap min "
+              f"{neigh.min() if len(neigh) else np.nan:.3f}")
+        print(f"   regions on the pooled profile (barrier >= {min_barrier} nat): {n_reg}"
+              + (f", boundaries {np.round(bounds, 4).tolist()}" if len(bounds) else "")
+              + "; P = " + ", ".join(f"{a:.3f} +- {b:.3f}" for a, b in zip(p, p_sd)))
+        print(f"   verdict: {verdict.upper()}" + (" -- " + "; ".join(reasons) if reasons else "")
+              + ("" if verdict == "pass" else " (region probabilities are not reported as weights)"))
+    return out
+
+
+def analyze_umbrella_run(result, settle=100, **kw):
+    """:func:`umbrella_analysis` of a restrained run of
+    :func:`~spased.fitting.jax_pt.run_replica_exchange` (``trace_every=1``),
+    dropping the first ``settle`` production sweeps."""
+    if int(result["settings"].get("trace_every", 1)) != 1:
+        raise ValueError("analyze_umbrella_run: run with trace_every=1 (every sweep's summaries)")
+    S, cv, c, k, win, grp = _run_arrays(result, settle)
+    return umbrella_analysis(S, cv, c, k, win, grp, names=result["summary_names"], **kw)

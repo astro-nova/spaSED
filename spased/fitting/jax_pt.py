@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-09b"
+DRIVER_REVISION = "2026-10-13a"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -262,6 +262,49 @@ def _band_parts(band):
     return lambda u: (log_ref(u), V(u))
 
 
+def _restraint(theta, bias_p, cv):
+    """Per-lane CV bias ``B(s) = -1/2 sum_j kappa_j (s_j - c_j)^2`` on the
+    linear CVs ``s = theta @ cv`` (physical ``theta``); ``bias_p = (c,
+    kappa)``, one row per lane. A function of the state only, so it is the
+    same factor ``exp(B)`` in every coordinate system."""
+    c, kappa = bias_p
+    s = jnp.matmul(theta, cv, precision=_HIGHEST)
+    return -0.5 * jnp.sum(kappa * (s - c) ** 2)
+
+
+def _restraint_np(S_cv, c, kappa):
+    """:func:`_restraint` from recorded CV values (NumPy; rows = states)."""
+    return -0.5 * np.sum(np.asarray(kappa) * (np.asarray(S_cv) - np.asarray(c)) ** 2, axis=-1)
+
+
+def _lane_logdens(band, b, bias_p=None, cv=None):
+    """A lane's target density in the band's coordinates: the tempered
+    density, times the lane's CV bias when it has one."""
+    base = _band_logdens(band, b)
+    if bias_p is None:
+        return base
+    to_theta = band["to_theta"]
+    return lambda u: base(u) + _restraint(to_theta(u), bias_p, cv)
+
+
+def _lane_args(rest, biased, parametric):
+    """Split a kernel's trailing arguments: the lane's bias arrays (when the
+    kernel was built with CVs), then the stacked band arrays and the lane's
+    band index (parametric kernels)."""
+    i = 0
+    bias_p = None
+    if biased:
+        bias_p, i = rest[0], 1
+    if parametric:
+        return bias_p, rest[i], rest[i + 1]
+    return bias_p, None, None
+
+
+def _lane_axes(biased, parametric):
+    """vmap axes of the trailing kernel arguments (see :func:`_lane_args`)."""
+    return ((0,) if biased else ()) + ((None, 0) if parametric else ())
+
+
 def _transport_maps(kind):
     """``(forward, inverse)`` of one slot's map ``A`` in the common
     coordinates, as functions ``(S, static, z) -> w`` / ``(S, static, w) ->
@@ -350,7 +393,8 @@ def _metric_maps(sig, U, s):
     return (lambda z: sig * proj(z, s)), (lambda u: proj(u / sig, s_inv))
 
 
-def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None):
+def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None,
+                  bias_p=None, cv=None):
     """Collective slice moves after the gradient-based transitions. Extra
     outputs: the state before the slice moves (to separate the kernel's
     displacement from the slice moves'); ``V`` and the summaries ``theta @
@@ -362,7 +406,9 @@ def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None
 
     With ``slice_cfg["prepare"]`` (emulator conditional tables; only set when
     no slice pattern moves a shared parameter) the tables are evaluated once
-    at the start and reused by every slice trial."""
+    at the start and reused by every slice trial. ``bias_p`` / ``cv``: the
+    lane's CV bias (:func:`_restraint`), part of the slice moves' density
+    and of the collected gradient; ``V`` stays unbiased."""
     theta_kernel = theta
     if slice_cfg is not None:
         from .jax_sampling import _slice_sweep
@@ -376,7 +422,10 @@ def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None
 
         def dens(th):
             v = V_fn(th)
-            return phys_ref(th) + b * v, v
+            lp = phys_ref(th) + b * v
+            if bias_p is not None:
+                lp = lp + _restraint(th, bias_p, cv)
+            return lp, v
 
         theta, _, _, (_, V_end) = _slice_sweep(
             key, theta, slice_cfg["patterns"], slice_cfg["n_per"], dens, slice_cfg["lo"],
@@ -388,25 +437,29 @@ def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None
     if not collect:
         return theta, extra
     u = band["to_u"](theta)
-    return theta, extra + (u, jax.grad(_band_logdens(band, b))(u))
+    return theta, extra + (u, jax.grad(_lane_logdens(band, b, bias_p, cv))(u))
 
 
 def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, dtype,
-                       collect=False, parametric=False, summary=None):
+                       collect=False, parametric=False, summary=None, cv=None):
     """Vmapped local move for one preconditioner band: ``n_local`` NUTS
     transitions on ``log_ref(u) + beta V(u)`` from the physical state (in the
     replica's adapted metric, :func:`_metric_maps`), then optional collective
     slice moves in physical coordinates. ``parametric``: one kernel for every
     band with the same structure; last arguments: every band's arrays stacked
     (shared by the batch) and each replica's band index, so a batch can mix
-    bands."""
+    bands. ``cv`` ``(ndim, m)``: the kernel takes each lane's restraint
+    ``(c, kappa)`` (``(m,)`` each) after the metric arrays and samples the
+    tempered density times ``exp(B(theta @ cv))`` (:func:`_restraint`)."""
     imm = jnp.ones(ndim, dtype=dtype)
+    biased = cv is not None
 
-    def one(key, theta, eps, b, sig, U, s, P_all=None, bidx=None):
+    def one(key, theta, eps, b, sig, U, s, *rest):
+        bias_p, P_all, bidx = _lane_args(rest, biased, parametric)
         bd = _replica_band(band, P_all, bidx)
         to_u, to_theta = bd["to_u"], bd["to_theta"]
         fwd, inv = _metric_maps(sig, U, s)
-        logdens = _band_logdens(bd, b)
+        logdens = _lane_logdens(bd, b, bias_p, cv)
         lz = lambda z: logdens(fwd(z))
         kernel = blackjax.nuts(lz, eps, imm, max_num_doublings=int(max_tree_depth))
         state = blackjax.mcmc.nuts.init(inv(to_u(theta)), lz)
@@ -424,14 +477,14 @@ def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, 
         (state, acc, nl, dv), _ = jax.lax.scan(
             body, init, jax.random.split(k_nuts, int(n_local)))
         theta, extra = _finish_local(k_slice, to_theta(fwd(state.position)), b, slice_cfg,
-                                     V_theta, bd, collect, summary)
+                                     V_theta, bd, collect, summary, bias_p, cv)
         return (theta, acc / n_local, nl, dv) + extra
 
-    return jax.jit(jax.vmap(one, in_axes=(0,) * 7 + ((None, 0) if parametric else ())))
+    return jax.jit(jax.vmap(one, in_axes=(0,) * 7 + _lane_axes(biased, parametric)))
 
 
 def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
-                     parametric=False, summary=None, per_lane=False):
+                     parametric=False, summary=None, per_lane=False, cv=None):
     """Like :func:`_make_local_kernel`, with ``n_local`` fixed-length HMC
     transitions: fresh momentum, ``L`` leapfrog steps (one ``L`` for the
     whole batch, so no replica waits for another), Metropolis correction on
@@ -439,13 +492,15 @@ def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
     changes); exact for any ``L`` chosen independently of the state.
     ``per_lane``: ``L`` per replica (simulated tempering, where a batch mixes
     the whole ladder); the batch runs to its largest ``L``, finished lanes
-    masked."""
+    masked. ``cv``: per-lane CV restraints as in :func:`_make_local_kernel`."""
+    biased = cv is not None
 
-    def one(key, theta, eps, b, L, sig, U, s, P_all=None, bidx=None):
+    def one(key, theta, eps, b, L, sig, U, s, *rest):
+        bias_p, P_all, bidx = _lane_args(rest, biased, parametric)
         bd = _replica_band(band, P_all, bidx)
         to_u, to_theta = bd["to_u"], bd["to_theta"]
         fwd, inv = _metric_maps(sig, U, s)
-        logdens = _band_logdens(bd, b)
+        logdens = _lane_logdens(bd, b, bias_p, cv)
         vg = jax.value_and_grad(lambda z: logdens(fwd(z)))
         z = inv(to_u(theta))
         lp, g = vg(z)
@@ -484,15 +539,15 @@ def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
         (z, lp, g, acc, nl, dv), _ = jax.lax.scan(
             body, init, jax.random.split(k_hmc, int(n_local)))
         theta, extra = _finish_local(k_slice, to_theta(fwd(z)), b, slice_cfg, V_theta,
-                                     bd, collect, summary)
+                                     bd, collect, summary, bias_p, cv)
         return (theta, acc / n_local, nl, dv) + extra
 
     return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, 0 if per_lane else None, 0, 0, 0)
-                            + ((None, 0) if parametric else ())))
+                            + _lane_axes(biased, parametric)))
 
 
 def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
-                      parametric=False, summary=None, per_lane=False):
+                      parametric=False, summary=None, per_lane=False, cv=None):
     """Like :func:`_make_hmc_kernel`, with Metropolis-adjusted microcanonical
     (isokinetic) dynamics (MAMS; Robnik, Cohn-Gordon & Seljak 2025): the
     velocity has unit norm, a full refresh per trajectory, leapfrog
@@ -501,13 +556,16 @@ def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
     correction on ``-ln p`` plus the accumulated kinetic-energy change.
     ``eps`` is in HMC-equivalent units (distance per step ``eps sqrt(d)``),
     so step sizes, integration times and leapfrog counts are comparable with
-    HMC; ``L`` steps for the whole batch (``per_lane``: per replica)."""
+    HMC; ``L`` steps for the whole batch (``per_lane``: per replica).
+    ``cv``: per-lane CV restraints as in :func:`_make_local_kernel`."""
+    biased = cv is not None
 
-    def one(key, theta, eps, b, L, sig, U, s, P_all=None, bidx=None):
+    def one(key, theta, eps, b, L, sig, U, s, *rest):
+        bias_p, P_all, bidx = _lane_args(rest, biased, parametric)
         bd = _replica_band(band, P_all, bidx)
         to_u, to_theta = bd["to_u"], bd["to_theta"]
         fwd, inv = _metric_maps(sig, U, s)
-        logdens = _band_logdens(bd, b)
+        logdens = _lane_logdens(bd, b, bias_p, cv)
         vg = jax.value_and_grad(lambda z: logdens(fwd(z)))
         z = inv(to_u(theta))
         lp, g = vg(z)
@@ -564,11 +622,11 @@ def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
         (z, lp, g, acc, nl, dv), _ = jax.lax.scan(
             body, init, jax.random.split(k_mams, int(n_local)))
         theta, extra = _finish_local(k_slice, to_theta(fwd(z)), b, slice_cfg, V_theta,
-                                     bd, collect, summary)
+                                     bd, collect, summary, bias_p, cv)
         return (theta, acc / n_local, nl, dv) + extra
 
     return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, 0 if per_lane else None, 0, 0, 0)
-                            + ((None, 0) if parametric else ())))
+                            + _lane_axes(biased, parametric)))
 
 
 def _fit_metric(X, G, rank, cutoff=2.0, max_stretch=30.0, shrinkage=5.0):
@@ -772,7 +830,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                      metric="fixed", metric_rank=16, metric_window=32, metric_cutoff=2.0,
                      metric_max_stretch=30.0, metric_shrinkage=5.0, keep_warmup_states=0,
                      shared_kernel=True, transport="inherit", transport_probability=0.5,
-                     exchange=True, extra_move=None,
+                     exchange=True, extra_move=None, bias="inherit",
                      stop_after_sweeps=None, call_start=None, compilation_cache=True,
                      rng_seed=0, verbose=1):
     """Adaptive non-reversible replica exchange on a generic target.
@@ -967,6 +1025,20 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         (also in warmup traces). Not part of the checkpoint: pass the same
         callable when continuing. With it, every sweep draws one more JAX
         key, so runs with and without it follow different random streams.
+    bias : "inherit", dict or None
+        Per-slot restraints on linear CVs (umbrella windows; fixed-temperature
+        runs only, ``exchange=False``): ``{"cv": summary column indices (m,),
+        "center": (N, m), "kappa": (N, m)}``. Slot ``k`` samples ``q
+        exp(beta_k V) exp(B_k(s))`` with ``s = theta @ A[:, cv]`` (``A`` the
+        target's summary matrix, physical ``theta``) and ``B_k(s) = -1/2
+        sum_j kappa_kj (s_j - c_kj)^2``; slot 0 (the reference) must have
+        ``kappa = 0``. The restraint enters the kernels as per-lane arrays
+        (one compiled kernel for every window), the slice moves, the metric
+        statistics and the independence proposals; recorded ``V`` stays
+        unbiased, and the summaries carry the CVs, so the windows can be
+        reweighted afterwards (:mod:`.jax_umbrella`). Stored in the result
+        (``"bias"``); ``"inherit"``: the bias of ``continue_from`` (none for
+        a fresh run). Not with swaps, transport or ``extra_move``.
     keep_warmup_states : int
         If > 0, every ``keep_warmup_states``-th sweep of each ladder round's
         second half keeps every slot's physical state after the local moves
@@ -1040,6 +1112,34 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     A_sum = target.get("summary_matrix")
     A_sum = np.eye(ndim) if A_sum is None else np.asarray(A_sum, dtype=np.float64)
     A_dev = jnp.asarray(A_sum, dtype=dtype)       # V and summaries come out of the local kernels
+    # ---- per-slot CV restraints (umbrella windows) ---------------------------
+    if isinstance(bias, str):
+        if bias != "inherit":
+            raise ValueError("bias must be 'inherit', a dict or None")
+        bias = (continue_from or {}).get("bias")
+    bias_rec, cv_dev, cv_key = None, None, None
+    if bias is not None:
+        if exchange:
+            raise ValueError("bias: restrained windows are fixed-temperature runs "
+                             "(exchange=False, from a fixed-temperature start)")
+        if extra_move is not None:
+            raise ValueError("bias: not with extra_move (it would ignore the restraint)")
+        cv_cols = np.atleast_1d(np.asarray(bias["cv"], dtype=int))
+        if cv_cols.min() < 0 or cv_cols.max() >= A_sum.shape[1]:
+            raise ValueError("bias['cv']: summary column indices out of range")
+        b_c = np.atleast_2d(np.asarray(bias["center"], dtype=float))
+        b_k = np.atleast_2d(np.asarray(bias["kappa"], dtype=float))
+        if b_c.shape != b_k.shape or b_c.shape[1] != cv_cols.size:
+            raise ValueError("bias: center and kappa need shape (n_slots, len(cv))")
+        if np.any(b_k < 0) or np.any(b_k[0] != 0):
+            raise ValueError("bias: kappa must be >= 0, and 0 at slot 0 (the reference)")
+        A_cv = A_sum[:, cv_cols]
+        cv_dev = jnp.asarray(A_cv, dtype=dtype)
+        cv_key = ("cv", cv_cols.size, hash(np.ascontiguousarray(A_cv).tobytes()))
+        bias_rec = {"cv": cv_cols, "center": b_c, "kappa": b_k}
+        for lab in ("window", "group"):          # chain labels (jax_umbrella), carried along
+            if bias.get(lab) is not None:
+                bias_rec[lab] = np.asarray(bias[lab], dtype=int)
     extras = dict(result_extras or {})
     reestimate_after = tuple(int(r) for r in (reestimate_after or ()))
     if reestimate_after:
@@ -1092,15 +1192,18 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
 
     def kernels():
         if band_P is not None:
-            k = cached(("nuts", "shared", int(n_local), int(max_tree_depth), k_rank, collect),
+            k = cached(("nuts", "shared", int(n_local), int(max_tree_depth), k_rank, collect,
+                        cv_key),
                        lambda: _make_local_kernel(bands[0], target.get("slice"), V_theta,
                                                   int(n_local), max_tree_depth, ndim, dtype,
-                                                  collect, parametric=True, summary=A_dev))
+                                                  collect, parametric=True, summary=A_dev,
+                                                  cv=cv_dev))
             return [k] * len(bands)
-        return [cached(("nuts", i, int(n_local), int(max_tree_depth), k_rank, collect),
+        return [cached(("nuts", i, int(n_local), int(max_tree_depth), k_rank, collect, cv_key),
                        lambda b=b: _make_local_kernel(b, target.get("slice"), V_theta,
                                                       int(n_local), max_tree_depth, ndim,
-                                                      dtype, collect, summary=A_dev))
+                                                      dtype, collect, summary=A_dev,
+                                                      cv=cv_dev))
                 for i, b in enumerate(bands)]
 
     def hmc_kernels():
@@ -1108,13 +1211,14 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             return None
         make = _make_mams_kernel if local_kernel == "mams" else _make_hmc_kernel
         if band_P is not None:
-            k = cached((local_kernel, "shared", int(n_local), k_rank, collect),
+            k = cached((local_kernel, "shared", int(n_local), k_rank, collect, cv_key),
                        lambda: make(bands[0], target.get("slice"), V_theta, int(n_local),
-                                    dtype, collect, parametric=True, summary=A_dev))
+                                    dtype, collect, parametric=True, summary=A_dev,
+                                    cv=cv_dev))
             return [k] * len(bands)
-        return [cached((local_kernel, i, int(n_local), k_rank, collect),
+        return [cached((local_kernel, i, int(n_local), k_rank, collect, cv_key),
                        lambda b=b: make(b, target.get("slice"), V_theta, int(n_local),
-                                        dtype, collect, summary=A_dev))
+                                        dtype, collect, summary=A_dev, cv=cv_dev))
                 for i, b in enumerate(bands)]
 
     if lvl >= 1 and len(bands) > 1:
@@ -1240,6 +1344,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                   + f"; {n_weighted} replicas start from weighted reference draws")
     for k in ("setup", "compile", "warmup", "production", "reestimation"):
         timing.setdefault(k, 0.0)
+    if bias_rec is not None and bias_rec["center"].shape[0] != len(betas):
+        raise ValueError(f"bias: {bias_rec['center'].shape[0]} rows for {len(betas)} slots")
 
     # ---- adapted metric per slot (identity = the band coordinates) ----------
     def identity_metric(n):
@@ -1293,6 +1399,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         family = (continue_from or {}).get("transport")
     else:
         family = transport
+    if family is not None and bias_rec is not None:
+        raise ValueError("bias: not with transport swaps")
     tr_fn, tr_key, tr_static = None, None, None
     tr_chunk = max(1, batch_size // 2)       # four density evaluations per pair
     if family is not None:
@@ -1491,6 +1599,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             Vp, Sp = observe_all(jnp.asarray(prop, dtype=dtype))
             with np.errstate(invalid="ignore"):
                 logr = betas[idx] * (Vp - V[idx])
+                if bias_rec is not None:
+                    cc, kk, cv = bias_rec["center"][idx], bias_rec["kappa"][idx], bias_rec["cv"]
+                    logr = (logr + _restraint_np(Sp[:, cv], cc, kk)
+                            - _restraint_np(S_cur[idx][:, cv], cc, kk))
             logr = np.where(np.isnan(logr), -np.inf, logr)
             indep_p[idx] = np.exp(np.minimum(0.0, logr))
             take = np.log(rng.uniform(size=len(idx))) < logr
@@ -1514,7 +1626,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             L = batch_length(idx) if (hmc_now and T_hmc is not None) else None
             kind = local_kernel if L is not None else "nuts"
             shape = (kind, "shared" if band_P is not None else int(band), int(P), k_rank,
-                     collect)
+                     collect, cv_key)
             if lvl >= 1 and shape not in seen_shapes:
                 _note(f"[replica exchange] compiling the local move ({kind}) for "
                       + ("all bands" if band_P is not None
@@ -1527,6 +1639,9 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                     jnp.asarray(eps[pidx], dtype=dtype), jnp.asarray(betas[pidx], dtype=dtype))
             extra_P = ((band_P, jnp.asarray(band_of[pidx], dtype=jnp.int32))
                        if band_P is not None else ())
+            if bias_rec is not None:
+                extra_P = ((jnp.asarray(bias_rec["center"][pidx], dtype=dtype),
+                            jnp.asarray(bias_rec["kappa"][pidx], dtype=dtype)),) + extra_P
             try:
                 if L is None:
                     res = local_fns[band](*args, *mets, *extra_P)
@@ -1708,6 +1823,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                             "exchange": bool(exchange),
                             "driver_revision": DRIVER_REVISION},
                "transport": family, "warmup_end": warmup_end,
+               "bias": (None if bias_rec is None
+                        else {k: np.array(v, copy=True) for k, v in bias_rec.items()}),
                "ladder_capped": any(r.get("capped", False) for r in rounds)}
         if rec is not None:
             for k, v in rec.items():
@@ -3014,7 +3131,7 @@ def fixed_temperature_start(result, slots, theta, match_steps=True, burn_in=0,
     out = {k: v for k, v in result.items()
            if k not in _PRODUCTION_RECORDS and k not in ("state", "betas", "step_size",
                                                           "n_replicas", "timing",
-                                                          "warmup_end")}
+                                                          "warmup_end", "bias")}
     out.update(betas=betas[keep], step_size=eps, n_replicas=n, timing={}, state=state,
                source_slots=slots)
     if phase == "warmup":

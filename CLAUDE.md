@@ -19,15 +19,18 @@ State (2026-10-09):
   with per-temperature low-rank metrics, collective slice moves, and the
   execution speedups. No tested change yet gives adequate global mixing.
 - **Driver:** non-reversible replica exchange (`jax_pt.py`). Non-reversible
-  simulated tempering (`jax_st.py`, N3) failed its N3b screen (2026-10-10:
-  0 tours in 3 h on the TNG galaxy); not adopted, N3c not run.
+  simulated tempering (`jax_st.py`, N3) failed its N3b gate on the prior
+  temperature path (2026-10-10: 0 tours in 3 h on the TNG galaxy; NRPT
+  also 0); cause under CPU diagnosis; N3c not run. NRST stays as a
+  candidate driver for other level families.
 - **The two test images fail for different reasons:**
   - the TNG galaxy is limited by the tempering path's length;
   - the AGN host by a galaxy-wide level that relaxes too slowly at a bottleneck
     temperature.
 - **Open lines:**
   - the AGN bottleneck (A3b: fixed-temperature relaxation tests; the
-    bound-anchored scale move was dropped after the A3e screen);
+    stand-alone bound-anchored scale move was dropped after the A3e
+    screen, an NCMC driving-step form remains possible);
   - a structured variational reference (V2);
   - review2's lines (plan Phase 3c):
     - a bounded umbrella study (restrained windows + MBAR) at the AGN
@@ -199,8 +202,10 @@ spased/
                             # chains from stored states, in the run's adaptation or
                             # re-adapted without swaps (local relaxation diagnostic);
                             # extra_move: an exact extra per-sweep move after the local
-                            # kernels, e.g. compensated moves; DRIVER_REVISION in result
-                            # settings), run_replica_exchange
+                            # kernels, e.g. compensated moves; bias=: per-slot restraints
+                            # on summary-matrix CVs in fixed-beta runs (umbrella windows,
+                            # per-lane arrays, one kernel for all windows, V unbiased);
+                            # DRIVER_REVISION in result settings), run_replica_exchange
                             # (scene: reference q = exact prior or prior minus unsampleable spatial
                             # priors, or experimentally a diagonal Gaussian in a band's sampler
                             # coordinates, reference={"gaussian_u": (mu, var)}, the V0c pilot; reestimate= experimental per-band preconditioner re-estimation;
@@ -220,6 +225,12 @@ spased/
                             # frozen validation via directional acceptance over tested edges,
                             # production frozen; regeneration at (0, -1)),
                             # run_simulated_tempering, ratio_ess, compare_tempering, st_report
+    jax_umbrella.py         # restrained windows along one CV (U0, plan Phase 3c; NumPy):
+                            # origin labels, front_slot, select_cv (origin difference;
+                            # tau_int where groups are degenerate), window_centers/starts,
+                            # umbrella_start, MBAR + overlap, window_check/adjust_kappa,
+                            # umbrella_analysis (start/half profiles, within-window
+                            # agreement, regions, verdict); evaluation evidence only
     jax_compensated.py      # compensated collective moves (experimental F2 prototype, todo/new_plan.md
                             # map B draft 3): feature-preserving map (per-pixel Newton solve on damped
                             # features P log f + Lambda c, stability screen of the settings; separate
@@ -309,7 +320,7 @@ This replaced the old physical-units `lambda` (2026-09-26): a value from an olde
 python -m pytest tests/
 ```
 
-The suite covers only the sampler code still under development: `test_replica_exchange.py` (NRPT driver, production configuration: HMC + low-rank metric + slice moves; toy targets with known answers, exact stop/resume, scene smoke tests), `test_simulated_tempering.py` (NRST) and `test_slice_moves.py`. Tests of finished or abandoned functionality (spectral modules, FSPS parity, emulator, amplitude map, scene contracts, upstream 1D Prospector, transport, SMC, compensated moves, shared coupling) were removed on 2026-10-09 and live in git history (commit `c7e99de`); restore one with `git show c7e99de:tests/<file>` when that code changes again. Built tables live in `$SPASED_DATA` (default `~/.spased`): `python scripts/build_spased_data.py prospector-alpha --zred <z>`. `sedpy` on PyPI is a different package; install `astro-sedpy`.
+The suite covers only the sampler code still under development: `test_replica_exchange.py` (NRPT driver, production configuration: HMC + low-rank metric + slice moves; toy targets with known answers, exact stop/resume, scene smoke tests), `test_simulated_tempering.py` (NRST), `test_umbrella.py` (bias hook, MBAR, umbrella analysis) and `test_slice_moves.py`. Tests of finished or abandoned functionality (spectral modules, FSPS parity, emulator, amplitude map, scene contracts, upstream 1D Prospector, transport, SMC, compensated moves, shared coupling) were removed on 2026-10-09 and live in git history (commit `c7e99de`); restore one with `git show c7e99de:tests/<file>` when that code changes again. Built tables live in `$SPASED_DATA` (default `~/.spased`): `python scripts/build_spased_data.py prospector-alpha --zred <z>`. `sedpy` on PyPI is a different package; install `astro-sedpy`.
 
 ## Dependencies
 
