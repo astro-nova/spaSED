@@ -109,6 +109,37 @@ def test_hidden_bimodal_coordinate_fails_the_scan():
     assert mixed["verdict"] == "pass", mixed["reasons"]
 
 
+def test_relaxing_or_slow_summaries_are_not_hysteresis():
+    """Start sets that converge (a gap decaying within the run) and a summary
+    slower than the run are inconclusive, never a fail; the autocorrelation-
+    aware errors keep a slow AR(1) summary from looking like a disagreement."""
+    rng = np.random.default_rng(4)
+    W, n = 8, 400
+    centers = np.linspace(-1.5, 1.5, W)
+    kappa = np.full(W, 1.0 / (centers[1] - centers[0]) ** 2)
+    win = np.repeat(np.arange(W), 2)
+    grp = np.tile([0, 1], W)
+    s_grid = np.linspace(-4, 4, 8001)
+    s = np.concatenate([_window_draws(rng, s_grid, -0.5 * s_grid ** 2, centers, kappa, n)
+                        for _ in (0, 1)]).reshape(2, W, n).transpose(1, 0, 2).reshape(2 * W, n).T
+    t = np.arange(n)[:, None]
+    # relaxing: the two start sets begin at -/+3 and converge with time constant 40 sweeps
+    y = np.where(grp == 0, -3.0, 3.0)[None, :] * np.exp(-t / 40.0) + 0.3 * rng.standard_normal((n, 2 * W))
+    out = umbrella_analysis(np.stack([s, y], 2), 0, centers[win], kappa[win], win, grp,
+                            names=["s", "y"], block=20, n_boot=40, verbose=False)
+    assert out["verdict"] == "inconclusive", out["reasons"]
+    assert any("stationary" in r or "relaxing" in r for r in out["reasons"])
+    assert out["drifting"][:, 1].any()
+    # slow: an AR(1) summary with tau ~ 400 sweeps (about the run length), same law for both sets
+    ar = np.zeros((n, 2 * W))
+    for i in range(1, n):
+        ar[i] = 0.995 * ar[i - 1] + 0.1 * rng.standard_normal(2 * W)
+    out = umbrella_analysis(np.stack([s, ar], 2), 0, centers[win], kappa[win], win, grp,
+                            names=["s", "slow"], block=20, n_boot=40, verbose=False)
+    assert out["verdict"] == "inconclusive", out["reasons"]
+    assert any("too slow" in r or "stationary" in r for r in out["reasons"])
+
+
 def _synthetic_pt_record(seed=3, n=4000, N=6):
     """Replica identities with origin groups, per-slot summaries in which
     summary 1 carries the origin at slot 2, and a slow summary 2 at beta = 1."""

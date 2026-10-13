@@ -1,4 +1,4 @@
-# === U2 start pool at beta = 1 from independent starts (GPU, ~10-20 min; TNG galaxy) ===
+# === U2 start pool at beta = 1 from independent starts (GPU, ~10 min multistart + 10-20 min; TNG) ===
 # Why: at beta = 1 the pilot has no second start set. Without tours every beta = 1 state descends
 # from the pilot's cold start (the reference optimum), and the plan's "reference-origin" states sit
 # at beta 0.007-0.03, ~90 window spacings away. Codex (review2 2.1) asks for independently
@@ -12,47 +12,84 @@
 import os, glob, time, pickle, numpy as np
 import spased.fitting.jax_pt as jpt
 
-REF = None              # path of saved multistart optima; None: search the usual names below
-RUN_MULTISTART = False  # True: compute them now (run_multistart_optimize, the documented step 1) and
-                        # save as ref_{TAG}.pkl; GPU time unknown on this image -> ask before a long run
+REF = None              # path of saved multistart optima (e.g. the pt_reference_theta file); None:
+                        # search the usual names below
+RUN_MULTISTART = True   # compute them now (run_multistart_optimize from dispersed starts, ~10 min) and
+                        # save as ref_{TAG}.pkl; used only when no optima file exists
 N_STARTS, N_CHAINS, N_RELAX, BUDGET_MIN = 10, 16, 150, 25
 with open(f"pt_pilot_{TAG}.pkl", "rb") as f:
     pt = pickle.load(f)
 if REF is None:
-    found = [p for p in (f"ref_{TAG}.pkl", f"ref_{TAG}_native.pkl") if os.path.exists(p)]
+    found = [p for p in (f"ref_{TAG}.pkl", f"ref_{TAG}_native.pkl")
+             + tuple(sorted(glob.glob(f"pt_reference_theta*{TAG}*"))) if os.path.exists(p)]
     REF = found[0] if found else None
 if REF is None and RUN_MULTISTART:
-    from spased.fitting.jax_sampling import run_multistart_optimize
+    from spased.fitting.jax_sampling import run_multistart_optimize, make_map_starts
     model.set_parameters(pt["theta_ref"])
     t0 = time.time()
-    ref = run_multistart_optimize(obs_list, model, sm, spatial_priors=spatial_priors,
-                                  n_starts=N_STARTS, set_best=False)
+    # dispersed starts only: the current point is the pilot's reference, where start set 1 comes from
+    starts = make_map_starts(model, n_starts=N_STARTS, include_current=False)
+    ref = run_multistart_optimize(obs_list, model, sm, starts=starts,
+                                  spatial_priors=spatial_priors, set_best=False)
     REF = f"ref_{TAG}.pkl"
     with open(REF, "wb") as f:
-        pickle.dump({"distinct": [{k: r[k] for k in ("theta_map", "log_posterior")}
-                                  for r in ref["distinct"]],
+        # every start's own optimum (independent sources for the pool), plus the grouping summary
+        pickle.dump({"results": [{k: r[k] for k in ("label", "theta_map", "log_posterior")}
+                                 for r in ref["results"]],
                      "n_distinct": ref["n_distinct"],
-                     "optima_lnp": [r["log_posterior"] for r in ref["distinct"]]}, f)
-    print(f"multistart: {(time.time() - t0) / 60:.1f} min, {ref['n_distinct']} distinct optima; saved {REF}")
+                     "optima_lnp": [r["log_posterior"] for r in ref["distinct"]],
+                     "include_current": False}, f)
+    print(f"multistart: {(time.time() - t0) / 60:.1f} min, {len(ref['results'])} optima from dispersed "
+          f"starts ({ref['n_distinct']} distinct); saved {REF}")
 if REF is None:
     cand = sorted(set(glob.glob(f"*{TAG}*.pkl")) - {f"pt_pilot_{TAG}.pkl"})
     raise FileNotFoundError(
         f"no multistart optima for TAG={TAG!r} (looked for ref_{TAG}.pkl, ref_{TAG}_native.pkl). "
         f"Set REF to the file that holds them (a run_multistart_optimize result, or a dict with an "
         f"(n, ndim) array), or RUN_MULTISTART = True. .pkl files here with '{TAG}' in the name: {cand}")
-with open(REF, "rb") as f:
-    ref = pickle.load(f)
-model.set_parameters(pt["theta_ref"])
-# optima: a run_multistart_optimize result ("distinct" entries with theta_map) or a saved array
-if "distinct" in ref:
-    opt = np.stack([np.asarray(r["theta_map"], float) for r in ref["distinct"]])
-elif "results" in ref:
-    opt = np.stack([np.asarray(r["theta_map"], float) for r in ref["results"]])
+if REF.endswith((".npy", ".npz")):
+    ref = np.load(REF, allow_pickle=True)
+    ref = dict(ref) if isinstance(ref, np.lib.npyio.NpzFile) else {"array": ref}
 else:
-    cand = [k for k, v in ref.items() if np.ndim(v) == 2 and np.shape(v)[1] == model.ndim]
-    assert cand, f"no optima in {REF}; keys: {list(ref)}"
-    opt = np.asarray(ref[cand[0]], float)
-    print(f"optima from {REF}['{cand[0]}']")
+    with open(REF, "rb") as f:
+        ref = pickle.load(f)
+    if not isinstance(ref, dict):
+        ref = {"array": np.asarray(ref)}
+model.set_parameters(pt["theta_ref"])
+
+
+def find_optima(d, path=""):
+    """Optima in a saved object: run_multistart_optimize entries ('results' preferred: every
+    start's own optimum; else 'distinct'), or an (n, ndim) array; one level of nesting."""
+    for key in ("results", "distinct"):
+        if key in d and len(d[key]) and isinstance(d[key][0], dict) and "theta_map" in d[key][0]:
+            labels = [r.get("label", "") for r in d[key]]
+            return np.stack([np.asarray(r["theta_map"], float) for r in d[key]]), labels, path + key
+    for k, v in d.items():
+        if np.ndim(v) == 2 and np.shape(v)[1] == model.ndim:
+            return np.asarray(v, float), [""] * len(v), path + str(k)
+    for k, v in d.items():
+        if isinstance(v, dict):
+            out = find_optima(v, path + f"{k}/")
+            if out is not None:
+                return out
+    return None
+
+
+hit = find_optima(ref)
+print(f"{REF}: keys {list(ref)}")
+assert hit is not None, (f"no optima in {REF} (one theta of length ndim is the reference alone, not a "
+                         "multistart); set RUN_MULTISTART = True with REF = None instead")
+opt, labels, where = hit
+assert opt.shape[1] == model.ndim, f"{REF}: optima of length {opt.shape[1]}, model ndim {model.ndim}"
+# drop the current-point start and anything at the pilot's reference (start set 1 comes from there)
+scale = np.asarray(model.layout.prior_scales(), float)
+d_ref = np.sqrt(np.mean(((opt - np.asarray(pt["theta_ref"])) / scale) ** 2, axis=1))
+indep = np.array([lab != "current" for lab in labels]) & (d_ref > 0.05)
+print(f"optima from {where}: {len(opt)}; distance to the pilot's reference (RMS prior scales) "
+      f"{np.round(d_ref, 3).tolist()}; kept {indep.sum()} independent ones")
+opt = opt[indep]
+assert len(opt), "no optimum independent of the pilot's reference: set RUN_MULTISTART = True, REF = None"
 print(f"{len(opt)} optima; {N_CHAINS} chains cycle through them")
 N = int(pt["n_replicas"])
 theta = opt[np.arange(N_CHAINS) % len(opt)]

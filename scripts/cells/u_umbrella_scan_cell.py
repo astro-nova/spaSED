@@ -8,10 +8,11 @@
 #            pilot slot's own step size, metric and leapfrog count: seconds per sweep, acceptance under
 #            the restraint, restraint displacement and mean force -> the frozen kappa (plan rule), and
 #            the projected cost of the next stages.
-#   "adapt"  (GPU, ~20-40 min; see the projection): fixed-temperature warmup per window (step sizes,
-#            metric, integration times re-adapted with the restraint, rounds WARM) from the timing
-#            run's end states, then N_SHORT production sweeps: the per-window check and a preliminary
-#            look at start-set agreement (blocks of 10; not a verdict).
+#   "adapt"  (GPU, ~25 min on the AGN host; see the projection): fixed-temperature warmup per window
+#            (step sizes, metric, integration times re-adapted with the restraint from the pilot
+#            slot's, rounds WARM) from the timing run's end states, then N_SHORT production sweeps: the
+#            per-window check and a preliminary look at start-set agreement (blocks of 10; not a
+#            verdict). Stops resumably at its budget: rerun the stage to continue.
 #   "full"   (GPU, capped at CAP_H; ask before more): continues the adapt run to SETTLE + KEEP
 #            production sweeps, then the analysis and verdict (pass / fail = hysteresis / inconclusive).
 # Scans are evaluation evidence, never a stop rule (plan Phase 3c).
@@ -113,16 +114,20 @@ elif STAGE == "timing":
     kap_new, raised = ju.adjust_kappa(chk)
     t = res["timing"]
     sps = chk["seconds_per_sweep"]
-    n_cal = WARM[0] // 4 + WARM[1] // 4                      # NUTS calibration sweeps (fraction 0.25)
-    adapt_min = (sum(WARM) + STEP_SWEEPS + N_SHORT + 2 * n_cal) * sps / 60
-    full_min = (SETTLE + KEEP - N_SHORT) * sps / 60
+    # NUTS calibration sweeps after every metric refit (each phase: max(min, fraction x length));
+    # U1 measured: NUTS ~5-6x an HMC sweep, re-adapted HMC ~1.4x the pilot slot's
+    frac, n_min = float(kw.get("hmc_calibration_fraction", 0.25)), int(kw.get("hmc_calibration_min", 4))
+    n_cal = sum(max(n_min, int(np.ceil(frac * n))) for n in tuple(WARM) + (STEP_SWEEPS,))
+    n_hmc = sum(WARM) + STEP_SWEEPS + N_SHORT - n_cal
+    adapt_min = (1.4 * n_hmc + 6.0 * n_cal) * sps / 60 + 4.0          # + ~4 min compilation
+    full_min = 1.4 * (SETTLE + KEEP - N_SHORT) * sps / 60
     print(f"\ntiming: compile {t['compile'] / 60:.1f} min, {sps:.2f} s/sweep for {len(P['starts']['theta'])} "
           f"chains (pilot: {s_pilot:.1f} s for {pt['n_replicas']}); acceptance median "
           f"{np.nanmedian(chk['acceptance']):.2f} (pilot slot step size, restraint on)")
     print(f"kappa rule: {len(raised)} window(s) raised" + (f" ({raised.tolist()})" if len(raised) else "")
           + f"; frozen kappa {np.round(kap_new, 4).tolist()}")
-    print(f"projected: 'adapt' ~{adapt_min:.0f} min (NUTS calibration counted twice), 'full' ~{full_min:.0f} "
-          f"min more (cap {60 * CAP_H:.0f})")
+    print(f"projected: 'adapt' ~{adapt_min:.0f} min ({n_cal} NUTS calibration sweeps at ~6x), 'full' "
+          f"~{full_min:.0f} min more (cap {60 * CAP_H:.0f})")
     P.update(kappa_frozen=kap_new, timing=chk, timing_theta=np.asarray(res["state"]["theta"])[1:],
              projected_min={"adapt": adapt_min, "full": full_min})
     with open(PLAN, "wb") as f:
@@ -136,7 +141,7 @@ elif STAGE == "adapt":
         P = pickle.load(f)
     st = dict(P["starts"], theta=P["timing_theta"])          # restrained 20 sweeps already
     start = ju.umbrella_start(pt, P["slot"], st, P["centers"], P["kappa_frozen"], P["cv"], phase="warmup")
-    res = run(start, N_SHORT, max(10, 2 * P["projected_min"]["adapt"]), ck=CK_A,
+    res = run(start, N_SHORT, max(20, 1.5 * P["projected_min"]["adapt"]), ck=CK_A,
               warmup_rounds=WARM, step_adapt_sweeps=STEP_SWEEPS)
     if res["state"]["phase"] != "production" or res.get("stopped_early"):
         print("stopped before the end of 'adapt' (time budget): rerun this stage to continue")

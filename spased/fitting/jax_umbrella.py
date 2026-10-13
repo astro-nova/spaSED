@@ -85,12 +85,36 @@ def tau_int(x, c=5.0):
     x = x - x.mean()
     f = np.fft.rfft(x, n=2 * n)
     ac = np.fft.irfft(f * np.conj(f))[:n]
-    ac = ac / ac[0]
+    return _tau_from_acf(ac / ac[0], c)
+
+
+def _tau_from_acf(ac, c=5.0):
+    """Sokal's adaptive-window tau from a normalized autocorrelation."""
+    n = len(ac)
     taus = 1.0 + 2.0 * np.cumsum(ac[1:])                 # tau with window m = 1 .. n-1
     m = np.arange(1, n)
     ok = np.flatnonzero(m >= c * taus)
     tau = taus[ok[0]] if ok.size else taus[-1]
     return float(max(tau, 1.0))
+
+
+def pooled_tau(S, c=5.0):
+    """Integrated autocorrelation time per summary from many short chains
+    ``S`` ``(n_sweeps, n_chains, n_summ)``: each chain centred on its own mean,
+    autocorrelations averaged over chains (weighted by their variance), then
+    Sokal's window. Far more stable than per-chain estimates on short runs;
+    it can still underestimate tau when the chains are shorter than a few
+    tau (a reported n_eff close to the threshold is not reassuring)."""
+    S = np.asarray(S, dtype=float)
+    n = S.shape[0]
+    X = S - S.mean(axis=0, keepdims=True)
+    f = np.fft.rfft(X, n=2 * n, axis=0)
+    ac = np.fft.irfft(f * np.conj(f), axis=0)[:n].sum(axis=1)            # (n, n_summ)
+    out = np.full(S.shape[2], np.nan)
+    for j in range(S.shape[2]):
+        if ac[0, j] > 0:
+            out[j] = _tau_from_acf(ac[:, j] / ac[0, j], c)
+    return out
 
 
 def _slot_records(result, slot, burn):
@@ -482,7 +506,8 @@ def _wells(F, centers_grid, min_barrier=1.0):
 
 def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
                       n_boot=200, n_bins=40, alpha=0.01, min_overlap=0.03,
-                      min_barrier=1.0, rng_seed=0, verbose=True):
+                      min_barrier=1.0, min_neff=5.0, relax_ratio=0.5, rng_seed=0,
+                      verbose=True):
     """Analysis and verdict of one restrained scan (plan U1/U2).
 
     Parameters
@@ -494,23 +519,36 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
     center, kappa, window, group : (n_chains,)
         Each chain's restraint, window index and start set (0 / 1).
     block : int
-        Block length (sweeps) for errors: block means within each window and
-        start, and the block bootstrap of the profiles.
+        Minimum block length (sweeps) of the profile bootstrap; raised to
+        ``2 tau`` of the CV when that is longer.
+    min_neff : float
+        A summary is assessable for the start-agreement test only when every
+        chain has ``n_sweeps / tau >= min_neff`` effective samples of it
+        (``tau`` from :func:`pooled_tau`).
+    relax_ratio : float
+        A start disagreement counts as persisting (hysteresis) only when the
+        late half's gap is at least ``relax_ratio`` of the early half's;
+        otherwise it is still relaxing.
 
     Checks (Bonferroni over all tests of a kind at level ``alpha``):
 
     1. **within-window agreement** of every summary (the CV included) between
-       the two starts: block-mean difference over its standard error;
+       the two starts: difference of the chain means over its standard error
+       ``sd sqrt(tau / n)`` per chain (autocorrelation-aware; short blocks
+       underestimate it for slow summaries);
     2. **profiles per start set** (MBAR on one start set's chains only) agree
        within block-bootstrap errors, and **early vs late halves** agree;
     3. **overlap**: every neighbour overlap of the pooled windows >=
        ``min_overlap``.
 
-    Verdict (the plan's): ``"fail"`` (hysteresis: a hidden slow coordinate)
-    if any within-window start disagreement is beyond errors; ``"pass"`` if
-    every check passes; ``"inconclusive"`` otherwise. Only a pass reports
-    region probabilities as weights; they are always computed (pooled MBAR)
-    for inspection.
+    Verdict (the plan's, with the precautions above): ``"fail"`` (hysteresis:
+    a hidden slow coordinate) if a within-window start disagreement on an
+    assessable summary is beyond errors and persisting; ``"pass"`` if every
+    check passes and every summary is assessable; ``"inconclusive"``
+    otherwise (including disagreements that are still relaxing, and
+    summaries too slow for the run's length). Only a pass reports region
+    probabilities as weights; they are always computed (pooled MBAR) for
+    inspection.
 
     Returns a dict with the profiles (``edges``, ``F`` pooled / per start set
     / per half, bootstrap sd), the within-window z table, the overlap, the
@@ -528,26 +566,53 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
     cen_w = np.array([center[window == w][0] for w in range(W)])
     kap_w = np.array([kappa[window == w][0] for w in range(W)])
     s = S[:, :, cv]
+    from scipy.stats import norm
 
-    # 1. within-window agreement between the two starts (block means)
+    # 1. within-window agreement between the two starts, autocorrelation-aware
+    tau = pooled_tau(S)                                                    # (n_s,)
+    neff = n_t / tau
+    assessable = np.isfinite(tau) & (neff >= float(min_neff))
+    block = int(max(int(block), np.ceil(2 * tau[cv]) if np.isfinite(tau[cv]) else 1))
     nb = n_t // block
+    half_t = n_t // 2
     z = np.full((W, n_s), np.nan)
     diff = np.full((W, n_s), np.nan)
+    gap_early = np.full((W, n_s), np.nan)
+    gap_late = np.full((W, n_s), np.nan)
     for w in range(W):
         i0 = np.flatnonzero((window == w) & (group == 0))
         i1 = np.flatnonzero((window == w) & (group == 1))
-        if not len(i0) or not len(i1) or nb < 2:
+        if not len(i0) or not len(i1) or n_t < 4:
             continue
-        b0 = _block_means(S[:, i0].mean(1), block)                         # (nb, n_s)
-        b1 = _block_means(S[:, i1].mean(1), block)
-        se = np.sqrt(b0.var(0, ddof=1) / nb + b1.var(0, ddof=1) / nb)
-        diff[w] = b0.mean(0) - b1.mean(0)
+        x0, x1 = S[:, i0], S[:, i1]                                        # (n_t, k, n_s)
+        # per-chain variance of the mean: sd^2 tau / n, averaged over a set's chains
+        v0 = (x0.var(axis=0, ddof=1) * tau / n_t).mean(0) / len(i0)
+        v1 = (x1.var(axis=0, ddof=1) * tau / n_t).mean(0) / len(i1)
+        diff[w] = x0.mean((0, 1)) - x1.mean((0, 1))
+        gap_early[w] = x0[:half_t].mean((0, 1)) - x1[:half_t].mean((0, 1))
+        gap_late[w] = x0[half_t:].mean((0, 1)) - x1[half_t:].mean((0, 1))
         with np.errstate(divide="ignore", invalid="ignore"):
-            z[w] = diff[w] / se
+            z[w] = np.where(assessable, diff[w] / np.sqrt(v0 + v1), np.nan)
     n_tests = int(np.isfinite(z).sum())
-    from scipy.stats import norm
     z_crit = float(norm.isf(alpha / 2 / max(n_tests, 1)))
-    bad = np.argwhere(np.abs(np.nan_to_num(z)) > z_crit)
+    flag = np.abs(np.nan_to_num(z)) > z_crit
+    # stationarity per chain and summary (Geweke: first 10% vs last 50%, each segment's own
+    # sd^2 tau / n); a drifting chain cannot show equilibrium agreement or hysteresis
+    nA, nB = max(n_t // 10, 2), max(n_t // 2, 2)
+    A_, B_ = S[:nA], S[n_t - nB:]
+    vA = A_.var(axis=0, ddof=1) * pooled_tau(A_)[None, :] / nA
+    vB = B_.var(axis=0, ddof=1) * pooled_tau(B_)[None, :] / nB
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z_geweke = (A_.mean(0) - B_.mean(0)) / np.sqrt(vA + vB)          # (M, n_s)
+    n_g = int(np.isfinite(z_geweke).sum())
+    zg_crit = float(norm.isf(alpha / 2 / max(n_g, 1)))
+    drifting = np.abs(np.nan_to_num(z_geweke)) > zg_crit                 # (M, n_s)
+    drift_w = np.zeros((W, n_s), bool)
+    for w in range(W):
+        drift_w[w] = drifting[window == w].any(axis=0)
+    persisting = flag & (np.abs(gap_late) >= float(relax_ratio) * np.abs(gap_early)) & ~drift_w
+    bad = np.argwhere(persisting)
+    relaxing = np.argwhere(flag & ~persisting)
 
     # 2. profiles: pooled, per start set, per half; block bootstrap
     lo, hi = cen_w.min(), cen_w.max()
@@ -653,11 +718,29 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
     # verdict
     reasons = []
     hysteresis = len(bad) > 0
+
+    def lead(idx):
+        order = np.argsort(-np.abs(z[idx[:, 0], idx[:, 1]]))
+        return ", ".join(f"{names[j]} (w{w}, z {z[w, j]:+.1f}, gap early/late "
+                         f"{gap_early[w, j]:+.3g}/{gap_late[w, j]:+.3g})" for w, j in idx[order][:4])
+
     if hysteresis:
-        reasons.append(f"start sets disagree within {len(np.unique(bad[:, 0]))} window(s) "
-                       f"beyond errors (|z| > {z_crit:.2f}), led by "
-                       + ", ".join(f"{names[j]} (w{w}, z {z[w, j]:+.1f})"
-                                   for w, j in bad[np.argsort(-np.abs(z[bad[:, 0], bad[:, 1]]))][:4]))
+        reasons.append(f"start sets disagree within {len(np.unique(bad[:, 0]))} window(s) beyond "
+                       f"errors and persisting (|z| > {z_crit:.2f}), led by " + lead(bad))
+    if len(relaxing):
+        reasons.append(f"{len(relaxing)} start disagreement(s) beyond errors but still relaxing "
+                       "(late gap < " + f"{relax_ratio} x early), led by " + lead(relaxing))
+    slow = np.flatnonzero(~assessable & np.isfinite(tau))      # (constant summaries: no test)
+    n_drift = int(drifting.sum())
+    if n_drift:
+        dj = np.flatnonzero(drifting.any(axis=0))
+        reasons.append(f"not stationary: {n_drift} chain x summary pairs drift between the first 10% and "
+                       f"the last 50% (Geweke |z| > {zg_crit:.2f}), in "
+                       + ", ".join(f"{names[j]} ({int(drifting[:, j].sum())} chains)" for j in dj[:6]))
+    if len(slow):
+        reasons.append(f"{len(slow)} summaries too slow to assess (n/tau < {min_neff}): "
+                       + ", ".join(f"{names[j]} (tau {tau[j]:.0f})"
+                                   for j in slow[np.argsort(-np.nan_to_num(tau[slow]))][:6]))
     starts_ok = np.isfinite(z_starts) and z_starts <= zc_prof
     halves_ok = np.isfinite(z_halves) and z_halves <= zc_prof
     overlap_ok = len(neigh) > 0 and np.all(neigh >= float(min_overlap))
@@ -669,20 +752,28 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
         reasons.append(f"neighbour overlap min {neigh.min() if len(neigh) else np.nan:.3f} "
                        f"< {min_overlap}")
     if nb < 2:
-        reasons.append(f"fewer than two blocks of {block} sweeps")
+        reasons.append(f"fewer than two blocks of {block} sweeps (2 tau of the CV)")
     verdict = ("fail" if hysteresis else
-               "pass" if (starts_ok and halves_ok and overlap_ok and nb >= 2) else "inconclusive")
+               "pass" if (starts_ok and halves_ok and overlap_ok and nb >= 2 and not len(relaxing)
+                          and not len(slow) and not n_drift) else "inconclusive")
     out = {"verdict": verdict, "reasons": reasons, "edges": edges, "F": F_pool,
            "F_sd": sd_pool, "F_start": F_g, "F_start_sd": sd_g, "F_half": F_h,
            "z_starts": z_starts, "z_halves": z_halves, "z_limit_profiles": zc_prof,
-           "within_z": z, "within_diff": diff, "z_limit_within": z_crit,
-           "overlap": O, "neighbour_overlap": neigh, "boundaries": bounds,
+           "within_z": z, "within_diff": diff, "gap_early": gap_early, "gap_late": gap_late,
+           "z_limit_within": z_crit, "z_geweke": z_geweke, "drifting": drifting, "tau": tau, "n_eff": neff, "assessable": assessable,
+           "block": block, "overlap": O, "neighbour_overlap": neigh, "boundaries": bounds,
            "prob": p, "prob_sd": p_sd, "effect": effect, "effect_sd": eff_sd,
            "names": names, "cv": int(cv), "centers": cen_w, "kappa": kap_w}
     if verbose:
-        print(f"[umbrella] CV {names[cv]}: {W} windows x starts, {n_t} sweeps, blocks of {block}")
-        print(f"   within-window start agreement: {n_tests} tests, max |z| "
-              f"{np.nanmax(np.abs(z)) if n_tests else np.nan:.2f} (limit {z_crit:.2f})")
+        print(f"[umbrella] CV {names[cv]}: {W} windows x starts, {n_t} sweeps, profile blocks of "
+              f"{block} (2 tau of the CV = {2 * tau[cv]:.0f})")
+        top = np.argsort(-np.nan_to_num(tau))[:5]
+        print("   tau (sweeps) of the slowest summaries: "
+              + ", ".join(f"{names[j]} {tau[j]:.0f} (n_eff {neff[j]:.1f})" for j in top))
+        print(f"   within-window start agreement: {n_tests} tests on {int(assessable.sum())} assessable "
+              f"summaries, max |z| {np.nanmax(np.abs(z)) if n_tests else np.nan:.2f} (limit "
+              f"{z_crit:.2f}); beyond it: {int(flag.sum())}, of which persisting {len(bad)}, "
+              f"relaxing {len(relaxing)}; drifting chain x summary pairs {int(drifting.sum())}")
         print(f"   profiles: start sets max |z| {z_starts:.2f}, halves {z_halves:.2f} "
               f"(limit {zc_prof:.2f}); neighbour overlap min "
               f"{neigh.min() if len(neigh) else np.nan:.3f}")
