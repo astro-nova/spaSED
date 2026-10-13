@@ -111,6 +111,7 @@ if RUN_PROFILE:
     lp_ref, V_th = jax.jit(jax.vmap(sl["phys_log_ref"])), jax.jit(jax.vmap(target["V_theta"]))
     box_lo, box_hi = np.asarray(sl["lo"], float), np.asarray(sl["hi"], float)
     rng = np.random.default_rng(0)
+    profile = {"n_grid": N_GRID, "s_half": S_HALF, "reach": REACH}   # per field: (g, s_lo, s_hi, peak, target)
     print(f"\nPart 2: h(s) = ln q(T_s x) + beta V(T_s x) + n s along feasible s, {N_PROFILE} states per "
           f"group and field; reach = the s-range within {REACH} of the maximum")
     for fname, ii, l, u in fields:
@@ -139,6 +140,7 @@ if RUN_PROFILE:
                 target_s = np.log(summary[fname][g]["need"])
                 out.append((g, near.min(), near.max(), sgrid[np.argmax(h)], target_s))
         o = np.asarray(out, float)
+        profile[fname] = o
         for g in (0, 1):
             r_ = o[o[:, 0] == g]
             if len(r_):
@@ -148,5 +150,6 @@ if RUN_PROFILE:
                       f"{np.median(r_[:, 2]):+.3f}], peak {np.median(r_[:, 3]):+.3f}; ln g to the other "
                       f"group's level {np.median(r_[:, 4]):+.3f}, inside the reach in {100 * inside:.0f}% of states")
 with open(f"a3e_{TAG}.pkl", "wb") as f:
-    pickle.dump({"front": front, "summary": summary}, f)
+    pickle.dump({"front": front, "summary": summary,
+                 "profile": profile if RUN_PROFILE else None}, f)
 print(f"saved a3e_{TAG}.pkl")

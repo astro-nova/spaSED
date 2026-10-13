@@ -109,17 +109,18 @@ def test_wrong_weights_skew_occupancy_but_keep_the_target():
     np.testing.assert_allclose(var, tau2(1.0), rtol=0.2)
 
 
-@pytest.mark.parametrize("method", ["bar", "sa"])
-def test_online_weights_reach_the_analytic_normalizers(method):
+def test_online_weights_reach_the_analytic_normalizers():
     """From weights 1 nat off per level: BAR rounds (pooled visits per level)
-    and occupancy SA both reach the analytic ln Z; the weights freeze at the
-    last round's BAR estimate / Polyak mean."""
+    reach the analytic ln Z; the weights freeze at the last round's BAR
+    estimate. (Occupancy SA, no longer the default, is exercised in the
+    slow-chain test.)"""
+    method = "bar"
     target, tau2, logz, sig = _gauss_target()
     truth = logz(BETAS) - logz(0.0)
     rng = np.random.default_rng(3)
     c0 = truth + rng.normal(0.0, 1.0, len(BETAS))
     c0[0] = 0.0
-    rounds = (64, 128, 256) if method == "bar" else (256, 512, 1024)
+    rounds = (64, 128, 256)
     res = simulated_tempering(target, _manual_start(BETAS, c0, 8, tau2, sig, 3),
                               weight_rounds=rounds, weight_method=method, validate_sweeps=256,
                               num_sweeps=10, rng_seed=3, **RUN)
@@ -127,11 +128,8 @@ def test_online_weights_reach_the_analytic_normalizers(method):
     assert err.max() < 0.5, err
     adapt = [r for r in res["rounds"] if r["kind"] == "adapt"]
     assert adapt[-1]["frozen"]
-    if method == "sa":
-        assert np.allclose(res["c"], adapt[-1]["c_polyak"] - adapt[-1]["c_polyak"][0])
-    else:
-        np.testing.assert_allclose(res["c"], adapt[-1]["c_bar"])
-        assert adapt[-1]["bar_samples"].min() > 0
+    np.testing.assert_allclose(res["c"], adapt[-1]["c_bar"])
+    assert adapt[-1]["bar_samples"].min() > 0
     assert res["validation"]["passed"], res["validation"]["reasons"]
 
 

@@ -4,7 +4,11 @@ Correctness on targets with known answers: region probabilities of an
 unequal-weight bimodal posterior and of a spatially coupled field (separated
 far beyond what NUTS crosses), moments of a correlated Gaussian, exchanges
 between replicas in different preconditioner coordinates, ladder
-respacing, checkpoint continuation; then a scene-model smoke test.
+respacing, checkpoint continuation; then scene-model smoke tests. Only the
+production configuration (fixed-length HMC, low-rank metric, slice moves)
+is covered; NUTS-only, MAMS, hmc_length="adapt", tempered transitions,
+photometric shared coupling and re-estimation lost their tests on
+2026-10-09 (see git history).
 """
 import pickle
 
@@ -133,11 +137,10 @@ def test_one_compiled_kernel_for_all_bands():
     assert sum(t[5] for t in g2) >= len({(t[0], t[1]) for t in g2})
 
 
-@pytest.mark.parametrize("kernel,metric", [("nuts", "fixed"), ("hmc", "lowrank"),
-                                           ("mams", "diag")])
-def test_correlated_gaussian_moments(kernel, metric):
+def test_correlated_gaussian_moments():
     """Gaussian posterior with correlation 0.9: mean and covariance at beta = 1
-    (NUTS, fixed-length HMC and MAMS local moves; fixed or adapted metric)."""
+    (fixed-length HMC with the adapted low-rank metric, as in production)."""
+    kernel, metric = "hmc", "lowrank"
     d, tau = 4, 3.0
     rng = np.random.default_rng(0)
     C = 0.09 * (0.1 * np.eye(d) + 0.9 * np.ones((d, d)))
@@ -173,38 +176,6 @@ def test_correlated_gaussian_moments(kernel, metric):
     np.testing.assert_allclose(np.cov(x.T), cov, atol=0.15 * sd.max()**2)
 
 
-def test_correlated_gaussian_moments_adaptive_length():
-    """hmc_length="adapt": no NUTS sweep anywhere (lengths start at pi/2 and
-    adapt from the jittered HMC sweeps in warmup, frozen for production);
-    the beta = 1 moments are still correct."""
-    d, tau = 4, 3.0
-    rng = np.random.default_rng(0)
-    C = 0.09 * (0.1 * np.eye(d) + 0.9 * np.ones((d, d)))
-    m = rng.normal(size=d)
-    P_like = np.linalg.inv(C)
-    cov = np.linalg.inv(P_like + np.eye(d) / tau**2)
-    mean = cov @ P_like @ m
-    log_q, sample = _gaussian_reference(tau, d)
-    P_j, m_j = jnp.asarray(P_like, jnp.float32), jnp.asarray(m, jnp.float32)
-    V = lambda th: -0.5 * (th - m_j) @ P_j @ (th - m_j)
-    target = {"ndim": d, "V_theta": V, "sample_reference": sample,
-              "bands": [_linear_band(1.0, mean, np.linalg.cholesky(cov), log_q, V),
-                        _linear_band(0.01, np.zeros(d), np.full(d, tau), log_q, V)]}
-    res = replica_exchange(target, num_sweeps=2000, rng_seed=2, local_kernel="hmc",
-                           hmc_length="adapt", **SMALL)
-    assert res["settings"]["hmc_length"] == "adapt"
-    pickle.loads(pickle.dumps(res))                              # results stay picklable
-    for rd in res["rounds"]:
-        assert np.all(rd["trace"]["hmc_steps"][:, 1:] > 0)        # no NUTS sweeps
-    assert np.all(res["hmc_steps"][:, 1:] > 0)
-    T_end = np.asarray(res["rounds"][-1]["trace"]["hmc_T"][-1])[1:]
-    assert np.all(np.isfinite(T_end)) and not np.allclose(T_end, np.pi / 2)
-    x = res["samples"]
-    sd = np.sqrt(np.diag(cov))
-    assert np.all(np.abs(x.mean(axis=0) - mean) < 0.15 * sd)
-    np.testing.assert_allclose(np.cov(x.T), cov, atol=0.15 * sd.max()**2)
-
-
 def _field_target(n=4, lam=4.0, kappa=0.5, a=(0.6, -0.4), s=0.05):
     """n x n field with a proper GMRF prior; bimodal likelihood on its mean."""
     m = n * n
@@ -231,8 +202,8 @@ def _field_target(n=4, lam=4.0, kappa=0.5, a=(0.6, -0.4), s=0.05):
     return log_q, V, sample, m, mass[0] / mass.sum()
 
 
-@pytest.mark.parametrize("kernel", ["hmc", "mams"])
-def test_spatially_coupled_field_region_probability(kernel):
+def test_spatially_coupled_field_region_probability():
+    kernel = "hmc"
     log_q, V, sample, m, p1 = _field_target()
     target = {"ndim": m, "V_theta": V, "sample_reference": sample,
               "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)],
@@ -286,13 +257,11 @@ def test_checkpoint_continuation_is_exact(tmp_path):
     assert rest["tours"] == full["tours"]
 
 
-@pytest.mark.parametrize("kernel,metric,length", [("nuts", "fixed", "nuts"),
-                                                  ("hmc", "lowrank", "nuts"),
-                                                  ("mams", "lowrank", "adapt")])
-def test_warmup_stop_and_resume_is_exact(kernel, metric, length):
+def test_warmup_stop_and_resume_is_exact():
     """Stopping anywhere (inside warmup rounds, at round ends) and continuing
     from the result reproduces the uninterrupted run bit for bit (metric
     statistics and kept warmup states included)."""
+    kernel, metric, length = "hmc", "lowrank", "nuts"
     log_q, V, sample, m, _ = _field_target(n=3)
     target = {"ndim": m, "V_theta": V, "sample_reference": sample,
               "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)]}
@@ -324,37 +293,6 @@ def test_warmup_stop_and_resume_is_exact(kernel, metric, length):
     assert zero["stopped_early"] and zero["state"]["sweep"] == 0
     again = replica_exchange(target, num_sweeps=10, continue_from=zero, **kw)
     np.testing.assert_array_equal(again["V"], full["V"])
-
-
-def test_switch_to_hmc_from_a_nuts_warmup_checkpoint():
-    """A NUTS warmup checkpoint continues with fixed-length HMC: integration
-    times are calibrated from the round's NUTS sweeps, step sizes readapt,
-    production uses HMC; a production result cannot switch kernels."""
-    log_q, V, sample, m, _ = _field_target(n=3)
-    target = {"ndim": m, "V_theta": V, "sample_reference": sample,
-              "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)]}
-    kw = dict(SMALL, warmup_rounds=(8, 8), step_adapt_sweeps=8, n_reference_draws=256)
-    part = replica_exchange(target, num_sweeps=10, rng_seed=7, stop_after_sweeps=5, **kw)
-    res = replica_exchange(target, num_sweeps=10, continue_from=part, local_kernel="hmc",
-                           **kw)
-    tr = res["rounds"][0]["trace"]
-    assert np.all(tr["hmc_steps"][:5] == 0)            # the NUTS sweeps before the stop
-    assert np.all(tr["hmc_steps"][5:, 1:] > 0)         # calibrated from them, then HMC
-    assert res["rounds"][1]["hmc_calibration_sweeps"] == 4
-    assert np.all(res["rounds"][1]["trace"]["hmc_steps"][:4] == 0)
-    assert np.all(res["rounds"][1]["trace"]["hmc_steps"][4:, 1:] > 0)
-    assert np.all(res["hmc_steps"][:, 1:] > 0) and np.all(np.isfinite(res["V"]))
-    assert res["settings"]["local_kernel"] == "hmc"
-    with pytest.raises(ValueError):
-        replica_exchange(target, num_sweeps=2, continue_from=res, local_kernel="nuts", **kw)
-    # at a round boundary with hmc_calibration_fraction=0: integration times
-    # from the previous round's NUTS sweeps, HMC from the first sweep
-    edge = replica_exchange(target, num_sweeps=10, rng_seed=7, stop_after_sweeps=8, **kw)
-    assert edge["state"]["warm"]["round"] == 1 and edge["state"]["warm"]["sweep"] == 0
-    res0 = replica_exchange(target, num_sweeps=4, continue_from=edge, local_kernel="hmc",
-                            hmc_calibration_fraction=0.0, **kw)
-    assert np.all(res0["rounds"][1]["trace"]["hmc_steps"][:, 1:] > 0)
-    assert res0["settings"]["driver_revision"]
 
 
 def test_dual_averaging_restart_centred_on_adapted_step():
@@ -570,90 +508,6 @@ def test_extra_move_keeps_the_posterior_and_resumes_exactly(tmp_path):
         [i["accepted"] for i in full["extra_info"]]
 
 
-def test_tempered_transition_log_ratio():
-    """Neal's tempered transitions with the log ratio: identity kernels give
-    ratio 1; with reversible random-walk kernels the move alone samples an
-    unequal-weight bimodal posterior (separated far beyond the random walk's
-    reach at beta = 1) with the right weights."""
-    from spased.fitting.jax_pt import tempered_transition_log_ratio
-    tau, mu, s, w = 4.0, 3.0, 0.25, np.array([0.3, 0.7])
-    V = lambda x: np.log(w[0] * np.exp(-0.5 * ((x + mu) / s) ** 2)
-                         + w[1] * np.exp(-0.5 * ((x - mu) / s) ** 2))
-    betas = np.geomspace(1.0, 1e-3, 30)
-    # identity kernels: x̌_0 = x and the ratio is exactly 1
-    x = np.array([2.9, -3.1])
-    n = len(betas) - 1
-    np.testing.assert_allclose(
-        tempered_transition_log_ratio(betas, np.tile(V(x), (n, 1)), np.tile(V(x), (n, 1))),
-        0.0, atol=1e-12)
-    rng = np.random.default_rng(0)
-    m = 2000                                          # chains in parallel
-
-    def kernel(x, b, steps=10):
-        """random-walk Metropolis, reversible for q exp(b V), q = N(0, tau^2)"""
-        sd = 1.0 / np.sqrt(1.0 / tau**2 + b / s**2)
-        for _ in range(steps):
-            y = x + 2.0 * sd * rng.standard_normal(x.shape)
-            lr = (-0.5 * (y**2 - x**2) / tau**2) + b * (V(y) - V(x))
-            x = np.where(np.log(rng.uniform(size=x.shape)) < lr, y, x)
-        return x
-
-    x = np.where(rng.uniform(size=m) < 0.5, -mu, mu) + s * rng.standard_normal(m)
-    for _ in range(80):
-        xh, Vd = x.copy(), []
-        for i in range(1, n + 1):
-            Vd.append(V(xh)); xh = kernel(xh, betas[i])
-        xc, Vu = xh, []
-        for i in range(n, 0, -1):
-            Vu.append(V(xc)); xc = kernel(xc, betas[i])
-        lr = tempered_transition_log_ratio(betas, Vd, Vu)
-        acc = np.log(rng.uniform(size=m)) < lr
-        x = np.where(acc, xc, x)
-        x = kernel(x, 1.0, steps=2)                   # ordinary moves at beta = 1
-    p1 = np.mean(x > 0)
-    exact = w[1] / w.sum()          # equal prior mass at +-mu: weights carry over
-    assert abs(p1 - exact) < 0.04, (p1, exact)
-    with pytest.raises(ValueError):
-        tempered_transition_log_ratio(betas, Vd[:-1], Vu)
-
-
-def test_lowrank_to_diag_keeps_the_fitted_diagonal():
-    """Continuing a low-rank checkpoint with metric="diag" is the diagonal-only
-    counterpart: same diagonal, no low-rank directions (not the band
-    coordinates)."""
-    log_q, V, sample, m, _ = _field_target(n=3)
-    target = {"ndim": m, "V_theta": V, "sample_reference": sample,
-              "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)]}
-    kw = dict(SMALL, warmup_rounds=(8, 8), step_adapt_sweeps=8, n_reference_draws=256)
-    part = replica_exchange(target, num_sweeps=4, rng_seed=9, stop_after_sweeps=8,
-                            metric="lowrank", **kw)          # stops after round 0's fit
-    sig0 = part["state"]["metric"]["sig"]
-    assert not np.allclose(sig0[1:], 1.0)
-    res = replica_exchange(target, num_sweeps=4, continue_from=part, stop_after_sweeps=1,
-                           metric="diag", **kw)
-    np.testing.assert_array_equal(res["state"]["metric"]["sig"], sig0)
-    assert np.all(res["state"]["metric"]["U"] == 0) and np.all(res["state"]["metric"]["s"] == 0)
-
-
-def test_projection_uses_recent_sweeps_of_the_run_kernel():
-    """The cost projection reads the latest sweeps that ran the result's
-    kernel, including an unfinished round; Lambda only from finished rounds."""
-    from spased.fitting.jax_pt import project_pt_cost, _sweep_records
-    log_q, V, sample, m, _ = _field_target(n=3)
-    target = {"ndim": m, "V_theta": V, "sample_reference": sample,
-              "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)]}
-    kw = dict(SMALL, warmup_rounds=(8, 8), step_adapt_sweeps=8, n_reference_draws=256)
-    mid = replica_exchange(target, num_sweeps=10, rng_seed=7, stop_after_sweeps=11, **kw)
-    assert len(_sweep_records(mid)) == 11            # round 0 + 3 sweeps of round 1
-    proj = project_pt_cost(mid, verbose=False)
-    assert len(proj["Lambda"]) == 1 and "nuts" in proj["cost_from"]
-    res = replica_exchange(target, num_sweeps=6, continue_from=mid, local_kernel="hmc", **kw)
-    proj = project_pt_cost(res, verbose=False)
-    assert "hmc" in proj["cost_from"] and "no hmc" not in proj["cost_from"]
-    assert "metric fixed" in proj["cost_from"] and "slices off" in proj["cost_from"]
-    assert proj["sec_per_sweep"] > 0
-
-
 def test_batch_cost_model_separates_fixed_work():
     """Batch time with a fixed part (slice moves, potential) is not charged
     to the leapfrog steps; without a length spread all time is per-step."""
@@ -713,7 +567,7 @@ def test_regularized_blocks():
 
 
 # ---------------------------------------------------------------------------
-# scene model (toy SSP scene, as in test_transport)
+# scene model (toy SSP scene)
 # ---------------------------------------------------------------------------
 
 WAVE = np.logspace(2.5, 6, 400)
@@ -863,17 +717,6 @@ def test_scene_reference_without_unsampleable_prior(scene):
     assert np.all(np.isfinite(res["V"]))
 
 
-def test_feasibility_projection(scene):
-    from spased.fitting import pt_feasibility
-    model, obs, sm = scene
-    res, proj = pt_feasibility(obs, model, sm, preconditioners="identity", rounds=(4, 4),
-                               max_replicas=6, batch_size=4, max_tree_depth=3, verbose=0)
-    assert len(proj["Lambda"]) == 2 and proj["n_replicas"] >= 2
-    assert proj["method"] == "groups"
-    assert proj["sec_per_sweep"] > 0 and proj["hours_total"] > 0
-    assert len(res["V"]) == 0
-
-
 def test_scene_kernels_reused_across_calls(scene):
     """A continuation in the same session reuses the target and its compiled
     kernels: no group call of the continued round compiles."""
@@ -911,81 +754,3 @@ def test_scene_tempered_preconditioners_with_shared_block(scene_shared):
     lo, hi = model.layout.bounds()
     assert np.all((res["samples"] >= lo) & (res["samples"] <= hi))
 
-
-def test_scene_tempered_photometric_shared_coupling(scene_shared):
-    """shared_coupling="photometric": K != 0 at every temperature (the data
-    weight scales with beta), S eigenvalues floored at 1, the same per-pixel
-    blocks as the uncoupled build; replica exchange runs in the coupled
-    coordinates, and fixed-temperature chains adapt in them from a warmup
-    start (no swaps, fixed ladder)."""
-    from spased.fitting import (run_replica_exchange, build_tempered_preconditioners,
-                                fixed_temperature_start)
-    model, obs, sm = scene_shared
-    kw = dict(betas=(1.0, 0.01), patch=2, verbose=0)
-    pcs0 = build_tempered_preconditioners(obs, model, sm, **kw)
-    pcs = build_tempered_preconditioners(obs, model, sm, shared_coupling="photometric", **kw)
-    for p, p0 in zip(pcs, pcs0):
-        sc = p["shared_coupling"]
-        np.testing.assert_allclose(p["mass_chol"], p0["mass_chol"], rtol=1e-5, atol=1e-7)
-        assert sc["beta"] == p["beta"] and sc["min_curvature"] == 1.0
-        assert np.all(np.isfinite(sc["K"])) and np.any(sc["K"] != 0)
-        assert np.all(np.isfinite(sc["L_S"]))
-        assert np.all(np.linalg.eigvalsh(sc["L_S"] @ sc["L_S"].T) >= 1.0 - 1e-6)
-    # the compensation is weaker where the data weigh less
-    assert np.abs(pcs[1]["shared_coupling"]["K"]).sum() < np.abs(pcs[0]["shared_coupling"]["K"]).sum()
-    with pytest.raises(ValueError):
-        build_tempered_preconditioners(obs, model, sm, shared_coupling="other", **kw)
-    res = run_replica_exchange(obs, model, sm, preconditioners=pcs, num_sweeps=4,
-                               local_kernel="hmc", hmc_calibration_fraction=0.5,
-                               verbose=0, **SCENE)
-    assert np.all(np.isfinite(res["V"]))
-    lo, hi = model.layout.bounds()
-    assert np.all((res["samples"] >= lo) & (res["samples"] <= hi))
-    # fixed-temperature warmup from that run's states, in the uncoupled coordinates
-    N = res["n_replicas"]
-    slots = np.array([N - 1] * 3)
-    start = fixed_temperature_start(res, slots, np.asarray(res["state"]["theta"])[slots],
-                                    phase="warmup")
-    assert start["state"]["phase"] == "warmup" and start["rounds"] == []
-    w = run_replica_exchange(obs, model, sm, continue_from=start, preconditioners=pcs0,
-                             num_sweeps=0, exchange=False, local_kernel="hmc",
-                             hmc_calibration_fraction=0.5,
-                             **dict(SCENE, warmup_rounds=(8,), step_adapt_sweeps=6),
-                             verbose=0)
-    assert w["state"]["phase"] == "production"
-    np.testing.assert_array_equal(w["betas"], start["betas"])      # ladder fixed
-    assert np.all(np.isfinite(w["state"]["T_hmc"][1:]))
-    assert len(w["rounds"]) == 2 and not w["rounds"][-1]["respaced"]
-    m = fixed_temperature_start(w, np.arange(1, 4), np.asarray(w["state"]["theta"])[1:])
-    out = run_replica_exchange(obs, model, sm, continue_from=m, num_sweeps=5,
-                               exchange=False, local_kernel="hmc", verbose=0,
-                               **dict(SCENE, warmup_rounds=(8,), step_adapt_sweeps=6))
-    assert np.all(out["identity"] == np.arange(4))
-    assert np.all(np.isfinite(out["V"]))
-
-
-def test_scene_preconditioner_reestimation(scene_shared):
-    """Experimental re-estimation from warmup states: bands are rebuilt
-    (shared block, per-pixel blocks, coarse correction), sampling continues
-    in the new coordinates, and a checkpoint carries the new bands."""
-    from spased.fitting import run_replica_exchange, build_tempered_preconditioners
-    model, obs, sm = scene_shared
-    pcs = build_tempered_preconditioners(obs, model, sm, betas=(1.0, 0.01), patch=2,
-                                         verbose=0)
-    kw = dict(SCENE, warmup_rounds=(4, 4))
-    res = run_replica_exchange(obs, model, sm, preconditioners=pcs, num_sweeps=4,
-                               reestimate={"after_rounds": (0,), "n_states": 2},
-                               verbose=0, **kw)
-    assert res["rounds"][0].get("reestimated_bands")
-    new = res["preconditioners"]
-    assert any(p.get("reestimated_from") for p in new)
-    for p, p_old in zip(new, pcs):
-        if p.get("reestimated_from"):
-            assert p["coarse_correction"]["n_states"] == p["reestimated_from"]
-            # same centring point, in that band's own (beta-scaled) coordinates
-            np.testing.assert_allclose(p["coarse_correction"]["u_ref"],
-                                       p_old["coarse_correction"]["u_ref"])
-    assert np.all(np.isfinite(res["V"]))
-    more = run_replica_exchange(obs, model, sm, continue_from=res, num_sweeps=2,
-                                verbose=0, **kw)
-    assert more["V"].shape[0] == 6

@@ -205,7 +205,7 @@ SSPStars(basis="ssp", sfh=DelayedTauSFH(), sps_kwargs={"imf_type": 2})   # Kroup
 | SFHs | any parametric SFH, and `BinnedSFH` (continuity or Dirichlet masses in any age bins) | `ContinuityBins` (default) or `DirichletBins` on the table's bins |
 | Redshift | free or fixed; star formation is cut at the age of the universe at `zred` | fixed at the table's value (the bins depend on it) |
 | Tables needed | one per FSPS set-up, for every SFH, redshift and prior | one per set of bins and redshift |
-| Agreement with FSPS | FSPS's SSP interpolation rule, its own time integration: per-cent level (median below 1% against FSPS `sfh=3` in `test_ssp_fsps.py`) | to float32 rounding (below 1e-4 against `FastStepBasis`) |
+| Agreement with FSPS | FSPS's SSP interpolation rule, its own time integration: per-cent level (median below 1% against FSPS `sfh=3`, measured by the former `test_ssp_fsps.py`) | to float32 rounding (below 1e-4 against `FastStepBasis`) |
 | Columns in the product | n_Z × n_age (1284 for MIST) | n_Z × n_bins (84 for 7 bins), per channel |
 
 `basis="bins"` is the choice when the fit must reproduce Prospector-α spectrum for spectrum (the preset uses it). Otherwise `basis="ssp"` is more flexible: one table serves every star formation history, bin set and redshift.
@@ -550,7 +550,7 @@ The FSPS tables for `SSPStars`, the default stellar source, are built once into 
 python -m pytest tests/
 ```
 
-`tests/test_spectral_model.py` covers the spectral model and its use in the scene model and needs neither FSPS nor the emulator, like `test_ssp.py`, `test_attenuation.py`, `test_dust_emission.py`, `test_agn_modules.py`, `test_spectral_infra.py`, `test_data_index.py` and `test_priors_package.py`; `test_ssp_fsps.py` measures the FSPS parity of the tables and needs python-fsps; the JAX tests are skipped if JAX is missing. `tests/test_spectral_fsps.py` compares the modules with python-fsps and is skipped without it; set `SPECULATOR_MODEL_DIR` to include the emulator checks. `tests/test_jax_scene_helpers.py` and `tests/test_whitening_blockimm.py` cover the geometry, whitening and block mass matrix. The original Prospector tests need `$SPS_HOME`.
+The suite covers the samplers still under development: `test_replica_exchange.py` (non-reversible replica exchange), `test_simulated_tempering.py` (NRST) and `test_slice_moves.py`; the JAX tests are skipped if JAX is missing. Tests of finished functionality (spectral modules, FSPS parity, emulator, scene contracts, upstream 1D Prospector) were retired on 2026-10-09 and remain in git history (commit `c7e99de`).
 
 ## Repository Structure
 

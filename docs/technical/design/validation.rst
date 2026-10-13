@@ -67,8 +67,12 @@ why the young/old split is on by default.
 The test suite
 --------------
 
-The tests live in ``tests``. The ones specific to spaSED
-are:
+The tests live in ``tests``. Since 2026-10-09 they cover only the samplers
+still under development (``test_replica_exchange.py``,
+``test_simulated_tempering.py``, ``test_slice_moves.py``). The tests below
+checked the spectral and scene model; they passed and were retired with that
+code finished, and remain in git history (commit ``c7e99de``) to restore when
+that code changes:
 
 ``test_spectral_model.py`` (needs neither FSPS nor the emulator)
    * the component machinery: broadcasting of parameters, resolution of
@@ -109,12 +113,8 @@ are:
    The Sérsic profile, the recovery of a known profile with noise and a mask,
    and the mass initialisation.
 
-The exact resampling and the PSF preparation are not yet covered by a
-dedicated test module; ``tests/downscaling.py`` is an exploratory script
-rather than a test.
-
-The original Prospector tests cover the 1D machinery that the scene model
-reuses (parameters, priors, the noise model) and need ``$SPS_HOME``.
+The original Prospector tests of the 1D machinery (parameters, priors, the
+noise model) were retired at the same time.
 
 Checks to run on a new set-up
 -----------------------------

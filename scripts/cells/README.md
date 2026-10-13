@@ -12,6 +12,7 @@ pasted into a notebook. Each cell uses the notebook's own `TAG` (`"agn"` or `"tn
 | `n2_bar_profile_cell.py` | CPU | N2: BAR weight profile with joint block-bootstrap errors and bias checks |
 | `n1_nrst_budget_cell.py` | CPU | N1: NRST against NRPT, barriers and simulated budget (after N2) |
 | `n3a_nrst_smoke_cell.py` | GPU, ~25 min | N3a: NRST smoke run on the TNG galaxy (rerun with BAR weights and batches of 8) |
+| `n3a_level_walk_diag_cell.py` | CPU, ~1–3 min | after N3a or N3b (`SRC`, default the N3b checkpoint): realized vs predicted level-move acceptance (weight error vs unrelaxed carried states), V at arrival, observed vs ideal level walk, validation SE vs chain bootstrap, production occupancy against the cumulative weight error |
 | `n3b_nrst_tng_cell.py` | GPU, 3 h | N3b: NRST screen on the TNG galaxy against the pilot's records (resumable) |
 | `a3a_bottleneck_dwell_cell.py` | CPU | A3a: memory bands, dwell per passage, memory decay under the pilot's dynamics, P1's f_up, extra local work needed |
 | `a3d_order_parameter_cell.py` | CPU | A3d: two coexisting states or one slow state? 1- vs 2-component fits of the band's order parameter per slot, origin composition, V gap, switches (after A3a) |

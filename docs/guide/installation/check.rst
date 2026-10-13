@@ -29,13 +29,7 @@ The test suite runs from the repository root:
 
    python -m pytest tests/
 
-``tests/test_spectral_model.py`` covers the spectral model and its use in the
-scene model and needs neither FSPS nor the emulator, and neither do
-``test_ssp.py``, ``test_attenuation.py``, ``test_dust_emission.py``,
-``test_agn_modules.py`` and ``test_spectral_infra.py`` (they build synthetic
-tables in a temporary ``$SPASED_DATA``). The JAX tests are skipped if JAX is
-missing; ``tests/test_spectral_fsps.py`` and ``test_ssp_fsps.py`` compare the
-spectral modules with python-fsps and are skipped without it (set
-``SPECULATOR_MODEL_DIR`` to include the emulator checks); and the original
-Prospector tests need ``$SPS_HOME``. :doc:`/technical/design/validation`
-describes what the tests check.
+The suite covers the samplers still under development (replica exchange,
+non-reversible simulated tempering and the slice update); the JAX tests are
+skipped if JAX is missing. :doc:`/technical/design/validation` lists what the
+retired tests of the spectral and scene model checked.

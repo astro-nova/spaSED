@@ -19,16 +19,21 @@ State (2026-10-09):
   with per-temperature low-rank metrics, collective slice moves, and the
   execution speedups. No tested change yet gives adequate global mixing.
 - **Driver:** non-reversible replica exchange (`jax_pt.py`). Non-reversible
-  simulated tempering (`jax_st.py`, N3) is the candidate under screening.
+  simulated tempering (`jax_st.py`, N3) failed its N3b screen (2026-10-10:
+  0 tours in 3 h on the TNG galaxy); not adopted, N3c not run.
 - **The two test images fail for different reasons:**
   - the TNG galaxy is limited by the tempering path's length;
   - the AGN host by a galaxy-wide level that relaxes too slowly at a bottleneck
     temperature.
 - **Open lines:**
-  - N3;
-  - the AGN bottleneck (A3: fixed-temperature relaxation tests and a
-    bound-anchored scale move);
-  - a structured variational reference (V2).
+  - the AGN bottleneck (A3b: fixed-temperature relaxation tests; the
+    bound-anchored scale move was dropped after the A3e screen);
+  - a structured variational reference (V2);
+  - review2's lines (plan Phase 3c):
+    - a bounded umbrella study (restrained windows + MBAR) at the AGN
+      front and at β = 1 on the TNG galaxy: evaluation evidence, never a
+      stop rule;
+    - then possibly a frozen CV-bias ladder at β = 1, toys first.
 - **Adoption:** nothing is adopted for production without the plan's
   matched-wall-time comparisons on both images (E1–E5).
 
@@ -210,7 +215,8 @@ spased/
                             # subset at edge rejection 0.5, BAR weights, per-level settings
                             # inherited, dispersed chains), simulated_tempering (M chains,
                             # lifted level walk, per-chain leapfrog counts, sorted batches;
-                            # weights by BAR rounds over visited states (or occupancy SA),
+                            # weights by BAR rounds over visited states, ESS-weighted per
+                            # chain cluster (or occupancy SA),
                             # frozen validation via directional acceptance over tested edges,
                             # production frozen; regeneration at (0, -1)),
                             # run_simulated_tempering, ratio_ess, compare_tempering, st_report
@@ -303,8 +309,7 @@ This replaced the old physical-units `lambda` (2026-09-26): a value from an olde
 python -m pytest tests/
 ```
 
-Many tests don't require JAX (they exercise upstream 1D Prospector). 2D/JAX-specific tests `pytest.importorskip` JAX/blackjax/speculator or are skipped if JAX is unavailable.
-`tests/test_spectral_model.py` needs neither FSPS nor the emulator; nor do `test_ssp.py`, `test_attenuation.py`, `test_dust_emission.py`, `test_agn_modules.py`, `test_spectral_infra.py` (synthetic tables in a temporary `$SPASED_DATA`). `test_ssp_fsps.py` needs python-fsps and builds its own small tables. Built tables live in `$SPASED_DATA` (default `~/.spased`): `python scripts/build_spased_data.py prospector-alpha --zred <z>`. The original Prospector tests need `$SPS_HOME` (FSPS data); `tests/test_spectral_fsps.py` also needs python-fsps, and `SPECULATOR_MODEL_DIR` for the emulator-convention check. `sedpy` on PyPI is a different package; install `astro-sedpy`.
+The suite covers only the sampler code still under development: `test_replica_exchange.py` (NRPT driver, production configuration: HMC + low-rank metric + slice moves; toy targets with known answers, exact stop/resume, scene smoke tests), `test_simulated_tempering.py` (NRST) and `test_slice_moves.py`. Tests of finished or abandoned functionality (spectral modules, FSPS parity, emulator, amplitude map, scene contracts, upstream 1D Prospector, transport, SMC, compensated moves, shared coupling) were removed on 2026-10-09 and live in git history (commit `c7e99de`); restore one with `git show c7e99de:tests/<file>` when that code changes again. Built tables live in `$SPASED_DATA` (default `~/.spased`): `python scripts/build_spased_data.py prospector-alpha --zred <z>`. `sedpy` on PyPI is a different package; install `astro-sedpy`.
 
 ## Dependencies
 
