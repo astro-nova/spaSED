@@ -76,15 +76,20 @@ if STAGE == "plan":
     cv_range = ((float(a[on] @ lo_b[on]), float(a[on] @ hi_b[on]))
                 if np.all(np.isfinite(lo_b[on])) and np.all(np.isfinite(hi_b[on])) else None)
     centers, kappa, ds = ju.window_centers(pt, slot, j, n_windows=N_WINDOWS, burn=BURN, cv_range=cv_range)
-    starts = ju.window_starts(pt, slot, lambda X: X @ a, centers, burn=BURN)
     print(f"windows: {N_WINDOWS} centres {centers[0]:.4g} .. {centers[-1]:.4g}, spacing {ds:.4g}, "
           f"kappa {kappa[0]:.4g}" + (f"; CV support {cv_range[0]:.4g} .. {cv_range[1]:.4g}" if cv_range else ""))
+    # independently started states for a group the pilot lacks near the target (u_{TAG}_pool{g}.npy,
+    # physical states (n, ndim)); otherwise the pilot's states within a factor 2 in beta
+    POOLS = {g: np.load(f"u_{TAG}_pool{g}.npy") for g in (0, 1) if os.path.exists(f"u_{TAG}_pool{g}.npy")}
+    starts = ju.window_starts(pt, slot, lambda X: X @ a, centers, burn=BURN, pools=POOLS)
     for g in (0, 1):
         m = starts["group"] == g
         src = starts["source_slot"][m]
-        print(f"   starts of origin group {g} ({'reference' if g == 0 else 'beta = 1'}): source slots "
-              f"{src.min()}-{src.max()} (beta {pt['betas'][src.min()]:.3g}-{pt['betas'][src.max()]:.3g}; "
-              f"widened by {starts['halfwidth'][g]}), |start CV - centre| / ds median "
+        where = (f"external pool u_{TAG}_pool{g}.npy" if starts["halfwidth"][g] is None else
+                 f"source slots {src.min()}-{src.max()} (beta {pt['betas'][src.min()]:.3g}-"
+                 f"{pt['betas'][src.max()]:.3g}; widened by {starts['halfwidth'][g]})")
+        print(f"   starts of origin group {g} ({'reference' if g == 0 else 'beta = 1'}): {where}, "
+              f"|start CV - centre| / ds median "
               f"{np.median(np.abs(starts['start_cv'][m] - centers[starts['window'][m]])) / ds:.2f}")
     with open(PLAN, "wb") as f:
         pickle.dump({"slot": slot, "cv": j, "cv_name": sel["name"], "select": sel, "centers": centers,

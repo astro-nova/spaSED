@@ -174,14 +174,20 @@ def window_centers(result, slot, cv, n_windows=16, q=(0.01, 0.99), burn=0.2, cv_
 
 
 def window_starts(result, slot, cv_values_fn, centers, burn=0.2, min_states=None,
-                  max_halfwidth=None):
+                  max_halfwidth=None, max_beta_ratio=2.0, pools=None):
     """Dispersed starts: for every window, one state from each origin group,
     the one whose CV is nearest the centre (each state used once while
     unused ones remain). States are the result's kept ladder states
     (``ladder_samples``) after ``burn``, labelled by origin. A group with
     fewer than ``min_states`` (default: the number of windows) states at
     ``slot`` takes states from the nearest slots as well (index distance 1, 2,
-    ... up to ``max_halfwidth``); the source slots are returned.
+    ... up to ``max_halfwidth``), but only from slots whose beta is within a
+    factor ``max_beta_ratio`` of the target's (states from much hotter slots
+    are far from the target's typical set); the source slots are returned.
+    ``pools``: ``{group: (n, ndim) physical states}`` replacing the ladder
+    pool of that group (e.g. independently started states where the pilot
+    has none of a group near the target, as at ``beta = 1`` without tours;
+    source slot -1). A group with no states raises ``ValueError``.
 
     ``cv_values_fn(theta (n, ndim)) -> (n,)``: the CV of physical states
     (``theta @ A[:, cv]``).
@@ -196,13 +202,22 @@ def window_starts(result, slot, cv_values_fn, centers, burn=0.2, min_states=None
     keep = lsw >= int(burn * len(LAB))
     LS, lsw = LS[keep], lsw[keep]
     N = LS.shape[1]
+    betas = np.asarray(result["betas"], dtype=float)
     W = len(centers)
     need = W if min_states is None else int(min_states)
     hmax = N if max_halfwidth is None else int(max_halfwidth)
+    near = np.abs(np.log(np.maximum(betas, 1e-300)) - np.log(betas[slot])) \
+        <= np.log(float(max_beta_ratio))
+    pools_in = dict(pools or {})
     pools, hw = {}, {}
     for g in (0, 1):
+        if g in pools_in:
+            X = np.atleast_2d(np.asarray(pools_in[g]))
+            pools[g] = (X, np.full(len(X), -1), np.asarray(cv_values_fn(X), dtype=float))
+            hw[g] = None
+            continue
         for h in range(0, hmax + 1):
-            ks = [k for k in range(max(1, slot - h), min(N - 1, slot + h) + 1)]
+            ks = [k for k in range(max(1, slot - h), min(N - 1, slot + h) + 1) if near[k]]
             X, src = [], []
             for i, t in enumerate(lsw):
                 for k in ks:
@@ -212,7 +227,10 @@ def window_starts(result, slot, cv_values_fn, centers, burn=0.2, min_states=None
             if len(X) >= need or h == hmax:
                 break
         if not X:
-            raise ValueError(f"window_starts: no states of origin group {g} near slot {slot}")
+            raise ValueError(
+                f"window_starts: no states of origin group {g} within a factor {max_beta_ratio} "
+                f"in beta of slot {slot}; pass pools={{{g}: states}} (e.g. independently started "
+                "states relaxed at the target beta)")
         X = np.asarray(X)
         pools[g] = (X, np.asarray(src), np.asarray(cv_values_fn(X), dtype=float))
         hw[g] = h

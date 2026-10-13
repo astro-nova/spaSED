@@ -198,6 +198,32 @@ out_r = np.sum(np.abs(base) - 2 * rse > np.log(2.0))
 out_b = np.sum(np.abs(base) - 2 * bse > np.log(2.0))
 print(f"  levels outside [0.5, 2] x uniform beyond 2 SE: {out_r} with the reported SE, {out_b} with the "
       f"bootstrap SE")
+# ---- (W) at the weights themselves: the occupancy the frozen weights imply for relaxed states
+# (predicted acceptance from the conversion's V samples at the final c) against the realized one.
+# Agreement => the occupancy dip is set by the weights (fixable); a realized dip absent from the
+# prediction => relaxation. Caveat: pt_V are the pilot's states, which carry origin memory themselves.
+def implied_occ(up, dn):
+    lo = np.concatenate([[0.0], np.cumsum(np.log(up / dn))])
+    return lo - (np.log(np.mean(np.exp(lo - lo.max()))) + lo.max())
+
+
+lp_pred = implied_occ(up_pred, dn_pred)
+lp_real = implied_occ(np.where(ok, up_r, up_pred), np.where(ok, dn_r, dn_pred))
+lo_obs = np.log(np.maximum(occ, 1e-3))
+print(f"\n(W) log occupancy x uniform: implied by the frozen weights (relaxed states) range "
+      f"{lp_pred.min():+.2f} .. {lp_pred.max():+.2f} (min at beta {betas[np.argmin(lp_pred)]:.2e}); "
+      f"implied by realized acceptance {lp_real.min():+.2f} .. {lp_real.max():+.2f}; observed "
+      f"{lo_obs.min():+.2f} .. {lo_obs.max():+.2f} (min at beta {betas[np.argmin(lo_obs)]:.2e})")
+print(f"  correlation over levels: weights-implied vs observed {np.corrcoef(lp_pred, lo_obs)[0, 1]:.2f}, "
+      f"realized-implied vs observed {np.corrcoef(lp_real, lo_obs)[0, 1]:.2f}")
+print("  by ladder group (hot -> cold): beta range | implied by weights | observed (mean log occupancy)")
+for g in range(G):
+    e = np.flatnonzero(grp == g)
+    lv_g = np.arange(e[0], e[-1] + 2)
+    print(f"    {betas[e[0]]:.2e}-{betas[e[-1] + 1]:.2e} | {lp_pred[lv_g].mean():+.2f} | {lo_obs[lv_g].mean():+.2f}")
+print("  a flat-occupancy weight correction would be c_k - (implied log occupancy)_k: "
+      f"max |correction| {np.abs(lp_pred).max():.2f} nats")
+
 OUT = SRC.replace(".pkl", "_diag.pkl")
 with open(OUT, "wb") as f:
     pickle.dump({"source": SRC, "up_pred": up_pred, "dn_pred": dn_pred, "up_r": up_r, "dn_r": dn_r,
