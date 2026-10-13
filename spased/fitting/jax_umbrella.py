@@ -288,26 +288,47 @@ def _logsumexp(a, axis=None, b=None):
     return np.squeeze(out, axis=axis) if axis is not None else out.item()
 
 
-def mbar(u_kn, N_k, tol=1e-10, max_iter=10000):
+def mbar(u_kn, N_k, f_init=None, tol=1e-9, max_iter=100):
     """MBAR free energies for states with reduced potentials ``u_kn`` ``(K,
-    n)`` evaluated at every pooled sample (Shirts & Chodera 2008),
-    self-consistent iteration in log space. ``N_k``: samples drawn from each
-    state (the pooled samples are their union). Returns ``f_k`` (``f_0 =
-    0``) and the log weights ``ln W_n`` of the samples for the unbiased
+    n)`` evaluated at every pooled sample (Shirts & Chodera 2008).
+    ``N_k``: samples drawn from each state (the pooled samples are their
+    union). Solved by damped Newton on the convex objective ``F(f) = sum_n
+    ln sum_k N_k exp(f_k - u_kn) - sum_k N_k f_k`` with ``f_0 = 0`` (its
+    stationary point is the MBAR self-consistency equation; ~10-20
+    iterations, where the fixed-point iteration needs thousands). Returns
+    ``f_k`` and the log weights ``ln W_n`` of the samples for the unbiased
     state (``u = 0``), normalized to sum to one."""
     u = np.asarray(u_kn, dtype=float)
     Nk = np.asarray(N_k, dtype=float)
+    K = u.shape[0]
     lN = np.log(np.maximum(Nk, 1e-300))
-    f = np.zeros(u.shape[0])
+    f = np.zeros(K) if f_init is None else np.asarray(f_init, dtype=float) - f_init[0]
+
+    def parts(f):
+        a = lN[:, None] + f[:, None] - u
+        log_den = _logsumexp(a, axis=0)                                  # (n,)
+        return a, log_den, float(np.sum(log_den) - Nk @ f)
+
+    a, log_den, obj = parts(f)
     for _ in range(int(max_iter)):
-        log_den = _logsumexp(lN[:, None] + f[:, None] - u, axis=0)       # (n,)
-        f_new = -_logsumexp(-u - log_den[None, :], axis=1)
-        f_new -= f_new[0]
-        if np.max(np.abs(f_new - f)) < tol:
-            f = f_new
+        if K == 1:
             break
-        f = f_new
-    log_den = _logsumexp(lN[:, None] + f[:, None] - u, axis=0)
+        W = np.exp(a - log_den[None, :])                                 # N_k w_kn, columns sum to 1
+        g = W.sum(axis=1) - Nk
+        H = np.diag(W.sum(axis=1)) - W @ W.T
+        H1 = H[1:, 1:] + 1e-10 * np.trace(H) / K * np.eye(K - 1)
+        step = np.zeros(K)
+        step[1:] = np.linalg.solve(H1, g[1:])
+        t = 1.0
+        while True:                                                      # backtracking on F
+            f_new = f - t * step
+            a_n, ld_n, obj_n = parts(f_new)
+            if obj_n <= obj + 1e-12 * abs(obj) or t < 1e-6:
+                break
+            t *= 0.5
+        f, a, log_den, obj = f_new, a_n, ld_n, obj_n
+        if np.max(np.abs(t * step)) < tol:
+            break
     lw = -log_den
     lw -= _logsumexp(lw)
     return f, lw
