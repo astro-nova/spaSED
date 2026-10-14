@@ -142,6 +142,36 @@ def test_relaxing_or_slow_summaries_are_not_hysteresis():
     assert any("too slow" in r or "stationary" in r for r in out["reasons"])
 
 
+def test_offset_on_untestable_summary_is_not_hysteresis():
+    """A stable start-set offset on a summary with 5 <= n / tau < 10 (assessable, but 5 tau does
+    not fit before the last half, so stationarity is not testable) is 'not yet a hysteresis
+    reading': inconclusive, never fail. The same offset on a fast summary fails."""
+    rng = np.random.default_rng(7)
+    W, n = 8, 400
+    centers = np.linspace(-1.5, 1.5, W)
+    kappa = np.full(W, 1.0 / (centers[1] - centers[0]) ** 2)
+    win = np.repeat(np.arange(W), 2)
+    grp = np.tile([0, 1], W)
+    s_grid = np.linspace(-4, 4, 8001)
+    s = np.concatenate([_window_draws(rng, s_grid, -0.5 * s_grid ** 2, centers, kappa, n)
+                        for _ in (0, 1)]).reshape(2, W, n).transpose(1, 0, 2).reshape(2 * W, n).T
+    phi = 0.97                                     # tau ~ 66: n / tau ~ 6
+    ar = np.zeros((n, 2 * W))
+    ar[0] = rng.standard_normal(2 * W)
+    for i in range(1, n):
+        ar[i] = phi * ar[i - 1] + np.sqrt(1 - phi ** 2) * rng.standard_normal(2 * W)
+    off = np.where(grp == 0, 0.0, 3.0)[None, :]
+    out = umbrella_analysis(np.stack([s, ar + off], 2), 0, centers[win], kappa[win], win, grp,
+                            names=["s", "y"], block=20, n_boot=30, verbose=False)
+    if out["assessable"][1]:
+        assert out["stationarity_untestable"][1]
+    assert out["verdict"] == "inconclusive", out["reasons"]
+    fast = off + 0.3 * rng.standard_normal((n, 2 * W))
+    out = umbrella_analysis(np.stack([s, fast], 2), 0, centers[win], kappa[win], win, grp,
+                            names=["s", "y"], block=20, n_boot=30, verbose=False)
+    assert out["verdict"] == "fail", out["reasons"]
+
+
 def test_stationary_slow_summary_is_not_flagged_as_drift():
     """Calibration of the stationarity check: stationary AR(1) chains with tau ~ 40 sweeps
     (n = 500, 32 chains; U2's situation) are not flagged as drifting, and the scan passes."""

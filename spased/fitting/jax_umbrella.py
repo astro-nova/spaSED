@@ -652,10 +652,13 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
     for w in range(W):
         drift_w[w] = drifting[window == w].any(axis=0)
     gap_holds = np.abs(gap_late) >= float(relax_ratio) * np.abs(gap_early)
-    persisting = flag & gap_holds & ~drift_w
+    # hysteresis needs chains shown stationary: a drifting window, or a summary whose stationarity
+    # cannot be tested in this run, gives "not yet a hysteresis reading"
+    unsure = drift_w | untestable[None, :]
+    persisting = flag & gap_holds & ~unsure
     bad = np.argwhere(persisting)
     relaxing = np.argwhere(flag & ~gap_holds)                 # the gap shrinks
-    drift_held = np.argwhere(flag & gap_holds & drift_w)      # the gap holds, chains still drift
+    drift_held = np.argwhere(flag & gap_holds & unsure)       # the gap holds, stationarity not shown
 
     # 2. profiles: pooled, per start set, per half; block bootstrap
     lo, hi = cen_w.min(), cen_w.max()
@@ -775,8 +778,8 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
                        "(late gap < " + f"{relax_ratio} x early), led by " + lead(relaxing))
     if len(drift_held):
         reasons.append(f"{len(drift_held)} start disagreement(s) beyond errors with the gap holding, "
-                       "in windows whose chains still drift (not yet a hysteresis reading), led by "
-                       + lead(drift_held))
+                       "where the chains drift or stationarity is not testable (not yet a hysteresis "
+                       "reading), led by " + lead(drift_held))
     slow = np.flatnonzero(~assessable & np.isfinite(tau))      # (constant summaries: no test)
     n_drift = int(drifting.sum())
     if n_drift:
@@ -786,8 +789,9 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
                        + ", ".join(f"{names[j]} ({', '.join(f'w{window[c]}g{group[c]}' for c in np.flatnonzero(drifting[:, j]))})"
                                    for j in dj[:6]))
     if untestable.any():
-        reasons.append("stationarity not testable (5 tau does not fit before the last half) for "
-                       + ", ".join(f"{names[j]} (tau {tau[j]:.0f})" for j in np.flatnonzero(untestable)[:6]))
+        reasons.append(f"stationarity not testable (5 tau does not fit before the last half) for "
+                       f"{int(untestable.sum())} summaries: "
+                       + ", ".join(f"{names[j]} (tau {tau[j]:.0f})" for j in np.flatnonzero(untestable)))
     if len(slow):
         reasons.append(f"{len(slow)} summaries too slow to assess (n/tau < {min_neff}): "
                        + ", ".join(f"{names[j]} (tau {tau[j]:.0f})"
@@ -826,7 +830,7 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
         print(f"   within-window start agreement: {n_tests} tests on {int(assessable.sum())} assessable "
               f"summaries, max |z| {np.nanmax(np.abs(z)) if n_tests else np.nan:.2f} (limit "
               f"{z_crit:.2f}); beyond it: {int(flag.sum())}, of which persisting {len(bad)}, "
-              f"relaxing {len(relaxing)}, gap holding but chains drifting {len(drift_held)}; "
+              f"relaxing {len(relaxing)}, gap holding but stationarity not shown {len(drift_held)}; "
               f"drifting chain x summary pairs {int(drifting.sum())}")
         print(f"   profiles: start sets max |z| {z_starts:.2f}, halves {z_halves:.2f} "
               f"(limit {zc_prof:.2f}); neighbour overlap min "
