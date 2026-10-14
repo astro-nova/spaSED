@@ -240,6 +240,43 @@ def test_slice_moves_with_fused_observation():
     assert abs(in1.mean() - p1) < 0.07, (in1.mean(), p1)
 
 
+def test_shared_slice_moves_keep_the_posterior():
+    """A3b's +S: a second slice sweep along 'shared' coordinates (full V, after the spatial
+    patterns) keeps a correlated Gaussian posterior's moments at beta = 1, and the stored V
+    (from the shared sweep's last evaluation) matches V_theta at the stored states."""
+    d, tau = 4, 3.0
+    rng = np.random.default_rng(0)
+    C = 0.09 * (0.1 * np.eye(d) + 0.9 * np.ones((d, d)))
+    m = rng.normal(size=d)
+    P_like = np.linalg.inv(C)
+    cov = np.linalg.inv(P_like + np.eye(d) / tau**2)
+    mean = cov @ P_like @ m
+    log_q, sample = _gaussian_reference(tau, d)
+    P_j, m_j = jnp.asarray(P_like, jnp.float32), jnp.asarray(m, jnp.float32)
+    V = lambda th: -0.5 * (th - m_j) @ P_j @ (th - m_j)
+    P = np.zeros((2, d), np.float32)
+    P[0, 1:] = 1.0                                 # 'spatial' patterns on coordinates 1..3
+    P[1, 2] = 1.0
+    Ps = np.zeros((1, d), np.float32)
+    Ps[0, 0] = 1.0                                 # coordinate 0 plays the shared parameter
+    slice_cfg = {"patterns": jnp.asarray(P), "n_per": 2, "width": jnp.float32(0.3),
+                 "max_steps": 8, "lo": jnp.full(d, -1e6, jnp.float32),
+                 "hi": jnp.full(d, 1e6, jnp.float32), "phys_log_ref": log_q,
+                 "shared": {"patterns": jnp.asarray(Ps), "n_per": 1}}
+    target = {"ndim": d, "V_theta": V, "sample_reference": sample, "slice": slice_cfg,
+              "bands": [_linear_band(1.0, mean, np.linalg.cholesky(cov), log_q, V),
+                        _linear_band(0.01, np.zeros(d), np.full(d, tau), log_q, V)]}
+    res = replica_exchange(target, num_sweeps=2000, rng_seed=6, local_kernel="hmc",
+                           metric="lowrank", **SMALL)
+    th, Vs = np.asarray(res["state"]["theta"]), np.asarray(res["state"]["V"])
+    V_ref = np.array([float(V(jnp.asarray(t))) for t in th])
+    np.testing.assert_allclose(Vs, V_ref, rtol=1e-4, atol=1e-3)
+    x = res["samples"]
+    sd = np.sqrt(np.diag(cov))
+    assert np.all(np.abs(x.mean(axis=0) - mean) < 0.15 * sd)
+    np.testing.assert_allclose(np.cov(x.T), cov, atol=0.15 * sd.max()**2)
+
+
 def test_checkpoint_continuation_is_exact(tmp_path):
     log_q, V, sample, m, _ = _field_target(n=3)
     target = {"ndim": m, "V_theta": V, "sample_reference": sample,

@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-13a"
+DRIVER_REVISION = "2026-10-13b"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -406,9 +406,12 @@ def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None
 
     With ``slice_cfg["prepare"]`` (emulator conditional tables; only set when
     no slice pattern moves a shared parameter) the tables are evaluated once
-    at the start and reused by every slice trial. ``bias_p`` / ``cv``: the
-    lane's CV bias (:func:`_restraint`), part of the slice moves' density
-    and of the collected gradient; ``V`` stays unbiased."""
+    at the start and reused by every slice trial. ``slice_cfg["shared"]``
+    (``{"patterns", "n_per"}``, optional): a second slice sweep along shared
+    parameters after the spatial one, with the full ``V`` (no tables).
+    ``bias_p`` / ``cv``: the lane's CV bias (:func:`_restraint`), part of the
+    slice moves' density and of the collected gradient; ``V`` stays
+    unbiased."""
     theta_kernel = theta
     if slice_cfg is not None:
         from .jax_sampling import _slice_sweep
@@ -427,9 +430,25 @@ def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None
                 lp = lp + _restraint(th, bias_p, cv)
             return lp, v
 
+        sh = slice_cfg.get("shared")
+        k_sp, k_sh = jax.random.split(key) if sh is not None else (key, None)
         theta, _, _, (_, V_end) = _slice_sweep(
-            key, theta, slice_cfg["patterns"], slice_cfg["n_per"], dens, slice_cfg["lo"],
+            k_sp, theta, slice_cfg["patterns"], slice_cfg["n_per"], dens, slice_cfg["lo"],
             slice_cfg["hi"], slice_cfg["width"], slice_cfg["max_steps"], has_aux=True)
+        if sh is not None:
+            # shared-parameter slice moves (one unit pattern per free shared parameter, prior
+            # scale): a shared change invalidates the emulator's conditional tables, so these
+            # lines use the full V
+            def dens_full(th):
+                v = V_theta(th)
+                lp = phys_ref(th) + b * v
+                if bias_p is not None:
+                    lp = lp + _restraint(th, bias_p, cv)
+                return lp, v
+
+            theta, _, _, (_, V_end) = _slice_sweep(
+                k_sh, theta, sh["patterns"], sh["n_per"], dens_full, slice_cfg["lo"],
+                slice_cfg["hi"], slice_cfg["width"], slice_cfg["max_steps"], has_aux=True)
     else:
         V_end = V_theta(theta)
     S_end = theta if summary is None else jnp.matmul(theta, summary, precision=_HIGHEST)
@@ -2617,9 +2636,11 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
                   precondition_betas=(1.0, 0.1, 0.01, 0.001), reference="auto",
                   slice_moves="auto", slice_patterns_per_sweep=5, slice_width=0.1,
                   slice_max_steps=8, regions=None, reestimate_max_stretch=30.0,
-                  verbose=None):
+                  shared_slices=False, verbose=None):
     """The :func:`replica_exchange` target of a scene model, and the result
-    extras (reference description, preconditioners, reference point)."""
+    extras (reference description, preconditioners, reference point).
+    ``shared_slices``: also slice moves along every free shared parameter
+    (see :func:`run_replica_exchange`)."""
     from .jax_smc import summary_matrix, draw_exact_prior
     from .jax_sampling import _physical_move_box, make_slice_patterns
     lvl = verbosity(verbose, model)
@@ -2799,6 +2820,22 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
                      "max_steps": int(slice_max_steps), "lo": lo_m, "hi": hi_m,
                      "phys_log_ref": phys_log_ref}
         slice_cfg.update(_slice_tables(model, sps, phys, R, P))
+    if shared_slices:
+        if slice_cfg is None:
+            raise ValueError("shared_slices needs the spatial slice moves on")
+        shi = np.asarray(model.layout.shared_indices()[0], dtype=int).reshape(-1)
+        if shi.size == 0:
+            raise ValueError("shared_slices: the model has no free shared parameters")
+        scales = np.asarray(model.layout.prior_scales(), dtype=float)
+        Ps = np.zeros((shi.size, model.ndim), np.float32)
+        Ps[np.arange(shi.size), shi] = scales[shi]
+        # the same rule as the spatial patterns: up to slice_patterns_per_sweep per sweep,
+        # drawn without replacement
+        slice_cfg["shared"] = {"patterns": jnp.asarray(Ps, dtype=dtype),
+                               "n_per": int(max(1, min(slice_patterns_per_sweep, shi.size)))}
+        if lvl >= 1:
+            print(f"[replica exchange] shared-parameter slice moves: {shi.size} parameters, "
+                  f"{slice_cfg['shared']['n_per']} per sweep (full V per trial)")
 
     A, snames = summary_matrix(model, regions=regions)
     target = {"ndim": model.ndim, "bands": bands, "V_theta": V_theta,
@@ -2861,7 +2898,7 @@ def _cached_scene_target(observations, model, sps, priors_arg, spatial_priors,
                          preconditioners, precondition_betas=(1.0, 0.1, 0.01, 0.001),
                          reference="auto", slice_moves="auto", slice_patterns_per_sweep=5,
                          slice_width=0.1, slice_max_steps=8, regions=None, reestimate=None,
-                         reuse_kernels=True, lvl=1):
+                         reuse_kernels=True, lvl=1, shared_slices=False):
     """The scene target, reused (with its compiled kernels) from an earlier
     call in this session when it was built from the same objects and
     settings; not with re-estimation (it changes the target's bands during
@@ -2871,7 +2908,7 @@ def _cached_scene_target(observations, model, sps, priors_arg, spatial_priors,
     simple = lambda x: x if x is None or isinstance(x, (str, bool)) else ("id", id(x))
     settings = (tuple(float(b) for b in precondition_betas), simple(reference), simple(slice_moves),
                 int(slice_patterns_per_sweep), float(slice_width), int(slice_max_steps),
-                simple(regions))
+                simple(regions), bool(shared_slices))
     reusable = (reuse_kernels and reestimate is None and preconditioners is not None
                 and not isinstance(preconditioners, str))
     hit = None
@@ -2891,7 +2928,8 @@ def _cached_scene_target(observations, model, sps, priors_arg, spatial_priors,
         precondition_betas=precondition_betas, reference=reference,
         slice_moves=slice_moves, slice_patterns_per_sweep=slice_patterns_per_sweep,
         slice_width=slice_width, slice_max_steps=slice_max_steps, regions=regions,
-        reestimate_max_stretch=float(reest.get("max_stretch", 30.0)), verbose=lvl)
+        reestimate_max_stretch=float(reest.get("max_stretch", 30.0)),
+        shared_slices=shared_slices, verbose=lvl)
     if reuse_kernels and reestimate is None:
         # keyed by the preconditioners actually used (built ones included),
         # which continue_from passes on to the next call
@@ -2908,7 +2946,7 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
                          reference="auto", slice_moves="auto", slice_patterns_per_sweep=5,
                          slice_width=0.1, slice_max_steps=8, regions=None,
                          reestimate=None, continue_from=None, reuse_kernels=True,
-                         verbose=None, **kwargs):
+                         shared_slices=False, verbose=None, **kwargs):
     """Adaptive non-reversible replica exchange for a scene model.
 
     The same rules on every image: the reference, ladder, replica count,
@@ -2945,6 +2983,13 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
         :func:`run_batched_nuts`.
     regions : dict, optional
         Regions for the regional-mean summaries.
+    shared_slices : bool
+        Experimental (A3b's +S arm): after the spatial slice moves, slice
+        moves along every free shared parameter (one unit pattern each, prior
+        scale; up to ``slice_patterns_per_sweep`` per sweep without
+        replacement, the spatial patterns' rule). Exact; each trial evaluates
+        the full ``V`` (a shared change invalidates the emulator's conditional
+        tables), so it costs more per line than a spatial pattern.
     reestimate : dict, optional
         Experimental per-band preconditioner re-estimation from warmup states
         (:func:`reestimate_preconditioners`): ``after_rounds`` (warmup round
@@ -2998,7 +3043,7 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
     target, extras = _cached_scene_target(
         observations, model, sps, priors_arg, spatial_priors, preconditioners,
         precondition_betas, reference, slice_moves, slice_patterns_per_sweep, slice_width,
-        slice_max_steps, regions, reestimate, reuse_kernels, lvl)
+        slice_max_steps, regions, reestimate, reuse_kernels, lvl, shared_slices=shared_slices)
     kwargs.setdefault("call_start", call_start)
     return replica_exchange(target, init_theta=theta_ref, continue_from=continue_from,
                             result_extras=extras, verbose=lvl, **kwargs)

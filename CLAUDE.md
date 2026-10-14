@@ -21,16 +21,24 @@ State (2026-10-09):
 - **Driver:** non-reversible replica exchange (`jax_pt.py`). Non-reversible
   simulated tempering (`jax_st.py`, N3) failed its N3b gate on the prior
   temperature path (2026-10-10: 0 tours in 3 h on the TNG galaxy; NRPT
-  also 0); cause under CPU diagnosis; N3c not run. NRST stays as a
-  candidate driver for other level families.
+  also 0); the evidence points primarily to relaxation in the coexistence
+  band; N3c not run. NRST stays as a candidate driver for other level
+  families.
+- **Umbrella study (2026-10-13, `jax_umbrella.py`):** U1 (AGN front, dust2[mid])
+  FAIL by the rule: persistent start-set gaps in shared parameters (Hβ line
+  ratios, dust_bump) while the dust2 profile agrees; U2 (TNG, β = 1, tau[outer])
+  inconclusive-to-converging, a fresh validation pending. The open problem is
+  conditional relaxation; shared parameters get no collective moves, hence
+  A3b's +S arm (`shared_slices=True`).
 - **The two test images fail for different reasons:**
   - the TNG galaxy is limited by the tempering path's length;
   - the AGN host by a galaxy-wide level that relaxes too slowly at a bottleneck
     temperature.
 - **Open lines:**
-  - the AGN bottleneck (A3b: fixed-temperature relaxation tests; the
-    stand-alone bound-anchored scale move was dropped after the A3e
-    screen, an NCMC driving-step form remains possible);
+  - the AGN bottleneck (A3b: fixed-temperature relaxation tests, base /
+    +S shared-parameter slices / +A / +B; the stand-alone bound-anchored
+    scale move was dropped after the A3e screen, an NCMC driving-step form
+    remains possible);
   - a structured variational reference (V2);
   - review2's lines (plan Phase 3c):
     - a bounded umbrella study (restrained windows + MBAR) at the AGN
@@ -202,7 +210,9 @@ spased/
                             # chains from stored states, in the run's adaptation or
                             # re-adapted without swaps (local relaxation diagnostic);
                             # extra_move: an exact extra per-sweep move after the local
-                            # kernels, e.g. compensated moves; bias=: per-slot restraints
+                            # kernels, e.g. compensated moves; run_replica_exchange(
+                            # shared_slices=True): slice moves along every free shared
+                            # parameter (full V per trial; A3b's +S); bias=: per-slot restraints
                             # on summary-matrix CVs in fixed-beta runs (umbrella windows,
                             # per-lane arrays, one kernel for all windows, V unbiased);
                             # DRIVER_REVISION in result settings), run_replica_exchange
