@@ -16,6 +16,11 @@ window). This module is NumPy only:
 - :func:`select_cv`: the automatic CV rule (largest standardized origin-group
   difference at the target slot; where the groups are degenerate, as at
   ``beta = 1``, the largest integrated autocorrelation time there);
+- :func:`quench_direction`, :func:`ratio_along`, :func:`cv_support`: a CV
+  that combines summaries, by a rule without parameter names (the
+  between- vs within-chain generalized eigenvector over dispersed chains,
+  e.g. hot states quenched to ``beta = 1``; A3f), its held-out check and
+  its range over the prior box; :func:`umbrella_start` takes such weights;
 - :func:`window_centers`, :func:`window_starts`, :func:`umbrella_start`:
   windows over the CV's 1st-99th percentile plus one spacing, ``kappa =
   1 / ds^2``, and dispersed starts (one per window and origin group);
@@ -36,7 +41,8 @@ and MBAR cannot reveal a state that every window missed.
 
 import numpy as np
 
-__all__ = ["origin_labels", "front_slot", "tau_int", "select_cv", "window_centers",
+__all__ = ["origin_labels", "front_slot", "tau_int", "select_cv", "quench_direction",
+           "ratio_along", "cv_support", "window_centers", "centers_from_values",
            "window_starts", "umbrella_start", "mbar", "overlap_matrix", "window_check",
            "adjust_kappa", "umbrella_analysis", "analyze_umbrella_run"]
 
@@ -187,6 +193,101 @@ def select_cv(result, slot, burn=0.2, min_records=10, tie=0.05, exclude=()):
             "n_records": (n0, n1), "slot": int(slot)}
 
 
+def _between_within(S, strata=None, late=0.5):
+    """Chain means, stratum-centred chain means, the mean within-chain
+    covariance and the between-chain covariance of ``S`` ``(n, M, J)`` over
+    its last ``1 - late`` fraction of records."""
+    X = np.asarray(S, dtype=float)
+    X = X[int(late * len(X)):]
+    M = X.shape[1]
+    m = X.mean(axis=0)
+    W = np.mean([np.cov(X[:, i], rowvar=False) for i in range(M)], axis=0)
+    st = np.zeros(M, int) if strata is None else np.asarray(strata, int)
+    mc = m.copy()
+    for g in np.unique(st):
+        mc[st == g] -= m[st == g].mean(axis=0)
+    B = mc.T @ mc / max(M - len(np.unique(st)), 1)
+    return m, mc, W, B
+
+
+def _gen_eig(Bs, Ws, shrink):
+    Li = np.linalg.inv(np.linalg.cholesky((1 - shrink) * Ws + shrink * np.eye(len(Ws))))
+    lam, U = np.linalg.eigh(Li @ Bs @ Li.T)
+    return lam[::-1], Li.T @ U[:, ::-1]
+
+
+def quench_direction(S, strata=None, toward=None, shrink=0.1, late=0.5):
+    """The slowest direction across dispersed chains, by a rule without
+    parameter names: the generalized eigenvector of the between-chain
+    covariance of the chain means against the mean within-chain covariance
+    (a multivariate R-hat; LDA between chains), over every summary that
+    varies within chains, standardized by the within-chain sd, the within
+    covariance shrunk toward its diagonal by ``shrink``.
+
+    ``S``: summaries ``(n, M, J)`` of ``M`` chains at one temperature (e.g.
+    dispersed states quenched to ``beta = 1``); the last ``1 - late`` of the
+    records are used. ``strata``: labels per chain whose means are removed
+    first (e.g. umbrella windows, so the direction is the start-set
+    difference at a fixed CV). ``toward``: boolean per chain; the direction
+    is oriented so these chains have the larger mean projection.
+
+    Returns a dict: ``weights`` ``(J,)`` (the CV is ``summaries @ weights``;
+    unit = one within-chain sd), ``ratios`` (between/within eigenvalues,
+    descending; in-sample, inflated when chains are few against features:
+    check on a held-out run with :func:`ratio_along`), ``used`` (summaries
+    entering), ``corr`` (correlation of each summary's chain means with the
+    projection), ``chain_proj`` (chain-mean projections).
+    Diagnostics and CV choice only; agreement or disagreement between
+    chains does not establish distinct posterior regions."""
+    m, mc, W, B = _between_within(S, strata, late)
+    sd = np.sqrt(np.clip(np.diag(W), 0, None))
+    use = np.isfinite(sd) & (sd > 1e-6 * np.nanmax(sd))
+    sdu = sd[use]
+    Ws = W[np.ix_(use, use)] / np.outer(sdu, sdu)
+    Bs = B[np.ix_(use, use)] / np.outer(sdu, sdu)
+    lam, D = _gen_eig(Bs, Ws, shrink)
+    w = D[:, 0] / np.sqrt(D[:, 0] @ Ws @ D[:, 0])
+    weights = np.zeros(len(sd))
+    weights[use] = w / sdu
+    p = m @ weights
+    if toward is not None:
+        tw = np.asarray(toward, bool)
+        if p[tw].mean() < p[~tw].mean():
+            weights, p = -weights, -p
+    pc = mc @ weights
+    corr = np.array([np.corrcoef(mc[:, j], pc)[0, 1] if np.std(mc[:, j]) > 0 else 0.0
+                     for j in range(len(sd))])
+    return {"weights": weights, "ratios": lam, "used": use, "corr": corr, "chain_proj": p}
+
+
+def ratio_along(S, weights, strata=None, shrink=0.1, late=0.5):
+    """Between/within ratio of chains ``S`` along given summary ``weights``
+    (e.g. held out: another run, other data or other starts), and the top
+    ratio of those chains themselves (with the same shrinkage)."""
+    m, mc, W, B = _between_within(S, strata, late)
+    w = np.asarray(weights, float)
+    use = w != 0
+    sd = np.sqrt(np.clip(np.diag(W), 0, None))
+    use_all = np.isfinite(sd) & (sd > 1e-6 * np.nanmax(sd))
+    sdu = sd[use_all]
+    lam, _ = _gen_eig(B[np.ix_(use_all, use_all)] / np.outer(sdu, sdu),
+                      W[np.ix_(use_all, use_all)] / np.outer(sdu, sdu), shrink)
+    return float((w[use] @ B[np.ix_(use, use)] @ w[use]) / (w[use] @ W[np.ix_(use, use)] @ w[use])), \
+        float(lam[0])
+
+
+def cv_support(A, weights, lo, hi):
+    """Range of the CV ``theta @ A @ weights`` over the prior box ``[lo,
+    hi]`` (None when an unbounded coordinate enters)."""
+    a = np.asarray(A, float) @ np.asarray(weights, float)
+    on = a != 0
+    lo_, hi_ = np.asarray(lo, float)[on], np.asarray(hi, float)[on]
+    if not (np.all(np.isfinite(lo_)) and np.all(np.isfinite(hi_))):
+        return None
+    x = np.stack([a[on] * lo_, a[on] * hi_])
+    return float(x.min(0).sum()), float(x.max(0).sum())
+
+
 # ---------------------------------------------------------------------------
 # windows and starts
 # ---------------------------------------------------------------------------
@@ -201,9 +302,15 @@ def window_centers(result, slot, cv, n_windows=16, q=(0.01, 0.99), burn=0.2, cv_
     """
     S, lab = _slot_records(result, slot, burn)
     s = S[lab >= 0, int(cv)] if np.any(lab >= 0) else S[:, int(cv)]
-    lo, hi = np.quantile(s, q)
+    return centers_from_values(s, n_windows, q, cv_range)
+
+
+def centers_from_values(s, n_windows=16, q=(0.01, 0.99), cv_range=None):
+    """:func:`window_centers` from given CV values ``s`` (e.g. of pooled
+    dispersed states)."""
+    lo, hi = np.quantile(np.asarray(s, float), q)
     if not hi > lo:
-        raise ValueError("window_centers: the CV does not vary at this slot")
+        raise ValueError("window_centers: the CV does not vary")
     n = int(n_windows)
     ds = (hi - lo) / (n - 3) if n > 3 else (hi - lo) / max(n - 1, 1)
     a, b = (lo - ds, hi + ds) if n > 3 else (lo, hi)
@@ -301,8 +408,10 @@ def umbrella_start(result, slot, starts, centers, kappa, cv, phase="warmup",
     ``phase="warmup"``: step sizes, metric and integration times re-adapted
     per window, as the plan asks, starting from the slot's adapted ones with
     ``keep_adaptation``; from scratch without it, which at hot slots costs
-    ~10x per sweep in long NUTS/HMC trajectories), with its window's restraint on summary
-    column ``cv`` (``kappa`` per window). Run it with
+    ~10x per sweep in long NUTS/HMC trajectories), with its window's restraint on the CV
+    (``kappa`` per window). ``cv``: a summary column index, or weights over
+    the summary columns ``(n_summaries,)`` for a CV that combines them
+    (:func:`quench_direction`). Run it with
     ``run_replica_exchange(..., continue_from=start, exchange=False,
     trace_every=1)``; the bias is inherited. The chain labels (``window``,
     ``group``) travel in the bias record."""
@@ -314,9 +423,10 @@ def umbrella_start(result, slot, starts, centers, kappa, cv, phase="warmup",
                                     keep_adaptation=keep_adaptation and phase == "warmup")
     c = np.concatenate([[0.0], np.asarray(centers, float)[win]])[:, None]
     k = np.concatenate([[0.0], np.asarray(kappa, float)[win]])[:, None]
-    start["bias"] = {"cv": np.array([int(cv)]), "center": c, "kappa": k,
-                     "window": np.concatenate([[-1], win]),
-                     "group": np.concatenate([[-1], np.asarray(starts["group"], int)])}
+    cv_spec = ({"cv": np.array([int(cv)])} if np.ndim(cv) == 0
+               else {"cv_weights": np.asarray(cv, float).reshape(-1, 1)})
+    start["bias"] = dict(cv_spec, center=c, kappa=k, window=np.concatenate([[-1], win]),
+                         group=np.concatenate([[-1], np.asarray(starts["group"], int)]))
     return start
 
 
@@ -402,12 +512,18 @@ def _restraint_u(s, centers, kappa):
 def _run_arrays(result, settle=0):
     """Per-chain production arrays of a restrained run: summaries ``(n, M,
     n_summ)``, the CV column, centres, kappa, window and group per chain
-    (slot 0 dropped)."""
+    (slot 0 dropped). A CV given as summary weights is appended as one more
+    column (the last)."""
     b = result.get("bias")
     if b is None:
         raise ValueError("not a restrained run (no 'bias' in the result)")
     S = np.asarray(result["summaries"], dtype=float)[int(settle):, 1:]
-    cv = int(np.atleast_1d(b["cv"])[0])
+    if b.get("cv") is None:
+        w = np.asarray(b["cv_weights"], float)[:, 0]
+        S = np.concatenate([S, (S @ w)[..., None]], axis=2)
+        cv = S.shape[2] - 1
+    else:
+        cv = int(np.atleast_1d(b["cv"])[0])
     c = np.asarray(b["center"], float)[1:, 0]
     k = np.asarray(b["kappa"], float)[1:, 0]
     win = np.asarray(b.get("window", np.arange(len(c) + 1) - 1))[1:]
@@ -855,6 +971,7 @@ def analyze_umbrella_run(result, settle=100, **kw):
         raise ValueError("analyze_umbrella_run: run with trace_every=1 (every sweep's summaries)")
     S, cv, c, k, win, grp = _run_arrays(result, settle)
     names = list(result["summary_names"])
+    names = names + ["cv"] * (S.shape[2] - len(names))         # a combined CV's column
     V = np.asarray(result.get("V", []), dtype=float)
     if V.ndim == 2 and len(V) == len(S) + int(settle):
         # the unbiased V of every chain as one more unrestrained summary: start sets that differ

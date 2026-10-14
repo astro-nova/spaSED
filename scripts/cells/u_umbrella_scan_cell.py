@@ -1,5 +1,9 @@
-# === U1 (TAG "agn": the front) / U2 (TAG "tng": beta = 1): restrained-window scan, in short stages ===
-# Plan Phase 3c. Each stage is a separate short call; run them in order, read the printout, and only
+# === U1 (TAG "agn": the front) / U2 (TAG "tng": beta = 1) / U3 (SCAN = "U3"): restrained-window scan ===
+# Plan Phase 3c. U3 (AGN host, beta = 1): the CV is the quench direction (A3f: the between- vs within-chain
+# eigenvector of A3b's cold chains, a combination of summaries chosen without parameter names; held out on
+# A3b's mock chains), windows over the CV range of A3b's kept cold states, starts from them: group 0 = the
+# chains started from pilot beta = 1 states, group 1 = those started from U1 states. Its own files (u3_*).
+# Needs a3b_agn.pkl and a3b_agn_states_cold_real.npy. Same stages and rules as U1/U2. Each stage is a separate short call; run them in order, read the printout, and only
 # then set the next STAGE. Every stage saves its result, so a later stage needs no rerun of the
 # earlier ones (a cleared output loses nothing).
 #   "plan"   (CPU, seconds): target slot (AGN: f_up closest to 0.5; TNG: the top slot), the CV by the
@@ -23,12 +27,15 @@ import spased.fitting.jax_umbrella as ju
 from spased.fitting.jax_smc import summary_matrix
 
 STAGE = "plan"                                    # "plan" -> "timing" -> "adapt" -> "full"
+SCAN = None                                       # None: U1 / U2 by TAG; "U3": beta = 1, quench direction
 N_WINDOWS, BURN = 16, 0.2
 WARM, STEP_SWEEPS, N_SHORT = (16, 32), 16, 50     # "adapt"
 SETTLE, KEEP, CAP_H = 100, 300, 1.5               # "full"
-PLAN, CK_T, CK_A = f"u_{TAG}_plan.pkl", f"u_{TAG}_timing.pkl", f"u_{TAG}_scan.pkl"
+PRE = "u3" if SCAN == "U3" else "u"
+PLAN, CK_T, CK_A = f"{PRE}_{TAG}_plan.pkl", f"{PRE}_{TAG}_timing.pkl", f"{PRE}_{TAG}_scan.pkl"
+OUT_A = f"{PRE}_{TAG}_analysis.pkl"
 
-assert jpt.DRIVER_REVISION >= "2026-10-13a", jpt.DRIVER_REVISION
+assert jpt.DRIVER_REVISION >= ("2026-10-14a" if SCAN == "U3" else "2026-10-13a"), jpt.DRIVER_REVISION
 with open(f"pt_pilot_{TAG}.pkl", "rb") as f:
     pt = pickle.load(f)
 s_ = pt["settings"]
@@ -58,7 +65,44 @@ def run(start, n_sweeps, budget_min, ck=None, **extra):
                                     checkpoint_path=ck, **dict(kw, **extra))
 
 
-if STAGE == "plan":
+if STAGE == "plan" and SCAN == "U3":
+    assert TAG == "agn", "U3 uses A3b's cold chains (AGN host); on the TNG galaxy run a3f's check first"
+    N = int(pt["n_replicas"])
+    slot = N - 1
+    with open("a3b_agn.pkl", "rb") as f:
+        a3b = pickle.load(f)
+    assert list(a3b["names"]) == list(names), "A3b's summaries differ from the pilot's"
+    origin = np.r_[np.ones(12, int), -np.ones(12, int)]     # A3b cold starts: pilot beta = 1, then U1
+    q = ju.quench_direction(a3b["out"]["cold_real"]["S"], toward=origin < 0)
+    r_mock, top_mock = ju.ratio_along(a3b["out"]["cold_mock"]["S"], q["weights"])
+    print(f"U3 target: the top slot {slot}, beta = 1; CV = quench direction of A3b's cold_real chains: "
+          f"between/within {q['ratios'][0]:.1f} (next {q['ratios'][1]:.1f}); held out on cold_mock "
+          f"{r_mock:.1f} (its own top {top_mock:.1f})")
+    top = np.argsort(-np.abs(np.nan_to_num(q["corr"])))[:8]
+    print("   carried by: " + ", ".join(f"{names[j]} {q['corr'][j]:+.2f}" for j in top))
+    wts = q["weights"]
+    a = A @ wts                                    # the CV is theta @ a
+    X = np.load("a3b_agn_states_cold_real.npy")    # (kept, 25, ndim); lane 0 = the reference slot
+    pools = {0: X[:, 1:13].reshape(-1, X.shape[-1]), 1: X[:, 13:25].reshape(-1, X.shape[-1])}
+    lo_b, hi_b = (np.asarray(x, float) for x in model.layout.bounds())
+    cv_range = ju.cv_support(A, wts, lo_b, hi_b)
+    s_pool = np.concatenate([pools[0] @ a, pools[1] @ a])
+    centers, kappa, ds = ju.centers_from_values(s_pool, N_WINDOWS, cv_range=cv_range)
+    print(f"windows: {N_WINDOWS} centres {centers[0]:.4g} .. {centers[-1]:.4g}, spacing {ds:.4g} "
+          f"(within-chain sd at beta = 1 = 1), kappa {kappa[0]:.4g}")
+    starts = ju.window_starts(pt, slot, lambda Z: Z @ a, centers, burn=BURN, pools=pools)
+    for g, lab in ((0, "pilot beta = 1 starts"), (1, "U1 starts")):
+        m = starts["group"] == g
+        dd = np.abs(starts["start_cv"][m] - centers[starts["window"][m]]) / ds
+        print(f"   group {g} ({lab}; pool CV {np.percentile(pools[g] @ a, 5):.1f} .. "
+              f"{np.percentile(pools[g] @ a, 95):.1f}): |start CV - centre| / ds median {np.median(dd):.2f}, "
+              f"max {dd.max():.1f}")
+    with open(PLAN, "wb") as f:
+        pickle.dump({"slot": slot, "cv": wts, "cv_name": "quench direction", "select": q, "centers": centers,
+                     "kappa": kappa, "spacing": ds, "starts": starts}, f)
+    print(f"saved {PLAN}; next: STAGE = 'timing'")
+
+elif STAGE == "plan":
     N = int(pt["n_replicas"])
     if TAG == "agn":
         slot, fup = ju.front_slot(pt, burn=BURN)
@@ -162,9 +206,9 @@ elif STAGE == "analyze":
     print(f"{CK_A}: {len(res['V'])} production sweeps; analysing after {SETTLE}")
     ju.window_check(res, settle=SETTLE)
     out = ju.analyze_umbrella_run(res, settle=SETTLE, block=25)
-    with open(f"u_{TAG}_analysis.pkl", "wb") as f:
+    with open(OUT_A, "wb") as f:
         pickle.dump(out, f)
-    print(f"saved u_{TAG}_analysis.pkl")
+    print(f"saved {OUT_A}")
 
 elif STAGE == "full":
     with open(CK_A, "rb") as f:
@@ -176,6 +220,6 @@ elif STAGE == "full":
         print(f"{n_prod} of {SETTLE + KEEP} sweeps in the cap: rerun 'full' only after asking (plan)")
     ju.window_check(res, settle=SETTLE)
     out = ju.analyze_umbrella_run(res, settle=SETTLE, block=25)
-    with open(f"u_{TAG}_analysis.pkl", "wb") as f:
+    with open(OUT_A, "wb") as f:
         pickle.dump(out, f)
-    print(f"saved u_{TAG}_analysis.pkl")
+    print(f"saved {OUT_A}")

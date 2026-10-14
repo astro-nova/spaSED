@@ -8,13 +8,16 @@
 - a hidden bimodal coordinate independent of the CV, with each start set
   trapped in one of its modes, fails the scan (and passes when both start
   sets mix it);
-- the CV rule and the window centres on a synthetic replica-exchange record.
+- the CV rule and the window centres on a synthetic replica-exchange record;
+- the name-free quench direction recovers a hidden offset combination across
+  chains (held out on new chains) and finds nothing slow without offsets.
 """
 import numpy as np
 import pytest
 
 from spased.fitting.jax_umbrella import (mbar, overlap_matrix, umbrella_analysis, select_cv,
-                                         window_centers, front_slot, tau_int, _restraint_u)
+                                         window_centers, front_slot, tau_int, _restraint_u,
+                                         quench_direction, ratio_along)
 
 
 # ---------------------------------------------------------------------------
@@ -270,6 +273,30 @@ def test_cv_rule_and_window_centers():
 # JAX: the bias hook in the replica-exchange driver
 # ---------------------------------------------------------------------------
 
+def test_quench_direction_recovers_a_hidden_offset():
+    """Two chain groups offset along a combination of correlated, differently
+    scaled features: the direction separates them, its ratio holds on new
+    chains, and without offsets nothing is slow."""
+    rng = np.random.default_rng(0)
+    J, M, n = 6, 24, 400
+    L = np.eye(J) + 0.3 * rng.normal(size=(J, J))
+    scale = np.array([1.0, 10.0, 0.1, 3.0, 1.0, 0.5])
+    d = np.array([1.0, 0.0, -1.0, 0.0, 0.5, 0.0])
+    grp = np.arange(M) >= M // 2
+
+    def chains(offset):
+        X = rng.normal(size=(n, M, J)) @ L.T + offset * np.where(grp, 1.0, -1.0)[None, :, None] * d
+        return X * scale
+
+    q = quench_direction(chains(5.0), toward=grp)
+    p = q["chain_proj"]
+    assert p[grp].min() > p[~grp].max()
+    assert q["ratios"][0] > 10 and q["ratios"][1] < 0.5, q["ratios"]
+    r, top = ratio_along(chains(5.0), q["weights"])
+    assert r > 0.8 * top, (r, top)
+    assert quench_direction(chains(0.0))["ratios"][0] < 0.5
+
+
 def _gaussian_target():
     jax = pytest.importorskip("jax")
     pytest.importorskip("blackjax")
@@ -313,12 +340,14 @@ def test_biased_kernel_density_is_the_hand_built_target():
                + 0.5 * float(np.sum(np.asarray(k) * (s - np.asarray(c)) ** 2))) < 1e-5
 
 
-def test_restrained_windows_sample_the_biased_target():
+@pytest.mark.parametrize("form", ["index", "weights"])
+def test_restrained_windows_sample_the_biased_target(form):
     """Two windows on the mean at beta = 1, two chains each, re-adapted from
     a fixed-temperature warmup start: each window's CV mean and variance are
     those of the restrained Gaussian, the unrestrained coordinates follow the
     exact conditional, recorded V is unbiased, the bias is inherited on
-    continuation, and the refusals hold."""
+    continuation, and the refusals hold. ``form="weights"``: the same
+    restraint given as summary weights (s' = 2 s, centres x 2, kappa / 4)."""
     target, mean, cov, log_q, V, A = _gaussian_target()
     from test_replica_exchange import SMALL
     from spased.fitting.jax_pt import replica_exchange
@@ -333,7 +362,12 @@ def test_restrained_windows_sample_the_biased_target():
     th = np.asarray(base["state"]["theta"])[[N - 1] * 4]
     starts = {"theta": th, "window": np.array([0, 0, 1, 1]), "group": np.array([0, 1, 0, 1])}
     # the start lives at the top slot of base; fixed_temperature_start takes a production result
-    start = umbrella_start(base, N - 1, starts, centers, kappa, cv=4, phase="warmup")
+    if form == "index":
+        start = umbrella_start(base, N - 1, starts, centers, kappa, cv=4, phase="warmup")
+    else:
+        w = np.zeros(np.asarray(base["summaries"]).shape[-1])
+        w[4] = 2.0
+        start = umbrella_start(base, N - 1, starts, 2 * centers, kappa / 4, cv=w, phase="warmup")
     # the re-adaptation starts from the slot's adapted metric and integration time
     assert start["state"]["metric"].get("sig") is not None
     assert start["state"]["T_hmc"] is not None
@@ -346,7 +380,11 @@ def test_restrained_windows_sample_the_biased_target():
     res = replica_exchange(target, continue_from=start, exchange=False, num_sweeps=1500,
                            trace_every=1, **dict(kw, warmup_rounds=(32, 64),
                                                  step_adapt_sweeps=32))
-    assert res["bias"] is not None and res["bias"]["cv"].tolist() == [4]
+    assert res["bias"] is not None
+    if form == "index":
+        assert res["bias"]["cv"].tolist() == [4]
+    else:
+        assert "cv" not in res["bias"] and res["bias"]["cv_weights"][4, 0] == 2.0
     np.testing.assert_array_equal(res["bias"]["window"], [-1, 0, 0, 1, 1])
     S = np.asarray(res["summaries"])[200:]
     prec = 1.0 / v_s + kappa

@@ -35,10 +35,19 @@ State (2026-10-09):
   - the AGN host by a galaxy-wide level that relaxes too slowly at a bottleneck
     temperature.
 - **Open lines:**
-  - the AGN bottleneck (A3b: fixed-temperature relaxation tests, base /
-    +S shared-parameter slices / +A / +B; the stand-alone bound-anchored
-    scale move was dropped after the A3e screen, an NCMC driving-step form
-    remains possible);
+  - the AGN bottleneck: A3b (2026-10-14) found no arm (+S shared slices,
+    bordered / unbordered map B) faster than the base at the front, a
+    low-power test. Its cold β = 1 real/mock pair found a galaxy-wide
+    high-metallicity / high-dust1 configuration that is metastable at
+    β = 1 on the mock too, fits the real data as well (V) as the pilot's
+    states, and was never visited by the pilot's β = 1 (a sampler
+    problem; weight unmeasured). A3f: a name-free between/within rule
+    finds this direction (logzsol levels, dust1, dust4, core AGN, logmass;
+    held out on the mock) and it collapses at the front, so the front and
+    β = 1 are plausibly one problem. U3 (umbrella scan at β = 1 along that
+    direction) is built, to run. The
+    stand-alone scale move was dropped after A3e; an NCMC driving-step
+    form remains possible;
   - a structured variational reference (V2);
   - review2's lines (plan Phase 3c):
     - a bounded umbrella study (restrained windows + MBAR) at the AGN
@@ -213,7 +222,8 @@ spased/
                             # kernels, e.g. compensated moves; run_replica_exchange(
                             # shared_slices=True): slice moves along every free shared
                             # parameter (full V per trial; A3b's +S); bias=: per-slot restraints
-                            # on summary-matrix CVs in fixed-beta runs (umbrella windows,
+                            # on summary-matrix CVs (column indices or summary weights,
+                            # "cv_weights") in fixed-beta runs (umbrella windows,
                             # per-lane arrays, one kernel for all windows, V unbiased);
                             # DRIVER_REVISION in result settings), run_replica_exchange
                             # (scene: reference q = exact prior or prior minus unsampleable spatial
@@ -237,7 +247,9 @@ spased/
                             # run_simulated_tempering, ratio_ess, compare_tempering, st_report
     jax_umbrella.py         # restrained windows along one CV (U0, plan Phase 3c; NumPy):
                             # origin labels, front_slot, select_cv (origin difference;
-                            # tau_int where groups are degenerate), window_centers/starts,
+                            # tau_int where groups are degenerate), quench_direction (name-free
+                            # CV: between- vs within-chain eigenvector over dispersed chains,
+                            # A3f; ratio_along held out, cv_support), window_centers/starts,
                             # umbrella_start, MBAR + overlap, window_check/adjust_kappa,
                             # umbrella_analysis (start/half profiles, within-window
                             # agreement, regions, verdict); evaluation evidence only

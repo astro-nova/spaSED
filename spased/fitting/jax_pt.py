@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-13b"
+DRIVER_REVISION = "2026-10-14a"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -1047,9 +1047,12 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     bias : "inherit", dict or None
         Per-slot restraints on linear CVs (umbrella windows; fixed-temperature
         runs only, ``exchange=False``): ``{"cv": summary column indices (m,),
-        "center": (N, m), "kappa": (N, m)}``. Slot ``k`` samples ``q
-        exp(beta_k V) exp(B_k(s))`` with ``s = theta @ A[:, cv]`` (``A`` the
-        target's summary matrix, physical ``theta``) and ``B_k(s) = -1/2
+        "center": (N, m), "kappa": (N, m)}``, or with ``"cv_weights"``
+        ``(n_summaries, m)`` in place of ``"cv"`` for CVs that combine
+        summaries (``s = summaries @ cv_weights``). Slot ``k`` samples ``q
+        exp(beta_k V) exp(B_k(s))`` with ``s = theta @ A @ cv_weights`` (``A``
+        the target's summary matrix, physical ``theta``; column indices are
+        one-hot weights) and ``B_k(s) = -1/2
         sum_j kappa_kj (s_j - c_kj)^2``; slot 0 (the reference) must have
         ``kappa = 0``. The restraint enters the kernels as per-lane arrays
         (one compiled kernel for every window), the slice moves, the metric
@@ -1143,19 +1146,30 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                              "(exchange=False, from a fixed-temperature start)")
         if extra_move is not None:
             raise ValueError("bias: not with extra_move (it would ignore the restraint)")
-        cv_cols = np.atleast_1d(np.asarray(bias["cv"], dtype=int))
-        if cv_cols.min() < 0 or cv_cols.max() >= A_sum.shape[1]:
-            raise ValueError("bias['cv']: summary column indices out of range")
+        bias_rec = {}
+        if bias.get("cv_weights") is not None:
+            # CVs as linear combinations of the summaries, s = summaries @ cv_weights
+            # (e.g. jax_umbrella.quench_direction); the recorded summaries carry them
+            Wcv = np.asarray(bias["cv_weights"], dtype=np.float64)
+            Wcv = Wcv[:, None] if Wcv.ndim == 1 else Wcv
+            if Wcv.ndim != 2 or Wcv.shape[0] != A_sum.shape[1] or not np.all(np.isfinite(Wcv)):
+                raise ValueError("bias['cv_weights']: finite (n_summaries, m) weights")
+        else:
+            cv_cols = np.atleast_1d(np.asarray(bias["cv"], dtype=int))
+            if cv_cols.min() < 0 or cv_cols.max() >= A_sum.shape[1]:
+                raise ValueError("bias['cv']: summary column indices out of range")
+            Wcv = np.eye(A_sum.shape[1])[:, cv_cols]
+            bias_rec["cv"] = cv_cols
         b_c = np.atleast_2d(np.asarray(bias["center"], dtype=float))
         b_k = np.atleast_2d(np.asarray(bias["kappa"], dtype=float))
-        if b_c.shape != b_k.shape or b_c.shape[1] != cv_cols.size:
-            raise ValueError("bias: center and kappa need shape (n_slots, len(cv))")
+        if b_c.shape != b_k.shape or b_c.shape[1] != Wcv.shape[1]:
+            raise ValueError("bias: center and kappa need shape (n_slots, number of CVs)")
         if np.any(b_k < 0) or np.any(b_k[0] != 0):
             raise ValueError("bias: kappa must be >= 0, and 0 at slot 0 (the reference)")
-        A_cv = A_sum[:, cv_cols]
+        A_cv = A_sum @ Wcv
         cv_dev = jnp.asarray(A_cv, dtype=dtype)
-        cv_key = ("cv", cv_cols.size, hash(np.ascontiguousarray(A_cv).tobytes()))
-        bias_rec = {"cv": cv_cols, "center": b_c, "kappa": b_k}
+        cv_key = ("cv", Wcv.shape[1], hash(np.ascontiguousarray(A_cv).tobytes()))
+        bias_rec.update(cv_weights=Wcv, center=b_c, kappa=b_k)
         for lab in ("window", "group"):          # chain labels (jax_umbrella), carried along
             if bias.get(lab) is not None:
                 bias_rec[lab] = np.asarray(bias[lab], dtype=int)
@@ -1619,9 +1633,9 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             with np.errstate(invalid="ignore"):
                 logr = betas[idx] * (Vp - V[idx])
                 if bias_rec is not None:
-                    cc, kk, cv = bias_rec["center"][idx], bias_rec["kappa"][idx], bias_rec["cv"]
-                    logr = (logr + _restraint_np(Sp[:, cv], cc, kk)
-                            - _restraint_np(S_cur[idx][:, cv], cc, kk))
+                    cc, kk, Wcv = bias_rec["center"][idx], bias_rec["kappa"][idx], bias_rec["cv_weights"]
+                    logr = (logr + _restraint_np(np.asarray(Sp) @ Wcv, cc, kk)
+                            - _restraint_np(S_cur[idx] @ Wcv, cc, kk))
             logr = np.where(np.isnan(logr), -np.inf, logr)
             indep_p[idx] = np.exp(np.minimum(0.0, logr))
             take = np.log(rng.uniform(size=len(idx))) < logr
