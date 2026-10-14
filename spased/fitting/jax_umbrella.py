@@ -534,7 +534,7 @@ def _wells(F, centers_grid, min_barrier=1.0):
 
 def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
                       n_boot=200, n_bins=40, alpha=0.01, min_overlap=0.03,
-                      min_barrier=1.0, min_neff=5.0, relax_ratio=0.5, rng_seed=0,
+                      min_barrier=1.0, min_neff=5.0, relax_ratio=0.5, tau=None, rng_seed=0,
                       verbose=True):
     """Analysis and verdict of one restrained scan (plan U1/U2).
 
@@ -557,6 +557,10 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
         A start disagreement counts as persisting (hysteresis) only when the
         late half's gap is at least ``relax_ratio`` of the early half's;
         otherwise it is still relaxing.
+    tau : (n_summ,) array, optional
+        Integrated autocorrelation times to use instead of the estimate
+        (:func:`pooled_tau`), e.g. to test the decision logic separately from
+        the estimator.
 
     Checks (Bonferroni over all tests of a kind at level ``alpha``):
 
@@ -597,7 +601,7 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
     from scipy.stats import norm
 
     # 1. within-window agreement between the two starts, autocorrelation-aware
-    tau = pooled_tau(S)                                                    # (n_s,)
+    tau = pooled_tau(S) if tau is None else np.asarray(tau, dtype=float)    # (n_s,)
     neff = n_t / tau
     assessable = np.isfinite(tau) & (neff >= float(min_neff))
     block = int(max(int(block), np.ceil(2 * tau[cv]) if np.isfinite(tau[cv]) else 1))

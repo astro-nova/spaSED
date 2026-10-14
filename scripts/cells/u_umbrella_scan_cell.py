@@ -15,6 +15,7 @@
 #            verdict). Stops resumably at its budget: rerun the stage to continue.
 #   "full"   (GPU, capped at CAP_H; ask before more): continues the adapt run to SETTLE + KEEP
 #            production sweeps, then the analysis and verdict (pass / fail = hysteresis / inconclusive).
+#   "analyze" (CPU-safe, no sampling): the verdict again on the saved run, after SETTLE sweeps.
 # Scans are evaluation evidence, never a stop rule (plan Phase 3c).
 import os, pickle, time, numpy as np
 import spased.fitting.jax_pt as jpt
@@ -152,6 +153,18 @@ elif STAGE == "adapt":
         ju.analyze_umbrella_run(res, settle=0, block=10, n_boot=50)
         print(f"next: STAGE = 'full' (~{(SETTLE + KEEP - n_prod) * chk['seconds_per_sweep'] / 60:.0f} min, "
               f"cap {60 * CAP_H:.0f} min)")
+
+elif STAGE == "analyze":
+    # analysis only (CPU-safe, no sampling): rerun the verdict on the saved run after an analysis
+    # change, dropping the first SETTLE production sweeps (U1: 200; the U2 fresh validation: 700)
+    with open(CK_A, "rb") as f:
+        res = pickle.load(f)
+    print(f"{CK_A}: {len(res['V'])} production sweeps; analysing after {SETTLE}")
+    ju.window_check(res, settle=SETTLE)
+    out = ju.analyze_umbrella_run(res, settle=SETTLE, block=25)
+    with open(f"u_{TAG}_analysis.pkl", "wb") as f:
+        pickle.dump(out, f)
+    print(f"saved u_{TAG}_analysis.pkl")
 
 elif STAGE == "full":
     with open(CK_A, "rb") as f:

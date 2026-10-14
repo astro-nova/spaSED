@@ -145,7 +145,9 @@ def test_relaxing_or_slow_summaries_are_not_hysteresis():
 def test_offset_on_untestable_summary_is_not_hysteresis():
     """A stable start-set offset on a summary with 5 <= n / tau < 10 (assessable, but 5 tau does
     not fit before the last half, so stationarity is not testable) is 'not yet a hysteresis
-    reading': inconclusive, never fail. The same offset on a fast summary fails."""
+    reading': inconclusive, never fail. The same offset on a fast summary fails. tau is given
+    to the analysis (the decision logic, separately from the estimator, whose noise near the
+    n = 10 tau boundary decides which side a real summary lands on)."""
     rng = np.random.default_rng(7)
     W, n = 8, 400
     centers = np.linspace(-1.5, 1.5, W)
@@ -162,10 +164,10 @@ def test_offset_on_untestable_summary_is_not_hysteresis():
         ar[i] = phi * ar[i - 1] + np.sqrt(1 - phi ** 2) * rng.standard_normal(2 * W)
     off = np.where(grp == 0, 0.0, 3.0)[None, :]
     out = umbrella_analysis(np.stack([s, ar + off], 2), 0, centers[win], kappa[win], win, grp,
-                            names=["s", "y"], block=20, n_boot=30, verbose=False)
-    if out["assessable"][1]:
-        assert out["stationarity_untestable"][1]
+                            names=["s", "y"], block=20, n_boot=30, tau=[1.0, 66.0], verbose=False)
+    assert out["assessable"][1] and out["stationarity_untestable"][1]
     assert out["verdict"] == "inconclusive", out["reasons"]
+    assert any("not yet a hysteresis" in r for r in out["reasons"])
     fast = off + 0.3 * rng.standard_normal((n, 2 * W))
     out = umbrella_analysis(np.stack([s, fast], 2), 0, centers[win], kappa[win], win, grp,
                             names=["s", "y"], block=20, n_boot=30, verbose=False)
