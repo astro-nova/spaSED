@@ -216,7 +216,7 @@ def _gen_eig(Bs, Ws, shrink):
     return lam[::-1], Li.T @ U[:, ::-1]
 
 
-def quench_direction(S, strata=None, toward=None, shrink=0.1, late=0.5):
+def quench_direction(S, strata=None, toward=None, shrink=0.1, late=0.5, exclude=None):
     """The slowest direction across dispersed chains, by a rule without
     parameter names: the generalized eigenvector of the between-chain
     covariance of the chain means against the mean within-chain covariance
@@ -230,6 +230,9 @@ def quench_direction(S, strata=None, toward=None, shrink=0.1, late=0.5):
     first (e.g. umbrella windows, so the direction is the start-set
     difference at a fixed CV). ``toward``: boolean per chain; the direction
     is oriented so these chains have the larger mean projection.
+    ``exclude``: summary weights ``(J,)`` or ``(k, J)`` of directions already
+    found (e.g. the restrained CV); the result is uncorrelated with them
+    within chains (the next slow direction).
 
     Returns a dict: ``weights`` ``(J,)`` (the CV is ``summaries @ weights``;
     unit = one within-chain sd), ``ratios`` (between/within eigenvalues,
@@ -245,6 +248,13 @@ def quench_direction(S, strata=None, toward=None, shrink=0.1, late=0.5):
     sdu = sd[use]
     Ws = W[np.ix_(use, use)] / np.outer(sdu, sdu)
     Bs = B[np.ix_(use, use)] / np.outer(sdu, sdu)
+    if exclude is not None:
+        # projector W-orthogonal to the excluded directions (standardized coordinates): the
+        # optimum of (Pv)' B (Pv) / v' W v then has no component along them
+        U = np.atleast_2d(np.asarray(exclude, float))[:, use].T * sdu[:, None]
+        Wsh = (1 - shrink) * Ws + shrink * np.eye(len(Ws))
+        Pm = np.eye(len(Ws)) - U @ np.linalg.solve(U.T @ Wsh @ U, U.T @ Wsh)
+        Bs = Pm.T @ Bs @ Pm
     lam, D = _gen_eig(Bs, Ws, shrink)
     w = D[:, 0] / np.sqrt(D[:, 0] @ Ws @ D[:, 0])
     weights = np.zeros(len(sd))

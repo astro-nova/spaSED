@@ -3,8 +3,8 @@
 # eigenvector of A3b's cold chains, a combination of summaries chosen without parameter names; held out on
 # A3b's mock chains), windows over the CV range of A3b's kept cold states, starts from them: group 0 = the
 # chains started from pilot beta = 1 states, group 1 = those started from U1 states. Its own files (u3_*).
-# Needs a3b_agn.pkl and a3b_agn_states_cold_real.npy. Same stages and rules as U1/U2. Each stage is a separate short call; run them in order, read the printout, and only
-# then set the next STAGE. Every stage saves its result, so a later stage needs no rerun of the
+# Needs a3b_agn.pkl and a3b_agn_states_cold_real.npy. Same stages and rules as U1/U2.
+# Each stage is a separate short call; run them in order, read the printout, and only then set the next STAGE. Every stage saves its result, so a later stage needs no rerun of the
 # earlier ones (a cleared output loses nothing).
 #   "plan"   (CPU, seconds): target slot (AGN: f_up closest to 0.5; TNG: the top slot), the CV by the
 #            automatic rule, 16 window centres, kappa = 1/ds^2, two dispersed starts per window.
@@ -12,6 +12,10 @@
 #            pilot slot's own step size, metric and leapfrog count: seconds per sweep, acceptance under
 #            the restraint, restraint displacement and mean force -> the frozen kappa (plan rule), and
 #            the projected cost of the next stages.
+#   "settle" (GPU, optional, ~15-25 min): N_SETTLE restrained sweeps at the pilot slot's settings with the
+#            frozen kappa, when timing shows chains far from their windows (adapting in transit gave one
+#            chain 511-1023 leapfrog trees in U3); per-chain positions over time (transit vs force
+#            balance) and V by start set; 'adapt' then starts from the settled states.
 #   "adapt"  (GPU, ~25 min on the AGN host; see the projection): fixed-temperature warmup per window
 #            (step sizes, metric, integration times re-adapted with the restraint from the pilot
 #            slot's, rounds WARM) from the timing run's end states, then N_SHORT production sweeps: the
@@ -26,9 +30,10 @@ import spased.fitting.jax_pt as jpt
 import spased.fitting.jax_umbrella as ju
 from spased.fitting.jax_smc import summary_matrix
 
-STAGE = "plan"                                    # "plan" -> "timing" -> "adapt" -> "full"
+STAGE = "plan"                                    # "plan" -> "timing" [-> "settle"] -> "adapt" -> "full"
 SCAN = None                                       # None: U1 / U2 by TAG; "U3": beta = 1, quench direction
 N_WINDOWS, BURN = 16, 0.2
+N_SETTLE, SETTLE_MIN = 200, 25                   # "settle" (optional, between "timing" and "adapt")
 WARM, STEP_SWEEPS, N_SHORT = (16, 32), 16, 50     # "adapt"
 SETTLE, KEEP, CAP_H = 100, 300, 1.5               # "full"
 PRE = "u3" if SCAN == "U3" else "u"
@@ -180,6 +185,46 @@ elif STAGE == "timing":
     with open(CK_T, "wb") as f:
         pickle.dump(res, f)
     print(f"saved {PLAN}, {CK_T}; next: STAGE = 'adapt'")
+
+elif STAGE == "settle":
+    # restrained chains at the pilot slot's own settings (no adaptation, frozen kappa) from the timing
+    # run's end states, so that chains far from their window settle before 'adapt' (protocol rule;
+    # U3: the pilot-side starts lag 4-10 spacings in the upper windows). Per chain, the position over
+    # time separates transit (still moving) from force balance (stationary but displaced: that start
+    # set resists the CV), and V by start set per window. Resumable; 'adapt' then starts from the
+    # settled states (an earlier adapt checkpoint is kept as *_before_settle.pkl).
+    CK_S = f"{PRE}_{TAG}_settle.pkl"
+    with open(PLAN, "rb") as f:
+        P = pickle.load(f)
+    n_prev = 0
+    if os.path.exists(CK_S):
+        with open(CK_S, "rb") as f:
+            n_prev = len(pickle.load(f)["V"])
+    st = dict(P["starts"], theta=P["timing_theta"])
+    start = ju.umbrella_start(pt, P["slot"], st, P["centers"], P["kappa_frozen"], P["cv"], phase="production")
+    res = run(start, max(N_SETTLE - n_prev, 0), SETTLE_MIN, ck=CK_S)
+    S, cvc, c, k, win, grp = ju._run_arrays(res)
+    s, ds, n = S[:, :, cvc], float(P["spacing"]), S.shape[0]
+    Vr = np.asarray(res["V"], float)[:, 1:]
+    marks = [m for m in (10, n // 4, n // 2, 3 * n // 4, n) if m >= 10]
+    print(f"\n{n} restrained sweeps; position (s - c)/ds of each start set, means of the 10 sweeps ending at "
+          f"sweep {marks}; last: V(set 0) - V(set 1) over the last quarter")
+    for w_ in range(int(win.max()) + 1):
+        i0, i1 = (np.flatnonzero((win == w_) & (grp == g))[0] for g in (0, 1))
+        pos = lambda i: " ".join(f"{(s[m - 10:m, i].mean() - c[i]) / ds:+6.2f}" for m in marks)
+        dV = Vr[-max(n // 4, 1):, i0].mean() - Vr[-max(n // 4, 1):, i1].mean()
+        print(f"   window {w_:2d} (c {c[i0]:6.1f}, kappa {k[i0]:.3g}): set 0 {pos(i0)} | set 1 {pos(i1)} | "
+              f"dV {dV:+7.1f}")
+    if n >= N_SETTLE:
+        P["timing_theta"] = np.asarray(res["state"]["theta"])[1:]
+        P["settled_sweeps"] = n
+        with open(PLAN, "wb") as f:
+            pickle.dump(P, f)
+        if os.path.exists(CK_A):
+            os.replace(CK_A, CK_A.replace(".pkl", "_before_settle.pkl"))
+        print(f"settled states saved in {PLAN}; next: STAGE = 'adapt' (starts fresh from them)")
+    else:
+        print(f"{n} of {N_SETTLE} sweeps in the budget: rerun 'settle' to continue")
 
 elif STAGE == "adapt":
     with open(PLAN, "rb") as f:

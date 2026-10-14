@@ -10,7 +10,8 @@
   sets mix it);
 - the CV rule and the window centres on a synthetic replica-exchange record;
 - the name-free quench direction recovers a hidden offset combination across
-  chains (held out on new chains) and finds nothing slow without offsets.
+  chains (held out on new chains), the next one once the first is excluded,
+  and finds nothing slow without offsets.
 """
 import numpy as np
 import pytest
@@ -295,6 +296,15 @@ def test_quench_direction_recovers_a_hidden_offset():
     r, top = ratio_along(chains(5.0), q["weights"])
     assert r > 0.8 * top, (r, top)
     assert quench_direction(chains(0.0))["ratios"][0] < 0.5
+    # a second, weaker split (even / odd chains) along another combination: found once the first
+    # direction is excluded
+    odd = np.arange(M) % 2 == 1
+    e = np.array([0.0, 1.0, 0.0, 1.0, 0.0, -1.0])
+    X2 = chains(5.0) + (2.0 * np.where(odd, 1.0, -1.0)[None, :, None] * e) * scale
+    q1 = quench_direction(X2, toward=grp)
+    q2 = quench_direction(X2, toward=odd, exclude=q1["weights"])
+    p2 = q2["chain_proj"]
+    assert p2[odd].min() > p2[~odd].max()
 
 
 def _gaussian_target():
