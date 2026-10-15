@@ -4,92 +4,45 @@ Spatially-resolved SED fitting: fit all pixels of multi-wavelength galaxy images
 
 ## Current inference development objective
 
-The user wants a **general global sampling pipeline**: one adaptive procedure that
-samples the full posterior of a spaSED scene fit across images, models, filter sets
-and supported priors, without manually identifying regions, sampling them
-separately, or merging them with unknown weights. **`todo/new_plan.md` is the active
-work order:** continue its current stage and follow its gates; `todo/history.md`
-records everything tried. Investigation documents (`todo/mcmc_investigation_new.md`,
-its full archive, and the geometry investigations) and the local-fitting recipe
-below provide background, not competing next steps.
+Build a **general global sampling pipeline** for scene fits: one adaptive procedure
+across images, models, filters and supported priors, under 10 h per source, without
+manual regional fits merged with unknown weights.
 
-State (2026-10-14):
-- **Local machinery in place, kept as the baseline:** exact prior draws for the
-  reference, the photometry emulator, amplitude-map coordinates, fixed-length HMC
-  with per-temperature low-rank metrics, collective slice moves, and the
-  execution speedups. No tested change yet gives adequate global mixing.
-- **Driver:** non-reversible replica exchange (`jax_pt.py`); both pilots have 0
-  tours. Non-reversible simulated tempering (`jax_st.py`, N3) failed its N3b gate
-  on the prior temperature path (0 tours in 3 h on the TNG galaxy; NRPT also 0);
-  NRST stays a candidate driver for other level families.
-- **The two test images fail for different reasons:**
-  - **TNG galaxy:** the tempering path's length (Λ ≈ 51), with origin memory
-    at β 0.01–0.1. At β = 1, U2 found no hysteresis, and the name-free rule
-    below finds no slow direction there.
-  - **AGN host:** two galaxy-wide configurations at β = 1.
-    - The pilot's metal-poor one, against a metal-rich / high-dust1 one with
-      more mass, less dust4 and a brighter core AGN.
-    - They fit equally well (V); their weights are unmeasured.
-    - The sampler neither enters nor leaves the second one, on a mock without
-      misspecification too (A3b), so it is a sampler problem.
-    - The direction separating them collapses exactly at the front
-      (β ≈ 0.018), so the front and the β = 1 metastability are plausibly one
-      first-order-like transition that temperature cannot carry states
-      across (A3f).
-    - U3 (restrained windows along that direction) showed hysteresis at a
-      fixed CV, and a second slow direction: the logmass level with dust1,
-      F0's old "uniform logmass shift" stuck mode. So a 1-D CV bias cannot
-      convert the configurations.
-- **Tested without gain at equal time** (scoped in the plan):
-  - extra local moves: shared-parameter slices, compensated maps A/B with or
-    without the border, the stand-alone scale move;
-  - NRST on the prior path;
-  - fixed transport.
-- **Name-free slow-direction rule** (`jax_umbrella.quench_direction`): the
-  between- vs within-chain eigenvector over dispersed chains at one
-  temperature, repeatable with earlier directions excluded. It is the basis of
-  the candidate general recipe:
-  1. warmup;
-  2. quench dispersed warmup states to the target temperature;
-  3. find the slow directions;
-  4. act along them (frozen);
-  5. re-quench.
+**Read [todo/new_plan.md](todo/new_plan.md) for the current work order, status and
+gates.** [todo/history.md](todo/history.md) records the experiments;
+[scripts/cells/README.md](scripts/cells/README.md) indexes active tools and completed
+cells. Archived plans, investigations and the local-fitting recipe below are
+background, not competing next steps.
 
-  No pilot in production.
-- **Open lines:**
-  - **next:** U4 (`u4_path_pull_cell.py`), review4's two-coordinate
-    sufficiency test: windows along the path between the two configurations
-    in (quench CV, next direction), a 1-D vs a 2-D restraint arm, and the
-    residual start dependence at matched coordinate values. If it passes:
-    an N-D umbrella, then a temperature-plus-coordinate ensemble (review4;
-    needs exchanges between bias windows). If not: mode-aware tempering /
-    ALPS-type mode jumping, or NCMC;
-  - **rule (user, 2026-10-14):** learned mode or direction information is
-    allowed when the procedure is the same on every image and needs no
-    per-image code;
-  - the TNG galaxy: the same rule at β 0.01–0.1;
-  - a structured variational reference (V2).
-- **Adoption:** nothing is adopted for production without the plan's
-  matched-wall-time comparisons on both images (E1–E5).
+Keep exact prior draws, the emulator, amplitude-map coordinates, fixed-length HMC,
+per-temperature adapted metrics and collective slices as the baseline, with NRPT
+as the global framework. Experiment status, the current hypothesis and the queue
+live only in the plan.
 
-Preserve the plan's HMC/amplitude-map/low-rank-metric baseline, emulator and
-scientific priors. Keep the ladder as the global exploration mechanism; changes
-to the ladder or reference and an NCMC wrapper follow the scope gates in
-`todo/new_plan.md`. Use the same adaptation and evaluation rules on both images.
-Known basin labels may be used for diagnostics, but must not determine the
-proposal menu or require a catalogue of previously discovered basins.
-Freeze adapted settings for production; state-dependent compensation must still
-be recomputed at the current state, not frozen at a reference point.
+Plan maintenance (user rule, 2026-10-15): keep `todo/new_plan.md` a concise current
+work order of 100–150 lines (goal, essential rules, current findings and uncertainties,
+one active decision, the next 1–3 tests with success/stop criteria), labelling observed
+results, hypotheses, proposed tests and authorized runs. Replace outdated content rather
+than appending; move details and reasoning to `todo/history.md`, cell names/dependencies/
+run instructions to `scripts/cells/README.md`, and substantial superseded material to
+`todo/archive/`. Check for newer results before editing and for one consistent queue
+after.
 
-Do not make a cold-chain convergence check a prerequisite for building the global
-sampler or require proof that cold NUTS fails before pursuing global exploration.
-This does not waive the comparative kernel tests in `todo/new_plan.md` (including
-E1–E3 when their stage is reached). Agreement across starts does not establish
-unimodality or complete exploration, and disagreement does not establish distinct
-posterior modes. Multistart may supply geometry and initial states; it does not
-determine how many regions exist or whether global sampling is needed. Resolve
-unsupported model/prior components explicitly rather than changing the scientific
-prior to suit the sampler.
+Persistent rules:
+- Preserve the scientific priors and target. Resolve unsupported components
+  explicitly rather than changing the prior to suit a sampler.
+- Learned mode/direction information is allowed under the user's 2026-10-14 rule:
+  the procedure must be automatic and the same on every image, with no hand-named
+  mode menu, per-image code or assumption of an exhaustive basin catalogue.
+- Freeze adapted settings for production; recompute state-dependent compensation
+  at the current state. Exact reverse/density/Jacobian accounting is required.
+- One GPU job at a time, bounded screens first. Follow the plan's cost gates and
+  matched-wall-time E1–E5 comparisons; both images are required before adoption.
+- Do not require cold-chain convergence or proof that cold NUTS fails before
+  pursuing global exploration. This does not waive the comparative kernel gates.
+- Agreement across starts does not prove completeness; disagreement does not
+  establish distinct modes. Multistart provides geometry/starts, not posterior
+  weights. Likelihood, projected labels and forced-trip counts are not weights.
 
 ## What This Project Does
 
@@ -260,7 +213,7 @@ spased/
                             # frozen validation via directional acceptance over tested edges,
                             # production frozen; regeneration at (0, -1)),
                             # run_simulated_tempering, ratio_ess, compare_tempering, st_report
-    jax_umbrella.py         # restrained windows along one CV (U0, plan Phase 3c; NumPy):
+    jax_umbrella.py         # restrained-window diagnostics (U0; NumPy):
                             # origin labels, front_slot, select_cv (origin difference;
                             # tau_int where groups are degenerate), quench_direction (name-free
                             # CV: between- vs within-chain eigenvector over dispersed chains,
@@ -269,8 +222,8 @@ spased/
                             # umbrella_start, MBAR + overlap, window_check/adjust_kappa,
                             # umbrella_analysis (start/half profiles, within-window
                             # agreement, regions, verdict); evaluation evidence only
-    jax_compensated.py      # compensated collective moves (experimental F2 prototype, todo/new_plan.md
-                            # map B draft 3): feature-preserving map (per-pixel Newton solve on damped
+    jax_compensated.py      # compensated collective moves (experimental F2 prototype; historical design in
+                            # todo/archive/new_plan_log_2026-10-07.md): feature-preserving map (per-pixel Newton solve on damped
                             # features P log f + Lambda c, stability screen of the settings; separate
                             # builds with/without the border (no shared tangents without it; emulator
                             # tables once per solve), single-loop window schedule, optional
@@ -325,7 +278,7 @@ docs/guide/fitting/):
 - **`mass_chol`**: per-pixel block-diagonal stretch `u = L^{-T} w` on the spatial parameter axis. Captures intra-pixel parameter correlations (mass-age-dust degeneracies). Estimate via `estimate_block_diag_inverse_mass_matrix` in `jax_sampling.py` (Hutchinson with structured Rademacher: `E[(Hv)_i v_i^T] = H_ii`, then per-pixel Cholesky). When `mass_chol` is supplied without an explicit IMM, `run_jax_nuts` defaults to identity IMM with step-size-only adaptation.
 
 - **`shared_coupling`** (experimental, requires `mass_chol`, not with `whiten_gmrf`): extends the block transform to the free shared params: `u_s = L_S^{-T} w_s`, `u_i = L_i^{-T} w_i - K_i u_s`. `K_i` is the per-pixel change that compensates a shared change at the **photometry level** (damped weighted LS `G_i K_i ≈ h_i`; exact before the PSF ⇒ exact in every image), so shared steps follow the global shared/pixel degeneracy (e.g. mass-to-light). `L_S = chol(S)`, with `S` the Rayleigh-Ritz curvature along `e_s - K e_s` (GN Gram matrix of the residual photometry through PSF+rebin, plus exact prior HVPs, PSD-clipped). Never use `A - B^T D_block^{-1} B`: with block-diagonal `D` it is not a Schur complement (PSF/GMRF couple pixels) and is indefinite by ~the PSF area. Build with `estimate_gn_block_diag_imm_fast(..., shared_coupling=True)` → `info["shared_coupling"]` (diagnostics: `step_gain`, `residual_fraction`, `k_regularized_fraction`). `S ≥ S_true` only within that curvature model — no guarantee on the full geometry; A/B on ESS/s. `run_jax_nuts` stores the full transform in `warmup_result` and reuses/validates it on resume.
-  **Measured status (2026-10-06):** the fixed K ≠ 0 photometric coupling was neutral against K = 0 in the AGN host relaxation screen at β ≈ 0.02 and 1. It remains experimental, not the production default. This fixed-reference transform is distinct from the state-dependent compensated moves proposed in `todo/new_plan.md`; its API description is not a work order to repeat the completed comparison.
+  **Measured status (2026-10-06):** the fixed K ≠ 0 photometric coupling was neutral against K = 0 in the AGN host relaxation screen at β ≈ 0.02 and 1. It remains experimental, not the production default. This fixed-reference transform is distinct from the state-dependent compensated moves tested in the history; its API description is not a work order to repeat the completed comparison.
 - **`coarse_correction`**: coarse-grid (two-level) correction in front of `mass_chol`, `z = T y`, `T = I + V (S^{-1/2} - I) V^T`, with `V` piecewise constant over `patch x patch` cells (one column per block slot and cell, `coarse_patch_basis`) and `S = V^T A V` the coarse curvature in the `mass_chol` coordinates (`estimate_coarse_correction`, one HVP per coarse unknown, ~1000 for 5 params on 69x69; `curvature="gauss-newton"` (default in `build_tempered_preconditioners`) uses `J^T W J` + PSD-projected prior/Jacobian for builds away from a mode; `S` is regularized: non-positive eigenvalues keep the per-pixel metric, positive ones floored at `1/max_stretch²`, default stretch ≤ 30). Per-pixel blocks miss curvature that adds up over many pixels (PSF-coupled smooth modes, GMRF-held soft modes in faint regions); in the investigated fit `mass_chol` alone left cond >= 3.8e3 and saturated trees, with T cond ~120. Build `mass_chol` and T at the same reference; stored/validated in `warmup_result`.
 - **`u_ref`** (or `center_at_init=True` in `run_jax_nuts`): affine recentering of the sampling space on a reference point plus delta-chi2 evaluation of the data term. Pure numerics — see the Precision section. Composition order: `u = u_ref + whiten(mass_transform(T(s)))`.
 - **Reference point**: when the physical MAP puts parameters on prior bounds (common for prior-dominated spatial params), use `run_jax_optimize(..., jacobian=True)` started from the MAP: the optimum of the sampler-coordinate density, interior, with clean geometry. Find the MAP itself with `run_multistart_optimize` (staged, dispersed starts): a single run from the pipeline init can stop in a narrow local optimum. Compare chains from distinct optima/dispersed starts with `diagnostics.compare_chains`; NUTS does not cross between well-separated posterior regions.

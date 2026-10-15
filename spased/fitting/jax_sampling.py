@@ -3165,11 +3165,14 @@ def _slice_line_update(key, theta, b, log_density, lo, hi, w, m, max_shrink=60):
     return theta_new, a
 
 
-def _slice_line_core(key, theta, b, density, current, lo, hi, w, m, max_shrink=60):
+def _slice_line_core(key, theta, b, density, current, lo, hi, w, m, max_shrink=60,
+                     count=False):
     """:func:`_slice_line_update` with ``density(theta) -> (log density, aux)``
     and ``current``, its value at ``theta``. Returns ``(theta_new, a,
     density at theta_new)``: the value of the accepted evaluation, so a
-    sequence of lines evaluates each accepted point only once."""
+    sequence of lines evaluates each accepted point only once. ``count``:
+    also the number of density evaluations of the line (stepping out and
+    shrinkage)."""
     dtype = theta.dtype
     inf = jnp.asarray(jnp.inf, dtype)
     pos, neg = b > 0, b < 0
@@ -3196,10 +3199,10 @@ def _slice_line_core(key, theta, b, density, current, lo, hi, w, m, max_shrink=6
         _, n, fx = s
         return (n > 0) & (fx > logy)
 
-    left, _, _ = jax.lax.while_loop(
+    left, n_left_end, _ = jax.lax.while_loop(
         out_cond, lambda s: (s[0] - w, s[1] - 1, f(s[0] - w)[0]),
         (left, n_left, f(left)[0]))
-    right, _, _ = jax.lax.while_loop(
+    right, n_right_end, _ = jax.lax.while_loop(
         out_cond, lambda s: (s[0] + w, s[1] - 1, f(s[0] + w)[0]),
         (right, n_right, f(right)[0]))
     left = jnp.maximum(left, a_lo)
@@ -3225,21 +3228,27 @@ def _slice_line_core(key, theta, b, density, current, lo, hi, w, m, max_shrink=6
         return lo_a, hi_a, a, fa, aux, k, n + 1
 
     fa0, aux0 = f(a0)
-    _, _, a, fa, aux, _, _ = jax.lax.while_loop(
-        sh_cond, sh_body, (left, right, a0, fa0, aux0, k_s, 0))
+    _, _, a, fa, aux, _, n_shrink = jax.lax.while_loop(
+        sh_cond, sh_body, (left, right, a0, fa0, aux0, k_s, jnp.zeros((), jnp.int32)))
     take = feasible & (fa > logy)
     a = jnp.where(take, a, jnp.zeros((), dtype))
     new = jax.tree_util.tree_map(lambda x, y: jnp.where(take, x, y), (fa, aux), current)
+    if count:
+        # f(left), f(right), f(a0), the stepping-out steps and the shrinkage steps
+        n_eval = 3 + (n_left - n_left_end) + (n_right - n_right_end) + n_shrink
+        return theta + a * b, a, new, n_eval.astype(jnp.int32)
     return theta + a * b, a, new
 
 
 def _slice_sweep(key, theta, patterns, n_per_sweep, log_density, lo, hi, w, m,
-                 has_aux=False):
+                 has_aux=False, count=False):
     """Slice updates along ``n_per_sweep`` patterns drawn without replacement.
 
     The density is evaluated once at the start; each line then starts from the
     previous line's accepted value. ``has_aux``: ``log_density`` returns
     ``(value, aux)`` and the result gains ``(value, aux)`` at the end state.
+    ``count``: the result gains, last, the sweep's number of density
+    evaluations (the initial one included).
     """
     dens = log_density if has_aux else (lambda th: (log_density(th), ()))
     k_sel, k_moves = jax.random.split(key)
@@ -3249,12 +3258,19 @@ def _slice_sweep(key, theta, patterns, n_per_sweep, log_density, lo, hi, w, m,
     def body(c, xs):
         th, cur = c
         j, k = xs
+        if count:
+            th, a, cur, ne = _slice_line_core(k, th, patterns[j], dens, cur, lo, hi, w, m,
+                                              count=True)
+            return (th, cur), (a, ne)
         th, a, cur = _slice_line_core(k, th, patterns[j], dens, cur, lo, hi, w, m)
         return (th, cur), a
 
     (theta, cur), a = jax.lax.scan(body, (theta, dens(theta)),
                                    (idx, jax.random.split(k_moves, n_per_sweep)))
-    return (theta, a, idx, cur) if has_aux else (theta, a, idx)
+    if count:
+        a, ne = a
+    out = (theta, a, idx, cur) if has_aux else (theta, a, idx)
+    return out + (1 + jnp.sum(ne),) if count else out
 
 
 def _to_numpy_tree(tree):

@@ -1,30 +1,98 @@
-# Notebook cells
+# Notebook cells: status and navigation
 
-Diagnostic and run cells for the global-sampler work (`todo/new_plan.md`), meant to be
-pasted into a notebook. Each cell uses the notebook's own `TAG` (`"agn"` or `"tng"`) and objects
-(`obs_list`, `model`, `sm`, `spatial_priors`); none sets them. File names follow
-`pt_pilot_{TAG}.pkl`, `emu_{TAG}.pkl`.
+Updated **2026-10-15**. The [plan](../../todo/new_plan.md) decides what to run;
+[history](../../todo/history.md) holds the results. These files are notebook cells, not
+standalone programs. They use the notebook's `TAG` (`agn` or `tng`), `obs_list`, `model`,
+`sm`, `spatial_priors` and saved artifacts in its working directory (e.g.
+`pt_pilot_{TAG}.pkl`, `emu_{TAG}.pkl`). A cell's existence or runtime estimate is not a
+request to rerun it; scripts stay in place for reproducibility. K1 uses `c3*` filenames.
 
-| cell | runs on | what |
+## Workstream G (inherited geometry, AGN host, β = 1)
+
+| Cell | Status / how to run | Inputs → output |
 |---|---|---|
-| `setup_native_obs.py` | CPU | AGN host: builds the observations at native pixel scales (R0b phases and σ factors) |
-| `pilot_report_cell.py` | CPU | report of a saved replica-exchange pilot: `pt_report`, Λ by β decade, tours against ideal swaps, origin memory, β = 1 ESS (ratio estimator) |
-| `n2_bar_profile_cell.py` | CPU | N2: BAR weight profile with joint block-bootstrap errors and bias checks |
-| `n1_nrst_budget_cell.py` | CPU | N1: NRST against NRPT, barriers and simulated budget (after N2) |
-| `n3a_nrst_smoke_cell.py` | GPU, ~25 min | N3a: NRST smoke run on the TNG galaxy (rerun with BAR weights and batches of 8) |
-| `n3a_level_walk_diag_cell.py` | CPU, ~1–3 min | after N3a or N3b (`SRC`, default the N3b checkpoint): realized vs predicted level-move acceptance (weight error vs unrelaxed carried states), V at arrival, observed vs ideal level walk, validation SE vs chain bootstrap, production occupancy against the cumulative weight error |
-| `u_umbrella_scan_cell.py` | CPU, then GPU in short stages | U1 (`TAG="agn"`, the front) / U2 (`TAG="tng"`, β = 1) / U3 (`SCAN="U3"`, AGN, β = 1: CV = A3f's quench direction, starts from A3b's cold states, files `u3_agn_*`): restrained-window scan; `STAGE` = `"plan"` (CPU, seconds: slot, CV rule, windows, dispersed starts) → `"timing"` (~5–10 min: 20 sweeps, cost, κ rule) → `"adapt"` (~20–40 min: per-window warmup + 50 sweeps, preliminary look) → `"full"` (≤ 1.5 h: MBAR, verdict); `"analyze"`: verdict only, on the saved run (no sampling). Each stage saves its result |
-| `a3b_relaxation_cell.py` | GPU, ≤ 6 h (overnight) | A3b v2: hot arms at the AGN front (+S shared slices, +B bordered, base 70 min, unbordered B if time is left) and a cold β = 1 pair, real data vs mock (M9's question), base only. Identical starts stratified by slot, equal sweep time with compilation excluded. Scored by time below a permutation null and excess area per category. Saves after each arm and resumes; states saved for offline core-partition scoring. `ANALYZE_ONLY = True`: re-scores the saved arms without sampling (seconds) |
-| `a3b_trace_cell.py` | CPU, seconds | after A3b: the cold gap (logzsol levels, dust1, dust_index) and B's dust2 gap in physical units, group means and chain ranges over time, crossings, V by group, against the pilot's own β = 1 range |
-| `a3f_quench_direction_cell.py` | CPU, seconds | the slow direction across dispersed chains at β = 1 by a name-free rule (`jax_umbrella.quench_direction`). AGN: A3b's cold chains, held out on the mock. TNG: U2's restrained chains with window means removed, held out on the later half. Then along the pilot's ladder: projection per slot, the start-set side's occupancy, V by side, replica switches by temperature range |
-| `u1_hbeta_check_cell.py` | CPU kernel (`JAX_PLATFORMS=cpu`), minutes | U1: per-emitter aperture photometry (narrow / broad AGN lines, others) of the two start sets in windows 1, 2 and a control, against the observed aperture σ: is the Hβ-ratio gap a narrow/broad split (line sum and total unchanged) or compensated elsewhere? |
-| `u_lane_cost_cell.py` | CPU, seconds | after a scan stage stops at its budget with low lockstep: per restrained chain, the current window position, leapfrog per sweep (median / max), divergences, acceptance and step size in the current warmup round; which chains hold the batch |
-| `u3_second_direction_cell.py` | CPU, seconds | after U3's settle stage: the next slow direction at a fixed window with the CV excluded (`quench_direction(strata=windows, exclude=CV)`), fitted on sweeps 50–125, held out on 125–200; per window the start-set difference along it |
-| `u3_line_profile_cell.py` | not run (dropped 2026-10-14: a translation test would not inform the general pipeline) | does the straight line between the two β = 1 configurations connect them? ln π(x + t Δθ) along the difference of the two clusters of A3b's quench states (per pixel), from states of each cluster: gain, widths, barrier, share outside the prior box, crossing probability per attempt of a fixed-width line move |
-| `u4_path_pull_cell.py` | CPU plan, then GPU ~25 min | U4: is the two-direction coordinate complete? Windows along the straight path between the two β = 1 configurations in (s1 = quench CV, s2 = next direction); a 1-D arm (position along the path only) and a 2-D arm (also the perpendicular offset) from identical starts; positions over time, V by start set, and the next direction in the 2-D arm (s1, s2 excluded, held out) |
-| `u_chain_trace_cell.py` | CPU, seconds | after a scan analysis flags a drifting chain: block-mean trace of that summary for both chains of the window, acceptance, linear trend (relaxing vs excursion vs a level apart) |
-| `u_pool_cell.py` | GPU, ~10 min multistart (when no `ref_{TAG}.pkl`; dispersed starts only, not the pilot's reference) + 10–20 min | U2 (TNG): start set 0 at β = 1 from the multistart optima relaxed unrestrained with the pilot's β = 1 settings → `u_{TAG}_pool0.npy`, which the scan's `"plan"` stage picks up; reports V and the CV against the pilot's β = 1 |
-| `n3b_nrst_tng_cell.py` | GPU, 3 h | N3b: NRST screen on the TNG galaxy against the pilot's records (resumable) |
-| `a3a_bottleneck_dwell_cell.py` | CPU | A3a: memory bands, dwell per passage, memory decay under the pilot's dynamics, P1's f_up, extra local work needed |
-| `a3d_order_parameter_cell.py` | CPU | A3d: two coexisting states or one slow state? 1- vs 2-component fits of the band's order parameter per slot, origin composition, V gap, switches (after A3a) |
-| `a3e_scale_move_screen_cell.py` | CPU (Part 2: short GPU or CPU-JAX) | A3e: does the front's origin difference look like scaling about the bound; feasible scale range; density along ln g (+G reach) |
+| [g1pb_metric_followup_cell.py](g1pb_metric_followup_cell.py) — G1′b | Completed 2026-10-15 (measurement credible; bulk z-variance ≈ 1.9; two ~100-sweep slow modes; logzsol level = L/M/H axis). CPU-light, no sampling or likelihood; needs `model` with the pilot's emulator, `obs_list`, `sm`, `spatial_priors` (band transforms only); minutes. | `pt_pilot_agn.pkl`, `g0_agn_diag.pkl`, `u4_agn_plan.pkl`, `a3b_agn.pkl`, `a3b_agn_states_cold_real.npy`, `c2_agn_roundtrip.pkl`, `c2c_agn_relax.pkl` → `g1pb_agn_followup.pkl` |
+| [g1p_metric_scale_cell.py](g1p_metric_scale_cell.py) — G0b + G1′ | Completed 2026-10-15. Same requirements as G1′b. Its θ-space R columns (R_emp, R_series) are invalid for bounded quantities; use R_lin. | `g0_agn_diag.pkl`, `pt_pilot_agn.pkl`, `c2_agn_roundtrip.pkl`, `c2c_agn_relax.pkl`, `a3b_agn_states_cold_real.npy` → `g1p_agn_scale.pkl` |
+| [g0_record_diagnostic_cell.py](g0_record_diagnostic_cell.py) — G0 | Completed 2026-10-15. CPU, < 1 min; `ENDPOINT_SPLIT=True` (not run) needs the model. Its "4 s_w²/(MSD(K)/K)" and "crossing" columns are window artifacts (header note). | `u4_agn_plan.pkl`, `a3b_agn.pkl`, `c2_agn_roundtrip.pkl`, `c2c_agn_relax.pkl` → `g0_agn_diag.pkl` |
+| G2a pooled within-chain metric → G2b arm 1 vs arm 2 | Proposed in the plan; no cell. Needs a driver option (one metric per β from pooled, per-slot-centred draw+gradient buffers; rank ≥ 32) and slice evaluation counts; G2a verifies the metric with G1′b's measurement before G2b times anything. | Pilot band, held-out L/M/M′ states (K1 inputs below) |
+
+What the existing records hold: C2c's checkpoint keeps per-lane acceptance, divergences,
+leapfrog counts, `kernel_change`/`local_change`, V and summaries every sweep, and states at
+sweep 0 and the end. A3b keeps acceptance, V, summaries, seconds and final step sizes, with
+states every 25 sweeps, but no divergences, leapfrog counts or re-adapted metric. The pilot's
+`rounds[i]["trace"]` keeps per-sweep warmup acceptance and step sizes.
+
+## Pending feature-coordinate tests (no cells yet)
+
+[FC1–FC4 design and agent handoff](../../todo/feature_chart_tests.md): conditional on
+G2a/G2b leaving start dependence unresolved. First develop the bounded CPU comparison of
+observed monotonicity margins, a candidate uniform bound and retained compensation;
+solver/density code, timing and sampling require the subsequent gates. No run is queued.
+
+## Paused workstream: K1
+
+| Cell | Status | Purpose / result |
+|---|---|---|
+| [c3a_m_residual_direction_cell.py](c3a_m_residual_direction_cell.py) | Completed CPU diagnostic; direction provisional | Whole-chain and time holdouts on A3b M versus C2c M-labelled arrivals. At T = 494, vector agreement 0.94; τ rule unresolved. User permitted provisional use for K1b. No extension queued. |
+| [c3b_learned_slice_screen_cell.py](c3b_learned_slice_screen_cell.py) | **Screened out, both runs complete** | Physical θ lines pinched by prior bounds; u lines achieve only about 4–7% of the HMC MSD yardstick at comparable time. Raw and patch-smoothed variants fail. No baseline-plus-slice comparison queued. Run 3 (metric-mapped direction) paused for G, not built. |
+
+K1a inputs: `u4_agn_plan.pkl`, `a3b_agn.pkl`, `c2_agn_roundtrip.pkl`,
+`c2c_agn_relax.pkl`. K1b also needs the scene/model objects, `pt_pilot_agn.pkl` and
+`a3b_agn_states_cold_real.npy`; output is `c3b_agn_slice_screen.pkl`.
+The supplied results may exist in the notebook environment without being present
+in this repository checkout. Do not recreate expensive upstream runs just to
+populate this directory.
+
+## Reusable setup and analysis tools
+
+| Cell | Runs on | Use |
+|---|---|---|
+| [setup_native_obs.py](setup_native_obs.py) | CPU | Adopted R0b native-scale AGN observation setup and uncertainty factors. |
+| [pilot_report_cell.py](pilot_report_cell.py) | CPU | Saved NRPT pilot: tours, ideal-swap comparison, origin memory and cold ESS. |
+| [u_lane_cost_cell.py](u_lane_cost_cell.py) | CPU | Locate slow lanes, leapfrog counts and step sizes in a restrained run. |
+| [u_chain_trace_cell.py](u_chain_trace_cell.py) | CPU | Inspect drifting/mismatched summary traces, acceptance and trends. |
+
+## Completed AGN diagnosis and intervention screens
+
+| Cell / ID | Outcome | What it establishes |
+|---|---|---|
+| [a3a_bottleneck_dwell_cell.py](a3a_bottleneck_dwell_cell.py) — A3a/P1 | Diagnostic complete | Memory bands and short passage dwell relative to relaxation; includes feedback placement diagnostic. |
+| [a3d_order_parameter_cell.py](a3d_order_parameter_cell.py) — A3d | Diagnostic complete | Coexisting-looking components on the poorly mixed path; not equilibrium weights or proof of a first-order transition. |
+| [a3e_scale_move_screen_cell.py](a3e_scale_move_screen_cell.py) — A3e | Stand-alone scale move screened out | Insufficient reach at tested settings. |
+| [a3b_relaxation_cell.py](a3b_relaxation_cell.py) — A3b/M9 | Complete; no hot-arm gain | +S/B/Bb hot comparison had little power. Cold real/mock runs show persistent configuration differences; they briefly re-adapted metric/step/integration time (16 sweeps) on the pilot's band, which G0 must account for. `ANALYZE_ONLY=True` reuses records. |
+| [a3b_trace_cell.py](a3b_trace_cell.py) | Complete analysis | Physical cold-chain gaps and early changes; reference data for later tests. |
+| [a3f_quench_direction_cell.py](a3f_quench_direction_cell.py) — A3f | Complete diagnostic on both images | Finds AGN cold collective separation; TNG U2 negative control. Hot extrapolation and projected labels have limits. |
+| [u1_hbeta_check_cell.py](u1_hbeta_check_cell.py) | Complete | Core narrow-line/continuum trade-off, not merely a narrow/broad line split; uses CPU JAX. |
+| [u3_second_direction_cell.py](u3_second_direction_cell.py) | Complete | Residual mass/dust separation after excluding U3's first coordinate. |
+| [u4_path_pull_cell.py](u4_path_pull_cell.py) — U4 | Complete through 900 sweeps | Two-coordinate pulls move positions; M retains a shared remainder, H relaxes more. No full umbrella sampler adopted. |
+| [c1_ncmc_screen_cell.py](c1_ncmc_screen_cell.py) — C1 | Both coordinate versions screened out | Translation plus relaxation under unchanged cold target gives no accepted crossing for K ≤ 50. Steered NCMC remains untested. |
+| [c2_biased_roundtrip_cell.py](c2_biased_roundtrip_cell.py) — C2 | Complete, two repetitions | Free/biased forced trips change coarse labels; bias steers destination. Not exact sampling or weights. Actual cost was about 65 min total. |
+| [c2b_roundtrip_work_cell.py](c2b_roundtrip_work_cell.py) — C2b | Complete CPU diagnostic | Work magnitude and temperature hysteresis; not exact acceptance for the adaptive/asymmetric construction. |
+| [c2c_endpoint_relax_cell.py](c2c_endpoint_relax_cell.py) — C2c | Complete through 600 sweeps | Arrival populations retain residual differences, especially M. K1a uses these records; G0 reads its per-sweep traces. Ran with the pilot's frozen band and adaptation. No rerun/extension is queued. |
+
+## Completed umbrella scans and TNG pool
+
+| Cell | Completed uses / status |
+|---|---|
+| [u_umbrella_scan_cell.py](u_umbrella_scan_cell.py) | U1 (`TAG=agn`, front): fails within-window agreement. U2 (`TAG=tng`, cold): inconclusive, no detected hysteresis. U3 (`SCAN=U3`, AGN cold): stopped after settle; one coordinate insufficient. `STAGE=analyze` reads saved runs. Other stages generate new work and are not queued. |
+| [u_pool_cell.py](u_pool_cell.py) | U2's TNG dispersed-start pool; GPU setup/relaxation helper, not a fresh task. |
+
+## NRST on the prior path: completed, not adopted
+
+| Cell / ID | Status |
+|---|---|
+| [n2_bar_profile_cell.py](n2_bar_profile_cell.py) — N2 | Completed CPU weight/uncertainty/origin checks. |
+| [n1_nrst_budget_cell.py](n1_nrst_budget_cell.py) — N1 | Completed CPU ideal budget estimate; predictions did not establish realized tours. |
+| [n3a_nrst_smoke_cell.py](n3a_nrst_smoke_cell.py) — N3a | Completed GPU smoke/revision work. |
+| [n3a_level_walk_diag_cell.py](n3a_level_walk_diag_cell.py) | Completed CPU diagnostics on N3a/N3b; carried-state lag and weight issues. |
+| [n3b_nrst_tng_cell.py](n3b_nrst_tng_cell.py) — N3b | **Gate failed:** zero tours in 3 h; matched NRPT also zero. N3c was not run. |
+
+## Dropped
+
+| Cell | Status |
+|---|---|
+| [u3_line_profile_cell.py](u3_line_profile_cell.py) | Dropped before running on 2026-10-14. U4 replaced that proposal. Do not confuse it with completed K1b line-slice screens. |
+
+Older detailed cell descriptions are preserved in the
+[pre-cleanup catalogue](../../todo/archive/cells_catalog_2026-10-15.md).
+For parked ideas without a current cell, see the [plan](../../todo/new_plan.md).

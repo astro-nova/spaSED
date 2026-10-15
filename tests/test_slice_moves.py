@@ -80,3 +80,30 @@ def test_slice_sweep_carried_density():
         np.testing.assert_array_equal(np.asarray(idx_a), np.asarray(idx_b))
         np.testing.assert_allclose(float(val), float(_log_density(th_b)), rtol=1e-5, atol=1e-5)
         assert float(aux) == float(th_b[0])
+
+
+def test_slice_sweep_counts_density_evaluations():
+    """``count=True`` returns the number of density calls of the sweep (the
+    initial one included) and leaves the moves unchanged."""
+    lo, hi = jnp.zeros(2), jnp.ones(2)
+    patterns = jnp.asarray(DIRS, dtype=jnp.float32)
+    calls = []
+
+    def dens(th):
+        jax.debug.callback(lambda: calls.append(1))
+        return _log_density(th), th[0]
+
+    run_c = jax.jit(lambda k, t: _slice_sweep(k, t, patterns, 4, dens, lo, hi,
+                                              jnp.float32(0.1), 8, has_aux=True, count=True))
+    run_p = jax.jit(lambda k, t: _slice_sweep(k, t, patterns, 4, dens, lo, hi,
+                                              jnp.float32(0.1), 8, has_aux=True))
+    for seed in range(5):
+        key = jax.random.PRNGKey(seed)
+        th0 = jnp.array([0.3, 0.6], jnp.float32)
+        calls.clear()
+        th_c, a_c, idx_c, _, n_eval = run_c(key, th0)
+        jax.effects_barrier()
+        assert int(n_eval) == len(calls) >= 1 + 3 * 4
+        th_p, a_p, idx_p, _ = run_p(key, th0)
+        np.testing.assert_array_equal(np.asarray(th_c), np.asarray(th_p))
+        np.testing.assert_array_equal(np.asarray(idx_c), np.asarray(idx_p))

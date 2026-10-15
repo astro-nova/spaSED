@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-14a"
+DRIVER_REVISION = "2026-10-15a"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -402,7 +402,8 @@ def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None
     ``V`` comes from their last accepted evaluation, so it costs nothing
     extra); with ``collect`` the end state in the band's coordinates and the
     gradient of the slot's tempered density there (metric adaptation
-    statistics).
+    statistics); last, the number of slice-line density evaluations (0
+    without slice moves; emulator table preparation not included).
 
     With ``slice_cfg["prepare"]`` (emulator conditional tables; only set when
     no slice pattern moves a shared parameter) the tables are evaluated once
@@ -432,9 +433,10 @@ def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None
 
         sh = slice_cfg.get("shared")
         k_sp, k_sh = jax.random.split(key) if sh is not None else (key, None)
-        theta, _, _, (_, V_end) = _slice_sweep(
+        theta, _, _, (_, V_end), n_eval = _slice_sweep(
             k_sp, theta, slice_cfg["patterns"], slice_cfg["n_per"], dens, slice_cfg["lo"],
-            slice_cfg["hi"], slice_cfg["width"], slice_cfg["max_steps"], has_aux=True)
+            slice_cfg["hi"], slice_cfg["width"], slice_cfg["max_steps"], has_aux=True,
+            count=True)
         if sh is not None:
             # shared-parameter slice moves (one unit pattern per free shared parameter, prior
             # scale): a shared change invalidates the emulator's conditional tables, so these
@@ -446,17 +448,20 @@ def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None
                     lp = lp + _restraint(th, bias_p, cv)
                 return lp, v
 
-            theta, _, _, (_, V_end) = _slice_sweep(
+            theta, _, _, (_, V_end), n_sh = _slice_sweep(
                 k_sh, theta, sh["patterns"], sh["n_per"], dens_full, slice_cfg["lo"],
-                slice_cfg["hi"], slice_cfg["width"], slice_cfg["max_steps"], has_aux=True)
+                slice_cfg["hi"], slice_cfg["width"], slice_cfg["max_steps"], has_aux=True,
+                count=True)
+            n_eval = n_eval + n_sh
     else:
         V_end = V_theta(theta)
+        n_eval = jnp.zeros((), jnp.int32)
     S_end = theta if summary is None else jnp.matmul(theta, summary, precision=_HIGHEST)
     extra = (theta_kernel, V_end, S_end)
     if not collect:
-        return theta, extra
+        return theta, extra + (n_eval,)
     u = band["to_u"](theta)
-    return theta, extra + (u, jax.grad(_lane_logdens(band, b, bias_p, cv))(u))
+    return theta, extra + (u, jax.grad(_lane_logdens(band, b, bias_p, cv))(u), n_eval)
 
 
 def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, dtype,
@@ -719,6 +724,72 @@ def _fit_metric(X, G, rank, cutoff=2.0, max_stretch=30.0, shrinkage=5.0):
     return sig.astype(np.float32), U.astype(np.float32), s.astype(np.float32), info
 
 
+def _fit_metric_pooled(Xs, Gs, rank, cutoff=2.0, max_stretch=30.0, shrinkage=5.0,
+                       holdout=True):
+    """One metric from several chains at one temperature (:func:`_fit_metric`
+    on their pooled draws and gradients), each chain's draws and gradients
+    centred on that chain's own means first.
+
+    Centring per chain keeps offsets between chains (configurations the
+    chains stay in) out of the metric: on a mixture of components with a
+    common covariance, the matrix geometric mean of the within-chain draw and
+    gradient covariances is the within-component scale, whereas pooling raw
+    draws adds the offsets to the width. The overall scale of the two
+    covariances cancels in the geometric mean, so the degrees of freedom lost
+    to the chain means do not matter.
+
+    ``holdout`` (at least 4 chains): the number of low-rank directions is
+    chosen on held-out chains. The chains are split in two (alternately); a
+    direction fitted on one half counts if its scale on the other half,
+    ``sqrt(Var(x.u) / Var(g.u))`` in the fitted diagonal coordinates, lies
+    beyond ``cutoff`` on the side it was fitted on; the rank is the smaller of
+    the two halves' counts (at most ``rank``). The final fit uses every chain.
+
+    Returns ``(sig, U (d, rank), s (rank,), info)`` as :func:`_fit_metric`;
+    ``info`` adds ``n_chains`` and, with ``holdout``, ``holdout_counts`` and
+    per half ``(fitted eigenvalues, held-out scales)``.
+    """
+    Xc = [np.asarray(x, np.float64) - np.asarray(x, np.float64).mean(axis=0) for x in Xs]
+    Gc = [np.asarray(g, np.float64) - np.asarray(g, np.float64).mean(axis=0) for g in Gs]
+    rank = int(rank)
+    r_use, ho = rank, None
+    if holdout and rank > 0 and len(Xc) >= 4:
+        halves = [np.arange(len(Xc))[h::2] for h in (0, 1)]
+        counts, pairs = [], []
+        for h in (0, 1):
+            fit, other = halves[h], halves[1 - h]
+            sg, Uh, _, fi = _fit_metric(np.concatenate([Xc[i] for i in fit]),
+                                        np.concatenate([Gc[i] for i in fit]), rank,
+                                        cutoff=cutoff, max_stretch=max_stretch,
+                                        shrinkage=shrinkage)
+            lam_in = np.asarray(fi["eigenvalues"], dtype=float)
+            r_h = len(lam_in)
+            if r_h == 0:
+                counts.append(0)
+                pairs.append((lam_in, np.zeros(0)))
+                continue
+            sg = np.asarray(sg, np.float64)
+            P = np.asarray(Uh, np.float64)[:, :r_h]
+            px = np.concatenate([Xc[i] for i in other]) / sg @ P
+            pg = np.concatenate([Gc[i] for i in other]) * sg @ P
+            lam_ho = np.sqrt(np.sum(px ** 2, axis=0) / np.maximum(np.sum(pg ** 2, axis=0), 1e-300))
+            ok = np.where(lam_in > 1.0, lam_ho > cutoff, lam_ho < 1.0 / cutoff)
+            counts.append(int(ok.sum()))
+            pairs.append((lam_in, lam_ho))
+        r_use = min(counts + [rank])
+        ho = {"holdout_counts": counts, "holdout": pairs}
+    sig, U_r, s_r, info = _fit_metric(np.concatenate(Xc), np.concatenate(Gc), r_use,
+                                      cutoff=cutoff, max_stretch=max_stretch,
+                                      shrinkage=shrinkage)
+    U = np.zeros((U_r.shape[0], rank), np.float32)
+    s = np.zeros(rank, np.float32)
+    U[:, :r_use], s[:r_use] = U_r, s_r
+    info = dict(info, n_chains=len(Xc), rank_used=int(len(info["eigenvalues"])))
+    if ho is not None:
+        info.update(ho)
+    return sig, U, s, info
+
+
 def _settled_hmc_times(tr, eps_fallback, min_sweeps=1):
     """Per-slot integration time ``T = eps x NUTS leapfrog`` from the settled
     NUTS sweeps of one trace: the second half of its NUTS sweeps, and per
@@ -828,7 +899,7 @@ _TRACE_KEYS = ("V", "swap_prob", "acceptance", "n_leapfrog", "divergent", "secon
                "top_summaries", "move_local", "move_swap", "independence_p", "groups",
                "step_size", "hmc_steps", "local_change", "kernel_change", "hmc_T",
                "swap_prob_plain", "swap_prob_transport", "swap_transport",
-               "transport_seconds", "extra_seconds")
+               "transport_seconds", "extra_seconds", "slice_evals")
 
 
 def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replicas=16,
@@ -847,7 +918,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                      hmc_length="nuts", hmc_length_init=float(np.pi / 2),
                      hmc_length_window=10, hmc_length_rate=0.3,
                      metric="fixed", metric_rank=16, metric_window=32, metric_cutoff=2.0,
-                     metric_max_stretch=30.0, metric_shrinkage=5.0, keep_warmup_states=0,
+                     metric_max_stretch=30.0, metric_shrinkage=5.0, metric_pool=False,
+                     keep_warmup_states=0,
                      shared_kernel=True, transport="inherit", transport_probability=0.5,
                      exchange=True, extra_move=None, bias="inherit",
                      stop_after_sweeps=None, call_start=None, compilation_cache=True,
@@ -1001,6 +1073,14 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         All modes run the same compiled kernels (rank-``metric_rank`` metric
         arrays, zero columns when unused), so switching modes between calls
         does not recompile; changing ``metric_rank`` does.
+    metric_pool : bool
+        Slots that share a temperature and band (fixed-temperature runs with
+        several chains, e.g. dispersed chains quenched to one temperature)
+        get one metric, :func:`_fit_metric_pooled` on their buffers: each
+        chain's draws and gradients centred on its own means, so offsets
+        between chains are not fitted as width, and the low-rank count chosen
+        on held-out chains (at most ``metric_rank``). Slots alone at their
+        temperature (an exchanging ladder) are fitted per slot as before.
     shared_kernel : bool
         Compile one kernel per kernel kind (and batch size) for all
         preconditioner bands when every band carries a ``parametric`` form
@@ -1396,9 +1476,16 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         stored = continue_from["state"].get("metric") or {}
         met_version = int(stored.get("version", 0))
         if stored.get("sig") is not None:
-            same_rank = np.shape(stored["U"])[-1] == k_rank
-            if prev_metric == metric and same_rank:
-                met = {k: np.array(stored[k], np.float32) for k in ("sig", "U", "s")}
+            r_st = np.shape(stored["U"])[-1]
+            same_rank = r_st == k_rank
+            if prev_metric == metric and r_st <= k_rank:
+                # a larger metric_rank keeps the metric: zero columns are inert
+                pad = k_rank - r_st
+                met = {"sig": np.array(stored["sig"], np.float32),
+                       "U": np.pad(np.array(stored["U"], np.float32),
+                                   [(0, 0)] * (np.ndim(stored["U"]) - 1) + [(0, pad)]),
+                       "s": np.pad(np.array(stored["s"], np.float32),
+                                   [(0, 0)] * (np.ndim(stored["s"]) - 1) + [(0, pad)])}
             elif {prev_metric, metric} == {"diag", "lowrank"} and same_rank:
                 # the diagonal of a low-rank fit is the diagonal-only fit
                 # (same estimator): keep it, drop the low-rank directions
@@ -1652,6 +1739,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         V_loc = np.full(N, np.nan)                # V and summaries after the local moves
         S_loc = np.full((N, A_sum.shape[1]), np.nan)
         hsteps = np.zeros(N, dtype=np.int32)
+        slice_ev = np.zeros(N, dtype=np.int32)     # slice-line density evaluations
         eps_used = eps.copy()
         for band, idx, P in groups:
             pidx = np.concatenate([idx, np.full(P - len(idx), idx[-1])])
@@ -1710,6 +1798,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             TH = TH.at[idx].set(th_new[:len(idx)])
             k = len(idx)
             acc[idx], nl[idx], dv[idx] = a[:k], n[:k], d[:k]
+            slice_ev[idx] = np.asarray(res[-1])[:k]
             useful += int(n[:k].sum())
             padded += int(P * max(int(n.max()), 1))
             grp.append((int(band), int(P), int(k), int(n.max()), float(dt), bool(compiled),
@@ -1809,7 +1898,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 "lockstep": useful / max(padded, 1), "trip": bool(trip),
                 "tour": bool(tour), "seconds": sec, "move_local": move_local,
                 "move_swap": move_swap, "independence_p": indep_p, "groups": grp,
-                "step_size": eps_used, "hmc_steps": hsteps,
+                "step_size": eps_used, "hmc_steps": hsteps, "slice_evals": slice_ev,
                 "local_change": local_change.astype(np.float32),
                 "kernel_change": kernel_change.astype(np.float32), "TH_local": TH_local,
                 "hmc_T": (np.full(N, np.nan) if T_hmc is None
@@ -1849,6 +1938,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                             "metric_cutoff": float(metric_cutoff),
                             "metric_max_stretch": float(metric_max_stretch),
                             "metric_shrinkage": float(metric_shrinkage),
+                            "metric_pool": bool(metric_pool),
                             "keep_warmup_states": int(keep_warmup_states),
                             "shared_kernel": band_P is not None,
                             "transport": family is not None,
@@ -2161,19 +2251,28 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             elif buf is not None and respace:
                 fits = {}
                 W = buf["X"].shape[1]
-                for k in range(1, N):
-                    c = int(min(buf["count"][k], W))
-                    if c < 4:
-                        continue
-                    r_fit = k_rank if metric == "lowrank" else 0
-                    sg, Uk, sk, fi = _fit_metric(buf["X"][k, :c], buf["G"][k, :c], r_fit,
-                                                 cutoff=float(metric_cutoff),
-                                                 max_stretch=float(metric_max_stretch),
-                                                 shrinkage=float(metric_shrinkage))
-                    met["sig"][k] = sg
-                    met["U"][k], met["s"][k] = 0.0, 0.0
-                    met["U"][k][:, :r_fit], met["s"][k][:r_fit] = Uk, sk
-                    fits[k] = fi
+                r_fit = k_rank if metric == "lowrank" else 0
+                fit_kw = dict(cutoff=float(metric_cutoff), max_stretch=float(metric_max_stretch),
+                              shrinkage=float(metric_shrinkage))
+                ready = [k for k in range(1, N) if min(buf["count"][k], W) >= 4]
+                pools = {}
+                for k in ready:
+                    key_p = (int(band_of[k]), float(betas[k])) if metric_pool else k
+                    pools.setdefault(key_p, []).append(k)
+                for ks in pools.values():
+                    cs = [int(min(buf["count"][k], W)) for k in ks]
+                    if len(ks) > 1:
+                        sg, Uk, sk, fi = _fit_metric_pooled(
+                            [buf["X"][k, :c] for k, c in zip(ks, cs)],
+                            [buf["G"][k, :c] for k, c in zip(ks, cs)], r_fit, **fit_kw)
+                    else:
+                        sg, Uk, sk, fi = _fit_metric(buf["X"][ks[0], :cs[0]],
+                                                     buf["G"][ks[0], :cs[0]], r_fit, **fit_kw)
+                    for k in ks:
+                        met["sig"][k] = sg
+                        met["U"][k], met["s"][k] = 0.0, 0.0
+                        met["U"][k][:, :r_fit], met["s"][k][:r_fit] = Uk, sk
+                        fits[k] = fi
                 if fits:
                     info["metric_updated"] = True
                     info["metric_fits"] = fits
@@ -2187,6 +2286,12 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                               + (f"; low-rank directions per slot median {np.median(nlr):.0f}"
                                  + (f", eigenvalues {lam.min():.3g} - {lam.max():.3g}"
                                     if lam.size else "") if metric == "lowrank" else ""))
+                        pooled = [(ks, fits[ks[0]]) for ks in pools.values() if len(ks) > 1]
+                        for ks, f in pooled:
+                            print(f"   pooled over {f['n_chains']} chains at beta = "
+                                  f"{betas[ks[0]]:g}: rank {f['rank_used']}"
+                                  + (f" (held-out counts {f['holdout_counts']})"
+                                     if "holdout_counts" in f else ""))
             if info["metric_updated"]:
                 met_version += 1
                 if not adapt_len:
@@ -2271,7 +2376,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     keys = ("V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob",
             "move_local", "move_swap", "independence_p", "hmc_steps", "local_change",
             "kernel_change", "swap_prob_plain", "swap_prob_transport", "swap_transport",
-            "transport_seconds", "extra_seconds", "extra_info", "groups",
+            "transport_seconds", "extra_seconds", "slice_evals", "extra_info", "groups",
             "top_summaries", "lockstep_efficiency", "seconds", "summaries",
             "summary_sweeps", "samples", "sample_sweeps", "ladder_samples",
             "ladder_sweeps")
@@ -2280,6 +2385,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         for k in keys:
             if k in prev and len(prev[k]):
                 rec[k] = list(prev[k])
+        if len(rec["slice_evals"]) < len(rec["V"]):     # results from before 2026-10-15a
+            rec["slice_evals"] = ([np.full(len(betas), -1, np.int32)]
+                                  * (len(rec["V"]) - len(rec["slice_evals"]))
+                                  + rec["slice_evals"])
         cnt["round_trips"] = int(prev.get("round_trips", 0))
         cnt["tours"] = int(prev.get("tours", 0))
         tour_sweeps = list(prev.get("tour_sweeps", []))
@@ -2312,7 +2421,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         for k in ("V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob",
                   "move_local", "move_swap", "independence_p", "hmc_steps", "local_change",
                   "kernel_change", "swap_prob_plain", "swap_prob_transport",
-                  "swap_transport", "transport_seconds", "extra_seconds"):
+                  "swap_transport", "transport_seconds", "extra_seconds", "slice_evals"):
             rec[k].append(np.asarray(out[k], dtype=np.float32 if k in
                                      ("V", "acceptance", "swap_prob", "move_local",
                                       "move_swap", "independence_p", "local_change",
