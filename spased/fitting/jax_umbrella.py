@@ -421,7 +421,9 @@ def umbrella_start(result, slot, starts, centers, kappa, cv, phase="warmup",
     ~10x per sweep in long NUTS/HMC trajectories), with its window's restraint on the CV
     (``kappa`` per window). ``cv``: a summary column index, or weights over
     the summary columns ``(n_summaries,)`` for a CV that combines them
-    (:func:`quench_direction`). Run it with
+    (:func:`quench_direction`), or ``(n_summaries, m)`` for ``m`` CVs at once
+    (then ``centers`` and ``kappa`` are ``(W, m)``; a zero kappa leaves that
+    CV free in that window; the first CV is the one the analysis profiles). Run it with
     ``run_replica_exchange(..., continue_from=start, exchange=False,
     trace_every=1)``; the bias is inherited. The chain labels (``window``,
     ``group``) travel in the bias record."""
@@ -431,10 +433,18 @@ def umbrella_start(result, slot, starts, centers, kappa, cv, phase="warmup",
     n = len(th)
     start = fixed_temperature_start(result, np.full(n, int(slot)), th, phase=phase,
                                     keep_adaptation=keep_adaptation and phase == "warmup")
-    c = np.concatenate([[0.0], np.asarray(centers, float)[win]])[:, None]
-    k = np.concatenate([[0.0], np.asarray(kappa, float)[win]])[:, None]
-    cv_spec = ({"cv": np.array([int(cv)])} if np.ndim(cv) == 0
-               else {"cv_weights": np.asarray(cv, float).reshape(-1, 1)})
+    def per_lane(x):
+        x = np.asarray(x, float)
+        x = x[:, None] if x.ndim == 1 else x
+        return np.concatenate([np.zeros((1, x.shape[1])), x[win]])
+    c, k = per_lane(centers), per_lane(kappa)
+    if np.ndim(cv) == 0:
+        cv_spec = {"cv": np.array([int(cv)])}
+    else:
+        wcv = np.asarray(cv, float)
+        cv_spec = {"cv_weights": wcv[:, None] if wcv.ndim == 1 else wcv}
+    if c.shape[1] != (1 if "cv" in cv_spec else cv_spec["cv_weights"].shape[1]):
+        raise ValueError("umbrella_start: centers / kappa need one column per CV")
     start["bias"] = dict(cv_spec, center=c, kappa=k, window=np.concatenate([[-1], win]),
                          group=np.concatenate([[-1], np.asarray(starts["group"], int)]))
     return start
@@ -522,16 +532,17 @@ def _restraint_u(s, centers, kappa):
 def _run_arrays(result, settle=0):
     """Per-chain production arrays of a restrained run: summaries ``(n, M,
     n_summ)``, the CV column, centres, kappa, window and group per chain
-    (slot 0 dropped). A CV given as summary weights is appended as one more
-    column (the last)."""
+    (slot 0 dropped). CVs given as summary weights are appended as more
+    columns (the last ones); with several CVs the returned column, centres
+    and kappa are the first CV's."""
     b = result.get("bias")
     if b is None:
         raise ValueError("not a restrained run (no 'bias' in the result)")
     S = np.asarray(result["summaries"], dtype=float)[int(settle):, 1:]
     if b.get("cv") is None:
-        w = np.asarray(b["cv_weights"], float)[:, 0]
-        S = np.concatenate([S, (S @ w)[..., None]], axis=2)
-        cv = S.shape[2] - 1
+        w = np.asarray(b["cv_weights"], float)
+        cv = S.shape[2]
+        S = np.concatenate([S, S @ w], axis=2)
     else:
         cv = int(np.atleast_1d(b["cv"])[0])
     c = np.asarray(b["center"], float)[1:, 0]
@@ -979,6 +990,9 @@ def analyze_umbrella_run(result, settle=100, **kw):
     dropping the first ``settle`` production sweeps."""
     if int(result["settings"].get("trace_every", 1)) != 1:
         raise ValueError("analyze_umbrella_run: run with trace_every=1 (every sweep's summaries)")
+    if np.asarray(result["bias"]["center"]).shape[1] > 1:
+        raise NotImplementedError("analyze_umbrella_run: the MBAR profile is for one restrained CV; "
+                                  "runs restrained on several CVs are not analysed yet")
     S, cv, c, k, win, grp = _run_arrays(result, settle)
     names = list(result["summary_names"])
     names = names + ["cv"] * (S.shape[2] - len(names))         # a combined CV's column

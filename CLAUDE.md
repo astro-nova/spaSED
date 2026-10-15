@@ -13,47 +13,62 @@ records everything tried. Investigation documents (`todo/mcmc_investigation_new.
 its full archive, and the geometry investigations) and the local-fitting recipe
 below provide background, not competing next steps.
 
-State (2026-10-09):
+State (2026-10-14):
 - **Local machinery in place, kept as the baseline:** exact prior draws for the
   reference, the photometry emulator, amplitude-map coordinates, fixed-length HMC
   with per-temperature low-rank metrics, collective slice moves, and the
   execution speedups. No tested change yet gives adequate global mixing.
-- **Driver:** non-reversible replica exchange (`jax_pt.py`). Non-reversible
-  simulated tempering (`jax_st.py`, N3) failed its N3b gate on the prior
-  temperature path (2026-10-10: 0 tours in 3 h on the TNG galaxy; NRPT
-  also 0); the evidence points primarily to relaxation in the coexistence
-  band; N3c not run. NRST stays as a candidate driver for other level
-  families.
-- **Umbrella study (2026-10-13, `jax_umbrella.py`):** U1 (AGN front, dust2[mid])
-  FAIL by the rule: persistent start-set gaps in shared parameters (Hβ line
-  ratios, dust_bump) while the dust2 profile agrees; U2 (TNG, β = 1, tau[outer])
-  inconclusive-to-converging, a fresh validation pending. The open problem is
-  conditional relaxation; shared parameters get no collective moves, hence
-  A3b's +S arm (`shared_slices=True`).
+- **Driver:** non-reversible replica exchange (`jax_pt.py`); both pilots have 0
+  tours. Non-reversible simulated tempering (`jax_st.py`, N3) failed its N3b gate
+  on the prior temperature path (0 tours in 3 h on the TNG galaxy; NRPT also 0);
+  NRST stays a candidate driver for other level families.
 - **The two test images fail for different reasons:**
-  - the TNG galaxy is limited by the tempering path's length;
-  - the AGN host by a galaxy-wide level that relaxes too slowly at a bottleneck
-    temperature.
+  - **TNG galaxy:** the tempering path's length (Λ ≈ 51), with origin memory
+    at β 0.01–0.1. At β = 1, U2 found no hysteresis, and the name-free rule
+    below finds no slow direction there.
+  - **AGN host:** two galaxy-wide configurations at β = 1.
+    - The pilot's metal-poor one, against a metal-rich / high-dust1 one with
+      more mass, less dust4 and a brighter core AGN.
+    - They fit equally well (V); their weights are unmeasured.
+    - The sampler neither enters nor leaves the second one, on a mock without
+      misspecification too (A3b), so it is a sampler problem.
+    - The direction separating them collapses exactly at the front
+      (β ≈ 0.018), so the front and the β = 1 metastability are plausibly one
+      first-order-like transition that temperature cannot carry states
+      across (A3f).
+    - U3 (restrained windows along that direction) showed hysteresis at a
+      fixed CV, and a second slow direction: the logmass level with dust1,
+      F0's old "uniform logmass shift" stuck mode. So a 1-D CV bias cannot
+      convert the configurations.
+- **Tested without gain at equal time** (scoped in the plan):
+  - extra local moves: shared-parameter slices, compensated maps A/B with or
+    without the border, the stand-alone scale move;
+  - NRST on the prior path;
+  - fixed transport.
+- **Name-free slow-direction rule** (`jax_umbrella.quench_direction`): the
+  between- vs within-chain eigenvector over dispersed chains at one
+  temperature, repeatable with earlier directions excluded. It is the basis of
+  the candidate general recipe:
+  1. warmup;
+  2. quench dispersed warmup states to the target temperature;
+  3. find the slow directions;
+  4. act along them (frozen);
+  5. re-quench.
+
+  No pilot in production.
 - **Open lines:**
-  - the AGN bottleneck: A3b (2026-10-14) found no arm (+S shared slices,
-    bordered / unbordered map B) faster than the base at the front, a
-    low-power test. Its cold β = 1 real/mock pair found a galaxy-wide
-    high-metallicity / high-dust1 configuration that is metastable at
-    β = 1 on the mock too, fits the real data as well (V) as the pilot's
-    states, and was never visited by the pilot's β = 1 (a sampler
-    problem; weight unmeasured). A3f: a name-free between/within rule
-    finds this direction (logzsol levels, dust1, dust4, core AGN, logmass;
-    held out on the mock) and it collapses at the front, so the front and
-    β = 1 are plausibly one problem. U3 (umbrella scan at β = 1 along that
-    direction) is built, to run. The
-    stand-alone scale move was dropped after A3e; an NCMC driving-step
-    form remains possible;
-  - a structured variational reference (V2);
-  - review2's lines (plan Phase 3c):
-    - a bounded umbrella study (restrained windows + MBAR) at the AGN
-      front and at β = 1 on the TNG galaxy: evaluation evidence, never a
-      stop rule;
-    - then possibly a frozen CV-bias ladder at β = 1, toys first.
+  - **next:** U4 (`u4_path_pull_cell.py`), review4's two-coordinate
+    sufficiency test: windows along the path between the two configurations
+    in (quench CV, next direction), a 1-D vs a 2-D restraint arm, and the
+    residual start dependence at matched coordinate values. If it passes:
+    an N-D umbrella, then a temperature-plus-coordinate ensemble (review4;
+    needs exchanges between bias windows). If not: mode-aware tempering /
+    ALPS-type mode jumping, or NCMC;
+  - **rule (user, 2026-10-14):** learned mode or direction information is
+    allowed when the procedure is the same on every image and needs no
+    per-image code;
+  - the TNG galaxy: the same rule at β 0.01–0.1;
+  - a structured variational reference (V2).
 - **Adoption:** nothing is adopted for production without the plan's
   matched-wall-time comparisons on both images (E1–E5).
 
@@ -249,7 +264,8 @@ spased/
                             # origin labels, front_slot, select_cv (origin difference;
                             # tau_int where groups are degenerate), quench_direction (name-free
                             # CV: between- vs within-chain eigenvector over dispersed chains,
-                            # A3f; ratio_along held out, cv_support), window_centers/starts,
+                            # A3f; strata= removes window means, exclude= gives the next
+                            # direction; ratio_along held out, cv_support), window_centers/starts,
                             # umbrella_start, MBAR + overlap, window_check/adjust_kappa,
                             # umbrella_analysis (start/half profiles, within-window
                             # agreement, regions, verdict); evaluation evidence only

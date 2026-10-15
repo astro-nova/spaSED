@@ -357,7 +357,8 @@ def test_restrained_windows_sample_the_biased_target(form):
     those of the restrained Gaussian, the unrestrained coordinates follow the
     exact conditional, recorded V is unbiased, the bias is inherited on
     continuation, and the refusals hold. ``form="weights"``: the same
-    restraint given as summary weights (s' = 2 s, centres x 2, kappa / 4)."""
+    restraint given as summary weights (s' = 2 s, centres x 2, kappa / 4),
+    with a second CV column left free (kappa 0), so the several-CV path runs."""
     target, mean, cov, log_q, V, A = _gaussian_target()
     from test_replica_exchange import SMALL
     from spased.fitting.jax_pt import replica_exchange
@@ -375,9 +376,12 @@ def test_restrained_windows_sample_the_biased_target(form):
     if form == "index":
         start = umbrella_start(base, N - 1, starts, centers, kappa, cv=4, phase="warmup")
     else:
-        w = np.zeros(np.asarray(base["summaries"]).shape[-1])
-        w[4] = 2.0
-        start = umbrella_start(base, N - 1, starts, 2 * centers, kappa / 4, cv=w, phase="warmup")
+        w = np.zeros((np.asarray(base["summaries"]).shape[-1], 2))
+        w[4, 0], w[0, 1] = 2.0, 1.0
+        c2 = np.stack([2 * centers, np.full(2, 0.7)], axis=1)
+        k2 = np.stack([kappa / 4, np.zeros(2)], axis=1)
+        start = umbrella_start(base, N - 1, starts, c2, k2, cv=w, phase="warmup")
+        assert start["bias"]["center"].shape == (5, 2) and start["bias"]["kappa"][0].tolist() == [0, 0]
     # the re-adaptation starts from the slot's adapted metric and integration time
     assert start["state"]["metric"].get("sig") is not None
     assert start["state"]["T_hmc"] is not None
