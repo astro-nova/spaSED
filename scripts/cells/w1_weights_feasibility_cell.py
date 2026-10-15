@@ -11,8 +11,9 @@
 #      backward (H-branch) modes at each checkpoint (they share b; if they get the same label, a region contains both
 #      branches and restricted chains inherit the slow mixing);
 #   2. the anchor: per pilot rung, occupancy by region, label switches per recorded sweep, first-half vs second-half
-#      occupancy (batch-means SE); candidate beta0 = the highest rung with every region >= OCC_MIN, halves within 2 SE
-#      and switches >= SWITCH_MIN;
+#      occupancy (batch-means SE); candidate beta0 = the highest rung BELOW the front (user 4c; first version picked
+#      0.0169, inside it) with every region >= MIN_COUNT records, halves within 2 SE and origin groups agreeing (origin =
+#      the last ladder end a replica visited, from `identity`; not testable where only one group is present);
 #   3. the rung requirement: per rung and region, mean and sd of V (= ln L: the pilot's reference is the exact prior);
 #      BAR overlap needs sd(Delta beta * V) ~ 1, so n_rungs ~ integral of sd_A(V) d beta from beta0 to 1 (pooled sd where
 #      a region is unoccupied, flagged);
@@ -106,9 +107,42 @@ for k in range(N):
 for r in rows[::max(1, N // 24)] + [rows[-1]]:
     print(f"   beta {r['beta']:.4f}: occupancy " + ", ".join(f"{names_c[i]} {r['occ'][i]:.2f}" for i in range(nr))
           + f"; switches/rec {r['switch']:.3f}; halves agree {r['halves_ok']}; sd V pooled {r['V_sd_pooled']:.1f}")
-cands = [r for r in rows if np.all(r["occ"] >= OCC_MIN) and r["halves_ok"] and r["switch"] >= SWITCH_MIN]
+# anchor rule (user, 2026-10-15, 4c): beta0 BELOW the front (where the configuration axis collapses, A3f ~0.018) and
+# where origin memory is gone: occupancy must agree across time halves AND across origin groups (the last ladder end each
+# replica visited, tracked from `identity`); regions need >= MIN_COUNT records (the anchor variance covers small ones)
+MIN_COUNT = 20
+dmax = np.array([0.0] + [float(np.max(np.abs(rows[k]["occ"] - rows[k - 1]["occ"]))) for k in range(1, N)])
+k_front = int(np.argmax(dmax))
+k_lo = k_front
+while k_lo > 0 and dmax[k_lo] > 0.05:
+    k_lo -= 1
+print(f"   front: largest occupancy change per rung {dmax[k_front]:.2f} at beta {betas[k_front]:.4f}; front starts below "
+      f"beta {betas[k_lo]:.4f}")
+ident = np.asarray(pt["identity"], int)                                 # (n_sweeps, N): replica at each slot
+last_end = np.full(int(ident.max()) + 1, -1)
+origin = np.full((len(ident), N), -1)
+for s_ in range(len(ident)):
+    last_end[ident[s_, 0]], last_end[ident[s_, -1]] = 0, 1              # 0 = reference end, 1 = beta = 1 end
+    origin[s_] = last_end[ident[s_]]
+org = origin[np.clip(rec_sweeps, 0, len(origin) - 1)]                   # (n_rec, N)
+cands = []
+for k in range(k_lo):
+    r = rows[k]
+    counts = np.bincount(lab[:, k], minlength=nr)
+    o_ok, o_note = True, "one origin group only (not testable)"
+    groups = [g for g in (0, 1) if np.sum(org[:, k] == g) >= MIN_COUNT]
+    if len(groups) == 2:
+        oc = [np.bincount(lab[org[:, k] == g, k], minlength=nr) / np.sum(org[:, k] == g) for g in groups]
+        o_ok = bool(np.all(np.abs(oc[0] - oc[1]) <= 3 * np.sqrt(2) * r["se"] + 1e-9))
+        o_note = "origin groups " + ("agree" if o_ok else "DISAGREE")
+    r["origin_ok"], r["origin_note"] = o_ok, o_note
+    if np.all(counts >= MIN_COUNT) and r["halves_ok"] and o_ok:
+        cands.append(r)
+for r in rows[max(0, k_lo - 6):k_lo]:
+    print(f"   below the front, beta {r['beta']:.4f}: occupancy " + ", ".join(f"{names_c[i]} {r['occ'][i]:.3f}" for i in range(nr))
+          + f"; halves agree {r['halves_ok']}; {r.get('origin_note', '')}")
 beta0 = max(r["beta"] for r in cands) if cands else None
-print(f"   candidate beta0 (every region >= {OCC_MIN}, halves within 2 SE, switches >= {SWITCH_MIN}): {beta0}")
+print(f"   candidate beta0 (below the front; every region >= {MIN_COUNT} records; halves and origin groups agree): {beta0}")
 
 # ---- rung requirement and anchor variance ----
 res12 = {"branches_separated": branches_separated, "rows": rows, "beta0": beta0, "names": names_c}

@@ -7,7 +7,9 @@
 # function on the interior, so this tests exactly whether the log-Jacobian creates or deepens the second basin. Modes at
 # a bound appear as coordinates running off in z; counted at the converged modes (theta within BOUND_TOL prior scales).
 # Reading (pre-stated; R1's rule): MERGED -> bound handling is the line (the resolution ladder is already closed here);
-# SEPARATE -> both closed on this benchmark; ambiguous -> report. A run at MAXITER from either start is flagged invalid.
+# SEPARATE -> both closed on this benchmark; ambiguous -> report. INVALID if a restart moves more than the floor or a
+# solve hits MAXITER. POST-RUN (2026-10-15): read SEPARATE under the old check, but the H restart moved 418 > floor 13.6,
+# so under the extended check the result is INVALID: the physical-density question is undecided.
 # Run AFTER the R1 cell in the same session (uses lp, con, fwd0, zL, zH, basin_test, solve, MAXITER, scale, lo_t, hi_t,
 # res10). Saves r1b_agn_physical.pkl.
 import pickle, numpy as np, jax, jax.numpy as jnp
@@ -27,7 +29,7 @@ for m in t["modes"]:
     th = np.asarray(th_of(jnp.asarray(m, jnp.float32)), float)
     near = ((th - lo_t) / scale <= BOUND_TOL) | ((hi_t - th) / scale <= BOUND_TOL)
     at_bound.append(int(near.sum()))
-valid = max(t["iters"]) < MAXITER
+valid = not t["verdict"].startswith("INVALID") and max(t["iters"]) < MAXITER
 print(f"   parameters within {BOUND_TOL} prior scales of a bound at the modes: L {at_bound[0]}, H {at_bound[1]} "
       f"(sampler-density modes, for comparison: ", end="")
 cmp_ = []

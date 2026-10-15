@@ -623,6 +623,69 @@ def test_fixed_temperature_chains_without_exchange():
     assert np.all(np.abs(x.mean(axis=0) - mean) < 0.3 * sd)
 
 
+def test_region_constraint_reproduces_the_discriminants():
+    """region_constraint: the quadratic score keeps exactly the class an LDA /
+    QDA (standardized features, as in the FR1b cells) predicts."""
+    from spased.fitting.jax_pt import region_constraint, _region_inside_np
+    rng = np.random.default_rng(5)
+    F = 4
+    X = rng.normal(size=(500, F)) * [1.0, 2.0, 0.5, 3.0] + [0.0, 1.0, -1.0, 5.0]
+    mu, sd = X.mean(0), X.std(0)
+    Z = (X - mu) / sd
+    w, thr = rng.normal(size=F), 0.3
+    lda = {"mu": mu, "sd": sd, "w": w, "thr": thr}
+    cls1 = Z @ w > thr
+    for side, want in ((1, cls1), (-1, ~cls1)):
+        R = region_constraint(lda, "lda", side)
+        stk = {k: np.asarray([R[k]]) for k in R}
+        np.testing.assert_array_equal(_region_inside_np(X[:, :-1], X[:, -1], stk), want)
+    cl = []
+    for k in range(2):
+        A = rng.normal(size=(F, F))
+        C = A @ A.T + np.eye(F)
+        P = np.linalg.inv(C)
+        cl.append((rng.normal(size=F), P, np.linalg.slogdet(C)[1], np.log(0.3 + 0.4 * k)))
+    s = [lp - 0.5 * ld - 0.5 * np.einsum("ij,jk,ik->i", Z - c, P, Z - c) for c, P, ld, lp in cl]
+    R = region_constraint({"mu": mu, "sd": sd, "cl": cl}, "qda", 1)
+    stk = {k: np.asarray([R[k]]) for k in R}
+    np.testing.assert_array_equal(_region_inside_np(X[:, :-1], X[:, -1], stk), s[1] > s[0])
+
+
+def test_restricted_ladder_samples_the_region():
+    """region=: a restricted ladder (fixed_temperature_start + swaps) keeps
+    every slot >= 1 inside a frozen region (the half-space of the weight-0.4
+    mode): the beta = 1 slot samples that mode alone, swaps still happen,
+    the region is inherited by a continuation, and a start outside is
+    refused."""
+    from spased.fitting.jax_pt import fixed_temperature_start, region_constraint
+    target, _, means = _bimodal_parametric_target()
+    d = target["ndim"]
+    kw = dict(SMALL, local_kernel="hmc", metric="lowrank")
+    base = replica_exchange(target, num_sweeps=100, rng_seed=7, **kw)
+    N = base["n_replicas"]
+    # features (theta, V); class 1 where sum(theta) > 0 (mode 0 at +1.5 per coordinate)
+    lda = {"mu": np.zeros(d + 1), "sd": np.ones(d + 1), "w": np.r_[np.ones(d), 0.0], "thr": 0.0}
+    region = {"constraints": [region_constraint(lda, "lda", 1)]}
+    slots = np.arange(1, N)
+    th = np.tile(means[0], (N - 1, 1))
+    start = fixed_temperature_start(base, slots, th)
+    res = replica_exchange(target, num_sweeps=400, continue_from=start, region=region,
+                           trace_every=1, **dict(kw, batch_size=8))
+    assert res["settings"]["region"] and res["region_outside"] == 0
+    S = np.asarray(res["summaries"])                          # summaries are theta here
+    assert np.all(S[:, 1:].sum(axis=-1) > 0)
+    assert np.isfinite(res["swap_prob"][:, 1:]).any() and np.nanmean(res["swap_prob"][:, 1:]) > 0.05
+    x = S[100:, -1]
+    np.testing.assert_allclose(x.mean(axis=0), means[0], atol=0.1)
+    more = replica_exchange(target, num_sweeps=20, continue_from=res, **dict(kw, batch_size=8))
+    assert more["settings"]["region"]
+    assert np.all(np.asarray(more["summaries"])[:, 1:].sum(axis=-1) > 0)
+    bad = fixed_temperature_start(base, slots, np.tile(means[1], (N - 1, 1)))
+    with pytest.raises(ValueError):
+        replica_exchange(target, num_sweeps=5, continue_from=bad, region=region,
+                         **dict(kw, batch_size=8))
+
+
 def _rwm_extra_move(log_q, V, step=0.2):
     """An exact extra move: one random-walk Metropolis step per replica on its
     tempered target q * exp(beta * V)."""

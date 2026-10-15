@@ -19,7 +19,8 @@
 # restart lands, iterations / seconds.
 # Reading (pre-stated, per density): the two solves meet (separation < 3 x floor) or the segment rises monotonically
 # (no dip > 0.1) with the midpoint restart reaching the higher mode -> MERGED; a dip > DIP_NAT -> SEPARATE basins on this
-# path; otherwise ambiguous. Then (review):
+# path; otherwise ambiguous. INVALID if a restart moves more than the floor or a solve hits MAXITER (user, 2026-10-15;
+# added after R1b, whose H solve moved 418 on restart). Then (review):
 #   merged at lambda = 0 but separate in theta -> the resolution ladder is the line; merged in theta but separate at
 #   lambda = 0 -> bound handling is the line; both merged -> resolution ladder first (smaller driver change); neither ->
 #   both closed on this benchmark. Separate at lambda = 0 for EVERY bin size -> this ladder cannot cross this barrier.
@@ -176,7 +177,12 @@ def basin_test(name, dens, x_starts, box=False):
     rA = solve(mA["x"], dens, f"{name}: restart L", box)
     rB = solve(mB["x"], dens, f"{name}: restart H", box)
     merged = sep < 3 * max(floor, 1e-9) or (rising and dip <= 0.1 and np.linalg.norm(mM["x"] - hi_mode["x"]) < 3 * max(floor, 1e-9))
-    verdict = "MERGED" if merged else "SEPARATE" if dip > DIP_NAT else "ambiguous"
+    # validity (user, 2026-10-15): a fresh-memory restart that moves more than the convergence floor invalidates a mode,
+    # as does the iteration cap
+    moves = (float(np.linalg.norm(rA["x"] - mA["x"])), float(np.linalg.norm(rB["x"] - mB["x"])))
+    unstable = max(moves) > max(floor, 1e-9) or max(mA["iters"], mB["iters"]) >= MAXITER
+    verdict = ("INVALID (unstable mode)" if unstable else "MERGED" if merged else
+               "SEPARATE" if dip > DIP_NAT else "ambiguous")
     out = dict(name=name, sep=sep, floor=floor, dval=mA["val"] - mB["val"], dip=dip, rising=rising, mid_to=mid_to,
                mid_val=mM["val"], restart_moves=(float(np.linalg.norm(rA["x"] - mA["x"])),
                                                  float(np.linalg.norm(rB["x"] - mB["x"]))),

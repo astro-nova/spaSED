@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-15a"
+DRIVER_REVISION = "2026-10-15b"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -239,8 +239,13 @@ def _bind_band(band, P):
     if P is None:
         return band
     pb = band["parametric"]
-    return {"to_u": lambda th: pb["to_u"](th, P), "to_theta": lambda u: pb["to_theta"](u, P),
-            "tempered": lambda u, b: pb["tempered"](u, b, P)}
+    out = {"to_u": lambda th: pb["to_u"](th, P), "to_theta": lambda u: pb["to_theta"](u, P),
+           "tempered": lambda u, b: pb["tempered"](u, b, P)}
+    if pb.get("parts") is not None:
+        out["parts"] = lambda u: pb["parts"](u, P)
+    else:
+        out["log_ref"], out["V"] = (lambda u: pb["log_ref"](u, P)), (lambda u: pb["V"](u, P))
+    return out
 
 
 def _band_logdens(band, b):
@@ -277,14 +282,86 @@ def _restraint_np(S_cv, c, kappa):
     return -0.5 * np.sum(np.asarray(kappa) * (np.asarray(S_cv) - np.asarray(c)) ** 2, axis=-1)
 
 
-def _lane_logdens(band, b, bias_p=None, cv=None):
+def _region_score(x, R, xp=jnp):
+    """Scores of a frozen region's constraints at features ``x`` (``(..., F)``:
+    the summaries and ``V``): ``z^T Q z + w . z + c`` per constraint, ``z =
+    (x - mu) / sd``; ``R`` holds stacked ``mu, sd`` ``(k, F)``, ``Q`` ``(k, F,
+    F)``, ``w`` ``(k, F)``, ``c`` ``(k,)`` and ``side`` ``(k,)``. Returns
+    ``side * score`` ``(..., k)``: inside where every entry is > 0."""
+    z = (x[..., None, :] - R["mu"]) / R["sd"]
+    if xp is jnp:
+        q = jnp.einsum("...kf,kfg,...kg->...k", z, R["Q"], z, precision=_HIGHEST)
+    else:
+        q = np.einsum("...kf,kfg,...kg->...k", z, R["Q"], z)
+    return R["side"] * (q + xp.sum(R["w"] * z, axis=-1) + R["c"])
+
+
+def _region_term(theta, v, R):
+    """``ln 1_R``: 0 inside the frozen region, ``-inf`` outside, as a constant
+    for the gradient (the dynamics feel the unrestricted density; states
+    outside have zero density, so the Metropolis step, the multinomial NUTS
+    weights and the slice moves never take them). Features: ``theta @
+    summary`` and ``V`` (both computed by the lane density anyway)."""
+    s = jnp.matmul(theta, R["summary"], precision=_HIGHEST)
+    x = jnp.concatenate([s, jnp.reshape(v, (1,)).astype(s.dtype)])
+    inside = jnp.all(_region_score(x, R) > 0)
+    return jax.lax.stop_gradient(jnp.where(inside, 0.0, -jnp.inf).astype(s.dtype))
+
+
+def _region_inside_np(S, V, R):
+    """Host check of :func:`_region_term` from recorded summaries ``S``
+    ``(n, n_summ)`` and ``V`` ``(n,)``: True inside (non-finite V: outside)."""
+    x = np.concatenate([np.asarray(S, dtype=np.float64),
+                        np.asarray(V, dtype=np.float64)[:, None]], axis=1)
+    Rn = {k: np.asarray(v, dtype=np.float64) for k, v in R.items() if k != "summary"}
+    with np.errstate(invalid="ignore"):
+        sc = _region_score(x, Rn, xp=np)
+    return np.all(sc > 0, axis=-1) & np.isfinite(np.asarray(V, dtype=float))
+
+
+def region_constraint(model, kind, side):
+    """One constraint of a frozen region from a fitted two-class
+    discriminant on standardized features (summaries + V; e.g. the FR1b
+    cells): ``kind="lda"``: ``model = {mu, sd, w, thr}`` (class 1 where
+    ``z . w > thr``); ``kind="qda"``: ``model = {mu, sd, cl}`` with ``cl[k] =
+    (mean_k, precision_k, logdet_k, log_prior_k)`` (class 1 where its
+    Gaussian log score is larger). ``side`` +1 keeps class 1, -1 class 0.
+    Returns a dict for ``replica_exchange(region={"constraints": [...]})``."""
+    mu, sd = np.asarray(model["mu"], float), np.asarray(model["sd"], float)
+    F = mu.size
+    if kind == "lda":
+        Q, w, c = np.zeros((F, F)), np.asarray(model["w"], float), -float(model["thr"])
+    elif kind == "qda":
+        (m0, P0, l0, p0), (m1, P1, l1, p1) = [tuple(np.asarray(a, float) for a in cl)
+                                              for cl in model["cl"]]
+        Q = -0.5 * (P1 - P0)
+        w = P1 @ m1 - P0 @ m0
+        c = float(-0.5 * (m1 @ P1 @ m1 - m0 @ P0 @ m0) - 0.5 * (l1 - l0) + (p1 - p0))
+    else:
+        raise ValueError("region_constraint: kind must be 'lda' or 'qda'")
+    if side not in (1, -1):
+        raise ValueError("region_constraint: side must be +1 or -1")
+    return {"mu": mu, "sd": sd, "Q": Q, "w": w, "c": c, "side": float(side)}
+
+
+def _lane_logdens(band, b, bias_p=None, cv=None, region=None):
     """A lane's target density in the band's coordinates: the tempered
-    density, times the lane's CV bias when it has one."""
+    density, times the lane's CV bias when it has one, times the frozen
+    region's indicator when the run has one (:func:`_region_term`)."""
     base = _band_logdens(band, b)
-    if bias_p is None:
+    if bias_p is None and region is None:
         return base
     to_theta = band["to_theta"]
-    return lambda u: base(u) + _restraint(to_theta(u), bias_p, cv)
+    if region is None:
+        return lambda u: base(u) + _restraint(to_theta(u), bias_p, cv)
+    parts = _band_parts(band)
+
+    def f(u):
+        a, v = parts(u)
+        th = to_theta(u)
+        lp = a + b * v + _region_term(th, v, region)
+        return lp if bias_p is None else lp + _restraint(th, bias_p, cv)
+    return f
 
 
 def _lane_args(rest, biased, parametric):
@@ -394,7 +471,7 @@ def _metric_maps(sig, U, s):
 
 
 def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None,
-                  bias_p=None, cv=None):
+                  bias_p=None, cv=None, region=None):
     """Collective slice moves after the gradient-based transitions. Extra
     outputs: the state before the slice moves (to separate the kernel's
     displacement from the slice moves'); ``V`` and the summaries ``theta @
@@ -412,7 +489,8 @@ def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None
     parameters after the spatial one, with the full ``V`` (no tables).
     ``bias_p`` / ``cv``: the lane's CV bias (:func:`_restraint`), part of the
     slice moves' density and of the collected gradient; ``V`` stays
-    unbiased."""
+    unbiased. ``region``: the frozen region's indicator in the slice moves'
+    density (:func:`_region_term`)."""
     theta_kernel = theta
     if slice_cfg is not None:
         from .jax_sampling import _slice_sweep
@@ -429,6 +507,8 @@ def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None
             lp = phys_ref(th) + b * v
             if bias_p is not None:
                 lp = lp + _restraint(th, bias_p, cv)
+            if region is not None:
+                lp = lp + _region_term(th, v, region)
             return lp, v
 
         sh = slice_cfg.get("shared")
@@ -446,6 +526,8 @@ def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None
                 lp = phys_ref(th) + b * v
                 if bias_p is not None:
                     lp = lp + _restraint(th, bias_p, cv)
+                if region is not None:
+                    lp = lp + _region_term(th, v, region)
                 return lp, v
 
             theta, _, _, (_, V_end), n_sh = _slice_sweep(
@@ -461,11 +543,11 @@ def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None
     if not collect:
         return theta, extra + (n_eval,)
     u = band["to_u"](theta)
-    return theta, extra + (u, jax.grad(_lane_logdens(band, b, bias_p, cv))(u), n_eval)
+    return theta, extra + (u, jax.grad(_lane_logdens(band, b, bias_p, cv, region))(u), n_eval)
 
 
 def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, dtype,
-                       collect=False, parametric=False, summary=None, cv=None):
+                       collect=False, parametric=False, summary=None, cv=None, region=None):
     """Vmapped local move for one preconditioner band: ``n_local`` NUTS
     transitions on ``log_ref(u) + beta V(u)`` from the physical state (in the
     replica's adapted metric, :func:`_metric_maps`), then optional collective
@@ -474,7 +556,10 @@ def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, 
     (shared by the batch) and each replica's band index, so a batch can mix
     bands. ``cv`` ``(ndim, m)``: the kernel takes each lane's restraint
     ``(c, kappa)`` (``(m,)`` each) after the metric arrays and samples the
-    tempered density times ``exp(B(theta @ cv))`` (:func:`_restraint`)."""
+    tempered density times ``exp(B(theta @ cv))`` (:func:`_restraint`).
+    ``region``: every lane samples the density restricted to the frozen
+    region (:func:`_region_term`; points outside get zero multinomial
+    weight)."""
     imm = jnp.ones(ndim, dtype=dtype)
     biased = cv is not None
 
@@ -483,7 +568,7 @@ def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, 
         bd = _replica_band(band, P_all, bidx)
         to_u, to_theta = bd["to_u"], bd["to_theta"]
         fwd, inv = _metric_maps(sig, U, s)
-        logdens = _lane_logdens(bd, b, bias_p, cv)
+        logdens = _lane_logdens(bd, b, bias_p, cv, region)
         lz = lambda z: logdens(fwd(z))
         kernel = blackjax.nuts(lz, eps, imm, max_num_doublings=int(max_tree_depth))
         state = blackjax.mcmc.nuts.init(inv(to_u(theta)), lz)
@@ -501,14 +586,14 @@ def _make_local_kernel(band, slice_cfg, V_theta, n_local, max_tree_depth, ndim, 
         (state, acc, nl, dv), _ = jax.lax.scan(
             body, init, jax.random.split(k_nuts, int(n_local)))
         theta, extra = _finish_local(k_slice, to_theta(fwd(state.position)), b, slice_cfg,
-                                     V_theta, bd, collect, summary, bias_p, cv)
+                                     V_theta, bd, collect, summary, bias_p, cv, region)
         return (theta, acc / n_local, nl, dv) + extra
 
     return jax.jit(jax.vmap(one, in_axes=(0,) * 7 + _lane_axes(biased, parametric)))
 
 
 def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
-                     parametric=False, summary=None, per_lane=False, cv=None):
+                     parametric=False, summary=None, per_lane=False, cv=None, region=None):
     """Like :func:`_make_local_kernel`, with ``n_local`` fixed-length HMC
     transitions: fresh momentum, ``L`` leapfrog steps (one ``L`` for the
     whole batch, so no replica waits for another), Metropolis correction on
@@ -516,7 +601,9 @@ def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
     changes); exact for any ``L`` chosen independently of the state.
     ``per_lane``: ``L`` per replica (simulated tempering, where a batch mixes
     the whole ladder); the batch runs to its largest ``L``, finished lanes
-    masked. ``cv``: per-lane CV restraints as in :func:`_make_local_kernel`."""
+    masked. ``cv``: per-lane CV restraints as in :func:`_make_local_kernel`.
+    ``region``: the frozen region (an end state outside is rejected; the
+    trajectory may pass outside, and is then flagged divergent)."""
     biased = cv is not None
 
     def one(key, theta, eps, b, L, sig, U, s, *rest):
@@ -524,7 +611,7 @@ def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
         bd = _replica_band(band, P_all, bidx)
         to_u, to_theta = bd["to_u"], bd["to_theta"]
         fwd, inv = _metric_maps(sig, U, s)
-        logdens = _lane_logdens(bd, b, bias_p, cv)
+        logdens = _lane_logdens(bd, b, bias_p, cv, region)
         vg = jax.value_and_grad(lambda z: logdens(fwd(z)))
         z = inv(to_u(theta))
         lp, g = vg(z)
@@ -563,7 +650,7 @@ def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
         (z, lp, g, acc, nl, dv), _ = jax.lax.scan(
             body, init, jax.random.split(k_hmc, int(n_local)))
         theta, extra = _finish_local(k_slice, to_theta(fwd(z)), b, slice_cfg, V_theta,
-                                     bd, collect, summary, bias_p, cv)
+                                     bd, collect, summary, bias_p, cv, region)
         return (theta, acc / n_local, nl, dv) + extra
 
     return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, 0 if per_lane else None, 0, 0, 0)
@@ -571,7 +658,7 @@ def _make_hmc_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
 
 
 def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
-                      parametric=False, summary=None, per_lane=False, cv=None):
+                      parametric=False, summary=None, per_lane=False, cv=None, region=None):
     """Like :func:`_make_hmc_kernel`, with Metropolis-adjusted microcanonical
     (isokinetic) dynamics (MAMS; Robnik, Cohn-Gordon & Seljak 2025): the
     velocity has unit norm, a full refresh per trajectory, leapfrog
@@ -581,7 +668,7 @@ def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
     ``eps`` is in HMC-equivalent units (distance per step ``eps sqrt(d)``),
     so step sizes, integration times and leapfrog counts are comparable with
     HMC; ``L`` steps for the whole batch (``per_lane``: per replica).
-    ``cv``: per-lane CV restraints as in :func:`_make_local_kernel`."""
+    ``cv``: per-lane CV restraints and ``region`` as in :func:`_make_hmc_kernel`."""
     biased = cv is not None
 
     def one(key, theta, eps, b, L, sig, U, s, *rest):
@@ -589,7 +676,7 @@ def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
         bd = _replica_band(band, P_all, bidx)
         to_u, to_theta = bd["to_u"], bd["to_theta"]
         fwd, inv = _metric_maps(sig, U, s)
-        logdens = _lane_logdens(bd, b, bias_p, cv)
+        logdens = _lane_logdens(bd, b, bias_p, cv, region)
         vg = jax.value_and_grad(lambda z: logdens(fwd(z)))
         z = inv(to_u(theta))
         lp, g = vg(z)
@@ -646,7 +733,7 @@ def _make_mams_kernel(band, slice_cfg, V_theta, n_local, dtype, collect=False,
         (z, lp, g, acc, nl, dv), _ = jax.lax.scan(
             body, init, jax.random.split(k_mams, int(n_local)))
         theta, extra = _finish_local(k_slice, to_theta(fwd(z)), b, slice_cfg, V_theta,
-                                     bd, collect, summary, bias_p, cv)
+                                     bd, collect, summary, bias_p, cv, region)
         return (theta, acc / n_local, nl, dv) + extra
 
     return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, 0 if per_lane else None, 0, 0, 0)
@@ -921,7 +1008,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                      metric_max_stretch=30.0, metric_shrinkage=5.0, metric_pool=False,
                      keep_warmup_states=0,
                      shared_kernel=True, transport="inherit", transport_probability=0.5,
-                     exchange=True, extra_move=None, bias="inherit",
+                     exchange=True, extra_move=None, bias="inherit", region="inherit",
                      stop_after_sweeps=None, call_start=None, compilation_cache=True,
                      rng_seed=0, verbose=1):
     """Adaptive non-reversible replica exchange on a generic target.
@@ -1141,6 +1228,23 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         reweighted afterwards (:mod:`.jax_umbrella`). Stored in the result
         (``"bias"``); ``"inherit"``: the bias of ``continue_from`` (none for
         a fresh run). Not with swaps, transport or ``extra_move``.
+    region : "inherit", dict or None
+        A frozen region (hierarchical weights: restricted ladders): every slot
+        but slot 0 samples its tempered density restricted to ``{theta: all
+        constraints > 0}`` (``{"constraints": [...]}``, each from
+        :func:`region_constraint`: a quadratic score on the standardized
+        features ``(theta @ A, V)``, the target's summaries and ``V`` as
+        recorded). The indicator is part of every kernel's lane density and
+        of the slice moves' (exact for NUTS, HMC and MAMS: states outside have
+        zero density; the gradient is the unrestricted one), and of the
+        independence proposals; a swap moves slot 0's (unrestricted
+        reference) state into slot 1 only when it lies inside. Needs
+        ``continue_from`` with every slot >= 1 inside (e.g.
+        :func:`fixed_temperature_start` from member states). Not with
+        transport or ``extra_move``. Stored in the result (``"region"``;
+        ``"inherit"``: the region of ``continue_from``); ``region_outside``
+        counts host-side states found outside (float32 rounding at the
+        boundary; should stay 0).
     keep_warmup_states : int
         If > 0, every ``keep_warmup_states``-th sweep of each ladder round's
         second half keeps every slot's physical state after the local moves
@@ -1253,6 +1357,35 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         for lab in ("window", "group"):          # chain labels (jax_umbrella), carried along
             if bias.get(lab) is not None:
                 bias_rec[lab] = np.asarray(bias[lab], dtype=int)
+    # ---- frozen region (restricted ladders) ----------------------------------
+    if isinstance(region, str):
+        if region != "inherit":
+            raise ValueError("region must be 'inherit', a dict or None")
+        region = (continue_from or {}).get("region")
+    region_rec, reg_dev, reg_np, reg_key = None, None, None, None
+    if region is not None:
+        if continue_from is None:
+            raise ValueError("region: needs continue_from with every slot >= 1 inside the region")
+        if extra_move is not None:
+            raise ValueError("region: not with extra_move (it would ignore the region)")
+        cons = list(region["constraints"])
+        if not cons:
+            raise ValueError("region: no constraints")
+        n_feat = A_sum.shape[1] + 1
+        stk = {}
+        for k_ in ("mu", "sd", "Q", "w", "c", "side"):
+            stk[k_] = np.stack([np.asarray(cc[k_], dtype=np.float64) for cc in cons])
+        if (stk["mu"].shape != (len(cons), n_feat) or stk["sd"].shape != stk["mu"].shape
+                or stk["Q"].shape != (len(cons), n_feat, n_feat)
+                or stk["w"].shape != stk["mu"].shape or np.any(stk["sd"] <= 0)):
+            raise ValueError(f"region: constraints on {n_feat} features (the summaries and V)")
+        region_rec = {"constraints": [{k_: np.array(cc[k_], copy=True) for k_ in
+                                       ("mu", "sd", "Q", "w", "c", "side")} for cc in cons]}
+        reg_np = stk
+        reg_dev = {k_: jnp.asarray(v_, dtype=dtype) for k_, v_ in stk.items()}
+        reg_dev["summary"] = A_dev
+        reg_key = ("region", hash(b"".join(np.ascontiguousarray(stk[k_]).tobytes()
+                                           for k_ in sorted(stk))))
     extras = dict(result_extras or {})
     reestimate_after = tuple(int(r) for r in (reestimate_after or ()))
     if reestimate_after:
@@ -1306,17 +1439,18 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     def kernels():
         if band_P is not None:
             k = cached(("nuts", "shared", int(n_local), int(max_tree_depth), k_rank, collect,
-                        cv_key),
+                        cv_key, reg_key),
                        lambda: _make_local_kernel(bands[0], target.get("slice"), V_theta,
                                                   int(n_local), max_tree_depth, ndim, dtype,
                                                   collect, parametric=True, summary=A_dev,
-                                                  cv=cv_dev))
+                                                  cv=cv_dev, region=reg_dev))
             return [k] * len(bands)
-        return [cached(("nuts", i, int(n_local), int(max_tree_depth), k_rank, collect, cv_key),
+        return [cached(("nuts", i, int(n_local), int(max_tree_depth), k_rank, collect, cv_key,
+                        reg_key),
                        lambda b=b: _make_local_kernel(b, target.get("slice"), V_theta,
                                                       int(n_local), max_tree_depth, ndim,
                                                       dtype, collect, summary=A_dev,
-                                                      cv=cv_dev))
+                                                      cv=cv_dev, region=reg_dev))
                 for i, b in enumerate(bands)]
 
     def hmc_kernels():
@@ -1324,14 +1458,15 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             return None
         make = _make_mams_kernel if local_kernel == "mams" else _make_hmc_kernel
         if band_P is not None:
-            k = cached((local_kernel, "shared", int(n_local), k_rank, collect, cv_key),
+            k = cached((local_kernel, "shared", int(n_local), k_rank, collect, cv_key, reg_key),
                        lambda: make(bands[0], target.get("slice"), V_theta, int(n_local),
                                     dtype, collect, parametric=True, summary=A_dev,
-                                    cv=cv_dev))
+                                    cv=cv_dev, region=reg_dev))
             return [k] * len(bands)
-        return [cached((local_kernel, i, int(n_local), k_rank, collect, cv_key),
+        return [cached((local_kernel, i, int(n_local), k_rank, collect, cv_key, reg_key),
                        lambda b=b: make(b, target.get("slice"), V_theta, int(n_local),
-                                        dtype, collect, summary=A_dev, cv=cv_dev))
+                                        dtype, collect, summary=A_dev, cv=cv_dev,
+                                        region=reg_dev))
                 for i, b in enumerate(bands)]
 
     if lvl >= 1 and len(bands) > 1:
@@ -1459,6 +1594,11 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         timing.setdefault(k, 0.0)
     if bias_rec is not None and bias_rec["center"].shape[0] != len(betas):
         raise ValueError(f"bias: {bias_rec['center'].shape[0]} rows for {len(betas)} slots")
+    if reg_np is not None:
+        ins0 = _region_inside_np(S_cur[1:], V[1:], reg_np)
+        if not ins0.all():
+            raise ValueError(f"region: {int((~ins0).sum())} of the {len(ins0)} slots >= 1 start "
+                             "outside the region")
 
     # ---- adapted metric per slot (identity = the band coordinates) ----------
     def identity_metric(n):
@@ -1521,6 +1661,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         family = transport
     if family is not None and bias_rec is not None:
         raise ValueError("bias: not with transport swaps")
+    if family is not None and region_rec is not None:
+        raise ValueError("region: not with transport swaps")
     tr_fn, tr_key, tr_static = None, None, None
     tr_chunk = max(1, batch_size // 2)       # four density evaluations per pair
     if family is not None:
@@ -1723,6 +1865,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                     cc, kk, Wcv = bias_rec["center"][idx], bias_rec["kappa"][idx], bias_rec["cv_weights"]
                     logr = (logr + _restraint_np(np.asarray(Sp) @ Wcv, cc, kk)
                             - _restraint_np(S_cur[idx] @ Wcv, cc, kk))
+                if reg_np is not None:
+                    logr = np.where(_region_inside_np(Sp, Vp, reg_np), logr, -np.inf)
             logr = np.where(np.isnan(logr), -np.inf, logr)
             indep_p[idx] = np.exp(np.minimum(0.0, logr))
             take = np.log(rng.uniform(size=len(idx))) < logr
@@ -1747,7 +1891,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             L = batch_length(idx) if (hmc_now and T_hmc is not None) else None
             kind = local_kernel if L is not None else "nuts"
             shape = (kind, "shared" if band_P is not None else int(band), int(P), k_rank,
-                     collect, cv_key)
+                     collect, cv_key, reg_key)
             if lvl >= 1 and shape not in seen_shapes:
                 _note(f"[replica exchange] compiling the local move ({kind}) for "
                       + ("all bands" if band_P is not None
@@ -1837,6 +1981,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                  else np.zeros(0, dtype=int))
         logr = (betas[pairs + 1] - betas[pairs]) * (V[pairs] - V[pairs + 1])
         logr = np.where(np.isfinite(logr), logr, -np.inf)
+        if reg_np is not None and pairs.size and pairs[0] == 0:
+            # slot 0 (the unrestricted reference) enters slot 1 only from inside the region
+            if not _region_inside_np(S[:1], V[:1], reg_np)[0]:
+                logr[0] = -np.inf
         p_acc = np.exp(np.minimum(0.0, logr))
         swap_prob = np.full(N - 1, np.nan)
         sp_plain, sp_tr, sw_tr = swap_prob.copy(), swap_prob.copy(), swap_prob.copy()
@@ -1885,6 +2033,14 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             move_swap = np.sqrt(np.mean(((S - S_pre) / sd_ref) ** 2, axis=1))
         move_swap[0] = np.nan
         S_cur = S
+        if reg_np is not None:
+            out_n = int((~_region_inside_np(S_cur[1:], V[1:], reg_np)).sum())
+            if out_n:
+                cnt["region_outside"] = cnt.get("region_outside", 0) + out_n
+                if lvl >= 1 and not cnt.get("region_warned"):
+                    cnt["region_warned"] = True
+                    _note(f"[replica exchange] region: {out_n} state(s) outside on the host check "
+                          "(float32 rounding at the boundary is expected to be rare)")
         # temperature paths
         bottom, top = ident[0], ident[-1]
         trip = last_end[bottom] == 1
@@ -1943,11 +2099,12 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                             "shared_kernel": band_P is not None,
                             "transport": family is not None,
                             "transport_probability": float(transport_probability),
-                            "exchange": bool(exchange),
+                            "exchange": bool(exchange), "region": region_rec is not None,
                             "driver_revision": DRIVER_REVISION},
                "transport": family, "warmup_end": warmup_end,
                "bias": (None if bias_rec is None
                         else {k: np.array(v, copy=True) for k, v in bias_rec.items()}),
+               "region": region_rec, "region_outside": int(cnt.get("region_outside", 0)),
                "ladder_capped": any(r.get("capped", False) for r in rounds)}
         if rec is not None:
             for k, v in rec.items():
@@ -2864,11 +3021,17 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
                         a, v = f(u, P)
                         return a + b * v
                     log_ref_p, V_p = par["log_prior"], par["log_likelihood"]
+                    parts_p = f_pl
                 else:
                     def tempered_p(u, b, P, f=f_pl, con=f_con):
                         a, v = f(u, P)
                         r = R(con(u, P))
                         return a + r + b * (v - r)
+
+                    def parts_p(u, P, f=f_pl, con=f_con):
+                        a, v = f(u, P)
+                        r = R(con(u, P))
+                        return a + r, v - r
                     log_ref_p = (lambda u, P, f=par["log_prior"], con=f_con:
                                  f(u, P) + R(con(u, P)))
                     V_p = (lambda u, P, f=par["log_likelihood"], con=f_con:
@@ -2876,7 +3039,8 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
                 band["parametric"] = {"P": par["params"],
                                       "signature": (par["signature"], R is None),
                                       "to_u": par["to_u"], "to_theta": f_con,
-                                      "log_ref": log_ref_p, "V": V_p, "tempered": tempered_p}
+                                      "log_ref": log_ref_p, "V": V_p, "tempered": tempered_p,
+                                      "parts": parts_p}
             out.append(band)
         return out
 

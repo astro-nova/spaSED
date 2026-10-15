@@ -1,0 +1,179 @@
+# === Notebook setup (reference; user's cell, recorded 2026-10-15; does not change) ===
+# The scene setup every cell in this directory assumes: TAG, obs_list, sm, params, spatial_priors, grid, model (with its
+# emulator). The imports (numpy as np, pickle, pandas as pd, sedpy's Filter, spased's PixelGrid / SpectralModel /
+# components / priors / JaxSceneModel, age_of_universe_yr, lambda_from_pixel_sigma) come from the notebook's import cell,
+# which is not recorded here.
+# Note (agent, 2026-10-15): `np.argmin(dset[f]['pxscale'] for f in filts)` passes a generator, which numpy wraps as a
+# 0-d object array, so it always returns 0 (the first filter). Harmless here: the scene validates
+# obs.model_pixel_scale == grid.pixel_scale and raises otherwise, and the AGN fit runs (model grid 64 x 0.1" = 6.4";
+# DECam overlaps it partially, 26 x 0.2637" = 6.86"). For a new fit, write np.argmin([dset[f]['pxscale'] for f in filts]).
+# Environment (user, 2026-10-15): import scipy's compiled modules BEFORE jax / spased in the notebook's import cell
+# (e.g. `import scipy.optimize, scipy.sparse.csgraph, scipy.cluster.vq, scipy.special`). Importing them after JAX killed
+# the kernel (MS2; very likely also the deeptime 0.4.5 crash): a native-library (OpenMP/BLAS) load-order conflict.
+TAG = 'agn'
+
+if TAG == 'agn':
+
+    # Workaround for numpy version mismatch between envs...
+    import sys
+    sys.modules['numpy._core'] = np.core
+    sys.modules['numpy._core.multiarray'] = np.core.multiarray
+
+    obj = 800993163492677125
+    filts = [f'DECAM_{f}' for f in 'griz'] + ['EUCLID_VIS', 'EUCLID_H', 'EUCLID_J', 'EUCLID_Y']
+    with open(f'../data/manda-agn/obj{obj}/prepared.pkl', 'rb') as f:
+        dset = pickle.load(f)
+
+    # Get the smallest pixelscale
+    finest_grid = np.argmin(dset[f]['pxscale'] for f in filts)
+    pxscale = dset[filts[finest_grid]]['pxscale']
+    ny, nx = dset[filts[finest_grid]]['sci'].shape
+
+    # Create an observation grid
+    grid = PixelGrid(n_x=int(nx), n_y=int(nx), pixel_scale=pxscale)
+
+    obs_list = []
+    with open("agn_native_obs.pkl", "rb") as f:
+        obs_list = pickle.load(f)
+    [obs.rectify() for obs in obs_list]
+
+    sm = SpectralModel(
+        [
+            SSPStars(basis="ssp", sfh=DelayedTauSFH(), max_resolution=250),
+            NebularLines(),
+            NebularContinuum(),
+            DustAttenuation('salim18', birth='dust1',
+                            screens={"agn": Screen("dust4", "g03_smc")}),   # SMC curve for the AGN screen
+            AGNDisk(normalization="absolute"),
+            AGNLines(normalization="disk"),
+            AGNBroadLines(normalization="disk"),
+            AGNFeII("feii_uv_vw01"),
+            AGNBalmerContinuum(),
+            IGMAbsorption()
+        ],
+        param_ties={"gas_logz": "logzsol"},
+    )
+
+    # 2. Configure parameters
+    agn_xc_init, agn_yc_init = dset['phot']['xc'], dset['phot']['yc']
+    print(agn_xc_init, agn_yc_init)
+    tuniv = age_of_universe_yr(dset['meta']['z']) / 1e9
+    params = {
+        # Redshift
+        "zred": {"spatial": False, "free": False, "init": dset['meta']['z']},
+        # Stellar population
+        "logmass": {"spatial": True, "free": True, "init": 6, "prior": Tophat(4, 12)},
+        "logzsol": {"spatial": True, "free": True, "init": -0.5, "prior": Tophat(-1.98, 0.19)},
+
+        # Star formation history
+        "tage": {"spatial": False, "free": True, "init": 0.5 * tuniv, "prior": Tophat(0.05, tuniv)},
+        "tau": {"spatial": False, "free": True, "init": 1, "prior": Tophat(0.1, 10)},
+
+        # Dust attenuation
+        "dust2": {"spatial": True, "free": True, "init": 0.3, "prior": Tophat(0, 8)},
+        "dust_index": {"spatial": False, "free": True, "init": -0.3, "prior": Tophat(-2, 0.4)},
+        "dust_bump": {"spatial": False, "free": True, "init": 1, "prior": Tophat(0, 4)},
+        # Birth cloud dust
+        "dust1": {"spatial": False, "free": True, "init": 0.3, "prior": Tophat(0, 8)},
+        "dust1_index": {"spatial": False, "free": False, "init": -1},
+        # AGN dust
+        "dust4": {"spatial": False, "free": True, "init": 0.5, "prior": Tophat(0, 8)},
+
+        # AGN disk
+        "log_lagn_5500": {"spatial": True, "free": True, "init": 7.5, "prior": Tophat(2, 14)},
+        # AGN narrow lines
+        "log_hbeta_to_l5500": {"spatial": False, "free": True, "init": -2.5, "prior": Tophat(-4, 1)},
+        # AGN broad lines
+        "log_lhbeta_broad_to_l5500": {"spatial": False, "free": True, "init": 0, "prior": Tophat(-4, 1)},
+        "agn_blr_fwhm": {"spatial": False, "free": True, "init": 4000, "prior": Tophat(1000, 10_000)},
+        # AGN balmer continuum
+        "log_balmer_to_l5500": {"spatial": False, "free": True, "init": -0.5, "prior": Tophat(-3, 0.5)},
+        # AGN iron lines
+        "log_lfeii_to_l5500": {"spatial": False, "free": True, "init": -1.3, "prior": Tophat(-4.0, 0.0)},
+
+        # Gas / nebular emission
+        "gas_logu": {"spatial": False, "free": False, "init": -2},
+        # IGM absorption
+        "igm_factor": {"spatial": False, "free": False, "init": 1},
+    }
+
+    smoothing_dict = {
+        'logmass': lambda_from_pixel_sigma(0.1),
+        'dust2': lambda_from_pixel_sigma(0.1),
+        'logzsol': lambda_from_pixel_sigma(0.1),
+    }
+
+    agn_prior = RadialAGNPrior(r_scale=15.0, param_names=['log_lagn_5500'],
+                               center=(agn_yc_init, agn_xc_init), off_values={"log_lagn_5500": 2.1}
+                               )
+    spatial_priors = [GMRFPrior(smoothing=smoothing_dict), agn_prior]
+    emulator = pickle.load(open("emu_agn.pkl", "rb"))
+
+elif TAG == 'tng':
+
+    # 1. Define model pixel grid
+    nx_arcsec = 2
+    pxscale = 0.04998241614119807  # 0.0493871957926174 #0.04998241614119807
+    nx = 69  # 67 #69
+    grid = PixelGrid(n_x=int(nx), n_y=int(nx), pixel_scale=pxscale)  # 0.05"/pix
+
+    filts = ['castor_uv', 'castor_u', 'castor_g', 'roman_f087', 'roman_f106',
+             'roman_f129', 'roman_f158', 'roman_f184', 'roman_f213', 'roman_f146']
+
+    with open(f'../data/tng/45_6_obs_lowres.pkl', 'rb') as f:
+        dset = pickle.load(f)
+
+    obs_list = []
+    for filt in filts:
+
+        if 'castor' in filt:
+            curvename = f'CASTOR_CASTOR0.{filt.split("_")[1]}'
+        else:
+            curvename = f'Roman_WFI.{filt.split("_")[1].upper()}'
+        filter_df = pd.read_csv(f'../data/filters/{curvename}.dat', sep=r'\s+', names=['wave', 'flux'])
+        filter_name = Filter(filt, data=filter_df.values.T)
+
+        obs = ImageObservation(
+            flux=dset[filt]['sci'],
+            uncertainty=dset[filt]['unc'],
+            mask=dset[filt]['mask'],
+            filter_name=filter_name,
+            psf=dset[filt]['psf'],
+            pixel_scale=dset[filt]['pxscale'],
+            model_pixel_scale=pxscale,
+            zeropoint=dset[filt]['zp'],
+            error_floor=0.1
+        )
+        obs_list.append(obs)
+    [obs.rectify() for obs in obs_list]
+
+    sm = SpectralModel(
+        [SSPStars(basis="ssp", sfh=DelayedTauSFH(), max_resolution=250),
+         DustAttenuation(curve="calzetti"),   # dust1 stays fixed at 0
+         ]
+    )
+    zred = 0.5
+    tuniv = age_of_universe_yr(zred) / 1e9          # 5.19 Gyr
+    logmass_map = np.ones((nx, nx))
+    params = {
+
+        "zred": {"init": zred, "free": False},
+        "dust_ratio": {"init": 0, "free": False},
+        "dust2": {"init": 0.1, "free": True, "spatial": True, "prior": Tophat(0, 4)},
+        "tage": {"init": 0.5 * tuniv, "free": True, "spatial": True, "prior": Tophat(0.1, tuniv)},
+        "tau": {"init": 1.0, "free": True, "spatial": True, "prior": Tophat(0.1, 10)},
+        "logzsol": {"init": -0.3, "free": True, "spatial": True, "prior": Tophat(-1.98, 0.19)},
+        "logmass": {"init": 5, "free": True, "spatial": True, "prior": Tophat(4, 11)}
+    }
+
+    smoothing = {"logmass": 30,
+                 "logzsol": 30,
+                 "dust2": 30,
+                 "tage": lambda_from_pixel_sigma(0.25, params["tage"]["prior"]),  # 0.2 Gyr, lambda ~ 75
+                 "tau": lambda_from_pixel_sigma(0.25, params["tau"]["prior"])}    # 0.5 Gyr, lambda ~ 46
+    spatial_priors = [GMRFPrior(smoothing=smoothing)]
+    emulator = pickle.load(open("emu.pkl", "rb"))
+
+shared, spatial = sm.scene_configs(params)
+model = JaxSceneModel(shared, spatial, grid)
+model.emulator = emulator

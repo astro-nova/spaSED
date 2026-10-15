@@ -6,7 +6,11 @@ Spatially-resolved SED fitting: fit all pixels of multi-wavelength galaxy images
 
 Build a **general global sampling pipeline** for scene fits: one adaptive procedure
 across images, models, filters and supported priors, under 10 h per source, without
-manual regional fits merged with unknown weights.
+manual regional fits merged with unknown weights. Computed configuration weights are
+acceptable (user, 2026-10-15) when the configurations are discovered automatically by
+the procedure itself (hot ladder states quenched to β = 1, then the automatic rule),
+not by multistart optimization; precedent: per-mode evidences (MultiNest) and BAR/MBAR
+free-energy differences between metastable states.
 
 **Read [todo/new_plan.md](todo/new_plan.md) for the current work order, status and
 gates.** [todo/history.md](todo/history.md) records the experiments;
@@ -201,6 +205,11 @@ spased/
                             # on summary-matrix CVs (column indices or summary weights,
                             # "cv_weights") in fixed-beta runs (umbrella windows,
                             # per-lane arrays, one kernel for all windows, V unbiased);
+                            # region=: a frozen region (region_constraint: LDA/QDA on
+                            # summaries + V) restricting every slot >= 1 (restricted
+                            # ladders for hierarchical weights; 0/-inf in every kernel's
+                            # density and the slices, swaps/independence gated; needs
+                            # continue_from with states inside);
                             # DRIVER_REVISION in result settings), run_replica_exchange
                             # (scene: reference q = exact prior or prior minus unsampleable spatial
                             # priors, or experimentally a diagonal Gaussian in a band's sampler
