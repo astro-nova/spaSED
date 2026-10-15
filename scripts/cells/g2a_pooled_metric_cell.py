@@ -20,6 +20,15 @@
 #     R <= 4 -> G2b (arm 1 vs arm 2 at matched time). FAIL: back to the estimator / settings; no timing.
 #   Report alongside: rank used and held-out counts per fit, new step size, acceptance, T and leapfrog count, and
 #   the count of held-out within-chain variances >= 4 among K_TOP for both metrics (where the old spectrum ends).
+#   A PASS is a metric-screen result, not proof of equilibrium calibration; G2b must still show useful sampling.
+# Added after a review (2026-10-15, while the warmup ran; analysis only, the warmup is unchanged), beside the gate:
+#   - A3b-late-only sensitivity: each C2c lane contributes its start AND end state, so its "within-chain" variance
+#     is half the squared 600-sweep endpoint displacement (relaxation drift included). Bulk and slow-mode R on the
+#     A3b evaluation states alone, same fixed functionals and thresholds.
+#   - Warmup drift, no detrending: per-chain block means over each round's fitting window (V for every chain; s,
+#     slow modes and the configuration axis where warmup states were kept), and the mean start -> end displacement
+#     over chains with its SE (a transient shared by many chains; chain-mean removal and held-out chains miss it).
+#   Either flag is resolved before G2b is authorized; neither changes the pre-stated verdict.
 # Needs model (with the pilot's emulator), obs_list, sm, spatial_priors; pt_pilot_agn.pkl, g0_agn_diag.pkl,
 # u4_agn_plan.pkl, a3b_agn.pkl, a3b_agn_states_cold_real.npy, c2_agn_roundtrip.pkl, c2c_agn_relax.pkl.
 # Checkpoint g2a_agn_warm.pkl (rerun to resume); saves g2a_agn_metric.pkl. Run the G2a unit tests first.
@@ -102,7 +111,8 @@ if os.path.exists(CK):
     with open(CK, "rb") as f:
         warm = pickle.load(f)
     print(f"checkpoint {CK}: phase {warm['state']['phase']}")
-if not DRY_RUN:
+done = warm is not None and warm["state"]["phase"] == "production"
+if not DRY_RUN and not done:                     # a finished checkpoint goes straight to the analysis
     sig_ = inspect.signature(jpt.replica_exchange).parameters
     kw = {k: v for k, v in pt["settings"].items()
           if k in sig_ and k not in ("transport", "reestimate_after", "exchange", "metric_pool")}
@@ -117,132 +127,224 @@ if not DRY_RUN:
                                     warmup_rounds=ROUNDS, step_adapt_sweeps=STEP_SWEEPS,
                                     time_budget=60 * BUDGET_MIN, **kw)
     print(f"warmup call {(time.time() - t0) / 60:.1f} min; phase {warm['state']['phase']}")
-if warm is None or warm["state"]["phase"] != "production":
-    raise SystemExit("warmup not finished (DRY_RUN or budget): rerun to continue")
-
-# ---- what the adaptation did ----
-res = {"settings": dict(RANK_MAX=RANK_MAX, WINDOW=WINDOW, ROUNDS=ROUNDS, STEP_SWEEPS=STEP_SWEEPS)}
-for r, rd in enumerate(warm["rounds"]):
-    fits = rd.get("metric_fits") or {}
-    if fits:
-        f0 = next(iter(fits.values()))
-        lam = np.asarray(f0["eigenvalues"])
-        print(f"round {r}: pooled fit over {f0.get('n_chains', 1)} chains, rank {f0.get('rank_used', len(lam))}"
-              f" (held-out counts {f0.get('holdout_counts')}), eigenvalues "
-              + (f"{lam.min():.3g}-{lam.max():.3g}" if lam.size else "none")
-              + f"; diagonal {f0['sig_min']:.3g}-{f0['sig_max']:.3g}")
-met_new = warm["state"]["metric"]
-spread = max(float(np.max(np.abs(np.asarray(met_new[k])[1:] - np.asarray(met_new[k])[1:2]))) for k in ("sig", "U", "s"))
-eps_new = np.asarray(warm["step_size"], float)[1:]
-T_new = np.asarray(warm["state"]["T_hmc"], float)[1:]
-last = warm["rounds"][-1]["trace"]
-acc_last = np.asarray(last["acceptance"], float)[:, 1:]
-print(f"new metric identical on every chain up to {spread:.1e}; step {np.median(eps_new):.4g} (pilot "
-      f"{float(np.asarray(C['step_size'])[1]):.4g}); T {np.median(T_new):.3g} -> leapfrog ~{np.median(T_new / eps_new):.0f} "
-      f"(pilot ~{np.mean(np.asarray(C['n_leapfrog'], float)[:, 1:]):.0f}); step-phase acceptance "
-      f"{np.nanmean(acc_last[len(acc_last) // 2:]):.3f}")
-res["adapt"] = {"eps": eps_new, "T": T_new, "spread": spread}
-
-# ---- verification: old (pilot) and new metric on the held-out evaluation chains ----
-met_old = C["state"]["metric"]
-maps = {}
-for nm, m_ in (("old", met_old), ("new", met_new)):
-    sg, Um, sv = (np.asarray(m_[k], np.float32)[1] for k in ("sig", "U", "s"))
-    fwd, inv = jpt._metric_maps(jnp.asarray(sg), jnp.asarray(Um), jnp.asarray(sv))
-    maps[nm] = dict(sig=sg.astype(float), U=Um.astype(float), s=sv.astype(float), fwd=fwd, inv=inv)
 
 
-def fwd_T(m_, v):
-    """F^T v for the linear map u = F z = diag(sig) (I + U diag(s) U^T) z."""
-    x = m_["sig"] * v
-    return x + m_["U"] @ (m_["s"] * (m_["U"].T @ x))
+def analyse(warm):
+    """Adaptation report and held-out verification of a finished warmup (a production-phase result)."""
+    # ---- what the adaptation did ----
+    res = {"settings": dict(RANK_MAX=RANK_MAX, WINDOW=WINDOW, ROUNDS=ROUNDS, STEP_SWEEPS=STEP_SWEEPS)}
+    for r, rd in enumerate(warm["rounds"]):
+        fits = rd.get("metric_fits") or {}
+        if fits:
+            f0 = next(iter(fits.values()))
+            lam = np.asarray(f0["eigenvalues"])
+            print(f"round {r}: pooled fit over {f0.get('n_chains', 1)} chains, rank {f0.get('rank_used', len(lam))}"
+                  f" (held-out counts {f0.get('holdout_counts')}), eigenvalues "
+                  + (f"{lam.min():.3g}-{lam.max():.3g}" if lam.size else "none")
+                  + f"; diagonal {f0['sig_min']:.3g}-{f0['sig_max']:.3g}")
+    met_new = warm["state"]["metric"]
+    spread = max(float(np.max(np.abs(np.asarray(met_new[k])[1:] - np.asarray(met_new[k])[1:2]))) for k in ("sig", "U", "s"))
+    eps_new = np.asarray(warm["step_size"], float)[1:]
+    T_new = np.asarray(warm["state"]["T_hmc"], float)[1:]
+    last = warm["rounds"][-1]["trace"]
+    acc_last = np.asarray(last["acceptance"], float)[:, 1:]
+    print(f"new metric identical on every chain up to {spread:.1e}; step {np.median(eps_new):.4g} (pilot "
+          f"{float(np.asarray(C['step_size'])[1]):.4g}); T {np.median(T_new):.3g}, recorded step-phase leapfrog "
+          f"~{np.mean(np.asarray(last['n_leapfrog'], float)[:, 1:]):.0f} "
+          f"(pilot ~{np.mean(np.asarray(C['n_leapfrog'], float)[:, 1:]):.0f}); step-phase acceptance "
+          f"{np.nanmean(acc_last[len(acc_last) // 2:]):.3f}")
+    res["adapt"] = {"eps": eps_new, "T": T_new, "spread": spread}
+
+    # ---- verification: old (pilot) and new metric on the held-out evaluation chains ----
+    met_old = C["state"]["metric"]
+    maps = {}
+    for nm, m_ in (("old", met_old), ("new", met_new)):
+        sg, Um, sv = (np.asarray(m_[k], np.float32)[1] for k in ("sig", "U", "s"))
+        fwd, inv = jpt._metric_maps(jnp.asarray(sg), jnp.asarray(Um), jnp.asarray(sv))
+        maps[nm] = dict(sig=sg.astype(float), U=Um.astype(float), s=sv.astype(float), fwd=fwd, inv=inv)
 
 
-def inv_T(m_, v):
-    """(F^-1)^T v, F^-1 = (I + U diag(1/(1+s) - 1) U^T) diag(1/sig)."""
-    si = 1.0 / (1.0 + m_["s"]) - 1.0
-    return (v + m_["U"] @ (si * (m_["U"].T @ v))) / m_["sig"]
+    def fwd_T(m_, v):
+        """F^T v for the linear map u = F z = diag(sig) (I + U diag(s) U^T) z."""
+        x = m_["sig"] * v
+        return x + m_["U"] @ (m_["s"] * (m_["U"].T @ x))
 
 
-def batched(f, X, desc):
-    out = []
-    for i in tqdm(range(0, len(X), BATCH), desc=desc, leave=False):
-        blk = X[i:i + BATCH]
-        k = len(blk)
-        if k < BATCH:
-            blk = np.concatenate([blk, np.repeat(blk[-1:], BATCH - k, axis=0)])
-        out.append(np.asarray(f(jnp.asarray(blk, jnp.float32)))[:k])
-    return np.concatenate(out)
+    def inv_T(m_, v):
+        """(F^-1)^T v, F^-1 = (I + U diag(1/(1+s) - 1) U^T) diag(1/sig)."""
+        si = 1.0 / (1.0 + m_["s"]) - 1.0
+        return (v + m_["U"] @ (si * (m_["U"].T @ v))) / m_["sig"]
 
 
-def centre(X, g, how):
-    if how == "pooled":
-        return X - X.mean(0), len(X) - 1
-    Xc = np.array(X, dtype=float)
-    for c in np.unique(g):
-        m = g == c
-        Xc[m] -= Xc[m].mean(0)
-    return Xc, len(X) - len(np.unique(g))
+    def batched(f, X, desc):
+        out = []
+        for i in tqdm(range(0, len(X), BATCH), desc=desc, leave=False):
+            blk = X[i:i + BATCH]
+            k = len(blk)
+            if k < BATCH:
+                blk = np.concatenate([blk, np.repeat(blk[-1:], BATCH - k, axis=0)])
+            out.append(np.asarray(f(jnp.asarray(blk, jnp.float32)))[:k])
+        return np.concatenate(out)
 
 
-aw = jnp.asarray(A_sum @ w, jnp.float32)
-Z, Gs = {}, {}
-for nm, m_ in maps.items():
-    f_z = jax.jit(jax.vmap(lambda th, m_=m_: m_["inv"](band["to_u"](th))))
-    f_g = jax.jit(jax.vmap(jax.grad(lambda z, m_=m_: band["to_theta"](m_["fwd"](z)) @ aw)))
-    Z[nm] = batched(f_z, TH, f"theta -> z ({nm})").astype(np.float64)
-    Gs[nm] = batched(f_g, Z[nm], f"ds/dz ({nm})").astype(np.float64)
-Dz = Z["old"].shape[1]
-R = rng.standard_normal((N_RAND, Dz))
-R /= np.linalg.norm(R, axis=1, keepdims=True)
+    def centre(X, g, how):
+        if how == "pooled":
+            return X - X.mean(0), len(X) - 1
+        Xc = np.array(X, dtype=float)
+        for c in np.unique(g):
+            m = g == c
+            Xc[m] -= Xc[m].mean(0)
+        return Xc, len(X) - len(np.unique(g))
 
-# the two G1'b slow modes, refitted exactly as G1'b (old z, training split): within-fit v1, pooled-fit v3
-slow = {}
-for how, k in (("within", 0), ("pooled", 2)):
-    ZA, _ = centre(Z["old"][tr_m], grp[tr_m], how)
-    slow[f"{how}-fit v{k + 1}"] = np.linalg.svd(ZA, full_matrices=False)[2][k]
 
-res["verify"] = {}
-for nm in ("old", "new"):
-    out = {}
-    print(f"\n=== {nm} metric ===")
-    for how in ("pooled", "within"):
-        ZB, dB = centre(Z[nm][ev_m], grp[ev_m], how)
-        rv = np.sum((ZB @ R.T) ** 2, axis=0) / dB
-        bulk = float(np.sum(ZB ** 2) / dB / Dz)
-        ZA, _ = centre(Z[nm][tr_m], grp[tr_m], how)
-        Vt = np.linalg.svd(ZA, full_matrices=False)[2][:K_TOP]
-        ZBw, dBw = centre(Z[nm][ev_m], grp[ev_m], "within")
-        lam_w = np.sum((ZBw @ Vt.T) ** 2, axis=0) / dBw
-        gh = Gs[nm][tr_m].mean(0)
-        gh /= np.linalg.norm(gh)
-        R_s = float(np.sum((ZB @ gh) ** 2) / dB)
-        out[how] = dict(rand=rv, bulk=bulk, lam_within=lam_w, R_s=R_s)
-        print(f"   {how:6s}: random directions held out median {np.median(rv):.2f} (10-90% {np.percentile(rv, 10):.2f}-"
-              f"{np.percentile(rv, 90):.2f}); tr Cov / D {bulk:.2f}; R_lin(s) {R_s:.2f}")
-        print(f"           within-chain variance along the top {len(lam_w)} training directions: "
-              f"{np.round(lam_w[:12], 1).tolist()} ...; >= 4: {int(np.sum(lam_w >= 4))}, >= 2x bulk: "
-              f"{int(np.sum(lam_w >= 2 * bulk))}")
-    # slow-mode functionals l(u) = v_old . inv_old(u): actual variance (evaluation states) / implied variance
-    out["slow"] = {}
-    for sn, v in slow.items():
-        a = v if nm == "old" else fwd_T(maps["new"], inv_T(maps["old"], v))
-        implied = float(a @ a)
-        for how in ("within", "pooled"):
-            ZB_old, dB = centre(Z["old"][ev_m], grp[ev_m], how)
-            actual = float(np.sum((ZB_old @ v) ** 2) / dB)
-            out["slow"][(sn, how)] = actual / implied
-        print(f"   slow mode {sn}: R within-chain {out['slow'][(sn, 'within')]:.2f}, pooled "
-              f"{out['slow'][(sn, 'pooled')]:.2f} (implied variance {implied:.3g})")
-    res["verify"][nm] = out
+    aw = jnp.asarray(A_sum @ w, jnp.float32)
+    Z, Gs, fz = {}, {}, {}
+    for nm, m_ in maps.items():
+        f_z = fz[nm] = jax.jit(jax.vmap(lambda th, m_=m_: m_["inv"](band["to_u"](th))))
+        f_g = jax.jit(jax.vmap(jax.grad(lambda z, m_=m_: band["to_theta"](m_["fwd"](z)) @ aw)))
+        Z[nm] = batched(f_z, TH, f"theta -> z ({nm})").astype(np.float64)
+        Gs[nm] = batched(f_g, Z[nm], f"ds/dz ({nm})").astype(np.float64)
+    Dz = Z["old"].shape[1]
+    R = rng.standard_normal((N_RAND, Dz))
+    R /= np.linalg.norm(R, axis=1, keepdims=True)
 
-nv = res["verify"]["new"]
-bulk_ok = all(0.7 <= nv[h]["bulk"] <= 1.4 for h in ("pooled", "within"))
-slow_ok = all(nv["slow"][(sn, "within")] <= 4 for sn in slow)
-verdict = "PASS -> G2b" if bulk_ok and slow_ok else "FAIL -> estimator / settings, no timing"
-print(f"\n=== reading (pre-stated) ===\n   new bulk in [0.7, 1.4]: {bulk_ok}; both slow modes' within-chain R <= 4: "
-      f"{slow_ok} -> {verdict}")
-res["verdict"] = verdict
-with open(OUT, "wb") as f:
-    pickle.dump(res, f)
-print(f"saved {OUT} (the new metric itself is in {CK})")
+    # the two G1'b slow modes, refitted exactly as G1'b (old z, training split): within-fit v1, pooled-fit v3
+    slow = {}
+    for how, k in (("within", 0), ("pooled", 2)):
+        ZA, _ = centre(Z["old"][tr_m], grp[tr_m], how)
+        slow[f"{how}-fit v{k + 1}"] = np.linalg.svd(ZA, full_matrices=False)[2][k]
+
+    res["verify"] = {}
+    for nm in ("old", "new"):
+        out = {}
+        print(f"\n=== {nm} metric ===")
+        for how in ("pooled", "within"):
+            ZB, dB = centre(Z[nm][ev_m], grp[ev_m], how)
+            rv = np.sum((ZB @ R.T) ** 2, axis=0) / dB
+            bulk = float(np.sum(ZB ** 2) / dB / Dz)
+            ZA, _ = centre(Z[nm][tr_m], grp[tr_m], how)
+            Vt = np.linalg.svd(ZA, full_matrices=False)[2][:K_TOP]
+            ZBw, dBw = centre(Z[nm][ev_m], grp[ev_m], "within")
+            lam_w = np.sum((ZBw @ Vt.T) ** 2, axis=0) / dBw
+            gh = Gs[nm][tr_m].mean(0)
+            gh /= np.linalg.norm(gh)
+            R_s = float(np.sum((ZB @ gh) ** 2) / dB)
+            out[how] = dict(rand=rv, bulk=bulk, lam_within=lam_w, R_s=R_s)
+            print(f"   {how:6s}: random directions held out median {np.median(rv):.2f} (10-90% {np.percentile(rv, 10):.2f}-"
+                  f"{np.percentile(rv, 90):.2f}); tr Cov / D {bulk:.2f}; R_lin(s) {R_s:.2f}")
+            print(f"           within-chain variance along the top {len(lam_w)} training directions: "
+                  f"{np.round(lam_w[:12], 1).tolist()} ...; >= 4: {int(np.sum(lam_w >= 4))}, >= 2x bulk: "
+                  f"{int(np.sum(lam_w >= 2 * bulk))}")
+        # slow-mode functionals l(u) = v_old . inv_old(u): actual variance (evaluation states) / implied variance
+        out["slow"] = {}
+        for sn, v in slow.items():
+            a = v if nm == "old" else fwd_T(maps["new"], inv_T(maps["old"], v))
+            implied = float(a @ a)
+            for how in ("within", "pooled"):
+                ZB_old, dB = centre(Z["old"][ev_m], grp[ev_m], how)
+                actual = float(np.sum((ZB_old @ v) ** 2) / dB)
+                out["slow"][(sn, how)] = actual / implied
+            print(f"   slow mode {sn}: R within-chain {out['slow'][(sn, 'within')]:.2f}, pooled "
+                  f"{out['slow'][(sn, 'pooled')]:.2f} (implied variance {implied:.3g})")
+        res["verify"][nm] = out
+
+    # ---- sensitivity (review 2026-10-15; reported beside the gate, not part of it): A3b late states only ----
+    # Each C2c lane contributes its start and end state, so its "within-chain" variance is half the squared
+    # 600-sweep endpoint displacement, relaxation drift included. Same quantities, same fixed functionals, on A3b's
+    # late kept states alone (chain-mean removal over a finite window biases slow-mode variances low there).
+    is_a = np.arange(len(TH)) < na * ka
+    ev_a = ev_m & is_a
+    res["sensitivity_a3b"] = {}
+    print(f"\n=== sensitivity (not the gate): A3b late states only, {int(ev_a.sum())} states in "
+          f"{len(np.unique(grp[ev_a]))} evaluation chains ({ka} kept states each) ===")
+    for nm in ("old", "new"):
+        out = {}
+        for how in ("pooled", "within"):
+            ZB, dB = centre(Z[nm][ev_a], grp[ev_a], how)
+            out[how] = float(np.sum(ZB ** 2) / dB / Dz)
+        ZB_old, dB = centre(Z["old"][ev_a], grp[ev_a], "within")
+        for sn, v in slow.items():
+            a = v if nm == "old" else fwd_T(maps["new"], inv_T(maps["old"], v))
+            out[sn] = float(np.sum((ZB_old @ v) ** 2) / dB) / float(a @ a)
+        res["sensitivity_a3b"][nm] = out
+        print(f"   {nm}: tr Cov / D pooled {out['pooled']:.2f}, within {out['within']:.2f}; slow-mode within-chain R "
+              + ", ".join(f"{sn} {out[sn]:.2f}" for sn in slow))
+    sa = res["sensitivity_a3b"]["new"]
+    sens_ok = all(0.7 <= sa[h] <= 1.4 for h in ("pooled", "within")) and all(sa[sn] <= 4 for sn in slow)
+
+    # ---- warmup drift (review 2026-10-15; no detrending): block means over each round's fitting window ----
+    # Mean over chains of (block mean - first block mean) and its SE across chains (chains are independent, so the
+    # SE needs no autocorrelation model). V for every chain; s and the slow modes where warmup states were kept;
+    # start -> end displacement of every chain (a transient shared by many chains shows as a non-zero mean).
+    def block_trend(Y, nb=4):
+        bm = np.stack([b.mean(0) for b in np.array_split(Y, min(nb, len(Y)))])
+        d = bm - bm[0]
+        return d.mean(1), d.std(1, ddof=1) / np.sqrt(d.shape[1])
+
+    def show(name, Y):
+        m, se = block_trend(Y)
+        t = m[1:] / np.maximum(se[1:], 1e-12)
+        print(f"      {name:22s} block means - first: {np.round(m[1:], 2).tolist()} (t {np.round(t, 1).tolist()})")
+        return float(t[-1]) if len(t) else 0.0
+
+    v_cfg = np.linalg.svd(centre(Z["old"][tr_m], grp[tr_m], "pooled")[0], full_matrices=False)[2][0]
+    funcs = {"s": None, **slow, "configuration axis": v_cfg}
+
+    def project(THs):
+        """(n, ndim) physical states -> {functional: (n,)}: s linear in theta, the rest in old-metric z."""
+        THs = np.clip(THs, lo_b, hi_b)
+        Zo = batched(fz["old"], THs, "theta -> z (old)").astype(np.float64)
+        return {k: (THs @ np.asarray(aw, float) if v is None else Zo @ v) for k, v in funcs.items()}
+
+    print("\n=== warmup drift (no detrending; flag if |t| > 3 in the last block of the last fitting round) ===")
+    res["drift"], t_last = {}, {}
+    fit_rounds = [r for r, rd in enumerate(warm["rounds"]) if rd.get("metric_fits")]
+    for r, rd in enumerate(warm["rounds"]):
+        Vr = np.asarray(rd["trace"]["V"], float)[:, 1:]
+        h = Vr[len(Vr) // 2:]
+        print(f"   round {r} ({len(Vr)} sweeps; window {len(h)}; per-sweep V sd within chains "
+              f"{np.mean(h.std(0)):.2f}):")
+        tl = {"V": show("V", h)}
+        ss = rd.get("slot_states")
+        if ss is not None and len(ss) >= 2:
+            ss = np.asarray(ss, float)[:, 1:]
+            P = project(ss.reshape(-1, ss.shape[-1]))
+            for k, y in P.items():
+                tl[k] = show(k, y.reshape(ss.shape[0], ss.shape[1]))
+        if fit_rounds and r == fit_rounds[-1]:
+            t_last = tl
+    TH_end = np.asarray(warm["state"]["theta"], float)[1:]
+    P0, P1 = project(TH_start), project(TH_end)
+    res["drift"]["start_end"] = {}
+    print(f"   start -> end of warmup, mean over {len(TH_end)} chains (SE); by start group:")
+    for k in funcs:
+        d = P1[k] - P0[k]
+        m, se = float(d.mean()), float(d.std(ddof=1) / np.sqrt(len(d)))
+        res["drift"]["start_end"][k] = (m, se)
+        grp_m = {g: float(np.mean(d[np.array(lab_start) == g])) for g in sorted(set(lab_start))}
+        print(f"      {k:22s} {m:+.2f} ({se:.2f}); " + ", ".join(f"{g} {x:+.2f}" for g, x in grp_m.items()))
+    res["drift"]["t_last"] = t_last
+    drift_flag = any(abs(t) > 3 for t in t_last.values())
+
+    nv = res["verify"]["new"]
+    bulk_ok = all(0.7 <= nv[h]["bulk"] <= 1.4 for h in ("pooled", "within"))
+    slow_ok = all(nv["slow"][(sn, "within")] <= 4 for sn in slow)
+    verdict = ("PASS -> G2b (metric screen, not proof of equilibrium calibration)" if bulk_ok and slow_ok
+               else "FAIL -> estimator / settings, no timing")
+    print(f"\n=== reading (pre-stated) ===\n   new bulk in [0.7, 1.4]: {bulk_ok}; both slow modes' within-chain R <= 4: "
+          f"{slow_ok} -> {verdict}")
+    print(f"   beside the gate: A3b-only sensitivity meets the same thresholds: {sens_ok}; warmup drift flag: "
+          f"{drift_flag} (either one is resolved before G2b is authorized; neither changes the verdict)")
+    res.update(verdict=verdict, sensitivity_ok=sens_ok, drift_flag=drift_flag)
+    with open(OUT, "wb") as f:
+        pickle.dump(res, f)
+    print(f"saved {OUT} (the new metric itself is in {CK})")
+    return res
+
+
+if warm is not None and warm["state"]["phase"] == "production":
+    res = analyse(warm)
+elif DRY_RUN:
+    print("DRY_RUN: setup checked, no warmup run. Set DRY_RUN = False to run the GPU warmup.")
+else:
+    print(f"warmup not finished within the {BUDGET_MIN}-min budget: rerun the cell to resume from {CK}")

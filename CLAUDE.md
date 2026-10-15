@@ -40,6 +40,10 @@ Persistent rules:
   matched-wall-time E1–E5 comparisons; both images are required before adoption.
 - Do not require cold-chain convergence or proof that cold NUTS fails before
   pursuing global exploration. This does not waive the comparative kernel gates.
+- Benchmark rule (user, 2026-10-15): the AGN L/H residual branches and L/M/M′/H
+  configurations (and TNG's β 0.01–0.1 origin memory) are benchmarks. Methods take no
+  inputs computed from them (mode differences, directions, alignments); diagnostics may
+  only evaluate methods on them (fixed-b basin labels, crossing counts, start dependence).
 - Agreement across starts does not prove completeness; disagreement does not
   establish distinct modes. Multistart provides geometry/starts, not posterior
   weights. Likelihood, projected labels and forced-trip counts are not weights.
