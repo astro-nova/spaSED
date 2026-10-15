@@ -686,6 +686,65 @@ def test_restricted_ladder_samples_the_region():
                          **dict(kw, batch_size=8))
 
 
+def test_restricted_ladder_truncated_gaussian_with_slices():
+    """Boundary-sensitive check of region= in the production configuration
+    (HMC, low-rank metric, slice moves): a correlated Gaussian posterior
+    restricted by two nested constraints with appreciable density at both
+    cuts, a half-space 0.3 sd inside the mean along a1 and a likelihood cut
+    V > -3 (the V feature); the beta = 1 slot's moments along a1, of V and of
+    theta match iid rejection draws from the truncated posterior."""
+    from spased.fitting.jax_pt import fixed_temperature_start, region_constraint
+    d, tau = 4, 2.0
+    rng = np.random.default_rng(11)
+    A = rng.normal(size=(d, d))
+    C = 0.3 * (A @ A.T / d + 0.5 * np.eye(d))
+    P_like = np.linalg.inv(C)
+    m = rng.normal(size=d)
+    cov = np.linalg.inv(P_like + np.eye(d) / tau**2)
+    mean = cov @ P_like @ m
+    log_q, sample = _gaussian_reference(tau, d)
+    P_j, m_j = jnp.asarray(P_like, jnp.float32), jnp.asarray(m, jnp.float32)
+    V = lambda th: -0.5 * (th - m_j) @ P_j @ (th - m_j)
+    Pd = np.eye(d, dtype=np.float32)
+    slice_cfg = {"patterns": jnp.asarray(np.vstack([Pd, np.ones((1, d), np.float32) / 2])),
+                 "n_per": 2, "width": jnp.float32(0.5), "max_steps": 8,
+                 "lo": jnp.full(d, -1e6, jnp.float32), "hi": jnp.full(d, 1e6, jnp.float32),
+                 "phys_log_ref": log_q}
+    target = {"ndim": d, "V_theta": V, "sample_reference": sample, "slice": slice_cfg,
+              "bands": [_linear_band(1.0, mean, np.linalg.cholesky(cov), log_q, V),
+                        _linear_band(0.01, np.zeros(d), np.full(d, tau), log_q, V)]}
+    kw = dict(SMALL, local_kernel="hmc", metric="lowrank")
+    base = replica_exchange(target, num_sweeps=100, rng_seed=12, **kw)
+    N = base["n_replicas"]
+    a1 = np.r_[1.0, -0.5, 0.0, 0.3]
+    sd1 = float(np.sqrt(a1 @ cov @ a1))
+    b1 = float(a1 @ mean - 0.3 * sd1)
+    F = d + 1                                              # features (theta, V)
+    half = {"mu": np.zeros(F), "sd": np.ones(F), "w": np.r_[a1, 0.0], "thr": b1}
+    vcut = {"mu": np.zeros(F), "sd": np.ones(F), "w": np.r_[np.zeros(d), 1.0], "thr": -3.0}
+    region = {"constraints": [region_constraint(half, "lda", 1), region_constraint(vcut, "lda", 1)]}
+    start = fixed_temperature_start(base, np.arange(1, N), np.tile(mean, (N - 1, 1)))
+    res = replica_exchange(target, num_sweeps=2500, continue_from=start, region=region,
+                           trace_every=1, **dict(kw, batch_size=8))
+    assert res["region_outside"] == 0
+    x = np.asarray(res["summaries"])[300:, -1]             # summaries are theta here
+    v = np.asarray(res["V"])[300:, -1]
+    assert np.all(x @ a1 > b1) and np.all(v > -3.0)
+    # reference: iid rejection from the exact posterior
+    Lc = np.linalg.cholesky(cov)
+    y = mean + rng.standard_normal((400_000, d)) @ Lc.T
+    vy = -0.5 * np.einsum("ij,jk,ik->i", y - m, P_like, y - m)
+    keep = (y @ a1 > b1) & (vy > -3.0)
+    y, vy = y[keep], vy[keep]
+    assert 0.2 < keep.mean() < 0.8                          # both cuts bite
+    sd_t = y.std(axis=0)
+    np.testing.assert_allclose(x.mean(axis=0), y.mean(axis=0), atol=0.15 * sd_t.max())
+    np.testing.assert_allclose(np.mean(x @ a1), np.mean(y @ a1), atol=0.1 * np.std(y @ a1))
+    np.testing.assert_allclose(np.std(x @ a1), np.std(y @ a1), rtol=0.15)
+    np.testing.assert_allclose(np.mean(v), np.mean(vy), atol=0.1 * np.std(vy))
+    assert res["round_trips"] >= 1
+
+
 def _rwm_extra_move(log_q, V, step=0.2):
     """An exact extra move: one random-walk Metropolis step per replica on its
     tempered target q * exp(beta * V)."""

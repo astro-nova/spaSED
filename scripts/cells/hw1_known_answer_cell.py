@@ -71,12 +71,24 @@ N_ANC_CH, N_ANC_STEP, N_RES_CH, N_RES_STEP, BURN, THIN = 16, 20000, 12, 3000, 0.
 # Pre-stated: "localize" reports the per-edge bias with the gate (expect |A bias| within 2 se of 0), the gate at the
 # first chunk (expect it to fire for A: v4's setting) and the chunks / round trips needed. "run": coverage >= 0.9 at
 # each anchor over the resolved replicates, anchors agree >= 0.9, and <= 10% unresolved -> PASS.
-MODE = "run"                      # "run" (the pre-stated pass/fail + gate report, ~15-25 min) or "localize" (per-edge bias)
+# v5 result (2026-10-15): PASS (coverage 0.925 / 0.925, calibration 1.05 / 1.13, 0 unresolved, chunks median 2).
+# v6 (reviews 1 and 2): the final protocol, one run.
+#   (a) round trips counted without half trips: a replica's count starts at its first visit to the hot end;
+#   (b) gate 2' as a PRECISION rule (agreement within 2 se passes most easily when the se is large): settling stops
+#     when |group difference| + 2 se < D_GATE, after >= MIN_CHUNK chunks, with >= RT_MIN round trips per ladder;
+#   (c) SETTLING and PRODUCTION separated: after the gate passes, a fresh predetermined production window of
+#     N_PROD_CHUNK chunks with the frozen settings (continuing the chains); the estimate and its bootstrap use the
+#     production window only (the gate's stopping data are not reused);
+#   (d) the two anchors' agreement by a PAIRED bootstrap of their difference (same resampled anchor ladders and
+#     restricted ladders: they share samples), not hypot of the two sds.
+# Pre-stated: coverage >= 0.9 at each anchor, paired agreement >= 0.9, <= 10% unresolved -> PASS.
+MODE = "run"                      # "run" (the pre-stated pass/fail + gate report, ~20-30 min) or "localize" (per-edge bias)
 N_LOC, N_EXACT = 8, 1_000_000
 T_GATE, RT_MIN, MAX_CHUNK, N_GB = 2.0, 3, 10, 20
+D_GATE, MIN_CHUNK, N_PROD_CHUNK = 0.25, 2, 3
 ANCHOR_START = "prior"
 N_REP, N_BOOT, SEED18, N_TRUTH = 40, 40, 61, 2_000_000         # 40 replicates (coverage se ~0.05; review)
-OUT18 = f"hw1_known_answer_{CASE}_v5.pkl"
+OUT18 = f"hw1_known_answer_{CASE}_v6.pkl"
 rng = np.random.default_rng(SEED18)
 mu = np.zeros((2, D_T))
 mu[1, 0] = DELTA
@@ -278,10 +290,10 @@ def pt_ladder(bl, n_lad, n_step, reg=None, start="mixed", state=None):
                 lpr[k, sw], lpr[k + 1, sw] = lpr[k + 1, sw].copy(), lpr[k, sw].copy()
                 lL[k, sw], lL[k + 1, sw] = lL[k + 1, sw].copy(), lL[k, sw].copy()
                 rid[k, sw], rid[k + 1, sw] = rid[k + 1, sw].copy(), rid[k, sw].copy()
-        r0, rN = rid[0], rid[-1]                                        # round trips: cold end, then hot end
+        r0, rN = rid[0], rid[-1]                                        # round trips: hot -> cold -> hot
         state["trips"] += last[r0, cols] == 1
         last[r0, cols] = 0
-        last[rN, cols] = 1
+        last[rN, cols] = np.where(last[rN, cols] == 0, 1, last[rN, cols])   # v6: no half trips
         if t_ >= n_burn and (t_ - n_burn) % THIN == 0:
             kept.append(x.copy())
     return np.stack(kept, 2), state["grp"], state                       # (nr, n_lad, k, D_T)
@@ -308,24 +320,40 @@ def ladder_sum_split(K_, grp):
 
 
 def restricted(c):
-    """Child c's restricted PT ladder, extended in chunks until gate 2' passes twice in a row with >= RT_MIN round
-    trips per ladder (or MAX_CHUNK chunks: unresolved). Kept samples: the second half of all kept."""
+    """Child c's restricted PT ladder (v6). SETTLING: chunks until gate 2' (precision form) passes: >= MIN_CHUNK
+    chunks, |ladder sum difference between start groups| + 2 se < D_GATE on the second half of the settling samples,
+    >= RT_MIN round trips per ladder; else UNRESOLVED after MAX_CHUNK. PRODUCTION: a fresh window of N_PROD_CHUNK
+    chunks (frozen settings, continuing the chains); returned samples = the production window only."""
     xs, grp, st = pt_ladder(betas, N_RES_CH, N_RES_STEP, reg=c)
-    chunks, t_first, n_ok = [xs], None, 0
+    chunks, t_first, ok = [xs], None, False
     for ch in range(MAX_CHUNK):
         if ch:
             xs, _, st = pt_ladder(betas, N_RES_CH, N_RES_STEP, reg=c, state=st)
             chunks.append(xs)
         K_ = np.concatenate(chunks, 2)
         K_ = K_[:, :, K_.shape[2] // 2:]
-        t_g, _ = ladder_sum_split(K_, grp)
+        t_g, prt = ladder_sum_split(K_, grp)
+        diff, se_d = prt[0][0] - prt[1][0], float(np.hypot(prt[0][1], prt[1][1]))
         t_first = t_g if ch == 0 else t_first
-        n_ok = n_ok + 1 if abs(t_g) <= T_GATE else 0
-        if n_ok >= 2 and st["trips"].min() >= RT_MIN:
+        ok = (ch + 1 >= MIN_CHUNK and abs(diff) + 2 * se_d < D_GATE and st["trips"].min() >= RT_MIN)
+        if ok:
             break
-    resolved = bool(n_ok >= 2 and st["trips"].min() >= RT_MIN)
-    return K_, grp, dict(chunks=ch + 1, t_first=t_first, t=t_g, trips_min=int(st["trips"].min()),
-                         trips_med=float(np.median(st["trips"])), resolved=resolved)
+    n_settle = ch + 1
+    trips_settle = st["trips"].copy()
+    info = dict(chunks=n_settle, t_first=t_first, t=t_g, diff=float(diff), se_diff=se_d,
+                trips_min=int(trips_settle.min()), trips_med=float(np.median(trips_settle)), resolved=bool(ok))
+    if not ok:
+        return K_, grp, info
+    prod = []
+    for _ in range(N_PROD_CHUNK):
+        xs, _, st = pt_ladder(betas, N_RES_CH, N_RES_STEP, reg=c, state=st)
+        prod.append(xs)
+    K_p = np.concatenate(prod, 2)
+    t_p, prt_p = ladder_sum_split(K_p, grp)
+    info.update(t_prod=t_p, diff_prod=float(prt_p[0][0] - prt_p[1][0]),
+                se_diff_prod=float(np.hypot(prt_p[0][1], prt_p[1][1])),
+                trips_prod_min=int((st["trips"] - trips_settle).min()))
+    return K_p, grp, info
 
 
 ANC_LADDER = np.unique(np.concatenate([np.geomspace(0.002, BETA_A2, 12), [BETA_A1, BETA_A2]]))
@@ -354,6 +382,12 @@ def gate_report(infos):
               f"median {np.median([abs(x['t_first']) for x in g]):.1f} (max {max(abs(x['t_first']) for x in g):.1f}); final "
               f"|t| median {np.median([abs(x['t']) for x in g]):.1f}; round trips per ladder min {min(x['trips_min'] for x in g)}"
               f", median {np.median([x['trips_med'] for x in g]):.0f}")
+        gp = [x for x in g if "t_prod" in x]
+        if gp:
+            print(f"      production window: group difference |d| median {np.median([abs(x['diff_prod']) for x in gp]):.3f}"
+                  f" (se median {np.median([x['se_diff_prod'] for x in gp]):.3f}), |t| median "
+                  f"{np.median([abs(x['t_prod']) for x in gp]):.1f}, max {max(abs(x['t_prod']) for x in gp):.1f}; "
+                  f"round trips per ladder in production min {min(x['trips_prod_min'] for x in gp)}")
 
 
 def estimate(anc, res, b_anchor, pick_anc=None, pick_res=None, want_parts=False):
@@ -442,15 +476,16 @@ else:
     for rep in tqdm(range(N_REP), desc="replicates"):
         anc, res, grp_of, info = run_rep()
         row = {"gate": info, "resolved": all(info[c]["resolved"] for c in range(2))}
+        picks = []                            # v6: the same resampling for both anchors (paired bootstrap)
+        for _ in range(N_BOOT):
+            pa = rng.integers(0, N_ANC_CH, N_ANC_CH)
+            pick_c = {c: rng.integers(0, N_RES_CH, N_RES_CH) for c in range(2)}         # whole ladders (v3)
+            picks.append((pa, {k: pick_c[k[0]] for k in res}))
+        boot_of = {b: np.array([estimate(anc, res, b, pa, pr) for pa, pr in picks]) for b in (BETA_A1, BETA_A2)}
+        row["sd_diff"] = float(np.nanstd(boot_of[BETA_A1] - boot_of[BETA_A2]))
         for b in (BETA_A1, BETA_A2):
             est, parts = estimate(anc, res, b, want_parts=True)
-            boots = []
-            for _ in range(N_BOOT):
-                pa = rng.integers(0, N_ANC_CH, N_ANC_CH)
-                pick_c = {c: rng.integers(0, N_RES_CH, N_RES_CH) for c in range(2)}     # whole ladders (v3)
-                pr = {k: pick_c[k[0]] for k in res}
-                boots.append(estimate(anc, res, b, pa, pr))
-            boots = np.array(boots)
+            boots = boot_of[b]
             ind = (region(anc[b].reshape(-1, D_T)) == 0).reshape(anc[b].shape[:2]).astype(float)
             tau_i = tau_batch(ind)
             visits = int(np.sum(np.abs(np.diff(ind, axis=1)) > 0) / 2)
@@ -491,10 +526,10 @@ else:
               f"{D_true - tr_anc:+.3f} vs estimate {(la_ - lb_).mean():+.3f}")
     for r in good:
         e1, e2 = r[BETA_A1]["est"], r[BETA_A2]["est"]
-        s12 = np.hypot(r[BETA_A1]["sd"], r[BETA_A2]["sd"])
-        agree.append(abs(e1 - e2) <= 2 * s12)
+        agree.append(abs(e1 - e2) <= 2 * r["sd_diff"])
     agree_frac = float(np.mean(agree)) if agree else np.nan
-    print(f"   anchors agree within 2 sigma: {agree_frac:.2f}")
+    print(f"   anchors agree within 2 sigma (paired bootstrap of the difference; median sd "
+          f"{np.median([r['sd_diff'] for r in good]):.3f}): {agree_frac:.2f}")
     passed = bool(len(good) and all(v >= 0.9 for v in cov.values()) and agree_frac >= 0.9 and unres <= 0.1)
     print(f"\n=== reading (pre-stated) ===\n   coverage {cov}; anchors agree {agree_frac:.2f}; unresolved {unres:.2f} -> "
           f"{'PASS' if passed else 'FAIL'}")

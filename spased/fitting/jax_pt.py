@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-15b"
+DRIVER_REVISION = "2026-10-15c"
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -1235,10 +1235,16 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         :func:`region_constraint`: a quadratic score on the standardized
         features ``(theta @ A, V)``, the target's summaries and ``V`` as
         recorded). The indicator is part of every kernel's lane density and
-        of the slice moves' (exact for NUTS, HMC and MAMS: states outside have
-        zero density; the gradient is the unrestricted one), and of the
+        of the slice moves' (states outside have zero density, so a
+        Metropolis step, NUTS's multinomial weights and the slice shrinkage
+        never take them; the gradient is the unrestricted one; tested with
+        HMC + slice moves, the production configuration), and of the
         independence proposals; a swap moves slot 0's (unrestricted
-        reference) state into slot 1 only when it lies inside. Needs
+        reference) state into slot 1 only when it lies inside (a host-side
+        float64 check: near the boundary the float32 lane densities of
+        different bands may disagree at rounding level, counted in
+        ``region_outside``). Round trips and tours are counted between the
+        ladder's own ends (slot 1 and the top). Needs
         ``continue_from`` with every slot >= 1 inside (e.g.
         :func:`fixed_temperature_start` from member states). Not with
         transport or ``extra_move``. Stored in the result (``"region"``;
@@ -2041,12 +2047,17 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                     cnt["region_warned"] = True
                     _note(f"[replica exchange] region: {out_n} state(s) outside on the host check "
                           "(float32 rounding at the boundary is expected to be rare)")
-        # temperature paths
-        bottom, top = ident[0], ident[-1]
+        # temperature paths: a round trip is bottom -> top -> bottom of one
+        # replica, a tour bottom -> top; a replica that reaches the top before
+        # ever visiting the bottom starts counting only at its first bottom
+        # visit (no half trips). With a region the ladder's own ends count
+        # (slot 1 to the top): slot 0 is the decoupled unrestricted reference
+        bottom, top = ident[1 if reg_np is not None else 0], ident[-1]
         trip = last_end[bottom] == 1
         last_end[bottom] = 0
         tour = last_end[top] == 0
-        last_end[top] = 1
+        if tour:
+            last_end[top] = 1
         cnt["sweeps"] += 1
         sec = time.time() - t0
         return {"V": V.copy(), "S": S, "identity": ident.copy(), "acceptance": acc,
