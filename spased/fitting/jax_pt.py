@@ -3214,7 +3214,8 @@ _PRODUCTION_RECORDS = (
     "V", "identity", "acceptance", "n_leapfrog", "divergent", "swap_prob", "move_local",
     "move_swap", "independence_p", "hmc_steps", "local_change", "kernel_change",
     "swap_prob_plain", "swap_prob_transport", "swap_transport", "transport_seconds",
-    "extra_seconds", "extra_info", "groups", "top_summaries", "lockstep_efficiency", "seconds", "summaries",
+    "extra_seconds", "slice_evals", "extra_info", "groups", "top_summaries", "lockstep_efficiency",
+    "seconds", "summaries",
     "summary_sweeps", "samples", "sample_sweeps", "ladder_samples", "ladder_sweeps",
     "rejection", "Lambda", "round_trips", "tours", "tour_sweeps", "exploration_unresolved",
     "unresolved_reasons", "stopped_early", "budget_overrun", "band_of_slot")

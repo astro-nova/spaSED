@@ -181,6 +181,10 @@ spased/
                             # shared_kernel: one compiled kernel per kind for all bands, equal
                             # batches of consecutive temperatures across bands, each replica
                             # selecting its band's arrays (log_posterior.parametric);
+                            # metric_pool=True: slots sharing a band and beta (fixed-beta
+                            # chains) get one metric from chain-centred pooled draws +
+                            # gradients, rank chosen on held-out chains (_fit_metric_pooled);
+                            # per-sweep slice_evals (slice density evaluations per lane);
                             # transport=family: transport-assisted swaps mixed with plain
                             # ones (exact; recorded per pair);
                             # exchange=False + fixed_temperature_start: fixed-beta
