@@ -75,6 +75,36 @@ def test_bar_and_ladder_sum_on_a_tempered_gaussian():
     assert abs(est - truth) < 0.05, (est, truth)
 
 
+def test_ladder_sum_ragged_matches_equal_samples():
+    """Unequal per-rung samples (an unrestricted ladder's in-region states) give
+    the same free energy as the equal-sample estimator."""
+    rng = np.random.default_rng(6)
+    s = 3.0
+    betas = np.geomspace(0.01, 1.0, 12)
+    sd = 1.0 / np.sqrt(1.0 / s ** 2 + betas)
+    V = [-0.5 * (rng.normal(size=int(n)) * w) ** 2
+         for n, w in zip(rng.integers(1500, 4000, len(betas)), sd)]
+    truth = -0.5 * np.log1p(s ** 2) + 0.5 * np.log1p(0.01 * s ** 2)
+    assert abs(H.ladder_sum_ragged(V, betas) - truth) < 0.05
+
+
+def test_dominance_bound_drops_only_negligible_leaves():
+    """SR1c-like numbers: D = 11.46 +- 0.46 -> w_up ~ 4e-5 < 0.3%: dropped; a
+    49 / 51 pair is never dropped however precise."""
+    rng = np.random.default_rng(7)
+    lz = {0: 0.0, 1: -11.46}
+    boots = [{0: 0.0, 1: -11.46 + 0.46 * rng.normal()} for _ in range(400)]
+    dom = H.dominance(lz, boots, tol=0.003, z=3.0)
+    assert dom["dropped"] == [1] and dom["w_up"][1] < 1e-4
+    close = {0: np.log(0.51), 1: np.log(0.49)}
+    dom2 = H.dominance(close, [close] * 50, tol=0.003, z=3.0)
+    assert dom2["dropped"] == []
+    # combined omitted probability: two leaves of 0.2% each, only one fits in 0.3%
+    three = {0: 0.0, 1: np.log(0.002), 2: np.log(0.002)}
+    dom3 = H.dominance(three, [three] * 50, tol=0.003, z=3.0)
+    assert len(dom3["dropped"]) == 1 and dom3["omitted_upper"] <= 0.003
+
+
 def test_committed_crossings_ignore_flicker():
     lab = np.array([0] * 10 + [1] + [0] * 10 + [1] * 10 + [0] * 10)[:, None]
     assert H.committed_crossings(lab, [0], [1], dwell=5) == (1, 1)
@@ -144,7 +174,7 @@ SMOKE = dict(integrated=False, lift_maxiter=20, n_explore=40, keep_ladder_every=
              n_disc_lanes=4, n_disc=40, disc_burn=5, disc_keep_every=2, msm_lag=1, tica_lag=1,
              n_micro=6, n_cross=1, dwell=1, acc_min=0.8, n_anchor_lanes=4, chunk=10,
              min_settle=10, max_settle=20, anchor_tol=1e9, ladder_tol=1e9, min_tours=0, n_prod=10,
-             sample_every=2, block=5, n_boot=5)
+             sample_every=2, block=5, n_boot=5, explore_extend=20, dominance_boot=5)
 LADDER = dict(n_replicas=5, warmup_rounds=(16,), step_adapt_sweeps=8, batch_size=4,
               max_tree_depth=3)
 
@@ -189,16 +219,20 @@ def _fake_sets(trajs, n_sets):
             "weak": [], "shares": [0.5, 0.5] if n_sets == 2 else [1.0]}
 
 
-def test_pipeline_two_regions_end_to_end(toy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("reuse", ["ladder", "runs"])
+def test_pipeline_two_regions_end_to_end(toy, tmp_path, monkeypatch, reuse):
     """Two (stand-in) kinetic sets at beta = 1: tree, frozen regions that
-    partition the states, anchors, restricted ladders, weights that sum to 1
-    and per-sample weights over the stored cold samples."""
+    partition the states, anchors and segments (from the exploration ladder,
+    or restricted runs), weights that sum to 1 and per-sample weights over the
+    stored cold samples."""
     from spased.fitting import pipeline as pl
     from spased.fitting.jax_pt import _region_inside_np
     model, obs, sm = toy
     wd = str(tmp_path / "pipe2")
     monkeypatch.setattr(pl, "kinetic_sets", lambda trajs, **kw: _fake_sets(trajs, 2))
-    res = pl.run_scene_pipeline(obs, model, sm, workdir=wd, settings=dict(SMOKE, acc_min=0.6),
+    extra = (dict(ladder_reuse=True, ladder_min_frames=4) if reuse == "ladder"
+             else dict(ladder_reuse=False))
+    res = pl.run_scene_pipeline(obs, model, sm, workdir=wd, settings=dict(SMOKE, acc_min=0.6, **extra),
                                 ladder_kwargs=LADDER, verbose=0)
     assert res["status"] == "done"
     part = res["partition"]
@@ -212,6 +246,9 @@ def test_pipeline_two_regions_end_to_end(toy, tmp_path, monkeypatch):
     V = kept["V"].reshape(-1)
     inside = np.stack([pl._inside(part["regions"][l], S, V) for l in leaves])
     assert np.all(inside.sum(0) == 1)
+    sources = set(res.get("sources", {}).values()) - {"empty", None}
+    if res["complete"] and sources:
+        assert sources == ({"ladder"} if reuse == "ladder" else {"runs"}), res["sources"]
     if res["complete"]:
         assert abs(sum(res["weights"].values()) - 1) < 1e-9
         np.testing.assert_allclose(res["sample_weight"].sum(), 1.0)

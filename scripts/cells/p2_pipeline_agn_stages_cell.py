@@ -275,13 +275,27 @@ r = run_scene_pipeline(obs_list, model, sm, spatial_priors, workdir=WD, ladder_k
                        time_budget=60 * BUDGET_MIN, stop_after="estimate")
 ST = state()
 print(f"\n=== stage 4 diagnostics: pipeline stage now '{ST['stage']}'; GPU time so far {ST['seconds'] / 3600:.1f} h ===")
+rnd = lambda g: {k: (round(v, 2) if isinstance(v, float) else v) for k, v in (g or {}).items()}
+if ST.get("explore_extended"):
+    print(f"   exploration ladder extended to {ST.get('explore_target')} sweeps (coverage for the ladder-derived parts)")
 for key, part in ST.get("parts", {}).items():
+    src = part.get("source", "?")
+    if src == "ladder":
+        print(f"   {key[0]} {key[1]}: from the exploration ladder; gate {rnd(part.get('gate'))}")
+        continue
     n = min(len((load(f) or {}).get("V", [])) for f in part["files"]) if part.get("files") else 0
     last = next((g for k, nn, g in reversed(ST["log"]) if k == key), None)
-    print(f"   {key[0]} {key[1]}: {part['phase']}, {n} sweeps, settle end {part.get('settle_end')}"
+    print(f"   {key[0]} {key[1]}: {src}, {part['phase']}, {n} sweeps, settle end {part.get('settle_end')}"
           + (f", UNRESOLVED: {part['unresolved']}" if part.get("unresolved") else "")
+          + (f", skipped ({part['skipped']})" if part.get("skipped") else "")
           + (" (empty segment)" if part.get("empty") else "")
-          + (f"; last gate {({k: (round(v, 2) if isinstance(v, float) else v) for k, v in last.items()})}" if last else ""))
+          + (f"; ladder gate failed {rnd(part.get('ladder_gate'))}" if part.get("ladder_gate") else "")
+          + (f"; last gate {rnd(last)}" if last else ""))
+dom = ST.get("dominance")
+if dom:
+    print(f"   dominance check (tol {S_['dominance_tol']:g}, z {S_['dominance_z']:g}): negligible leaves "
+          f"{dom.get('dropped')} (upper bounds { {l: f'{w:.2g}' for l, w in dom.get('w_up', {}).items()} }, "
+          f"combined {dom.get('omitted_upper', 0):.2g})" + (f"; {dom['skipped']}" if dom.get("skipped") else ""))
 
 # %% [7] stage 5: weights and the weighted posterior (CPU, seconds)
 restore_reference()
@@ -293,8 +307,12 @@ if res["status"] == "done" and res.get("complete"):
         print(f"   leaf {l}: weight {res['weights'][l]:.3g} (16/50/84 {np.round(res['weight_quantiles'][l], 3).tolist()}), "
               f"ln Z {res['log_z'][l]:+.2f}" + (f" +- {res['log_z_boot_sd'][l]:.2f}" if "log_z_boot_sd" in res else "")
               + f", {n_l} cold samples")
+    if res.get("negligible"):
+        print(f"   negligible at beta = 1 (not sampled): { {l: f'w <= {w:.2g}' for l, w in res['negligible'].items()} }, "
+              f"combined omitted weight <= {res['omitted_upper']:.2g}")
+    print(f"   sources: {res.get('sources')}")
     if res.get("repetitions"):
-        print(f"   repetitions (ladders A / B): {res['repetitions']}")
+        print(f"   repetitions (ladders A / B; parts from the exploration ladder enter both): {res['repetitions']}")
     smp, sw = np.asarray(res["samples"], float), np.asarray(res["sample_weight"], float)
     print_quantiles(smp, sw, title="weighted posterior")
     plot_maps(smp, sw, title="weighted posterior (all leaves)")
