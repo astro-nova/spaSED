@@ -522,7 +522,7 @@ class _Pipeline:
         S, P = self.S, self.ST["partition"]
         model = self.model
         exp = _load(self.path("explore.pkl"))
-        result = {"status": "done", "partition": {k: P[k] for k in ("kinetic", "single") if k in P},
+        result = {"status": "done", "partition": self.partition_summary(),
                   "settings": dict(S), "init": {k: v for k, v in self.ST["init"].items()
                                                 if k != "info"},
                   "gpu_seconds": self.ST["seconds"]}
@@ -533,8 +533,6 @@ class _Pipeline:
                           samples=smp, sample_leaf=np.zeros(len(smp), int),
                           sample_weight=np.full(len(smp), 1.0 / max(len(smp), 1)))
         else:
-            result["partition"].update({k: P[k] for k in ("tree", "nodes", "root", "regions",
-                                                          "splits", "collapsed", "leaves")})
             result.update(self.weights())
         man = sampler_manifest(exp, model=model)
         man["partition"] = {"single": P["single"], "leaves": result.get("leaves"),
@@ -547,6 +545,13 @@ class _Pipeline:
         self.ST["stage"] = "done"
         self.save()
         return result
+
+    def partition_summary(self):
+        """Every partition key the stages produced (kinetic sets, tree, regions,
+        splits, collapsed nodes, leaves, the incomplete reason)."""
+        P = self.ST.get("partition", {})
+        return {k: P[k] for k in ("kinetic", "single", "tree", "nodes", "root", "regions",
+                                  "splits", "collapsed", "leaves", "incomplete") if k in P}
 
     def weights(self):
         S, P, parts = self.S, self.ST["partition"], self.ST["parts"]
@@ -654,7 +659,7 @@ class _Pipeline:
                 return _load(p)
             return {"status": "done", "complete": False,
                     "reason": self.ST.get("partition", {}).get("incomplete"),
-                    "partition": self.ST.get("partition")}
+                    "partition": self.partition_summary()}
         self.save()
         self.note(f"stopped in stage '{self.ST['stage']}' (time budget); call again to continue")
         return {"status": "stopped", "stage": self.ST["stage"], "state_file": self.state_path}

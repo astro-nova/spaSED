@@ -26,8 +26,8 @@ from scipy.special import expit, logsumexp
 
 __all__ = ["lda_fit", "lda_predict", "qda_fit", "qda_predict", "multiclass_qda_fit",
            "multiclass_qda_predict", "heldout_accuracy", "freeze_split", "committed_crossings",
-           "build_tree", "bar", "ladder_sum", "moving_blocks", "log_odds", "anchor_gate",
-           "ladder_gate", "leaf_log_z", "combine_weights"]
+           "build_tree", "bar", "ladder_sum", "ladder_sum_ragged", "moving_blocks", "log_odds",
+           "anchor_gate", "ladder_gate", "leaf_log_z", "dominance", "combine_weights"]
 
 SHRINK = 0.1
 
@@ -125,21 +125,27 @@ def freeze_split(X, y, lane, acc_min=0.98):
 
 def committed_crossings(labels, a, b, dwell=5):
     """Committed switches between label sets ``a`` and ``b`` (iterables of
-    labels) along lanes: a change from a frame in one set to a frame in the
-    other that then stays in the other set for ``dwell`` frames. ``labels``
-    ``(n_t, n_lanes)``. Frames in neither set are skipped (the lane's last
-    labelled frame counts). Returns ``(a -> b, b -> a)``."""
-    a, b = set(np.atleast_1d(a).tolist()), set(np.atleast_1d(b).tolist())
+    labels) along lanes. ``labels`` ``(n_t, n_lanes)``. Frames in neither set
+    are skipped. Along each lane the frames form runs of one side; a run is
+    committed when it lasts at least ``dwell`` frames, and a crossing is a
+    change of side between consecutive committed runs (a brief flicker into
+    the other side and back counts nothing). Returns ``(a -> b, b -> a)``."""
+    a, b = list(np.atleast_1d(a).tolist()), list(np.atleast_1d(b).tolist())
     lab = np.asarray(labels)
-    side = np.where(np.isin(lab, list(a)), 0, np.where(np.isin(lab, list(b)), 1, -1))
+    side = np.where(np.isin(lab, a), 0, np.where(np.isin(lab, b), 1, -1))
     up = dn = 0
     for j in range(side.shape[1]):
-        s = side[:, j]
-        idx = np.flatnonzero(s >= 0)
-        x = s[idx]
-        for i in range(len(x) - 1):
-            if x[i] != x[i + 1] and i + 1 + dwell <= len(x) and np.all(x[i + 1:i + 1 + dwell] == x[i + 1]):
-                if x[i + 1] == 1:
+        x = side[:, j]
+        x = x[x >= 0]
+        if len(x) == 0:
+            continue
+        edges = np.flatnonzero(np.diff(x)) + 1
+        starts = np.concatenate([[0], edges])
+        lengths = np.diff(np.concatenate([starts, [len(x)]]))
+        committed = x[starts][lengths >= dwell]
+        for p_, q_ in zip(committed[:-1], committed[1:]):
+            if p_ != q_:
+                if q_ == 1:
                     up += 1
                 else:
                     dn += 1
@@ -238,6 +244,18 @@ def ladder_sum(V_list, betas, k0=0, k1=None):
     return float(s)
 
 
+def ladder_sum_ragged(V_by_rung, betas):
+    """:func:`ladder_sum` from per-rung samples of unequal size (e.g. the
+    in-region states of an unrestricted ladder at each rung):
+    ``V_by_rung[k]`` holds the ``V`` of the states at ``betas[k]``."""
+    betas = np.asarray(betas, float)
+    s = 0.0
+    for k in range(len(betas) - 1):
+        db = betas[k + 1] - betas[k]
+        s += bar(db * np.asarray(V_by_rung[k], float), -db * np.asarray(V_by_rung[k + 1], float))
+    return float(s)
+
+
 def moving_blocks(n, blk, rng):
     """Indices of a moving-block bootstrap resample of ``n`` sweeps."""
     blk = int(max(1, min(blk, n)))
@@ -306,9 +324,42 @@ def leaf_log_z(tree, root, anchor_log_p, segment_sum):
             out[n] = acc
             return
         for c, lp in zip(ch, anchor_log_p[n]):
-            walk(c, acc + lp + segment_sum[c])
+            if segment_sum.get(c) is not None:          # None: a subtree not followed (negligible)
+                walk(c, acc + lp + segment_sum[c])
     walk(root, 0.0)
     return out
+
+
+def dominance(log_z, log_z_boot, tol=1e-3, z=3.0):
+    """Leaves whose beta = 1 weight is negligible, from one planned check.
+
+    For leaf ``i``, ``D_i = ln(sum_{j != i} Z_j / Z_i)`` with its bootstrap
+    standard error; the upper bound of its weight is ``w_up_i = 1 / (1 +
+    exp(D_i - z SE_i))``. Leaves are dropped in order of increasing
+    ``w_up`` while the **sum** of the dropped bounds stays at most ``tol``;
+    at least one leaf is kept. ``z`` is the planned allowance of this single
+    check (repeated checks would need a larger one). Returns ``{"w_up":
+    {leaf: bound}, "dropped": [...], "omitted_upper": sum}``."""
+    leaves = sorted(log_z)
+    if len(leaves) < 2:
+        return {"w_up": {l: 1.0 for l in leaves}, "dropped": [], "omitted_upper": 0.0}
+
+    def D(lz, i):
+        others = [lz[j] for j in leaves if j != i]
+        return float(logsumexp(others) - lz[i])
+    w_up = {}
+    for i in leaves:
+        d = D(log_z, i)
+        se = float(np.std([D(b, i) for b in log_z_boot])) if log_z_boot else np.inf
+        w_up[i] = float(expit(-(d - z * se))) if np.isfinite(se) else 1.0
+    dropped, total = [], 0.0
+    for i in sorted(leaves, key=lambda l: w_up[l]):
+        if len(dropped) == len(leaves) - 1 or total + w_up[i] > tol:
+            break
+        dropped.append(i)
+        total += w_up[i]
+    return {"w_up": w_up, "dropped": dropped, "omitted_upper": float(total), "z": float(z),
+            "tol": float(tol)}
 
 
 def combine_weights(log_z, log_z_boot, n_samples, unresolved=()):

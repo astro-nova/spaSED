@@ -110,7 +110,7 @@ def test_freeze_split_and_region_constraints_partition():
     y = np.repeat([0, 1], 300)
     lane = np.tile(np.arange(10), 60)
     kind, m, acc = H.freeze_split(X, y, lane)
-    assert kind == "lda" and min(acc) >= 0.98
+    assert kind == "lda" and min(acc["lda"]) >= 0.98
     S, V = X[:, :2], X[:, 2]
     ins = [_region_inside_np(S, V, {k: np.asarray([c[k]]) for k in c})
            for c in (region_constraint(m, kind, -1), region_constraint(m, kind, 1))]
@@ -198,12 +198,13 @@ def test_pipeline_two_regions_end_to_end(toy, tmp_path, monkeypatch):
     model, obs, sm = toy
     wd = str(tmp_path / "pipe2")
     monkeypatch.setattr(pl, "kinetic_sets", lambda trajs, **kw: _fake_sets(trajs, 2))
-    res = pl.run_scene_pipeline(obs, model, sm, workdir=wd, settings=SMOKE,
+    res = pl.run_scene_pipeline(obs, model, sm, workdir=wd, settings=dict(SMOKE, acc_min=0.6),
                                 ladder_kwargs=LADDER, verbose=0)
     assert res["status"] == "done"
     part = res["partition"]
+    assert "incomplete" not in part, part["incomplete"]
     leaves = part["leaves"]
-    assert len(leaves) >= 2 or part["collapsed"]
+    assert len(leaves) >= 2, f"the stand-in split did not freeze: {part.get('collapsed')}"
     # partition coverage: every kept discovery state lies in exactly one leaf region
     pipe = pl._Pipeline(obs, model, sm, None, wd, None, LADDER, None, 0)
     _, kept = pipe.frames()

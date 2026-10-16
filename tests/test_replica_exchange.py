@@ -626,7 +626,7 @@ def test_warmup_records_and_first_ladder():
     assert r0["independence_slots"] == N0 - 1
     assert res["move_local"].shape == (20, res["n_replicas"])
     assert np.all(np.nan_to_num(res["move_local"][:, 1:]) >= 0)
-    assert set(res["timing"]) == {"setup", "compile", "warmup", "production", "reestimation"}
+    assert set(res["timing"]) == {"setup", "compile", "warmup", "production"}
     assert res["timing"]["compile"] > 0
     # per group call: band, padded size, replicas, max leapfrog, seconds,
     # compiled, kernel kind, configuration (kernel|metric|slices)
