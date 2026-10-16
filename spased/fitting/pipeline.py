@@ -97,7 +97,7 @@ def load_pipeline_result(workdir):
 class _Pipeline:
 
     def __init__(self, observations, model, sps, spatial_priors, workdir, settings, ladder_kwargs,
-                 time_budget, verbose):
+                 time_budget, verbose, init_draws=None):
         self.obs, self.model, self.sps, self.priors = observations, model, sps, spatial_priors
         self.dir = workdir
         os.makedirs(workdir, exist_ok=True)
@@ -118,6 +118,7 @@ class _Pipeline:
             self.ST = {"version": 1, "settings": self.S, "stage": "init", "seconds": 0.0,
                        "log": []}
         self.ladder_kwargs = dict(ladder_kwargs or {})
+        self.init_draws = init_draws
         self.rng = np.random.default_rng(int(self.S["seed"]))
 
     # ---- helpers ----------------------------------------------------------
@@ -167,9 +168,17 @@ class _Pipeline:
                 obs1, info["bands"] = integrated_observations(self.obs, model, S["error_floor"])
                 model1 = one_zone_model(model)
                 model1.emulator = getattr(model, "emulator", None)
-                draws, info["nested"] = nested_draws(model1, obs1, self.sps, nlive=S["nlive"],
-                                                     dlogz=S["dlogz"], maxcall=S["maxcall"],
-                                                     seed=S["seed"], verbose=self.verbose)
+                if self.init_draws is not None:
+                    draws = np.asarray(self.init_draws, float)
+                    if draws.ndim != 2 or draws.shape[1] != model1.ndim:
+                        raise ValueError(f"init_draws: shape {draws.shape}, the one-zone model has "
+                                         f"{model1.ndim} free parameters")
+                    info["nested"] = {"source": "init_draws (supplied)", "logz": np.nan,
+                                      "ncall": 0}
+                else:
+                    draws, info["nested"] = nested_draws(model1, obs1, self.sps, nlive=S["nlive"],
+                                                         dlogz=S["dlogz"], maxcall=S["maxcall"],
+                                                         seed=S["seed"], verbose=self.verbose)
                 idx = select_seeds(draws, S["n_seeds"], seed=S["seed"])
                 info.update(n_draws=len(draws), seed_draws=draws[idx])
                 for d in draws[idx]:
@@ -653,7 +662,7 @@ class _Pipeline:
 
 def run_scene_pipeline(observations, model, sps, spatial_priors=None, workdir="pipeline",
                        settings=None, ladder_kwargs=None, time_budget=None, stop_after=None,
-                       verbose=1):
+                       init_draws=None, verbose=1):
     """Run (or continue) the global-sampling pipeline for a scene.
 
     Parameters
@@ -672,6 +681,11 @@ def run_scene_pipeline(observations, model, sps, spatial_priors=None, workdir="p
         call (e.g. ``batch_size``, ``warmup_rounds``).
     time_budget : float, optional
         Seconds for this call; the pipeline stops resumably when it runs out.
+    init_draws : (n, ndim_one_zone) array, optional
+        Equal-weight draws of the one-zone model from an earlier nested fit
+        (columns in the one-zone model's theta order: the scene's free
+        parameters in declaration order), used instead of running dynesty.
+        Only read by stage 1.
     stop_after : {"init", "explore", "discover", "freeze", "estimate"}, optional
         Stop (resumably) once this stage is finished, e.g. ``"init"`` for a
         cost screen before the sampler runs.
@@ -690,5 +704,5 @@ def run_scene_pipeline(observations, model, sps, spatial_priors=None, workdir="p
         ``complete=False`` and no normalized weights.
     """
     pipe = _Pipeline(observations, model, sps, spatial_priors, workdir, settings, ladder_kwargs,
-                     time_budget, verbose)
+                     time_budget, verbose, init_draws=init_draws)
     return pipe.run(stop_after=stop_after)
