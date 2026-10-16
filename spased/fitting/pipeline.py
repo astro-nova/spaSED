@@ -49,10 +49,13 @@ PIPELINE_SETTINGS = {
     # stage 3: discovery and freezing
     "msm_lag": 10, "tica_lag": 10, "n_micro": 60, "gap_min": 10.0, "min_component_share": 0.05,
     "n_cross": 20, "dwell": 5, "acc_min": 0.98,
-    # stage 4: parts from the exploration ladder where good enough (extended once if short),
-    # restricted runs elsewhere; one planned dominance check
-    "ladder_reuse": True, "ladder_min_frames": 100, "explore_extend": 500,
-    "dominance_tol": 0.003, "dominance_z": 3.0, "dominance_boot": 100,
+    # stage 4 (one concurrent loop): the exploration ladder continues; restricted runs start
+    # alongside where it falls short (no coverage after one chunk, or no gate after
+    # ladder_patience sweeps); gates on the estimate (agreement, overlap), round trips a
+    # warning; dominance checks every round once all needed parts settled: combined bound
+    # <= dominance_tol, overall error allowance dominance_alpha (3 sigma) over the checks
+    "ladder_min_frames": 100, "ladder_patience": 1000, "overlap_min": 0.03,
+    "dominance_tol": 0.003, "dominance_alpha": 0.00135, "dominance_boot": 100,
     "n_anchor_lanes": 32, "chunk": 100, "min_settle": 300, "max_settle": 3000,
     "anchor_tol": 2.0, "ladder_tol": 2.0, "min_tours": 2, "n_prod": 600, "sample_every": 5,
     # stage 5: uncertainty
@@ -387,7 +390,15 @@ class _Pipeline:
             self.ST["stage"] = "estimate"
         self.save()
 
-    # ---- stage 4 ------------------------------------------------------------
+    # ---- stage 4: one concurrent loop ----------------------------------------
+    # The exploration ladder keeps running (frozen settings); every part (each
+    # split's anchor, each node's segment) is estimated from its records where
+    # they pass the part's gate, and restricted runs start alongside only where
+    # the ladder falls short. Each round: one chunk of the ladder and of every
+    # active restricted run, then every part is re-evaluated, then (once every
+    # needed part has settled) a dominance check. A settled part collects n_prod
+    # fresh sweeps for its final estimate.
+
     def parent_of(self, n):
         for p, v in self.ST["partition"]["nodes"].items():
             if n in v["children"]:
@@ -398,9 +409,16 @@ class _Pipeline:
         ch = self.ST["partition"]["nodes"][n]["children"]
         return [n] if not ch else self.leaves_under(ch[0]) + self.leaves_under(ch[1])
 
+    def needed(self, key):
+        """A part is needed while some kept (not negligible) leaf lies under it."""
+        dom = self.ST.get("dominance")
+        if not dom or not dom.get("dropped"):
+            return True
+        return any(l not in dom["dropped"] for l in self.leaves_under(key[1]))
+
     def ladder_frames(self):
         """The exploration ladder's production records: summaries and V of every
-        slot per recorded sweep (rows), and its beta = 1 samples with their rows."""
+        slot per recorded row, and its beta = 1 samples with their rows."""
         ex = _load(self.path("explore.pkl"))
         Sm = np.asarray(ex["summaries"], float)
         rows = np.asarray(ex["summary_sweeps"], int)
@@ -409,122 +427,93 @@ class _Pipeline:
         ok = np.isin(ss, rows)
         return {"S": Sm, "V": V, "rows": rows, "betas": np.asarray(ex["betas"], float),
                 "samples": np.asarray(ex["samples"], np.float32)[ok],
-                "sample_rows": np.searchsorted(rows, ss[ok])}
+                "sample_rows": np.searchsorted(rows, ss[ok]), "tours": int(ex.get("tours", 0)),
+                "round_trips": int(ex.get("round_trips", 0))}
 
-    def ladder_anchor(self, n, slot, E):
-        """Child log-odds of split ``n`` from the exploration ladder at its anchor
-        slot: the slot's in-parent states over time (labels by the frozen split).
-        Gate: >= ladder_min_frames states, >= n_cross committed crossings each way
-        along the slot's sequence, halves agreement |d| + 2 se < anchor_tol."""
-        S, P = self.S, self.ST["partition"]
-        c0 = P["regions"][P["nodes"][n]["children"][0]][-1]
-        Sa, Va = E["S"][:, slot], E["V"][:, slot]
-        inp = _inside(P["regions"][n], Sa, Va)
-        lab = _inside([c0], Sa[inp], Va[inp])
-        t = np.flatnonzero(inp)
-        info = {"frames": int(len(lab))}
-        if len(lab) < S["ladder_min_frames"]:
-            return False, dict(info, reason="too few in-parent states at the anchor slot"), None
-        into, out = H.committed_crossings(lab.astype(int)[:, None], [0], [1], S["dwell"])
-        half = t < np.median(t)
-        if min(int(half.sum()), int((~half).sum())) < max(2, S["ladder_min_frames"] // 2):
-            return False, dict(info, reason="too few states in a time half"), None
-        lo = [H.log_odds(lab[h]) for h in (half, ~half)]
-        bs = []
-        for _ in range(100):
-            r = [H.log_odds(lab[h][H.moving_blocks(int(h.sum()), S["block"], self.rng)])
-                 for h in (half, ~half)]
-            bs.append(r[0] - r[1])
-        d, se = lo[0] - lo[1], float(np.nanstd(bs))
-        ok = bool(np.isfinite(d) and np.isfinite(se) and abs(d) + 2 * se < S["anchor_tol"]
-                  and min(into, out) >= S["n_cross"])
-        info.update(d=float(d), se=se, into_child=into, out_of_child=out, log_odds=H.log_odds(lab))
-        return ok, info, {"kind": "series", "lab": lab, "t": t}
+    def slots_of(self, key, N):
+        P = self.ST["partition"]
+        if key[0] == "anchor":
+            return P["splits"][key[1]]["anchor_slot"], None
+        p = self.parent_of(key[1])
+        s0 = P["splits"][p]["anchor_slot"]
+        s1 = P["splits"][key[1]]["anchor_slot"] if key[1] in P["splits"] else N - 1
+        return s0, s1
 
-    def ladder_segment(self, c, s0, s1, E):
-        """Restricted ladder sum of node ``c`` from the exploration ladder's
-        in-region states at every slot s0..s1. Gate: >= ladder_min_frames per
-        slot (>= half of it in each time half), halves agreement |d| + 2 se <
-        ladder_tol."""
+    def ladder_data(self, key, E, lo, hi):
+        """A part's data from the exploration ladder rows [lo, hi) and its gate
+        on the two time halves of that window."""
         S, P = self.S, self.ST["partition"]
-        reg = P["regions"][c]
+        sel = np.arange(lo, min(hi, len(E["rows"])))
+        info = {"rows": (int(lo), int(sel[-1]) + 1 if len(sel) else int(lo))}
+        if len(sel) < 2:
+            return False, dict(info, coverage=False, reason="no rows"), None
+        mid = sel[len(sel) // 2]
+        if key[0] == "anchor":
+            n = key[1]
+            slot, _ = self.slots_of(key, len(E["betas"]))
+            c0 = P["regions"][P["nodes"][n]["children"][0]][-1]
+            Sa, Va = E["S"][sel, slot], E["V"][sel, slot]
+            inp = _inside(P["regions"][n], Sa, Va)
+            lab = _inside([c0], Sa[inp], Va[inp])
+            t = sel[inp]
+            half = t < mid
+            cov = (len(lab) >= S["ladder_min_frames"]
+                   and min(int(half.sum()), int((~half).sum())) >= S["ladder_min_frames"] // 2)
+            info.update(frames=int(len(lab)), coverage=bool(cov))
+            data = {"kind": "series", "lab": lab, "t": t}
+            if not cov:
+                return False, dict(info, reason="too few in-parent states at the anchor slot"), data
+            into, out = H.committed_crossings(lab.astype(int)[:, None], [0], [1], S["dwell"])
+            lo_ = [H.log_odds(lab[h]) for h in (half, ~half)]
+            bs = []
+            for _ in range(100):
+                bs.append(H.log_odds(lab[half][H.moving_blocks(int(half.sum()), S["block"], self.rng)])
+                          - H.log_odds(lab[~half][H.moving_blocks(int((~half).sum()), S["block"],
+                                                                  self.rng)]))
+            d, se = lo_[0] - lo_[1], float(np.nanstd(bs))
+            ok = bool(np.isfinite(d) and np.isfinite(se) and abs(d) + 2 * se < S["anchor_tol"]
+                      and min(into, out) >= S["n_cross"])
+            info.update(d=float(d), se=se, into_child=into, out_of_child=out,
+                        log_odds=H.log_odds(lab))
+            return ok, info, data
+        s0, s1 = self.slots_of(key, len(E["betas"]))
+        reg = P["regions"][key[1]]
         Vk, tk = [], []
         for k in range(s0, s1 + 1):
-            ins = _inside(reg, E["S"][:, k], E["V"][:, k])
-            Vk.append(E["V"][ins, k])
-            tk.append(np.flatnonzero(ins))
+            ins = _inside(reg, E["S"][sel, k], E["V"][sel, k])
+            Vk.append(E["V"][sel[ins], k])
+            tk.append(sel[ins])
         betas = E["betas"][s0:s1 + 1]
         counts = [len(v) for v in Vk]
-        info = {"min_frames": int(min(counts)), "slots": (int(s0), int(s1))}
-        t_mid = np.median(np.arange(len(E["rows"])))
-        halves = [[v[t < t_mid] for v, t in zip(Vk, tk)], [v[t >= t_mid] for v, t in zip(Vk, tk)]]
-        if min(counts) < S["ladder_min_frames"] or min(len(v) for h in halves for v in h) < \
-                S["ladder_min_frames"] // 2:
-            return False, dict(info, reason="coverage: too few in-region states at some slot"), None
+        h_counts = [min(int(np.sum(t < mid)), int(np.sum(t >= mid))) for t in tk]
+        cov = min(counts) >= S["ladder_min_frames"] and min(h_counts) >= S["ladder_min_frames"] // 2
+        info.update(min_frames=int(min(counts)), slots=(int(s0), int(s1)), coverage=bool(cov))
+        data = {"kind": "ragged", "V": Vk, "t": tk, "betas": betas}
+        if not cov:
+            return False, dict(info, reason="too few in-region states at some slot"), data
+        halves = [[v[t < mid] for v, t in zip(Vk, tk)], [v[t >= mid] for v, t in zip(Vk, tk)]]
         sums = [H.ladder_sum_ragged(h, betas) for h in halves]
-        n_rows = len(E["rows"])
+        n_t = int(sel[-1]) + 1
         bs = []
         for _ in range(30):
-            cnt = np.bincount(H.moving_blocks(n_rows, S["block"], self.rng), minlength=n_rows)
+            cnt = np.bincount(H.moving_blocks(n_t, S["block"], self.rng), minlength=n_t)
             r = []
-            for lo_, hi_ in ((0, t_mid), (t_mid, np.inf)):
-                Vh = [np.repeat(v[(t >= lo_) & (t < hi_)], cnt[t[(t >= lo_) & (t < hi_)]])
+            for h_lo, h_hi in ((0, mid), (mid, n_t)):
+                Vh = [np.repeat(v[(t >= h_lo) & (t < h_hi)], cnt[t[(t >= h_lo) & (t < h_hi)]])
                       for v, t in zip(Vk, tk)]
                 r.append(H.ladder_sum_ragged(Vh, betas) if all(len(x) for x in Vh) else np.nan)
             bs.append(r[0] - r[1])
         d, se = sums[0] - sums[1], float(np.nanstd(bs))
-        ok = bool(abs(d) + 2 * se < S["ladder_tol"])
-        info.update(d=float(d), se=se, halves=sums)
-        return ok, info, {"kind": "ragged", "V": Vk, "t": tk, "betas": betas}
+        ov = H.ladder_min_overlap(Vk, betas)
+        ok = bool(np.isfinite(se) and abs(d) + 2 * se < S["ladder_tol"] and ov >= S["overlap_min"])
+        info.update(d=float(d), se=se, halves=sums, min_overlap=ov)
+        return ok, info, data
 
-    def evaluate_ladder_parts(self):
-        """Every anchor and segment from the exploration ladder where its gates
-        pass; the others are listed for restricted runs."""
-        P = self.ST["partition"]
-        E = self.ladder_frames()
-        N = len(E["betas"])
-        ev = {}
-        for n, sp in P["splits"].items():
-            ok, info, data = self.ladder_anchor(n, sp["anchor_slot"], E)
-            ev[("anchor", n)] = {"ok": ok, "info": info, "data": data}
-        for c in P["regions"]:
-            p = self.parent_of(c)
-            if p is None:
-                continue
-            s0 = P["splits"][p]["anchor_slot"]
-            s1 = P["splits"][c]["anchor_slot"] if c in P["splits"] else N - 1
-            if s1 <= s0:
-                ev[("segment", c)] = {"ok": True, "empty": True, "info": {}, "data": None}
-                continue
-            ok, info, data = self.ladder_segment(c, s0, s1, E)
-            ev[("segment", c)] = {"ok": ok, "info": info, "data": data, "slots": (s0, s1)}
-        return ev
-
-    def setup_parts(self):
-        """Parts of stage 4: from the exploration ladder where it is good enough
-        (extended once by explore_extend sweeps if some part is short), restricted
-        runs elsewhere."""
+    def start_runs(self, key, part):
+        """Restricted runs for one part, started from discovery states inside
+        its region (anchors: lanes at the anchor slot restricted to the node,
+        half in each child; segments: two ladders from alternate lanes)."""
         S, P = self.S, self.ST["partition"]
-        if S["ladder_reuse"]:
-            ev = self.evaluate_ladder_parts()
-            short = [k for k, v in ev.items() if not v["ok"]]
-            if short and int(S["explore_extend"]) > 0 and not self.ST.get("explore_extended"):
-                self.note(f"stage 4: {len(short)} part(s) short on the exploration ladder "
-                          f"({short}); extending it by {S['explore_extend']} sweeps")
-                ex = _load(self.path("explore.pkl"))
-                target = self.ST.setdefault("explore_target", _n_rec(ex) + int(S["explore_extend"]))
-                need = target - _n_rec(ex)
-                if need > 0:
-                    ex = self.ladder("explore.pkl", ex, need, trace_every=1,
-                                     keep_ladder_every=S["keep_ladder_every"],
-                                     keep_every=S["keep_every"])
-                    if ex.get("stopped_early") or _n_rec(ex) < target:
-                        self.save()
-                        return False
-                self.ST["explore_extended"] = True
-                ev = self.evaluate_ladder_parts()
-        else:
-            ev = {}
         exp = _load(self.path("explore.pkl"))
         N = len(exp["betas"])
         _, kept = self.frames()
@@ -532,70 +521,84 @@ class _Pipeline:
         Sk = kept["S"].reshape(-1, kept["S"].shape[-1])
         Vk = kept["V"].reshape(-1)
         lane = kept["lane"].reshape(-1)
-        parts = {}
-        for n, sp in P["splits"].items():
-            e = ev.get(("anchor", n))
-            if e is not None and e["ok"]:
-                parts[("anchor", n)] = {"phase": "done", "source": "ladder", "data": e["data"],
-                                        "gate": e["info"]}
-                continue
+        s0, s1 = self.slots_of(key, N)
+        if key[0] == "anchor":
+            n = key[1]
             c0, c1 = P["nodes"][n]["children"]
             pools = [np.flatnonzero(_inside(P["regions"][c], Sk, Vk)) for c in (c0, c1)]
             if min(len(q) for q in pools) == 0:
-                parts[("anchor", n)] = {"phase": "done", "unresolved": "no start states in a child"}
-                continue
+                part["runs_failed"] = "no start states in a child"
+                return
             n_l = int(S["n_anchor_lanes"])
             grp = np.repeat([0, 1], [n_l // 2, n_l - n_l // 2])
             rows = np.stack([th[self.rng.choice(pools[g])] for g in grp])
-            start = fixed_temperature_start(exp, np.full(n_l, sp["anchor_slot"]), rows,
-                                            phase="production")
+            start = fixed_temperature_start(exp, np.full(n_l, s0), rows, phase="production")
             f = f"anchor_{n}.pkl"
             _save(self.path(f), start)
-            # an anchor at beta = 1 also supplies its children's cold samples when
-            # their restricted segments are empty
-            parts[("anchor", n)] = {"phase": "settle", "source": "runs", "files": [f], "group": grp,
-                                    "region": P["regions"][n], "settle_end": None,
-                                    "top": sp["anchor_slot"] == N - 1,
-                                    "ladder_gate": (e or {}).get("info")}
+            part.update(runs={"files": [f], "group": grp, "settle_end": None, "phase": "settle",
+                              "top": s0 == N - 1})
+            return
+        c = key[1]
+        pool = np.flatnonzero(_inside(P["regions"][c], Sk, Vk))
+        if len(pool) == 0:
+            part["runs_failed"] = "no start states inside"
+            return
+        groups = [pool[lane[pool] % 2 == g] for g in (0, 1)]
+        if min(len(g) for g in groups) == 0:
+            perm = self.rng.permutation(pool)
+            groups = [perm[::2], perm[1::2]] if len(pool) > 1 else [pool, pool]
+        slots = np.arange(s0, s1 + 1)
+        files = []
+        for g, q in zip("AB", groups):
+            rows = np.stack([th[q[k % len(q)]] for k in self.rng.permutation(len(slots))])
+            start = fixed_temperature_start(exp, slots, rows, phase="production")
+            f = f"segment_{c}_{g}.pkl"
+            _save(self.path(f), start)
+            files.append(f)
+        part.update(runs={"files": files, "settle_end": None, "phase": "settle"})
+
+    def setup_parts(self):
+        P = self.ST["partition"]
+        E = self.ladder_frames()
+        N = len(E["betas"])
+        parts = {}
+        for n in P["splits"]:
+            parts[("anchor", n)] = {"phase": "collect", "source": None, "warnings": []}
         for c in P["regions"]:
-            p = self.parent_of(c)
-            if p is None:
+            if self.parent_of(c) is None:
                 continue
-            s0 = P["splits"][p]["anchor_slot"]
-            s1 = P["splits"][c]["anchor_slot"] if c in P["splits"] else N - 1
-            if s1 <= s0:
-                parts[("segment", c)] = {"phase": "done", "empty": True, "source": "empty"}
-                continue
-            e = ev.get(("segment", c))
-            if e is not None and e["ok"]:
-                parts[("segment", c)] = {"phase": "done", "source": "ladder", "data": e["data"],
-                                         "gate": e["info"], "leaf": c in P["leaves"]}
-                continue
-            pool = np.flatnonzero(_inside(P["regions"][c], Sk, Vk))
-            if len(pool) == 0:
-                parts[("segment", c)] = {"phase": "done", "unresolved": "no start states inside"}
-                continue
-            groups = [pool[lane[pool] % 2 == g] for g in (0, 1)]
-            if min(len(g) for g in groups) == 0:
-                perm = self.rng.permutation(pool)
-                groups = [perm[::2], perm[1::2]] if len(pool) > 1 else [pool, pool]
-            slots = np.arange(s0, s1 + 1)
-            files = []
-            for g, q in zip("AB", groups):
-                rows = np.stack([th[q[k % len(q)]] for k in self.rng.permutation(len(slots))])
-                start = fixed_temperature_start(exp, slots, rows, phase="production")
-                f = f"segment_{c}_{g}.pkl"
-                _save(self.path(f), start)
-                files.append(f)
-            parts[("segment", c)] = {"phase": "settle", "source": "runs", "files": files,
-                                     "region": P["regions"][c], "leaf": c in P["leaves"],
-                                     "settle_end": None, "ladder_gate": (e or {}).get("info")}
+            s0, s1 = self.slots_of(("segment", c), N)
+            parts[("segment", c)] = ({"phase": "done", "source": "empty", "empty": True, "warnings": []}
+                                     if s1 <= s0 else
+                                     {"phase": "collect", "source": None, "warnings": [],
+                                      "leaf": c in P["leaves"]})
         self.ST["parts"] = parts
-        n_lad = sum(p.get("source") == "ladder" for p in parts.values())
-        n_run = sum(p.get("source") == "runs" for p in parts.values())
-        self.note(f"stage 4: {n_lad} part(s) from the exploration ladder, {n_run} restricted run(s)")
+        self.ST["freeze_row"] = len(E["rows"])
+        self.ST["checks"] = 0
         self.save()
-        return True
+
+    def run_kw(self, key, runs):
+        S, P = self.S, self.ST["partition"]
+        prod = runs["phase"] == "prod"
+        region = (P["regions"][key[1]] if key[0] == "anchor" else P["regions"][key[1]])
+        return dict(exchange=key[0] == "segment",
+                    region={"constraints": region} if region else None, trace_every=1,
+                    independence=False,
+                    keep_ladder_every=S["sample_every"] if (prod and runs.get("top")) else None,
+                    keep_every=(S["sample_every"] if (prod and key[0] == "segment"
+                                                      and key[1] in P["leaves"]) else 10 ** 9))
+
+    def runs_gate(self, key, runs, results, sw):
+        S = self.S
+        if key[0] == "anchor":
+            lab = self.anchor_labels(key[1], results[0], sw)
+            return H.anchor_gate(lab, runs["group"], tol=S["anchor_tol"], n_cross=S["n_cross"],
+                                 dwell=S["dwell"], rng=self.rng)
+        Vs = [np.asarray(r["V"], float)[sw][:, 1:] for r in results]
+        betas = np.asarray(results[0]["betas"], float)[1:]
+        return H.ladder_gate(Vs[0], Vs[1], betas, [int(r.get("tours", 0)) for r in results],
+                             tol=S["ladder_tol"], min_tours=S["min_tours"], blk=S["block"],
+                             rng=self.rng, overlap_min=S["overlap_min"])
 
     def anchor_labels(self, n, res, sw):
         """True where an anchor lane of node ``n`` is in its first child."""
@@ -605,140 +608,184 @@ class _Pipeline:
         V = np.asarray(res["V"], float)[sw][:, 1:]
         return _inside([c0], Sm.reshape(-1, Sm.shape[-1]), V.reshape(-1)).reshape(V.shape)
 
-    def gate(self, key, part, results, sw):
-        S = self.S
-        if key[0] == "anchor":
-            lab = self.anchor_labels(key[1], results[0], sw)
-            return H.anchor_gate(lab, part["group"], tol=S["anchor_tol"], n_cross=S["n_cross"],
-                                 dwell=S["dwell"], rng=self.rng)
-        Vs = [np.asarray(r["V"], float)[sw][:, 1:] for r in results]
-        betas = np.asarray(results[0]["betas"], float)[1:]
-        return H.ladder_gate(Vs[0], Vs[1], betas, [int(r.get("tours", 0)) for r in results],
-                             tol=S["ladder_tol"], min_tours=S["min_tours"], blk=S["block"],
-                             rng=self.rng)
+    def dominance_pending(self):
+        """True while the first dominance check is still to come (settled runs
+        wait for it, so a negligible region spends no production sweeps)."""
+        if self.S["dominance_tol"] <= 0 or self.ST.get("dominance") is not None:
+            return False
+        return not any(p.get("unresolved") for k, p in self.ST["parts"].items() if self.needed(k))
 
-    def needed(self, key):
-        """A part is needed while some kept (not negligible) leaf lies under it."""
-        dom = self.ST.get("dominance")
-        if not dom:
-            return True
-        return any(l not in dom["dropped"] for l in self.leaves_under(key[1]))
-
-    def dominance_check(self):
-        """One planned check once every part has a settled estimate over the whole
-        anchor-to-beta = 1 path: leaves whose combined weight upper bound stays
-        below dominance_tol are negligible; parts only they need stop."""
+    def max_checks(self):
         S = self.S
-        data = self.collect("settle")
-        if data is None:
-            self.ST["dominance"] = {"dropped": [], "w_up": {}, "skipped": "estimates incomplete"}
-            return
-        lz = self.log_z_from(data)
-        if lz is None:
-            self.ST["dominance"] = {"dropped": [], "w_up": {}, "skipped": "estimates incomplete"}
-            return
-        boots = [b for b in (self.log_z_from(data, rng=np.random.default_rng(int(S["seed"]) + 50 + i))
-                             for i in range(int(S["dominance_boot"]))) if b is not None]
-        dom = H.dominance(lz, boots, tol=S["dominance_tol"], z=S["dominance_z"])
-        dom["log_z_settle"] = lz
-        self.ST["dominance"] = dom
-        if dom["dropped"]:
-            for key, part in self.ST["parts"].items():
-                if part["phase"] != "done" and not self.needed(key):
-                    part["phase"], part["skipped"] = "done", "negligible"
-            self.note(f"stage 4: negligible at beta = 1: leaves {dom['dropped']} (combined weight "
-                      f"<= {dom['omitted_upper']:.2g}); their refinement stops")
-        else:
-            self.note("stage 4: dominance check: no leaf negligible within "
-                      f"{S['dominance_tol']:g}")
+        return int(np.ceil((S["max_settle"] + S["n_prod"]) / S["chunk"])) + 1
 
     def estimate(self):
+        """The concurrent loop (see the block comment above)."""
         S = self.S
         if "parts" not in self.ST:
-            if self.setup_parts() is False:
-                return False
+            self.setup_parts()
         parts = self.ST["parts"]
-        while not all(p["phase"] == "done" for p in parts.values()):
+        f0 = int(self.ST["freeze_row"])
+        live = lambda: {k: p for k, p in parts.items() if p["phase"] != "done" and self.needed(k)}
+        while live():
             if self.out_of_time():
                 return False
-            if ("dominance" not in self.ST and S["dominance_tol"] > 0
-                    and all(p["phase"] in ("prod", "done") for p in parts.values())):
-                if any(p.get("unresolved") for p in parts.values()):
-                    self.ST["dominance"] = {"dropped": [], "w_up": {},
-                                            "skipped": "unresolved parts: no dominance check"}
-                else:
-                    self.dominance_check()
-                self.save()
-                continue
-            for key, part in parts.items():
-                if part["phase"] == "done":
-                    continue
-                results = [_load(self.path(f)) for f in part["files"]]
-                n = min(_n_rec(r) for r in results)
-                prod = part["phase"] == "prod"
-                if prod and "dominance" not in self.ST and S["dominance_tol"] > 0:
-                    continue            # settled: wait for the dominance check
-                more = (min(S["chunk"], part["settle_end"] + S["n_prod"] - n) if prod
-                        else S["chunk"])
-                kw = dict(exchange=key[0] == "segment", region=({"constraints": part["region"]}
-                                                                if part["region"] else None),
-                          trace_every=1, independence=False,
-                          keep_ladder_every=S["sample_every"] if (prod and part.get("top")) else None,
-                          keep_every=S["sample_every"] if (prod and part.get("leaf")) else 10 ** 9)
-                new = []
-                for f, r in zip(part["files"], results):
-                    if more > 0 and _n_rec(r) < n + more:
-                        r = self.ladder(f, r, n + more - _n_rec(r), **kw)
-                    new.append(r)
-                    if self.out_of_time():
-                        break
-                if any(r.get("stopped_early") for r in new) or self.out_of_time():
+            # -- 1. the exploration ladder, while some live part may still use it
+            ex = _load(self.path("explore.pkl"))
+            extra = _n_rec(ex) - f0
+            lv = live().values()
+            settling = any(p["source"] is None for p in lv)
+            collecting = any(p["source"] == "ladder" for p in lv)
+            if collecting or (settling and extra < S["max_settle"] + S["n_prod"]):
+                ex = self.ladder("explore.pkl", ex, S["chunk"], trace_every=1,
+                                 keep_ladder_every=S["keep_ladder_every"], keep_every=S["keep_every"])
+                if ex.get("stopped_early"):
                     self.save()
                     return False
-                n = min(_n_rec(r) for r in new)
-                if not prod and n >= S["min_settle"]:
-                    g = self.gate(key, part, new, np.arange(n // 2, n))
-                    self.ST["log"].append((key, n, g))
-                    self.note(f"stage 4: {key[0]} {key[1]} at {n} sweeps: "
-                              + ", ".join(f"{k} {v:.3g}" if isinstance(v, float) else f"{k} {v}"
-                                          for k, v in g.items()))
-                    if g["ok"]:
-                        part["phase"], part["settle_end"] = "prod", n
-                    elif n >= S["max_settle"]:
-                        part["phase"], part["unresolved"] = "done", f"gate not passed: {g}"
-                elif prod and n >= part["settle_end"] + S["n_prod"]:
-                    part["phase"] = "done"
-                self.save()
+                extra = _n_rec(ex) - f0
+            ladder_capped = extra >= S["max_settle"] + S["n_prod"]
+            # -- 2. restricted runs alongside, where started
+            for key, part in live().items():
+                runs = part.get("runs")
+                if not runs or runs["phase"] == "done" or part["source"] == "ladder":
+                    continue
+                results = [_load(self.path(f)) for f in runs["files"]]
+                n = min(_n_rec(r) for r in results)
+                target = (runs["settle_end"] + S["n_prod"]) if runs["phase"] == "prod" else n + S["chunk"]
+                if runs["phase"] == "prod" and self.dominance_pending():
+                    target = n                                   # settled: wait for the first check
+                kw = self.run_kw(key, runs)
+                for f, r in zip(runs["files"], results):
+                    if _n_rec(r) < target:
+                        self.ladder(f, r, min(S["chunk"], target - _n_rec(r)), **kw)
+                    if self.out_of_time():
+                        self.save()
+                        return False
+            # -- 3. re-evaluate every live part
+            E = self.ladder_frames()
+            n_rows = len(E["rows"])
+            for key, part in live().items():
+                if part["source"] in (None, "ladder") and part["phase"] == "collect":
+                    ok, info, _ = self.ladder_data(key, E, 0, n_rows)
+                    part["ladder_gate"] = info
+                    if ok:
+                        part.update(source="ladder", phase="prod", settle_row=n_rows)
+                        if part.get("runs"):
+                            part["runs"]["phase"] = "done"            # the ladder settled first
+                        self.note(f"stage 4: {key[0]} {key[1]} settled on the exploration ladder "
+                                  f"(row {n_rows})")
+                    elif not part.get("runs") and not part.get("runs_failed") and (
+                            not info.get("coverage") and extra >= S["chunk"]
+                            or extra >= S["ladder_patience"]):
+                        self.start_runs(key, part)
+                        self.note(f"stage 4: {key[0]} {key[1]}: restricted runs alongside "
+                                  f"({info.get('reason', 'ladder gate not passed')})")
+                if part["source"] == "ladder" and part["phase"] == "prod":
+                    if n_rows >= part["settle_row"] + S["n_prod"]:
+                        part["phase"] = "done"
+                    if E["round_trips"] == 0 and "no ladder round trips" not in part["warnings"]:
+                        part["warnings"].append("no ladder round trips")
+                runs = part.get("runs")
+                if runs and part["source"] in (None, "runs") and runs["phase"] != "done":
+                    results = [_load(self.path(f)) for f in runs["files"]]
+                    n = min(_n_rec(r) for r in results)
+                    if runs["phase"] == "settle" and n >= S["min_settle"]:
+                        g = self.runs_gate(key, runs, results, np.arange(n // 2, n))
+                        self.ST["log"].append((key, n, g))
+                        if g["ok"]:
+                            runs.update(phase="prod", settle_end=n)
+                            part.update(source="runs", phase="prod")
+                            part["warnings"] += g.get("warnings", [])
+                            self.note(f"stage 4: {key[0]} {key[1]} settled on restricted runs ({n} sweeps)")
+                        elif n >= S["max_settle"]:
+                            runs["phase"] = "done"
+                            runs["unresolved"] = f"gate not passed: {g}"
+                    elif runs["phase"] == "prod" and n >= runs["settle_end"] + S["n_prod"]:
+                        runs["phase"] = "done"
+                        part["phase"] = "done"
+                # unresolved: no source settled and both routes exhausted
+                runs_out = (not part.get("runs") and part.get("runs_failed")) or (
+                    part.get("runs") and part["runs"].get("unresolved"))
+                if part["source"] is None and ladder_capped and runs_out:
+                    part.update(phase="done", unresolved=part.get("runs_failed")
+                                or part["runs"].get("unresolved"))
+                elif part["source"] is None and ladder_capped and not part.get("runs") and \
+                        not part.get("runs_failed"):
+                    self.start_runs(key, part)
+            # -- 4. dominance: once every needed part has settled, every round
+            if (S["dominance_tol"] > 0 and all(p["source"] in ("ladder", "runs", "empty")
+                                              for k, p in parts.items() if self.needed(k))
+                    and not any(p.get("unresolved") for k, p in parts.items() if self.needed(k))):
+                self.dominance_check()
+            self.save()
         self.ST["stage"] = "combine"
         self.save()
         return True
 
+    def dominance_check(self):
+        """Leaves whose combined beta = 1 weight bound stays below dominance_tol,
+        with the error allowance spread over the planned checks (z from
+        dominance_alpha / max_checks); parts only they need stop."""
+        S = self.S
+        from scipy.stats import norm
+        self.ST["checks"] = int(self.ST.get("checks", 0)) + 1
+        z = float(norm.isf(S["dominance_alpha"] / self.max_checks()))
+        data = self.collect("current")
+        lz = None if data is None else self.log_z_from(data)
+        if lz is None:
+            if self.ST.get("dominance") is None:
+                self.ST["dominance"] = {"dropped": [], "w_up": {}, "omitted_upper": 0.0,
+                                        "skipped": "estimates incomplete at the first check"}
+            return
+        boots = [b for b in (self.log_z_from(data, rng=np.random.default_rng(int(S["seed"]) + 50 + i))
+                             for i in range(int(S["dominance_boot"]))) if b is not None]
+        dom = H.dominance(lz, boots, tol=S["dominance_tol"], z=z)
+        prev = set((self.ST.get("dominance") or {}).get("dropped", []))
+        dom["dropped"] = sorted(set(dom["dropped"]) | prev)     # a dropped leaf stays dropped
+        dom.update(check=self.ST["checks"], log_z=lz)
+        self.ST["dominance"] = dom
+        new = set(dom["dropped"]) - prev
+        if new:
+            for key, part in self.ST["parts"].items():
+                if part["phase"] != "done" and not self.needed(key):
+                    part.update(phase="done", skipped="negligible")
+                    if part.get("runs"):
+                        part["runs"]["phase"] = "done"
+            self.note(f"stage 4: check {dom['check']} (z {z:.2f}): negligible at beta = 1: leaves "
+                      f"{sorted(new)} (combined bound {dom['omitted_upper']:.2g}); their sampling stops")
+
     # ---- estimates ----------------------------------------------------------
     def collect(self, window):
-        """Per part, the data of its estimate: ``"settle"`` (second half of a
-        restricted run's settling) or ``"prod"`` (its production window).
-        Parts from the ladder carry their data; skipped (negligible) parts give
-        none. None if a needed part has no data (unresolved)."""
+        """Per part, the data of its estimate. ``"current"``: everything so far
+        (ladder: all rows; restricted runs: the second half of their records);
+        ``"final"``: the fresh windows after settling (ladder rows
+        [settle_row, settle_row + n_prod), runs [settle_end, settle_end +
+        n_prod)). None if a needed part has no data."""
         S, P = self.S, self.ST["partition"]
+        E = self.ladder_frames()
         data = {}
         for key, part in self.ST["parts"].items():
             if part.get("empty") or part.get("skipped"):
                 continue
-            if part.get("unresolved"):
+            if part["source"] is None:
                 if self.needed(key):
                     return None
                 continue
-            if part.get("source") == "ladder":
-                data[key] = part["data"]
+            if part["source"] == "ladder":
+                lo = 0 if window == "current" else part["settle_row"]
+                hi = len(E["rows"]) if window == "current" else part["settle_row"] + S["n_prod"]
+                _, _, d = self.ladder_data(key, E, lo, hi)
+                data[key] = d
                 continue
-            rs = [_load(self.path(f)) for f in part["files"]]
+            runs = part["runs"]
+            rs = [_load(self.path(f)) for f in runs["files"]]
             n = min(_n_rec(r) for r in rs)
-            se_ = int(part["settle_end"])
-            sw = (np.arange(se_ // 2, se_) if window == "settle"
+            se_ = int(runs["settle_end"])
+            sw = (np.arange(n // 2, n) if window == "current"
                   else np.arange(se_, min(n, se_ + S["n_prod"])))
             if key[0] == "anchor":
                 data[key] = {"kind": "lanes", "lab": self.anchor_labels(key[1], rs[0], sw)}
-                if window == "prod" and part.get("top") and len(rs[0].get("ladder_samples", [])):
+                if window == "final" and runs.get("top") and len(rs[0].get("ladder_samples", [])):
                     lsw = np.asarray(rs[0]["ladder_sweeps"], int)
                     ok = lsw >= se_
                     th = np.asarray(rs[0]["ladder_samples"], np.float32)[ok][:, 1:]
@@ -749,37 +796,40 @@ class _Pipeline:
             else:
                 d = {"kind": "ladders", "V": [np.asarray(r["V"], float)[sw][:, 1:] for r in rs],
                      "betas": np.asarray(rs[0]["betas"], float)[1:]}
-                if window == "prod":
+                if window == "final":
                     d["samples"] = [np.asarray(r["samples"], np.float32)[
                         np.asarray(r["sample_sweeps"]) >= se_] for r in rs]
                 data[key] = d
         return data
 
     def log_z_from(self, data, rng=None, which=None):
-        """Leaf ln Z at beta = 1 (relative to the root at its anchor) from the
-        collected data; ``rng``: one bootstrap replicate of the whole calculation
-        (lanes at run anchors, moving blocks in run ladders, and ONE moving-block
-        resample of the exploration ladder's time shared by every part taken from
-        it); ``which``: 0 / 1 = run ladders A / B only (repetitions)."""
+        """Leaf ln Z at beta = 1 (relative to the root at its anchor);
+        ``rng``: one bootstrap replicate of the whole calculation (lanes at run
+        anchors, moving blocks in run ladders, ONE moving-block resample of the
+        exploration ladder's rows shared by every ladder part); ``which``: run
+        ladders A / B only (repetitions)."""
         S, P, parts = self.S, self.ST["partition"], self.ST["parts"]
         counts = None
         if rng is not None:
-            n_t = max([len(d["lab"]) and int(d["t"].max()) + 1 for d in data.values()
-                       if isinstance(d, dict) and d.get("kind") == "series"]
-                      + [int(max(t.max() for t in d["t"] if len(t))) + 1 for d in data.values()
-                         if isinstance(d, dict) and d.get("kind") == "ragged"] + [1])
+            tmax = [int(d["t"].max()) for d in data.values() if isinstance(d, dict)
+                    and d.get("kind") == "series" and len(d["t"])]
+            tmax += [int(t.max()) for d in data.values() if isinstance(d, dict)
+                     and d.get("kind") == "ragged" for t in d["t"] if len(t)]
+            n_t = max(tmax + [0]) + 1
             counts = np.bincount(H.moving_blocks(n_t, S["block"], rng), minlength=n_t)
         alp, seg = {}, {}
         for n in P["splits"]:
             d = data.get(("anchor", n))
             if d is None:
-                if self.needed(("anchor", n)) and not parts.get(("anchor", n), {}).get("skipped"):
+                if self.needed(("anchor", n)):
                     return None
                 continue
             lab = d["lab"]
             if rng is not None:
                 lab = (lab[:, rng.integers(0, lab.shape[1], lab.shape[1])] if d["kind"] == "lanes"
                        else np.repeat(lab, counts[d["t"]]))
+            if np.size(lab) == 0:
+                return None
             p0 = float(np.clip(np.mean(lab), 1e-12, 1 - 1e-12))
             alp[n] = (np.log(p0), np.log1p(-p0))
         for c in P["regions"]:
@@ -808,23 +858,24 @@ class _Pipeline:
         return H.leaf_log_z({"nodes": P["nodes"]}, P["root"], alp, seg)
 
     def leaf_samples(self, leaf, data, E):
-        """Cold samples of a kept leaf: its restricted ladder's production
-        window; from the exploration ladder's beta = 1 stream (classified into
-        the leaf) when its segment came from the ladder, or when its segment is
-        empty and its parent's anchor came from the ladder; else the beta = 1
-        anchor lanes' states classified into it."""
-        P, parts = self.ST["partition"], self.ST["parts"]
+        """Cold samples of a kept leaf: its restricted ladder's final window; the
+        exploration ladder's beta = 1 stream in the final window, classified
+        into the leaf (segment from the ladder, or an empty segment under a
+        ladder anchor); else the beta = 1 anchor lanes classified into it."""
+        S, P, parts = self.S, self.ST["partition"], self.ST["parts"]
         part = parts.get(("segment", leaf), {})
         d = data.get(("segment", leaf))
         if part.get("source") == "runs" and d is not None:
             return np.concatenate(d["samples"])
-        from_ladder = part.get("source") == "ladder" or (
-            part.get("empty") and parts.get(("anchor", self.parent_of(leaf)), {}).get("source") == "ladder")
-        if from_ladder:
+        src = part if part.get("source") == "ladder" else (
+            parts.get(("anchor", self.parent_of(leaf)), {}) if part.get("empty") else {})
+        if src.get("source") == "ladder":
+            lo, hi = src["settle_row"], src["settle_row"] + S["n_prod"]
             r = E["sample_rows"]
+            w = (r >= lo) & (r < hi)
             top = len(E["betas"]) - 1
-            ins = _inside(P["regions"][leaf], E["S"][r, top], E["V"][r, top])
-            return E["samples"][ins]
+            ins = _inside(P["regions"][leaf], E["S"][r[w], top], E["V"][r[w], top])
+            return E["samples"][w][ins]
         return data.get(("anchor_samples", leaf), np.zeros((0, self.model.ndim), np.float32))
 
     # ---- stage 5 ------------------------------------------------------------
@@ -871,8 +922,8 @@ class _Pipeline:
         dom = self.ST.get("dominance") or {"dropped": []}
         unresolved = {f"{k[0]} {k[1]}": p["unresolved"] for k, p in parts.items()
                       if p.get("unresolved") and self.needed(k)}
-        data = self.collect("prod")
-        lz = None if (data is None or unresolved) else self.log_z_from(data)
+        data = None if unresolved else self.collect("final")
+        lz = None if data is None else self.log_z_from(data)
         if lz is None:
             out = H.combine_weights({}, [], {}, unresolved=list(unresolved) or ["missing parts"])
             out["unresolved_reasons"] = unresolved
@@ -899,9 +950,10 @@ class _Pipeline:
                    log_z_boot_sd={l: float(np.std([b[l] for b in boots])) for l in lz},
                    repetitions=reps, leaves=kept,
                    negligible={l: dom.get("w_up", {}).get(l) for l in dom.get("dropped", [])},
-                   omitted_upper=float(dom.get("omitted_upper", 0.0)),
-                   dominance=dom,
-                   sources={f"{k[0]} {k[1]}": p.get("source") for k, p in parts.items()})
+                   omitted_upper=float(dom.get("omitted_upper", 0.0)), dominance=dom,
+                   sources={f"{k[0]} {k[1]}": p.get("source") for k, p in parts.items()},
+                   warnings={f"{k[0]} {k[1]}": p["warnings"] for k, p in parts.items()
+                             if p.get("warnings")})
         return out
 
     # ---- driver -------------------------------------------------------------

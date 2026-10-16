@@ -105,6 +105,15 @@ def test_dominance_bound_drops_only_negligible_leaves():
     assert len(dom3["dropped"]) == 1 and dom3["omitted_upper"] <= 0.003
 
 
+def test_bar_overlap():
+    rng = np.random.default_rng(8)
+    x0, x1 = rng.normal(size=2000), rng.normal(size=2000)
+    # identical ensembles (u1 = u0): overlap ~ 0.5; far apart: ~ 0
+    assert abs(H.bar_overlap(np.zeros(2000), np.zeros(2000), 0.0) - 0.5) < 1e-9
+    wf, wr = 20 * x0 - 200.0, -(20 * x1 + 200.0)
+    assert H.bar_overlap(wf, wr, H.bar(wf, wr)) < 0.01
+
+
 def test_committed_crossings_ignore_flicker():
     lab = np.array([0] * 10 + [1] + [0] * 10 + [1] * 10 + [0] * 10)[:, None]
     assert H.committed_crossings(lab, [0], [1], dwell=5) == (1, 1)
@@ -174,7 +183,8 @@ SMOKE = dict(integrated=False, lift_maxiter=20, n_explore=40, keep_ladder_every=
              n_disc_lanes=4, n_disc=40, disc_burn=5, disc_keep_every=2, msm_lag=1, tica_lag=1,
              n_micro=6, n_cross=1, dwell=1, acc_min=0.8, n_anchor_lanes=4, chunk=10,
              min_settle=10, max_settle=20, anchor_tol=1e9, ladder_tol=1e9, min_tours=0, n_prod=10,
-             sample_every=2, block=5, n_boot=5, explore_extend=20, dominance_boot=5)
+             sample_every=2, block=5, n_boot=5, ladder_patience=20, overlap_min=0.0,
+             dominance_boot=5)
 LADDER = dict(n_replicas=5, warmup_rounds=(16,), step_adapt_sweeps=8, batch_size=4,
               max_tree_depth=3)
 
@@ -230,8 +240,8 @@ def test_pipeline_two_regions_end_to_end(toy, tmp_path, monkeypatch, reuse):
     model, obs, sm = toy
     wd = str(tmp_path / "pipe2")
     monkeypatch.setattr(pl, "kinetic_sets", lambda trajs, **kw: _fake_sets(trajs, 2))
-    extra = (dict(ladder_reuse=True, ladder_min_frames=4) if reuse == "ladder"
-             else dict(ladder_reuse=False))
+    extra = (dict(ladder_min_frames=4) if reuse == "ladder"
+             else dict(ladder_min_frames=10 ** 6))         # no coverage: restricted runs alongside
     res = pl.run_scene_pipeline(obs, model, sm, workdir=wd, settings=dict(SMOKE, acc_min=0.6, **extra),
                                 ladder_kwargs=LADDER, verbose=0)
     assert res["status"] == "done"

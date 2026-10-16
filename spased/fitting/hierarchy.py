@@ -26,7 +26,8 @@ from scipy.special import expit, logsumexp
 
 __all__ = ["lda_fit", "lda_predict", "qda_fit", "qda_predict", "multiclass_qda_fit",
            "multiclass_qda_predict", "heldout_accuracy", "freeze_split", "committed_crossings",
-           "build_tree", "bar", "ladder_sum", "ladder_sum_ragged", "moving_blocks", "log_odds",
+           "build_tree", "bar", "bar_overlap", "ladder_sum", "ladder_sum_ragged",
+           "ladder_min_overlap", "moving_blocks", "log_odds",
            "anchor_gate", "ladder_gate", "leaf_log_z", "dominance", "combine_weights"]
 
 SHRINK = 0.1
@@ -227,6 +228,32 @@ def bar(w_f, w_r):
     return brentq(g, lo, hi)
 
 
+def bar_overlap(w_f, w_r, delta):
+    """Overlap of two neighbouring ensembles (the off-diagonal element of
+    MBAR's overlap matrix for two states): ``sum_n p0(x_n) p1(x_n) / N0`` over
+    the pooled samples, ``p1`` the mixture membership of state 1 given the BAR
+    estimate ``delta``. About 0.5 for identical ensembles at equal sample
+    sizes, near 0 for disjoint ones (pymbar warns below ~0.03)."""
+    w_f, w_r = np.asarray(w_f, float), np.asarray(w_r, float)
+    n0, n1 = len(w_f), len(w_r)
+    d = np.concatenate([w_f, -w_r])                   # u1 - u0 at every pooled sample
+    p1 = expit(d - delta + np.log(n1 / n0))
+    return float(np.sum(p1 * (1 - p1)) / n0)
+
+
+def ladder_min_overlap(V_by_rung, betas):
+    """Smallest neighbour overlap (:func:`bar_overlap`) along a ladder from
+    per-rung ``V`` samples (equal or unequal sizes)."""
+    betas = np.asarray(betas, float)
+    out = np.inf
+    for k in range(len(betas) - 1):
+        db = betas[k + 1] - betas[k]
+        v0, v1 = np.asarray(V_by_rung[k], float), np.asarray(V_by_rung[k + 1], float)
+        delta = bar(db * v0, -db * v1)
+        out = min(out, bar_overlap(db * v0, -db * v1, delta))
+    return float(out)
+
+
 def ladder_sum(V_list, betas, k0=0, k1=None):
     """``ln Z(betas[k1]) - ln Z(betas[k0])`` of a restricted ladder from its
     recorded ``V``: edge-wise BAR between neighbouring rungs, pooled over
@@ -290,10 +317,13 @@ def anchor_gate(in_child, group, tol=2.0, n_cross=20, dwell=5, n_boot=100, rng=N
             "log_odds": log_odds(in_child)}
 
 
-def ladder_gate(V_a, V_b, betas, tours, tol=2.0, min_tours=2, blk=50, n_boot=30, rng=None):
-    """Gate 2' of a restricted segment: the two start groups' ladder sums
-    agree (``|d| + 2 se < tol``, se by moving-block bootstrap) and each
-    ladder made ``>= min_tours`` bottom -> top tours."""
+def ladder_gate(V_a, V_b, betas, tours, tol=2.0, min_tours=2, blk=50, n_boot=30, rng=None,
+                overlap_min=0.03):
+    """Gate of a restricted segment run as two independently started ladders:
+    their ladder sums agree (``|d| + 2 se < tol``, se by moving-block
+    bootstrap) and every neighbour pair overlaps (``>= overlap_min``). Fewer
+    than ``min_tours`` bottom -> top tours is a warning, not a veto (round
+    trips are evidence of communication, neither necessary nor sufficient)."""
     rng = np.random.default_rng(0) if rng is None else rng
     sums, ses = [], []
     for V in (V_a, V_b):
@@ -301,8 +331,12 @@ def ladder_gate(V_a, V_b, betas, tours, tol=2.0, min_tours=2, blk=50, n_boot=30,
         ses.append(float(np.std([ladder_sum([V[moving_blocks(len(V), blk, rng)]], betas)
                                  for _ in range(n_boot)])))
     d, se = sums[0] - sums[1], float(np.hypot(*ses))
-    ok = bool(abs(d) + 2 * se < tol and min(tours) >= min_tours)
-    return {"d": float(d), "se": se, "sums": sums, "tours": list(tours), "ok": ok}
+    V_all = [np.concatenate([V_a[:, k], V_b[:, k]]) for k in range(V_a.shape[1])]
+    ov = ladder_min_overlap(V_all, betas)
+    ok = bool(abs(d) + 2 * se < tol and ov >= overlap_min)
+    warn = [f"{min(tours)} tours < {min_tours}"] if min(tours) < min_tours else []
+    return {"d": float(d), "se": se, "sums": sums, "tours": list(tours), "min_overlap": ov,
+            "ok": ok, "warnings": warn}
 
 
 # ---------------------------------------------------------------------------
