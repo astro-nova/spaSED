@@ -6,6 +6,11 @@ their photometric degeneracy ridges (young-dusty <-> old-clear, the delayed-tau
 tage-tau ridge, ...) in one step. Written for the region-crossing test in
 todo/mcmc_investigation_full.md (step 3); production defaults do not use it.
 
+Retired 2026-10-16: ``run_jax_nuts(transport_moves=...)``, the hook that ran
+these moves, was removed from :mod:`spased.fitting.jax_sampling` (git history
+up to driver revision 2026-10-16a has it). The builders below still work; a
+sampler applying the moves would have to be restored from there.
+
 Pipeline:
 
 1. :func:`find_degeneracies` -- detect degeneracy directions automatically,

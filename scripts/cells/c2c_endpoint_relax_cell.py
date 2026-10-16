@@ -17,7 +17,7 @@
 # a3b_agn_states_cold_real.npy, u4_agn_plan.pkl, c2_agn_roundtrip.pkl. Checkpoint c2c_agn_relax.pkl
 # (rerun to resume).
 import pickle, numpy as np, jax, jax.numpy as jnp
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 from spased.fitting.prior_draws import _as_prior_set
 from spased.fitting.diagnostics import summary_matrix
 

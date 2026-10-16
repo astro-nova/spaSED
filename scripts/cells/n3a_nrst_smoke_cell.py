@@ -5,7 +5,7 @@
 # for 16 chains with the batch-quantile rule; per-chain counts run each batch to its longest lane), the
 # conversion, and that weights and chains move. Not a test of exploration (too short).
 import pickle, numpy as np
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 import spased.dev.jax_st as jst
 
 assert TAG == "tng"

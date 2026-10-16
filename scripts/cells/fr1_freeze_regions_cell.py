@@ -22,7 +22,7 @@ from scipy.cluster.vq import kmeans2
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from tqdm.auto import tqdm
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 from spased.fitting.prior_draws import _as_prior_set
 from spased.fitting.diagnostics import summary_matrix
 from spased.likelihood.image_noise import image_noise

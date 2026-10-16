@@ -41,16 +41,12 @@ near a bound, a different prior for that parameter is the better fix.
 Further options
 ---------------
 
-Two more changes of coordinates are available, not part of the default
-set-up:
+One more change of coordinates is available, not part of the default
+set-up (global GMRF whitening, ``whiten_gmrf``, was retired on 2026-10-16: it
+made the likelihood-dominated geometry worse):
 
-* ``whiten_gmrf={name: λ}`` samples the listed parameters in a basis in which
-  the GMRF prior is diagonal (a 2D discrete cosine transform). It helps when a
-  strong GMRF prior dominates the faint regions; in the fit that motivated the
-  coarse correction it made the geometry worse, so check it with
-  ``assess_inverse_mass_matrix`` (passing the same ``whiten_gmrf``).
 * ``adapt_imm_with_mass_chol=True`` learns a diagonal mass matrix during
   warm-up on top of ``mass_chol``, which needs a warm-up long enough for the
   variance estimates to settle.
 
-Both are described in :doc:`/technical/fitting/preconditioning`.
+It is described in :doc:`/technical/fitting/preconditioning`.

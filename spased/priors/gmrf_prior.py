@@ -6,8 +6,9 @@
 - :func:`gmrf_prior_scale`, :func:`lambda_from_pixel_sigma`: the scale and a
   conversion from a pixel-to-pixel step in the parameter's own units.
 - :func:`gmrf_dct_eigenvalues`, :func:`gmrf_whiten_inverse`,
-  :func:`gmrf_whiten_forward`: the 2D-DCT non-centred reparameterisation used
-  by the JAX sampler (``whiten_gmrf``).
+  :func:`gmrf_whiten_forward`: the 2D-DCT basis of the GMRF (used for
+  approximate prior draws in :mod:`spased.dev.jax_smc`; the sampler's global
+  whitening reparameterisation was retired on 2026-10-16).
 """
 
 import numpy as np

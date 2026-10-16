@@ -24,7 +24,7 @@
 # Needs model, obs_list, sm, spatial_priors; pt_pilot_agn.pkl, a3b_agn_states_cold_real.npy,
 # u3_agn_plan.pkl, u3_agn_settle.pkl.
 import os, pickle, numpy as np
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 import spased.dev.jax_umbrella as ju
 from spased.fitting.diagnostics import summary_matrix
 

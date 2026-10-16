@@ -2,11 +2,16 @@
 experiments and are not part of the production pipeline
 (``todo/cleanup_review.md``; results in ``todo/history.md``).
 
-Kept importable for the experiment cells and for revisiting under the
-conditions recorded in the plan. Nothing in :mod:`spased.fitting`'s
-production path imports these modules except through the driver's
-development hooks (``transport=``, ``bias=``, ``extra_move=``).
+Kept importable for the experiment cells (``scripts/cells``) and for
+revisiting under the conditions recorded in the plan. The production
+package (:mod:`spased.fitting`) never imports from here.
 
+- :mod:`.jax_pt_dev`: the replica-exchange driver with its development hooks
+  (frozen copy of revision 2026-10-16a): transport swaps, CV restraints
+  (umbrella windows), extra moves, MAMS, ``hmc_length="adapt"``, pooled
+  metrics, preconditioner re-estimation, Gaussian references,
+  shared-parameter slices, photometric shared coupling, per-lane HMC lengths,
+  tempered transitions. Every experiment cell and the modules below use it.
 - :mod:`.jax_st`: non-reversible simulated tempering (NRST), BAR helpers.
 - :mod:`.jax_umbrella`: umbrella windows, MBAR, origin labels, CV selection.
 - :mod:`.jax_smc`: adaptive tempered SMC, prior-only NUTS draws
@@ -16,10 +21,6 @@ development hooks (``transport=``, ``bias=``, ``extra_move=``).
 - :mod:`.jax_pt_transport`: transport-assisted replica swaps.
 - :mod:`.jax_compensated`: compensated collective moves (maps A/B).
 - :mod:`.jax_chees`: ChEES adaptive HMC (never worked reliably).
-
-Development functions still living in core modules are re-exported here:
-``reestimate_preconditioners`` (per-band preconditioner re-estimation) and
-``tempered_transition_log_ratio`` (tempered transitions).
 """
 
 from .jax_chees import run_jax_chees
@@ -36,7 +37,7 @@ from .jax_st import (st_start_from_pt, simulated_tempering, run_simulated_temper
 from .jax_umbrella import (origin_labels, select_cv, quench_direction, umbrella_start,
                            mbar, overlap_matrix, window_check, adjust_kappa,
                            umbrella_analysis, analyze_umbrella_run)
-from ..fitting.jax_pt import reestimate_preconditioners, tempered_transition_log_ratio
+from .jax_pt_dev import reestimate_preconditioners, tempered_transition_log_ratio
 
 __all__ = ["run_jax_chees",
            "run_tempered_smc", "tempered_smc", "sample_joint_prior",

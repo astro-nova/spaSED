@@ -1161,7 +1161,6 @@ def _smooth_mode_basis(model, u_to_z, u_ref, n_modes=3):
 def _transforms(transforms):
     t = dict(transforms or {})
     return {"u_ref": t.get("u_ref"),
-            "whiten_gmrf": t.get("whiten_gmrf") or None,
             "mass_chol": t.get("mass_chol"),
             "shared_coupling": t.get("shared_coupling"),
             "coarse_correction": t.get("coarse_correction")}
@@ -1230,7 +1229,7 @@ def run_tempered_smc(observations, model, sps, spatial_priors=None,
     u_ref = tr["u_ref"] if tr["u_ref"] is not None else "init"
     lp_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
         observations, sps, spatial_priors=spatial_priors,
-        whiten_gmrf=tr["whiten_gmrf"], mass_chol=tr["mass_chol"],
+        mass_chol=tr["mass_chol"],
         shared_coupling=tr["shared_coupling"],
         coarse_correction=tr["coarse_correction"], u_ref=u_ref)
     dtype = _float_dtype()

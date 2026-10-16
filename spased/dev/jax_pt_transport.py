@@ -8,7 +8,7 @@ width, the moved state is atypical at its new temperature and the swap is
 rejected. A transport swap maps it on the way: with a map ``T`` from slot
 ``i`` to slot ``j``, the pair ``(x, y)`` becomes ``(T^-1 y, T x)``, accepted
 with the density ratio including the Jacobians (an involution, so exact for
-any fixed ``T``; :func:`spased.fitting.jax_pt._make_transport_pairs`).
+any fixed ``T``; :func:`spased.dev.jax_pt_dev._make_transport_pairs`).
 
 Maps come from one temperature-indexed family in a common coordinate system
 ``w`` (the sampling coordinates of one preconditioner band, the same for
@@ -108,7 +108,7 @@ def family_kind(family):
 
 def family_coords(family):
     """``(what, index)`` of the coordinate band (see
-    :func:`spased.fitting.jax_pt._coordinate_band`)."""
+    :func:`spased.dev.jax_pt_dev._coordinate_band`)."""
     c = family.get("coords")
     return ("band", int(family["band"])) if c is None else (str(c[0]), int(c[1]))
 
@@ -124,7 +124,7 @@ def family_static(family, dtype):
 def transport_pair_arrays(family, betas):
     """The maps of every neighbour pair ``(k, k + 1)`` of a ladder: ``(left,
     right)``, dicts of NumPy float32 arrays with leading axis ``k`` (N - 1),
-    as :func:`spased.fitting.jax_pt._transport_maps` takes them; the pair's
+    as :func:`spased.dev.jax_pt_dev._transport_maps` takes them; the pair's
     transport is ``T = A_right A_left^-1``. Affine families: each slot's own
     map. Curvature families: the surrogate at ``beta_k`` and at ``beta_k +
     alpha (beta_{k+1} - beta_k)`` with the pair's strength ``alpha``."""
@@ -343,7 +343,7 @@ def _coords_functions(target, coords, kind):
     the coordinate band ``coords``, and the driver's transport pair function
     for maps of ``kind`` (shared with :func:`replica_exchange` through the
     target's compiled cache)."""
-    from ..fitting.jax_pt import _band_parts, _make_transport_pairs, _coordinate_band
+    from .jax_pt_dev import _band_parts, _make_transport_pairs, _coordinate_band
     cache = target.setdefault("_compiled", {})
     band = _coordinate_band(target, coords)
     key = ("transport_fit",) + tuple(coords)
@@ -671,7 +671,7 @@ def fit_scene_pt_transport(result, observations, model, sps, spatial_priors=None
     target options the result was run with if not the defaults
     (``slice_moves``, ``regions``, ...; they only matter for reuse)."""
     from ..fitting.prior_draws import _as_prior_set
-    from ..fitting.jax_pt import _cached_scene_target
+    from .jax_pt_dev import _cached_scene_target
     if not np.allclose(np.asarray(result["theta_ref"]), np.asarray(model.theta),
                        rtol=0, atol=1e-6):
         raise ValueError("fit_scene_pt_transport: model.theta is not the result's reference "
@@ -724,7 +724,7 @@ def build_scene_curvature_transport(result, observations, model, sps, spatial_pr
         The family and an info dict (band, seconds, curvature summary).
     """
     from ..fitting.prior_draws import _as_prior_set
-    from ..fitting.jax_pt import _cached_scene_target
+    from .jax_pt_dev import _cached_scene_target
     from ..fitting.jax_sampling import estimate_gn_block_diag_imm_fast
     t0 = time.time()
     lvl = int(bool(verbose))

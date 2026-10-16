@@ -255,7 +255,7 @@ if len(m_ch) and len(o_ch):
 # ---- optional: ln L and prior terms at C2c's two stored states per lane ----
 if ENDPOINT_SPLIT:
     import jax, jax.numpy as jnp
-    import spased.fitting.jax_pt as jpt
+    import spased.dev.jax_pt_dev as jpt
     from spased.fitting.prior_draws import _as_prior_set
     with open(f"pt_pilot_{TAG}.pkl", "rb") as f:
         pt = pickle.load(f)

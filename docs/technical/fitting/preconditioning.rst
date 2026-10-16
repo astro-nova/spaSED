@@ -310,8 +310,9 @@ Parameters with several values per pixel are whitened per component, the DCT
 broadcasting over the component axis, which matches the GMRF's per-component
 smoothing.
 
-It is enabled per parameter with ``whiten_gmrf={name: λ}``. Two points
-determine how well it works:
+It was enabled per parameter with ``whiten_gmrf={name: λ}``; the option was
+retired on 2026-10-16 (it made the geometry of the likelihood-dominated fits
+worse; git history has it). Two points determined how well it worked:
 
 * **The strength must match the prior.** The whitening :math:`\lambda` should
   equal the ``GMRFPrior`` strength of that parameter (the same dimensionless

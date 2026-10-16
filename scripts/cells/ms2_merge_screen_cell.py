@@ -19,7 +19,7 @@ import pickle, time, numpy as np, jax
 from scipy.cluster.vq import kmeans2
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 
 assert TAG == "agn"
 BETA_T, N_SWEEP, KEEP, BUDGET_MIN, SEED19 = (0.015, 0.025, 0.04, 0.06), 400, 10, 60, 71

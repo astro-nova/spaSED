@@ -42,7 +42,7 @@
 # Saves g1a_agn_model_audit.pkl.
 import pickle, time, numpy as np, jax, jax.numpy as jnp
 from tqdm.auto import tqdm
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 from spased.fitting.prior_draws import _as_prior_set
 
 assert TAG == "agn"

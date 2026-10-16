@@ -100,7 +100,7 @@ print("\nreading: a scale move fits where the groups differ in level but keep sd
 
 if RUN_PROFILE:
     import jax, jax.numpy as jnp
-    import spased.fitting.jax_pt as jpt
+    import spased.dev.jax_pt_dev as jpt
     from spased.fitting.prior_draws import _as_prior_set
     assert getattr(model, "emulator", None) is not None, "set model.emulator (the pilot's emulator)"
     model.set_parameters(res["theta_ref"])

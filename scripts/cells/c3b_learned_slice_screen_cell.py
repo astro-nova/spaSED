@@ -36,7 +36,7 @@
 # Needs model (with the pilot's emulator), obs_list, sm, spatial_priors; pt_pilot_agn.pkl, u4_agn_plan.pkl,
 # a3b_agn.pkl, a3b_agn_states_cold_real.npy, c2_agn_roundtrip.pkl, c2c_agn_relax.pkl.
 import time, pickle, numpy as np, jax, jax.numpy as jnp
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 import spased.dev.jax_umbrella as ju
 from spased.fitting.prior_draws import _as_prior_set
 from spased.fitting.diagnostics import summary_matrix

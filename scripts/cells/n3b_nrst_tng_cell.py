@@ -10,7 +10,7 @@
 # round runs. The ESS ratio and origin memory at beta 0.01-0.1 (review2) are reported.
 # Expected from the diagnosis: ~2-3 tours in 3 h (walk at ~0.4x ideal diffusion), i.e. likely inconclusive.
 import os, time, pickle, numpy as np
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 import spased.dev.jax_st as jst
 
 assert TAG == "tng"

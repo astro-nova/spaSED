@@ -26,7 +26,7 @@
 #   "analyze" (CPU-safe, no sampling): the verdict again on the saved run, after SETTLE sweeps.
 # Scans are evaluation evidence, never a stop rule (plan Phase 3c).
 import os, pickle, time, numpy as np
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 import spased.dev.jax_umbrella as ju
 from spased.fitting.diagnostics import summary_matrix
 

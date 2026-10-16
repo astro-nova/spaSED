@@ -58,11 +58,11 @@ A JAX-based framework originally developed from [Prospector](https://github.com/
 
 ## Architecture
 
-spaSED has its own scene model and modular `SpectralModel`, parameter bookkeeping (`ParameterLayout`, field-shaped parameters), and image noise model (`IndependentGaussian`). It retains Prospector-derived prior distributions and conventions; `SpecModel`, `ProspectorParams`, and `NoiseModel` remain for the legacy 1D models. The scene model does not use these legacy classes, and Prospector itself is not an installation dependency. The 2D forward model and fitting are **JAX-only**:
+spaSED has its own scene model and modular `SpectralModel`, parameter bookkeeping (`ParameterLayout`, field-shaped parameters), and image noise model (`IndependentGaussian`). It retains Prospector-derived prior distributions and conventions. The upstream 1D models (`SpecModel`, `ProspectorParams`, emcee/dynesty fitting, results I/O) were retired on 2026-10-16 to `archive/legacy_1d/` (not packaged); `NoiseModel` stays only so pickled observations load. Prospector itself is not an installation dependency. The 2D forward model and fitting are **JAX-only**:
 
 - **JAX** (`JaxSceneModel` + `SpectralModel`): forward model is `jit`/`grad` compatible; sampling is BlackJAX NUTS via `run_jax_nuts`.
 
-The old numpy 2D backend (`SceneModel` + numpy `SpeculatorBasis`, for emcee/dynesty) was **removed** — it duplicated the forward model, only worked on small grids, and was never used in practice. emcee/dynesty remain available for upstream 1D Prospector models, just not for the 2D scene model.
+The old numpy 2D backend (`SceneModel` + numpy `SpeculatorBasis`, for emcee/dynesty) was **removed** — it duplicated the forward model, only worked on small grids, and was never used in practice.
 
 ### Precision (important for NUTS)
 
@@ -72,7 +72,7 @@ The JAX path runs in **float32 by default** (fast on GPU). Three things make flo
 2. **Reference centering** (`u_ref` in `build_log_posterior_fn`, `center_at_init=True` in `run_jax_nuts`/`run_jax_chees`): sampling coordinates become offsets from the reference (so leapfrog positions are O(1) instead of O(|L^T u_map|) ~ 1e3-1e4 where float32 updates quantize), and the data term is computed in delta-chi2 form (each summand O(1) instead of an O(1e4-1e6) total). Posterior unchanged; `result["log_posterior"]` is relative to the reference, with the constant in `result["lnp_offset"]`. `model.theta` must be the reference before sampling (`prepare_sampling` leaves it at the Jacobian-adjusted mode). When resuming from `warmup_result` / `continue_from`, the stored `u_ref` and transforms are reused automatically (the stored reference wins over `model.theta`).
 3. The intrinsic float32 floor: predicted fluxes carry ~1e-5 relative rounding (`exp` of the log-spectrum + fp32 accumulation over the wavelength grid), i.e. ~1e-5·SNR per pixel in chi units. With max-pixel SNR ≲ few hundred this contributes ≪1 to the energy error and float32 mixes; for SNR ≳ few thousand the accumulated energy noise approaches O(1). Before reaching for float64, note that SNR ≳ 100 per pixel already exceeds the **speculator emulator's ~1% accuracy** — such data should carry an `error_floor` (~0.01–0.02, see `ImageObservation`) on statistical grounds anyway, which as a side effect caps SNR and keeps float32 comfortably inside budget.
 
-For float64, enable at the top of your script **before importing the model**: `import jax; jax.config.update("jax_enable_x64", True)`. All dtype-sensitive arrays go through `_float_dtype()` (in `jax_scene_model.py`, `jax_speculator_basis.py`, `priors/gmrf_prior.py`, `priors/agn_prior.py`, `jax_sampling.py`, `jax_chees.py`, `diagnostics.py`), which returns float64 when x64 is enabled and float32 otherwise. `spased.spectral` does not use `_float_dtype()`: it builds its arrays at JAX's default float, which follows the same x64 switch (fine at float32; float64 runs of the full model don't fit on the GPU anyway). `run_jax_nuts` reports tree-depth saturation; if it's still high despite centering + `mass_chol`, check the geometry with `assess_inverse_mass_matrix` (Lanczos) and add a `coarse_correction` (below).
+For float64, enable at the top of your script **before importing the model**: `import jax; jax.config.update("jax_enable_x64", True)`. All dtype-sensitive arrays go through `_float_dtype()` (in `jax_scene_model.py`, `jax_speculator_basis.py`, `priors/gmrf_prior.py`, `priors/agn_prior.py`, `jax_sampling.py`, `diagnostics.py`, the `spased.dev` modules), which returns float64 when x64 is enabled and float32 otherwise. `spased.spectral` does not use `_float_dtype()`: it builds its arrays at JAX's default float, which follows the same x64 switch (fine at float32; float64 runs of the full model don't fit on the GPU anyway). `run_jax_nuts` reports tree-depth saturation; if it's still high despite centering + `mass_chol`, check the geometry with `assess_inverse_mass_matrix` (Lanczos) and add a `coarse_correction` (below).
 
 ### Forward Model Pipeline (per likelihood call)
 
@@ -122,20 +122,19 @@ spased/
                             # recomputed from the exact model at the current shared values;
                             # build/validate/emulator_log_weights;
                             # model.emulator = emu replaces the SED step in the forward model
-    parameters.py           # ProspectorParams (1D models only; the scene model uses ParameterLayout)
-    sedmodel.py             # SpecModel (original 1D model)
+    transforms.py           # Prospector parameter transforms (logsfr_ratios_to_masses, ...; used by fsps_components)
+    priors.py, priors_beta.py, jax_priors.py, spatial_priors.py   # shims for spased.priors
   priors/                   # own package (old spased.models.{priors,priors_beta,jax_priors,spatial_priors} are shims)
     distributions.py        # 1D prior distributions (TopHat, Normal, ClippedNormal, LogUniform, StudentT, ...)
     parameter_prior.py      # JAX densities of the 1D distributions (build_log_prior; allow-list)
     scales.py               # prior_half_width: the prior scale for GMRF lambda and MAP coordinates
     beta.py, prior_data/    # Prospector-beta population priors (import explicitly; needs astropy)
     base.py                 # SpatialPrior (interface: log_prior(params, layout), params = field-shaped maps), SpatialPriorSet
-    gmrf_prior.py           # GMRFPrior, gmrf_prior_scale, lambda_from_pixel_sigma, GMRF whitening helpers
+    gmrf_prior.py           # GMRFPrior, gmrf_prior_scale, lambda_from_pixel_sigma, GMRF DCT helpers
     agn_prior.py            # RadialAGNPrior (centre fixed or shared agn_yc/agn_xc), agn_center_config
                             # new spatial priors: <name>_prior.py subclassing SpatialPrior, exported in priors/__init__
   observation/
     image_observation.py    # ImageObservation (2D image data, one per filter)
-    observation.py          # Base Observation, Photometry, Spectrum, Lines (1D)
   spectral/                 # modular per-pixel spectral model (xp-generic; used with JAX in the scene model)
     base.py                 # SpectralModel, Emitter/Stage/Derived, quantity resolution, ties, param_ties, scene_configs
     speculator.py           # SpeculatorContinuum (stock networks; intrinsic mode + young split; max_resolution)
@@ -157,13 +156,24 @@ spased/
     data/                   # shipped .npz tables (nebular, young stars, DL07, torus)
   sources/
     jax_speculator_basis.py # JaxSpeculatorBasis (legacy emulator-only source, JAX)
-    galaxy_basis.py         # FSPS-based sources (original 1D)
     fsps_components.py      # FSPS age-bin / legacy component spectra for component_sed
+    galaxy_basis.py         # FastStepBasis (FSPS; used by fsps_components)
+    constants.py, agn_data/ # physical constants; AGN template tables (read by spectral/agn.py)
   likelihood/
-    likelihood.py           # compute_lnlike, compute_chi (thin wrappers on noise model)
-    noise_model.py          # NoiseModel, NoiseModelCov, NoiseModelKDE (1D)
+    noise_model.py          # NoiseModel (kept so pickled observations with the old default load)
     image_noise.py          # IndependentGaussian (the scene likelihood's image noise model), image_noise(obs)
   fitting/                  # production API (spased.fitting exports only this; experiments: spased/dev/)
+    pipeline.py             # run_scene_pipeline: the resumable five-stage global pipeline (v1 POC; spec in
+                            # todo/cleanup_review.md C4-C6): init (integrated nested sampling -> lifted seeds),
+                            # exploration ladder + fixed-beta discovery lanes, kinetic sets / tree / frozen
+                            # regions, anchors + restricted ladders (gated, fresh production windows), region
+                            # weights + per-sample weights or an explicit incomplete result; PIPELINE_SETTINGS;
+                            # state + checkpoints in workdir
+    integrated.py           # integrated photometry, one-zone model, nested_draws (dynesty), select_seeds, lift,
+                            # fit_amplitudes
+    msm.py                  # TICA, microstates, reversible MSM, PCCA; kinetic_sets (gap rule, one set allowed)
+    hierarchy.py            # LDA/QDA, held-out by lane, committed crossings, build_tree, BAR / ladder_sum,
+                            # gates, leaf_log_z, combine_weights
     production.py           # PRODUCTION_SETTINGS (the measured baseline: HMC, NUTS-calibrated length x 0.25,
                             # low-rank per-slot metric, independence proposals, slices, adaptive ladder),
                             # run_production_ladder (run_replica_exchange with them; refuses dev options;
@@ -185,10 +195,7 @@ spased/
                             # clear_kernel_cache() after editing model code), build_tempered_preconditioners
                             # (Gauss-Newton curvature, amplitude map; shared block K = 0), pt_report,
                             # project_pt_cost, pt_feasibility, compare_pt_runs, pt_emulator_check.
-                            # Development hooks still in the driver (C3 of the cleanup): transport=,
-                            # bias= (umbrella), extra_move=, metric_pool, hmc_length="adapt", MAMS,
-                            # reestimate= / reestimate_preconditioners, reference={"gaussian_u": ...},
-                            # shared_slices, shared_coupling="photometric" (K != 0)
+                            # No development hooks (retired 2026-10-16; dev/jax_pt_dev.py has them)
     prior_draws.py          # exact joint prior draws (draw_exact_prior, _exact_prior_plan): uniform shared
                             # params, box-truncated GMRF maps (DCT rejection), radial AGN maps; _as_prior_set
     jax_sampling.py         # MAP (run_jax_optimize, run_multistart_optimize), prepare_sampling,
@@ -196,15 +203,20 @@ spased/
                             # slice patterns and slice sweeps, run_jax_nuts
     diagnostics.py          # profile_forward_model, diagnose_posterior, compare_chains, split_rhat,
                             # summary_matrix (regional-mean summaries used by the driver)
-    fitting.py, ensemble.py, minimizer.py, nested.py   # legacy 1D (upstream Prospector) fitting
   dev/                      # experimental code, not in the production path (importable for the cells;
-                            # spased.dev re-exports it; tests in tests/dev/)
+                            # spased.dev re-exports it; tests in tests/dev/; every experiment cell
+                            # imports the driver as `import spased.dev.jax_pt_dev as jpt`)
+    jax_pt_dev.py           # frozen copy of the driver at revision 2026-10-16a WITH the hooks:
+                            # transport=, bias= (umbrella windows), extra_move=, MAMS, hmc_length=
+                            # "adapt", metric_pool, reestimate= / reestimate_preconditioners,
+                            # reference={"gaussian_u"}, shared_slices, photometric shared coupling,
+                            # per-lane HMC lengths, tempered_transition_log_ratio; not maintained
     jax_st.py               # non-reversible simulated tempering (NRST; todo/n3_nrst_design.md), BAR helpers
     jax_umbrella.py         # umbrella windows: origin labels, CV selection (quench_direction), MBAR,
                             # window_check, umbrella_analysis (uses the driver's bias= hook)
     jax_smc.py              # tempered SMC, prior-only NUTS draws (sample_joint_prior), region classifier
     jax_batched.py          # run_batched_nuts (lockstep NUTS at fixed betas), compare_starts
-    jax_transport.py        # ridge-transport moves for run_jax_nuts (find_degeneracies, build_ridges)
+    jax_transport.py        # ridge-transport builders (find_degeneracies, build_ridges); their run_jax_nuts hook is retired
     jax_pt_transport.py     # transport-assisted swaps (affine family, curvature prototype; transport= hook)
     jax_compensated.py      # compensated collective moves, maps A/B (extra_move= hook)
     jax_chees.py            # ChEES adaptive HMC -- never worked reliably; not maintained
@@ -214,7 +226,7 @@ spased/
 
 Parameters split into **shared** (global, e.g., redshift) and **spatial** (per-pixel, e.g., logmass, dust). `JaxSceneModel.layout` (a `ParameterLayout`) stores each in its **field shape**: shared `(N,)`, spatial `(n_y, n_x)`, or `(n_y, n_x, N)` with `N` components per pixel. `model.params` holds the current values in those shapes; `get_pixel_map` returns a copy. Priors are **not tiled**: a scalar or per-component prior broadcasts over the field, and a spatially varying prior may give its parameters as `(n_y, n_x[, N])` grids. Spatial priors receive the same field-shaped dict (`log_prior(params, layout)`).
 
-Flattening is confined to the numerical boundary, the free-parameter vector `theta` (`layout.pack`/`unpack`, `theta_index`). Its order is a storage contract: free params in declaration order, shared first, each a contiguous block holding its field in C order (pixel-major, row-major grid, components last). This is identical to the old `ProspectorParams`-tiled order, so saved samples, `mass_chol` blocks and `warmup_result`s stay valid; `tests/test_parameter_layout.py` checks it against `ProspectorParams`. Don't flatten a dict of fields with `jax.flatten_util.ravel_pytree` (it sorts keys). Prior bounds, prior scales and the JAX log prior come only from the layout (`bounds`, `prior_scales`, `build_log_prior`). Fixed params enter the forward model at their configured `init`.
+Flattening is confined to the numerical boundary, the free-parameter vector `theta` (`layout.pack`/`unpack`, `theta_index`). Its order is a storage contract: free params in declaration order, shared first, each a contiguous block holding its field in C order (pixel-major, row-major grid, components last). This is identical to the old `ProspectorParams`-tiled order, so saved samples, `mass_chol` blocks and `warmup_result`s stay valid. Don't flatten a dict of fields with `jax.flatten_util.ravel_pytree` (it sorts keys). Prior bounds, prior scales and the JAX log prior come only from the layout (`bounds`, `prior_scales`, `build_log_prior`). Fixed params enter the forward model at their configured `init`.
 
 **`logmass` vs `mass`**: The model accepts `logmass` (log10 Msun) as a spatial parameter. When present, the forward model uses it directly (`logmass * ln10` instead of `log(10**logmass)`), producing exact gradients and equalizing parameter scales. Use `initialize_logmass_from_image()` to set spatially varying initial values from a reference-band Sersic fit.
 
@@ -239,16 +251,16 @@ docs/guide/fitting/):
 
 `JaxSceneModel.build_log_posterior_fn` accepts opt-in reparameterizations that reshape the posterior geometry seen by NUTS (the posterior itself is unchanged; samples are still returned in physical units):
 
-- **`whiten_gmrf={name: lam, ...}`**: 2D-DCT-based non-centered reparameterization for spatial parameters with a GMRF prior. Diagonalizes the Neumann Laplacian of the GMRF, absorbing the prior's spatial correlation structure into a change of variables. Supports `n_per_pixel >= 1` (multi-component params like `logsfr_ratios` are whitened per component, broadcasting the DCT over the component axis). Decorrelation is exact for unbounded bijections; for bounded bijections it's approximate (warning emitted; change of variables remains exact, posterior unbiased). Helpers: `gmrf_dct_eigenvalues`, `gmrf_whiten_inverse`, `gmrf_whiten_forward` in `priors/gmrf_prior.py`.
+- **GMRF whitening** (`whiten_gmrf`) was retired on 2026-10-16: it made the likelihood-dominated geometry worse. The DCT helpers in `priors/gmrf_prior.py` remain.
 - **`mass_chol`**: per-pixel block-diagonal stretch `u = L^{-T} w` on the spatial parameter axis. Captures intra-pixel parameter correlations (mass-age-dust degeneracies). Estimate via `estimate_block_diag_inverse_mass_matrix` in `jax_sampling.py` (Hutchinson with structured Rademacher: `E[(Hv)_i v_i^T] = H_ii`, then per-pixel Cholesky). When `mass_chol` is supplied without an explicit IMM, `run_jax_nuts` defaults to identity IMM with step-size-only adaptation.
 
-- **`shared_coupling`** (experimental, requires `mass_chol`, not with `whiten_gmrf`): extends the block transform to the free shared params: `u_s = L_S^{-T} w_s`, `u_i = L_i^{-T} w_i - K_i u_s`. `K_i` is the per-pixel change that compensates a shared change at the **photometry level** (damped weighted LS `G_i K_i ≈ h_i`; exact before the PSF ⇒ exact in every image), so shared steps follow the global shared/pixel degeneracy (e.g. mass-to-light). `L_S = chol(S)`, with `S` the Rayleigh-Ritz curvature along `e_s - K e_s` (GN Gram matrix of the residual photometry through PSF+rebin, plus exact prior HVPs, PSD-clipped). Never use `A - B^T D_block^{-1} B`: with block-diagonal `D` it is not a Schur complement (PSF/GMRF couple pixels) and is indefinite by ~the PSF area. Build with `estimate_gn_block_diag_imm_fast(..., shared_coupling=True)` → `info["shared_coupling"]` (diagnostics: `step_gain`, `residual_fraction`, `k_regularized_fraction`). `S ≥ S_true` only within that curvature model — no guarantee on the full geometry; A/B on ESS/s. `run_jax_nuts` stores the full transform in `warmup_result` and reuses/validates it on resume.
+- **`shared_coupling`** (experimental, requires `mass_chol`): extends the block transform to the free shared params: `u_s = L_S^{-T} w_s`, `u_i = L_i^{-T} w_i - K_i u_s`. `K_i` is the per-pixel change that compensates a shared change at the **photometry level** (damped weighted LS `G_i K_i ≈ h_i`; exact before the PSF ⇒ exact in every image), so shared steps follow the global shared/pixel degeneracy (e.g. mass-to-light). `L_S = chol(S)`, with `S` the Rayleigh-Ritz curvature along `e_s - K e_s` (GN Gram matrix of the residual photometry through PSF+rebin, plus exact prior HVPs, PSD-clipped). Never use `A - B^T D_block^{-1} B`: with block-diagonal `D` it is not a Schur complement (PSF/GMRF couple pixels) and is indefinite by ~the PSF area. Build with `estimate_gn_block_diag_imm_fast(..., shared_coupling=True)` → `info["shared_coupling"]` (diagnostics: `step_gain`, `residual_fraction`, `k_regularized_fraction`). `S ≥ S_true` only within that curvature model — no guarantee on the full geometry; A/B on ESS/s. `run_jax_nuts` stores the full transform in `warmup_result` and reuses/validates it on resume.
   **Measured status (2026-10-06):** the fixed K ≠ 0 photometric coupling was neutral against K = 0 in the AGN host relaxation screen at β ≈ 0.02 and 1. It remains experimental, not the production default. This fixed-reference transform is distinct from the state-dependent compensated moves tested in the history; its API description is not a work order to repeat the completed comparison.
 - **`coarse_correction`**: coarse-grid (two-level) correction in front of `mass_chol`, `z = T y`, `T = I + V (S^{-1/2} - I) V^T`, with `V` piecewise constant over `patch x patch` cells (one column per block slot and cell, `coarse_patch_basis`) and `S = V^T A V` the coarse curvature in the `mass_chol` coordinates (`estimate_coarse_correction`, one HVP per coarse unknown, ~1000 for 5 params on 69x69; `curvature="gauss-newton"` (default in `build_tempered_preconditioners`) uses `J^T W J` + PSD-projected prior/Jacobian for builds away from a mode; `S` is regularized: non-positive eigenvalues keep the per-pixel metric, positive ones floored at `1/max_stretch²`, default stretch ≤ 30). Per-pixel blocks miss curvature that adds up over many pixels (PSF-coupled smooth modes, GMRF-held soft modes in faint regions); in the investigated fit `mass_chol` alone left cond >= 3.8e3 and saturated trees, with T cond ~120. Build `mass_chol` and T at the same reference; stored/validated in `warmup_result`.
-- **`u_ref`** (or `center_at_init=True` in `run_jax_nuts`): affine recentering of the sampling space on a reference point plus delta-chi2 evaluation of the data term. Pure numerics — see the Precision section. Composition order: `u = u_ref + whiten(mass_transform(T(s)))`.
+- **`u_ref`** (or `center_at_init=True` in `run_jax_nuts`): affine recentering of the sampling space on a reference point plus delta-chi2 evaluation of the data term. Pure numerics — see the Precision section. Composition order: `u = u_ref + mass_transform(T(s))`.
 - **Reference point**: when the physical MAP puts parameters on prior bounds (common for prior-dominated spatial params), use `run_jax_optimize(..., jacobian=True)` started from the MAP: the optimum of the sampler-coordinate density, interior, with clean geometry. Find the MAP itself with `run_multistart_optimize` (staged, dispersed starts): a single run from the pipeline init can stop in a narrow local optimum. Compare chains from distinct optima/dispersed starts with `diagnostics.compare_chains`; NUTS does not cross between well-separated posterior regions.
 
-The whitening and block transforms act on perpendicular axes of the spatial-param array (spatial vs parameter) and may be combined; they commute only if the per-pixel blocks are identical, so the code applies the block stretch first, then the whitening. The centering shift composes outermost with either. See `docs/technical/fitting/preconditioning.rst` for the algorithmic discussion.
+The centering shift composes outermost. See `docs/technical/fitting/preconditioning.rst` for the algorithmic discussion.
 
 ### GMRF smoothing strength (`lambda`)
 
@@ -256,9 +268,9 @@ The whitening and block transforms act on perpendicular axes of the spatial-para
 
 - `lambda = 100` → steps of ≲ 0.1 prior widths; `lambda ≈ 1` → essentially **no** smoothing.
 - For a step in the parameter's own units use `lambda_from_pixel_sigma(sigma, prior)` = `(s / sigma)²`; e.g. `logmass` with `TopHat(4, 12)` (s = 2.73 dex) and 0.1 dex steps → `lambda ≈ 750`.
-- `GMRFPrior.precision(name, layout)` gives the physical-units precision `lambda / s²` per component; the whitening and the GN/IMM curvature use it internally.
+- `GMRFPrior.precision(name, layout)` gives the physical-units precision `lambda / s²` per component; the GN/IMM curvature uses it internally.
 
-This replaced the old physical-units `lambda` (2026-09-26): a value from an older script corresponds to `lambda_old * s²` now. When `whiten_gmrf` is used, its `lam` per parameter **must match** the `GMRFPrior` smoothing for that parameter (the same dimensionless value; it is converted with the same `s`).
+This replaced the old physical-units `lambda` (2026-09-26): a value from an older script corresponds to `lambda_old * s²` now.
 
 ## Conventions
 
@@ -276,8 +288,8 @@ This replaced the old physical-units `lambda` (2026-09-26): a value from an olde
 python -m pytest tests/
 ```
 
-The suite covers only the sampler code still under development: `test_replica_exchange.py` (NRPT driver, production configuration: HMC + low-rank metric + slice moves; toy targets with known answers, exact stop/resume, scene smoke tests, `run_production_ladder` + manifest) and `test_slice_moves.py`; `tests/dev/` tests the development modules: `test_simulated_tempering.py` (NRST), `test_umbrella.py` (bias hook, MBAR, umbrella analysis). Tests of finished or abandoned functionality (spectral modules, FSPS parity, emulator, amplitude map, scene contracts, upstream 1D Prospector, transport, SMC, compensated moves, shared coupling) were removed on 2026-10-09 and live in git history (commit `c7e99de`); restore one with `git show c7e99de:tests/<file>` when that code changes again. Built tables live in `$SPASED_DATA` (default `~/.spased`): `python scripts/build_spased_data.py prospector-alpha --zred <z>`. `sedpy` on PyPI is a different package; install `astro-sedpy`.
+The suite covers only the sampler code still under development: `test_pipeline.py` (msm/hierarchy known answers; the end-to-end toy smoke test with resume), `test_replica_exchange.py` (NRPT driver, production configuration: HMC + low-rank metric + slice moves; toy targets with known answers, exact stop/resume, scene smoke tests, `run_production_ladder` + manifest) and `test_slice_moves.py`; `tests/dev/` tests the development modules against `spased.dev.jax_pt_dev`: `test_pt_dev.py` (shared slices, pooled metric, extra moves, block regularization), `test_simulated_tempering.py` (NRST), `test_umbrella.py` (bias hook, MBAR, umbrella analysis). Tests of finished or abandoned functionality (spectral modules, FSPS parity, emulator, amplitude map, scene contracts, upstream 1D Prospector, transport, SMC, compensated moves, shared coupling) were removed on 2026-10-09 and live in git history (commit `c7e99de`); restore one with `git show c7e99de:tests/<file>` when that code changes again. Built tables live in `$SPASED_DATA` (default `~/.spased`): `python scripts/build_spased_data.py prospector-alpha --zred <z>`. `sedpy` on PyPI is a different package; install `astro-sedpy`.
 
 ## Dependencies
 
-Core (`pip install -e .`): numpy, scipy, astropy, matplotlib, astro-sedpy, tqdm, jax, blackjax — newest versions by default. Extras: `fsps`, `test`, `legacy` (emcee/dynesty/h5py), `speculator` (training only: TF 2.13.1 + TFP 0.21.0 pin Python 3.10, numpy 1.24.3, jax 0.4.30, blackjax 1.2.5 — a tested set). Fitting never needs TensorFlow or the speculator package. `conda_install.sh [--speculator] [--gpu cuda12|cuda13] [--fsps]` builds either environment.
+Core (`pip install -e .`): numpy, scipy, astropy, matplotlib, astro-sedpy, tqdm, jax, blackjax — newest versions by default. Extras: `fsps`, `test`, `speculator` (training only: TF 2.13.1 + TFP 0.21.0 pin Python 3.10, numpy 1.24.3, jax 0.4.30, blackjax 1.2.5 — a tested set). Fitting never needs TensorFlow or the speculator package. `conda_install.sh [--speculator] [--gpu cuda12|cuda13] [--fsps]` builds either environment.

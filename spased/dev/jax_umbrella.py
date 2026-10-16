@@ -7,7 +7,7 @@ A[:, j]`` (``A`` the run's summary matrix: regional field means in physical
 coordinates and shared parameters), reweighted by MBAR into the CV's free
 energy ``F(s)`` at that temperature, with the checks the plan's verdict needs.
 
-The restrained chains themselves run in :func:`spased.fitting.jax_pt.replica_exchange`
+The restrained chains themselves run in :func:`spased.dev.jax_pt_dev.replica_exchange`
 (``exchange=False`` with ``bias=...``; one compiled kernel serves every
 window). This module is NumPy only:
 
@@ -414,7 +414,7 @@ def window_starts(result, slot, cv_values_fn, centers, burn=0.2, min_states=None
 def umbrella_start(result, slot, starts, centers, kappa, cv, phase="warmup",
                    keep_adaptation=True):
     """A ``continue_from`` for the restrained chains: every chain at the
-    temperature of ``slot`` (:func:`~spased.fitting.jax_pt.fixed_temperature_start`;
+    temperature of ``slot`` (:func:`~spased.dev.jax_pt_dev.fixed_temperature_start`;
     ``phase="warmup"``: step sizes, metric and integration times re-adapted
     per window, as the plan asks, starting from the slot's adapted ones with
     ``keep_adaptation``; from scratch without it, which at hot slots costs
@@ -427,7 +427,7 @@ def umbrella_start(result, slot, starts, centers, kappa, cv, phase="warmup",
     ``run_replica_exchange(..., continue_from=start, exchange=False,
     trace_every=1)``; the bias is inherited. The chain labels (``window``,
     ``group``) travel in the bias record."""
-    from ..fitting.jax_pt import fixed_temperature_start
+    from .jax_pt_dev import fixed_temperature_start
     th = np.asarray(starts["theta"])
     win = np.asarray(starts["window"], dtype=int)
     n = len(th)
@@ -986,7 +986,7 @@ def umbrella_analysis(S, cv, center, kappa, window, group, names=None, block=25,
 
 def analyze_umbrella_run(result, settle=100, **kw):
     """:func:`umbrella_analysis` of a restrained run of
-    :func:`~spased.fitting.jax_pt.run_replica_exchange` (``trace_every=1``),
+    :func:`~spased.dev.jax_pt_dev.run_replica_exchange` (``trace_every=1``),
     dropping the first ``settle`` production sweeps."""
     if int(result["settings"].get("trace_every", 1)) != 1:
         raise ValueError("analyze_umbrella_run: run with trace_every=1 (every sweep's summaries)")

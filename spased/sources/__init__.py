@@ -1,12 +1,6 @@
-from .galaxy_basis import *
-from .agnssp_basis import *
+"""Physical constants and the legacy emulator-only scene source
+(:class:`JaxSpeculatorBasis`; the scene model's default is a
+:class:`spased.spectral.SpectralModel`)."""
+from .jax_speculator_basis import JaxSpeculatorBasis
 
-# The 2D speculator basis is JAX-only (the numpy backend was removed).
-try:
-    from .jax_speculator_basis import *
-except ImportError:
-    pass
-
-__all__ = ["CSPSpecBasis", "SSPBasis",
-           "FastStepBasis", "AGNSSPBasis",
-           "JaxSpeculatorBasis"]
+__all__ = ["JaxSpeculatorBasis"]

@@ -43,7 +43,7 @@
 # skip finished repetitions).
 import os, time, pickle, numpy as np, jax, jax.numpy as jnp
 from tqdm.auto import tqdm
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 import spased.dev.jax_umbrella as ju
 from spased.fitting.prior_draws import _as_prior_set
 from spased.fitting.diagnostics import summary_matrix

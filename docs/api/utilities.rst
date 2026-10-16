@@ -54,18 +54,6 @@ model inherits from Prospector.
 Inherited from Prospector
 -------------------------
 
-.. py:module:: spased.models.parameters
-
-.. py:class:: ProspectorParams(configuration, verbose=True, param_order=None, **kwargs)
-
-   Prospector's parameter handling, used by the 1D models (the scene model
-   has its own
-   :py:class:`~spased.models.parameter_layout.ParameterLayout`). It keeps the
-   configuration (``config_dict``), the free-parameter vector (``theta``) and
-   its index (``theta_index``, ``ndim``), the dictionary of all parameter
-   values (``params``), and methods such as ``set_parameters(theta)``,
-   ``theta_labels()`` and ``theta_bounds()``.
-
 .. py:module:: spased.likelihood.noise_model
 
 .. py:class:: NoiseModel(frac_out_name="f_outlier", nsigma_out_name="nsigma_outlier")

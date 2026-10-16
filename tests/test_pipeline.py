@@ -1,0 +1,221 @@
+"""The global-sampling pipeline (spased.fitting.pipeline) and its numpy pieces.
+
+Unit tests with known answers for the kinetic-set rule (spased.fitting.msm)
+and the weight machinery (spased.fitting.hierarchy); then the benchmark-free
+end-to-end smoke test on the toy scene of test_replica_exchange.py: every
+stage, a stop and resume between stages, sample storage, weight
+normalization and partition coverage (the readiness gate of
+todo/cleanup_review.md, C4-C6).
+"""
+import numpy as np
+import pytest
+
+from spased.fitting import hierarchy as H
+from spased.fitting.msm import kinetic_sets
+
+
+# ---------------------------------------------------------------------------
+# kinetic sets
+# ---------------------------------------------------------------------------
+
+def _switching(n_lanes, n_t, p_switch, sep, rng, d=3):
+    """Lanes switching rarely between two well-separated Gaussian states."""
+    trajs, states = [], []
+    for _ in range(n_lanes):
+        s = np.zeros(n_t, int)
+        s[0] = rng.integers(2)
+        for t in range(1, n_t):
+            s[t] = 1 - s[t - 1] if rng.uniform() < p_switch else s[t - 1]
+        x = rng.normal(size=(n_t, d))
+        x[:, 0] += sep * s
+        trajs.append(x)
+        states.append(s)
+    return trajs, states
+
+
+def test_kinetic_sets_finds_two_metastable_states():
+    rng = np.random.default_rng(0)
+    trajs, states = _switching(8, 600, 0.002, 8.0, rng)
+    ks = kinetic_sets(trajs, lag=5, tica_lag=5, n_micro=20, gap_min=10.0)
+    assert ks["n_sets"] == 2 and ks["gap"] >= 10
+    lab, st = np.concatenate(ks["labels"]), np.concatenate(states)
+    agree = max(np.mean(lab == st), np.mean(lab == 1 - st))
+    assert agree > 0.97
+
+
+def test_kinetic_sets_allows_one_set():
+    """Fast-mixing data: no spectral gap, so one set (FR1b's largest-gap rule
+    would have forced two)."""
+    rng = np.random.default_rng(1)
+    trajs = [rng.normal(size=(500, 3)) for _ in range(8)]
+    ks = kinetic_sets(trajs, lag=5, tica_lag=5, n_micro=20, gap_min=10.0)
+    assert ks["n_sets"] == 1 and ks["split_by"] is None
+
+
+def test_kinetic_sets_disconnected_lanes_are_separate():
+    rng = np.random.default_rng(2)
+    trajs = [rng.normal(size=(400, 3)) + (20.0 if k % 2 else 0.0) for k in range(8)]
+    ks = kinetic_sets(trajs, lag=5, tica_lag=5, n_micro=20)
+    assert ks["n_sets"] == 2 and "components" in ks["split_by"]
+
+
+# ---------------------------------------------------------------------------
+# weight machinery
+# ---------------------------------------------------------------------------
+
+def test_bar_and_ladder_sum_on_a_tempered_gaussian():
+    """prior N(0, s^2), V = -x^2 / 2: ln Z(beta) = -0.5 ln(1 + beta s^2)."""
+    rng = np.random.default_rng(3)
+    s = 3.0
+    betas = np.geomspace(0.01, 1.0, 12)
+    sd = 1.0 / np.sqrt(1.0 / s ** 2 + betas)
+    V = -0.5 * (rng.normal(size=(4000, len(betas))) * sd) ** 2
+    est = H.ladder_sum([V], betas)
+    truth = -0.5 * np.log1p(s ** 2) + 0.5 * np.log1p(0.01 * s ** 2)
+    assert abs(est - truth) < 0.05, (est, truth)
+
+
+def test_committed_crossings_ignore_flicker():
+    lab = np.array([0] * 10 + [1] + [0] * 10 + [1] * 10 + [0] * 10)[:, None]
+    assert H.committed_crossings(lab, [0], [1], dwell=5) == (1, 1)
+
+
+def test_tree_merges_by_measured_communication():
+    """Leaves 0 and 1 exchange at the colder rung, 2 joins only at the hot one."""
+    rng = np.random.default_rng(4)
+
+    def lanes(pairs, n_t=400):
+        out = np.zeros((n_t, 8), int)
+        for j in range(8):
+            a, b = pairs[j % len(pairs)]
+            x = a
+            for t in range(n_t):
+                if t % 20 == 0:
+                    x = b if x == a else a
+                out[t, j] = x
+        return out
+    hot = lanes([(0, 2), (1, 2), (0, 1)])
+    cold = lanes([(0, 1)])
+    tree = H.build_tree([0, 1, 2], [hot, cold], [0.05, 0.5], n_cross=5, dwell=5)
+    assert tree["roots"] == [4]
+    first = tree["nodes"][3]
+    assert set(first["children"]) == {0, 1} and first["anchor_rung"] == 1
+    assert tree["nodes"][4]["anchor_rung"] == 0
+
+
+def test_freeze_split_and_region_constraints_partition():
+    from spased.fitting.jax_pt import region_constraint, _region_inside_np
+    rng = np.random.default_rng(5)
+    X = np.concatenate([rng.normal(size=(300, 3)), rng.normal(size=(300, 3)) + [6, 0, 0]])
+    y = np.repeat([0, 1], 300)
+    lane = np.tile(np.arange(10), 60)
+    kind, m, acc = H.freeze_split(X, y, lane)
+    assert kind == "lda" and min(acc) >= 0.98
+    S, V = X[:, :2], X[:, 2]
+    ins = [_region_inside_np(S, V, {k: np.asarray([c[k]]) for k in c})
+           for c in (region_constraint(m, kind, -1), region_constraint(m, kind, 1))]
+    assert np.all(ins[0] ^ ins[1])                       # disjoint and covering
+
+
+def test_leaf_log_z_and_weights():
+    nodes = {0: {"children": ()}, 1: {"children": ()}, 2: {"children": ()},
+             3: {"children": (0, 1)}, 4: {"children": (3, 2)}}
+    alp = {4: (np.log(0.25), np.log(0.75)), 3: (np.log(0.5), np.log(0.5))}
+    seg = {3: 1.0, 2: 0.0, 0: 0.5, 1: -0.5}
+    lz = H.leaf_log_z({"nodes": nodes}, 4, alp, seg)
+    np.testing.assert_allclose(lz[0], np.log(0.25) + 1.0 + np.log(0.5) + 0.5)
+    np.testing.assert_allclose(lz[2], np.log(0.75))
+    out = H.combine_weights(lz, [lz, lz], {0: 10, 1: 5, 2: 1})
+    assert out["complete"] and abs(sum(out["weights"].values()) - 1) < 1e-12
+    tot = sum(out["sample_weight"][l] * n for l, n in {0: 10, 1: 5, 2: 1}.items())
+    assert abs(tot - 1) < 1e-12
+    inc = H.combine_weights(lz, [], {}, unresolved=["segment 2"])
+    assert not inc["complete"] and inc["weights"] is None
+
+
+# ---------------------------------------------------------------------------
+# end to end on the toy scene
+# ---------------------------------------------------------------------------
+
+jax = pytest.importorskip("jax")
+pytest.importorskip("blackjax")
+
+SMOKE = dict(integrated=False, lift_maxiter=20, n_explore=40, keep_ladder_every=4, keep_every=2,
+             n_disc_lanes=4, n_disc=40, disc_burn=5, disc_keep_every=2, msm_lag=1, tica_lag=1,
+             n_micro=6, n_cross=1, dwell=1, acc_min=0.8, n_anchor_lanes=4, chunk=10,
+             min_settle=10, max_settle=20, anchor_tol=1e9, ladder_tol=1e9, min_tours=0, n_prod=10,
+             sample_every=2, block=5, n_boot=5)
+LADDER = dict(n_replicas=5, warmup_rounds=(16,), step_adapt_sweeps=8, batch_size=4,
+              max_tree_depth=3)
+
+
+@pytest.fixture
+def toy(tmp_path, monkeypatch):
+    from test_replica_exchange import _make_scene
+    return _make_scene(tmp_path, monkeypatch, ["logmass", "tage", "tau", "logzsol", "dust2"])
+
+
+def test_pipeline_single_region_with_resume(toy, tmp_path, monkeypatch):
+    """Stops after exploration (simulated), resumes, ends with one region,
+    weight 1 and the exploration's beta = 1 samples."""
+    from spased.fitting import pipeline as pl
+    model, obs, sm = toy
+    wd = str(tmp_path / "pipe")
+    monkeypatch.setattr(pl, "kinetic_sets", lambda trajs, **kw: _fake_sets(trajs, 1))
+    real = pl._Pipeline.discover
+    monkeypatch.setattr(pl._Pipeline, "discover", lambda self: False)
+    first = pl.run_scene_pipeline(obs, model, sm, workdir=wd, settings=SMOKE,
+                                  ladder_kwargs=LADDER, verbose=0)
+    assert first["status"] == "stopped" and first["stage"] == "discover"
+    monkeypatch.setattr(pl._Pipeline, "discover", real)
+    res = pl.run_scene_pipeline(obs, model, sm, workdir=wd, ladder_kwargs=LADDER, verbose=0)
+    assert res["status"] == "done" and res["complete"]
+    assert res["weights"] == {0: 1.0}
+    assert res["samples"].shape[1] == model.ndim and len(res["samples"]) > 0
+    np.testing.assert_allclose(res["sample_weight"].sum(), 1.0)
+    assert res["manifest"]["partition"]["single"]
+    again = pl.load_pipeline_result(wd)
+    np.testing.assert_array_equal(again["samples"], res["samples"])
+
+
+def _fake_sets(trajs, n_sets):
+    """Stand-in kinetic sets: a median split of the first feature (n_sets 2)
+    or one set; the pipeline's later stages run unchanged."""
+    allx = np.concatenate(trajs)
+    thr = np.median(allx[:, 0])
+    labels = [(x[:, 0] > thr).astype(int) if n_sets == 2 else np.zeros(len(x), int) for x in trajs]
+    return {"labels": labels, "membership": [np.ones(len(x)) for x in trajs], "n_sets": n_sets,
+            "timescales": np.zeros(3), "gap": 0.0, "split_by": "test" if n_sets == 2 else None,
+            "weak": [], "shares": [0.5, 0.5] if n_sets == 2 else [1.0]}
+
+
+def test_pipeline_two_regions_end_to_end(toy, tmp_path, monkeypatch):
+    """Two (stand-in) kinetic sets at beta = 1: tree, frozen regions that
+    partition the states, anchors, restricted ladders, weights that sum to 1
+    and per-sample weights over the stored cold samples."""
+    from spased.fitting import pipeline as pl
+    from spased.fitting.jax_pt import _region_inside_np
+    model, obs, sm = toy
+    wd = str(tmp_path / "pipe2")
+    monkeypatch.setattr(pl, "kinetic_sets", lambda trajs, **kw: _fake_sets(trajs, 2))
+    res = pl.run_scene_pipeline(obs, model, sm, workdir=wd, settings=SMOKE,
+                                ladder_kwargs=LADDER, verbose=0)
+    assert res["status"] == "done"
+    part = res["partition"]
+    leaves = part["leaves"]
+    assert len(leaves) >= 2 or part["collapsed"]
+    # partition coverage: every kept discovery state lies in exactly one leaf region
+    pipe = pl._Pipeline(obs, model, sm, None, wd, None, LADDER, None, 0)
+    _, kept = pipe.frames()
+    S = kept["S"].reshape(-1, kept["S"].shape[-1])
+    V = kept["V"].reshape(-1)
+    inside = np.stack([pl._inside(part["regions"][l], S, V) for l in leaves])
+    assert np.all(inside.sum(0) == 1)
+    if res["complete"]:
+        assert abs(sum(res["weights"].values()) - 1) < 1e-9
+        np.testing.assert_allclose(res["sample_weight"].sum(), 1.0)
+        assert res["samples"].shape == (len(res["sample_leaf"]), model.ndim)
+        for l in leaves:
+            assert np.any(res["sample_leaf"] == l)
+    else:
+        assert res["weights"] is None and res["unresolved"]

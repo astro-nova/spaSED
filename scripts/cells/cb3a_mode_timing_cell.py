@@ -29,7 +29,7 @@
 import pickle, time, numpy as np, jax, jax.numpy as jnp
 from scipy.optimize import minimize
 from tqdm.auto import tqdm
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 from spased.fitting.prior_draws import _as_prior_set
 from spased.fitting.jax_sampling import radial_pattern_fields
 

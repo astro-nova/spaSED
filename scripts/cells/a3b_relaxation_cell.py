@@ -32,7 +32,7 @@
 # (a3b_agn.pkl); rerunning skips finished arms. One GPU job at a time.
 import os, copy, time, pickle, inspect, numpy as np, jax, jax.numpy as jnp
 from spased.dev import jax_compensated as jc
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 
 assert TAG == "agn"
 PILOT, U1, OUT = "pt_pilot_agn.pkl", "u_agn_scan.pkl", "a3b_agn.pkl"

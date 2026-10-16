@@ -9,8 +9,7 @@ import jax.numpy as jnp
 from .parameter_layout import (ParameterLayout, pixel_block_indices,
                                free_shared_indices)
 from ..likelihood.image_noise import image_noise
-from ..priors import (SpatialPriorSet, GMRFPrior, gmrf_dct_eigenvalues,
-                      gmrf_whiten_inverse, gmrf_whiten_forward)
+from ..priors import SpatialPriorSet
 from .image_geometry import (overlap_matrix_1d as _physical_overlap_matrix_1d,
                              circular_aperture_weights, pixel_center,
                              covering_size, resample_flux, resample_psf)
@@ -1151,7 +1150,6 @@ class JaxSceneModel:
 
     def build_log_posterior_fn(self, observations, sps, spatial_priors=None,
                                barrier_k=None,
-                               whiten_gmrf=None,
                                mass_chol=None,
                                shared_coupling=None,
                                coarse_correction=None,
@@ -1165,22 +1163,8 @@ class JaxSceneModel:
         one-sided bounds). NUTS samples over all of R^n; the transform
         and its log-Jacobian are applied internally.
 
-        Three optional reparameterizations can be layered on top of the
-        bijection to improve HMC geometry on correlated posteriors:
-
-        - ``whiten_gmrf`` applies a 2D-DCT-based non-centered
-          reparameterization for spatial parameters with a GMRF prior.
-          The sampling-space coordinate is whitened to ``z ~ N(0, I)``;
-          the inverse-whitening transform absorbs the GMRF prior's spatial
-          correlation structure. Multi-component spatial parameters
-          (``n_per_pixel > 1``, e.g. ``logsfr_ratios``) are supported —
-          each component is whitened independently along the spatial
-          axes, matching the per-component independent smoothing of
-          :class:`GMRFPrior`. For unbounded (identity) bijections the
-          decorrelation in z-space is exact; for bounded (sigmoid)
-          bijections it is approximate (the change of variables is still
-          exact and unbiased, but z-space geometry is less than perfectly
-          isotropic) — a warning is emitted in that case.
+        Optional reparameterizations can be layered on top of the bijection
+        to improve HMC geometry on correlated posteriors:
 
         - ``mass_chol`` applies a per-pixel block-diagonal linear transform
           ``u = L^{-T} w`` to the spatial parameter axis. With ``L`` chosen
@@ -1206,7 +1190,6 @@ class JaxSceneModel:
           directions. The transform is linear with a constant Jacobian (the
           posterior is unchanged). Build it with
           ``estimate_gn_block_diag_imm_fast(..., shared_coupling=True)``.
-          Not combinable with ``whiten_gmrf``.
 
         - ``coarse_correction`` applies a coarse-grid (two-level) correction
           in the sampling coordinates, before ``mass_chol``:
@@ -1253,10 +1236,6 @@ class JaxSceneModel:
         spatial_priors : SpatialPriorSet, optional
             Spatial priors (GMRF, radial AGN, etc.)
         barrier_k : ignored, kept for backward compatibility
-        whiten_gmrf : dict {param_name: lam}, optional
-            Smoothing strengths for DCT-whitened spatial parameters: the same
-            dimensionless ``lambda`` as the parameter's :class:`GMRFPrior`
-            (converted with the same prior scale).
         mass_chol : ndarray of shape ``(n_pix, n_block, n_block)``, optional
             Lower-triangular Cholesky factors of per-pixel mass matrix
             blocks. If supplied, the spatial axes of the sampling
@@ -1501,40 +1480,6 @@ class JaxSceneModel:
         def log_det_jacobian(u):
             return constrain_ldj(u)[1]
 
-        # ---- Whitening reparameterization for GMRF-coupled spatial params ----
-        whiten_gmrf = whiten_gmrf or {}
-        for name in whiten_gmrf:
-            if name not in spatial_names:
-                raise ValueError(
-                    f"whiten_gmrf: '{name}' is not a spatial parameter")
-            if name not in theta_index:
-                raise ValueError(f"whiten_gmrf: '{name}' must be a free spatial parameter")
-            if not np.isfinite(whiten_gmrf[name]) or whiten_gmrf[name] <= 0:
-                raise ValueError(f"whiten_gmrf: '{name}' precision must be finite and positive")
-            if ttype[theta_index[name]].max() != 0:
-                warnings.warn(
-                    f"whiten_gmrf: '{name}' uses a non-identity bijection "
-                    "(bounded prior). The change of variables is still "
-                    "exact and the inferred theta posterior is unbiased, "
-                    "but the prior contribution in z-space won't be "
-                    "perfectly isotropic — the sampler may be less "
-                    "efficient than for an unbounded prior. Consider "
-                    "switching to a Normal/StudentT (unbounded) prior if "
-                    "you want the full benefit of whitening.",
-                    stacklevel=2)
-
-        # Items: (name, per-component precision in the parameter's own units,
-        # n_per_pixel). whiten_gmrf holds GMRFPrior's dimensionless lambda,
-        # converted here with the same prior scale the GMRFPrior uses.
-        whiten_items = [(name,
-                         GMRFPrior({name: lam}).precision(name, layout),
-                         int(spatial_npp[name]))
-                        for name, lam in whiten_gmrf.items()]
-        mu_dct = gmrf_dct_eigenvalues(n_y, n_x) if whiten_items else None
-        whiten_slices = {name: theta_index[name] for name, _, _ in whiten_items}
-        sig_parts["whiten"] = tuple((name, array_fingerprint(np.asarray(lam)), npp)
-                                    for name, lam, npp in whiten_items)
-
         # ---- Block-diagonal mass-matrix transform (per-pixel) ----
         # Two layouts supported, auto-detected from mass_chol.shape[1]:
         #   - "full":   all spatial params (the _build_pixel_block_indices
@@ -1586,9 +1531,6 @@ class JaxSceneModel:
             if mass_chol is None:
                 raise ValueError("shared_coupling requires mass_chol (the "
                                  "per-pixel factors it extends)")
-            if whiten_items:
-                raise ValueError("shared_coupling cannot be combined with "
-                                 "whiten_gmrf (composition not implemented)")
             sc_indices, _ = layout.shared_indices()
             given = np.asarray(shared_coupling["shared_indices"])
             if given.shape != sc_indices.shape or not np.array_equal(
@@ -1691,16 +1633,6 @@ class JaxSceneModel:
             """z -> y = T^{-1} z; exact since V^T V = I."""
             return _coarse_apply(z, P["cc_Ci"]) if coarse else z
 
-        def apply_whitening(u):
-            """Replace whitened-z slices in u with their inverse-whitened values."""
-            for name, lam, npp in whiten_items:
-                idx = whiten_slices[name]
-                z = u[idx]
-                x = gmrf_whiten_inverse(z, lam, n_y, n_x,
-                                        n_per_pixel=npp, mu=mu_dct)
-                u = u.at[idx].set(x)
-            return u
-
         def apply_mass_transform(u, P):
             """Apply per-pixel u_spatial = L^{-T} w_spatial (sampling -> existing u)."""
             if mass_chol is None:
@@ -1735,16 +1667,6 @@ class JaxSceneModel:
                 u = u.at[sc_indices_j].set(P["sc_L"].T @ u_s)
             w_pix = jax.vmap(lambda L, x: L.T @ x)(P["mass_chol"], u_pix)
             return u.at[pixel_block_indices_j].set(w_pix)
-
-        def apply_inverse_whitening(u):
-            """Map existing-u -> whitened-z for the configured params."""
-            for name, lam, npp in whiten_items:
-                idx = whiten_slices[name]
-                x = u[idx]
-                z = gmrf_whiten_forward(x, lam, n_y, n_x,
-                                        n_per_pixel=npp, mu=mu_dct)
-                u = u.at[idx].set(z)
-            return u
 
         # ---- Reference-point centering (u_ref) ----
         # Everything here is a constant shift / change of origin: the
@@ -1833,8 +1755,8 @@ class JaxSceneModel:
             return physical_log_prior(theta) + physical_log_likelihood(theta, projection)
 
         def _sampler_point_p(u, P):
-            # Coarse correction, mass transform, whitening, reference shift.
-            u_eff = apply_whitening(apply_mass_transform(apply_coarse(u, P), P))
+            # Coarse correction, mass transform, reference shift.
+            u_eff = apply_mass_transform(apply_coarse(u, P), P)
             if centered:
                 u_eff = P["u_ref"] + u_eff
             if not include_transform_jacobian:
@@ -1937,14 +1859,12 @@ class JaxSceneModel:
         log_posterior.amplitude_map = amplitude_map
 
         # Wrap the elementwise bijection so callers convert in/out of the
-        # sampling space (whitened-z + per-pixel-w + u_ref offset) rather
-        # than the bare-bijection u.
-        has_reparam = (bool(whiten_items) or (mass_chol is not None) or centered
-                       or coarse)
+        # sampling space (coarse + per-pixel-w + u_ref offset) rather than
+        # the bare-bijection u.
+        has_reparam = (mass_chol is not None) or centered or coarse
 
         def constrain_with_reparam_p(u, P):
             u_eff = apply_mass_transform(apply_coarse(u, P), P)
-            u_eff = apply_whitening(u_eff)
             if centered:
                 u_eff = P["u_ref"] + u_eff
             return constrain_p(u_eff, P)
@@ -1953,7 +1873,6 @@ class JaxSceneModel:
             u_eff = unconstrain_p(theta, P)
             if centered:
                 u_eff = u_eff - P["u_ref"]
-            u_eff = apply_inverse_whitening(u_eff)
             u_eff = apply_inverse_mass_transform(u_eff, P)
             return apply_inverse_coarse(u_eff, P)
 
@@ -1983,14 +1902,12 @@ class JaxSceneModel:
                 """
                 if centered:
                     u = u - u_ref_j
-                z = apply_inverse_whitening(u)
-                z = apply_inverse_mass_transform(z, P_self)
+                z = apply_inverse_mass_transform(u, P_self)
                 return apply_inverse_coarse(z, P_self)
 
             def z_to_u(z):
                 """Map sampler-space z to bare-bijection u-space (inverse reparam)."""
                 u = apply_mass_transform(apply_coarse(z, P_self), P_self)
-                u = apply_whitening(u)
                 if centered:
                     u = u_ref_j + u
                 return u

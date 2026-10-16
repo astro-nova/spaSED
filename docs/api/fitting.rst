@@ -1,10 +1,13 @@
 Fitting
 =======
 
-The MAP optimiser (single and multi-start), the sampler preparation
+The production scene sampler (adaptive non-reversible replica exchange in
+one fixed configuration, below), then the local-fitting tools it builds on:
+the MAP optimiser (single and multi-start), the sampler preparation
 (reference point, mass-matrix estimators, coarse-grid correction, the
-preconditioning diagnostic), NUTS, and the diagnostics. The recommended
-sequence is :py:func:`run_multistart_optimize`, :py:func:`prepare_sampling`,
+preconditioning diagnostic), single-chain NUTS, and the diagnostics.
+Experimental samplers and moves are in ``spased.dev`` and are not documented
+here. For a local single-chain fit the sequence is :py:func:`run_multistart_optimize`, :py:func:`prepare_sampling`,
 ``run_jax_nuts(..., warmup_only=True)`` per chain start,
 :py:func:`~spased.fitting.diagnostics.compare_chains` on the warmup traces,
 then ``run_jax_nuts(..., warmup_result=...)`` and
@@ -20,6 +23,76 @@ same in every call of a fit. ``verbose`` takes three levels in
 2 or ``"debug"`` (full diagnostics) and 0 or ``False`` (silent). In every
 function that takes the model, ``verbose`` defaults to None, which uses
 ``model.verbose`` (default 1); an explicit argument overrides it.
+
+``spased.fitting.production``
+-------------------------------
+
+.. py:module:: spased.fitting.production
+
+.. py:data:: PRODUCTION_SETTINGS
+
+   The measured baseline configuration of the scene sampler: exact prior
+   draws as the reference, the adaptive ladder (``n_replicas="auto"``,
+   target pair rejection 0.3), independence proposals, fixed-length HMC with
+   NUTS-calibrated trajectory lengths (``hmc_length_scale=0.25``), a
+   per-temperature low-rank metric (rank 16), collective spatial slice moves
+   (5 patterns per sweep) and ``batch_size=16``.
+
+.. py:function:: run_production_ladder(observations, model, sps, spatial_priors=None, preconditioners=None, **kwargs)
+
+   :py:func:`~spased.fitting.jax_pt.run_replica_exchange` with
+   :py:data:`PRODUCTION_SETTINGS`; keyword arguments override them and are
+   recorded in the manifest (the local kernel stays HMC and the reference the
+   exact prior). Returns the replica-exchange result plus ``manifest``.
+
+.. py:function:: production_feasibility(observations, model, sps, spatial_priors=None, preconditioners=None, **kwargs)
+
+   :py:func:`~spased.fitting.jax_pt.pt_feasibility` (short ladder rounds and a
+   projected cost) in the production configuration.
+
+.. py:function:: sampler_manifest(result, model=None, overrides=None)
+
+   A compact description of a replica-exchange result: target, coordinate
+   stack per preconditioner band, warmup, frozen kernel, ladder and
+   diagnostics.
+
+``spased.fitting.jax_pt``
+---------------------------
+
+.. py:module:: spased.fitting.jax_pt
+
+.. py:function:: run_replica_exchange(observations, model, sps, spatial_priors=None, preconditioners=None, precondition_betas=(1.0, 0.1, 0.01, 0.001), reference="auto", slice_moves="auto", slice_patterns_per_sweep=5, slice_width=0.1, slice_max_steps=8, regions=None, continue_from=None, reuse_kernels=True, verbose=None, **kwargs)
+
+   Adaptive non-reversible replica exchange for a scene model: reference
+   draws, per-temperature preconditioner bands, ladder adaptation in rounds,
+   step sizes, metric and trajectory lengths, then frozen production;
+   resumable (``continue_from``, ``checkpoint_path``, ``time_budget``).
+   ``**kwargs`` go to :py:func:`replica_exchange`.
+
+.. py:function:: build_tempered_preconditioners(observations, model, sps, spatial_priors=None, betas=(1.0, 0.1, 0.01, 0.001), patch=5, shared_block="auto", amplitude="auto", amplitude_kwargs=None, curvature="gauss-newton", gn_kwargs=None, verbose=None)
+
+   Per-temperature bands: amplitude map, per-pixel blocks, shared block and
+   coarse correction at ``model.theta``.
+
+.. py:function:: fixed_temperature_start(result, slots, theta, match_steps=True, burn_in=0, phase="production", keep_adaptation=False)
+
+   Fixed-temperature lanes from a production result (``exchange=False``),
+   e.g. anchors of the hierarchical weights.
+
+.. py:function:: region_constraint(model, kind, side)
+
+   One constraint of a frozen region (LDA/QDA on summaries and ``V``) for
+   ``replica_exchange(region={"constraints": [...]})``.
+
+``spased.fitting.prior_draws``
+--------------------------------
+
+.. py:module:: spased.fitting.prior_draws
+
+.. py:function:: draw_exact_prior(model, spatial_priors, n, rng)
+
+   Exact independent draws of the joint prior (uniform parameter priors,
+   box-truncated GMRF maps, radial AGN maps): ``(theta, acceptance)``.
 
 ``spased.fitting.jax_sampling``
 ---------------------------------
@@ -124,7 +197,7 @@ function that takes the model, ``verbose`` defaults to None, which uses
 
    :returns: ``{"labels": [...], "patterns": (n, ndim) array}``.
 
-.. py:function:: estimate_coarse_correction(observations, model, sps, mass_chol=None, spatial_priors=None, whiten_gmrf=None, shared_coupling=None, u_ref=None, patch=5, eig_floor=1e-6, estimation_dtype="float32", verbose=None)
+.. py:function:: estimate_coarse_correction(observations, model, sps, mass_chol=None, spatial_priors=None, shared_coupling=None, u_ref=None, patch=5, eig_floor=1e-6, estimation_dtype="float32", verbose=None)
 
    The coarse curvature :math:`S = V^T A V` for the coarse-grid correction
    :math:`T = I + V(S^{-1/2} - I)V^T`, with :math:`V` piecewise constant over
@@ -182,7 +255,7 @@ function that takes the model, ``verbose`` defaults to None, which uses
    :returns: ``(mass_chol, inverse_mass_blocks, info)``, with ``info``
       holding ``hessian_blocks``, ``block_param_names`` and ``n_jittered``.
 
-.. py:function:: estimate_diag_inverse_mass_matrix(observations, model, sps, u_map=None, spatial_priors=None, whiten_gmrf=None, n_samples=64, floor_factor=1e-3, rng_seed=0, estimation_dtype="float32", verbose=None)
+.. py:function:: estimate_diag_inverse_mass_matrix(observations, model, sps, u_map=None, spatial_priors=None, n_samples=64, floor_factor=1e-3, rng_seed=0, estimation_dtype="float32", verbose=None)
 
    A diagonal inverse mass matrix, :math:`1/\operatorname{diag}(H)`, by
    Hutchinson's estimator, with small entries floored at ``floor_factor``
@@ -192,7 +265,7 @@ function that takes the model, ``verbose`` defaults to None, which uses
       ``run_jax_nuts(initial_inverse_mass_matrix=...)``. ``info`` holds
       ``hessian_diag``, ``floor`` and ``n_negatives``.
 
-.. py:function:: assess_inverse_mass_matrix(observations, model, sps, inverse_mass_matrix=None, u_map=None, spatial_priors=None, whiten_gmrf=None, mass_chol=None, shared_coupling=None, coarse_correction=None, step_size=None, n_lanczos=120, n_diag_samples=64, rng_seed=0, estimation_dtype="float32", verbose=None)
+.. py:function:: assess_inverse_mass_matrix(observations, model, sps, inverse_mass_matrix=None, u_map=None, spatial_priors=None, mass_chol=None, shared_coupling=None, coarse_correction=None, step_size=None, n_lanczos=120, n_diag_samples=64, rng_seed=0, estimation_dtype="float32", verbose=None)
 
    The conditioning of the posterior at ``u_map`` after preconditioning,
    :math:`A = \sqrt{m}\odot H\odot\sqrt{m}`, in the coordinates defined by
@@ -209,7 +282,7 @@ function that takes the model, ``verbose`` defaults to None, which uses
       ``implied_max_tree_depth``, ``diag_A`` and the stiffest and softest
       directions (``top_direction_*``, ``soft_direction_*``).
 
-.. py:function:: run_jax_nuts(observations, model, sps, spatial_priors=None, num_warmup=1000, num_samples=1000, initial_step_size=0.01, max_tree_depth=10, target_acceptance=0.80, is_mass_matrix_diagonal=True, initial_inverse_mass_matrix=None, whiten_gmrf=None, mass_chol=None, shared_coupling=None, coarse_correction=None, adapt_imm_with_mass_chol=False, center_at_init=True, init_theta=None, init_jitter=0.0, slice_moves="auto", slice_every=1, slice_patterns_per_sweep=5, slice_width=0.1, slice_max_steps=8, rng_seed=0, verbose=None, warmup_only=False, warmup_trace_every=1, warmup_result=None, continue_from=None, **kwargs)
+.. py:function:: run_jax_nuts(observations, model, sps, spatial_priors=None, num_warmup=1000, num_samples=1000, initial_step_size=0.01, max_tree_depth=10, target_acceptance=0.80, is_mass_matrix_diagonal=True, initial_inverse_mass_matrix=None, mass_chol=None, shared_coupling=None, coarse_correction=None, adapt_imm_with_mass_chol=False, center_at_init=True, init_theta=None, init_jitter=0.0, slice_moves="auto", slice_every=1, slice_patterns_per_sweep=5, slice_width=0.1, slice_max_steps=8, rng_seed=0, verbose=None, warmup_only=False, warmup_trace_every=1, warmup_result=None, continue_from=None, **kwargs)
 
    NUTS (BlackJAX), centred on the model's current parameters.
 
@@ -224,8 +297,6 @@ function that takes the model, ``verbose`` defaults to None, which uses
       adaptation.
    :param initial_inverse_mass_matrix: A fixed diagonal inverse mass matrix;
       only the step size is adapted.
-   :param dict whiten_gmrf: ``{name: lambda}``, GMRF whitening, with the
-      same dimensionless ``lambda`` as the ``GMRFPrior``.
    :param mass_chol: Per-pixel Cholesky factors; the sampler's own inverse
       mass matrix is then the identity and only the step size is adapted,
       unless ``adapt_imm_with_mass_chol``.
@@ -266,8 +337,8 @@ function that takes the model, ``verbose`` defaults to None, which uses
       and ``continue_from`` (NumPy only, picklable; ``n_draws`` counts the
       draws so far). After warmup only, it holds ``step_size``,
       ``inverse_mass_matrix``, ``position``, ``warmup_info``, ``rng_key``,
-      ``u_ref``, ``lnp_offset``, the sampling transforms (``whiten_gmrf``,
-      ``mass_chol``, ``shared_coupling``, ``coarse_correction``) and, with
+      ``u_ref``, ``lnp_offset``, the sampling transforms (``mass_chol``,
+      ``shared_coupling``, ``coarse_correction``) and, with
       ``warmup_trace_every``, ``trace`` (physical), ``trace_log_posterior``
       and ``trace_iteration``; it is picklable.
 
@@ -327,15 +398,3 @@ function that takes the model, ``verbose`` defaults to None, which uses
 
    Rank-normalized split :math:`\hat R` (bulk and tail, maximum) of a scalar
    summary, ``draws`` of shape ``(n_chains, n_draws)``.
-
-``spased.fitting.fitting``
-----------------------------
-
-.. py:module:: spased.fitting.fitting
-
-.. py:function:: fit_model(observations, model, sps, lnprobfn=lnprobfn, optimize=False, emcee=False, nested_sampler="", jax_hmc=False, **kwargs)
-
-   Prospector's dispatcher. With ``jax_hmc=True`` it forwards ``**kwargs`` to
-   :py:func:`~spased.fitting.jax_sampling.run_jax_nuts` and returns
-   ``{"optimization": ..., "sampling": (result, seconds)}``. The other
-   options are for 1D models.

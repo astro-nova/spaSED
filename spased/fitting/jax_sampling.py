@@ -895,7 +895,6 @@ def run_multistart_optimize(observations, model, sps, starts=None,
 def estimate_diag_inverse_mass_matrix(observations, model, sps,
                                       u_map=None,
                                       spatial_priors=None,
-                                      whiten_gmrf=None,
                                       n_samples=64,
                                       floor_factor=1e-3,
                                       rng_seed=0,
@@ -967,19 +966,12 @@ def estimate_diag_inverse_mass_matrix(observations, model, sps,
     # resulting IMM is upcast for sampling if x64 is on.
     with use_float_dtype(est_dtype):
         log_posterior_fn, _, unconstrain_fn = model.build_log_posterior_fn(
-            observations, sps, spatial_priors=spatial_priors,
-            whiten_gmrf=whiten_gmrf
-        )
+            observations, sps, spatial_priors=spatial_priors)
 
         if u_map is None:
             u_map = unconstrain_fn(jnp.array(model.theta, dtype=_float_dtype()))
         else:
             u_map = jnp.asarray(u_map, dtype=_float_dtype())
-            # Forward-transform u-space MAP into sampler-space z when whitening
-            # is active; otherwise the HVP probes a non-MAP point. See note in
-            # assess_inverse_mass_matrix.
-            if whiten_gmrf is not None:
-                u_map = unconstrain_fn.u_to_z(u_map)
 
         neg_grad = jax.grad(lambda u: -log_posterior_fn(u))
 
@@ -1110,7 +1102,6 @@ def assess_inverse_mass_matrix(observations, model, sps,
                                inverse_mass_matrix=None,
                                u_map=None,
                                spatial_priors=None,
-                               whiten_gmrf=None,
                                mass_chol=None,
                                shared_coupling=None,
                                coarse_correction=None,
@@ -1126,7 +1117,7 @@ def assess_inverse_mass_matrix(observations, model, sps,
 
     Measures the Hessian of the negative log posterior at a reference point
     **after** all preconditioning: the sampling transforms (``mass_chol``,
-    ``coarse_correction``, ``whiten_gmrf``, ``shared_coupling``) and the
+    ``coarse_correction``, ``shared_coupling``) and the
     sampler's diagonal ``inverse_mass_matrix`` (identity if None, the
     default with ``mass_chol``). With ``M = diag(1/imm)`` the sampler works
     in the metric
@@ -1150,7 +1141,7 @@ def assess_inverse_mass_matrix(observations, model, sps,
 
     Parameters
     ----------
-    observations, model, sps, spatial_priors, whiten_gmrf, mass_chol,
+    observations, model, sps, spatial_priors, mass_chol,
     shared_coupling, coarse_correction :
         Must match what you pass to :func:`run_jax_nuts`.
     inverse_mass_matrix : ndarray of shape ``(ndim,)``, optional
@@ -1204,8 +1195,7 @@ def assess_inverse_mass_matrix(observations, model, sps,
     with use_float_dtype(est_dtype):
         log_posterior_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
             observations, sps, amplitude_map=amplitude_map, spatial_priors=spatial_priors,
-            whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
-            shared_coupling=shared_coupling,
+            mass_chol=mass_chol, shared_coupling=shared_coupling,
             coarse_correction=coarse_correction,
             u_ref="init" if u_map is None else u_map)
         dtype = _float_dtype()
@@ -1547,12 +1537,8 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
     both chain-ruled Gauss-Newton style (``f'(u)^2``).
 
     The two contributions are returned **separately** so callers can add them
-    independently. This matters when a parameter is GMRF-whitened: whitening
-    absorbs the GMRF prior into the sampling coordinate, so its ``gmrf_add``
-    must be dropped to avoid double-counting — but the bijection log-Jacobian
-    Hessian (``bij_add``) lives *outside* the whitening (the DCT acts under the
-    bijection) and must still be added, or a bounded, data-uninformative
-    parameter's block is left near-singular.
+    independently (the bijection log-Jacobian Hessian ``bij_add`` keeps a
+    bounded, data-uninformative parameter's block from being near-singular).
 
     Returns
     -------
@@ -1779,13 +1765,11 @@ def estimate_gn_block_diag_imm(observations, model, sps,
         real prior-derived curvature floor.
     add_gmrf_diag : bool or None, optional
         Whether to add the GMRF prior diagonal. If None (default), follows
-        ``add_prior_diag``. Set False for parameters whose GMRF prior is
-        handled by ``whiten_gmrf`` (else the prior is double-counted).
+        ``add_prior_diag``.
     add_bijection_diag : bool or None, optional
         Whether to add the bijection log-Jacobian Hessian diagonal. If None
-        (default), follows ``add_prior_diag``. Keep True even when whitening:
-        the bijection acts under the whitening, so a bounded,
-        data-uninformative block is left near-singular without it.
+        (default), follows ``add_prior_diag``; a bounded, data-uninformative
+        block is left near-singular without it.
 
     Returns
     -------
@@ -1908,9 +1892,8 @@ def estimate_gn_block_diag_imm(observations, model, sps,
     if verbose:
         print(f"  Data Hessian time: {t_data:.1f}s")
 
-    # Add analytical prior + log-Jacobian diagonal contributions. The GMRF and
-    # bijection parts are gated independently so whitened params can keep the
-    # bijection curvature while dropping the (whitening-absorbed) GMRF prior.
+    # Add analytical prior + log-Jacobian diagonal contributions (the GMRF and
+    # bijection parts are gated independently).
     _add_gmrf = add_prior_diag if add_gmrf_diag is None else add_gmrf_diag
     _add_bij = add_prior_diag if add_bijection_diag is None else add_bijection_diag
     if add_prior_diag:
@@ -2447,7 +2430,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
     est_dtype = _resolve_estimation_dtype(estimation_dtype)
 
     with use_float_dtype(est_dtype):
-        # Bare-bijection coordinates (no whiten / mass_chol), matching the slow
+        # Bare-bijection coordinates (no mass_chol), matching the slow
         # estimator: the GN block lives in this unconstrained u-space.
         bare_log_posterior, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
             observations, sps, amplitude_map=amplitude_map, spatial_priors=spatial_priors)
@@ -2783,7 +2766,6 @@ def estimate_shared_block(observations, model, sps, u_map=None,
 def estimate_coarse_correction(observations, model, sps,
                                mass_chol=None,
                                spatial_priors=None,
-                               whiten_gmrf=None,
                                shared_coupling=None,
                                u_ref=None,
                                patch=5,
@@ -2798,8 +2780,8 @@ def estimate_coarse_correction(observations, model, sps,
     """Coarse curvature ``S = V^T A V`` for the coarse-grid correction.
 
     ``A`` is the Hessian of the negative log posterior in the sampling
-    coordinates defined by ``mass_chol`` (and ``whiten_gmrf`` /
-    ``shared_coupling`` if used), at the reference point; ``V`` is the
+    coordinates defined by ``mass_chol`` (and ``shared_coupling`` if used), at
+    the reference point; ``V`` is the
     piecewise-constant patch basis of :func:`coarse_patch_basis`. ``S`` is
     built column by column from exact Hessian-vector products, one per coarse
     unknown (``n_block * ceil(n_y / patch) * ceil(n_x / patch)``; about 1000
@@ -2826,7 +2808,7 @@ def estimate_coarse_correction(observations, model, sps,
 
     Parameters
     ----------
-    observations, model, sps, spatial_priors, whiten_gmrf, shared_coupling :
+    observations, model, sps, spatial_priors, shared_coupling :
         As for :func:`run_jax_nuts`.
     mass_chol : ndarray, optional
         The per-pixel block factors the correction is built on top of.
@@ -2882,8 +2864,7 @@ def estimate_coarse_correction(observations, model, sps,
     with use_float_dtype(est_dtype):
         log_posterior_fn, _, _ = model.build_log_posterior_fn(
             observations, sps, amplitude_map=amplitude_map, spatial_priors=spatial_priors,
-            whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
-            shared_coupling=shared_coupling,
+            mass_chol=mass_chol, shared_coupling=shared_coupling,
             u_ref="init" if u_ref is None else u_ref)
         base_lp = log_posterior_fn
         if float(beta) != 1.0:
@@ -3299,8 +3280,7 @@ def _resolve_resume_coarse(warmup_result, coarse_correction):
     return stored
 
 
-def _resolve_resume_transforms(warmup_result, whiten_gmrf, mass_chol,
-                               shared_coupling):
+def _resolve_resume_transforms(warmup_result, mass_chol, shared_coupling):
     """Reuse / validate the sampling-space transform stored with a warmup.
 
     A warmup state is only meaningful in the coordinates it was adapted in.
@@ -3309,7 +3289,7 @@ def _resolve_resume_transforms(warmup_result, whiten_gmrf, mass_chol,
     ``"mass_chol"`` key) are passed through unchecked, as before.
     """
     if "mass_chol" not in warmup_result:
-        return whiten_gmrf, mass_chol, shared_coupling
+        return mass_chol, shared_coupling
 
     def mismatch(name):
         raise ValueError(
@@ -3317,11 +3297,9 @@ def _resolve_resume_transforms(warmup_result, whiten_gmrf, mass_chol,
             "resume must use the identical sampling transform (pass None to "
             "reuse the stored one)")
 
-    stored_w = dict(warmup_result.get("whiten_gmrf") or {})
-    if whiten_gmrf:
-        if dict(whiten_gmrf) != stored_w:
-            mismatch("whiten_gmrf")
-    whiten_gmrf = stored_w or None
+    if warmup_result.get("whiten_gmrf"):
+        raise ValueError("run_jax_nuts: this warmup used GMRF whitening, which was "
+                         "retired (2026-10-16); start a new warmup")
 
     stored_m = warmup_result.get("mass_chol")
     if mass_chol is not None:
@@ -3342,7 +3320,7 @@ def _resolve_resume_transforms(warmup_result, whiten_gmrf, mass_chol,
         if not same:
             mismatch("shared_coupling")
     shared_coupling = stored_c
-    return whiten_gmrf, mass_chol, shared_coupling
+    return mass_chol, shared_coupling
 
 
 def _print_assessment_summary(a, seconds, max_tree_depth=10):
@@ -3549,7 +3527,6 @@ def run_jax_nuts(observations, model, sps,
                  target_acceptance=0.80,
                  is_mass_matrix_diagonal=True,
                  initial_inverse_mass_matrix=None,
-                 whiten_gmrf=None,
                  mass_chol=None,
                  shared_coupling=None,
                  coarse_correction=None,
@@ -3562,11 +3539,6 @@ def run_jax_nuts(observations, model, sps,
                  slice_patterns_per_sweep=5,
                  slice_width=0.1,
                  slice_max_steps=8,
-                 transport_moves=None,
-                 transport_every=1,
-                 transport_per_sweep=2,
-                 transport_lattice=8,
-                 transport_step_range=(0.02, 0.5),
                  beta=None,
                  record_log_likelihood=False,
                  rng_seed=0,
@@ -3636,8 +3608,7 @@ def run_jax_nuts(observations, model, sps,
     shared_coupling : dict, optional
         **Experimental.** ``info["shared_coupling"]`` from
         :func:`estimate_gn_block_diag_imm_fast` with
-        ``shared_coupling=True`` (requires ``mass_chol``; not combinable with
-        ``whiten_gmrf``). Extends the block transform to the shared
+        ``shared_coupling=True`` (requires ``mass_chol``). Extends the block transform to the shared
         parameters and their coupling to every pixel. Compare ESS/s against
         a run without it; it improves the curvature model's shared
         directions but guarantees nothing about the full geometry.
@@ -3725,19 +3696,6 @@ def run_jax_nuts(observations, model, sps,
         Slice-move settings, see ``slice_moves``. Defaults 1, 5, 0.1 (in the
         pattern's units; prior scales for the default patterns) and 8.
 
-    transport_moves : dict, optional
-        Experimental. Ridge-transport moves from
-        :func:`~spased.dev.jax_transport.make_transport_moves`: after every
-        ``transport_every``-th iteration, ``transport_per_sweep`` moves drawn
-        at random each make one Gibbs step on a random lattice along their
-        orbit (``transport_lattice`` points on each side, spacing log-uniform
-        in ``transport_step_range``, drive units = prior scales), in physical
-        coordinates on the physical (tempered) density restricted to the
-        prior box. Exact (each step leaves the target invariant); can jump
-        across barriers along a ridge. Cost per move: ``2 *
-        transport_lattice + 1`` forward evaluations. Applied where slice
-        moves are (step-size-only warmup and production).
-
     beta : float, optional
         Experimental. Sample the tempered target ``prior * likelihood**beta``
         (same coordinates, transforms and moves). Default: 1, or the value
@@ -3746,8 +3704,7 @@ def run_jax_nuts(observations, model, sps,
 
     record_log_likelihood : bool, optional
         Also store ``result["log_likelihood"]`` per draw (relative to the
-        reference; one extra forward evaluation per iteration), e.g. for
-        ``jax_transport.heat_capacity``. Default False.
+        reference; one extra forward evaluation per iteration). Default False.
 
     rng_seed : int, optional
         Random seed. Default: 0.
@@ -3829,8 +3786,8 @@ def run_jax_nuts(observations, model, sps,
     # coordinates); otherwise center on the model's current theta.
     if warmup_result is not None:
         u_ref = warmup_result.get("u_ref", None)
-        whiten_gmrf, mass_chol, shared_coupling = _resolve_resume_transforms(
-            warmup_result, whiten_gmrf, mass_chol, shared_coupling)
+        mass_chol, shared_coupling = _resolve_resume_transforms(
+            warmup_result, mass_chol, shared_coupling)
         coarse_correction = _resolve_resume_coarse(warmup_result,
                                                    coarse_correction)
     elif center_at_init:
@@ -3838,11 +3795,10 @@ def run_jax_nuts(observations, model, sps,
     else:
         u_ref = None
 
-    # Build the log-posterior (in sampling space, possibly with whitening,
-    # per-pixel block-IMM reparameterization, and centering) and bijections.
+    # Build the log-posterior (in sampling space, possibly with the per-pixel
+    # block-IMM reparameterization and centering) and bijections.
     log_posterior_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
-        observations, sps, spatial_priors=spatial_priors,
-        whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
+        observations, sps, spatial_priors=spatial_priors, mass_chol=mass_chol,
         shared_coupling=shared_coupling, coarse_correction=coarse_correction,
         u_ref=u_ref)
     if beta is None:
@@ -3860,12 +3816,10 @@ def run_jax_nuts(observations, model, sps,
             print(f"Tempered target: prior x likelihood^{beta:g}")
     u_ref = getattr(log_posterior_fn, "u_ref", None)
     lnp_offset = float(getattr(log_posterior_fn, "lnp_offset", 0.0))
-    has_reparam = (bool(whiten_gmrf) or (mass_chol is not None)
-                   or (coarse_correction is not None) or (u_ref is not None))
+    has_reparam = ((mass_chol is not None) or (coarse_correction is not None)
+                   or (u_ref is not None))
     if has_reparam and lvl >= 2:
         bits = []
-        if whiten_gmrf:
-            bits.append(f"GMRF whitening on {list(whiten_gmrf)}")
         if mass_chol is not None:
             bits.append(f"per-pixel block-IMM transform "
                         f"({mass_chol.shape[0]} blocks of "
@@ -3911,56 +3865,13 @@ def run_jax_nuts(observations, model, sps,
     if init_theta is not None and lvl >= 2 and warmup_result is None:
         print("  Starting from init_theta (reference and transforms unchanged)")
 
-    # Physical-coordinate moves (slice, transport) share the box and density.
+    # Physical-coordinate (slice) moves: the prior box and physical density.
     physical_fn = log_posterior_fn.physical
     lo_m, hi_m = _physical_move_box(physical_fn.bounds)
 
     def _match(tree, ref):
         return jax.tree_util.tree_map(
             lambda x, r: jax.lax.convert_element_type(x, r.dtype), tree, ref)
-
-    # ---- Ridge-transport moves (experimental) ----
-    transport_update = None
-    transport_labels = []
-    n_tr_sweep = 0
-    if transport_moves is not None:
-        from ..dev.jax_transport import TRANSPORT_ARRAYS, transport_lattice_update
-        T_j = {k: jnp.asarray(transport_moves[k]) for k in TRANSPORT_ARRAYS}
-        T_j["scale"] = T_j["scale"].astype(_float_dtype())
-        n_moves = int(np.asarray(transport_moves["ridge_of_move"]).size)
-        if np.asarray(transport_moves["z"]).shape[2:] != np.asarray(
-                transport_moves["index"]).shape:
-            raise ValueError("transport_moves: ridge tables do not match the index table")
-        if int(np.max(transport_moves["index"])) >= ndim:
-            raise ValueError("transport_moves were built for a different model")
-        transport_labels = list(transport_moves.get("labels", []))
-        n_tr_sweep = int(max(1, transport_per_sweep))
-        tr_lattice = int(transport_lattice)
-        tr_range = (float(transport_step_range[0]), float(transport_step_range[1]))
-
-        def _transport_state(key, state):
-            theta = constrain_fn(state.position)
-            k_sel, k_moves = jax.random.split(key)
-            js = jax.random.randint(k_sel, (n_tr_sweep,), 0, n_moves)
-
-            def body(th, xs):
-                j, k = xs
-                return transport_lattice_update(k, th, T_j, j, physical_fn,
-                                                lo_m, hi_m, tr_lattice, tr_range)
-
-            theta_new, disp = jax.lax.scan(
-                body, theta, (js, jax.random.split(k_moves, n_tr_sweep)))
-            position = state.position + (unconstrain_fn(theta_new)
-                                         - unconstrain_fn(theta))
-            new_state = blackjax.mcmc.nuts.init(position, log_posterior_fn)
-            return _match(new_state, state), disp, js.astype(jnp.int32)
-
-        transport_update = jax.jit(_transport_state)
-        if lvl >= 1:
-            print(f"  Transport moves: {n_moves} (ridges x patterns), "
-                  f"{n_tr_sweep} per sweep every {int(transport_every)} "
-                  f"iteration(s), lattice +-{tr_lattice} x [{tr_range[0]:g}, "
-                  f"{tr_range[1]:g}]")
 
     # ---- Collective slice moves (experimental) ----
     slice_update = None
@@ -4085,7 +3996,6 @@ def run_jax_nuts(observations, model, sps,
         da_state = da_init(initial_step_size)
 
         accept_hist, div_hist, nstep_hist = [], [], []
-        tr_hist = []
         trace_pos, trace_lnp, trace_it = [], [], []
         trace_every = int(warmup_trace_every or 0) if warmup_only else 0
 
@@ -4104,10 +4014,6 @@ def run_jax_nuts(observations, model, sps,
             if slice_update is not None and i % int(slice_every) == 0:
                 state, _, _ = slice_update(
                     jax.random.fold_in(warmup_keys[i], 1), state)
-            if transport_update is not None and i % int(transport_every) == 0:
-                state, tr_disp, _ = transport_update(
-                    jax.random.fold_in(warmup_keys[i], 2), state)
-                tr_hist.append(float(np.mean(np.asarray(tr_disp) != 0)))
             accept = float(info.acceptance_rate)
             n_leap = int(info.num_integration_steps)
             is_div = int(info.is_divergent)
@@ -4126,8 +4032,6 @@ def run_jax_nuts(observations, model, sps,
                 post = dict(step=f"{float(step_size_j):.3g}", n_leap=n_leap,
                             accept=f"{np.mean(accept_hist[-50:]):.2f}",
                             div=int(np.sum(div_hist)))
-                if tr_hist:
-                    post["transport"] = f"{np.mean(tr_hist[-50:]):.2f}"
                 bar.set_postfix(refresh=False, **post)
             elif lvl >= 2 and (i + 1) % report_every == 0:
                 print(f"    warmup {i+1:4d}/{num_warmup}: "
@@ -4236,7 +4140,6 @@ def run_jax_nuts(observations, model, sps,
             "lnp_offset": lnp_offset,
             # The warmup state lives in these sampling coordinates; resuming
             # re-uses (or validates against) exactly this transform.
-            "whiten_gmrf": dict(whiten_gmrf or {}),
             "mass_chol": (None if mass_chol is None
                           else np.asarray(mass_chol)),
             "shared_coupling": _to_numpy_tree(shared_coupling),
@@ -4289,45 +4192,26 @@ def run_jax_nuts(observations, model, sps,
 
             state, slice_a, slice_idx = jax.lax.cond(
                 i % int(slice_every) == 0, do_slice, no_slice, state)
-        if transport_update is None:
-            tr_disp = jnp.zeros((0,), dtype=_float_dtype())
-            tr_idx = jnp.zeros((0,), dtype=jnp.int32)
-        else:
-            k_tr = jax.random.fold_in(key, 7)
-
-            def do_tr(st):
-                return transport_update(k_tr, st)
-
-            def no_tr(st):
-                st = jax.tree_util.tree_map(
-                    lambda x: jax.lax.convert_element_type(x, x.dtype), st)
-                return (st, jnp.zeros((n_tr_sweep,), dtype=_float_dtype()),
-                        jnp.full((n_tr_sweep,), -1, dtype=jnp.int32))
-
-            state, tr_disp, tr_idx = jax.lax.cond(
-                i % int(transport_every) == 0, do_tr, no_tr, state)
         if record_log_likelihood:
             loglike = log_posterior_fn.log_likelihood(state.position)
         else:
             loglike = jnp.zeros((), dtype=_float_dtype())
         return state, (state.position, state.logdensity, info.num_integration_steps,
                        info.is_divergent, info.acceptance_rate, slice_a, slice_idx,
-                       tr_disp, tr_idx, loglike)
+                       loglike)
 
     sample_xs = (jnp.arange(num_samples), keys)
     if lvl >= 1 and HAS_TQDM:
         wrapped_scan_fn = _tqdm_progress_bar_scan(num_samples)(scan_fn)
         final_state, (positions, log_densities, num_steps,
                       divergences, acceptance_rates, slice_a, slice_idx,
-                      tr_disp, tr_idx, loglike) = jax.lax.scan(
+                      loglike) = jax.lax.scan(
             wrapped_scan_fn, last_state, sample_xs)
     else:
         final_state, (positions, log_densities, num_steps,
                       divergences, acceptance_rates, slice_a, slice_idx,
-                      tr_disp, tr_idx, loglike) = jax.lax.scan(
+                      loglike) = jax.lax.scan(
             scan_fn, last_state, sample_xs)
-    tr_disp = np.asarray(tr_disp)
-    tr_idx = np.asarray(tr_idx)
 
     t_end = time.time()
     duration = t_end - t_start
@@ -4427,7 +4311,6 @@ def run_jax_nuts(observations, model, sps,
             "rng_key": np.asarray(rng_key),
             "u_ref": None if u_ref is None else np.asarray(u_ref),
             "lnp_offset": lnp_offset,
-            "whiten_gmrf": dict(whiten_gmrf or {}),
             "mass_chol": None if mass_chol is None else np.asarray(mass_chol),
             "shared_coupling": _to_numpy_tree(shared_coupling),
             "coarse_correction": _to_numpy_tree(coarse_correction),
@@ -4440,19 +4323,6 @@ def run_jax_nuts(observations, model, sps,
         result["slice_moves"] = slice_a
         result["slice_pattern_index"] = slice_idx
         result["slice_pattern_labels"] = slice_labels
-    if transport_update is not None:
-        # Per iteration: the displacement (drive units, 0 = stayed) and move
-        # index of each transport update (index -1: no sweep that iteration).
-        result["transport_displacement"] = tr_disp
-        result["transport_move_index"] = tr_idx
-        result["transport_labels"] = transport_labels
-        if lvl >= 1:
-            applied = tr_idx >= 0
-            moved = applied & (tr_disp != 0)
-            print(f"  Transport moves: {int(applied.sum())} updates, "
-                  f"{100 * moved.sum() / max(applied.sum(), 1):.0f}% moved, "
-                  f"median |displacement| when moved "
-                  f"{float(np.median(np.abs(tr_disp[moved]))) if moved.any() else 0:.3g}")
     if record_log_likelihood:
         result["log_likelihood"] = np.asarray(loglike)
     result["beta"] = beta

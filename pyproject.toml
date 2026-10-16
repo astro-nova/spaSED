@@ -59,9 +59,6 @@ speculator = [
     "jaxlib==0.4.30",
     "blackjax==1.2.5",
 ]
-# Upstream Prospector's 1D fitting and HDF5 output (spased.fitting.ensemble,
-# .nested, spased.io). Not needed for the 2D scene model.
-legacy = ["emcee", "dynesty", "h5py"]
 test = [
     "pytest",
     "pytest-xdist",

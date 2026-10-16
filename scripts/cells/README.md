@@ -7,11 +7,17 @@ standalone programs. They use the notebook's `TAG` (`agn` or `tng`), `obs_list`,
 `pt_pilot_{TAG}.pkl`, `emu_{TAG}.pkl`). A cell's existence or runtime estimate is not a
 request to rerun it; scripts stay in place for reproducibility. K1 uses `c3*` filenames.
 
-**Module moves (2026-10-16, [cleanup](../../todo/cleanup_review.md) C1):** the experimental modules moved to `spased.dev` (`jax_st`, `jax_umbrella`, `jax_smc`, `jax_batched`, `jax_transport`, `jax_pt_transport`, `jax_compensated`, `jax_chees`); `_as_prior_set` / `draw_exact_prior` now come from `spased.fitting.prior_draws`, `summary_matrix` from `spased.fitting.diagnostics`. Every cell's imports were rewritten accordingly; nothing else in the cells changed. A notebook import cell that names the old paths needs the same edit.
+**Module moves (2026-10-16, [cleanup](../../todo/cleanup_review.md) C1):** the experimental modules moved to `spased.dev` (`jax_st`, `jax_umbrella`, `jax_smc`, `jax_batched`, `jax_transport`, `jax_pt_transport`, `jax_compensated`, `jax_chees`); `_as_prior_set` / `draw_exact_prior` now come from `spased.fitting.prior_draws`, `summary_matrix` from `spased.fitting.diagnostics`. Every cell's imports were rewritten accordingly, and every cell now imports the driver as `import spased.dev.jax_pt_dev as jpt` (C3: the production `spased.fitting.jax_pt` dropped the development hooks the cells use: `bias=`, `extra_move=`, transport, pooled metrics, `hmc_length`, coordinate bands); nothing else in the cells changed. A notebook import cell that names the old paths needs the same edit.
 
 **Import order:** import scipy (`scipy.optimize`, `scipy.sparse.csgraph`, `scipy.cluster.vq`, `scipy.special`) before jax/spased in the notebook's import cell; importing it later kills the kernel in this environment.
 
 **Notebook setup (reference):** [notebook_setup_cell.py](notebook_setup_cell.py) is the user's setup cell (TAG, obs_list, sm, params, spatial_priors, grid, model + emulator) that every cell assumes. It does not change. Its note flags that `np.argmin` over a generator always selects the first filter; check `grid.pixel_scale == obs.model_pixel_scale` once.
+
+## Pipeline pilot (active; [spec](../../todo/cleanup_review.md), C4–C6)
+
+| Cell | Status / how to run | Inputs → output |
+|---|---|---|
+| [p1_pipeline_pilot_cell.py](p1_pipeline_pilot_cell.py) — P1 | **Written 2026-10-16; not run.** First the server tests (`python -m pytest tests/ --maxfail=0`). Then `MODE = "feasibility"`: stage 1 (integrated nested sampling, dynesty; seeds lifted to resolved states) and a short production-configuration ladder screen from the reference; prints the projected hours of exploration, discovery and per split. Bring them to the user. Then `MODE = "run"` (`BUDGET_MIN` per call, rerun to resume). AGN host first, then the TNG galaxy. Uses the production driver (`spased.fitting`), no benchmark files. Needs the notebook setup and dynesty. | → `pipeline_{TAG}/` (state, checkpoints, `pipeline_result.pkl`) |
 
 ## Workstream G (inherited geometry, AGN host, β = 1)
 

@@ -39,7 +39,7 @@
 # before this cell ran. Saves g2ap_agn_curvature.pkl.
 import pickle, numpy as np, jax, jax.numpy as jnp
 from tqdm.auto import tqdm
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 
 assert TAG == "agn"
 for _v in ("TH", "grp", "tr_m", "ev_m", "na", "ka", "band", "C", "A_sum", "w", "lo_b", "hi_b"):

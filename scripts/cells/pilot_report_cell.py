@@ -3,7 +3,7 @@
 # yardstick: the same ladder with independent swaps), origin memory per slot (replicas whose last
 # end was the reference vs beta = 1), and the beta = 1 ESS by the ratio estimator N3 uses.
 import os, pickle, numpy as np
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 from spased.dev.jax_st import ratio_ess
 
 PILOT = f"pt_pilot_{TAG}.pkl"

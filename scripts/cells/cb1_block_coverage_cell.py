@@ -22,7 +22,7 @@
 # optionally g1a_agn_model_audit.pkl. Saves cb1_agn_coverage.pkl.
 import os, pickle, numpy as np, jax, jax.numpy as jnp
 from tqdm.auto import tqdm
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 from spased.fitting.prior_draws import _as_prior_set
 from spased.fitting.diagnostics import summary_matrix
 from spased.fitting.jax_sampling import radial_pattern_fields

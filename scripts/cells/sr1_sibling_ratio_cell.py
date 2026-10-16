@@ -32,7 +32,7 @@
 import pickle, time, numpy as np, jax
 from scipy.optimize import brentq
 from scipy.special import expit
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 
 assert TAG == "agn"
 BUDGET_MIN, SEED23, FEAS_SWEEPS = 540, 83, 20

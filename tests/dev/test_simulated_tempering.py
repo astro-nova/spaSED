@@ -18,7 +18,7 @@ pytest.importorskip("blackjax")
 import jax.numpy as jnp
 from jax.scipy.special import logsumexp
 
-from spased.fitting.jax_pt import replica_exchange, _make_hmc_kernel
+from spased.dev.jax_pt_dev import replica_exchange, _make_hmc_kernel
 from spased.dev.jax_st import (simulated_tempering, st_start_from_pt, bar_log_ratio,
                                    ratio_ess, _cluster_ess)
 from test_replica_exchange import (_linear_band, _gaussian_reference,

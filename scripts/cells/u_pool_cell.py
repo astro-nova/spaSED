@@ -10,7 +10,7 @@
 # Unsettled chains are not a failure of anything: they say the pool needs more sweeps (or the
 # adapt stage's settling must absorb it).
 import os, glob, time, pickle, numpy as np
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 
 REF = None              # path of saved multistart optima (e.g. the pt_reference_theta file); None:
                         # search the usual names below

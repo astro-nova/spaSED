@@ -170,15 +170,12 @@ and geometry.
       As :py:meth:`predict`, but returns one ``(n_y, n_x)`` image per band on
       the model grid, without PSF or resampling.
 
-   .. py:method:: build_log_posterior_fn(observations, sps, spatial_priors=None, barrier_k=None, whiten_gmrf=None, mass_chol=None, u_ref=None, include_transform_jacobian=True)
+   .. py:method:: build_log_posterior_fn(observations, sps, spatial_priors=None, barrier_k=None, mass_chol=None, u_ref=None, include_transform_jacobian=True)
 
       Build the log-posterior as a pure JAX function of the sampler's
       coordinates.
 
       :param spatial_priors: A :py:class:`~spased.priors.SpatialPriorSet`.
-      :param dict whiten_gmrf: ``{name: lam}``; sample these spatial
-         parameters in DCT-whitened coordinates. ``lam`` must match the GMRF
-         prior (the same dimensionless value).
       :param mass_chol: ``(n_pix, k, k)`` Cholesky factors of per-pixel mass
          blocks; applies ``u = L^{-T} w`` per pixel. The block layout (all
          spatial values, or only single-component parameters) is detected

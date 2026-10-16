@@ -36,7 +36,7 @@ A single fit therefore handles multi-resolution data (e.g. HST at 0.1"/pix along
 
 ## Architecture
 
-spaSED has its own scene model (`JaxSceneModel`), field-shaped parameter handling (`ParameterLayout`), image noise model (`IndependentGaussian`), and modular spectral model (`SpectralModel`). The forward model and log-posterior are written in JAX so that the whole posterior is differentiable. Prospector-derived prior distributions live in `spased.priors` alongside spaSED's spatial priors; the original 1D models, parameter handling, and noise models remain available as legacy code. Prospector itself is not an installation dependency. The stellar spectrum comes from precomputed FSPS tables with a star formation history of your choice (`SSPStars`, the default), or from the speculator emulator of Prospector-α (`SpeculatorContinuum`). Differentiability is what makes gradient-based optimisation and sampling of thousands of parameters practical. The 2D model is JAX-only; the old numpy scene model was removed.
+spaSED has its own scene model (`JaxSceneModel`), field-shaped parameter handling (`ParameterLayout`), image noise model (`IndependentGaussian`), and modular spectral model (`SpectralModel`). The forward model and log-posterior are written in JAX so that the whole posterior is differentiable. Prospector-derived prior distributions live in `spased.priors` alongside spaSED's spatial priors; the original 1D models were retired (2026-10-16; `archive/legacy_1d/`). Prospector itself is not an installation dependency. The stellar spectrum comes from precomputed FSPS tables with a star formation history of your choice (`SSPStars`, the default), or from the speculator emulator of Prospector-α (`SpeculatorContinuum`). Differentiability is what makes gradient-based optimisation and sampling of thousands of parameters practical. The 2D model is JAX-only; the old numpy scene model was removed.
 
 ### Main components
 
@@ -538,7 +538,7 @@ From the repository root: `pip install -e .`. This installs everything a fit nee
 - `astro-sedpy` for the filter curves (imported as `sedpy`; the package called `sedpy` on PyPI is a different one)
 - `jax` and `blackjax`. For a GPU, add the CUDA build of the same JAX version (`pip install "jax[cuda12]==<version>"`).
 
-Optional extras: `fsps` (python-fsps), `test` (pytest, `dust_extinction`), `legacy` (emcee, dynesty, h5py for Prospector's 1D fitting) and `speculator` (see below). `conda_install.sh` creates a conda environment with any of them: `bash conda_install.sh [--speculator] [--gpu cuda12|cuda13] [--fsps]`.
+Optional extras: `fsps` (python-fsps), `test` (pytest, `dust_extinction`) and `speculator` (see below). `conda_install.sh` creates a conda environment with any of them: `bash conda_install.sh [--speculator] [--gpu cuda12|cuda13] [--fsps]`.
 
 Training new emulator networks needs the speculator package and TensorFlow 2.13, which requires `numpy` <= 1.24.3 and so fixes the JAX stack. The `speculator` extra (`bash conda_install.sh --speculator`) installs a tested set on Python 3.10: TensorFlow 2.13.1, TensorFlow Probability 0.21.0, `numpy` 1.24.3, `jax` 0.4.30, `blackjax` 1.2.5. Fitting works the same without it.
 
@@ -550,7 +550,7 @@ The FSPS tables for `SSPStars`, the default stellar source, are built once into 
 python -m pytest tests/
 ```
 
-The suite covers the samplers still under development: `test_replica_exchange.py` (non-reversible replica exchange), `test_simulated_tempering.py` (NRST) and `test_slice_moves.py`; the JAX tests are skipped if JAX is missing. Tests of finished functionality (spectral modules, FSPS parity, emulator, scene contracts, upstream 1D Prospector) were retired on 2026-10-09 and remain in git history (commit `c7e99de`).
+The suite covers the samplers still under development: `test_replica_exchange.py` (non-reversible replica exchange, production configuration) and `test_slice_moves.py`, plus `tests/dev/` for the development modules; the JAX tests are skipped if JAX is missing. Tests of finished functionality (spectral modules, FSPS parity, emulator, scene contracts, upstream 1D Prospector) were retired on 2026-10-09 and remain in git history (commit `c7e99de`).
 
 ## Repository Structure
 
@@ -562,7 +562,6 @@ spased/
     pixel_grid.py           # PixelGrid - model spatial grid
     initialization.py       # Sersic fitting and logmass initialization
     parameter_layout.py     # ParameterLayout - field-shaped parameters, the flat theta vector, prior bounds
-    parameters.py           # ProspectorParams (1D models)
   priors/                   # all priors
     distributions.py        # TopHat, Normal, ClippedNormal, LogUniform, StudentT, ...
     parameter_prior.py      # JAX densities of the 1D prior distributions
@@ -591,13 +590,13 @@ spased/
     jax_speculator_basis.py   # legacy emulator-only source (still accepted as sps)
     fsps_components.py      # FSPS component spectra for component_sed
   fitting/
-    production.py           # PRODUCTION_SETTINGS, run_production_ladder, sampler_manifest
+    production.py           # PRODUCTION_SETTINGS, run_production_ladder, production_feasibility, sampler_manifest
     jax_pt.py               # adaptive non-reversible replica exchange (the scene sampler)
     prior_draws.py          # exact joint prior draws (the ladder's reference)
     jax_sampling.py         # MAP (multi-start), prepare_sampling, mass-matrix estimators, run_jax_nuts
     diagnostics.py          # profile_forward_model, diagnose_posterior, summary_matrix
-  dev/                      # experimental samplers and moves (SMC, NRST, umbrella, transport, ChEES, ...)
-  plotting/                 # SED and SFH plots
+  dev/                      # experimental code: the hook-carrying driver copy, SMC, NRST, umbrella, transport, ChEES, ...
+  plotting/                 # SED plots
   utils/jax_dtype.py        # float32/float64 switch for the JAX path
 scripts/
   build_spectral_tables.py     # the shipped tables

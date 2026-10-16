@@ -335,7 +335,7 @@ def _gaussian_target():
 def test_biased_kernel_density_is_the_hand_built_target():
     target, mean, cov, log_q, V, A = _gaussian_target()
     import jax.numpy as jnp
-    from spased.fitting.jax_pt import _lane_logdens, _restraint
+    from spased.dev.jax_pt_dev import _lane_logdens, _restraint
     band = target["bands"][0]
     cv = jnp.asarray(A[:, 4:6], jnp.float32)
     c, k = jnp.asarray([0.3, -0.2], jnp.float32), jnp.asarray([5.0, 2.0], jnp.float32)
@@ -361,7 +361,7 @@ def test_restrained_windows_sample_the_biased_target(form):
     with a second CV column left free (kappa 0), so the several-CV path runs."""
     target, mean, cov, log_q, V, A = _gaussian_target()
     from test_replica_exchange import SMALL
-    from spased.fitting.jax_pt import replica_exchange
+    from spased.dev.jax_pt_dev import replica_exchange
     from spased.dev.jax_umbrella import umbrella_start, window_check
     kw = dict(SMALL, local_kernel="hmc", metric="lowrank", batch_size=4)
     base = replica_exchange(target, num_sweeps=200, rng_seed=3, **kw)

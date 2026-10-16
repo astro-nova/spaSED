@@ -21,8 +21,9 @@ Entry points:
 
 - :data:`PRODUCTION_SETTINGS`: the settings, passed to
   :func:`~spased.fitting.jax_pt.run_replica_exchange`.
-- :func:`run_production_ladder`: that call with the settings applied and the
-  experimental options refused; the result carries a ``manifest``.
+- :func:`run_production_ladder`: that call with the settings applied; the
+  result carries a ``manifest``. :func:`production_feasibility`: the short
+  cost screen in the same configuration.
 - :func:`sampler_manifest`: a compact description of any replica-exchange
   result (target, coordinate stack, warmup, frozen kernel, ladder,
   diagnostics).
@@ -30,9 +31,10 @@ Entry points:
 
 import numpy as np
 
-from .jax_pt import run_replica_exchange, pt_report, DRIVER_REVISION
+from .jax_pt import run_replica_exchange, pt_feasibility, pt_report, DRIVER_REVISION
 
-__all__ = ["PRODUCTION_SETTINGS", "run_production_ladder", "sampler_manifest"]
+__all__ = ["PRODUCTION_SETTINGS", "run_production_ladder", "production_feasibility",
+           "sampler_manifest"]
 
 
 PRODUCTION_SETTINGS = {
@@ -43,7 +45,6 @@ PRODUCTION_SETTINGS = {
     "independence": True,
     # local kernel: fixed-length HMC, lengths from NUTS calibration in warmup
     "local_kernel": "hmc",
-    "hmc_length": "nuts",
     "hmc_length_scale": 0.25,
     "target_acceptance": 0.8,
     # per-slot metric on top of the bands' preconditioners
@@ -56,13 +57,8 @@ PRODUCTION_SETTINGS = {
     "batch_size": 16,
 }
 
-# development options of the driver; not part of the production configuration
-_DEVELOPMENT_OPTIONS = ("transport", "transport_probability", "extra_move", "bias",
-                        "reestimate", "reestimate_after", "n_reestimate_states",
-                        "shared_slices", "metric_pool")
 # production settings that are fixed, not tunable, in this configuration
-_FIXED = {"local_kernel": ("hmc",), "hmc_length": ("nuts",),
-          "reference": ("auto", "prior")}
+_FIXED = {"local_kernel": ("hmc",), "reference": ("auto", "prior")}
 
 
 def run_production_ladder(observations, model, sps, spatial_priors=None,
@@ -75,11 +71,8 @@ def run_production_ladder(observations, model, sps, spatial_priors=None,
     ``continue_from``, ``metric="diag"``, ``batch_size``) and are recorded in
     the manifest as overrides; the hierarchical stages' options
     (``exchange=False``, ``region=``) are allowed. The local kernel stays
-    fixed-length HMC with NUTS-calibrated lengths, the reference the exact
-    prior, and the driver's development options (transport swaps, umbrella
-    restraints, extra moves, preconditioner re-estimation, shared-parameter
-    slices, pooled metrics) are refused; they remain available through
-    ``run_replica_exchange`` itself.
+    fixed-length HMC with NUTS-calibrated lengths and the reference the
+    exact prior.
 
     Set ``model.emulator`` and ``model.theta`` (the centring reference)
     first, as for ``run_replica_exchange``.
@@ -90,22 +83,35 @@ def run_production_ladder(observations, model, sps, spatial_priors=None,
         The ``run_replica_exchange`` result, plus ``manifest``
         (:func:`sampler_manifest`).
     """
-    dev = sorted(set(kwargs) & set(_DEVELOPMENT_OPTIONS))
-    if dev:
-        raise TypeError(f"run_production_ladder: development option(s) {', '.join(dev)}; "
-                        "use spased.fitting.run_replica_exchange for experiments")
-    for key, allowed in _FIXED.items():
-        if key in kwargs and kwargs[key] not in allowed:
-            raise ValueError(f"run_production_ladder: {key}={kwargs[key]!r} is not part of "
-                             f"the production configuration (allowed: {allowed})")
-    settings = dict(PRODUCTION_SETTINGS)
-    overrides = {k: v for k, v in kwargs.items()
-                 if k in settings and not _same(v, settings[k])}
-    settings.update(kwargs)
+    settings, overrides = _settings(kwargs, "run_production_ladder")
     result = run_replica_exchange(observations, model, sps, spatial_priors=spatial_priors,
                                   preconditioners=preconditioners, **settings)
     result["manifest"] = sampler_manifest(result, model=model, overrides=overrides)
     return result
+
+
+def production_feasibility(observations, model, sps, spatial_priors=None,
+                           preconditioners=None, **kwargs):
+    """:func:`~spased.fitting.jax_pt.pt_feasibility` (short ladder rounds and
+    a projected cost) in the production configuration; keyword arguments as
+    for :func:`run_production_ladder` and ``pt_feasibility`` (``rounds``,
+    ``max_replicas``, ``time_budget``, ``continue_from``)."""
+    settings, _ = _settings(kwargs, "production_feasibility")
+    return pt_feasibility(observations, model, sps, spatial_priors=spatial_priors,
+                          preconditioners=preconditioners, **settings)
+
+
+def _settings(kwargs, who):
+    """:data:`PRODUCTION_SETTINGS` updated by ``kwargs``, and the overrides."""
+    for key, allowed in _FIXED.items():
+        if key in kwargs and kwargs[key] not in allowed:
+            raise ValueError(f"{who}: {key}={kwargs[key]!r} is not part of the production "
+                             f"configuration (allowed: {allowed})")
+    settings = dict(PRODUCTION_SETTINGS)
+    overrides = {k: v for k, v in kwargs.items()
+                 if k in settings and not _same(v, settings[k])}
+    settings.update(kwargs)
+    return settings, overrides
 
 
 def _same(a, b):
@@ -185,11 +191,10 @@ def sampler_manifest(result, model=None, overrides=None):
               "Lambda": [float(r["Lambda"]) for r in rounds],
               "hmc_calibration": (f"NUTS sweeps, {s.get('hmc_calibration_fraction')} of each "
                                   f"phase (>= {s.get('hmc_calibration_min')})"
-                                  if s.get("local_kernel") in ("hmc", "mams")
-                                  and s.get("hmc_length", "nuts") == "nuts" else None),
+                                  if s.get("local_kernel") == "hmc" else None),
               "finished": result.get("warmup_end") is not None}
     eps = np.asarray(result.get("step_size", []), dtype=float)
-    kernel = {"local_kernel": s.get("local_kernel"), "hmc_length": s.get("hmc_length"),
+    kernel = {"local_kernel": s.get("local_kernel"),
               "hmc_length_scale": s.get("hmc_length_scale"),
               "hmc_jitter": s.get("hmc_jitter"),
               "target_acceptance": s.get("target_acceptance"),

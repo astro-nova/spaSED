@@ -34,7 +34,7 @@
 # Checkpoint g2a_agn_warm.pkl (rerun to resume); saves g2a_agn_metric.pkl. Run the G2a unit tests first.
 import inspect, os, pickle, time, numpy as np, jax, jax.numpy as jnp
 from tqdm.auto import tqdm
-import spased.fitting.jax_pt as jpt
+import spased.dev.jax_pt_dev as jpt
 from spased.fitting.prior_draws import _as_prior_set
 from spased.fitting.diagnostics import summary_matrix
 

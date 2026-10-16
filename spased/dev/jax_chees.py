@@ -39,7 +39,6 @@ def run_jax_chees(observations, model, sps,
                   initial_step_size=0.01,
                   target_acceptance=0.65,
                   initial_inverse_mass_matrix=None,
-                  whiten_gmrf=None,
                   mass_chol=None,
                   center_at_init=True,
                   rng_seed=0,
@@ -82,10 +81,6 @@ def run_jax_chees(observations, model, sps,
         avoid using inconsistent metrics for warmup and production. If None,
         defaults to ``jnp.ones(ndim)``.
 
-    whiten_gmrf : dict, optional
-        Forwarded to :func:`JaxSceneModel.build_log_posterior_fn` to
-        enable 2D-DCT GMRF whitening of named spatial parameters.
-
     mass_chol : ndarray, optional
         Forwarded to :func:`JaxSceneModel.build_log_posterior_fn` to
         enable per-pixel block-IMM reparameterization. When supplied
@@ -120,15 +115,12 @@ def run_jax_chees(observations, model, sps,
 
     log_posterior_fn, constrain_fn, unconstrain_fn = model.build_log_posterior_fn(
         observations, sps, spatial_priors=spatial_priors,
-        whiten_gmrf=whiten_gmrf, mass_chol=mass_chol,
-        u_ref="init" if center_at_init else None)
+        mass_chol=mass_chol, u_ref="init" if center_at_init else None)
     u_ref = getattr(log_posterior_fn, "u_ref", None)
     lnp_offset = float(getattr(log_posterior_fn, "lnp_offset", 0.0))
-    has_reparam = bool(whiten_gmrf) or (mass_chol is not None) or (u_ref is not None)
+    has_reparam = (mass_chol is not None) or (u_ref is not None)
     if has_reparam and verbose:
         bits = []
-        if whiten_gmrf:
-            bits.append(f"GMRF whitening on {list(whiten_gmrf)}")
         if mass_chol is not None:
             bits.append(f"per-pixel block-IMM transform "
                         f"({mass_chol.shape[0]} blocks of "
