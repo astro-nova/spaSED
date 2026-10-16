@@ -242,7 +242,10 @@ def test_pipeline_two_regions_end_to_end(toy, tmp_path, monkeypatch, reuse):
     monkeypatch.setattr(pl, "kinetic_sets", lambda trajs, **kw: _fake_sets(trajs, 2))
     extra = (dict(ladder_min_frames=4) if reuse == "ladder"
              else dict(ladder_min_frames=10 ** 6))         # no coverage: restricted runs alongside
-    res = pl.run_scene_pipeline(obs, model, sm, workdir=wd, settings=dict(SMOKE, acc_min=0.6, **extra),
+    # acc_min 0: the stand-in median split on 4 toy lanes is a poor held-out classification
+    # problem (0.56-0.74 by lane); this test checks the stages' plumbing, not the classifier
+    # (test_freeze_split_and_region_constraints_partition does)
+    res = pl.run_scene_pipeline(obs, model, sm, workdir=wd, settings=dict(SMOKE, acc_min=0.0, **extra),
                                 ladder_kwargs=LADDER, verbose=0)
     assert res["status"] == "done"
     part = res["partition"]
