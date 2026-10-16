@@ -31,7 +31,7 @@
 # Needs: model (with emulator), obs_list, sm, spatial_priors; u_agn_scan.pkl (U1). Saves after each arm
 # (a3b_agn.pkl); rerunning skips finished arms. One GPU job at a time.
 import os, copy, time, pickle, inspect, numpy as np, jax, jax.numpy as jnp
-from spased.fitting import jax_compensated as jc
+from spased.dev import jax_compensated as jc
 import spased.fitting.jax_pt as jpt
 
 assert TAG == "agn"
@@ -57,7 +57,7 @@ POS = np.empty_like(ID); POS[np.arange(T)[:, None], ID] = np.arange(N)
 names = list(base["summary_names"])
 shared = [j for j, n in enumerate(names) if "[" not in n]
 spatial = [j for j, n in enumerate(names) if "[" in n]
-from spased.fitting.jax_smc import summary_matrix
+from spased.fitting.diagnostics import summary_matrix
 A_sum, _ = summary_matrix(model)
 
 # ---- hot slots: passage minimum (window +-5 slots), A1's rule ----

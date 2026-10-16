@@ -43,7 +43,7 @@
 import pickle, time, numpy as np, jax, jax.numpy as jnp
 from tqdm.auto import tqdm
 import spased.fitting.jax_pt as jpt
-from spased.fitting.jax_smc import _as_prior_set
+from spased.fitting.prior_draws import _as_prior_set
 
 assert TAG == "agn"
 RUN_ALL = True                     # the first G1a run timed all 304 states (exact ~35 s); False: subset only

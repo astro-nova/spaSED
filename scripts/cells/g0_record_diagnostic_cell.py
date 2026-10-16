@@ -47,7 +47,7 @@
 # (~200 for every observable, incl. the tau ~ 2 controls). Read the slow component from tau raw vs detrended, not
 # from those columns; measuring it needs non-detrended MSD over long records (plan, G0 result).
 import pickle, numpy as np
-import spased.fitting.jax_umbrella as ju
+import spased.dev.jax_umbrella as ju
 
 assert TAG == "agn"
 ENDPOINT_SPLIT, LAGS, N_FAST, N_BOOT, SEED, OUT = False, (1, 5, 25, 100), 2, 2000, 3, "g0_agn_diag.pkl"
@@ -256,7 +256,7 @@ if len(m_ch) and len(o_ch):
 if ENDPOINT_SPLIT:
     import jax, jax.numpy as jnp
     import spased.fitting.jax_pt as jpt
-    from spased.fitting.jax_smc import _as_prior_set
+    from spased.fitting.prior_draws import _as_prior_set
     with open(f"pt_pilot_{TAG}.pkl", "rb") as f:
         pt = pickle.load(f)
     print(f"\n=== endpoint split; pilot reference: {pt.get('reference', 'not recorded in the pilot result')} ===")

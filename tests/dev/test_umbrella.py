@@ -16,7 +16,7 @@
 import numpy as np
 import pytest
 
-from spased.fitting.jax_umbrella import (mbar, overlap_matrix, umbrella_analysis, select_cv,
+from spased.dev.jax_umbrella import (mbar, overlap_matrix, umbrella_analysis, select_cv,
                                          window_centers, front_slot, tau_int, _restraint_u,
                                          quench_direction, ratio_along)
 
@@ -205,7 +205,7 @@ def test_stationary_slow_summary_is_not_flagged_as_drift():
 def test_kappa_rule_ignores_chains_in_transit():
     """A window with one settled chain and one still far away is not raised;
     a window whose chains both sit displaced is."""
-    from spased.fitting.jax_umbrella import window_check, adjust_kappa
+    from spased.dev.jax_umbrella import window_check, adjust_kappa
     rng = np.random.default_rng(5)
     n = 20
     c = np.array([0.0, 0.0, 1.0, 1.0])     # window spacing 1; chains 0, 1 in window 0, 2, 3 in window 1
@@ -235,7 +235,7 @@ def _synthetic_pt_record(seed=3, n=4000, N=6):
         k = rng.integers(0, N - 1)                 # one random neighbour swap per sweep
         perm[[k, k + 1]] = perm[[k + 1, k]]
         ident[t] = perm
-    from spased.fitting.jax_umbrella import origin_labels
+    from spased.dev.jax_umbrella import origin_labels
     lab = origin_labels({"identity": ident})
     sw = np.arange(0, n, 5)
     S = rng.standard_normal((len(sw), N, 3))
@@ -262,7 +262,7 @@ def test_cv_rule_and_window_centers():
     np.testing.assert_allclose(np.diff(c), ds)
     np.testing.assert_allclose(kap, 1.0 / ds ** 2)
     # 1st-99th percentile of the labelled records, one spacing of margin at each end
-    from spased.fitting.jax_umbrella import origin_labels
+    from spased.dev.jax_umbrella import origin_labels
     sw = res["summary_sweeps"]
     keep = sw >= int(0.2 * 4000)
     lab = origin_labels(res)[sw[keep], 2]
@@ -362,7 +362,7 @@ def test_restrained_windows_sample_the_biased_target(form):
     target, mean, cov, log_q, V, A = _gaussian_target()
     from test_replica_exchange import SMALL
     from spased.fitting.jax_pt import replica_exchange
-    from spased.fitting.jax_umbrella import umbrella_start, window_check
+    from spased.dev.jax_umbrella import umbrella_start, window_check
     kw = dict(SMALL, local_kernel="hmc", metric="lowrank", batch_size=4)
     base = replica_exchange(target, num_sweeps=200, rng_seed=3, **kw)
     N = base["n_replicas"]

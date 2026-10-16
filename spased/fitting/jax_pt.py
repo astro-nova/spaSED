@@ -73,7 +73,7 @@ _DA_GAMMA, _DA_T0, _DA_KAPPA = 0.05, 10.0, 0.75
 
 # stored in every result's settings and printed at the start of a call, so a
 # run shows which driver code it actually used
-DRIVER_REVISION = "2026-10-15c"
+DRIVER_REVISION = "2026-10-16a"   # 16a: settings record slices (bookkeeping only)
 
 
 def _da_init(eps, mu_factor=10.0):
@@ -1178,7 +1178,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         bands (see ``batch_size``). Otherwise (or False) one kernel per band.
     transport : "inherit", dict or None
         Transport-assisted swaps (experimental): a temperature-indexed affine
-        family from :func:`spased.fitting.jax_pt_transport.fit_pt_transport`,
+        family from :func:`spased.dev.jax_pt_transport.fit_pt_transport`,
         frozen for the call. Every attempted DEO pair then proposes, with
         probability ``transport_probability`` (fixed, independent of the
         state), the transport swap ``(x, y) -> (T^-1 y, T x)`` of
@@ -1200,7 +1200,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         step sizes, integration times and the metric.
     extra_move : callable, optional
         An additional move after the local kernels of every sweep (e.g. the
-        compensated collective moves of :mod:`.jax_compensated`):
+        compensated collective moves of :mod:`spased.dev.jax_compensated`):
         ``extra_move(key, theta, betas, active) -> (theta_new, info)`` with
         ``theta`` the physical states ``(N, ndim)`` (device array), ``betas``
         and ``active`` (False for slot 0, which must not change) per slot.
@@ -1225,7 +1225,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         (one compiled kernel for every window), the slice moves, the metric
         statistics and the independence proposals; recorded ``V`` stays
         unbiased, and the summaries carry the CVs, so the windows can be
-        reweighted afterwards (:mod:`.jax_umbrella`). Stored in the result
+        reweighted afterwards (:mod:`spased.dev.jax_umbrella`). Stored in the result
         (``"bias"``); ``"inherit"``: the bias of ``continue_from`` (none for
         a fresh run). Not with swaps, transport or ``extra_move``.
     region : "inherit", dict or None
@@ -1672,7 +1672,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     tr_fn, tr_key, tr_static = None, None, None
     tr_chunk = max(1, batch_size // 2)       # four density evaluations per pair
     if family is not None:
-        from .jax_pt_transport import family_kind, family_coords, family_static
+        from ..dev.jax_pt_transport import family_kind, family_coords, family_static
         kind, coords = family_kind(family), family_coords(family)
         cb = _coordinate_band(target, coords)
         if int(family["ndim"]) != ndim:
@@ -1701,7 +1701,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         the temperatures change)."""
         k = np.asarray(betas, dtype=float).tobytes()
         if tr_slots["key"] != k:
-            from .jax_pt_transport import transport_pair_arrays
+            from ..dev.jax_pt_transport import transport_pair_arrays
             tr_slots["arr"] = tuple({n: jnp.asarray(v, dtype=dtype) for n, v in d_.items()}
                                     for d_ in transport_pair_arrays(family, betas))
             tr_slots["key"] = k
@@ -2111,6 +2111,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                             "transport": family is not None,
                             "transport_probability": float(transport_probability),
                             "exchange": bool(exchange), "region": region_rec is not None,
+                            "slices": target.get("slice") is not None,
+                            "slice_patterns_per_sweep": (int(target["slice"]["n_per"])
+                                                         if target.get("slice") is not None
+                                                         else 0),
                             "driver_revision": DRIVER_REVISION},
                "transport": family, "warmup_end": warmup_end,
                "bias": (None if bias_rec is None
@@ -2758,7 +2762,7 @@ def _scene_reference(model, spatial_priors, reference):
     with the likelihood. Anything still not exactly sampleable is an
     explicit implementation requirement.
     """
-    from .jax_smc import _exact_prior_plan, _gmrf_smoothing, _is_a
+    from .prior_draws import _exact_prior_plan, _gmrf_smoothing, _is_a
     from ..priors.gmrf_prior import GMRFPrior
     from ..priors.agn_prior import RadialAGNPrior
     plan, reason = _exact_prior_plan(model, spatial_priors)
@@ -2932,7 +2936,8 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
     extras (reference description, preconditioners, reference point).
     ``shared_slices``: also slice moves along every free shared parameter
     (see :func:`run_replica_exchange`)."""
-    from .jax_smc import summary_matrix, draw_exact_prior
+    from .prior_draws import draw_exact_prior
+    from .diagnostics import summary_matrix
     from .jax_sampling import _physical_move_box, make_slice_patterns
     lvl = verbosity(verbose, model)
     dtype = _float_dtype()
@@ -3277,8 +3282,9 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
         (the coordinate Jacobian of that band included). Pass only the
         bands the posterior-like path should use (e.g. the beta = 1 band).
     slice_moves : "auto", None, True, dict or ndarray
-        Collective slice moves after the NUTS transitions, as in
-        :func:`run_batched_nuts`.
+        Collective slice moves after the local kernel's transitions
+        (:func:`~spased.fitting.jax_sampling.make_slice_patterns`; ``"auto"``:
+        on whenever the model has free spatial parameters).
     regions : dict, optional
         Regions for the regional-mean summaries.
     shared_slices : bool
@@ -3317,7 +3323,7 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
         As :func:`replica_exchange`, plus ``reference`` (description),
         ``preconditioners`` and ``theta_ref``.
     """
-    from .jax_smc import _as_prior_set
+    from .prior_draws import _as_prior_set
     call_start = time.time()
     lvl = verbosity(verbose, model)
     priors_arg = spatial_priors
@@ -3424,7 +3430,7 @@ def fixed_temperature_start(result, slots, theta, match_steps=True, burn_in=0,
     starting from each slot's step size, adapted metric and integration time
     (dual averaging centred on the inherited step, ``mu = ln eps``), for
     targets in the result's own coordinates that differ a little from the
-    slot's (e.g. CV restraints, :mod:`.jax_umbrella`): the rounds re-fit the
+    slot's (e.g. CV restraints, :mod:`spased.dev.jax_umbrella`): the rounds re-fit the
     metric and integration times instead of finding them from the band
     coordinates, which at hot slots needs long NUTS trajectories.
 

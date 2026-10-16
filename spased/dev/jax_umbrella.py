@@ -427,7 +427,7 @@ def umbrella_start(result, slot, starts, centers, kappa, cv, phase="warmup",
     ``run_replica_exchange(..., continue_from=start, exchange=False,
     trace_every=1)``; the bias is inherited. The chain labels (``window``,
     ``group``) travel in the bias record."""
-    from .jax_pt import fixed_temperature_start
+    from ..fitting.jax_pt import fixed_temperature_start
     th = np.asarray(starts["theta"])
     win = np.asarray(starts["window"], dtype=int)
     n = len(th)

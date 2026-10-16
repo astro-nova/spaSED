@@ -19,8 +19,9 @@
 # a3b_agn_states_cold_real.npy.
 import pickle, numpy as np, jax, jax.numpy as jnp
 import spased.fitting.jax_pt as jpt
-import spased.fitting.jax_umbrella as ju
-from spased.fitting.jax_smc import _as_prior_set, summary_matrix
+import spased.dev.jax_umbrella as ju
+from spased.fitting.prior_draws import _as_prior_set
+from spased.fitting.diagnostics import summary_matrix
 
 assert TAG == "agn"
 N_LINE, T_LO, T_HI, N_T, N_FINE, FINE, BATCH = 6, -1.5, 1.5, 241, 81, 0.03, 32

@@ -17,7 +17,7 @@
 # cb3a_agn_route.pkl. Saves cb3b_agn_prior_split.pkl.
 import pickle, numpy as np, jax, jax.numpy as jnp
 import spased.fitting.jax_pt as jpt
-from spased.fitting.jax_smc import _as_prior_set
+from spased.fitting.prior_draws import _as_prior_set
 
 assert TAG == "agn"
 OUT8 = "cb3b_agn_prior_split.pkl"

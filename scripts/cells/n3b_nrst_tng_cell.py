@@ -11,7 +11,7 @@
 # Expected from the diagnosis: ~2-3 tours in 3 h (walk at ~0.4x ideal diffusion), i.e. likely inconclusive.
 import os, time, pickle, numpy as np
 import spased.fitting.jax_pt as jpt
-import spased.fitting.jax_st as jst
+import spased.dev.jax_st as jst
 
 assert TAG == "tng"
 assert jpt.DRIVER_REVISION >= "2026-10-09b", jpt.DRIVER_REVISION

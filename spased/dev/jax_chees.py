@@ -25,7 +25,7 @@ except ImportError:
 
 from ..priors import SpatialPriorSet
 from ..utils.jax_dtype import float_dtype as _float_dtype
-from .jax_sampling import _constrain_samples_on_cpu
+from ..fitting.jax_sampling import _constrain_samples_on_cpu
 
 
 __all__ = ["run_jax_chees"]

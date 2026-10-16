@@ -15,7 +15,7 @@
 #      replica), per 1000 replica-records by temperature range.
 # Diagnostics and CV choice only; agreement or disagreement between chains does not establish regions.
 import pickle, numpy as np
-import spased.fitting.jax_umbrella as ju
+import spased.dev.jax_umbrella as ju
 
 BURN, SHRINK, MIN_N = 0.2, 0.1, 5
 with open(f"pt_pilot_{TAG}.pkl", "rb") as f:

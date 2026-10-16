@@ -969,7 +969,7 @@ def test_scene_shared_kernel_reproduces_each_band(scene):
     constant (the delta-chi2 reference point)."""
     from spased.fitting import build_tempered_preconditioners
     from spased.fitting.jax_pt import _scene_target
-    from spased.fitting.jax_smc import _as_prior_set
+    from spased.fitting.prior_draws import _as_prior_set
     from spased.priors import GMRFPrior
     model, obs, sm = scene
     priors = _as_prior_set(GMRFPrior({"tage": 10.0, "dust2": 10.0}))
@@ -1053,3 +1053,38 @@ def test_scene_tempered_preconditioners_with_shared_block(scene_shared):
     lo, hi = model.layout.bounds()
     assert np.all((res["samples"] >= lo) & (res["samples"] <= hi))
 
+
+
+def test_production_ladder_settings_and_manifest(scene_shared):
+    """The production entry point applies PRODUCTION_SETTINGS, refuses the
+    driver's development options, records overrides and attaches a manifest
+    describing the coordinate stack and the frozen kernel."""
+    from spased.fitting import (run_production_ladder, sampler_manifest,
+                                build_tempered_preconditioners, PRODUCTION_SETTINGS)
+    model, obs, sm = scene_shared
+    with pytest.raises(TypeError, match="development option"):
+        run_production_ladder(obs, model, sm, transport=None)
+    with pytest.raises(ValueError, match="production configuration"):
+        run_production_ladder(obs, model, sm, local_kernel="nuts")
+    pcs = build_tempered_preconditioners(obs, model, sm, betas=(1.0, 0.01), patch=2,
+                                         verbose=0)
+    res = run_production_ladder(obs, model, sm, preconditioners=pcs, num_sweeps=4,
+                                n_replicas=5, warmup_rounds=(16,), step_adapt_sweeps=8,
+                                batch_size=4, max_tree_depth=3, keep_every=2, verbose=0)
+    s = res["settings"]
+    assert s["local_kernel"] == "hmc" and s["metric"] == "lowrank"
+    assert s["hmc_length_scale"] == PRODUCTION_SETTINGS["hmc_length_scale"]
+    assert s["slices"] and s["slice_patterns_per_sweep"] >= 1
+    m = res["manifest"]
+    assert m["overrides"] == {"n_replicas": 5, "batch_size": 4}
+    assert m["target"]["reference"].startswith("exact joint prior")
+    assert set(m["target"]["free_shared"]) == {"tage", "tau"}
+    stack = m["coordinates"]["bands"][0]["stack"]
+    i = stack.index("bound transforms")
+    assert stack[i:i + 4] == ["bound transforms", "reference shift", "per-pixel blocks",
+                              "shared block"]
+    assert stack[i + 4].startswith("coarse correction")
+    assert m["kernel"]["local_kernel"] == "hmc" and m["ladder"]["n_replicas"] == 5
+    assert m["partition"] is None and m["weights"] is None
+    pickle.loads(pickle.dumps(m))
+    assert sampler_manifest(res)["ladder"] == m["ladder"]

@@ -86,9 +86,9 @@ def run_batched_nuts(observations, model, sps, init_thetas, spatial_priors=None,
         ``n_warmup`` (iterations of warmup actually run), ``position``
         (final sampling coordinates) and ``stopped_early``.
     """
-    from .jax_sampling import (_tempered_log_posterior, _physical_move_box,
+    from ..fitting.jax_sampling import (_tempered_log_posterior, _physical_move_box,
                                _slice_sweep, make_slice_patterns)
-    from .jax_smc import summary_matrix
+    from ..fitting.diagnostics import summary_matrix
     from blackjax.adaptation.step_size import dual_averaging_adaptation
 
     lvl = verbosity(verbose, model)
@@ -284,7 +284,7 @@ def compare_starts(result, burn=None, by_beta=True, n_show=8, verbose=True):
     dict beta -> {"rhat" (n_summ,), "names", "chain_means" (B_beta, n_summ),
     "loglike_rhat"}
     """
-    from .diagnostics import split_rhat
+    from ..fitting.diagnostics import split_rhat
     S = np.asarray(result["summaries"], dtype=float)          # (n_iter, B, n_summ)
     LL = np.asarray(result["log_likelihood"], dtype=float)
     names = list(result["summary_names"])
@@ -333,7 +333,7 @@ def global_sampler_preflight(observations, model, sps, spatial_priors=None,
         None), ``emulator_accuracy`` (validation dict or None), ``free``
         (name -> (scope, components)).
     """
-    from .jax_smc import _exact_prior_plan, _as_prior_set
+    from ..fitting.prior_draws import _exact_prior_plan, _as_prior_set
     from ..models.photometry_emulator import (build_photometry_emulator,
                                               validate_photometry_emulator)
     layout = model.layout

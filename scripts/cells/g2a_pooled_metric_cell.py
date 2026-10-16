@@ -35,7 +35,8 @@
 import inspect, os, pickle, time, numpy as np, jax, jax.numpy as jnp
 from tqdm.auto import tqdm
 import spased.fitting.jax_pt as jpt
-from spased.fitting.jax_smc import _as_prior_set, summary_matrix
+from spased.fitting.prior_draws import _as_prior_set
+from spased.fitting.diagnostics import summary_matrix
 
 assert TAG == "agn"
 DRY_RUN = True                     # True: setup + counts only, no GPU warmup; set False to run

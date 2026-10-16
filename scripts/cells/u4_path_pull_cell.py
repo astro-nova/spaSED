@@ -25,8 +25,8 @@
 # u3_agn_plan.pkl, u3_agn_settle.pkl.
 import os, pickle, numpy as np
 import spased.fitting.jax_pt as jpt
-import spased.fitting.jax_umbrella as ju
-from spased.fitting.jax_smc import summary_matrix
+import spased.dev.jax_umbrella as ju
+from spased.fitting.diagnostics import summary_matrix
 
 assert TAG == "agn"
 STAGE = "plan"

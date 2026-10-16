@@ -3727,7 +3727,7 @@ def run_jax_nuts(observations, model, sps,
 
     transport_moves : dict, optional
         Experimental. Ridge-transport moves from
-        :func:`~spased.fitting.jax_transport.make_transport_moves`: after every
+        :func:`~spased.dev.jax_transport.make_transport_moves`: after every
         ``transport_every``-th iteration, ``transport_per_sweep`` moves drawn
         at random each make one Gibbs step on a random lattice along their
         orbit (``transport_lattice`` points on each side, spacing log-uniform
@@ -3924,7 +3924,7 @@ def run_jax_nuts(observations, model, sps,
     transport_labels = []
     n_tr_sweep = 0
     if transport_moves is not None:
-        from .jax_transport import TRANSPORT_ARRAYS, transport_lattice_update
+        from ..dev.jax_transport import TRANSPORT_ARRAYS, transport_lattice_update
         T_j = {k: jnp.asarray(transport_moves[k]) for k in TRANSPORT_ARRAYS}
         T_j["scale"] = T_j["scale"].astype(_float_dtype())
         n_moves = int(np.asarray(transport_moves["ridge_of_move"]).size)

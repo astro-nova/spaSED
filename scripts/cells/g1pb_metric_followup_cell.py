@@ -42,7 +42,8 @@
 import pickle, numpy as np, jax, jax.numpy as jnp
 from tqdm.auto import tqdm
 import spased.fitting.jax_pt as jpt
-from spased.fitting.jax_smc import _as_prior_set, summary_matrix
+from spased.fitting.prior_draws import _as_prior_set
+from spased.fitting.diagnostics import summary_matrix
 
 assert TAG == "agn"
 K_TOP, N_SHOW, N_RAND, NEAR, BATCH, SEED, OUT = 32, 6, 32, 0.01, 16, 9, "g1pb_agn_followup.pkl"

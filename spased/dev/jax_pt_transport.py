@@ -343,7 +343,7 @@ def _coords_functions(target, coords, kind):
     the coordinate band ``coords``, and the driver's transport pair function
     for maps of ``kind`` (shared with :func:`replica_exchange` through the
     target's compiled cache)."""
-    from .jax_pt import _band_parts, _make_transport_pairs, _coordinate_band
+    from ..fitting.jax_pt import _band_parts, _make_transport_pairs, _coordinate_band
     cache = target.setdefault("_compiled", {})
     band = _coordinate_band(target, coords)
     key = ("transport_fit",) + tuple(coords)
@@ -670,8 +670,8 @@ def fit_scene_pt_transport(result, observations, model, sps, spatial_priors=None
     result's reference. ``target_settings``: the ``run_replica_exchange``
     target options the result was run with if not the defaults
     (``slice_moves``, ``regions``, ...; they only matter for reuse)."""
-    from .jax_smc import _as_prior_set
-    from .jax_pt import _cached_scene_target
+    from ..fitting.prior_draws import _as_prior_set
+    from ..fitting.jax_pt import _cached_scene_target
     if not np.allclose(np.asarray(result["theta_ref"]), np.asarray(model.theta),
                        rtol=0, atol=1e-6):
         raise ValueError("fit_scene_pt_transport: model.theta is not the result's reference "
@@ -723,9 +723,9 @@ def build_scene_curvature_transport(result, observations, model, sps, spatial_pr
     (dict, dict)
         The family and an info dict (band, seconds, curvature summary).
     """
-    from .jax_smc import _as_prior_set
-    from .jax_pt import _cached_scene_target
-    from .jax_sampling import estimate_gn_block_diag_imm_fast
+    from ..fitting.prior_draws import _as_prior_set
+    from ..fitting.jax_pt import _cached_scene_target
+    from ..fitting.jax_sampling import estimate_gn_block_diag_imm_fast
     t0 = time.time()
     lvl = int(bool(verbose))
     if not np.allclose(np.asarray(result["theta_ref"]), np.asarray(model.theta),

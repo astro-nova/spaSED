@@ -56,7 +56,7 @@ for w in WINDOWS:
         print(f"window {w}, start set {g}: chain {c}, {len(idx)} states done", flush=True)
 model.set_parameters(pt["theta_ref"])
 
-from spased.fitting.jax_smc import summary_matrix
+from spased.fitting.diagnostics import summary_matrix
 A, _ = summary_matrix(model)
 for w in WINDOWS:
     r0, r1 = rows[(w, 0)], rows[(w, 1)]

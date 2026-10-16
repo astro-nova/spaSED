@@ -41,7 +41,8 @@
 import pickle, numpy as np, jax, jax.numpy as jnp
 from tqdm.auto import tqdm
 import spased.fitting.jax_pt as jpt
-from spased.fitting.jax_smc import _as_prior_set, summary_matrix
+from spased.fitting.prior_draws import _as_prior_set
+from spased.fitting.diagnostics import summary_matrix
 
 assert TAG == "agn"
 LAGS, K_TOP, TAU_SLOW, N_BOOT, SEED, BATCH, OUT = (1, 5, 25, 50, 100, 200), 10, 150, 2000, 5, 16, "g1p_agn_scale.pkl"

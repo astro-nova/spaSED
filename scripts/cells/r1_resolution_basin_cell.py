@@ -32,7 +32,7 @@ import pickle, time, numpy as np, jax, jax.numpy as jnp
 from scipy.optimize import minimize
 from tqdm.auto import tqdm
 import spased.fitting.jax_pt as jpt
-from spased.fitting.jax_smc import _as_prior_set
+from spased.fitting.prior_draws import _as_prior_set
 from spased.likelihood.image_noise import image_noise
 
 assert TAG == "agn"

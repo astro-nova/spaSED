@@ -52,7 +52,7 @@ from scipy.special import expit
 
 from ..utils.jax_dtype import float_dtype as _float_dtype
 from ..utils.verbosity import verbosity
-from .jax_pt import (DRIVER_REVISION, _ensure_compilation_cache, _make_hmc_kernel,
+from ..fitting.jax_pt import (DRIVER_REVISION, _ensure_compilation_cache, _make_hmc_kernel,
                      _make_mams_kernel, _make_observer, _note)
 
 __all__ = ["st_start_from_pt", "simulated_tempering", "run_simulated_tempering",
@@ -1226,8 +1226,8 @@ def run_simulated_tempering(observations, model, sps, spatial_priors=None, start
     as there. ``**kwargs`` go to :func:`simulated_tempering`
     (``num_sweeps``, ``time_budget``, ``checkpoint_path``, ...).
     """
-    from .jax_smc import _as_prior_set
-    from .jax_pt import _cached_scene_target
+    from ..fitting.prior_draws import _as_prior_set
+    from ..fitting.jax_pt import _cached_scene_target
     call_start = time.time()
     lvl = verbosity(verbose, model)
     src = start if continue_from is None else continue_from

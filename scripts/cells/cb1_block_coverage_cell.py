@@ -23,7 +23,8 @@
 import os, pickle, numpy as np, jax, jax.numpy as jnp
 from tqdm.auto import tqdm
 import spased.fitting.jax_pt as jpt
-from spased.fitting.jax_smc import _as_prior_set, summary_matrix
+from spased.fitting.prior_draws import _as_prior_set
+from spased.fitting.diagnostics import summary_matrix
 from spased.fitting.jax_sampling import radial_pattern_fields
 
 assert TAG == "agn"

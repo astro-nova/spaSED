@@ -4,7 +4,7 @@
 # window, start set, |CV - centre| in spacings now, NUTS/HMC leapfrog per sweep in the current warmup
 # round (median, max), divergences, acceptance, step size. Needs `model` (summary matrix) only.
 import pickle, numpy as np
-from spased.fitting.jax_smc import summary_matrix
+from spased.fitting.diagnostics import summary_matrix
 
 SCAN = "U3"
 PRE = "u3" if SCAN == "U3" else "u"

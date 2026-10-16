@@ -591,9 +591,12 @@ spased/
     jax_speculator_basis.py   # legacy emulator-only source (still accepted as sps)
     fsps_components.py      # FSPS component spectra for component_sed
   fitting/
+    production.py           # PRODUCTION_SETTINGS, run_production_ladder, sampler_manifest
+    jax_pt.py               # adaptive non-reversible replica exchange (the scene sampler)
+    prior_draws.py          # exact joint prior draws (the ladder's reference)
     jax_sampling.py         # MAP (multi-start), prepare_sampling, mass-matrix estimators, run_jax_nuts
-    diagnostics.py          # profile_forward_model, diagnose_posterior
-    jax_chees.py            # ChEES HMC (experimental, not maintained)
+    diagnostics.py          # profile_forward_model, diagnose_posterior, summary_matrix
+  dev/                      # experimental samplers and moves (SMC, NRST, umbrella, transport, ChEES, ...)
   plotting/                 # SED and SFH plots
   utils/jax_dtype.py        # float32/float64 switch for the JAX path
 scripts/

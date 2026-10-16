@@ -27,8 +27,8 @@
 # Scans are evaluation evidence, never a stop rule (plan Phase 3c).
 import os, pickle, time, numpy as np
 import spased.fitting.jax_pt as jpt
-import spased.fitting.jax_umbrella as ju
-from spased.fitting.jax_smc import summary_matrix
+import spased.dev.jax_umbrella as ju
+from spased.fitting.diagnostics import summary_matrix
 
 STAGE = "plan"                                    # "plan" -> "timing" [-> "settle"] -> "adapt" -> "full"
 SCAN = None                                       # None: U1 / U2 by TAG; "U3": beta = 1, quench direction

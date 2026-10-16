@@ -233,7 +233,7 @@ def find_degeneracies(observations, model, sps, theta=None, regions=None,
         catalog (``branch_solutions`` list per pixel of block points,
         ``branch_cost``).
     """
-    from .diagnostics import _default_regions
+    from ..fitting.diagnostics import _default_regions
     lvl = verbosity(verbose, model)
     theta = np.asarray(model.theta if theta is None else theta, dtype=float)
     blocks = _pixel_blocks(model)
@@ -560,7 +560,7 @@ def make_transport_moves(model, ridges, patterns=None, n_rings=3,
     and ``n_rings + 1`` radial hats). Returns a dict of NumPy arrays (and
     ``labels``), picklable, accepted by ``run_jax_nuts(transport_moves=...)``.
     """
-    from .jax_sampling import radial_pattern_fields
+    from ..fitting.jax_sampling import radial_pattern_fields
     if patterns is None:
         fields = radial_pattern_fields(model, n_rings=n_rings,
                                        include_constant=include_constant,
@@ -660,7 +660,7 @@ def region_occupancy(chains, model, optima, regions=None, other_threshold=None,
                      names=None, verbose=None):
     """Which known optimum each draw is closest to, per chain.
 
-    Summaries are the regional means of :func:`~spased.fitting.jax_smc.summary_matrix`
+    Summaries are the regional means of :func:`~spased.fitting.diagnostics.summary_matrix`
     in prior-scale units; a draw gets the label of the nearest optimum by RMS
     standardized distance, or -1 ("other") if that distance exceeds
     ``other_threshold`` (default: half the smallest distance between two
@@ -680,7 +680,7 @@ def region_occupancy(chains, model, optima, regions=None, other_threshold=None,
     dict with ``labels`` (per chain), ``distance``, ``occupancy`` (chains x
     optima+other), ``switches`` per chain, ``summary_names``.
     """
-    from .jax_smc import summary_matrix
+    from ..fitting.diagnostics import summary_matrix
     lvl = verbosity(verbose, model)
     A, snames = summary_matrix(model, regions=regions)
     s_summ = np.asarray(model.layout.prior_scales(), float) @ np.abs(A)

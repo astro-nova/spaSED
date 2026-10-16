@@ -6,7 +6,7 @@
 # conversion, and that weights and chains move. Not a test of exploration (too short).
 import pickle, numpy as np
 import spased.fitting.jax_pt as jpt
-import spased.fitting.jax_st as jst
+import spased.dev.jax_st as jst
 
 assert TAG == "tng"
 assert jpt.DRIVER_REVISION >= "2026-10-09b", jpt.DRIVER_REVISION

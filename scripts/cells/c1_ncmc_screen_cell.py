@@ -48,7 +48,8 @@
 # a3b_agn_states_cold_real.npy, u4_agn_plan.pkl. Saves c1_ncmc_screen.pkl.
 import time, pickle, numpy as np, jax, jax.numpy as jnp
 import spased.fitting.jax_pt as jpt
-from spased.fitting.jax_smc import _as_prior_set, summary_matrix
+from spased.fitting.prior_draws import _as_prior_set
+from spased.fitting.diagnostics import summary_matrix
 
 assert TAG == "agn"
 K_LIST, FAMILIES, N_PER, BATCH, N_CONT, SEED = (5, 20, 50), ("full", "shared"), 8, 32, 25, 101

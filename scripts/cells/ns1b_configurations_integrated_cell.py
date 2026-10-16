@@ -17,7 +17,7 @@
 # Saves ns1b_agn_configs.pkl.
 import pickle, numpy as np, jax, jax.numpy as jnp
 from tqdm.auto import tqdm
-from spased.fitting.jax_smc import _as_prior_set
+from spased.fitting.prior_draws import _as_prior_set
 from spased.likelihood.image_noise import image_noise
 
 assert TAG == "agn"

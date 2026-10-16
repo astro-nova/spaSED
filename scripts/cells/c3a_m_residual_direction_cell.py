@@ -25,7 +25,7 @@
 #   or their weights.
 # Needs u4_agn_plan.pkl, a3b_agn.pkl (per-sweep summaries), c2_agn_roundtrip.pkl, c2c_agn_relax.pkl.
 import pickle, numpy as np
-import spased.fitting.jax_umbrella as ju
+import spased.dev.jax_umbrella as ju
 
 T, SETTLE = 500, 40            # records per chain wanted (capped by the runs); C2c sweeps skipped at its start
 with open("u4_agn_plan.pkl", "rb") as f:

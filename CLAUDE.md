@@ -163,103 +163,51 @@ spased/
     likelihood.py           # compute_lnlike, compute_chi (thin wrappers on noise model)
     noise_model.py          # NoiseModel, NoiseModelCov, NoiseModelKDE (1D)
     image_noise.py          # IndependentGaussian (the scene likelihood's image noise model), image_noise(obs)
-  fitting/
-    fitting.py              # lnprobfn, fit_model (dispatch; jax_hmc -> run_jax_nuts)
+  fitting/                  # production API (spased.fitting exports only this; experiments: spased/dev/)
+    production.py           # PRODUCTION_SETTINGS (the measured baseline: HMC, NUTS-calibrated length x 0.25,
+                            # low-rank per-slot metric, independence proposals, slices, adaptive ladder),
+                            # run_production_ladder (run_replica_exchange with them; refuses dev options;
+                            # attaches a manifest), sampler_manifest (target, coordinate stack, warmup,
+                            # frozen kernel, ladder, diagnostics); work order: todo/cleanup_review.md
+    jax_pt.py               # adaptive non-reversible replica exchange (the global sampler):
+                            # replica_exchange (generic core: first ladder from reweighted reference
+                            # draws, whole-call time budget, exact stop/resume in warmup and production,
+                            # per-sweep records incl. local vs swap movement, independence proposals;
+                            # local_kernel "hmc" (production; lengths from NUTS calibration sweeps),
+                            # "nuts", "mams"; metric "diag"|"lowrank" per slot (_fit_metric) as a linear
+                            # map outside the kernels; shared_kernel: one compiled kernel for all bands;
+                            # exchange=False + fixed_temperature_start: fixed-beta lanes from stored
+                            # states; region=: a frozen region (region_constraint: LDA/QDA on
+                            # summaries + V) restricting every slot >= 1 (restricted ladders for
+                            # hierarchical weights); DRIVER_REVISION in result settings),
+                            # run_replica_exchange (scene target: reference q = exact prior or prior minus
+                            # unsampleable spatial priors; keeps target + compiled kernels for later calls,
+                            # clear_kernel_cache() after editing model code), build_tempered_preconditioners
+                            # (Gauss-Newton curvature, amplitude map; shared block K = 0), pt_report,
+                            # project_pt_cost, pt_feasibility, compare_pt_runs, pt_emulator_check.
+                            # Development hooks still in the driver (C3 of the cleanup): transport=,
+                            # bias= (umbrella), extra_move=, metric_pool, hmc_length="adapt", MAMS,
+                            # reestimate= / reestimate_preconditioners, reference={"gaussian_u": ...},
+                            # shared_slices, shared_coupling="photometric" (K != 0)
+    prior_draws.py          # exact joint prior draws (draw_exact_prior, _exact_prior_plan): uniform shared
+                            # params, box-truncated GMRF maps (DCT rejection), radial AGN maps; _as_prior_set
     jax_sampling.py         # MAP (run_jax_optimize, run_multistart_optimize), prepare_sampling,
-                            # IMM estimators (diag/block/GN), coarse correction, assess, run_jax_nuts
-    jax_chees.py            # ChEES adaptive HMC -- experimental, never worked reliably; not maintained
-    jax_smc.py              # adaptive tempered SMC (experimental benchmark): tempered_smc, sample_joint_prior,
-                            # make_region_classifier, run_tempered_smc (same coordinates as NUTS)
-    jax_transport.py        # ridge-transport moves (experimental): find_degeneracies (per-pixel Fisher
-                            # soft directions + branch catalog), build_ridges, make_transport_moves;
-                            # run_jax_nuts(transport_moves=..., beta=...); region_occupancy, heat_capacity
-    jax_batched.py          # run_batched_nuts: B chains in lockstep (vmapped NUTS), per-chain beta and
-                            # step size, shared transforms, slice moves; compare_starts (R-hat per beta)
-    jax_pt.py               # adaptive non-reversible replica exchange (development candidate for the
-                            # global sampler): replica_exchange (generic core: first ladder from
-                            # reweighted reference draws, whole-call time budget, exact stop/resume in
-                            # warmup and production, per-sweep records incl. local vs swap movement,
-                            # independence proposals, timing split; the local kernels return V and
-                            # the summaries at their end state (slice moves carry their density;
-                            # emulator tables once per slice sweep); local_kernel "nuts", "hmc" or
-                            # "mams" (length from settled NUTS sweeps, or hmc_length="adapt":
-                            # from the length jitter, no NUTS); metric="diag"|
-                            # "lowrank": per-slot draw+gradient metric adaptation (_fit_metric)
-                            # as a linear map outside the kernels; keep_warmup_states;
-                            # shared_kernel: one compiled kernel per kind for all bands, equal
-                            # batches of consecutive temperatures across bands, each replica
-                            # selecting its band's arrays (log_posterior.parametric);
-                            # metric_pool=True: slots sharing a band and beta (fixed-beta
-                            # chains) get one metric from chain-centred pooled draws +
-                            # gradients, rank chosen on held-out chains (_fit_metric_pooled);
-                            # per-sweep slice_evals (slice density evaluations per lane);
-                            # transport=family: transport-assisted swaps mixed with plain
-                            # ones (exact; recorded per pair);
-                            # exchange=False + fixed_temperature_start: fixed-beta
-                            # chains from stored states, in the run's adaptation or
-                            # re-adapted without swaps (local relaxation diagnostic);
-                            # extra_move: an exact extra per-sweep move after the local
-                            # kernels, e.g. compensated moves; run_replica_exchange(
-                            # shared_slices=True): slice moves along every free shared
-                            # parameter (full V per trial; A3b's +S); bias=: per-slot restraints
-                            # on summary-matrix CVs (column indices or summary weights,
-                            # "cv_weights") in fixed-beta runs (umbrella windows,
-                            # per-lane arrays, one kernel for all windows, V unbiased);
-                            # region=: a frozen region (region_constraint: LDA/QDA on
-                            # summaries + V) restricting every slot >= 1 (restricted
-                            # ladders for hierarchical weights; 0/-inf in every kernel's
-                            # density and the slices, swaps/independence gated; needs
-                            # continue_from with states inside);
-                            # DRIVER_REVISION in result settings), run_replica_exchange
-                            # (scene: reference q = exact prior or prior minus unsampleable spatial
-                            # priors, or experimentally a diagonal Gaussian in a band's sampler
-                            # coordinates, reference={"gaussian_u": (mu, var)}, the V0c pilot; reestimate= experimental per-band preconditioner re-estimation;
-                            # keeps target + compiled kernels for later calls in the session,
-                            # clear_kernel_cache() after editing model code),
-                            # build_tempered_preconditioners (Gauss-Newton curvature, amplitude map;
-                            # shared_coupling="photometric": K != 0 per temperature, experimental),
-                            # reestimate_preconditioners, pt_report, project_pt_cost, compare_pt_runs,
-                            # pt_emulator_check
-    jax_st.py               # non-reversible simulated tempering (N3, experimental; design
-                            # todo/n3_nrst_design.md): st_start_from_pt (NRPT result -> level
-                            # subset at edge rejection 0.5, BAR weights, per-level settings
-                            # inherited, dispersed chains), simulated_tempering (M chains,
-                            # lifted level walk, per-chain leapfrog counts, sorted batches;
-                            # weights by BAR rounds over visited states, ESS-weighted per
-                            # chain cluster (or occupancy SA),
-                            # frozen validation via directional acceptance over tested edges,
-                            # production frozen; regeneration at (0, -1)),
-                            # run_simulated_tempering, ratio_ess, compare_tempering, st_report
-    jax_umbrella.py         # restrained-window diagnostics (U0; NumPy):
-                            # origin labels, front_slot, select_cv (origin difference;
-                            # tau_int where groups are degenerate), quench_direction (name-free
-                            # CV: between- vs within-chain eigenvector over dispersed chains,
-                            # A3f; strata= removes window means, exclude= gives the next
-                            # direction; ratio_along held out, cv_support), window_centers/starts,
-                            # umbrella_start, MBAR + overlap, window_check/adjust_kappa,
-                            # umbrella_analysis (start/half profiles, within-window
-                            # agreement, regions, verdict); evaluation evidence only
-    jax_compensated.py      # compensated collective moves (experimental F2 prototype; historical design in
-                            # todo/archive/new_plan_log_2026-10-07.md): feature-preserving map (per-pixel Newton solve on damped
-                            # features P log f + Lambda c, stability screen of the settings; separate
-                            # builds with/without the border (no shared tangents without it; emulator
-                            # tables once per solve), single-loop window schedule, optional
-                            # bordered shared followers, start-minus-end log|det M| weights, link-wise
-                            # reverse check), explicit map A and frozen arms, settings from the
-                            # data-vs-prior eigenproblems (setup_feature_moves), numerical error
-                            # contract (solver_logdet_pixel/_dense: autodiff through the actual
-                            # solver), orbit_window_step (random-offset window rule); not used by
-                            # the samplers except through jax_pt's extra_move hook
-    jax_pt_transport.py     # transport swaps for replica exchange (experimental, stage 1 affine):
-                            # temperature-indexed affine family in one band's coordinates
-                            # (identity = plain swap), fitted from kept warmup states (fit /
-                            # select / test time blocks; gradient control-variate means, shared
-                            # low-rank basis, smoothed over slots, shrunk toward the identity):
-                            # fit_pt_transport, fit_scene_pt_transport, evaluate_pt_transport
-                            # (stage 1, negative on the AGN host); curvature prototype:
-                            # build_scene_curvature_transport (per-pixel GN/prior curvature
-                            # blocks, centres and scales from one surrogate),
-                            # select_transport_strength (regional strengths, held-out sweeps)
+                            # IMM estimators (diag/block/GN), shared block, coarse correction, assess,
+                            # slice patterns and slice sweeps, run_jax_nuts
+    diagnostics.py          # profile_forward_model, diagnose_posterior, compare_chains, split_rhat,
+                            # summary_matrix (regional-mean summaries used by the driver)
+    fitting.py, ensemble.py, minimizer.py, nested.py   # legacy 1D (upstream Prospector) fitting
+  dev/                      # experimental code, not in the production path (importable for the cells;
+                            # spased.dev re-exports it; tests in tests/dev/)
+    jax_st.py               # non-reversible simulated tempering (NRST; todo/n3_nrst_design.md), BAR helpers
+    jax_umbrella.py         # umbrella windows: origin labels, CV selection (quench_direction), MBAR,
+                            # window_check, umbrella_analysis (uses the driver's bias= hook)
+    jax_smc.py              # tempered SMC, prior-only NUTS draws (sample_joint_prior), region classifier
+    jax_batched.py          # run_batched_nuts (lockstep NUTS at fixed betas), compare_starts
+    jax_transport.py        # ridge-transport moves for run_jax_nuts (find_degeneracies, build_ridges)
+    jax_pt_transport.py     # transport-assisted swaps (affine family, curvature prototype; transport= hook)
+    jax_compensated.py      # compensated collective moves, maps A/B (extra_move= hook)
+    jax_chees.py            # ChEES adaptive HMC -- never worked reliably; not maintained
 ```
 
 ### Parameter System
@@ -328,7 +276,7 @@ This replaced the old physical-units `lambda` (2026-09-26): a value from an olde
 python -m pytest tests/
 ```
 
-The suite covers only the sampler code still under development: `test_replica_exchange.py` (NRPT driver, production configuration: HMC + low-rank metric + slice moves; toy targets with known answers, exact stop/resume, scene smoke tests), `test_simulated_tempering.py` (NRST), `test_umbrella.py` (bias hook, MBAR, umbrella analysis) and `test_slice_moves.py`. Tests of finished or abandoned functionality (spectral modules, FSPS parity, emulator, amplitude map, scene contracts, upstream 1D Prospector, transport, SMC, compensated moves, shared coupling) were removed on 2026-10-09 and live in git history (commit `c7e99de`); restore one with `git show c7e99de:tests/<file>` when that code changes again. Built tables live in `$SPASED_DATA` (default `~/.spased`): `python scripts/build_spased_data.py prospector-alpha --zred <z>`. `sedpy` on PyPI is a different package; install `astro-sedpy`.
+The suite covers only the sampler code still under development: `test_replica_exchange.py` (NRPT driver, production configuration: HMC + low-rank metric + slice moves; toy targets with known answers, exact stop/resume, scene smoke tests, `run_production_ladder` + manifest) and `test_slice_moves.py`; `tests/dev/` tests the development modules: `test_simulated_tempering.py` (NRST), `test_umbrella.py` (bias hook, MBAR, umbrella analysis). Tests of finished or abandoned functionality (spectral modules, FSPS parity, emulator, amplitude map, scene contracts, upstream 1D Prospector, transport, SMC, compensated moves, shared coupling) were removed on 2026-10-09 and live in git history (commit `c7e99de`); restore one with `git show c7e99de:tests/<file>` when that code changes again. Built tables live in `$SPASED_DATA` (default `~/.spased`): `python scripts/build_spased_data.py prospector-alpha --zred <z>`. `sedpy` on PyPI is a different package; install `astro-sedpy`.
 
 ## Dependencies
 

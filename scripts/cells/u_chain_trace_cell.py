@@ -4,7 +4,7 @@
 # A steady trend that is still moving = slow relaxation (extend); a single excursion that returns =
 # a stationary chain with a heavy tail; a level that sits apart from its partner = a slow coordinate.
 import pickle, numpy as np
-import spased.fitting.jax_umbrella as ju
+import spased.dev.jax_umbrella as ju
 
 SUMMARY, WINDOW, SETTLE, BLOCK = "dust2[outer]", 12, 200, 25
 with open(f"u_{TAG}_scan.pkl", "rb") as f:

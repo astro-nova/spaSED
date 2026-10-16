@@ -9,7 +9,7 @@
 # dimension is possible); a small one -> what holds the configurations apart is not in the summary
 # features (spatial patterns), pointing to driven moves with relaxation (NCMC) or richer features.
 import pickle, numpy as np
-import spased.fitting.jax_umbrella as ju
+import spased.dev.jax_umbrella as ju
 
 assert TAG == "agn"
 with open("u3_agn_settle.pkl", "rb") as f:

@@ -59,8 +59,8 @@
 # quantiles. (3) The "[core]" summary region is broad (1365 pixels), not only the AGN core pixel.
 import pickle, time, numpy as np, jax, jax.numpy as jnp
 from tqdm.auto import tqdm
-import spased.fitting.jax_compensated as jc
-from spased.fitting.jax_smc import summary_matrix
+import spased.dev.jax_compensated as jc
+from spased.fitting.diagnostics import summary_matrix
 
 assert TAG == "agn"
 N_FIT, N_PER_GROUP = 12, 2                     # design states (training chains); held-out base states per label

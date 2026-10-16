@@ -26,7 +26,8 @@
 # u4_agn_plan.pkl, cb3a_agn_route.pkl. Saves w1_agn_feasibility.pkl.
 import pickle, numpy as np, jax, jax.numpy as jnp
 import spased.fitting.jax_pt as jpt
-from spased.fitting.jax_smc import _as_prior_set, summary_matrix
+from spased.fitting.prior_draws import _as_prior_set
+from spased.fitting.diagnostics import summary_matrix
 
 assert TAG == "agn"
 OCC_MIN, SWITCH_MIN, TARGET_SD, MAX_HOURS = 0.05, 0.02, 5.0, 3.0

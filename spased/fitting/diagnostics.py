@@ -26,7 +26,7 @@ from ..utils.verbosity import verbosity
 
 
 __all__ = ["profile_forward_model", "diagnose_posterior", "compare_chains",
-           "split_rhat"]
+           "split_rhat", "summary_matrix"]
 
 
 def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
@@ -489,6 +489,49 @@ def _default_regions(model, n_regions=3):
         hi = r <= edges[k + 1] if k == n_regions - 1 else r < edges[k + 1]
         regions[name] = (r >= edges[k]) & hi
     return regions
+
+
+def summary_matrix(model, regions=None, params=None):
+    """Linear map from physical theta to regional summaries.
+
+    Returns ``A`` ``(ndim, n_summ)`` and the summary names: every free shared
+    parameter, and the mean of every free spatial parameter (each component)
+    over each region (default: the core / mid / outer annuli of
+    :func:`compare_chains`). ``theta @ A`` gives
+    the summaries.
+    """
+    layout = model.layout
+    n_y, n_x = layout.grid_shape
+    if regions is None:
+        regions = _default_regions(model)
+    cols, names = [], []
+    all_idx = np.arange(model.ndim)
+    for name in layout.shared_names:
+        if name not in model.theta_index or (params and name not in params):
+            continue
+        idx = all_idx[model.theta_index[name]].reshape(-1)
+        for c, i in enumerate(idx):
+            col = np.zeros(model.ndim)
+            col[i] = 1.0
+            cols.append(col)
+            names.append(name if idx.size == 1 else f"{name}_{c}")
+    for name in layout.spatial_names:
+        if name not in model.theta_index or (params and name not in params):
+            continue
+        shape = layout.field_shape(name)
+        n_comp = shape[2] if len(shape) == 3 else 1
+        field = all_idx[model.theta_index[name]].reshape(n_y, n_x, n_comp)
+        for rname, mask in regions.items():
+            mask = np.asarray(mask, dtype=bool).reshape(n_y, n_x)
+            if not mask.any():
+                continue
+            for c in range(n_comp):
+                col = np.zeros(model.ndim)
+                col[field[mask, c]] = 1.0 / mask.sum()
+                cols.append(col)
+                names.append(f"{name}[{rname}]" if n_comp == 1
+                             else f"{name}_{c}[{rname}]")
+    return np.stack(cols, axis=1), names
 
 
 def compare_chains(chains, model, observations=None, sps=None,
