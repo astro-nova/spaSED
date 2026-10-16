@@ -43,9 +43,11 @@ PIPELINE_SETTINGS = {
     "integrated": True, "n_seeds": 8, "error_floor": 0.02, "nlive": 500, "dlogz": 0.1,
     "maxcall": None, "lift_maxiter": 300,
     # stage 2: exploration and discovery runs
-    "n_explore": 1000, "keep_ladder_every": 10, "keep_every": 5,
+    # ladder snapshots hold every replica's full state (AGN: ~80 x 16k floats, ~5 MB each):
+    # few are needed (discovery starts), so keep them sparse
+    "n_explore": 1000, "keep_ladder_every": 50, "keep_every": 5,
     "disc_fractions": (0.25, 0.5, 0.75), "n_disc_lanes": 16, "n_disc": 400, "disc_burn": 150,
-    "disc_keep_every": 10,
+    "disc_keep_every": 25,
     # stage 3: discovery and freezing
     "msm_lag": 10, "tica_lag": 10, "n_micro": 60, "gap_min": 10.0, "min_component_share": 0.05,
     "n_cross": 20, "dwell": 5, "acc_min": 0.98,
@@ -156,7 +158,8 @@ class _Pipeline:
             time_budget=None if not np.isfinite(budget) else max(budget, 30.0),
             verbose=self.verbose, **args)
         self.ST["seconds"] += time.time() - t
-        _save(self.path(file), res)
+        if not os.path.exists(self.path(file)):           # the driver checkpoints; a start file
+            _save(self.path(file), res)                  # replaced before any sweep is saved
         return res
 
     def out_of_time(self, margin=60.0):
@@ -187,21 +190,21 @@ class _Pipeline:
                                                          seed=S["seed"], verbose=self.verbose)
                 idx = select_seeds(draws, S["n_seeds"], seed=S["seed"])
                 info.update(n_draws=len(draws), seed_draws=draws[idx])
-                for d in draws[idx]:
-                    th, lp = lift(model, model1, d, self.obs, self.sps, self.priors,
-                                  maxiter=S["lift_maxiter"])
-                    seeds.append(th)
-                    lnps.append(lp)
-                self.note(f"stage 1: {len(seeds)} seeds lifted from {len(draws)} integrated draws "
-                          f"(ln Z_int {info['nested']['logz']:.1f}, not a weight)")
+                starts = np.stack([lift(model, model1, d, self.sps) for d in draws[idx]])
+                self.note(f"stage 1: {len(starts)} seeds from {len(draws)} integrated draws; fitting "
+                          "their amplitude fields (one compilation, then every seed)")
+                seeds, lnps = fit_amplitudes(model, self.obs, self.sps, starts, self.priors,
+                                             maxiter=S["lift_maxiter"], progress=bool(self.verbose))
+                seeds, lnps = list(seeds), list(lnps)
             except (ImportError, NotImplementedError) as err:
                 info["integrated_skipped"] = f"{type(err).__name__}: {err}"
                 self.note(f"stage 1: integrated initialization skipped ({info['integrated_skipped']})")
         if not seeds:
             model.set_parameters(theta0)
-            th, lp = fit_amplitudes(model, self.obs, self.sps, self.priors, S["lift_maxiter"])
-            seeds, lnps = [th], [lp]
-            self.note("stage 1: one seed, the configured state with fitted amplitudes")
+            self.note("stage 1: one seed, the configured state; fitting its amplitude fields")
+            seeds, lnps = fit_amplitudes(model, self.obs, self.sps, theta0[None], self.priors,
+                                         maxiter=S["lift_maxiter"], progress=bool(self.verbose))
+            seeds, lnps = list(seeds), list(lnps)
         order = np.argsort(lnps)                       # highest last (coldest replicas)
         seeds, lnps = np.asarray(seeds)[order], np.asarray(lnps)[order]
         self.ST["init"] = {"seeds": seeds, "log_posterior": lnps, "theta_ref": seeds[-1].copy(),
@@ -619,6 +622,28 @@ class _Pipeline:
         S = self.S
         return int(np.ceil((S["max_settle"] + S["n_prod"]) / S["chunk"])) + 1
 
+    def projected_remaining(self, extra, n_rows):
+        """Sweeps still projected for this loop, summed over the samplers: the
+        exploration ladder (to the slowest live part's fresh window, at the
+        minimum settling) and every active restricted run (each ladder or lane
+        set: minimum settling + n_prod)."""
+        S, parts = self.S, self.ST["parts"]
+        lad, runs_rem = 0, 0
+        for k, p in parts.items():
+            if p["phase"] == "done" or not self.needed(k):
+                continue
+            if p["source"] is None:
+                lad = max(lad, max(0, S["min_settle"] - extra) + S["n_prod"])
+            elif p["source"] == "ladder":
+                lad = max(lad, p["settle_row"] + S["n_prod"] - n_rows)
+            r = p.get("runs")
+            if r and r["phase"] != "done" and p["source"] in (None, "runs"):
+                n = min(r.get("n", {}).get(f, 0) for f in r["files"])
+                rem = (r["settle_end"] + S["n_prod"] - n if r["phase"] == "prod"
+                       else max(0, S["min_settle"] - n) + S["n_prod"])
+                runs_rem += max(rem, 0) * len(r["files"])
+        return int(lad + runs_rem)
+
     def estimate(self):
         """The concurrent loop (see the block comment above)."""
         S = self.S
@@ -627,6 +652,43 @@ class _Pipeline:
         parts = self.ST["parts"]
         f0 = int(self.ST["freeze_row"])
         live = lambda: {k: p for k, p in parts.items() if p["phase"] != "done" and self.needed(k)}
+        bar = None
+        if self.verbose:
+            try:
+                from tqdm.auto import tqdm
+                bar = tqdm(total=1, desc="stage 4 (sweeps over all samplers, projected at the "
+                                         "minimum settling)")
+            except ImportError:
+                pass
+        done_sw = [0]
+        counts = {"rows": int(self.ST["freeze_row"])}
+        if os.path.exists(self.path("explore.pkl")):
+            counts["rows"] = _n_rec(_load(self.path("explore.pkl")))
+
+        def advance_bar(n_sw=0):
+            if bar is None:
+                return
+            done_sw[0] += int(n_sw)
+            rem = self.projected_remaining(counts["rows"] - f0, counts["rows"])
+            bar.total = done_sw[0] + rem
+            bar.n = done_sw[0]
+            n_set = sum(p["source"] is not None for k, p in parts.items() if self.needed(k))
+            n_run = sum(bool(p.get("runs")) and p["runs"]["phase"] != "done"
+                        for k, p in parts.items() if self.needed(k))
+            bar.set_postfix(refresh=False, settled=f"{n_set}/{sum(self.needed(k) for k in parts)}",
+                            restricted_runs=n_run,
+                            dropped=len((self.ST.get("dominance") or {}).get("dropped", [])))
+            bar.refresh()
+
+        try:
+            return self._estimate_loop(parts, f0, live, advance_bar, counts)
+        finally:
+            if bar is not None:
+                bar.close()
+
+    def _estimate_loop(self, parts, f0, live, advance_bar, counts):
+        S = self.S
+        advance_bar(0)
         while live():
             if self.out_of_time():
                 return False
@@ -637,8 +699,12 @@ class _Pipeline:
             settling = any(p["source"] is None for p in lv)
             collecting = any(p["source"] == "ladder" for p in lv)
             if collecting or (settling and extra < S["max_settle"] + S["n_prod"]):
+                n_before = _n_rec(ex)
                 ex = self.ladder("explore.pkl", ex, S["chunk"], trace_every=1,
-                                 keep_ladder_every=S["keep_ladder_every"], keep_every=S["keep_every"])
+                                 keep_ladder_every=None, keep_every=S["keep_every"],
+                                 progress=False)
+                counts["rows"] = _n_rec(ex)
+                advance_bar(_n_rec(ex) - n_before)
                 if ex.get("stopped_early"):
                     self.save()
                     return False
@@ -657,7 +723,9 @@ class _Pipeline:
                 kw = self.run_kw(key, runs)
                 for f, r in zip(runs["files"], results):
                     if _n_rec(r) < target:
-                        self.ladder(f, r, min(S["chunk"], target - _n_rec(r)), **kw)
+                        r2 = self.ladder(f, r, min(S["chunk"], target - _n_rec(r)), progress=False, **kw)
+                        runs.setdefault("n", {})[f] = _n_rec(r2)
+                        advance_bar(_n_rec(r2) - _n_rec(r))
                     if self.out_of_time():
                         self.save()
                         return False
@@ -717,6 +785,7 @@ class _Pipeline:
                                               for k, p in parts.items() if self.needed(k))
                     and not any(p.get("unresolved") for k, p in parts.items() if self.needed(k))):
                 self.dominance_check()
+            advance_bar(0)
             self.save()
         self.ST["stage"] = "combine"
         self.save()

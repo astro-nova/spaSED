@@ -712,7 +712,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                      keep_warmup_states=0, shared_kernel=True,
                      exchange=True, region="inherit",
                      stop_after_sweeps=None, call_start=None, compilation_cache=True,
-                     rng_seed=0, verbose=1):
+                     progress=True, rng_seed=0, verbose=1):
     """Adaptive non-reversible replica exchange on a generic target.
 
     The generic defaults (NUTS, no metric adaptation) suit small targets; the
@@ -891,6 +891,10 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         warmup ends).
     compilation_cache : bool
         Turn on JAX's persistent compilation cache when none is configured.
+    progress : bool
+        tqdm bars and the closing report (with ``verbose >= 1``). False for
+        short chunked calls inside a larger loop that shows its own bar
+        (notes such as compilations still print).
     result_extras : dict, optional
         Added to every result and checkpoint.
 
@@ -1640,7 +1644,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                         "slot_states": kept, "slot_state_sweeps": kept_at}
 
             rbar = None
-            if lvl >= 1:
+            if lvl >= 1 and progress:
                 try:
                     from tqdm.auto import tqdm
                     # the bar ends where this call will stop (stop_after_sweeps),
@@ -1875,7 +1879,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         tour_sweeps = list(prev.get("tour_sweeps", []))
     n_prod0 = len(rec["V"])
     bar = None
-    if lvl >= 1:
+    if lvl >= 1 and progress:
         try:
             from tqdm.auto import tqdm
             n_bar = int(num_sweeps)
@@ -1931,7 +1935,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     save("production")
     if stopped:
         stop_message("production")
-    if lvl >= 1 and int(num_sweeps) > 0 and len(rec["V"]) and exchange:
+    if lvl >= 1 and progress and int(num_sweeps) > 0 and len(rec["V"]) and exchange:
         # (fixed-temperature runs have no ladder, tours or beta = 1 stream to report)
         pt_report(result)
     return result

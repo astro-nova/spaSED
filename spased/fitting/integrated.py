@@ -171,15 +171,12 @@ def amplitude_names(model, sps):
     return {n: k for n, k in amp.items() if n in model.theta_index and n in lay.spatial_names}
 
 
-def lift(model, model1, draw, observations, sps, spatial_priors=None, maxiter=300, verbose=0):
-    """A resolved state from a one-zone draw (``model1``'s theta).
-
-    Shared parameters and non-amplitude fields take the draw's values
-    (uniform fields); spatial amplitude fields start at total / n_pix
-    (``log10``: minus ``log10 n_pix``) and are then fitted alone through the
-    resolved likelihood (``run_jax_optimize(freeze=...)``), everything else
-    held. Leaves ``model`` at the lifted state. Returns ``(theta,
-    log_posterior)`` (physical log posterior)."""
+def lift(model, model1, draw, sps):
+    """The resolved starting state of a one-zone draw (``model1``'s theta),
+    before its amplitude fit: shared parameters and non-amplitude fields
+    take the draw's values (uniform fields); spatial amplitude fields start
+    at total / n_pix (``log10``: minus ``log10 n_pix``). Inside the prior
+    bounds. Fit the amplitudes with :func:`fit_amplitudes`."""
     lay, lay1 = model.layout, model1.layout
     vals = {k: np.asarray(v, float) for k, v in lay1.unpack(np.asarray(draw, float), xp=np).items()}
     amp = amplitude_names(model, sps)
@@ -197,9 +194,7 @@ def lift(model, model1, draw, observations, sps, spatial_priors=None, maxiter=30
                                            spec.shape).copy()
         else:
             params[name] = v.reshape(spec.shape)
-    theta = np.asarray(lay.pack(params), float)
-    model.set_parameters(_inside(theta, lo, hi))
-    return fit_amplitudes(model, observations, sps, spatial_priors, maxiter, verbose)
+    return _inside(np.asarray(lay.pack(params), float), lo, hi)
 
 
 def _inside(theta, lo, hi):
@@ -207,22 +202,79 @@ def _inside(theta, lo, hi):
     return np.clip(theta, lo + 1e-4 * span, hi - 1e-4 * span)
 
 
-def fit_amplitudes(model, observations, sps, spatial_priors=None, maxiter=300, verbose=0):
-    """Fit the free spatial amplitude fields alone from ``model.theta``
-    (everything else frozen) through the resolved likelihood; leaves the
-    model there. Returns ``(theta, physical log posterior)``."""
+def fit_amplitudes(model, observations, sps, thetas, spatial_priors=None, maxiter=300,
+                   tol=1e-6, progress=True):
+    """Fit the free spatial amplitude fields of each state in ``thetas``
+    alone (everything else held) through the resolved posterior, by bounded
+    L-BFGS in prior-scaled coordinates. The objective and its gradient are
+    compiled once for all states (the held parameters are an argument); one
+    tqdm bar over states x iterations. Leaves ``model`` at the last state.
+    Returns ``(thetas, physical log posteriors)``."""
+    import jax
     import jax.numpy as jnp
-    from .jax_sampling import run_jax_optimize
+    from scipy.optimize import minimize
+    from .jax_sampling import _map_parameter_scales
+    from ..utils.jax_dtype import float_dtype
+    dtype = float_dtype()
+    thetas = np.atleast_2d(np.asarray(thetas, float))
     lay = model.layout
-    lo, hi = (np.asarray(x, float) for x in lay.bounds())
     amp = amplitude_names(model, sps)
-    theta = np.asarray(model.theta, float)
-    if amp:
-        frozen = [n for n in lay.free_names if n not in amp]
-        res, _ = run_jax_optimize(observations, model, sps, spatial_priors=spatial_priors,
-                                  maxiter=int(maxiter), freeze=frozen, verbose=verbose)
-        theta = _inside(np.asarray(res["theta_map"], float), lo, hi)
-    model.set_parameters(theta)
+    idx = (np.concatenate([np.arange(model.ndim)[model.theta_index[n]] for n in amp])
+           if amp else np.zeros(0, int))
     lp, _, _ = model.build_log_posterior_fn(observations, sps, spatial_priors=spatial_priors)
-    th = jnp.asarray(theta, jnp.float32)
-    return theta, float(lp.physical.log_prior(th) + lp.physical.log_likelihood(th))
+    phys = lp.physical
+    lo, hi = (np.asarray(x, float) for x in phys.bounds)
+    offset = float(phys.lnp_offset)
+    scales = np.asarray(_map_parameter_scales(model), float)[idx]
+    idx_j, sc_j = jnp.asarray(idx), jnp.asarray(scales, dtype=dtype)
+
+    @jax.jit
+    def neg_vg(x, theta):
+        f = lambda x_: -phys(theta.at[idx_j].add(sc_j * x_))
+        return jax.value_and_grad(f)(x)
+
+    lnp_j = jax.jit(phys)
+    bar = None
+    if progress:
+        try:
+            from tqdm.auto import tqdm
+            bar = tqdm(total=len(thetas) * (int(maxiter) if len(idx) else 1),
+                       desc=f"stage 1: amplitude fits ({len(thetas)} seeds; the first call compiles)")
+        except ImportError:
+            pass
+    out, lnps = [], []
+    for k, th in enumerate(thetas):
+        th = _inside(th, lo, hi)
+        n_it = 0
+        if len(idx):
+            th_j = jnp.asarray(th, dtype=dtype)
+            f0 = [None]
+
+            def obj(x):
+                v, g = neg_vg(jnp.asarray(x, dtype=dtype), th_j)
+                v = float(v)
+                if f0[0] is None:
+                    f0[0] = v
+                return v - f0[0], np.asarray(g, np.float64)
+
+            def cb(*_):
+                nonlocal n_it
+                n_it += 1
+                if bar is not None:
+                    bar.update(1)
+
+            bounds = np.column_stack(((lo[idx] - th[idx]) / scales, (hi[idx] - th[idx]) / scales))
+            res = minimize(obj, np.zeros(len(idx)), jac=True, method="L-BFGS-B", bounds=bounds,
+                           callback=cb, options=dict(maxiter=int(maxiter), ftol=tol))
+            th = th.copy()
+            th[idx] = th[idx] + scales * res.x
+            th = _inside(th, lo, hi)
+        lnps.append(float(lnp_j(jnp.asarray(th, dtype=dtype))) + offset)
+        out.append(th)
+        if bar is not None:
+            bar.update((int(maxiter) if len(idx) else 1) - n_it)
+            bar.set_postfix(refresh=False, seed=f"{k + 1}/{len(thetas)}", lnP=f"{lnps[-1]:.1f}")
+    if bar is not None:
+        bar.close()
+    model.set_parameters(out[-1])
+    return np.asarray(out), np.asarray(lnps)
