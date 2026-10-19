@@ -1124,7 +1124,24 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             _note(f"[replica exchange] evaluating V at {n_draw} reference draws "
                   "(first ladder and starts)")
         draws = np.asarray(target["sample_reference"](rng, n_draw))
-        Vr, Sr = observe_all(jnp.asarray(draws, dtype=dtype))
+        rbar_ref = None
+        if lvl >= 1 and progress:
+            try:
+                from tqdm.auto import tqdm
+                rbar_ref = tqdm(total=n_draw, desc="reference draws: V (the first batch compiles)")
+            except ImportError:
+                pass
+        Vr, Sr = [], []
+        step_ref = 4 * batch_size
+        for i in range(0, n_draw, step_ref):
+            v_, s_ = observe_all(jnp.asarray(draws[i:i + step_ref], dtype=dtype))
+            Vr.append(v_)
+            Sr.append(s_)
+            if rbar_ref is not None:
+                rbar_ref.update(len(v_))
+        if rbar_ref is not None:
+            rbar_ref.close()
+        Vr, Sr = np.concatenate(Vr), np.concatenate(Sr)
         ok = np.isfinite(Vr)
         sd_ref = np.std(Sr[ok], axis=0) if ok.sum() > 1 else np.ones(Sr.shape[1])
         sd_ref = np.where(sd_ref > 0, sd_ref, 1.0)

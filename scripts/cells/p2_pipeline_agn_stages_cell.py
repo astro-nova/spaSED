@@ -211,7 +211,17 @@ if D is not None:
           f"{len(D['lane_slot'])} lanes ({dict(zip(*np.unique(D['lane_kind'], return_counts=True)))}); "
           f"{len(dres.get('V', [])) if dres else 0} of {S_['n_disc']} sweeps")
 
-# %% [4] stage 3a: kinetic sets per rung and the tree (CPU, minutes)
+# %% [3b] ONE-TIME: rerun stage 3 onward on the stored exploration + discovery data (CPU; no GPU repeated)
+# For a run whose stage 3 used the first version (V in the cross-temperature labels, no heating lanes): set
+# RESTART = True, run this cell ONCE, set it back to False. Then run cells [4], [4b], [5], ...
+RESTART = False
+if RESTART:
+    restore_reference()
+    run_scene_pipeline(obs_list, model, sm, spatial_priors, workdir=WD, ladder_kwargs=ladder_kw(),
+                       restart_from="discover", stop_after="discover")
+    print(f"restarted: stage now '{state()['stage']}'; set RESTART = False")
+
+# %% [4] stage 3a: kinetic sets per rung; the beta = 1 sets are the candidate leaves (CPU, minutes)
 restore_reference()
 run_scene_pipeline(obs_list, model, sm, spatial_priors, workdir=WD, ladder_kwargs=ladder_kw(), stop_after="discover")
 ST = state()
@@ -219,34 +229,58 @@ P = ST["partition"]
 D = ST["discovery"]
 print("\n=== stage 3a diagnostics: kinetic sets (spectral-gap rule; one set allowed) ===")
 for b, k in zip(D["rung_betas"], P["kinetic"]):
-    print(f"   beta {b:.4f}: {k['n_sets']} set(s), split by {k['split_by']}, gap {k['gap']:.1f}, leading timescales "
-          f"{np.round(k['timescales'], 1).tolist()} sweeps, shares {np.round(k['shares'], 3).tolist()}, weak candidates "
-          f"(frames) {k['weak']}")
+    print(f"   beta {b:.4f}: {k['n_sets']} set(s), split by {k['split_by']}, lanes per set {k.get('lanes_per_set')}, "
+          f"gap {k['gap']:.1f}, leading timescales {np.round(k['timescales'], 1).tolist()} sweeps, shares "
+          f"{np.round(k['shares'], 3).tolist()}, weak candidates (frames) {k['weak']}")
+cols_top = np.flatnonzero(D["lane_slot"] == D["slots"][-1])
+kinds_top = np.asarray(D["lane_kind"])[cols_top]
+leaf = P["leaf_labels_top"]
+print("   beta = 1 candidates by lane start (own: the ladder's beta = 1 states; quench: hotter rung; seed: lifted "
+      "integrated draws):")
+for l in np.unique(leaf):
+    lanes = np.flatnonzero(np.any(leaf == l, axis=0))
+    print(f"      candidate {l}: lanes {lanes.tolist()} ({dict(zip(*np.unique(kinds_top[lanes], return_counts=True)))}), "
+          f"{int(np.sum(leaf == l))} frames")
 if P["single"]:
     print("   one set at beta = 1: one region (no weighting); stage 5 returns the exploration samples")
-else:
-    print(f"   leaves (beta = 1 sets): {P['kinetic'][-1]['n_sets']}; frames per leaf label per rung: {P['rung_label_counts']}")
-    for gi, gj, rr, cr in P["tree"]["merges"]:
-        print(f"   merge {gi} + {gj}: anchor rung beta {D['rung_betas'][rr]:.4f}, committed crossings {cr}")
-    if P.get("incomplete"):
-        print(f"   INCOMPLETE: {P['incomplete']}")
 if EVAL_BENCHMARK and os.path.exists("u4_agn_plan.pkl"):
-    # evaluation only: the summary-CV labels L/M/H of the beta = 1 discovery frames against the discovered leaves
+    # evaluation only: the summary-CV labels L/M/H of the beta = 1 discovery frames against the candidates
     with open("u4_agn_plan.pkl", "rb") as f:
         P4 = pickle.load(f)
     Wcv, cen, route = np.stack([P4["w1"], P4["w2"]], axis=1), np.asarray(P4["clusters"]), list(P4["route"])
     CN = {c: "LMHPQRS"[i] for i, c in enumerate(route)}
     X, _ = pl._Pipeline(obs_list, model, sm, spatial_priors, WD, None, None, None, 0).frames()
-    cols = np.flatnonzero(D["lane_slot"] == D["slots"][-1])
-    Sx = X[:, cols, :-1]
+    Sx = X[:, cols_top, :-1]
     lab = np.vectorize(lambda c: CN.get(c, str(c)))(np.argmin((((Sx @ Wcv)[..., None, :] - cen) ** 2).sum(-1), -1))
-    leaf = P["leaf_labels_top"]
-    print("   [evaluation] beta = 1 frames, leaf x benchmark label:")
+    print("   [evaluation] beta = 1 frames, candidate x benchmark label:")
     for l in np.unique(leaf):
         q, n_ = np.unique(lab[leaf == l], return_counts=True)
-        print(f"      leaf {l}: " + ", ".join(f"{a} {c}" for a, c in zip(q, n_)))
+        print(f"      candidate {l}: " + ", ".join(f"{a} {c}" for a, c in zip(q, n_)))
 
-# %% [5] stage 3b: frozen regions (CPU, seconds)
+# %% [4b] stage 3b: heating lanes from every beta = 1 candidate at each hotter rung, then the tree (GPU, ~0.5-1 h)
+restore_reference()
+r = run_scene_pipeline(obs_list, model, sm, spatial_priors, workdir=WD, ladder_kwargs=ladder_kw(),
+                       time_budget=60 * BUDGET_MIN, stop_after="heat")
+ST = state()
+P, D = ST["partition"], ST["discovery"]
+print(f"\n=== stage 3b diagnostics: pipeline stage now '{ST['stage']}' ===")
+if P.get("single"):
+    print("   one region: no heating needed")
+elif "tree" not in P:
+    print("   heating lanes still running: rerun this cell")
+else:
+    Hs = ST.get("heat")
+    if Hs:
+        print(f"   heating lanes: {len(Hs['lane_slot'])} ({S_['n_heat_lanes']} per candidate per hotter rung); start "
+              f"pools per candidate {Hs['pool_sizes']}")
+    print("   frames per candidate label per rung (summaries-only labels; discovery + heating lanes):")
+    for b, c in zip(D["rung_betas"], P["rung_label_counts"]):
+        print(f"      beta {b:.4f}: {c}")
+    for gi, gj, rr, cr in P["tree"]["merges"]:
+        print(f"   merge {gi} + {gj}: anchor rung beta {D['rung_betas'][rr]:.4f}, committed crossings {cr}")
+    print(f"   roots: {P['tree']['roots']}" + (f"; INCOMPLETE: {P['incomplete']}" if P.get("incomplete") else ""))
+
+# %% [5] stage 3c: frozen regions on the summaries (CPU, seconds)
 restore_reference()
 run_scene_pipeline(obs_list, model, sm, spatial_priors, workdir=WD, ladder_kwargs=ladder_kw(), stop_after="freeze")
 ST = state()

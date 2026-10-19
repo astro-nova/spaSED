@@ -184,7 +184,7 @@ SMOKE = dict(integrated=False, lift_maxiter=20, n_explore=40, keep_ladder_every=
              n_micro=6, n_cross=1, dwell=1, acc_min=0.8, n_anchor_lanes=4, chunk=10,
              min_settle=10, max_settle=20, anchor_tol=1e9, ladder_tol=1e9, min_tours=0, n_prod=10,
              sample_every=2, block=5, n_boot=5, ladder_patience=20, overlap_min=0.0,
-             dominance_boot=5)
+             dominance_boot=5, n_heat_lanes=2)
 LADDER = dict(n_replicas=5, warmup_rounds=(16,), step_adapt_sweeps=8, batch_size=4,
               max_tree_depth=3)
 
@@ -270,3 +270,12 @@ def test_pipeline_two_regions_end_to_end(toy, tmp_path, monkeypatch, reuse):
             assert np.any(res["sample_leaf"] == l)
     else:
         assert res["weights"] is None and res["unresolved"]
+    if reuse == "runs":
+        # rerun from the frozen regions on the stored data with an impossible accuracy
+        # threshold: no split freezes -> one region (no GPU stage repeated)
+        again = pl.run_scene_pipeline(obs, model, sm, workdir=wd, settings={"acc_min": 1.01},
+                                      ladder_kwargs=LADDER, restart_from="freeze", verbose=0)
+        assert again["status"] == "done" and again["complete"]
+        assert again["partition"]["single"] and again["weights"] == {0: 1.0}
+        st = pl._load(pl.os.path.join(wd, "pipeline_state.pkl"))
+        assert st["restarts"][-1]["stage"] == "freeze" and st["settings"]["acc_min"] == 1.01
