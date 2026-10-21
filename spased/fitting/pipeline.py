@@ -66,6 +66,9 @@ PIPELINE_SETTINGS = {
     "dominance_tol": 0.003, "dominance_alpha": 0.00135, "dominance_boot": 100,
     "n_anchor_lanes": 32, "chunk": 100, "min_settle": 300, "max_settle": 3000,
     "anchor_tol": 2.0, "ladder_tol": 2.0, "min_tours": 2, "n_prod": 600, "sample_every": 5,
+    # futility: a restricted part whose |d| - 2 se stays beyond futility_nats over its last
+    # futility_checks gate checks without shrinking below futility_ratio is unresolved early
+    "futility_checks": 5, "futility_nats": 10.0, "futility_ratio": 0.75,
     # stage 5: uncertainty
     "block": 50, "n_boot": 200,
     "seed": 0,
@@ -189,7 +192,9 @@ class _Pipeline:
                 P.pop(k, None)
             if "kinetic" in P:                       # the discovery result, not a later collapse
                 P["single"] = P["kinetic"][-1]["n_sets"] == 1
-        for k in ("parts", "dominance", "freeze_row", "checks"):
+        # an "estimate" restart keeps the regions, so the ladder rows since they froze keep
+        # counting toward ladder_patience (no second wait before restricted runs)
+        for k in ("parts", "dominance", "checks") + (("freeze_row",) if i <= 2 else ()):
             self.ST.pop(k, None)
         self.ST["log"] = []
         if os.path.exists(self.path("pipeline_result.pkl")):
@@ -774,10 +779,45 @@ class _Pipeline:
         info.update(d=float(d), se=se, halves=sums, min_overlap=ov)
         return ok, info, data
 
+    def start_states(self):
+        """Kept lane states for restricted-run starts (discovery, heating and
+        confirmation lanes): theta, summaries, V, the beta each was kept at,
+        and a lane id unique across the three runs."""
+        D = self.ST["discovery"]
+        rung_beta = dict(zip(D["slots"], D["rung_betas"]))
+        out = {k: [] for k in ("theta", "S", "V", "beta", "lane")}
+        off = 0
+        for which in ("discovery", "heat", "confirm"):
+            rec = self.ST.get(which)
+            if rec is None:
+                continue
+            _, kept = self.frames(which)
+            lane_slot = (rec["lane_slot"] if which != "confirm"
+                         else np.full(len(rec["lane_cand"]), D["slots"][-1]))
+            lane = kept["lane"].reshape(-1)
+            out["theta"].append(kept["theta"].reshape(-1, kept["theta"].shape[-1]))
+            out["S"].append(kept["S"].reshape(-1, kept["S"].shape[-1]))
+            out["V"].append(kept["V"].reshape(-1))
+            out["beta"].append(np.array([rung_beta[s] for s in lane_slot], float)[lane])
+            out["lane"].append(lane + off)
+            off += kept["theta"].shape[1]
+        return {k: np.concatenate(v) for k, v in out.items()}
+
+    def nearest_colder(self, q, beta, sb):
+        """Indices of ``q`` kept at the hottest rung not hotter than ``beta``
+        (a colder state relaxes quickly when heated; a hotter one at a cold
+        slot can freeze the fixed-length kernel: P2, acceptance 0); the
+        coldest available if none."""
+        ok = q[sb[q] >= beta - 1e-9]
+        if len(ok) == 0:
+            ok = q[sb[q] == sb[q].max()]
+        return ok[sb[ok] == sb[ok].min()]
+
     def start_runs(self, key, part):
-        """Restricted runs for one part, started from discovery states inside
-        its region (anchors: lanes at the anchor slot restricted to the node,
-        half in each child; segments: two ladders from alternate lanes). A
+        """Restricted runs for one part, started from kept lane states inside
+        its region, each at a slot no colder than where it was kept (anchors:
+        lanes at the anchor slot restricted to the node, half from each
+        child; segments: two ladders from alternate lanes of every rung). A
         coarse root has none: only the exploration ladder samples it."""
         S, P = self.S, self.ST["partition"]
         if key[0] == "mix":
@@ -786,16 +826,17 @@ class _Pipeline:
             return
         exp = _load(self.path("explore.pkl"))
         N = len(exp["betas"])
-        _, kept = self.frames()
-        th = kept["theta"].reshape(-1, kept["theta"].shape[-1])
-        Sk = kept["S"].reshape(-1, kept["S"].shape[-1])
-        Vk = kept["V"].reshape(-1)
-        lane = kept["lane"].reshape(-1)
+        bex = np.asarray(exp["betas"], float)
+        st = self.start_states()
+        th, Sk, Vk, sb, lane = st["theta"], st["S"], st["V"], st["beta"], st["lane"]
         s0, s1 = self.slots_of(key, N)
         if key[0] == "anchor":
             n = key[1]
             c0, c1 = P["nodes"][n]["children"]
-            pools = [np.flatnonzero(_inside(P["regions"][c], Sk, Vk)) for c in (c0, c1)]
+            pools = []
+            for c in (c0, c1):
+                q = np.flatnonzero(_inside(P["regions"][c], Sk, Vk))
+                pools.append(self.nearest_colder(q, bex[s0], sb) if len(q) else q)
             if min(len(q) for q in pools) == 0:
                 part["runs_failed"] = "no start states in a child"
                 return
@@ -813,14 +854,21 @@ class _Pipeline:
         if len(pool) == 0:
             part["runs_failed"] = "no start states inside"
             return
-        groups = [pool[lane[pool] % 2 == g] for g in (0, 1)]
+        # start groups: the lanes of every rung dealt alternately, so both groups hold states
+        # from every rung that has two or more lanes in the region
+        grp_of = {}
+        for b in np.unique(sb[pool]):
+            for r, l in enumerate(np.unique(lane[pool][sb[pool] == b])):
+                grp_of[l] = r % 2
+        gl = np.array([grp_of[l] for l in lane[pool]])
+        groups = [pool[gl == g] for g in (0, 1)]
         if min(len(g) for g in groups) == 0:
             perm = self.rng.permutation(pool)
             groups = [perm[::2], perm[1::2]] if len(pool) > 1 else [pool, pool]
         slots = np.arange(s0, s1 + 1)
         files = []
         for g, q in zip("AB", groups):
-            rows = np.stack([th[q[k % len(q)]] for k in self.rng.permutation(len(slots))])
+            rows = np.stack([th[self.rng.choice(self.nearest_colder(q, bex[k], sb))] for k in slots])
             start = fixed_temperature_start(exp, slots, rows, phase="production")
             f = f"segment_{c}_{g}.pkl"
             _save(self.path(f), start)
@@ -845,7 +893,7 @@ class _Pipeline:
                                      {"phase": "collect", "source": None, "warnings": [],
                                       "leaf": c in P["leaves"]})
         self.ST["parts"] = parts
-        self.ST["freeze_row"] = len(E["rows"])
+        self.ST.setdefault("freeze_row", len(E["rows"]))      # kept by an "estimate" restart
         self.ST["checks"] = 0
         self.save()
 
@@ -1026,9 +1074,11 @@ class _Pipeline:
                 if runs and part["source"] in (None, "runs") and runs["phase"] != "done":
                     results = [_load(self.path(f)) for f in runs["files"]]
                     n = min(_n_rec(r) for r in results)
+                    self.check_frozen(key, part, results)
                     if runs["phase"] == "settle" and n >= S["min_settle"]:
                         g = self.runs_gate(key, runs, results, np.arange(n // 2, n))
                         self.ST["log"].append((key, n, g))
+                        why = self.futile(key)
                         if g["ok"]:
                             runs.update(phase="prod", settle_end=n)
                             part.update(source="runs", phase="prod")
@@ -1037,6 +1087,11 @@ class _Pipeline:
                         elif n >= S["max_settle"]:
                             runs["phase"] = "done"
                             runs["unresolved"] = f"gate not passed: {g}"
+                        elif why:
+                            runs["phase"] = "done"
+                            runs["unresolved"] = why
+                            part.update(phase="done", unresolved=why)
+                            self.note(f"stage 4: {key[0]} {key[1]} UNRESOLVED ({why})")
                     elif runs["phase"] == "prod" and n >= runs["settle_end"] + S["n_prod"]:
                         runs["phase"] = "done"
                         part["phase"] = "done"
@@ -1049,6 +1104,11 @@ class _Pipeline:
                 elif part["source"] is None and ladder_capped and not part.get("runs") and \
                         not part.get("runs_failed"):
                     self.start_runs(key, part)
+            # an unresolved needed part makes the result incomplete: stop sampling
+            gone = [f"{k[0]} {k[1]}" for k, p in parts.items() if p.get("unresolved") and self.needed(k)]
+            if gone:
+                self.note(f"stage 4: {gone} unresolved: the result will be incomplete; stopping the loop")
+                break
             # -- 4. dominance: once every needed part has settled, every round
             if (S["dominance_tol"] > 0 and all(p["source"] in ("ladder", "runs", "empty")
                                               for k, p in parts.items() if self.needed(k))
@@ -1059,6 +1119,44 @@ class _Pipeline:
         self.ST["stage"] = "combine"
         self.save()
         return True
+
+    def futile(self, key):
+        """A reason when a restricted part's gate is hopeless: over its last
+        futility_checks gate checks the disagreement stayed beyond
+        futility_nats (|d| - 2 se) and did not shrink below futility_ratio of
+        where the window began (no trend toward agreement); else None."""
+        S = self.S
+        m = int(S["futility_checks"])
+        gs = [g for k, _, g in self.ST["log"] if k == key][-m:]
+        if m <= 0 or len(gs) < m:
+            return None
+        d = np.array([abs(g.get("d", np.nan)) for g in gs], float)
+        se = np.array([g.get("se", np.nan) for g in gs], float)
+        if not (np.all(np.isfinite(d)) and np.all(np.isfinite(se))):
+            return None
+        if np.all(d - 2 * se > S["futility_nats"]) and d[-1] >= S["futility_ratio"] * d[0]:
+            return (f"futile: |d| {d[0]:.1f} -> {d[-1]:.1f} nats over the last {m} checks "
+                    f"(se {se[-1]:.2f}), beyond {S['futility_nats']:g} with no trend")
+        return None
+
+    def check_frozen(self, key, part, results):
+        """Slots (ladders) or lanes (anchors) whose acceptance stayed below 1%
+        over the last chunk: replicas the fixed-length kernel cannot move
+        (e.g. started far from equilibrium). Recorded and warned once."""
+        S = self.S
+        frozen = {}
+        for f, r in zip(part["runs"]["files"], results):
+            acc = np.asarray(r.get("acceptance", []), float)
+            if acc.ndim != 2 or len(acc) < S["chunk"]:
+                continue
+            a = np.nanmean(acc[-int(S["chunk"]):, 1:], axis=0)
+            idx = np.flatnonzero(a < 0.01)
+            if len(idx):
+                frozen[f] = idx.tolist()
+        part["frozen"] = frozen
+        if frozen and "frozen replicas (acceptance < 1%)" not in part["warnings"]:
+            part["warnings"].append("frozen replicas (acceptance < 1%)")
+            self.note(f"stage 4: {key[0]} {key[1]}: frozen replicas {frozen}")
 
     def dominance_check(self):
         """Leaves whose combined beta = 1 weight bound stays below dominance_tol,

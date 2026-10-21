@@ -203,6 +203,29 @@ LADDER = dict(n_replicas=5, warmup_rounds=(16,), step_adapt_sweeps=8, batch_size
               max_tree_depth=3)
 
 
+def test_futility_rule_and_colder_starts():
+    """A flat disagreement far beyond tolerance is futile, a shrinking one is
+    not; restricted-run starts come from the hottest rung not hotter than the
+    slot (never a hot state at a cold slot)."""
+    from spased.fitting import pipeline as pl
+
+    class Fake:
+        S = dict(pl.PIPELINE_SETTINGS)
+
+    f, key = Fake(), ("segment", 1)
+    f.ST = {"log": [(key, 300 + 100 * i, {"d": 330.0 - i, "se": 3.0}) for i in range(5)]}
+    assert pl._Pipeline.futile(f, key)
+    f.ST = {"log": [(key, 300 + 100 * i, {"d": 330.0 * 0.6 ** i, "se": 3.0}) for i in range(5)]}
+    assert pl._Pipeline.futile(f, key) is None
+    f.ST = {"log": [(key, 300, {"d": 330.0, "se": 3.0})]}
+    assert pl._Pipeline.futile(f, key) is None                # too few checks
+    sb = np.array([0.0065, 0.0466, 0.28, 0.28, 1.0, 1.0])
+    q = np.arange(6)
+    np.testing.assert_array_equal(pl._Pipeline.nearest_colder(f, q, 0.3, sb), [4, 5])
+    np.testing.assert_array_equal(pl._Pipeline.nearest_colder(f, q, 0.28, sb), [2, 3])
+    np.testing.assert_array_equal(pl._Pipeline.nearest_colder(f, q[:2], 0.5, sb), [1])
+
+
 @pytest.fixture
 def toy(tmp_path, monkeypatch):
     from test_replica_exchange import _make_scene
