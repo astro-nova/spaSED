@@ -25,7 +25,7 @@ from scipy.optimize import brentq
 from scipy.special import expit, logsumexp
 
 __all__ = ["lda_fit", "lda_predict", "qda_fit", "qda_predict", "multiclass_qda_fit",
-           "multiclass_qda_predict", "heldout_accuracy", "freeze_split", "committed_crossings",
+           "multiclass_qda_predict", "heldout_accuracy", "lane_folds", "freeze_split", "committed_crossings",
            "build_tree", "bar", "bar_overlap", "ladder_sum", "ladder_sum_ragged",
            "ladder_min_overlap", "moving_blocks", "log_odds",
            "anchor_gate", "ladder_gate", "leaf_log_z", "dominance", "combine_weights"]
@@ -107,13 +107,30 @@ def heldout_accuracy(fit, predict, X, y, lane, n_folds=2):
     return acc
 
 
+def lane_folds(lane, y, n_folds=2):
+    """Fold per frame for held-out-by-lane validation: the lanes grouped by
+    their majority class, each class's lanes dealt to the folds in turn (a
+    class held by ``>= n_folds`` lanes is in every fold's training part)."""
+    lane, y = np.asarray(lane), np.asarray(y)
+    ids = np.unique(lane)
+    major = np.array([np.bincount(y[lane == l]).argmax() for l in ids])
+    fold = np.zeros(len(lane), int)
+    for k in np.unique(major):
+        for r, l in enumerate(ids[major == k]):
+            fold[lane == l] = r % n_folds
+    return fold
+
+
 def freeze_split(X, y, lane, acc_min=0.98):
-    """A frozen binary split: LDA if its held-out-by-lane accuracy is at
-    least ``acc_min`` in every fold, else QDA if it is, else None. Returns
-    ``(kind, model, accuracies)`` with the model fitted on all frames."""
+    """A frozen binary split: LDA if its held-out-by-lane accuracy (folds
+    from :func:`lane_folds`) is at least ``acc_min`` in every fold, else QDA
+    if it is, else None (NaN folds: a class in one fold only, not
+    validated). Returns ``(kind, model, accuracies)`` with the model fitted
+    on all frames."""
     tried = {}
+    folds = lane_folds(lane, y)
     for kind, fit, pred in (("lda", lda_fit, lda_predict), ("qda", qda_fit, qda_predict)):
-        acc = heldout_accuracy(fit, pred, X, y, lane)
+        acc = heldout_accuracy(fit, pred, X, y, folds)
         tried[kind] = acc
         if np.all(np.isfinite(acc)) and min(acc) >= acc_min:
             return kind, fit(X, y), tried

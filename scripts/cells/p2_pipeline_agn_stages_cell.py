@@ -211,15 +211,18 @@ if D is not None:
           f"{len(D['lane_slot'])} lanes ({dict(zip(*np.unique(D['lane_kind'], return_counts=True)))}); "
           f"{len(dres.get('V', [])) if dres else 0} of {S_['n_disc']} sweeps")
 
-# %% [3b] ONE-TIME: rerun stage 3 onward on the stored exploration + discovery data (CPU; no GPU repeated)
-# For a run whose stage 3 used the first version (V in the cross-temperature labels, no heating lanes): set
-# RESTART = True, run this cell ONCE, set it back to False. Then run cells [4], [4b], [5], ...
-RESTART = False
+# %% [3b] ONE-TIME: rerun stage 3 onward on the stored exploration + discovery data (no exploration/discovery GPU
+# repeated). Set RESTART to the stage, run this cell ONCE, set it back to None, then run the cells from that stage on.
+#   "discover": a run whose stage 3 used the first version (V in the cross-temperature labels, no heating lanes);
+#               then cells [4], [4b], [5], ...
+#   "heat":     a run whose stage 3 predates the beta = 1 confirmation lanes (2026-10-21); the stored heating run is
+#               kept, the confirmation lanes (GPU, minutes) and the tree are redone; then cells [4b], [5], ...
+RESTART = None
 if RESTART:
     restore_reference()
     run_scene_pipeline(obs_list, model, sm, spatial_priors, workdir=WD, ladder_kwargs=ladder_kw(),
-                       restart_from="discover", stop_after="discover")
-    print(f"restarted: stage now '{state()['stage']}'; set RESTART = False")
+                       restart_from=RESTART, stop_after="discover")
+    print(f"restarted from {RESTART!r}: stage now '{state()['stage']}'; set RESTART = None")
 
 # %% [4] stage 3a: kinetic sets per rung; the beta = 1 sets are the candidate leaves (CPU, minutes)
 restore_reference()
@@ -273,7 +276,16 @@ else:
     if Hs:
         print(f"   heating lanes: {len(Hs['lane_slot'])} ({S_['n_heat_lanes']} per candidate per hotter rung); start "
               f"pools per candidate {Hs['pool_sizes']}")
-    print("   frames per candidate label per rung (summaries-only labels; discovery + heating lanes):")
+    Cs = ST.get("confirm")
+    if Cs:
+        cl = P["confirm_labels"]
+        print(f"   confirmation lanes at beta = 1: {len(Cs['lane_cand'])} (discovery lanes per candidate "
+              f"{Cs['lanes_before']}, topped up to {S_['min_candidate_lanes']})")
+        for j, k in enumerate(Cs["lane_cand"]):
+            print(f"      lane {j} from candidate {k}: labels (share of frames) "
+                  f"{ {int(a): round(float(np.mean(cl[:, j] == a)), 2) for a in np.unique(cl[:, j])} }")
+    print("   frames per candidate label per rung (summaries-only labels; discovery + heating lanes; beta = 1 with "
+          "the confirmation lanes):")
     for b, c in zip(D["rung_betas"], P["rung_label_counts"]):
         print(f"      beta {b:.4f}: {c}")
     for gi, gj, rr, cr in P["tree"]["merges"]:
@@ -290,6 +302,8 @@ if P["single"]:
     print("   one region: no splits to freeze")
 elif P.get("incomplete"):
     print(f"   INCOMPLETE (discovery): {P['incomplete']}")
+elif P.get("unvalidated"):
+    print(f"   INCOMPLETE (freezing): {P['unvalidated']}")
 else:
     betas_ex = np.asarray(load("explore.pkl")["betas"], float)
     for n, sp in P["splits"].items():
@@ -297,6 +311,9 @@ else:
               f"{np.round(sp['accuracy'][sp['kind']], 3).tolist()}, anchor beta {betas_ex[sp['anchor_slot']]:.4f}")
     for n, acc in P["collapsed"].items():
         print(f"   node {n}: split not frozen ({acc}); one coarse leaf")
+    if P.get("coarse_root"):
+        print("   the root collapsed: one coarse region; stage 4 gates the exploration ladder's mixing between its "
+              "candidates (part 'mix')")
     _, kept = pl._Pipeline(obs_list, model, sm, spatial_priors, WD, None, None, None, 0).frames()
     Sk, Vk = kept["S"].reshape(-1, kept["S"].shape[-1]), kept["V"].reshape(-1)
     ins = np.stack([pl._inside(P["regions"][l], Sk, Vk) for l in P["leaves"]])
@@ -313,8 +330,10 @@ print(f"\n=== stage 4 diagnostics: pipeline stage now '{ST['stage']}'; GPU time 
 rnd = lambda g: {k: (round(v, 2) if isinstance(v, float) else v) for k, v in (g or {}).items()
                  if k not in ("halves",)}
 ex_ = load("explore.pkl")
-print(f"   exploration ladder: {len(ex_['V'])} production sweeps ({len(ex_['V']) - ST.get('freeze_row', 0)} since the "
-      f"regions froze), round trips {ex_.get('round_trips')}, tours {ex_.get('tours')} (a warning, not a gate)")
+print(f"   exploration ladder: {len(ex_['V'])} production sweeps"
+      + (f" ({len(ex_['V']) - ST['freeze_row']} since the regions froze)" if "freeze_row" in ST
+         else " (no stage-4 sampling: no parts to estimate)")
+      + f", round trips {ex_.get('round_trips')}, tours {ex_.get('tours')} (a warning, not a gate)")
 for key, part in ST.get("parts", {}).items():
     line = f"   {key[0]} {key[1]}: source {part.get('source')}, {part['phase']}"
     if part.get("empty"):

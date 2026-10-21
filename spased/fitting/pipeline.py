@@ -11,8 +11,11 @@ pipeline.py -- the resumable global-sampling pipeline for a scene (v1).
    rungs chosen from the ladder's communication profile (own states and
    quenches from hotter rungs);
 3. discovery and freezing: kinetic sets per rung (spectral-gap rule, a
-   single set allowed), leaves at beta = 1, the tree from measured
-   crossings, frozen region constraints (held-out by lane);
+   single set allowed), leaves at beta = 1, heating lanes from every
+   candidate and beta = 1 confirmation lanes for candidates held by few
+   lanes, the tree from measured crossings, frozen region constraints
+   (held-out by lane; a split that cannot be validated -> incomplete; a
+   collapsed root -> one coarse region gated in stage 4);
 4. estimation: per split, anchor lanes (child log-odds); per node, two
    restricted ladders (edge-wise BAR); chunked settling with pre-stated
    gates, then fresh production windows; leaves keep their beta = 1 states;
@@ -51,6 +54,9 @@ PIPELINE_SETTINGS = {
     # stage 3: discovery and freezing
     "msm_lag": 10, "tica_lag": 10, "n_micro": 60, "gap_min": 10.0, "min_component_share": 0.05,
     "n_cross": 20, "dwell": 5, "acc_min": 0.98, "n_heat_lanes": 8,
+    # beta = 1 lanes per candidate for held-out validation: candidates held by fewer discovery
+    # lanes get confirmation lanes (new trajectories from their kept states) up to this number
+    "min_candidate_lanes": 4,
     # stage 4 (one concurrent loop): the exploration ladder continues; restricted runs start
     # alongside where it falls short (no coverage after one chunk, or no gate after
     # ladder_patience sweeps); gates on the estimate (agreement, overlap), round trips a
@@ -66,6 +72,8 @@ PIPELINE_SETTINGS = {
 }
 
 _STAGES = ("init", "explore", "discover", "heat", "freeze", "estimate", "combine", "done")
+# settings of the heating lanes: restart_from="heat" reruns them only when one of these changes
+_HEAT_SETTINGS = ("n_heat_lanes", "n_disc", "disc_burn", "disc_keep_every", "seed")
 
 
 def _save(path, obj):
@@ -155,7 +163,9 @@ class _Pipeline:
     def restart(self, stage, settings):
         """Rerun from ``stage`` ("discover", "heat", "freeze" or "estimate") on
         the stored exploration and discovery data, with ``settings`` applied:
-        everything computed from that stage on is discarded."""
+        everything computed from that stage on is discarded, except that
+        "heat" keeps a stored heating run unless a heating setting changes
+        (the confirmation lanes and the tree are redone)."""
         order = ("discover", "heat", "freeze", "estimate")
         if stage not in order:
             raise ValueError(f"restart_from must be one of {order}")
@@ -167,14 +177,18 @@ class _Pipeline:
         if i <= 0:
             self.ST.pop("partition", None)
         if i <= 1:
-            self.ST.pop("heat", None)
-            for k in ("tree", "rung_label_counts", "incomplete"):
+            old = self.ST["settings"]
+            if i == 0 or any(settings.get(k, old.get(k)) != old.get(k) for k in _HEAT_SETTINGS):
+                self.ST.pop("heat", None)
+            self.ST.pop("confirm", None)
+            for k in ("tree", "rung_label_counts", "incomplete", "label_clf", "confirm_labels"):
                 P.pop(k, None)
         if i <= 2:
-            for k in ("nodes", "root", "regions", "splits", "collapsed", "leaves"):
+            for k in ("nodes", "root", "regions", "splits", "collapsed", "leaves", "coarse_root",
+                      "unvalidated"):
                 P.pop(k, None)
-            if "tree" in P:
-                P["single"] = False
+            if "kinetic" in P:                       # the discovery result, not a later collapse
+                P["single"] = P["kinetic"][-1]["n_sets"] == 1
         for k in ("parts", "dominance", "freeze_row", "checks"):
             self.ST.pop(k, None)
         self.ST["log"] = []
@@ -341,10 +355,11 @@ class _Pipeline:
     # ---- stage 3 ------------------------------------------------------------
     def frames(self, which="discovery"):
         """Records after burn-in of the discovery lanes (or the heating lanes,
-        ``which="heat"``): features ``(n_t, lanes, F)`` (the summaries, then V)
-        and the kept states with their summaries, V, lanes and sweeps."""
+        ``which="heat"``, or the confirmation lanes, ``which="confirm"``):
+        features ``(n_t, lanes, F)`` (the summaries, then V) and the kept
+        states with their summaries, V, lanes and sweeps."""
         S = self.S
-        D = self.ST["discovery"] if which == "discovery" else self.ST["heat"]
+        D = self.ST[which]
         dres = _load(self.path(D["file"]))
         burn = int(S["disc_burn"])
         Sm = np.asarray(dres["summaries"], float)[:, 1:]
@@ -400,9 +415,9 @@ class _Pipeline:
         self.ST["partition"] = part
         self.save()
 
-    def heat_start(self):
-        """Heating lanes: n_heat_lanes per beta = 1 candidate at every hotter
-        discovery rung, started from that candidate's kept beta = 1 states."""
+    def candidate_pools(self):
+        """The kept beta = 1 discovery states of every candidate (by its
+        kinetic-set label)."""
         S, D, P = self.S, self.ST["discovery"], self.ST["partition"]
         _, kept = self.frames()
         cols_top = np.flatnonzero(D["lane_slot"] == D["slots"][-1])
@@ -414,6 +429,13 @@ class _Pipeline:
                 k = int(lab_top[sw - burn, j])
                 if k >= 0:
                     pools[k].append(kept["theta"][i, c])
+        return pools
+
+    def heat_start(self):
+        """Heating lanes: n_heat_lanes per beta = 1 candidate at every hotter
+        discovery rung, started from that candidate's kept beta = 1 states."""
+        S, D = self.S, self.ST["discovery"]
+        pools = self.candidate_pools()
         exp = _load(self.path("explore.pkl"))
         n_h = int(S["n_heat_lanes"])
         lane_slot, rows, cand = [], [], []
@@ -436,30 +458,77 @@ class _Pipeline:
         return {"file": file, "lane_slot": np.asarray(lane_slot), "lane_cand": np.asarray(cand),
                 "pool_sizes": {k: len(v) for k, v in pools.items()}}
 
+    def confirm_start(self):
+        """Confirmation lanes at beta = 1: a candidate held by fewer than
+        min_candidate_lanes discovery lanes gets new lanes from its kept
+        states up to that number, so its split can be validated on held-out
+        lanes. They are new trajectories, not copies of stored frames: a
+        candidate that is no metastable state drains out of them."""
+        S, D, P = self.S, self.ST["discovery"], self.ST["partition"]
+        pools = self.candidate_pools()
+        lanes = P["kinetic"][-1]["lanes_per_set"]
+        rows, cand = [], []
+        for k, pool in pools.items():
+            n_new = max(0, int(S["min_candidate_lanes"]) - int(lanes[k]))
+            if not pool or not n_new:
+                continue
+            for m in np.linspace(0, len(pool) - 1, n_new).round().astype(int):
+                rows.append(pool[m])
+                cand.append(k)
+        if not rows:
+            return None
+        exp = _load(self.path("explore.pkl"))
+        start = fixed_temperature_start(exp, np.full(len(rows), D["slots"][-1]), np.asarray(rows),
+                                        phase="production")
+        start["state"]["key"] = np.asarray(np.random.default_rng(S["seed"] + 3).integers(
+            0, 2 ** 31, 2), dtype=np.uint32)
+        file = "confirm.pkl"
+        _save(self.path(file), start)
+        return {"file": file, "lane_cand": np.asarray(cand),
+                "lanes_before": [int(x) for x in lanes]}
+
+    def run_lanes(self, rec, what):
+        """Fixed-beta lanes (no exchange) of ``rec`` to n_disc sweeps; False if
+        stopped (time budget)."""
+        S = self.S
+        res = _load(self.path(rec["file"]))
+        need = S["n_disc"] - _n_rec(res)
+        if need > 0:
+            self.note(f"stage 3: {what} ({need} sweeps to go)")
+            res = self.ladder(rec["file"], res, need, exchange=False, region=None, trace_every=1,
+                              keep_ladder_every=S["disc_keep_every"], keep_every=10 ** 9,
+                              independence=False)
+            if res.get("stopped_early") or _n_rec(res) < S["n_disc"]:
+                return False
+        return True
+
     def heat(self):
-        """The heating screen (GPU), then the tree from the crossings of every
-        lane at every rung (discovery and heating lanes), with candidate
-        labels from a summaries-only classifier (summaries mean the same at
-        every temperature; V does not)."""
+        """The heating screen (GPU) and the beta = 1 confirmation lanes, then
+        the tree from the crossings of every lane at every rung (discovery,
+        heating and confirmation lanes), with candidate labels from a
+        summaries-only classifier (summaries mean the same at every
+        temperature; V does not)."""
         S, D, P = self.S, self.ST["discovery"], self.ST["partition"]
         if "heat" not in self.ST:
             self.ST["heat"] = self.heat_start()
             self.save()
         Hs = self.ST["heat"]
-        if Hs is not None:
-            hres = _load(self.path(Hs["file"]))
-            need = S["n_disc"] - _n_rec(hres)
-            if need > 0:
-                self.note(f"stage 3: heating lanes: {len(Hs['lane_slot'])} lanes from the "
-                          f"{len(Hs['pool_sizes'])} beta = 1 candidates at beta "
-                          f"{np.round(D['rung_betas'][:-1], 4).tolist()} ({need} sweeps to go)")
-                hres = self.ladder(Hs["file"], hres, need, exchange=False, region=None,
-                                   trace_every=1, keep_ladder_every=S["disc_keep_every"],
-                                   keep_every=10 ** 9, independence=False)
-                if hres.get("stopped_early") or _n_rec(hres) < S["n_disc"]:
-                    return False
+        if Hs is not None and not self.run_lanes(
+                Hs, f"heating lanes: {len(Hs['lane_slot'])} lanes from the {len(Hs['pool_sizes'])} "
+                    f"beta = 1 candidates at beta {np.round(D['rung_betas'][:-1], 4).tolist()}"):
+            return False
+        if "confirm" not in self.ST:
+            self.ST["confirm"] = self.confirm_start()
+            self.save()
+        Cs = self.ST["confirm"]
+        if Cs is not None and not self.run_lanes(
+                Cs, f"confirmation lanes at beta = 1: new lanes per candidate "
+                    f"{dict(zip(*np.unique(Cs['lane_cand'], return_counts=True)))} (discovery lanes "
+                    f"{Cs['lanes_before']}, at least {S['min_candidate_lanes']} each)"):
+            return False
         X, _ = self.frames()
         Xh = self.frames("heat")[0] if Hs is not None else None
+        Xc = self.frames("confirm")[0] if Cs is not None else None
         n_sets = P["kinetic"][-1]["n_sets"]
         cols_top = np.flatnonzero(D["lane_slot"] == D["slots"][-1])
         Xt = X[:, cols_top, :-1].reshape(-1, X.shape[2] - 1)
@@ -469,16 +538,20 @@ class _Pipeline:
         rung_labels, counts = [], []
         for r, s in enumerate(D["slots"]):
             Xs = X[:, np.flatnonzero(D["lane_slot"] == s), :-1]
-            if Xh is not None and r < len(D["slots"]) - 1:
-                n_t = min(len(Xs), len(Xh))
-                Xs = np.concatenate([Xs[:n_t], Xh[:n_t, np.flatnonzero(Hs["lane_slot"] == s), :-1]],
-                                    axis=1)
+            top = r == len(D["slots"]) - 1
+            Xe = Xc if top else (None if Xh is None else Xh[:, np.flatnonzero(Hs["lane_slot"] == s)])
+            if Xe is not None:
+                n_t = min(len(Xs), len(Xe))
+                Xs = np.concatenate([Xs[:n_t], Xe[:n_t, :, :-1]], axis=1)
             lab = H.multiclass_qda_predict(clf, Xs.reshape(-1, Xs.shape[2])).reshape(Xs.shape[:2])
             rung_labels.append(lab)
             counts.append(np.bincount(lab.ravel(), minlength=n_sets).tolist())
         tree = H.build_tree(list(range(n_sets)), rung_labels, D["rung_betas"],
                             n_cross=S["n_cross"], dwell=S["dwell"])
-        P.update(tree=tree, rung_label_counts=counts)
+        # the confirmation lanes' labels (columns after the discovery lanes at the top rung)
+        # enter the held-out validation at freezing; the classifier labels coarse-root mixing
+        P.update(tree=tree, rung_label_counts=counts, label_clf=clf,
+                 confirm_labels=None if Xc is None else rung_labels[-1][:, len(cols_top):])
         if len(tree["roots"]) > 1:
             P["incomplete"] = (f"{len(tree['roots'])} groups of beta = 1 candidates never "
                                "communicate at any discovery rung (heating lanes included)")
@@ -489,20 +562,33 @@ class _Pipeline:
 
     def freeze(self):
         """Frozen split classifiers on the summaries only (the V feature gets
-        zero weight, so a region means the same at every temperature)."""
+        zero weight, so a region means the same at every temperature),
+        validated held-out by lane on the beta = 1 discovery and confirmation
+        lanes. A split whose validation is impossible (a child in one lane
+        fold) makes the result incomplete; a split that fails it collapses
+        to one coarse leaf; a collapsed root is one coarse region whose
+        mixing stage 4 checks."""
         S, D, P = self.S, self.ST["discovery"], self.ST["partition"]
         if P["single"] or P.get("incomplete"):
             self.ST["stage"] = "combine" if P["single"] else "done"
             self.save()
             return
+        if "label_clf" not in P:
+            raise RuntimeError("stage 3 (heat) of this run predates the confirmation lanes: "
+                               "rerun it with restart_from='heat' (a stored heating run is kept)")
         X, _ = self.frames()
         cols_top = np.flatnonzero(D["lane_slot"] == D["slots"][-1])
-        Xt = X[:, cols_top, :-1].reshape(-1, X.shape[2] - 1)
-        yt = P["leaf_labels_top"].reshape(-1)
-        lane = np.broadcast_to(np.arange(len(cols_top)), P["leaf_labels_top"].shape).reshape(-1)
+        Xt, yt = X[:, cols_top, :-1], P["leaf_labels_top"]
+        if P.get("confirm_labels") is not None:
+            Xc = self.frames("confirm")[0][..., :-1]
+            n_t = min(len(Xt), len(Xc))
+            Xt = np.concatenate([Xt[:n_t], Xc[:n_t]], axis=1)
+            yt = np.concatenate([yt[:n_t], P["confirm_labels"][:n_t]], axis=1)
+        lane = np.broadcast_to(np.arange(yt.shape[1]), yt.shape).reshape(-1)
+        Xt, yt = Xt.reshape(-1, Xt.shape[2]), yt.reshape(-1)
         nodes = {k: dict(v) for k, v in P["tree"]["nodes"].items()}
         root = P["tree"]["roots"][0]
-        regions, splits, collapsed, leaves = {}, {}, {}, []
+        regions, splits, collapsed, unvalidated, leaves = {}, {}, {}, {}, []
 
         def visit(n, cons):
             regions[n] = list(cons)
@@ -514,6 +600,15 @@ class _Pipeline:
             sel = np.isin(yt, A + B)
             y = np.isin(yt[sel], B).astype(int)
             kind, m, acc = H.freeze_split(Xt[sel], y, lane[sel], S["acc_min"])
+            if kind is None and all(np.isnan(a).any() and np.all(a[np.isfinite(a)] >= S["acc_min"])
+                                    for a in (np.asarray(v, float) for v in acc.values())):
+                # only the missing folds fail it: not validated, not shown to overlap
+                n_lanes = [len(np.unique(lane[sel][y == g])) for g in (0, 1)]
+                unvalidated[n] = (f"split of node {n} ({A} vs {B}) cannot be validated on held-out "
+                                  f"lanes: beta = 1 lanes per child {n_lanes}, a child lies in one "
+                                  f"lane fold (held-out accuracy {acc})")
+                leaves.append(n)
+                return
             if kind is None:
                 collapsed[n] = acc
                 nodes[n]["children"] = ()
@@ -531,10 +626,15 @@ class _Pipeline:
         visit(root, [])
         P.update(nodes=nodes, root=root, regions=regions, splits=splits, collapsed=collapsed,
                  leaves=leaves)
-        if len(leaves) == 1:
-            P["single"] = True
-            self.note("stage 3: no split froze: one region, no weighting")
-            self.ST["stage"] = "combine"
+        if unvalidated:
+            P["unvalidated"] = "; ".join(unvalidated.values())
+            self.note(f"stage 3: INCOMPLETE: {P['unvalidated']}")
+            self.ST["stage"] = "done"
+        elif len(leaves) == 1:
+            P["coarse_root"] = True
+            self.note("stage 3: the root split did not freeze: one coarse region; stage 4 checks "
+                      "that the exploration ladder mixes between its candidates")
+            self.ST["stage"] = "estimate"
         else:
             self.note(f"stage 3: {len(leaves)} frozen leaves, {len(splits)} splits")
             self.ST["stage"] = "estimate"
@@ -598,13 +698,28 @@ class _Pipeline:
         if len(sel) < 2:
             return False, dict(info, coverage=False, reason="no rows"), None
         mid = sel[len(sel) // 2]
-        if key[0] == "anchor":
+        if key[0] in ("anchor", "mix"):
             n = key[1]
-            slot, _ = self.slots_of(key, len(E["betas"]))
-            c0 = P["regions"][P["nodes"][n]["children"][0]][-1]
-            Sa, Va = E["S"][sel, slot], E["V"][sel, slot]
-            inp = _inside(P["regions"][n], Sa, Va)
-            lab = _inside([c0], Sa[inp], Va[inp])
+            if key[0] == "anchor":
+                # the frozen split at its anchor slot, inside the parent
+                slot, _ = self.slots_of(key, len(E["betas"]))
+                c0 = P["regions"][P["nodes"][n]["children"][0]][-1]
+                Sa, Va = E["S"][sel, slot], E["V"][sel, slot]
+                inp = _inside(P["regions"][n], Sa, Va)
+                lab = _inside([c0], Sa[inp], Va[inp])
+                why = "too few in-parent states at the anchor slot"
+            else:
+                # a collapsed (coarse) region: its candidates at beta = 1, labelled by the
+                # candidate classifier, sides as in its unfrozen split; the ladder must move
+                # between them with a stable share
+                slot = len(E["betas"]) - 1
+                tn = P["tree"]["nodes"]
+                A, B = (tn[c]["leaves"] for c in tn[n]["children"])
+                Sa, Va = E["S"][sel, slot], E["V"][sel, slot]
+                k = H.multiclass_qda_predict(P["label_clf"], Sa)
+                inp = _inside(P["regions"][n], Sa, Va) & np.isin(k, A + B)
+                lab = np.isin(k[inp], A)
+                why = "too few beta = 1 states of its candidates"
             t = sel[inp]
             half = t < mid
             cov = (len(lab) >= S["ladder_min_frames"]
@@ -612,7 +727,7 @@ class _Pipeline:
             info.update(frames=int(len(lab)), coverage=bool(cov))
             data = {"kind": "series", "lab": lab, "t": t}
             if not cov:
-                return False, dict(info, reason="too few in-parent states at the anchor slot"), data
+                return False, dict(info, reason=why), data
             into, out = H.committed_crossings(lab.astype(int)[:, None], [0], [1], S["dwell"])
             lo_ = [H.log_odds(lab[h]) for h in (half, ~half)]
             bs = []
@@ -662,8 +777,13 @@ class _Pipeline:
     def start_runs(self, key, part):
         """Restricted runs for one part, started from discovery states inside
         its region (anchors: lanes at the anchor slot restricted to the node,
-        half in each child; segments: two ladders from alternate lanes)."""
+        half in each child; segments: two ladders from alternate lanes). A
+        coarse root has none: only the exploration ladder samples it."""
         S, P = self.S, self.ST["partition"]
+        if key[0] == "mix":
+            part["runs_failed"] = ("no restricted alternative: the coarse root is the whole "
+                                   "posterior, sampled by the exploration ladder only")
+            return
         exp = _load(self.path("explore.pkl"))
         N = len(exp["betas"])
         _, kept = self.frames()
@@ -714,6 +834,8 @@ class _Pipeline:
         parts = {}
         for n in P["splits"]:
             parts[("anchor", n)] = {"phase": "collect", "source": None, "warnings": []}
+        if P.get("coarse_root"):
+            parts[("mix", P["root"])] = {"phase": "collect", "source": None, "warnings": []}
         for c in P["regions"]:
             if self.parent_of(c) is None:
                 continue
@@ -1076,15 +1198,17 @@ class _Pipeline:
     def leaf_samples(self, leaf, data, E):
         """Cold samples of a kept leaf: its restricted ladder's final window; the
         exploration ladder's beta = 1 stream in the final window, classified
-        into the leaf (segment from the ladder, or an empty segment under a
-        ladder anchor); else the beta = 1 anchor lanes classified into it."""
+        into the leaf (segment from the ladder, an empty segment under a
+        ladder anchor, or a coarse root's mixing window); else the beta = 1
+        anchor lanes classified into it."""
         S, P, parts = self.S, self.ST["partition"], self.ST["parts"]
         part = parts.get(("segment", leaf), {})
         d = data.get(("segment", leaf))
         if part.get("source") == "runs" and d is not None:
             return np.concatenate(d["samples"])
         src = part if part.get("source") == "ladder" else (
-            parts.get(("anchor", self.parent_of(leaf)), {}) if part.get("empty") else {})
+            parts.get(("anchor", self.parent_of(leaf)), {}) if part.get("empty")
+            else parts.get(("mix", leaf), {}))
         if src.get("source") == "ladder":
             lo, hi = src["settle_row"], src["settle_row"] + S["n_prod"]
             r = E["sample_rows"]
@@ -1104,15 +1228,20 @@ class _Pipeline:
                                                 if k != "info"},
                   "gpu_seconds": self.ST["seconds"]}
         if P["single"]:
+            # one kinetic set at beta = 1 (discovery found one candidate): the exploration
+            # ladder's beta = 1 stream; its round trips stay a warning, as for every part
             smp = np.asarray(exp["samples"], np.float32)
+            warn = ({"exploration ladder": ["no ladder round trips"]}
+                    if int(exp.get("round_trips", 0)) == 0 else {})
             result.update(complete=True, leaves=[0], weights={0: 1.0},
                           weight_quantiles={0: [1.0, 1.0, 1.0]}, log_z={0: 0.0},
                           samples=smp, sample_leaf=np.zeros(len(smp), int),
-                          sample_weight=np.full(len(smp), 1.0 / max(len(smp), 1)))
+                          sample_weight=np.full(len(smp), 1.0 / max(len(smp), 1)), warnings=warn)
         else:
             result.update(self.weights())
         man = sampler_manifest(exp, model=model)
-        man["partition"] = {"single": P["single"], "leaves": result.get("leaves"),
+        man["partition"] = {"single": P["single"], "coarse_root": bool(P.get("coarse_root")),
+                            "leaves": result.get("leaves"),
                             "collapsed": sorted(P.get("collapsed", {}))}
         man["weights"] = {"complete": result.get("complete"), "weights": result.get("weights"),
                           "weight_quantiles": result.get("weight_quantiles"),
@@ -1131,7 +1260,8 @@ class _Pipeline:
         splits, collapsed nodes, leaves, the incomplete reason)."""
         P = self.ST.get("partition", {})
         return {k: P[k] for k in ("kinetic", "single", "tree", "nodes", "root", "regions",
-                                  "splits", "collapsed", "leaves", "incomplete") if k in P}
+                                  "splits", "collapsed", "coarse_root", "leaves", "incomplete",
+                                  "unvalidated") if k in P}
 
     def weights(self):
         S, P, parts = self.S, self.ST["partition"], self.ST["parts"]
@@ -1205,8 +1335,9 @@ class _Pipeline:
             if os.path.exists(p):
                 return _load(p)
             ex = _load(self.path("explore.pkl")) if os.path.exists(self.path("explore.pkl")) else None
+            P = self.ST.get("partition", {})
             return {"status": "done", "complete": False,
-                    "reason": self.ST.get("partition", {}).get("incomplete"),
+                    "reason": P.get("incomplete") or P.get("unvalidated"),
                     "partition": self.partition_summary(),
                     "manifest": sampler_manifest(ex, model=self.model) if ex else None}
         self.save()
@@ -1238,7 +1369,9 @@ def run_scene_pipeline(observations, model, sps, spatial_priors=None, workdir="p
     restart_from : {"discover", "heat", "freeze", "estimate"}, optional
         Rerun from this stage on the stored exploration and discovery data,
         with ``settings`` applied from there; later results are discarded
-        (the GPU stages before it are not repeated).
+        (the GPU stages before it are not repeated; "heat" keeps a stored
+        heating run unless a heating setting changes and redoes the
+        confirmation lanes and the tree).
     init_draws : (n, ndim_one_zone) array, optional
         Equal-weight draws of the one-zone model from an earlier nested fit
         (columns in the one-zone model's theta order: the scene's free
@@ -1257,9 +1390,11 @@ def run_scene_pipeline(observations, model, sps, spatial_priors=None, workdir="p
         ``repetitions`` (ladders A vs B), ``samples`` (retained beta = 1
         states of every leaf), ``sample_leaf``, ``sample_weight`` (``w_i /
         n_i``: the primary output), ``partition`` (kinetic sets, tree,
-        frozen regions), ``unresolved`` / ``unresolved_reasons`` and the
-        ``manifest``. An unresolved leaf or a disconnected group gives
-        ``complete=False`` and no normalized weights.
+        frozen regions), ``unresolved`` / ``unresolved_reasons``, ``warnings``
+        and the ``manifest``. An unresolved part (a coarse root whose ladder
+        never mixes between its candidates included), a split that cannot be
+        validated or a disconnected group gives ``complete=False`` and no
+        normalized weights.
     """
     pipe = _Pipeline(observations, model, sps, spatial_priors, workdir, settings, ladder_kwargs,
                      time_budget, verbose, init_draws=init_draws, restart_from=restart_from)

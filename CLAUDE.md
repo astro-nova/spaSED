@@ -165,8 +165,8 @@ spased/
   fitting/                  # production API (spased.fitting exports only this; experiments: spased/dev/)
     pipeline.py             # run_scene_pipeline: the resumable five-stage global pipeline (v1 POC; spec in
                             # todo/cleanup_review.md C4-C6): init (integrated nested sampling -> lifted seeds),
-                            # exploration ladder + fixed-beta discovery lanes, kinetic sets / tree / frozen
-                            # regions, anchors + restricted ladders (gated, fresh production windows), region
+                            # exploration ladder + fixed-beta discovery lanes, kinetic sets, heating lanes from
+                            # each beta = 1 candidate, tree / frozen regions (summaries only), restart_from, anchors + restricted ladders (gated, fresh production windows), region
                             # weights + per-sample weights or an explicit incomplete result; PIPELINE_SETTINGS;
                             # state + checkpoints in workdir
     integrated.py           # integrated photometry, one-zone model, nested_draws (dynesty), select_seeds, lift,
