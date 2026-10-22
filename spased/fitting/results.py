@@ -29,6 +29,7 @@ reason and the next action.
 import os
 import pickle
 import time
+import types
 
 import numpy as np
 
@@ -62,6 +63,40 @@ def _stage_path(workdir, stage, ext=".h5"):
 
 def _restart_path(workdir, stage):
     return os.path.join(workdir, "restart", STAGE_FILES[stage] + ".result.pkl")
+
+
+def _unpicklable_path(obj, path="result", depth=0, seen=None):
+    """Attribute/key path of the innermost object that fails to pickle (for the
+    error message of ``Result.save``), or None."""
+    seen = set() if seen is None else seen
+    if id(obj) in seen or depth > 12:
+        return None
+    seen.add(id(obj))
+    try:
+        pickle.dumps(obj)
+        return None
+    except Exception:
+        pass
+    if isinstance(obj, (types.ModuleType, type, types.FunctionType)):
+        children = []                       # a leaf: report it, don't search inside
+    elif isinstance(obj, dict):
+        children = [(f"{path}[{k!r}]", v) for k, v in obj.items()]
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        children = [(f"{path}[{i}]", v) for i, v in enumerate(obj)]
+    else:
+        try:
+            state = obj.__getstate__() if hasattr(obj, "__getstate__") else vars(obj)
+        except Exception:
+            state = getattr(obj, "__dict__", None)
+        if isinstance(state, tuple):        # (dict, slots) form
+            state = state[0]
+        children = ([(f"{path}.{k}", v) for k, v in state.items()]
+                    if isinstance(state, dict) else [])
+    for p, v in children:
+        found = _unpicklable_path(v, p, depth + 1, seen)
+        if found:
+            return found
+    return f"{path} ({type(obj).__module__}.{type(obj).__qualname__})"
 
 
 def load_result(workdir, stage):
@@ -290,8 +325,18 @@ class Result:
             write_tree(f.create_group("result"), self._h5_tree())
         p = _restart_path(self.workdir, self.stage)
         tmp = p + ".tmp"
-        with open(tmp, "wb") as fh:
-            pickle.dump(self, fh)
+        try:
+            with open(tmp, "wb") as fh:
+                pickle.dump(self, fh)
+        except Exception as err:
+            where = _unpicklable_path(self)
+            msg = (f"{err} (restart pickle of stage {self.stage}"
+                   + (f"; at {where}" if where else "") + ")")
+            try:
+                wrapped = type(err)(msg)
+            except Exception:
+                wrapped = RuntimeError(msg)
+            raise wrapped from err
         os.replace(tmp, p)
         self.config.save(self.workdir)
 

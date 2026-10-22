@@ -677,6 +677,18 @@ class ModelComponents:
         new.xp = self.xp
         return new
 
+    def __getstate__(self):
+        # the array namespace is a module: pickled by name, imported again on load
+        state = dict(self.__dict__)
+        state["xp"] = self.xp.__name__
+        return state
+
+    def __setstate__(self, state):
+        import importlib
+        self.__dict__.update(state)
+        if isinstance(self.xp, str):
+            self.xp = importlib.import_module(self.xp)
+
     # ------------------------------------------------------------------
     # construction helpers
     # ------------------------------------------------------------------
