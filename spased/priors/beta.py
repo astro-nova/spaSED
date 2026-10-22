@@ -184,14 +184,6 @@ class BetaPrior(priors.Prior):
         self.mass_prior_type = mass_prior
         self.sfh_prior_flag = sfh_prior
 
-        # --- Mass Prior Helper Setup ---
-        # Handle mass_mini depending on if its a scalar or a function
-        # This is needed for dynamic Z prior AND mass function calculations
-        if callable(self.params.get("mass_mini")):
-            self.mass_min_func = self.params["mass_mini"]
-        else:
-            self.mass_min_func = lambda z: self.params["mass_mini"]
-
         # --- Pre-calculate Mass Function Normalization ---
         # We need this for __call__ normalization and for dynamic redshift prior
         if self.mass_prior_type == "mass_function":
@@ -234,6 +226,12 @@ class BetaPrior(priors.Prior):
                 hw=self.params["logsfr_ratio_maxi"],
                 sig=self.params["logsfr_ratio_tscale"],
             )
+
+    def mass_min_func(self, z):
+        """Lower mass limit at ``z``: ``mass_mini`` is a scalar or a function
+        of z (a method rather than a stored lambda, so the prior pickles)."""
+        m = self.params["mass_mini"]
+        return m(z) if callable(m) else m
 
     def _setup_dynamic_z_prior_from_norm(self):
         """

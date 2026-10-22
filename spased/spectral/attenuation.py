@@ -444,6 +444,12 @@ def _resolve_shape(val, ref, p, xp):
     return xp.full(ref.shape, float(val))
 
 
+def birth_ratio_tau(p, xp):
+    """Birth-cloud tau_V of ``birth="ratio"``: ``dust_ratio * dust2`` (module
+    level, so components holding it pickle)."""
+    return p["dust_ratio"] * p["dust2"]
+
+
 @dataclass
 class Screen:
     """One attenuating screen.
@@ -556,8 +562,7 @@ class DustAttenuation(Stage):
         if curve not in CURVES:
             raise ValueError(f"Unknown curve {curve!r}; options: {list(CURVES)}")
         if birth == "ratio":
-            birth_screen = Screen(lambda p, xp: p["dust_ratio"] * p["dust2"],
-                                  "power_law", "dust1_index",
+            birth_screen = Screen(birth_ratio_tau, "power_law", "dust1_index",
                                   params=(Parameter("dust_ratio", 1.0, "", "tau_1 / tau_2"),))
         elif birth == "dust1":
             birth_screen = Screen("dust1", "power_law", "dust1_index",
@@ -804,8 +809,7 @@ def bagpipes_dust_derived(type="Calzetti", av="Av", eta="eta", n="n", delta="del
     ``type="Calzetti"``::
 
         DustAttenuation(curve="calzetti", birth="ratio",
-                        screens={"birth": Screen(lambda p, xp: p["dust_ratio"] * p["dust2"],
-                                                 "calzetti")})
+                        screens={"birth": Screen(birth_ratio_tau, "calzetti")})
 
     with the default birth screen, ``eta`` still free-scales the birth-cloud
     optical depth but through a different (power-law) curve than Bagpipes'

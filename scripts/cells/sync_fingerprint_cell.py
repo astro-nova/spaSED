@@ -30,10 +30,12 @@ def load(name):
 def fingerprint(theta_ref, states):
     """V (driver target), physical log prior and summaries at the states, with model.theta = theta_ref."""
     from spased.fitting.jax_pt import _scene_target
+    from spased.fitting.prior_draws import _as_prior_set
+    sp = _as_prior_set(spatial_priors)                 # as run_replica_exchange does before _scene_target
     model.set_parameters(np.asarray(theta_ref, float))
     pcs = load("preconditioners.pkl") if os.path.exists(os.path.join(WD, "preconditioners.pkl")) else None
-    target, _ = _scene_target(obs_list, model, sm, spatial_priors, pcs, verbose=0)
-    lp, _, _ = model.build_log_posterior_fn(obs_list, sm, spatial_priors=spatial_priors, u_ref="init")
+    target, _ = _scene_target(obs_list, model, sm, sp, pcs, verbose=0)
+    lp, _, _ = model.build_log_posterior_fn(obs_list, sm, spatial_priors=sp, u_ref="init")
     V_f = jax.jit(jax.vmap(target["V_theta"]))
     P_f = jax.jit(jax.vmap(lp.physical.log_prior))
     V, P = [], []
