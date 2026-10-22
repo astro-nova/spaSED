@@ -12,6 +12,8 @@ metadata only), background-subtracted images, and independent Gaussian
 pixel noise.
 """
 
+import warnings
+
 import numpy as np
 
 from .image_observation import ImageObservation
@@ -157,8 +159,15 @@ class ObservationSet:
         off, shape = _psf_moments(psf, pixel_scale / psf_supersampling)
         notes = []
         if max(abs(off[0]), abs(off[1])) > 0.5:
-            raise ValueError(f"band {name!r}: the PSF centroid is ({off[0]:.2f}, {off[1]:.2f}) "
-                             "PSF pixels from the array centre; recentre it")
+            # the convolution takes the array centre as the PSF origin: an offset centroid
+            # shifts this band's model image by that much against the data
+            psf_px = pixel_scale / psf_supersampling
+            msg = (f"PSF centroid ({off[0]:+.2f}, {off[1]:+.2f}) PSF pixels = "
+                   f"({off[0] * psf_px:+.3f}\", {off[1] * psf_px:+.3f}\") from the array centre: "
+                   "the model image of this band is shifted by that much (recentre the PSF "
+                   "to remove it)")
+            notes.append(msg)
+            warnings.warn(f"band {name!r}: {msg}", UserWarning, stacklevel=2)
         if abs(psf.sum() - 1.0) > 1e-6:
             notes.append(f"PSF normalized (sum was {psf.sum():.6g})")
         if error_floor is not None and not (np.isfinite(error_floor) and error_floor >= 0):

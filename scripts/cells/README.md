@@ -13,6 +13,8 @@ request to rerun it; scripts stay in place for reproducibility. K1 uses `c3*` fi
 
 **Notebook setup (reference):** [notebook_setup_cell.py](notebook_setup_cell.py) is the user's setup cell (TAG, obs_list, sm, params, spatial_priors, grid, model + emulator) that every cell assumes. Updated 2026-10-21 for the rework: `Model(sm, params, grid, spatial_priors=..., emulator=...)`, `ModelComponents`, `ContinuityPrior(pixel_sigma=...)` with physical widths converted from the former λ (σ = s/√λ, same smoothness), `RadialDecayPrior`. Older cells still name `sm`, `model`, `spatial_priors` and work with these objects; cells that construct `GMRFPrior`/`RadialAGNPrior`/`JaxSceneModel` themselves were renamed in place. Its note flags that `np.argmin` over a generator always selects the first filter; check `grid.pixel_scale == obs.model_pixel_scale` once.
 
+**Notebook setup for the pipeline:** [notebook_setup_pipeline_cell.py](notebook_setup_pipeline_cell.py) (**written 2026-10-22; not run**) is the same scene for the six stages: an `ObservationSet` `obs` (AGN: re-entered from the pickled model-grid observations, model-scale PSFs, pre-floor uncertainties, grid scale checked against them; TNG: built from the data file with `flux_unit="counts"` + zeropoint), `obs_list = obs.prepare(grid)` for the older cells, `EMULATOR_PATH` for `prepare_model`; `np.argmin` now takes a list.
+
 ## Pipeline (active; six stages, [rework](../../todo/pipeline_rework.md))
 
 | Cell | Status / how to run | Inputs → output |

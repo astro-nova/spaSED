@@ -286,8 +286,23 @@ def run_nested(model1, observations1, sps, nlive=500, dlogz=0.1, maxcall=None, b
         if time_budget is not None and time.time() - t0 > float(time_budget):
             reason = "time_budget"
             break
-    if reason == "dlogz" and not delta <= float(dlogz):
-        reason = "maxcall" if (maxcall is not None and ncall >= int(maxcall)) else "unknown"
+    if reason == "dlogz":
+        # dynesty tests its stopping rules at the top of an iteration and stops without
+        # yielding, so the last yielded delta_logz is the one before the stop: recompute it
+        # from the final state (same formula as dynesty)
+        try:
+            run = sampler.saved_run
+            delta = float(np.logaddexp(0.0, np.max(sampler.live_logl) + run["logvol"][-1]
+                                       - run["logz"][-1]))
+        except Exception:
+            pass
+        if not delta < float(dlogz):
+            if maxcall is not None and ncall >= int(maxcall):
+                reason = "maxcall"
+            elif np.ptp(sampler.live_logl) == 0:
+                reason = "likelihood plateau"
+            else:
+                reason = "unknown"
     sampler.add_live_points()
     if bar is not None:
         bar.close()
