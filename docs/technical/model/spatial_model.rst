@@ -69,7 +69,7 @@ The assembled log-posterior
 ---------------------------
 
 In the unconstrained coordinates the function built by
-:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`
+:py:meth:`~spased.models.jax_scene_model.Model.build_log_posterior_fn`
 evaluates
 
 .. math::

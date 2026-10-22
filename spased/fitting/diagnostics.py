@@ -20,7 +20,7 @@ from ..models.jax_scene_model import (
 )
 from ..likelihood.image_noise import image_noise
 from ..priors import SpatialPriorSet
-from ..spectral.base import SpectralModel, is_spectral_model
+from ..spectral.base import ModelComponents, is_model_components
 from ..utils.jax_dtype import float_dtype as _float_dtype
 from ..utils.verbosity import verbosity
 
@@ -38,11 +38,11 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
 
     Parameters
     ----------
-    model : JaxSceneModel
+    model : Model
         Configured model (with observations prepared).
     observations : list of ImageObservation
         The observation list.
-    sps : SpectralModel or JaxSpeculatorBasis
+    sps : ModelComponents or JaxSpeculatorBasis
         The JAX spectral source.
     theta : ndarray, optional
         Parameter vector. If None, uses ``model.theta``.
@@ -102,7 +102,7 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
     zred_val = params.get("zred", jnp.array([0.0], dtype=_float_dtype()))
     zred = jnp.reshape(zred_val, (-1,))[0]
 
-    if is_spectral_model(sps):
+    if is_model_components(sps):
         # 1. Spectral model: every component (emulator, lines, dust, AGN) per pixel
         fit_sm = getattr(projection, "fit_sps", None) or sps   # trimmed fit grid
         evaluate = jax.jit(lambda prm: fit_sm.evaluate(prm, n_pix=n_pix, xp=jnp).lnu)
@@ -208,9 +208,9 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
 
     Parameters
     ----------
-    model : JaxSceneModel
+    model : Model
     observations : list of ImageObservation
-    sps : SpectralModel or JaxSpeculatorBasis
+    sps : ModelComponents or JaxSpeculatorBasis
     spatial_priors : SpatialPriorSet or list, optional
     theta : ndarray, optional
         Point to evaluate at. Default: ``model.theta``.
@@ -254,7 +254,7 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
         lnp = 0.0
         for pred, flux, w in zip(predictions, obs_flux_list, obs_w_list):
             # Theta-independent Gaussian normalization terms are omitted to match
-            # JaxSceneModel.build_log_posterior_fn (see note there). This reports
+            # Model.build_log_posterior_fn (see note there). This reports
             # the RAW (uncentered) lnp; a sampler run with centering reports
             # values offset by result["lnp_offset"].
             lnp = lnp - 0.5 * jnp.sum(w * (pred - flux)**2)
@@ -570,7 +570,7 @@ def compare_chains(chains, model, observations=None, sps=None,
     chains : list of dict or ndarray
         :func:`run_jax_nuts` results (their ``"samples"``), warmup results
         (their ``"trace"``) or physical sample arrays ``(n_draws, ndim)``.
-    model : JaxSceneModel
+    model : Model
     observations, sps, spatial_priors : optional
         Enable the log-posterior / log-Jacobian summaries.
     regions : dict of name -> bool array ``(n_y, n_x)``, optional

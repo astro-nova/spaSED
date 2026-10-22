@@ -106,7 +106,7 @@ def _bij_logdxdu(u, lo, hi, fin):
 # ---------------------------------------------------------------------------
 
 def scene_context(model, sps, physical, sqrt_w, eps=0.02, amplitude_names=()):
-    """Context for a :class:`JaxSceneModel` (``prepare_obs`` already called).
+    """Context for a :class:`Model` (``prepare_obs`` already called).
 
     Parameters
     ----------

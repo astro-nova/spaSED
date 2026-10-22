@@ -5,7 +5,7 @@ The forward model maps a parameter vector to one predicted image per band,
 equation :eq:`review-forward`. It is implemented in
 :py:mod:`spased.models.jax_scene_model` as a set of pure JAX functions
 (``jax_predict`` and its helpers) wrapped by the
-:py:class:`~spased.models.jax_scene_model.JaxSceneModel` class, which holds
+:py:class:`~spased.models.jax_scene_model.Model` class, which holds
 the configuration and the precomputed constants. This page follows the
 computation from the parameter vector to the predicted images, and then
 describes the structure of the model that the optimiser, the preconditioners
@@ -17,7 +17,7 @@ The spectrum of each pixel
 The parameter vector is unpacked into a dictionary with one array per
 parameter (free values from :math:`\theta`, fixed ones from the
 configuration) and passed to the spectral model's
-:py:meth:`~spased.spectral.SpectralModel.evaluate`. The spectral model is
+:py:meth:`~spased.spectral.ModelComponents.evaluate`. The spectral model is
 described in :doc:`/technical/model/spectral_model`; for the forward model it returns, for all
 pixels at once,
 
@@ -266,7 +266,7 @@ Preparation and caching
 
 Everything that depends only on the observations and the grid is prepared
 once, on the host, by
-:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.prepare_obs`: the
+:py:meth:`~spased.models.jax_scene_model.Model.prepare_obs`: the
 validated observations, the PSFs and overlap matrices as device arrays, the
 filter matrix (or, for a free redshift, the filter curves), and the luminosity
 distance for a fixed redshift. These are gathered in an immutable

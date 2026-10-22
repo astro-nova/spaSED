@@ -1,6 +1,6 @@
 """Core of the modular spectral model.
 
-A :class:`SpectralModel` is an ordered set of *components* that together turn a
+A :class:`ModelComponents` is an ordered set of *components* that together turn a
 parameter dictionary into, for every model pixel, a rest-frame continuum and
 a set of emission-line luminosities.  Components come in three kinds:
 
@@ -24,7 +24,7 @@ Components talk to each other in two ways:
   they see the same (per-pixel) value.
 * **Quantities** are physical intermediate products (``sfr_young``,
   ``logzsol``, ``ln_L5500_intrinsic``, ...).  A component lists the
-  quantities it ``provides`` and ``requires``; :class:`SpectralModel`
+  quantities it ``provides`` and ``requires``; :class:`ModelComponents`
   resolves every requirement once, at construction, in this order:
 
   1. an explicit tie, ``ties={"sfr_young": ...}``;
@@ -54,8 +54,8 @@ from collections import OrderedDict
 import numpy as np
 
 
-__all__ = ["Parameter", "OPTIONAL", "Component", "Emitter", "Stage", "is_spectral_model",
-           "Derived", "param_quantity", "SpectralModel", "SpectralOutput",
+__all__ = ["Parameter", "OPTIONAL", "Component", "Emitter", "Stage", "is_model_components",
+           "Derived", "param_quantity", "ModelComponents", "SpectralOutput",
            "ChannelInfo", "Output",
            "get_xp", "is_jax", "pixel_param", "as_float", "backend_const", "LN10",
            "LN_FLOOR", "SAFE_LOG_FLOOR", "safe_log", "matmul"]
@@ -203,7 +203,7 @@ class ChannelInfo:
           declared by the emitter. Read inside the trace (like a free
           ``zred``), so gradients w.r.t. it work. Per-pixel widths are not
           supported -- they would make the line filter matrix per-pixel --
-          and :class:`SpectralModel` raises if the name is not a shared
+          and :class:`ModelComponents` raises if the name is not a shared
           parameter.
 
         Lines from channels with *different* width specs are never merged in
@@ -336,7 +336,7 @@ class Component:
         return None
 
     def setup(self, model):
-        """Called once by the SpectralModel after the wavelength grid is set."""
+        """Called once by the ModelComponents after the wavelength grid is set."""
         pass
 
     def __call__(self, p, q, ctx, xp):
@@ -359,7 +359,7 @@ class Component:
         ``mapping`` keys are names currently visible on this component --
         either its original (hardcoded) name, or an external name set by an
         earlier ``rename_params`` call. ``__call__`` is completely unaffected:
-        it keeps reading ``p['<original name>']``; :class:`SpectralModel`
+        it keeps reading ``p['<original name>']``; :class:`ModelComponents`
         builds that alias from the external value before calling it, so
         gradients and everything else work as if the parameter were never
         renamed internally.
@@ -458,7 +458,7 @@ def param_quantity(quantity, param, log=False, default=0.0, units="", doc=""):
     Use it to *untie* a quantity from its default provider, e.g. make the
     nebular SFR a free spatial parameter instead of the emulator's SFH::
 
-        SpectralModel([..., param_quantity("sfr_young", "log_sfr_young", log=True)],
+        ModelComponents([..., param_quantity("sfr_young", "log_sfr_young", log=True)],
                       ties={"sfr_young": "from:log_sfr_young"})
 
     Parameters
@@ -508,7 +508,7 @@ def _param_setting(name, s):
 
 @dataclass
 class SpectralOutput:
-    """Result of :meth:`SpectralModel.evaluate`.
+    """Result of :meth:`ModelComponents.evaluate`.
 
     Attributes
     ----------
@@ -540,17 +540,17 @@ class SpectralOutput:
 _KIND_RANK = {"derived": 0, "emitter": 1, "stage": 2}
 
 
-def is_spectral_model(obj):
-    """``isinstance(obj, SpectralModel)``, robust to module reloading.
+def is_model_components(obj):
+    """``isinstance(obj, ModelComponents)``, robust to module reloading.
 
     After ``importlib.reload`` / ``%autoreload`` an object built before the
     reload is an instance of the *old* class object, so a plain isinstance
     check against the new one fails; compare class names along the MRO.
     """
-    return any(c.__name__ == "SpectralModel" for c in type(obj).__mro__)
+    return any(c.__name__ == "ModelComponents" for c in type(obj).__mro__)
 
 
-class SpectralModel:
+class ModelComponents:
     """Composable per-pixel spectral model.
 
     Parameters
@@ -673,7 +673,7 @@ class SpectralModel:
                 nc = copy.copy(c)
                 nc._consts = {}
                 comps.append(nc)
-        new = SpectralModel(comps, ties=self.ties, param_ties=self.param_ties)
+        new = ModelComponents(comps, ties=self.ties, param_ties=self.param_ties)
         new.xp = self.xp
         return new
 
@@ -1067,8 +1067,9 @@ class SpectralModel:
                       init=None):
         """Split all parameters into ``(shared_config, spatial_config)``.
 
-        The result goes straight into ``JaxSceneModel`` (shared first, spatial
-        per pixel)::
+        ``Model(components, params, grid)`` calls this itself; the split
+        configs also go into ``Model.from_configs`` (shared first, spatial per
+        pixel)::
 
             T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
             shared, spatial = sm.scene_configs({
@@ -1078,7 +1079,7 @@ class SpectralModel:
                 "dust_index": {"free": True, "prior": T(-1, 0.4)},     # shared, fitted
                 "zred":       {"init": 0.3},                           # shared, fixed
             })
-            model = JaxSceneModel(shared, spatial, grid)
+            model = Model.from_configs(shared, spatial, grid, components=sm)
 
         Parameters
         ----------
@@ -1121,8 +1122,8 @@ class SpectralModel:
                            f"other parameters and cannot be set")
         if unknown:
             raise KeyError(f"Not parameters of this model: {sorted(unknown)} (scene "
-                           f"parameters outside the spectral model, e.g. a RadialAGNPrior "
-                           f"centre from agn_center_config, go in extra_shared=)")
+                           f"parameters outside the spectral model, e.g. a RadialDecayPrior "
+                           f"centre from radial_center_config, go in extra_shared=)")
         shared, spat = OrderedDict(), OrderedDict()
         missing = []
         for name, spec in self.parameters.items():
@@ -1173,7 +1174,7 @@ class SpectralModel:
 
     def describe(self):
         """Human-readable summary of components, channels, links and parameters."""
-        lines = ["SpectralModel", "=" * 13,
+        lines = ["ModelComponents", "=" * 13,
                  f"wavelength grid: {len(self.wave)} points, "
                  f"{self.wave.min():.0f}-{self.wave.max():.0f} AA (rest)",
                  f"line list: {len(self.line_wave)} lines", "",

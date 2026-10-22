@@ -18,8 +18,8 @@ Tying one parameter to another
 
 .. code-block:: python
 
-   sm = SpectralModel([...], param_ties={"gas_logz": "logzsol"})                        # equal, per pixel
-   sm = SpectralModel([...], param_ties={"gas_logz": lambda p, xp: p["logzsol"] - 0.2})  # any function
+   sm = ModelComponents([...], param_ties={"gas_logz": "logzsol"})                        # equal, per pixel
+   sm = ModelComponents([...], param_ties={"gas_logz": lambda p, xp: p["logzsol"] - 0.2})  # any function
 
 A tied parameter stops being a parameter of the model. It disappears from the
 parameter configuration, ``describe()`` lists it under "Tied parameters",
@@ -40,7 +40,7 @@ parameter of its own:
 
    from spased.spectral import param_quantity
 
-   sm = SpectralModel([SpeculatorContinuum(MODEL_DIR, intrinsic=True, max_resolution=500),
+   sm = ModelComponents([SpeculatorContinuum(MODEL_DIR, intrinsic=True, max_resolution=500),
                        NebularLines(), DustAttenuation("kc13"),
                        param_quantity("sfr_young", "log_sfr_young", log=True)],
                       ties={"sfr_young": "from:log_sfr_young"},

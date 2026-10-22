@@ -57,7 +57,7 @@ and geometry.
    free ones. ``theta`` holds the free parameters in declaration order,
    shared first, each field in C order (pixel-major, components last): the
    same order as the earlier ``ProspectorParams``-based model. Immutable;
-   ``JaxSceneModel.layout`` is one.
+   ``Model.layout`` is one.
 
    .. py:attribute:: grid_shape
                      n_pix
@@ -119,31 +119,42 @@ and geometry.
 
 .. py:module:: spased.models.jax_scene_model
 
-.. py:class:: JaxSceneModel(shared_config, spatial_config, pixel_grid, verbose=True, **kwargs)
+.. py:class:: Model(components, params, pixel_grid, spatial_priors=None, emulator=None, extra_shared=None, verbose=True, trim_wavelengths=True)
 
-   The differentiable scene model: parameter handling, the forward model,
-   the log-posterior used by the optimiser and the sampler, and the
-   extraction of spectra.
+   The scene model: spectral components, parameters, grid and spatial
+   priors; the differentiable forward model, the log-posterior used by the
+   samplers, and the extraction of spectra.
 
-   :param dict shared_config: Specifications of the shared parameters, in
-      Prospector's format (``N``, ``isfree``, ``init``, ``prior``).
-   :param dict spatial_config: Specifications of the spatial parameters;
-      ``N`` is per pixel. ``init`` and the prior's parameters may be scalars,
-      have ``N`` values (one per component), or be maps of shape
-      ``(n_y, n_x)`` / ``(n_y, n_x, N)`` (or those values flattened).
+   :param ModelComponents components: the per-pixel spectral model.
+   :param dict params: ``{name: {"spatial", "free", "init", "prior"}}`` (see
+      :py:meth:`~spased.spectral.ModelComponents.scene_configs`). Fixed
+      ``init`` values are the model's values; free ones are provisional
+      starting values (finite, inside the prior) until the initialization
+      stage replaces them. ``init`` and the prior's parameters may be maps of
+      shape ``(n_y, n_x)`` / ``(n_y, n_x, N)``.
    :param PixelGrid pixel_grid: The model grid.
+   :param spatial_priors: a spatial prior, a list or a
+      :py:class:`~spased.priors.SpatialPriorSet`; validated here (each acts on
+      free spatial maps, at most one per parameter).
+   :param emulator: an already-built photometry emulator, or None (the
+      pipeline's ``prepare_model`` builds, loads or validates one).
+   :param dict extra_shared: shared-config entries outside the spectral model
+      (e.g. :py:func:`~spased.priors.radial_center_config`).
    :param verbose: Default output level of the fitting functions the model is
       passed to (0 silent, 1 short, 2 full); their ``verbose=None`` uses it.
-   :param kwargs: Initial values overriding ``init`` (``name=value``).
-   :raises TypeError: if any parameter uses ``depends_on``.
 
-   Usually built from a spectral model with
-   :py:meth:`~spased.spectral.SpectralModel.scene_configs`. Attributes:
-   ``layout`` (the :py:class:`~spased.models.parameter_layout.ParameterLayout`),
+   Attributes: ``components``, ``spatial_priors``, ``emulator``, ``layout``
+   (the :py:class:`~spased.models.parameter_layout.ParameterLayout`),
    ``params`` (current values in field shape: ``(N,)`` shared,
    ``(n_y, n_x[, N])`` spatial), ``theta``, ``theta_index``, ``ndim``,
    ``free_params``, ``fixed_params``, ``set_parameters(theta)`` and
-   ``theta_labels()``.
+   ``theta_labels()``. ``fingerprint()`` is a content hash of the model's
+   definition (used to detect changed inputs).
+
+   .. py:classmethod:: from_configs(shared_config, spatial_config, pixel_grid, components=None, spatial_priors=None, emulator=None, verbose=True, trim_wavelengths=True)
+
+      A model from prepared Prospector-style configs (``N``, ``isfree``,
+      ``init``, ``prior``), e.g. from ``presets``.
 
    .. py:method:: prepare_obs(observations, sps)
 
@@ -230,14 +241,14 @@ and geometry.
    .. py:method:: component_sed(theta, components, pixel, radius=None, sps=None, oversample=16, nebular=True, max_pixels=100, observations=None, apply_psf=None, age_ranges=None, age_model=None)
 
       The spectrum of a pixel or aperture split into physical components.
-      With a :py:class:`~spased.spectral.SpectralModel`, these are its
+      With a :py:class:`~spased.spectral.ModelComponents`, these are its
       emitters, each after dust attenuation and IGM absorption, and they add
       up to the total. With a
       :py:class:`~spased.sources.fsps_components.ProspectorAlphaComponents`,
       the whole split is recomputed with FSPS (needs python-fsps).
 
       :param components: The fitted
-         :py:class:`~spased.spectral.SpectralModel`, or a
+         :py:class:`~spased.spectral.ModelComponents`, or a
          ``ProspectorAlphaComponents``.
       :param radius: Aperture radius in arcsec, or None for a single pixel.
       :param sps: FSPS decomposition only: the emulator total over the same
@@ -253,11 +264,11 @@ and geometry.
          ``observations``).
       :param age_ranges: Lookback-time ranges ``[(lo, hi), ...]`` in yr for an
          age breakdown, computed with FSPS.
-      :param age_model: With a SpectralModel, the
+      :param age_model: With a ModelComponents, the
          ``ProspectorAlphaComponents`` that computes the age ranges; required
          with ``age_ranges``.
       :returns: A dict of observed-frame spectra in maggies. With a
-         SpectralModel: ``total`` and one spectrum per emitter under its
+         ModelComponents: ``total`` and one spectrum per emitter under its
          component name, listed in ``components``, with the class names in
          ``component_types``. With the FSPS decomposition: ``total``,
          ``agn``, ``dust_emission``, ``attenuated``, ``intrinsic``,
@@ -266,7 +277,7 @@ and geometry.
          ``emulator_mismatch``, ``emulator_normalization_ratio`` and
          ``emulator_shape_mismatch``. Either way, with ``age_ranges``,
          ``age_bins``, ``agebins`` and ``sfh_mass`` (and ``age_wavelength``
-         for a SpectralModel); with ``observations``, ``phot``,
+         for a ModelComponents); with ``observations``, ``phot``,
          ``component_phot``, ``phot_obs`` and ``phot_unc``; with the PSF,
          the per-band spectra ``band_components``.
 
@@ -362,5 +373,5 @@ Host-side (numpy) geometry for aligned grids of integrated fluxes.
 
    Map a fractional ``(y, x)`` pixel position on an observed image to
    model-grid pixel coordinates, using the observation's ``pixel_scale`` and
-   ``spatial_offset``. Used to centre a ``RadialAGNPrior`` on a measured
+   ``spatial_offset``. Used to centre a ``RadialDecayPrior`` on a measured
    peak.

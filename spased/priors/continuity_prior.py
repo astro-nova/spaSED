@@ -1,14 +1,12 @@
-"""Gaussian Markov random field (GMRF) smoothing prior and GMRF whitening.
+"""Continuity prior on parameter maps and the DCT basis of its Laplacian.
 
-- :class:`GMRFPrior` penalises differences between neighbouring pixels in
-  units of each parameter's prior width (dimensionless ``lambda``), so
-  parameter maps are smooth.
-- :func:`gmrf_prior_scale`, :func:`lambda_from_pixel_sigma`: the scale and a
-  conversion from a pixel-to-pixel step in the parameter's own units.
+- :class:`ContinuityPrior` penalises differences between neighbouring pixels
+  with a width given directly in each parameter's physical units
+  (``pixel_sigma``), so parameter maps are smooth.
 - :func:`gmrf_dct_eigenvalues`, :func:`gmrf_whiten_inverse`,
-  :func:`gmrf_whiten_forward`: the 2D-DCT basis of the GMRF (used for
-  approximate prior draws in :mod:`spased.dev.jax_smc`; the sampler's global
-  whitening reparameterisation was retired on 2026-10-16).
+  :func:`gmrf_whiten_forward`: the 2D-DCT basis of the neighbour-difference
+  (Gaussian Markov random field) Laplacian, used for exact prior draws and in
+  :mod:`spased.dev.jax_smc`.
 """
 
 import numpy as np
@@ -16,87 +14,11 @@ import jax.numpy as jnp
 from jax.scipy.fft import dct, idct
 
 from .base import SpatialPrior
-from .scales import prior_half_width
 from ..utils.jax_dtype import float_dtype as _float_dtype
 
 
-__all__ = ["GMRFPrior", "gmrf_dct_eigenvalues", "gmrf_whiten_inverse",
-           "gmrf_whiten_forward", "gmrf_prior_scale", "lambda_from_pixel_sigma"]
-
-
-def gmrf_prior_scale(prior, n_per_pixel=1):
-    """Scale ``s`` that makes the GMRF smoothing strength dimensionless.
-
-    ``s`` is the half-width of the prior's central 68% interval,
-    ``(ppf(0.841) - ppf(0.159)) / 2``: ``sigma`` for a Normal,
-    ``0.34 (maxi - mini)`` for a TopHat, finite for a StudentT (whose
-    standard deviation may not be). :class:`GMRFPrior` divides neighbour
-    differences by ``s``, so the same ``lambda`` imposes the same smoothness
-    relative to the prior on every parameter.
-
-    Parameters
-    ----------
-    prior : :class:`~spased.priors.Prior`
-        The parameter's prior: scalar, one entry per component, or one entry
-        per pixel (and component), e.g. as stored by ``ParameterLayout``.
-    n_per_pixel : int, optional
-        Components per pixel (e.g. 6 for ``logsfr_ratios``).
-
-    Returns
-    -------
-    s : ndarray of shape ``(n_per_pixel,)``
-    """
-    if prior is None:
-        raise ValueError("GMRF smoothing needs a prior to set its scale")
-    s = np.atleast_1d(prior_half_width(prior)).reshape(-1)
-    if s.size == 1:
-        s = np.full(n_per_pixel, float(s[0]))
-    elif s.size % n_per_pixel == 0:
-        rows = s.reshape(-1, n_per_pixel)
-        if not np.allclose(rows, rows[0], rtol=1e-6, atol=0.0):
-            raise ValueError("GMRF smoothing needs the same prior in every "
-                             "pixel; this prior varies between pixels")
-        s = rows[0]
-    else:
-        raise ValueError(f"prior of length {s.size} does not match "
-                         f"n_per_pixel={n_per_pixel}")
-    if not np.all(np.isfinite(s) & (s > 0)):
-        raise ValueError(f"prior scale must be finite and positive, got {s}")
-    return s
-
-
-def lambda_from_pixel_sigma(sigma, prior=None):
-    """GMRF smoothing strength ``lambda`` for a target neighbour-difference scale.
-
-    :class:`GMRFPrior` penalizes adjacent-pixel differences, measured in
-    units of the prior scale ``s`` (:func:`gmrf_prior_scale`), with
-    precision ``lambda``: ``ln p = -0.5 * lambda * sum ((x_i - x_j) / s)^2``.
-    Each penalty term therefore has width ``sigma = s / sqrt(lambda)``:
-
-    .. math:: \\lambda = (s / \\sigma)^2
-
-    Because every interior pixel is tied to four neighbours, the RMS
-    neighbour step under the prior alone is smaller, ``~sigma / sqrt(2)``
-    (``sigma`` itself only along the grid edges), so this is a conservative
-    choice.
-
-    Parameters
-    ----------
-    sigma : float
-        Target neighbour step. In units of the prior scale when ``prior`` is
-        None (``sigma = 0.1`` -> ``lambda = 100``: steps of ~0.1 prior
-        widths), otherwise in the parameter's own units.
-    prior : :class:`~spased.priors.Prior`, optional
-        The parameter's prior, with one scale (a multi-component prior whose
-        components differ raises; pass one component's prior).
-
-    Examples
-    --------
-    ~0.1 dex steps in ``logmass`` with a ``TopHat(mini=4, maxi=12)`` prior
-    (``s = 2.73`` dex) need ``lambda = (2.73 / 0.1)^2 ~ 750``.
-    """
-    s = 1.0 if prior is None else float(gmrf_prior_scale(prior)[0])
-    return (s / float(sigma)) ** 2
+__all__ = ["ContinuityPrior", "gmrf_dct_eigenvalues", "gmrf_whiten_inverse",
+           "gmrf_whiten_forward"]
 
 
 def gmrf_dct_eigenvalues(n_y, n_x):
@@ -148,7 +70,7 @@ def gmrf_whiten_inverse(z, lam, n_y, n_x, n_per_pixel=1, mu=None,
     For multi-component parameters (``n_per_pixel > 1``) each component
     is whitened independently along the spatial axes — the DCT broadcasts
     over the component axis. This matches the per-component independent
-    smoothing applied by :class:`GMRFPrior`.
+    smoothing applied by :class:`ContinuityPrior`.
 
     Parameters
     ----------
@@ -156,9 +78,9 @@ def gmrf_whiten_inverse(z, lam, n_y, n_x, n_per_pixel=1, mu=None,
         Whitened sampling-space variable, in the flat ``theta`` layout of a
         spatial parameter: ``z.reshape(n_y, n_x, n_per_pixel)``.
     lam : float or array of shape ``(n_per_pixel,)``
-        Precision of the neighbour differences **in the parameter's own
-        units**, per component: :meth:`GMRFPrior.precision` (``lambda / s^2``),
-        not the dimensionless ``lambda`` of :class:`GMRFPrior`.
+        Precision of the neighbour differences in the parameter's own units,
+        per component: :meth:`ContinuityPrior.precision`
+        (``1 / pixel_sigma^2``).
     n_y, n_x : int
         Grid dimensions.
     n_per_pixel : int, optional
@@ -206,58 +128,75 @@ def gmrf_whiten_forward(x, lam, n_y, n_x, n_per_pixel=1, mu=None,
     return z3d.reshape(-1)
 
 
-class GMRFPrior(SpatialPrior):
-    """Gaussian Markov Random Field (GMRF) spatial prior.
+class ContinuityPrior(SpatialPrior):
+    """Continuity prior: neighbouring pixels of a map take similar values.
 
-    Penalizes squared differences between 4-connected neighboring pixels
-    in a parameter map, measured in units of the parameter's prior scale
-    ``s`` (:func:`gmrf_prior_scale`, the half-width of the prior's central
-    68% interval). The log-prior for a single parameter field is:
+    For each listed parameter map :math:`x` the log-prior is
 
     .. math::
 
-        \\ln p(\\mathbf{x}) = -\\frac{\\lambda}{2} \\sum_{(i,j) \\sim (i',j')}
-        \\left(\\frac{x_{i,j} - x_{i',j'}}{s}\\right)^2
+        \\ln p(\\mathbf{x}) = -\\frac{1}{2} \\sum_{(i,j) \\sim (i',j')}
+        \\left(\\frac{x_{i,j} - x_{i',j'}}{\\sigma}\\right)^2
 
-    where the sum is over all horizontally and vertically adjacent pixel pairs.
-    Multi-component parameters (``logsfr_ratios``) are smoothed per
-    component, each with its own ``s``.
+    where the sum is over all horizontally and vertically adjacent pixel
+    pairs (each pair once) and :math:`\\sigma` is ``pixel_sigma[name]``.
 
     Parameters
     ----------
-    smoothing : dict
-        Mapping from spatial parameter name to smoothing strength (lambda).
-        Parameters not listed here receive no spatial smoothing.
-
-        ``lambda`` is **dimensionless**: a precision on neighbour differences
-        in units of the prior scale, so the same value means the same
-        smoothness relative to the prior for every parameter. Each penalty
-        term has width ``s / sqrt(lambda)``; the RMS neighbour step under the
-        prior alone is ``~s / sqrt(2 lambda)`` in the interior of the grid.
-        ``lambda = 100`` therefore allows steps of ~0.07-0.1 prior widths;
-        ``lambda ~ 1`` imposes essentially no smoothing. See
-        :func:`lambda_from_pixel_sigma` to convert from a step in the
-        parameter's own units.
-
-        Example: ``{"logmass": 400.0, "logzsol": 400.0,
-        "logsfr_ratios": 100.0}``
+    pixel_sigma : dict
+        ``{name: sigma}``: the width of each neighbour-difference penalty, in
+        the **physical units of the parameter** (e.g. ``0.1`` for ``logmass``
+        is 0.1 dex; ``0.2`` for a fitted linear ratio is 0.2 in that ratio's
+        units). A scalar, or one width per component for a multi-component
+        parameter (e.g. ``logsfr_ratios``). Finite and positive. Parameters
+        not listed are not smoothed.
 
     Notes
     -----
-    ``s`` is read from the parameter's prior in the model's
-    :class:`~spased.models.parameter_layout.ParameterLayout`. Every pixel
-    must share the same prior. Only free parameters are smoothed.
+    ``pixel_sigma`` is the width of each penalty term, not the RMS
+    difference of a fitted map (an interior pixel is tied to four
+    neighbours, and the likelihood adds its own constraint). It does not
+    depend on the parameter's scalar prior: changing the prior bounds does
+    not change the penalty, and the scalar prior still sets the support. The
+    prior density, exact prior draws and the samplers' curvature estimates
+    all use the same precision ``1 / pixel_sigma**2``
+    (:meth:`precision`).
+
+    Examples
+    --------
+    >>> ContinuityPrior(pixel_sigma={"logmass": 0.1,    # dex
+    ...                              "dust2": 0.1,      # optical depth
+    ...                              "logzsol": 0.1})   # dex
     """
 
-    def __init__(self, smoothing):
-        self.smoothing = smoothing
+    def __init__(self, pixel_sigma):
+        if not isinstance(pixel_sigma, dict) or not pixel_sigma:
+            raise TypeError("ContinuityPrior: pixel_sigma must be a non-empty dict "
+                            "{parameter name: width in the parameter's units}")
+        self.pixel_sigma = {}
+        for name, sigma in pixel_sigma.items():
+            sigma = np.atleast_1d(np.asarray(sigma, dtype=float)).reshape(-1)
+            if sigma.size == 0 or not np.all(np.isfinite(sigma) & (sigma > 0)):
+                raise ValueError(f"ContinuityPrior: pixel_sigma[{name!r}] must be finite and "
+                                 f"positive, got {pixel_sigma[name]!r}")
+            self.pixel_sigma[str(name)] = sigma
+
+    def parameter_names(self):
+        return tuple(self.pixel_sigma)
+
+    def validate(self, layout):
+        """Check that every width matches its parameter's components."""
+        for name, sigma in self.pixel_sigma.items():
+            n = layout.spec(name).n
+            if sigma.size not in (1, n):
+                raise ValueError(f"ContinuityPrior: pixel_sigma[{name!r}] has {sigma.size} "
+                                 f"values; {name!r} has {n} component(s) per pixel")
 
     def precision(self, name, layout):
-        """Precision on neighbour differences in ``name``'s own units.
-
-        Returns ``lambda / s^2`` per component, shape ``(N,)``; zeros if
-        ``name`` is not smoothed. This is the value to use for GMRF
-        whitening and for curvature estimates.
+        """Precision ``1 / pixel_sigma^2`` of the neighbour differences of
+        ``name``, per component, shape ``(N,)``; zeros if ``name`` is not
+        smoothed. The single source of the penalty for the density, exact
+        prior draws and curvature estimates.
 
         Parameters
         ----------
@@ -265,17 +204,17 @@ class GMRFPrior(SpatialPrior):
             A spatial parameter.
         layout : ParameterLayout
         """
-        spec = layout.spec(name)
-        lam = float(self.smoothing.get(name, 0.0))
-        if lam == 0.0:
-            return np.zeros(spec.n)
-        if not np.isfinite(lam) or lam < 0:
-            raise ValueError(f"GMRFPrior: smoothing for {name!r} must be "
-                             f"finite and non-negative, got {lam}")
-        return lam / gmrf_prior_scale(spec.prior, spec.n)**2
+        n = layout.spec(name).n
+        sigma = self.pixel_sigma.get(name)
+        if sigma is None:
+            return np.zeros(n)
+        if sigma.size not in (1, n):
+            raise ValueError(f"ContinuityPrior: pixel_sigma[{name!r}] has {sigma.size} "
+                             f"values; {name!r} has {n} component(s) per pixel")
+        return np.broadcast_to(1.0 / sigma ** 2, (n,)).astype(float)
 
     def log_prior(self, params, layout):
-        """Evaluate the GMRF log-prior of every smoothed free spatial parameter.
+        """Evaluate the continuity log-prior of every listed free spatial map.
 
         Parameters
         ----------
@@ -289,7 +228,7 @@ class GMRFPrior(SpatialPrior):
         """
         lnp = 0.0
         for name in layout.spatial_names:
-            if self.smoothing.get(name, 0.0) == 0.0 or not layout.is_free(name):
+            if name not in self.pixel_sigma or not layout.is_free(name):
                 continue
             q = jnp.asarray(self.precision(name, layout), dtype=_float_dtype())
 

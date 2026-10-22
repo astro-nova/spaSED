@@ -3,7 +3,7 @@
 # integrated photometry show L-like and H-like solutions? Nested sampling shrinks prior volume through likelihood
 # contours, without temperature, so it is not subject to the ladder's persistence. Seeds only: its evidences are for a
 # different likelihood and are never weights; it cannot see the residual branches (same b, different texture).
-# Construction (same SpectralModel, emulator and 1-D priors as the resolved fit; notebook_setup_cell.py):
+# Construction (same ModelComponents, emulator and 1-D priors as the resolved fit; notebook_setup_cell.py):
 #   integrated data per band: the observed flux summed over the MODEL footprint, each pixel weighted by its area
 #   overlap with it (the resolved fit uses partial overlap: DECam covers 6.86" against the model's 6.40"), variance
 #   = sum f^2 sigma^2, plus a relative error floor ERR_FLOOR (the integrated S/N is far above the emulator's ~1% accuracy;
@@ -24,7 +24,7 @@ import pickle, time, numpy as np, jax, jax.numpy as jnp
 from spased.models.pixel_grid import PixelGrid
 from spased.observation.image_observation import ImageObservation
 from spased.likelihood.image_noise import image_noise
-from spased.models.jax_scene_model import JaxSceneModel
+from spased.models.jax_scene_model import Model
 
 assert TAG == "agn"
 ERR_FLOOR, NLIVE, DLOGZ, SEED15, N_TIME = 0.02, 500, 0.1, 47, 200
@@ -71,7 +71,7 @@ if max(masked) > 0.01:
     print("   WARNING: > 1% of a band masked; the one-zone model predicts the whole footprint")
 grid1 = PixelGrid(n_x=1, n_y=1, pixel_scale=fp_x, center=grid.center)
 shared1, spatial1 = sm.scene_configs(params)
-model1 = JaxSceneModel(shared1, spatial1, grid1)
+model1 = Model.from_configs(shared1, spatial1, grid1)
 lay1 = model1.layout
 try:
     model1.emulator = model.emulator

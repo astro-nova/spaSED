@@ -622,11 +622,11 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
 
     Parameters
     ----------
-    model : JaxSceneModel
+    model : Model
         At its current ``theta`` (fixed parameters and the box come from it).
     observations : list of ImageObservation
         Define the bands (order and filters) and their projection.
-    sm : SpectralModel
+    sm : ModelComponents
     n_nodes : int
         Nodes per cubic axis (default 32); reduced per term (not below 12)
         when a table would exceed ``max_table_mb``.
@@ -1307,7 +1307,7 @@ def _build_term(name, spec, js, axes_k, cands, bps, n_nodes, z_subdiv, max_table
 # ---------------------------------------------------------------------------
 
 def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
-                                 n_random=20000, verbose=True):
+                                 n_random=20000, keep_points=True, seed=1, verbose=True):
     """Accuracy of the emulator against the full forward model.
 
     1. Random pixels with every free parameter uniform over its prior box
@@ -1327,6 +1327,11 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
     Returns a dict with ``random`` (per-band statistics; absent for
     ``n_random=0``) and ``thetas`` (per-vector ``max_dsigma`` per band,
     ``dlnL``, per band ``dlnL_band`` and the full model's ``chi2_full_band``).
+    With ``keep_points`` (default), ``random`` also keeps every validation
+    point: ``reference`` and ``emulated`` fluxes ``(n, n_band)`` [maggies],
+    ``states`` (the drawn parameter values), ``seed`` and the error
+    definitions, so the per-band error distributions can be plotted and
+    reproduced.
     """
     from .jax_scene_model import _spectral_model_fluxes, _unpack_scene_params
 
@@ -1340,7 +1345,7 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
         base, _ = _unpack_scene_params(jnp.asarray(model.theta, dtype=_float_dtype()), layout)
         n = int(n_random)
         sigma_b = _band_noise(observations)
-        rng = np.random.default_rng(1)
+        rng = np.random.default_rng(int(seed))
         lo, hi = layout.bounds()
         all_idx = np.arange(model.ndim)
         # galaxy-wide parameters (shared in the scene or in the spectral
@@ -1431,6 +1436,20 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
                              "band_noise": sigma_b,
                              "worst_point": {k: np.round(v[worst], 4)
                                              for k, v in drawn.items()}}
+            if keep_points:
+                out["random"].update(
+                    reference=full.astype(np.float64), emulated=approx.astype(np.float64),
+                    states={k: np.asarray(v, np.float32) for k, v in drawn.items()},
+                    seed=int(seed), n=int(n),
+                    definitions={"percent": "100 (emulated - reference) / reference where "
+                                            "the reference flux >= 1 sigma of the band "
+                                            "(summary statistics above: |d ln F|)",
+                                 "noise_scaled": "(emulated - reference) / sigma where the "
+                                                 "reference flux < 10 sigma",
+                                 "sigma": "the band's smallest pixel uncertainty",
+                                 "states": "every free parameter uniform over its prior box; "
+                                           "galaxy-wide parameters drawn once per chunk of "
+                                           "pixels"})
             if verbose:
                 wp = {k: (float(v[0]) if v.size == 1 else v.tolist())
                       for k, v in out["random"]["worst_point"].items()}

@@ -91,14 +91,14 @@ def build_amplitude_map(observations, model, sps, beta=1.0, params="auto",
     Parameters
     ----------
     observations, model, sps :
-        The scene. ``sps`` must be a ``SpectralModel`` (its components
+        The scene. ``sps`` must be a ``ModelComponents`` (its components
         declare the amplitudes).
     beta : float
         Temperature the coordinate is scaled for (the likelihood is
         ``beta``-tempered); one map per preconditioner band.
     params : "auto" or list of str
         ``"auto"``: every free spatial parameter some component declares as
-        a ``log10`` amplitude (``SpectralModel.amplitude_parameters``).
+        a ``log10`` amplitude (``ModelComponents.amplitude_parameters``).
         Galaxy-wide or linear amplitudes are skipped (and raise when listed
         explicitly).
     reference : array, optional
@@ -119,10 +119,10 @@ def build_amplitude_map(observations, model, sps, beta=1.0, params="auto",
         Picklable: ``names``, ``beta``, ``x_d`` (per name), ``sqrt_w``
         (``(n_pix, n_filters)``), ``shared_values`` and bookkeeping.
     """
-    from ..spectral.base import is_spectral_model
+    from ..spectral.base import is_model_components
     verbose = verbosity(verbose, model)
-    if not is_spectral_model(sps):
-        raise NotImplementedError("amplitude map: needs a SpectralModel (its components "
+    if not is_model_components(sps):
+        raise NotImplementedError("amplitude map: needs a ModelComponents (its components "
                                   "declare which parameters are amplitudes)")
     beta = float(beta)
     if not np.isfinite(beta) or beta <= 0:
@@ -233,7 +233,7 @@ class _EmulatorWithTables:
 
 def make_amplitude_transform(amap, layout, ttype, lo, hi, width, unpack, photometry,
                              projection, sps, n_filters):
-    """Build the coordinate for ``JaxSceneModel.build_log_posterior_fn``.
+    """Build the coordinate for ``Model.build_log_posterior_fn``.
 
     ``ttype``, ``lo``, ``hi``, ``width``: the bare bijection per entry (as in
     ``build_log_posterior_fn``); ``unpack(theta) -> params`` and

@@ -115,7 +115,7 @@ class SSPStars(Emitter):
         ``agn_lbol_disk`` is used) refuse a trimmed grid; the absorbed
         luminosity of ``DustAttenuation`` misses what is absorbed outside the
         range. Usually unnecessary: the scene model already fits on the
-        range its filters can see (``JaxSceneModel(trim_wavelengths=True)``).
+        range its filters can see (``Model(trim_wavelengths=True)``).
     t_esc_yr : float
         Birth-cloud escape time.  ``bins``: must equal the table's split.
     mass_param : {"auto", "logmass", "mass"}

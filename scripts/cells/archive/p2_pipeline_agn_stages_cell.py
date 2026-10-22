@@ -217,12 +217,17 @@ if D is not None:
 #               then cells [4], [4b], [5], ...
 #   "heat":     a run whose stage 3 predates the beta = 1 confirmation lanes (2026-10-21); the stored heating run is
 #               kept, the confirmation lanes (GPU, minutes) and the tree are redone; then cells [4b], [5], ...
+#   "estimate": rerun stage 4 on the frozen regions (restricted runs restarted, e.g. after the 2026-10-21 start fix;
+#               the exploration ladder's rows are kept and still count toward ladder_patience); then cell [6]
+#   RESTART_SETTINGS: settings applied from the restarted stage on (e.g. {"keep_every": 1, "sample_every": 1} to keep
+#               every cold sample from then on; earlier stored samples keep their thinning).
 RESTART = None
+RESTART_SETTINGS = {}
 if RESTART:
     restore_reference()
     run_scene_pipeline(obs_list, model, sm, spatial_priors, workdir=WD, ladder_kwargs=ladder_kw(),
-                       restart_from=RESTART, stop_after="discover")
-    print(f"restarted from {RESTART!r}: stage now '{state()['stage']}'; set RESTART = None")
+                       settings=RESTART_SETTINGS, restart_from=RESTART, stop_after="discover")
+    print(f"restarted from {RESTART!r} with {RESTART_SETTINGS}: stage now '{state()['stage']}'; set RESTART = None")
 
 # %% [4] stage 3a: kinetic sets per rung; the beta = 1 sets are the candidate leaves (CPU, minutes)
 restore_reference()
@@ -351,6 +356,8 @@ for key, part in ST.get("parts", {}).items():
         line += f"; runs not started: {part['runs_failed']}"
     if part.get("skipped"):
         line += f"; SKIPPED ({part['skipped']})"
+    if part.get("frozen"):
+        line += f"; FROZEN replicas (acceptance < 1%, slots/lanes per file) {part['frozen']}"
     if part.get("unresolved"):
         line += f"; UNRESOLVED: {part['unresolved']}"
     if part.get("warnings"):
@@ -364,7 +371,10 @@ if dom:
           f"{dom.get('dropped')} (bounds { {l: f'{w:.2g}' for l, w in dom.get('w_up', {}).items()} }, combined "
           f"{dom.get('omitted_upper', 0):.2g})" + (f"; {dom['skipped']}" if dom.get("skipped") else ""))
 
-# %% [7] stage 5: weights and the weighted posterior (CPU, seconds)
+# %% [7] stage 5: weights and the weighted posterior (CPU, seconds). Only after cell [6] reports stage 'combine' or
+# 'done': with stage 4 unfinished, this call would continue the GPU loop without a time budget.
+assert state()["stage"] in ("combine", "done"), \
+    f"stage is '{state()['stage']}': rerun cell [6] until it reports 'combine' (or 'done')"
 restore_reference()
 res = run_scene_pipeline(obs_list, model, sm, spatial_priors, workdir=WD, ladder_kwargs=ladder_kw())
 print(f"\n=== stage 5: status {res['status']}, complete {res.get('complete')} ===")

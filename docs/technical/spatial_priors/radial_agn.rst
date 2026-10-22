@@ -1,17 +1,18 @@
-The radial AGN prior
-====================
+The radial decay prior
+======================
 
-:py:class:`~spased.priors.RadialAGNPrior` encodes the
-expectation that AGN emission is nuclear. For each listed parameter,
+:py:class:`~spased.priors.RadialDecayPrior` encodes the
+expectation that a kind of emission (typically the AGN) comes from a centre.
+For each listed parameter,
 
 .. math::
 
    \ln p(x) = -\frac{1}{2}\sum_i \frac{r_i^2}{r_{\rm scale}^2}\,(x_i - x_{\rm off})^2 ,
 
-where :math:`r_i` is the distance of pixel :math:`i` from the AGN centre (the
+where :math:`r_i` is the distance of pixel :math:`i` from the centre (the
 middle of the model grid unless given), in model pixels, and
-:math:`x_{\rm off}` is the "no AGN" value, by default the lower bound of the
-parameter's prior. At radius :math:`r` this is a Gaussian of width
+:math:`x_{\rm off}` is the explicit off value of the parameter
+(``off_values``, required). It is not a surface-brightness profile. At radius :math:`r` this is a Gaussian of width
 :math:`r_{\rm scale}/r` around :math:`x_{\rm off}`, which leaves the central
 pixel free and pulls the amplitude to "off" with increasing distance.
 

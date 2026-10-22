@@ -10,7 +10,7 @@ Create
 
 .. code-block:: python
 
-   sm = SpectralModel(
+   sm = ModelComponents(
        [SpeculatorContinuum(MODEL_DIR, intrinsic=True, max_resolution=500),
         NebularLines(),
         DustAttenuation("kc13")],

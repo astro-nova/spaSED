@@ -79,7 +79,7 @@ following it through shared ratios:
 
 .. code-block:: python
 
-   sm = SpectralModel(
+   sm = ModelComponents(
        [SpeculatorContinuum(MODEL_DIR, intrinsic=True, max_resolution=500),
         NebularLines(),
         AGNDisk(),                             # log_lagn_5500: lambda L_lambda(5500 A) [Lsun]

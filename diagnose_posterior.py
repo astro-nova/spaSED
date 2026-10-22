@@ -20,7 +20,7 @@ def diagnose_log_posterior(log_posterior_fn, theta_init, model,
         The log posterior function returned by build_log_posterior_fn.
     theta_init : jnp.ndarray
         Initial parameter vector.
-    model : JaxSceneModel
+    model : Model
         The model (used for theta_index to label parameters).
     inverse_mass_matrix : ndarray, optional
         Adapted inverse mass matrix from warmup. If provided, also

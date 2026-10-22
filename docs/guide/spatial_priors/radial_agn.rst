@@ -1,11 +1,13 @@
-The AGN at the centre: the radial prior
-=======================================
+An amplitude at the centre: the radial decay prior
+==================================================
 
-:py:class:`~spased.priors.RadialAGNPrior` expresses the expectation that AGN
-emission comes from the nucleus. The AGN amplitude is a spatial parameter
-(:doc:`/guide/spectral/agn/index`); this prior lets it be large at the
-centre and pulls it to its "no AGN" value :math:`x_{\rm off}` with increasing
-distance :math:`r` (in model pixels) from the AGN centre. At each pixel it is
+:py:class:`~spased.priors.RadialDecayPrior` expresses the expectation that a
+kind of emission (typically the AGN) comes from a centre. The amplitude is a
+spatial parameter (:doc:`/guide/spectral/agn/index`); this prior lets it be
+large at the centre and pulls it toward an explicit off value
+:math:`x_{\rm off}` with increasing distance :math:`r` (in model pixels) from
+the centre. It is not a surface-brightness profile (not an exponential disk
+or a half-light radius). At each pixel it is
 a Gaussian around :math:`x_{\rm off}` whose width shrinks as
 :math:`r_{\rm scale}/r`:
 
@@ -16,8 +18,9 @@ a Gaussian around :math:`x_{\rm off}` whose width shrinks as
 .. code-block:: python
 
    spatial_priors = [
-       GMRFPrior(smoothing={"logmass": 750, "logzsol": 200}),
-       RadialAGNPrior(r_scale=2.0, param_names=["fagn", "fagn_bbb"]),
+       ContinuityPrior(pixel_sigma={"logmass": 0.1, "logzsol": 0.05}),
+       RadialDecayPrior(r_scale=2.0, param_names=["fagn", "fagn_bbb"],
+                        off_values={"fagn": 0.0, "fagn_bbb": 0.0}),
    ]
 
 .. list-table::
@@ -28,29 +31,28 @@ a Gaussian around :math:`x_{\rm off}` whose width shrinks as
      - Default
      - Meaning
    * - ``r_scale``
-     - 2.0
+     - required
      - in model pixels; choose it close to the half-width of the PSF in model
        pixels, since the AGN is a point source spread out only by the PSF
    * - ``param_names``
-     - ``["fagn", "fagn_bbb", "log_fagn_bbb"]``
-     - the amplitude parameters to penalise
+     - required
+     - the amplitude parameters to penalise (free spatial maps)
    * - ``off_values``
-     - the lower bound of each prior
-     - ``{name: value}``, the "no AGN" value of each parameter
+     - required for every listed parameter
+     - ``{name: value}``, the "off" value of each parameter in its own units
    * - ``center``
      - the middle of the grid
      - ``(y, x)`` in model pixels, or a pair of shared parameter names
 
 A few things to keep in mind:
 
-* :math:`x_{\rm off}` is the lower bound of the parameter's prior by default:
-  0 for ``fagn`` or ``fagn_bbb`` with a ``TopHat(mini=0, maxi=...)`` prior, the floor of
-  the range for ``log_fagn_bbb``. With an absolute amplitude such as
-  ``log_lagn_5500``, name it in ``param_names`` and set ``off_values`` to a
-  luminosity that is negligible in your images.
+* :math:`x_{\rm off}` is always explicit: 0 for ``fagn`` or ``fagn_bbb``, and
+  for an absolute amplitude such as ``log_lagn_5500`` a luminosity that is
+  negligible in your images.
 * Shape parameters (``agn_tau``, slopes, line ratios) are not amplitudes;
   leave them shared or fixed.
-* It only affects parameters that are spatial and free.
+* The listed parameters must be spatial and free, and may not have another
+  spatial prior (checked when the model is built).
 
 The position of the nucleus
 ---------------------------
@@ -65,19 +67,21 @@ observed image converts with
    from spased.models.image_geometry import observation_to_model_pixel
 
    yx = observation_to_model_pixel((41.2, 38.7), obs_f160w, grid)
-   RadialAGNPrior(r_scale=2.0, param_names=["fagn", "fagn_bbb"], center=yx)
+   RadialDecayPrior(r_scale=2.0, param_names=["fagn", "fagn_bbb"],
+                    off_values={"fagn": 0.0, "fagn_bbb": 0.0}, center=yx)
 
 The centre can also be a pair of shared model parameters. Fixed, they simply
 keep the position with the model; free, it is fitted:
 
 .. code-block:: python
 
-   from spased.priors import agn_center_config
+   from spased.priors import radial_center_config
 
-   shared, spatial = sm.scene_configs(
-       params, extra_shared=agn_center_config(yx, half_width=2.0))   # free, +-2 pix
-   RadialAGNPrior(r_scale=2.0, param_names=["fagn", "fagn_bbb"],
-                  center=("agn_yc", "agn_xc"))
+   radial = RadialDecayPrior(r_scale=2.0, param_names=["fagn", "fagn_bbb"],
+                             off_values={"fagn": 0.0, "fagn_bbb": 0.0},
+                             center=("center_y", "center_x"))
+   model = Model(components, params, grid, spatial_priors=[radial],
+                 extra_shared=radial_center_config(yx, half_width=2.0))   # free, +-2 pix
 
 A free centre is informed only through where the fit puts the AGN light (the
 likelihood does not see it directly), so a peak measured on a sharp image is

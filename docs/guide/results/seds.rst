@@ -27,7 +27,7 @@ neighbours, and the observed pixels are generally larger than the model's.
 An aperture
 -----------
 
-:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.aperture_sed` gives the
+:py:meth:`~spased.models.jax_scene_model.Model.aperture_sed` gives the
 spectrum and photometry of a circular aperture, and the observed photometry
 in the same aperture, so that model and data can be compared directly:
 
@@ -77,7 +77,7 @@ prediction, not a new realisation of the observational noise.
 Splitting the spectrum into components
 --------------------------------------
 
-:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.component_sed` splits
+:py:meth:`~spased.models.jax_scene_model.Model.component_sed` splits
 the spectrum of a pixel or aperture into the emitters of the spectral model
 (stars, nebular lines, dust emission, AGN, ...), each after dust and IGM, so
 that they add up to the total:

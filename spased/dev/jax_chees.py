@@ -54,7 +54,7 @@ def run_jax_chees(observations, model, sps,
     Parameters
     ----------
     observations : list of ImageObservation
-    model : JaxSceneModel
+    model : Model
     sps : JaxSpeculatorBasis
     spatial_priors : SpatialPriorSet or list, optional
 
@@ -82,7 +82,7 @@ def run_jax_chees(observations, model, sps,
         defaults to ``jnp.ones(ndim)``.
 
     mass_chol : ndarray, optional
-        Forwarded to :func:`JaxSceneModel.build_log_posterior_fn` to
+        Forwarded to :func:`Model.build_log_posterior_fn` to
         enable per-pixel block-IMM reparameterization. When supplied
         without ``initial_inverse_mass_matrix``, the sampler IMM
         defaults to identity (the block IMM is already absorbed).
@@ -90,7 +90,7 @@ def run_jax_chees(observations, model, sps,
     center_at_init : bool, optional
         If True (default), recenter the sampling space and likelihood on
         the model's current ``theta`` (delta-chi2 form; see
-        ``JaxSceneModel.build_log_posterior_fn``). Posterior unchanged;
+        ``Model.build_log_posterior_fn``). Posterior unchanged;
         ``log_posterior`` values are relative to the reference (the
         dropped constant is returned as ``"lnp_offset"``).
 

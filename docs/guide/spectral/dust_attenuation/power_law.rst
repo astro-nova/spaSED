@@ -98,7 +98,7 @@ it in the diffuse medium, is available through ``cf00_dust_derived``
 
 .. code-block:: python
 
-   sm = SpectralModel([..., DustAttenuation("power_law", birth="dust1"),
+   sm = ModelComponents([..., DustAttenuation("power_law", birth="dust1"),
                        cf00_dust_derived()])
    # in scene_configs: "dust_index": {"init": -0.7}, "dust1_index": {"init": -0.7}
    #                   (MAGPHYS: "dust1_index": {"init": -1.3})

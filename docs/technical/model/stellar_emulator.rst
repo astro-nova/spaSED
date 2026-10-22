@@ -429,7 +429,7 @@ specific note: since redshift sets the SFH bins, a galaxy at :math:`z < 0.5`
 has an oldest bin older than any in the training set. An early comparison
 with FSPS at :math:`z = 0.05` was fine, but low-redshift fits are worth
 checking with the FSPS comparison of
-:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.component_sed`.
+:py:meth:`~spased.models.jax_scene_model.Model.component_sed`.
 
 Other networks
 --------------
@@ -448,7 +448,7 @@ everything else from exact tables and modules:
 
 .. code-block:: python
 
-   sm = SpectralModel([
+   sm = ModelComponents([
        SpeculatorContinuum(old_star_dir, inputs=MY_INPUTS, n_inputs=N_NETWORK_INPUTS,
                            output_units="ln_Lnu", attenuated=False, channel="stellar_old"),
        YoungStars(), NebularContinuum(), NebularLines(),

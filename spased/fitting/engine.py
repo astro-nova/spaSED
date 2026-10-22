@@ -1,31 +1,30 @@
 """
-pipeline.py -- the resumable global-sampling pipeline for a scene (v1).
+engine.py -- the global-sampling engine behind pipeline stages 4-6.
 
-``run_scene_pipeline`` runs the five stages of ``todo/cleanup_review.md``
-(C4-C6) with every rule fixed in :data:`PIPELINE_SETTINGS`:
+The stage functions (:mod:`spased.fitting.stages`) drive one engine per
+work directory; its bookkeeping is ``restart/pipeline_state.pkl`` and one
+resumable driver checkpoint per sampler run. Every completed sweep of every
+run (all temperatures, warmup and production) goes to the stage's HDF5
+store (:class:`~spased.fitting.storage.SampleStore`); the engine reads
+states from there instead of keeping thinned snapshots.
 
-1. initialization: integrated photometry -> one-zone nested sampling ->
-   seeds spread over its modes -> lifted to resolved states (amplitudes
-   fitted through the resolved likelihood); the best is the reference point;
-2. exploration: the production ladder, then fixed-beta discovery lanes at
-   rungs chosen from the ladder's communication profile (own states and
-   quenches from hotter rungs);
-3. discovery and freezing: kinetic sets per rung (spectral-gap rule, a
-   single set allowed), leaves at beta = 1, heating lanes from every
-   candidate and beta = 1 confirmation lanes for candidates held by few
-   lanes, the tree from measured crossings, frozen region constraints
-   (held-out by lane; a split that cannot be validated -> incomplete; a
-   collapsed root -> one coarse region gated in stage 4);
-4. estimation: per split, anchor lanes (child log-odds); per node, two
-   restricted ladders (edge-wise BAR); chunked settling with pre-stated
-   gates, then fresh production windows; leaves keep their beta = 1 states;
-5. combination: region weights with bootstrap uncertainty and per-sample
-   weights, or an explicit incomplete result.
+- warmup (stage 4): the exploration ladder's adaptation (``warmup``), from
+  the initialization's starts, with frozen settings at its end;
+- exploration (stage 5): the ladder's production, fixed-beta discovery lanes
+  at rungs chosen from its communication profile (own states and quenches
+  from hotter rungs), kinetic sets per rung (spectral-gap rule, a single set
+  allowed), heating lanes from every beta = 1 candidate and beta = 1
+  confirmation lanes for candidates held by few lanes, the tree from
+  measured crossings, frozen region constraints (held out by lane; a split
+  that cannot be validated -> incomplete; a collapsed root -> one coarse
+  region checked in stage 6);
+- sampling (stage 6): per split, anchor lanes (child log-odds); per node,
+  two restricted ladders (edge-wise BAR); chunked settling with pre-stated
+  gates, then fresh production windows; region weights with bootstrap
+  uncertainty and per-sample weights, or an explicit incomplete result.
 
-Everything is stored under ``workdir``: ``pipeline_state.pkl`` (the
-bookkeeping), one result file per sampler run (resumable checkpoints), and
-``pipeline_result.pkl`` at the end. Each call continues where the last
-stopped within ``time_budget``.
+All numerical rules come from the resolved sampling configuration
+(:meth:`SamplingConfig.engine_settings`); nothing has a hidden default here.
 """
 
 import os
@@ -38,45 +37,17 @@ from . import hierarchy as H
 from .msm import kinetic_sets
 from .production import run_production_ladder, sampler_manifest
 from .jax_pt import fixed_temperature_start, region_constraint, _region_inside_np
+from .storage import SampleStore, read_run
 
-__all__ = ["PIPELINE_SETTINGS", "run_scene_pipeline", "load_pipeline_result"]
+__all__ = ["Engine"]
 
-PIPELINE_SETTINGS = {
-    # stage 1: initialization
-    "integrated": True, "n_seeds": 8, "error_floor": 0.02, "nlive": 500, "dlogz": 0.1,
-    "maxcall": None, "lift_maxiter": 300,
-    # stage 2: exploration and discovery runs
-    # ladder snapshots hold every replica's full state (AGN: ~80 x 16k floats, ~5 MB each):
-    # few are needed (discovery starts), so keep them sparse
-    "n_explore": 1000, "keep_ladder_every": 50, "keep_every": 5,
-    "disc_fractions": (0.25, 0.5, 0.75), "n_disc_lanes": 16, "n_disc": 400, "disc_burn": 150,
-    "disc_keep_every": 25,
-    # stage 3: discovery and freezing
-    "msm_lag": 10, "tica_lag": 10, "n_micro": 60, "gap_min": 10.0, "min_component_share": 0.05,
-    "n_cross": 20, "dwell": 5, "acc_min": 0.98, "n_heat_lanes": 8,
-    # beta = 1 lanes per candidate for held-out validation: candidates held by fewer discovery
-    # lanes get confirmation lanes (new trajectories from their kept states) up to this number
-    "min_candidate_lanes": 4,
-    # stage 4 (one concurrent loop): the exploration ladder continues; restricted runs start
-    # alongside where it falls short (no coverage after one chunk, or no gate after
-    # ladder_patience sweeps); gates on the estimate (agreement, overlap), round trips a
-    # warning; dominance checks every round once all needed parts settled: combined bound
-    # <= dominance_tol, overall error allowance dominance_alpha (3 sigma) over the checks
-    "ladder_min_frames": 100, "ladder_patience": 1000, "overlap_min": 0.03,
-    "dominance_tol": 0.003, "dominance_alpha": 0.00135, "dominance_boot": 100,
-    "n_anchor_lanes": 32, "chunk": 100, "min_settle": 300, "max_settle": 3000,
-    "anchor_tol": 2.0, "ladder_tol": 2.0, "min_tours": 2, "n_prod": 600, "sample_every": 5,
-    # futility: a restricted part whose |d| - 2 se stays beyond futility_nats over its last
-    # futility_checks gate checks without shrinking below futility_ratio is unresolved early
-    "futility_checks": 5, "futility_nats": 10.0, "futility_ratio": 0.75,
-    # stage 5: uncertainty
-    "block": 50, "n_boot": 200,
-    "seed": 0,
-}
-
-_STAGES = ("init", "explore", "discover", "heat", "freeze", "estimate", "combine", "done")
+_STAGES = ("warmup", "explore", "discover", "heat", "freeze", "estimate", "combine", "done")
 # settings of the heating lanes: restart_from="heat" reruns them only when one of these changes
-_HEAT_SETTINGS = ("n_heat_lanes", "n_disc", "disc_burn", "disc_keep_every", "seed")
+_HEAT_SETTINGS = ("n_heat_lanes", "n_disc", "disc_burn", "pool_stride", "seed")
+# the stage file each engine step writes its sweeps to
+_STAGE_OF = {"warmup": "warmup", "explore": "exploration", "discover": "exploration",
+             "heat": "exploration", "freeze": "exploration", "estimate": "sampling",
+             "combine": "sampling", "done": "sampling"}
 
 
 def _save(path, obj):
@@ -126,42 +97,55 @@ def _with_zero_v(kind, m):
     return m
 
 
-def load_pipeline_result(workdir):
-    """The final result of a finished pipeline (``pipeline_result.pkl``)."""
-    return _load(os.path.join(workdir, "pipeline_result.pkl"))
+class Engine:
+    """The resumable global-sampling engine of one work directory.
 
+    Parameters
+    ----------
+    observations, model, sps, spatial_priors :
+        The prepared scene (model-grid observations, the model, its spectral
+        components and spatial priors).
+    restart_dir : str
+        Bookkeeping and driver checkpoints.
+    stage_files : dict
+        ``{"warmup", "exploration", "sampling"}`` -> HDF5 stage files that
+        receive every sweep.
+    settings : dict
+        :meth:`SamplingConfig.engine_settings` (the rules of stages 5-6).
+    production : dict
+        :meth:`SamplingConfig.production_settings` (kernel, ladder, warmup,
+        preconditioner bands).
+    init : dict, optional
+        ``{"seeds", "log_posterior", "theta_ref"}`` from the initialization
+        (stored at the first call; later calls read it back).
+    storage : dict
+        ``{"flush_every", "min_free_gb"}``.
+    """
 
-class _Pipeline:
-
-    def __init__(self, observations, model, sps, spatial_priors, workdir, settings, ladder_kwargs,
-                 time_budget, verbose, init_draws=None, restart_from=None):
+    def __init__(self, observations, model, sps, spatial_priors, restart_dir, stage_files,
+                 settings, production, init=None, storage=None, time_budget=None, verbose=1):
         self.obs, self.model, self.sps, self.priors = observations, model, sps, spatial_priors
-        self.dir = workdir
-        os.makedirs(workdir, exist_ok=True)
-        self.state_path = os.path.join(workdir, "pipeline_state.pkl")
+        self.dir = restart_dir
+        os.makedirs(restart_dir, exist_ok=True)
+        self.files = dict(stage_files)
+        self.storage = dict(storage or {})
+        self.production = dict(production)
+        self.state_path = os.path.join(restart_dir, "pipeline_state.pkl")
         self.t0 = time.time()
         self.deadline = None if time_budget is None else self.t0 + float(time_budget)
         self.verbose = verbose
         if os.path.exists(self.state_path):
             self.ST = _load(self.state_path)
-            new = dict(PIPELINE_SETTINGS, **(settings or {}))
-            # settings added in later versions: their defaults
-            for k, v in PIPELINE_SETTINGS.items():
-                self.ST["settings"].setdefault(k, v)
-            changed = {k for k in new if self.ST["settings"].get(k) != new[k]}
-            if restart_from is not None:
-                self.restart(restart_from, settings or {})
-            elif changed and settings:
-                self.note(f"settings differ from the stored run ({sorted(changed)}); the stored "
-                          "ones are kept (restart_from=<stage> applies new settings from there)")
             self.S = self.ST["settings"]
         else:
-            self.S = dict(PIPELINE_SETTINGS, **(settings or {}))
-            self.ST = {"version": 1, "settings": self.S, "stage": "init", "seconds": 0.0,
-                       "log": []}
-        self.ladder_kwargs = dict(ladder_kwargs or {})
-        self.init_draws = init_draws
+            if init is None:
+                raise ValueError("Engine: a new run needs the initialization's starts")
+            self.S = dict(settings)
+            self.ST = {"version": 2, "settings": self.S, "stage": "warmup", "seconds": 0.0,
+                       "log": [], "init": dict(init), "runs": {}}
         self.rng = np.random.default_rng(int(self.S["seed"]))
+        # chunk calls of stage 6 show their own (transient) bar with the measured time left
+        self.chunk_progress = "transient" if verbose else False
 
     def restart(self, stage, settings):
         """Rerun from ``stage`` ("discover", "heat", "freeze" or "estimate") on
@@ -221,87 +205,107 @@ class _Pipeline:
         self.ST["seconds"] = self.ST.get("seconds", 0.0)
         _save(self.state_path, self.ST)
 
+    @staticmethod
+    def run_name(file):
+        return os.path.splitext(os.path.basename(file))[0]
+
+    def run_files(self):
+        """The stage files that may hold sweeps of a run, in stage order."""
+        return [self.files[k] for k in ("warmup", "exploration", "sampling") if k in self.files]
+
+    def stage_file(self):
+        return self.files[_STAGE_OF[self.ST["stage"]]]
+
     def ladder(self, file, continue_from, num_sweeps, **kw):
-        """One sampler call, resumable through ``file``."""
-        args = {k: v for k, v in self.ladder_kwargs.items()
-                if k not in ("verbose", "checkpoint_path", "time_budget", "num_sweeps",
-                             "continue_from")}
+        """One sampler call, resumable through ``file``; every sweep goes to
+        the current stage's HDF5 store."""
+        run = self.run_name(file)
+        store = SampleStore(self.stage_file(), run, previous_files=self.run_files(),
+                            min_free_bytes=int(float(self.storage.get("min_free_gb", 2.0))
+                                               * 1024 ** 3),
+                            flush_every=int(self.storage.get("flush_every", 16)))
+        args = dict(self.production)
         args.update(kw)
+        args.setdefault("keep_every", 10 ** 9)          # the store keeps every sweep
+        args.setdefault("keep_ladder_every", None)
+        args.setdefault("rng_seed", int(self.S["seed"]))
+        args.pop("final_report", None)
         budget = self.remaining()
         t = time.time()
         res = run_production_ladder(
             self.obs, self.model, self.sps, self.priors, continue_from=continue_from,
             num_sweeps=int(num_sweeps), checkpoint_path=self.path(file),
             time_budget=None if not np.isfinite(budget) else max(budget, 30.0),
-            verbose=self.verbose, **args)
+            verbose=self.verbose, sweep_store=store, final_report=False, **args)
         self.ST["seconds"] += time.time() - t
+        self.ST.setdefault("runs", {})[run] = file
         if not os.path.exists(self.path(file)):           # the driver checkpoints; a start file
             _save(self.path(file), res)                  # replaced before any sweep is saved
+        if res.get("stop_reason") == "disk":
+            self.ST["paused"] = "disk"
         return res
+
+    # ---- states from the store ------------------------------------------------
+    def states(self, run, prod_index, slots=None):
+        """Physical states of ``run`` at production sweeps ``prod_index``
+        (repeats allowed), every slot or ``slots``: ``(len(prod_index),
+        [n_slots,] ndim)`` float32."""
+        want = np.asarray(prod_index, int).reshape(-1)
+        if want.size == 0:
+            return np.zeros((0, self.model.ndim), np.float32)
+        u = np.unique(want)
+        rec = read_run(self.run_files(), run, ("theta",), prod_index=u, slots=slots)
+        if rec["theta"] is None:
+            raise RuntimeError(f"run {run!r}: no stored states at the requested production "
+                               "sweeps (stage files moved or deleted?)")
+        got = np.asarray(rec["prod_index"], int)
+        pos = {int(j): k for k, j in enumerate(got)}
+        missing = [int(j) for j in u if int(j) not in pos]
+        if missing:
+            raise RuntimeError(f"run {run!r}: production sweeps {missing[:5]} missing from the "
+                               "stage files")
+        return np.asarray(rec["theta"])[[pos[int(j)] for j in want]]
 
     def out_of_time(self, margin=60.0):
         return self.remaining() < margin
 
-    # ---- stage 1 ------------------------------------------------------------
-    def initialize(self):
-        from .integrated import (integrated_observations, one_zone_model, nested_draws,
-                                 select_seeds, lift, fit_amplitudes)
-        S, model = self.S, self.model
-        theta0 = np.asarray(model.theta, float).copy()
-        seeds, lnps, info = [], [], {}
-        if S["integrated"]:
-            try:
-                obs1, info["bands"] = integrated_observations(self.obs, model, S["error_floor"])
-                model1 = one_zone_model(model)
-                model1.emulator = getattr(model, "emulator", None)
-                if self.init_draws is not None:
-                    draws = np.asarray(self.init_draws, float)
-                    if draws.ndim != 2 or draws.shape[1] != model1.ndim:
-                        raise ValueError(f"init_draws: shape {draws.shape}, the one-zone model has "
-                                         f"{model1.ndim} free parameters")
-                    info["nested"] = {"source": "init_draws (supplied)", "logz": np.nan,
-                                      "ncall": 0}
-                else:
-                    draws, info["nested"] = nested_draws(model1, obs1, self.sps, nlive=S["nlive"],
-                                                         dlogz=S["dlogz"], maxcall=S["maxcall"],
-                                                         seed=S["seed"], verbose=self.verbose)
-                idx = select_seeds(draws, S["n_seeds"], seed=S["seed"])
-                info.update(n_draws=len(draws), seed_draws=draws[idx])
-                starts = np.stack([lift(model, model1, d, self.sps) for d in draws[idx]])
-                self.note(f"stage 1: {len(starts)} seeds from {len(draws)} integrated draws; fitting "
-                          "their amplitude fields (one compilation, then every seed)")
-                seeds, lnps = fit_amplitudes(model, self.obs, self.sps, starts, self.priors,
-                                             maxiter=S["lift_maxiter"], progress=bool(self.verbose))
-                seeds, lnps = list(seeds), list(lnps)
-            except (ImportError, NotImplementedError) as err:
-                info["integrated_skipped"] = f"{type(err).__name__}: {err}"
-                self.note(f"stage 1: integrated initialization skipped ({info['integrated_skipped']})")
-        if not seeds:
-            model.set_parameters(theta0)
-            self.note("stage 1: one seed, the configured state; fitting its amplitude fields")
-            seeds, lnps = fit_amplitudes(model, self.obs, self.sps, theta0[None], self.priors,
-                                         maxiter=S["lift_maxiter"], progress=bool(self.verbose))
-            seeds, lnps = list(seeds), list(lnps)
-        order = np.argsort(lnps)                       # highest last (coldest replicas)
-        seeds, lnps = np.asarray(seeds)[order], np.asarray(lnps)[order]
-        self.ST["init"] = {"seeds": seeds, "log_posterior": lnps, "theta_ref": seeds[-1].copy(),
-                           "info": info}
-        model.set_parameters(seeds[-1])
+    # ---- stage 4: warmup -----------------------------------------------------
+    def warmup(self):
+        """The exploration ladder's adaptation from the initialization's
+        starts: preconditioner bands at the reference, ladder rounds, step
+        sizes; frozen at the end (production phase with no sweeps yet)."""
+        from .jax_pt import build_tempered_preconditioners
+        f = "explore.pkl"
+        res = _load(self.path(f)) if os.path.exists(self.path(f)) else None
+        if res is None:
+            pc = self.ST.get("preconditioner_settings") or {}
+            self.note("stage 4: preconditioner bands at the reference "
+                      f"(beta {list(pc.get('betas', ()))})")
+            t = time.time()
+            pcs = build_tempered_preconditioners(self.obs, self.model, self.sps, self.priors,
+                                                 verbose=self.verbose, **pc)
+            self.ST["seconds"] += time.time() - t
+            self.ST["preparation_seconds"] = time.time() - t
+            res = self.ladder(f, None, 0, init_theta=self.ST["init"]["seeds"],
+                              preconditioners=pcs, trace_every=1)
+        elif res["state"]["phase"] == "warmup":
+            res = self.ladder(f, res, 0, trace_every=1)
+        if res.get("stopped_early") or res["state"]["phase"] != "production":
+            return False
+        _save(self.path("warmup_end.pkl"), res)
         self.ST["stage"] = "explore"
         self.save()
+        return True
 
-    # ---- stage 2 ------------------------------------------------------------
+    # ---- stage 5: exploration ---------------------------------------------------
     def explore(self):
         S = self.S
         f = "explore.pkl"
-        res = _load(self.path(f)) if os.path.exists(self.path(f)) else None
-        in_prod = res is not None and res["state"]["phase"] == "production"
-        need = S["n_explore"] - (_n_rec(res) if in_prod else 0)
+        res = _load(self.path(f))
+        need = S["n_explore"] - _n_rec(res)
         if need > 0:
-            self.note(f"stage 2: exploration ladder ({need} production sweeps to go)")
-            res = self.ladder(f, res, need, init_theta=self.ST["init"]["seeds"] if res is None else None,
-                              keep_ladder_every=S["keep_ladder_every"], keep_every=S["keep_every"],
-                              trace_every=1)
+            self.note(f"stage 5: exploration ladder ({need} production sweeps to go)")
+            res = self.ladder(f, res, need, trace_every=1)
             if res.get("stopped_early") or _n_rec(res) < S["n_explore"]:
                 return False
         if "discovery" not in self.ST:
@@ -311,10 +315,9 @@ class _Pipeline:
         dres = _load(self.path(D["file"]))
         need = S["n_disc"] - _n_rec(dres)
         if need > 0:
-            self.note(f"stage 2: discovery lanes at beta {np.round(D['rung_betas'], 4).tolist()} "
+            self.note(f"stage 5: discovery lanes at beta {np.round(D['rung_betas'], 4).tolist()} "
                       f"({need} sweeps to go)")
             dres = self.ladder(D["file"], dres, need, exchange=False, region=None, trace_every=1,
-                               keep_ladder_every=S["disc_keep_every"], keep_every=10 ** 9,
                                independence=False)
             if dres.get("stopped_early") or _n_rec(dres) < S["n_disc"]:
                 return False
@@ -332,7 +335,7 @@ class _Pipeline:
         frac = cum / max(cum[-1], 1e-12)
         slots = sorted({int(np.argmin(np.abs(frac[1:] - q))) + 1 for q in S["disc_fractions"]}
                        | {N - 1})
-        LS = np.asarray(res["ladder_samples"], float)
+        n_rows = _n_rec(res)
         n_l = int(S["n_disc_lanes"])
         lane_slot, rows, kind = [], [], []
         seeds = np.asarray(self.ST["init"]["seeds"], float)
@@ -341,10 +344,13 @@ class _Pipeline:
             n_seed = min(len(seeds), n_l // 4) if s == N - 1 else 0
             n_q = 0 if src == s else (n_l - n_seed) // 2
             n_own = n_l - n_seed - n_q
-            for k in np.linspace(0, len(LS) - 1, n_own).round().astype(int):
-                rows.append(LS[k, s]); kind.append("own")
-            for k in np.linspace(0, len(LS) - 1, n_q).round().astype(int):
-                rows.append(LS[k, src]); kind.append("quench")
+            # own states and quenches spread over the exploration ladder's production
+            for th in self.states("explore", np.linspace(0, n_rows - 1, n_own).round().astype(int),
+                                  slots=s):
+                rows.append(th); kind.append("own")
+            for th in self.states("explore", np.linspace(0, n_rows - 1, n_q).round().astype(int),
+                                  slots=src):
+                rows.append(th); kind.append("quench")
             for k in range(n_seed):
                 rows.append(seeds[-1 - k]); kind.append("seed")
             lane_slot += [s] * n_l
@@ -357,12 +363,13 @@ class _Pipeline:
         return {"file": file, "slots": slots, "rung_betas": betas[slots].tolist(),
                 "lane_slot": np.asarray(lane_slot), "lane_kind": np.asarray(kind)}
 
-    # ---- stage 3 ------------------------------------------------------------
-    def frames(self, which="discovery"):
+    # ---- stage 5: discovery and freezing -------------------------------------
+    def frames(self, which="discovery", with_states=True):
         """Records after burn-in of the discovery lanes (or the heating lanes,
         ``which="heat"``, or the confirmation lanes, ``which="confirm"``):
-        features ``(n_t, lanes, F)`` (the summaries, then V) and the kept
-        states with their summaries, V, lanes and sweeps."""
+        features ``(n_t, lanes, F)`` (the summaries, then V) and the pooled
+        states (every ``pool_stride`` sweeps after burn-in; the store keeps
+        every sweep) with their summaries, V, lanes and sweeps."""
         S = self.S
         D = self.ST[which]
         dres = _load(self.path(D["file"]))
@@ -370,10 +377,12 @@ class _Pipeline:
         Sm = np.asarray(dres["summaries"], float)[:, 1:]
         V = np.asarray(dres["V"], float)[:, 1:]
         X = np.concatenate([Sm, V[..., None]], axis=2)[burn:]
-        sw = np.asarray(dres.get("ladder_sweeps", []), int)
-        keep = sw >= burn
-        LS = np.asarray(dres["ladder_samples"], np.float32)[keep][:, 1:]
-        kept = {"theta": LS, "S": Sm[sw[keep]], "V": V[sw[keep]], "sweep": sw[keep],
+        sw = np.arange(burn, len(V), max(1, int(S["pool_stride"])))
+        if not with_states:
+            return X, None
+        LS = (self.states(self.run_name(D["file"]), sw)[:, 1:] if len(sw)
+              else np.zeros((0, V.shape[1], self.model.ndim), np.float32))
+        kept = {"theta": LS, "S": Sm[sw], "V": V[sw], "sweep": sw,
                 "lane": np.broadcast_to(np.arange(LS.shape[1]), LS.shape[:2])}
         return X, kept
 
@@ -383,14 +392,14 @@ class _Pipeline:
         decides where the candidates merge (single-lane candidates, e.g. one
         slow lane, merge at a cold rung or collapse at freezing)."""
         S, D = self.S, self.ST["discovery"]
-        X, _ = self.frames()
+        X, _ = self.frames(with_states=False)
         slot_of_lane = D["lane_slot"]
         kin, labels = [], []
         rungs = D["slots"]
         if self.verbose:
             try:
                 from tqdm.auto import tqdm
-                rungs = tqdm(D["slots"], desc="stage 3: kinetic sets per rung")
+                rungs = tqdm(D["slots"], desc="stage 5: kinetic sets per rung")
             except ImportError:
                 pass
         for s in rungs:
@@ -404,7 +413,7 @@ class _Pipeline:
                        | {"timescales": np.asarray(ks["timescales"])[:6],
                           "lanes_per_set": lanes_per_set})
             labels.append(lab)
-            self.note(f"stage 3: beta {self.ST['discovery']['rung_betas'][len(kin) - 1]:.4g}: "
+            self.note(f"stage 5: beta {self.ST['discovery']['rung_betas'][len(kin) - 1]:.4g}: "
                       f"{ks['n_sets']} kinetic set(s) (gap {ks['gap']:.1f}, split by "
                       f"{ks['split_by']}, lanes per set {lanes_per_set}), weak candidates {ks['weak']}")
         part = {"kinetic": kin, "leaf_labels_top": labels[-1]}
@@ -412,7 +421,7 @@ class _Pipeline:
             part.update(single=True, leaves=[0], regions={0: []}, root=0,
                         tree={"nodes": {0: {"children": (), "leaves": [0], "anchor_rung": None}},
                               "roots": [0]})
-            self.note("stage 3: one kinetic set at beta = 1: one region, no weighting")
+            self.note("stage 5: one kinetic set at beta = 1: one region, no weighting")
             self.ST["stage"] = "freeze"
         else:
             part["single"] = False
@@ -499,9 +508,8 @@ class _Pipeline:
         res = _load(self.path(rec["file"]))
         need = S["n_disc"] - _n_rec(res)
         if need > 0:
-            self.note(f"stage 3: {what} ({need} sweeps to go)")
+            self.note(f"stage 5: {what} ({need} sweeps to go)")
             res = self.ladder(rec["file"], res, need, exchange=False, region=None, trace_every=1,
-                              keep_ladder_every=S["disc_keep_every"], keep_every=10 ** 9,
                               independence=False)
             if res.get("stopped_early") or _n_rec(res) < S["n_disc"]:
                 return False
@@ -531,9 +539,9 @@ class _Pipeline:
                     f"{dict(zip(*np.unique(Cs['lane_cand'], return_counts=True)))} (discovery lanes "
                     f"{Cs['lanes_before']}, at least {S['min_candidate_lanes']} each)"):
             return False
-        X, _ = self.frames()
-        Xh = self.frames("heat")[0] if Hs is not None else None
-        Xc = self.frames("confirm")[0] if Cs is not None else None
+        X, _ = self.frames(with_states=False)
+        Xh = self.frames("heat", with_states=False)[0] if Hs is not None else None
+        Xc = self.frames("confirm", with_states=False)[0] if Cs is not None else None
         n_sets = P["kinetic"][-1]["n_sets"]
         cols_top = np.flatnonzero(D["lane_slot"] == D["slots"][-1])
         Xt = X[:, cols_top, :-1].reshape(-1, X.shape[2] - 1)
@@ -560,7 +568,7 @@ class _Pipeline:
         if len(tree["roots"]) > 1:
             P["incomplete"] = (f"{len(tree['roots'])} groups of beta = 1 candidates never "
                                "communicate at any discovery rung (heating lanes included)")
-            self.note(f"stage 3: INCOMPLETE: {P['incomplete']}")
+            self.note(f"stage 5: INCOMPLETE: {P['incomplete']}")
         self.ST["stage"] = "freeze"
         self.save()
         return True
@@ -572,20 +580,20 @@ class _Pipeline:
         lanes. A split whose validation is impossible (a child in one lane
         fold) makes the result incomplete; a split that fails it collapses
         to one coarse leaf; a collapsed root is one coarse region whose
-        mixing stage 4 checks."""
+        mixing stage 6 checks."""
         S, D, P = self.S, self.ST["discovery"], self.ST["partition"]
         if P["single"] or P.get("incomplete"):
             self.ST["stage"] = "combine" if P["single"] else "done"
             self.save()
             return
         if "label_clf" not in P:
-            raise RuntimeError("stage 3 (heat) of this run predates the confirmation lanes: "
+            raise RuntimeError("stage 5 (heat) of this run predates the confirmation lanes: "
                                "rerun it with restart_from='heat' (a stored heating run is kept)")
-        X, _ = self.frames()
+        X, _ = self.frames(with_states=False)
         cols_top = np.flatnonzero(D["lane_slot"] == D["slots"][-1])
         Xt, yt = X[:, cols_top, :-1], P["leaf_labels_top"]
         if P.get("confirm_labels") is not None:
-            Xc = self.frames("confirm")[0][..., :-1]
+            Xc = self.frames("confirm", with_states=False)[0][..., :-1]
             n_t = min(len(Xt), len(Xc))
             Xt = np.concatenate([Xt[:n_t], Xc[:n_t]], axis=1)
             yt = np.concatenate([yt[:n_t], P["confirm_labels"][:n_t]], axis=1)
@@ -618,7 +626,7 @@ class _Pipeline:
                 collapsed[n] = acc
                 nodes[n]["children"] = ()
                 leaves.append(n)
-                self.note(f"stage 3: split of node {n} not frozen (held-out accuracy {acc}): "
+                self.note(f"stage 5: split of node {n} not frozen (held-out accuracy {acc}): "
                           "one coarse leaf")
                 return
             m = _with_zero_v(kind, m)
@@ -633,19 +641,19 @@ class _Pipeline:
                  leaves=leaves)
         if unvalidated:
             P["unvalidated"] = "; ".join(unvalidated.values())
-            self.note(f"stage 3: INCOMPLETE: {P['unvalidated']}")
+            self.note(f"stage 5: INCOMPLETE: {P['unvalidated']}")
             self.ST["stage"] = "done"
         elif len(leaves) == 1:
             P["coarse_root"] = True
-            self.note("stage 3: the root split did not freeze: one coarse region; stage 4 checks "
+            self.note("stage 5: the root split did not freeze: one coarse region; stage 6 checks "
                       "that the exploration ladder mixes between its candidates")
             self.ST["stage"] = "estimate"
         else:
-            self.note(f"stage 3: {len(leaves)} frozen leaves, {len(splits)} splits")
+            self.note(f"stage 5: {len(leaves)} frozen leaves, {len(splits)} splits")
             self.ST["stage"] = "estimate"
         self.save()
 
-    # ---- stage 4: one concurrent loop ----------------------------------------
+    # ---- stage 6: one concurrent loop ----------------------------------------
     # The exploration ladder keeps running (frozen settings); every part (each
     # split's anchor, each node's segment) is estimated from its records where
     # they pass the part's gate, and restricted runs start alongside only where
@@ -673,16 +681,14 @@ class _Pipeline:
 
     def ladder_frames(self):
         """The exploration ladder's production records: summaries and V of every
-        slot per recorded row, and its beta = 1 samples with their rows."""
+        slot per production sweep (row = production index; states are read
+        from the store when needed)."""
         ex = _load(self.path("explore.pkl"))
         Sm = np.asarray(ex["summaries"], float)
         rows = np.asarray(ex["summary_sweeps"], int)
         V = np.asarray(ex["V"], float)[rows]
-        ss = np.asarray(ex["sample_sweeps"], int)
-        ok = np.isin(ss, rows)
         return {"S": Sm, "V": V, "rows": rows, "betas": np.asarray(ex["betas"], float),
-                "samples": np.asarray(ex["samples"], np.float32)[ok],
-                "sample_rows": np.searchsorted(rows, ss[ok]), "tours": int(ex.get("tours", 0)),
+                "tours": int(ex.get("tours", 0)),
                 "round_trips": int(ex.get("round_trips", 0))}
 
     def slots_of(self, key, N):
@@ -903,10 +909,7 @@ class _Pipeline:
         region = (P["regions"][key[1]] if key[0] == "anchor" else P["regions"][key[1]])
         return dict(exchange=key[0] == "segment",
                     region={"constraints": region} if region else None, trace_every=1,
-                    independence=False,
-                    keep_ladder_every=S["sample_every"] if (prod and runs.get("top")) else None,
-                    keep_every=(S["sample_every"] if (prod and key[0] == "segment"
-                                                      and key[1] in P["leaves"]) else 10 ** 9))
+                    independence=False)
 
     def runs_gate(self, key, runs, results, sw):
         S = self.S
@@ -939,28 +942,6 @@ class _Pipeline:
         S = self.S
         return int(np.ceil((S["max_settle"] + S["n_prod"]) / S["chunk"])) + 1
 
-    def projected_remaining(self, extra, n_rows):
-        """Sweeps still projected for this loop, summed over the samplers: the
-        exploration ladder (to the slowest live part's fresh window, at the
-        minimum settling) and every active restricted run (each ladder or lane
-        set: minimum settling + n_prod)."""
-        S, parts = self.S, self.ST["parts"]
-        lad, runs_rem = 0, 0
-        for k, p in parts.items():
-            if p["phase"] == "done" or not self.needed(k):
-                continue
-            if p["source"] is None:
-                lad = max(lad, max(0, S["min_settle"] - extra) + S["n_prod"])
-            elif p["source"] == "ladder":
-                lad = max(lad, p["settle_row"] + S["n_prod"] - n_rows)
-            r = p.get("runs")
-            if r and r["phase"] != "done" and p["source"] in (None, "runs"):
-                n = min(r.get("n", {}).get(f, 0) for f in r["files"])
-                rem = (r["settle_end"] + S["n_prod"] - n if r["phase"] == "prod"
-                       else max(0, S["min_settle"] - n) + S["n_prod"])
-                runs_rem += max(rem, 0) * len(r["files"])
-        return int(lad + runs_rem)
-
     def estimate(self):
         """The concurrent loop (see the block comment above)."""
         S = self.S
@@ -969,15 +950,17 @@ class _Pipeline:
         parts = self.ST["parts"]
         f0 = int(self.ST["freeze_row"])
         live = lambda: {k: p for k, p in parts.items() if p["phase"] != "done" and self.needed(k)}
+        # one status line for the loop: completed sweeps, elapsed time, the remaining
+        # allowance and what is still being checked; no global percentage (the
+        # settling length is not known in advance). Each chunk shows its own bar.
         bar = None
         if self.verbose:
             try:
                 from tqdm.auto import tqdm
-                bar = tqdm(total=1, desc="stage 4 (sweeps over all samplers, projected at the "
-                                         "minimum settling)")
+                bar = tqdm(total=None, unit=" sweeps",
+                           desc="6/6 Sampling & results: sweeps completed over all samplers")
             except ImportError:
                 pass
-        done_sw = [0]
         counts = {"rows": int(self.ST["freeze_row"])}
         if os.path.exists(self.path("explore.pkl")):
             counts["rows"] = _n_rec(_load(self.path("explore.pkl")))
@@ -985,17 +968,17 @@ class _Pipeline:
         def advance_bar(n_sw=0):
             if bar is None:
                 return
-            done_sw[0] += int(n_sw)
-            rem = self.projected_remaining(counts["rows"] - f0, counts["rows"])
-            bar.total = done_sw[0] + rem
-            bar.n = done_sw[0]
-            n_set = sum(p["source"] is not None for k, p in parts.items() if self.needed(k))
-            n_run = sum(bool(p.get("runs")) and p["runs"]["phase"] != "done"
-                        for k, p in parts.items() if self.needed(k))
-            bar.set_postfix(refresh=False, settled=f"{n_set}/{sum(self.needed(k) for k in parts)}",
-                            restricted_runs=n_run,
-                            dropped=len((self.ST.get("dominance") or {}).get("dropped", [])))
-            bar.refresh()
+            bar.update(int(n_sw))
+            needed = [k for k in parts if self.needed(k)]
+            settling = [f"{k[0]} {k[1]}" for k in needed if parts[k]["source"] is None
+                        and parts[k]["phase"] != "done"]
+            prod = [f"{k[0]} {k[1]}" for k in needed if parts[k]["phase"] == "prod"]
+            rem = self.remaining()
+            bar.set_postfix_str(
+                f"settling: {', '.join(settling) or 'none'}; fresh windows: "
+                f"{', '.join(prod) or 'none'}; elapsed {(time.time() - self.t0) / 60:.0f} min"
+                + (f"; allowance left {rem / 60:.0f} min" if np.isfinite(rem) else ""),
+                refresh=True)
 
         try:
             return self._estimate_loop(parts, f0, live, advance_bar, counts)
@@ -1018,8 +1001,7 @@ class _Pipeline:
             if collecting or (settling and extra < S["max_settle"] + S["n_prod"]):
                 n_before = _n_rec(ex)
                 ex = self.ladder("explore.pkl", ex, S["chunk"], trace_every=1,
-                                 keep_ladder_every=None, keep_every=S["keep_every"],
-                                 progress=False)
+                                 progress=self.chunk_progress)
                 counts["rows"] = _n_rec(ex)
                 advance_bar(_n_rec(ex) - n_before)
                 if ex.get("stopped_early"):
@@ -1040,7 +1022,8 @@ class _Pipeline:
                 kw = self.run_kw(key, runs)
                 for f, r in zip(runs["files"], results):
                     if _n_rec(r) < target:
-                        r2 = self.ladder(f, r, min(S["chunk"], target - _n_rec(r)), progress=False, **kw)
+                        r2 = self.ladder(f, r, min(S["chunk"], target - _n_rec(r)),
+                                         progress=self.chunk_progress, **kw)
                         runs.setdefault("n", {})[f] = _n_rec(r2)
                         advance_bar(_n_rec(r2) - _n_rec(r))
                     if self.out_of_time():
@@ -1057,13 +1040,13 @@ class _Pipeline:
                         part.update(source="ladder", phase="prod", settle_row=n_rows)
                         if part.get("runs"):
                             part["runs"]["phase"] = "done"            # the ladder settled first
-                        self.note(f"stage 4: {key[0]} {key[1]} settled on the exploration ladder "
+                        self.note(f"stage 6: {key[0]} {key[1]} settled on the exploration ladder "
                                   f"(row {n_rows})")
                     elif not part.get("runs") and not part.get("runs_failed") and (
                             not info.get("coverage") and extra >= S["chunk"]
                             or extra >= S["ladder_patience"]):
                         self.start_runs(key, part)
-                        self.note(f"stage 4: {key[0]} {key[1]}: restricted runs alongside "
+                        self.note(f"stage 6: {key[0]} {key[1]}: restricted runs alongside "
                                   f"({info.get('reason', 'ladder gate not passed')})")
                 if part["source"] == "ladder" and part["phase"] == "prod":
                     if n_rows >= part["settle_row"] + S["n_prod"]:
@@ -1083,7 +1066,7 @@ class _Pipeline:
                             runs.update(phase="prod", settle_end=n)
                             part.update(source="runs", phase="prod")
                             part["warnings"] += g.get("warnings", [])
-                            self.note(f"stage 4: {key[0]} {key[1]} settled on restricted runs ({n} sweeps)")
+                            self.note(f"stage 6: {key[0]} {key[1]} settled on restricted runs ({n} sweeps)")
                         elif n >= S["max_settle"]:
                             runs["phase"] = "done"
                             runs["unresolved"] = f"gate not passed: {g}"
@@ -1091,7 +1074,7 @@ class _Pipeline:
                             runs["phase"] = "done"
                             runs["unresolved"] = why
                             part.update(phase="done", unresolved=why)
-                            self.note(f"stage 4: {key[0]} {key[1]} UNRESOLVED ({why})")
+                            self.note(f"stage 6: {key[0]} {key[1]} UNRESOLVED ({why})")
                     elif runs["phase"] == "prod" and n >= runs["settle_end"] + S["n_prod"]:
                         runs["phase"] = "done"
                         part["phase"] = "done"
@@ -1107,7 +1090,7 @@ class _Pipeline:
             # an unresolved needed part makes the result incomplete: stop sampling
             gone = [f"{k[0]} {k[1]}" for k, p in parts.items() if p.get("unresolved") and self.needed(k)]
             if gone:
-                self.note(f"stage 4: {gone} unresolved: the result will be incomplete; stopping the loop")
+                self.note(f"stage 6: {gone} unresolved: the result will be incomplete; stopping the loop")
                 break
             # -- 4. dominance: once every needed part has settled, every round
             if (S["dominance_tol"] > 0 and all(p["source"] in ("ladder", "runs", "empty")
@@ -1156,7 +1139,7 @@ class _Pipeline:
         part["frozen"] = frozen
         if frozen and "frozen replicas (acceptance < 1%)" not in part["warnings"]:
             part["warnings"].append("frozen replicas (acceptance < 1%)")
-            self.note(f"stage 4: {key[0]} {key[1]}: frozen replicas {frozen}")
+            self.note(f"stage 6: {key[0]} {key[1]}: frozen replicas {frozen}")
 
     def dominance_check(self):
         """Leaves whose combined beta = 1 weight bound stays below dominance_tol,
@@ -1187,17 +1170,21 @@ class _Pipeline:
                     part.update(phase="done", skipped="negligible")
                     if part.get("runs"):
                         part["runs"]["phase"] = "done"
-            self.note(f"stage 4: check {dom['check']} (z {z:.2f}): negligible at beta = 1: leaves "
+            self.note(f"stage 6: check {dom['check']} (z {z:.2f}): negligible at beta = 1: leaves "
                       f"{sorted(new)} (combined bound {dom['omitted_upper']:.2g}); their sampling stops")
 
     # ---- estimates ----------------------------------------------------------
-    def collect(self, window):
+    def collect(self, window, fraction=1.0):
         """Per part, the data of its estimate. ``"current"``: everything so far
         (ladder: all rows; restricted runs: the second half of their records);
         ``"final"``: the fresh windows after settling (ladder rows
         [settle_row, settle_row + n_prod), runs [settle_end, settle_end +
-        n_prod)). None if a needed part has no data."""
+        n_prod)); ``fraction`` < 1 keeps the first part of every final window
+        (estimates against sampling time). None if a needed part has no data.
+        Final cold samples are references ``{"run", "prod_index", "slot"}``
+        into the store."""
         S, P = self.S, self.ST["partition"]
+        n_fin = max(2, int(round(float(fraction) * S["n_prod"])))
         E = self.ladder_frames()
         data = {}
         for key, part in self.ST["parts"].items():
@@ -1209,7 +1196,7 @@ class _Pipeline:
                 continue
             if part["source"] == "ladder":
                 lo = 0 if window == "current" else part["settle_row"]
-                hi = len(E["rows"]) if window == "current" else part["settle_row"] + S["n_prod"]
+                hi = len(E["rows"]) if window == "current" else part["settle_row"] + n_fin
                 _, _, d = self.ladder_data(key, E, lo, hi)
                 data[key] = d
                 continue
@@ -1218,23 +1205,27 @@ class _Pipeline:
             n = min(_n_rec(r) for r in rs)
             se_ = int(runs["settle_end"])
             sw = (np.arange(n // 2, n) if window == "current"
-                  else np.arange(se_, min(n, se_ + S["n_prod"])))
+                  else np.arange(se_, min(n, se_ + n_fin)))
             if key[0] == "anchor":
                 data[key] = {"kind": "lanes", "lab": self.anchor_labels(key[1], rs[0], sw)}
-                if window == "final" and runs.get("top") and len(rs[0].get("ladder_samples", [])):
-                    lsw = np.asarray(rs[0]["ladder_sweeps"], int)
-                    ok = lsw >= se_
-                    th = np.asarray(rs[0]["ladder_samples"], np.float32)[ok][:, 1:]
-                    lab = self.anchor_labels(key[1], rs[0], lsw[ok])
+                if window == "final" and runs.get("top"):
+                    # beta = 1 anchor lanes: every lane state of the window, by child
+                    lab = self.anchor_labels(key[1], rs[0], sw)          # (n_t, lanes)
+                    pi = np.broadcast_to(sw[:, None], lab.shape)
+                    sl = np.broadcast_to(np.arange(1, lab.shape[1] + 1)[None, :], lab.shape)
                     ch = P["nodes"][key[1]]["children"]
-                    data[("anchor_samples", ch[0])] = th[lab]
-                    data[("anchor_samples", ch[1])] = th[~lab]
+                    run = self.run_name(runs["files"][0])
+                    for c, m in ((ch[0], lab), (ch[1], ~lab)):
+                        data[("anchor_samples", c)] = {"run": np.full(int(m.sum()), run),
+                                                       "prod_index": pi[m], "slot": sl[m]}
             else:
                 d = {"kind": "ladders", "V": [np.asarray(r["V"], float)[sw][:, 1:] for r in rs],
                      "betas": np.asarray(rs[0]["betas"], float)[1:]}
                 if window == "final":
-                    d["samples"] = [np.asarray(r["samples"], np.float32)[
-                        np.asarray(r["sample_sweeps"]) >= se_] for r in rs]
+                    top = len(rs[0]["betas"]) - 1
+                    d["samples"] = [{"run": np.full(len(sw), self.run_name(f)),
+                                     "prod_index": sw.copy(), "slot": np.full(len(sw), top)}
+                                    for f in runs["files"]]
                 data[key] = d
         return data
 
@@ -1293,30 +1284,36 @@ class _Pipeline:
                 seg[c] = H.ladder_sum(Vs, d["betas"])
         return H.leaf_log_z({"nodes": P["nodes"]}, P["root"], alp, seg)
 
-    def leaf_samples(self, leaf, data, E):
-        """Cold samples of a kept leaf: its restricted ladder's final window; the
+    def leaf_samples(self, leaf, data, E, fraction=1.0):
+        """References to the cold samples of a kept leaf (every eligible
+        sweep, with repeats): its restricted ladders' final windows; the
         exploration ladder's beta = 1 stream in the final window, classified
         into the leaf (segment from the ladder, an empty segment under a
         ladder anchor, or a coarse root's mixing window); else the beta = 1
-        anchor lanes classified into it."""
+        anchor lanes classified into it. ``{"run", "prod_index", "slot"}``
+        arrays, in time order per run."""
         S, P, parts = self.S, self.ST["partition"], self.ST["parts"]
         part = parts.get(("segment", leaf), {})
         d = data.get(("segment", leaf))
         if part.get("source") == "runs" and d is not None:
-            return np.concatenate(d["samples"])
+            return {k: np.concatenate([x[k] for x in d["samples"]])
+                    for k in ("run", "prod_index", "slot")}
         src = part if part.get("source") == "ladder" else (
             parts.get(("anchor", self.parent_of(leaf)), {}) if part.get("empty")
             else parts.get(("mix", leaf), {}))
         if src.get("source") == "ladder":
-            lo, hi = src["settle_row"], src["settle_row"] + S["n_prod"]
-            r = E["sample_rows"]
-            w = (r >= lo) & (r < hi)
+            n_fin = max(2, int(round(float(fraction) * S["n_prod"])))
+            lo, hi = src["settle_row"], min(src["settle_row"] + n_fin, len(E["rows"]))
+            r = np.arange(lo, hi)
             top = len(E["betas"]) - 1
-            ins = _inside(P["regions"][leaf], E["S"][r[w], top], E["V"][r[w], top])
-            return E["samples"][w][ins]
-        return data.get(("anchor_samples", leaf), np.zeros((0, self.model.ndim), np.float32))
+            ins = _inside(P["regions"][leaf], E["S"][r, top], E["V"][r, top])
+            return {"run": np.full(int(ins.sum()), "explore"), "prod_index": r[ins],
+                    "slot": np.full(int(ins.sum()), top)}
+        empty = {"run": np.zeros(0, "<U32"), "prod_index": np.zeros(0, int),
+                 "slot": np.zeros(0, int)}
+        return data.get(("anchor_samples", leaf), empty)
 
-    # ---- stage 5 ------------------------------------------------------------
+    # ---- stage 6: combination ------------------------------------------------------------
     def combine(self):
         S, P = self.S, self.ST["partition"]
         model = self.model
@@ -1327,14 +1324,20 @@ class _Pipeline:
                   "gpu_seconds": self.ST["seconds"]}
         if P["single"]:
             # one kinetic set at beta = 1 (discovery found one candidate): the exploration
-            # ladder's beta = 1 stream; its round trips stay a warning, as for every part
-            smp = np.asarray(exp["samples"], np.float32)
+            # ladder's beta = 1 stream over its exploration production (every sweep); its
+            # round trips stay a warning, as for every part. This single-set shortcut is
+            # the current measured behaviour; removing it needs validation.
+            n = _n_rec(exp)
+            top = len(exp["betas"]) - 1
+            refs = {"run": np.full(n, "explore"), "prod_index": np.arange(n),
+                    "slot": np.full(n, top)}
             warn = ({"exploration ladder": ["no ladder round trips"]}
                     if int(exp.get("round_trips", 0)) == 0 else {})
             result.update(complete=True, leaves=[0], weights={0: 1.0},
                           weight_quantiles={0: [1.0, 1.0, 1.0]}, log_z={0: 0.0},
-                          samples=smp, sample_leaf=np.zeros(len(smp), int),
-                          sample_weight=np.full(len(smp), 1.0 / max(len(smp), 1)), warnings=warn)
+                          sample_refs=refs, sample_leaf=np.zeros(n, int),
+                          sample_weight=np.full(n, 1.0 / max(n, 1)), warnings=warn,
+                          single_set_shortcut=True)
         else:
             result.update(self.weights())
         man = sampler_manifest(exp, model=model)
@@ -1361,6 +1364,24 @@ class _Pipeline:
                                   "splits", "collapsed", "coarse_root", "leaves", "incomplete",
                                   "unvalidated") if k in P}
 
+    def conditional_samples(self):
+        """When probabilities are unresolved: the exploration ladder's beta = 1
+        stream (every production sweep) classified into the frozen leaves,
+        as references with leaf labels and no weights (conditional results
+        only, never a normalized global posterior)."""
+        P = self.ST["partition"]
+        E = self.ladder_frames()
+        top = len(E["betas"]) - 1
+        r = np.arange(len(E["rows"]))
+        lab = np.full(len(r), -1)
+        for leaf in P.get("leaves", []):
+            ins = _inside(P["regions"][leaf], E["S"][r, top], E["V"][r, top])
+            lab[ins & (lab < 0)] = leaf
+        ok = lab >= 0
+        return {"conditional_refs": {"run": np.full(int(ok.sum()), "explore"),
+                                     "prod_index": r[ok], "slot": np.full(int(ok.sum()), top)},
+                "conditional_leaf": lab[ok]}
+
     def weights(self):
         S, P, parts = self.S, self.ST["partition"], self.ST["parts"]
         dom = self.ST.get("dominance") or {"dropped": []}
@@ -1371,12 +1392,13 @@ class _Pipeline:
         if lz is None:
             out = H.combine_weights({}, [], {}, unresolved=list(unresolved) or ["missing parts"])
             out["unresolved_reasons"] = unresolved
+            out.update(self.conditional_samples())
             return out
         it = range(int(S["n_boot"]))
         if self.verbose:
             try:
                 from tqdm.auto import tqdm
-                it = tqdm(it, desc="stage 5: bootstrap of the whole calculation")
+                it = tqdm(it, desc="stage 6: bootstrap of the whole calculation")
             except ImportError:
                 pass
         boots = [b for b in (self.log_z_from(data, rng=np.random.default_rng(int(S["seed"]) + 100 + i))
@@ -1387,16 +1409,19 @@ class _Pipeline:
         boots = [{l: v for l, v in b.items() if l not in drop} for b in boots]
         E = self.ladder_frames()
         kept = [l for l in P["leaves"] if l in lz]
-        samples, sleaf = [], []
+        refs, sleaf = [], []
         for leaf in kept:
-            smp = self.leaf_samples(leaf, data, E)
-            samples.append(smp)
-            sleaf.append(np.full(len(smp), leaf))
-        n_s = {leaf: len(x) for leaf, x in zip(kept, samples)}
+            r = self.leaf_samples(leaf, data, E)
+            refs.append(r)
+            sleaf.append(np.full(len(r["prod_index"]), leaf))
+        n_s = {leaf: len(x["prod_index"]) for leaf, x in zip(kept, refs)}
         out = H.combine_weights(lz, boots, n_s)
         sw_leaf = out["sample_weight"]
         sleaf = np.concatenate(sleaf) if sleaf else np.zeros(0, int)
-        out.update(samples=np.concatenate(samples) if samples else None, sample_leaf=sleaf,
+        sample_refs = ({k: np.concatenate([r[k] for r in refs]) for k in ("run", "prod_index",
+                                                                          "slot")}
+                       if refs else None)
+        out.update(sample_refs=sample_refs, sample_leaf=sleaf,
                    sample_weight=np.array([sw_leaf[l] for l in sleaf]),
                    log_z_boot_sd={l: float(np.std([b[l] for b in boots])) for l in lz},
                    repetitions=reps, leaves=kept,
@@ -1407,93 +1432,104 @@ class _Pipeline:
                              if p.get("warnings")})
         return out
 
+    # ---- stability of the estimates --------------------------------------------
+    def window_estimates(self, fractions, n_boot=30):
+        """The complete probability calculation repeated on the first
+        ``fraction`` of every final window (estimates against sampling time;
+        final weights are never reused for an earlier window). Per fraction:
+        ``weights``, ``weight_quantiles`` (bootstrap 16/50/84),
+        ``sample_refs``, ``sample_leaf``, ``sample_weight``; None where an
+        estimate is not available."""
+        S, P = self.S, self.ST.get("partition", {})
+        out = []
+        if P.get("single"):
+            exp = _load(self.path("explore.pkl"))
+            n = _n_rec(exp)
+            top = len(exp["betas"]) - 1
+            for f in fractions:
+                m = max(2, int(round(f * n)))
+                out.append({"fraction": float(f), "weights": {0: 1.0},
+                            "weight_quantiles": {0: [1.0, 1.0, 1.0]},
+                            "sample_refs": {"run": np.full(m, "explore"),
+                                            "prod_index": np.arange(m),
+                                            "slot": np.full(m, top)},
+                            "sample_leaf": np.zeros(m, int),
+                            "sample_weight": np.full(m, 1.0 / m)})
+            return out
+        if "parts" not in self.ST:
+            return [None for _ in fractions]
+        dom = self.ST.get("dominance") or {"dropped": []}
+        drop = set(dom.get("dropped", []))
+        E = self.ladder_frames()
+        for f in fractions:
+            data = self.collect("final", fraction=f)
+            lz = None if data is None else self.log_z_from(data)
+            if lz is None:
+                out.append(None)
+                continue
+            boots = [b for b in (self.log_z_from(data, rng=np.random.default_rng(
+                int(S["seed"]) + 500 + i)) for i in range(int(n_boot))) if b is not None]
+            lz = {l: v for l, v in lz.items() if l not in drop}
+            boots = [{l: v for l, v in b.items() if l not in drop} for b in boots]
+            kept = [l for l in P["leaves"] if l in lz]
+            refs = [self.leaf_samples(l, data, E, fraction=f) for l in kept]
+            n_s = {l: len(r["prod_index"]) for l, r in zip(kept, refs)}
+            w = H.combine_weights(lz, boots, n_s)
+            sleaf = (np.concatenate([np.full(n_s[l], l) for l in kept]) if kept
+                     else np.zeros(0, int))
+            out.append({"fraction": float(f), "weights": w.get("weights"),
+                        "weight_quantiles": w.get("weight_quantiles"),
+                        "sample_refs": ({k: np.concatenate([r[k] for r in refs])
+                                         for k in ("run", "prod_index", "slot")}
+                                        if refs else None),
+                        "sample_leaf": sleaf,
+                        "sample_weight": np.array([w["sample_weight"][l] for l in sleaf])})
+        return out
+
     # ---- driver -------------------------------------------------------------
-    def run(self, stop_after=None):
+    _UNTIL = {"warmup": ("explore",), "exploration": ("estimate", "combine", "done"),
+              "sampling": ("done",)}
+
+    def run(self, until="sampling"):
+        """Run (or continue) up to the end of a pipeline stage: ``"warmup"``,
+        ``"exploration"`` (discovery, heating, freezing) or ``"sampling"``
+        (probabilities and the combined result). Returns ``{"status":
+        "finished" | "stopped", "stage", "reason"}`` (plus the combined
+        result when sampling finishes)."""
         model = self.model
-        if self.ST["stage"] != "init":
-            model.set_parameters(self.ST["init"]["theta_ref"])
-        steps = {"init": self.initialize, "explore": self.explore, "discover": self.discover,
-                 "heat": self.heat,
-                 "freeze": self.freeze, "estimate": self.estimate}
-        while self.ST["stage"] not in ("combine", "done"):
-            stage = self.ST["stage"]
+        model.set_parameters(self.ST["init"]["theta_ref"])
+        steps = {"warmup": self.warmup, "explore": self.explore, "discover": self.discover,
+                 "heat": self.heat, "freeze": self.freeze, "estimate": self.estimate}
+        stop_at = self._UNTIL[until]
+        while self.ST["stage"] not in stop_at and self.ST["stage"] not in ("combine", "done"):
             if self.out_of_time():
                 break
-            if stop_after is not None and _STAGES.index(stage) > _STAGES.index(stop_after):
-                self.save()
-                return {"status": "stopped", "stage": stage, "state_file": self.state_path,
-                        "reason": f"stop_after={stop_after!r}"}
-            ok = steps[stage]()
+            ok = steps[self.ST["stage"]]()
             if ok is False:
                 break
-        if self.ST["stage"] == "combine":
-            return self.combine()
-        if self.ST["stage"] == "done":
-            p = self.path("pipeline_result.pkl")
-            if os.path.exists(p):
-                return _load(p)
-            ex = _load(self.path("explore.pkl")) if os.path.exists(self.path("explore.pkl")) else None
-            P = self.ST.get("partition", {})
-            return {"status": "done", "complete": False,
-                    "reason": P.get("incomplete") or P.get("unvalidated"),
-                    "partition": self.partition_summary(),
-                    "manifest": sampler_manifest(ex, model=self.model) if ex else None}
+            if self.ST.get("paused"):
+                break
+        if until == "sampling" and self.ST["stage"] == "combine":
+            res = self.combine()
+            return {"status": "finished", "stage": "done", "result": res}
+        if self.ST["stage"] in stop_at or (until != "sampling"
+                                           and self.ST["stage"] in ("combine", "done")):
+            self.save()
+            out = {"status": "finished", "stage": self.ST["stage"]}
+            if until == "sampling":
+                p = self.path("pipeline_result.pkl")
+                if os.path.exists(p):
+                    out["result"] = _load(p)
+                else:
+                    P = self.ST.get("partition", {})
+                    out["result"] = {"status": "done", "complete": False,
+                                     "reason": P.get("incomplete") or P.get("unvalidated"),
+                                     "partition": self.partition_summary()}
+            return out
         self.save()
-        self.note(f"stopped in stage '{self.ST['stage']}' (time budget); call again to continue")
-        return {"status": "stopped", "stage": self.ST["stage"], "state_file": self.state_path}
-
-
-def run_scene_pipeline(observations, model, sps, spatial_priors=None, workdir="pipeline",
-                       settings=None, ladder_kwargs=None, time_budget=None, stop_after=None,
-                       init_draws=None, restart_from=None, verbose=1):
-    """Run (or continue) the global-sampling pipeline for a scene.
-
-    Parameters
-    ----------
-    observations, model, sps, spatial_priors :
-        The scene. Set ``model.emulator`` first; ``model.theta`` is the
-        initialization's starting point (its configured state when nested
-        sampling is unavailable).
-    workdir : str
-        Directory for the state file and every sampler checkpoint; calling
-        again with the same ``workdir`` continues the run.
-    settings : dict, optional
-        Overrides of :data:`PIPELINE_SETTINGS` (fixed at the first call).
-    ladder_kwargs : dict, optional
-        Passed to every :func:`~spased.fitting.production.run_production_ladder`
-        call (e.g. ``batch_size``, ``warmup_rounds``).
-    time_budget : float, optional
-        Seconds for this call; the pipeline stops resumably when it runs out.
-    restart_from : {"discover", "heat", "freeze", "estimate"}, optional
-        Rerun from this stage on the stored exploration and discovery data,
-        with ``settings`` applied from there; later results are discarded
-        (the GPU stages before it are not repeated; "heat" keeps a stored
-        heating run unless a heating setting changes and redoes the
-        confirmation lanes and the tree).
-    init_draws : (n, ndim_one_zone) array, optional
-        Equal-weight draws of the one-zone model from an earlier nested fit
-        (columns in the one-zone model's theta order: the scene's free
-        parameters in declaration order), used instead of running dynesty.
-        Only read by stage 1.
-    stop_after : {"init", "explore", "discover", "heat", "freeze", "estimate"}, optional
-        Stop (resumably) once this stage is finished, e.g. ``"init"`` for a
-        cost screen before the sampler runs.
-
-    Returns
-    -------
-    dict
-        ``status`` ``"stopped"`` (call again) or ``"done"``. When done:
-        ``complete``; ``weights`` (per leaf region), ``weight_quantiles``
-        (16/50/84 over the bootstrap of the whole calculation), ``log_z``,
-        ``repetitions`` (ladders A vs B), ``samples`` (retained beta = 1
-        states of every leaf), ``sample_leaf``, ``sample_weight`` (``w_i /
-        n_i``: the primary output), ``partition`` (kinetic sets, tree,
-        frozen regions), ``unresolved`` / ``unresolved_reasons``, ``warnings``
-        and the ``manifest``. An unresolved part (a coarse root whose ladder
-        never mixes between its candidates included), a split that cannot be
-        validated or a disconnected group gives ``complete=False`` and no
-        normalized weights.
-    """
-    pipe = _Pipeline(observations, model, sps, spatial_priors, workdir, settings, ladder_kwargs,
-                     time_budget, verbose, init_draws=init_draws, restart_from=restart_from)
-    return pipe.run(stop_after=stop_after)
+        reason = ("too little free disk space" if self.ST.pop("paused", None) == "disk"
+                  else "time allowance")
+        self.note(f"stopped in step '{self.ST['stage']}' ({reason}); call the stage again to "
+                  "continue")
+        self.save()
+        return {"status": "stopped", "stage": self.ST["stage"], "reason": reason}

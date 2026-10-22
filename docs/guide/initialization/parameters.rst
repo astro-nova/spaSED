@@ -8,19 +8,19 @@ Each parameter of the spectral model needs two decisions:
   galaxy (redshift, the slope of the dust curve)?
 * **free or fixed**: is it fitted, with a prior, or held at a fixed value?
 
-:py:meth:`~spased.spectral.SpectralModel.scene_configs` takes these
+:py:meth:`~spased.spectral.ModelComponents.scene_configs` takes these
 decisions as one dictionary entry per parameter and returns the two
 configuration dictionaries of the scene model:
 
 .. code-block:: python
 
-   shared, spatial = sm.scene_configs({
+   params = {
        "logmass":    {"spatial": True, "prior": TopHat(mini=4, maxi=12), "init": logmass_map},
        "dust2":      {"spatial": True, "prior": TopHat(mini=0, maxi=4), "init": 0.3},
        "dust_index": {"prior": TopHat(mini=-1, maxi=0.4), "init": -0.3},     # shared, fitted
        "zred":       {"init": 1.2},                           # shared, fixed
-   })
-   model = JaxSceneModel(shared, spatial, grid)
+   }
+   model = Model(sm, params, grid, spatial_priors=spatial_priors)
 
 Each entry can have:
 
@@ -34,7 +34,9 @@ Each entry can have:
    True by default when a prior is given; ``False`` fixes a parameter that
    has one.
 ``init``
-   The starting value of a free parameter, or the value of a fixed one: a
+   The value of a fixed parameter (an actual science input), or the
+   provisional starting value of a free one (finite and inside its prior;
+   the initialization stage replaces it unless ``method="configured"``): a
    number, or a map for a spatial parameter (:doc:`starting_values`). A free
    parameter without ``init`` or a default starts at the middle of its
    prior's bounds.

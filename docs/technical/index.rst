@@ -127,8 +127,7 @@ Notation
        per-pixel blocks).
    * - :math:`\lambda, \lambda_{\rm obs}`
      - Rest-frame and observed wavelength, :math:`\lambda_{\rm obs} = (1+z)\lambda`.
-       Where :math:`\lambda` also denotes the GMRF smoothing strength, the
-       context makes the meaning clear.
+       (The continuity prior's width is :math:`\sigma`, ``pixel_sigma``.)
    * - :math:`L_\nu`
      - Rest-frame luminosity density in L☉/Hz, absolute (mass applied).
    * - :math:`F_\nu`

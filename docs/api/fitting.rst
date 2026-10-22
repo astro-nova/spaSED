@@ -1,28 +1,143 @@
 Fitting
 =======
 
+.. py:module:: spased.fitting
+
+The pipeline is six calls, all importable from :py:mod:`spased.fitting`
+(:doc:`/guide/fitting/index` walks through them; the reference notebook is
+``nbs/09 Pipeline example.ipynb``):
+
+.. code-block:: python
+
+   from spased.fitting import (BasicConfig, SamplingConfig, PipelineConfig, prepare_model,
+                               fit_integrated, initialize_model, warmup, explore, sample)
+
+.. py:function:: prepare_model(observations, *, model, workdir, emulator, config=None)
+
+   Stage 1: validate and save the data (an
+   :py:class:`~spased.observation.ObservationSet` or prepared observations),
+   the model and the emulator (``"build"``, a saved path checked against the
+   components, fixed values, bounds and filters, or ``"none"``); validate the
+   emulator per band; measure the integrated photometry. Returns a
+   :py:class:`ModelResult` (``01_model.h5``).
+
+.. py:function:: fit_integrated(model_result, *, source="fit", config=None)
+
+   Stage 2: nested sampling (dynesty) of the one-zone model with each
+   parameter's own prior; ``source`` a compatible saved result to load, or
+   ``None`` to skip explicitly. Returns an :py:class:`IntegratedResult` with
+   the original weighted samples, likelihoods, evidence and stopping
+   information (``02_integrated.h5``).
+
+.. py:function:: initialize_model(model_result, integrated_result=None, *, method="dynesty_best_fit", init_values=None, config=None)
+
+   Stage 3: starting state(s). ``"dynesty_best_fit"`` (the saved sample with
+   the highest likelihood, lifted, amplitude maps refined),
+   ``"dynesty_dispersed"``, ``"custom"`` (complete dict(s) of arrays) or
+   ``"configured"``. Returns an :py:class:`InitializationResult` with the
+   original and adjusted states and the optimizer outcomes.
+
+.. py:function:: warmup(initialization_result, *, config=None)
+
+   Stage 4: adapt and freeze the replica-exchange sampler; cost projection.
+   Returns a :py:class:`WarmupResult`; every sweep in ``04_warmup.h5``.
+
+.. py:function:: explore(warmup_result, *, config=None)
+
+   Stage 5: exploration, discovery, heating and confirmation lanes, merge
+   tree and frozen regions. Returns an :py:class:`ExplorationResult`.
+
+.. py:function:: sample(exploration_result, *, config=None, extend_prod=None)
+
+   Stage 6: region probabilities, the weighted posterior (or explicitly
+   conditional results), stability, finite-sampling errors, posterior
+   emulator check. ``extend_prod`` explicitly extends a finished
+   calculation. Returns a :py:class:`FitResult`.
+
+.. py:function:: optimize_model(initialization_result, *, config=None, jacobian=False)
+
+   Optional full-model optimization; returns an :py:class:`OptimizationResult`
+   (a point estimate, never posterior samples).
+
+.. py:function:: load_result(workdir, stage)
+
+   The saved result of a stage (1-6).
+
+Calling a finished stage with the same inputs reads its saved result;
+calling an unfinished one continues it; changed inputs start a new revision
+from that stage (earlier outputs move to ``revisions/``).
+
+Configuration
+-------------
+
+.. py:class:: BasicConfig(workdir, analysis="image", integrated_error_floor=0.02, integrated_prior_mapping=None, refine_amplitudes=True, max_call_minutes=None, max_total_hours=None, seed=0, report_quantities=None, report_fields=None)
+
+   The notebook choices: work directory, integrated error floor and one-zone
+   priors on totals, amplitude refinement, run allowances, seed, and the
+   quantities (:py:class:`Quantity`) and fields shown in reports.
+
+.. py:class:: SamplingConfig
+
+   Every numerical choice, from the packaged ``spased/config/sampling.default.yaml``.
+   ``load_default()``, ``load(path)`` (overrides the default; unknown keys
+   and wrong types raise), ``from_dict(d)``, ``write_default(path)``,
+   ``resolved()``, ``save(path)``, ``differences(other)``; ``config[section]``.
+
+.. py:class:: PipelineConfig(basic, sampling=None)
+
+   Both layers; saved as ``basic.resolved.yaml`` and
+   ``sampling.resolved.yaml`` with every stage.
+
+Results
+-------
+
+.. py:class:: Result
+
+   Parent of every stage result: ``status`` (execution), ``checks``
+   (scientific), ``assessment`` (ready to continue / more work needed /
+   cannot continue), ``report()``, ``save()``, and the shared plots
+   ``plot_maps(fields=None, state=None)``, ``plot_thumbnails(filters=None,
+   fine_grid=False)``, ``plot_sed()``, ``plot_corner(parameters=None,
+   pixel=None)``, ``plot_spatial_corner(parameter, pixel, neighbors)``. The
+   plots check what the result holds: a point state has no corner plot or
+   credible interval; a one-zone result has no spatial pixels.
+
+.. py:class:: ModelResult
+              IntegratedResult
+              InitializationResult
+              OptimizationResult
+              WarmupResult
+              ExplorationResult
+              FitResult
+
+   The stage results. ``FitResult.samples()`` and ``FitResult.export(...)``
+   give the eligible weighted posterior samples (references into the
+   per-sweep store in ``06_sampling.h5``).
+
+.. py:class:: Quantity(name, label, units, definition, func, requires=())
+
+   A physical quantity for reports, with an explicit definition. Built-ins:
+   ``stellar_mass_formed()``, ``mass_weighted_mean(name)``,
+   ``shared_parameter(name)``, ``delayed_tau_sfr(average_myr)``,
+   ``delayed_tau_mass_weighted_age()``, ``log_luminosity_sum(name)``.
+
+Underneath: the production sampler and local tools
+--------------------------------------------------
+
 The production scene sampler (adaptive non-reversible replica exchange in
-one fixed configuration, below), then the local-fitting tools it builds on:
-the MAP optimiser (single and multi-start), the sampler preparation
-(reference point, mass-matrix estimators, coarse-grid correction, the
-preconditioning diagnostic), single-chain NUTS, and the diagnostics.
-Experimental samplers and moves are in ``spased.dev`` and are not documented
-here. For a local single-chain fit the sequence is :py:func:`run_multistart_optimize`, :py:func:`prepare_sampling`,
-``run_jax_nuts(..., warmup_only=True)`` per chain start,
-:py:func:`~spased.fitting.diagnostics.compare_chains` on the warmup traces,
-then ``run_jax_nuts(..., warmup_result=...)`` and
-``run_jax_nuts(..., continue_from=...)`` for the chains kept. All functions take the same
-first three arguments: the list of
+one fixed configuration, below), then the local-fitting tools: the MAP
+optimiser (single and multi-start), the sampler preparation (reference
+point, mass-matrix estimators, coarse-grid correction, the preconditioning
+diagnostic), single-chain NUTS, and the diagnostics. Experimental samplers
+and moves are in ``spased.dev`` and are not documented here. The local tools
+do not compute relative probabilities of separate solutions. All functions
+take the same first three arguments: the list of
 :py:class:`~spased.observation.image_observation.ImageObservation`, the
-:py:class:`~spased.models.jax_scene_model.JaxSceneModel`, and the spectral
+:py:class:`~spased.models.jax_scene_model.Model`, and the spectral
 model (``sps``). ``spatial_priors`` is a list of spatial priors or a
-:py:class:`~spased.priors.SpatialPriorSet`, and must be the
-same in every call of a fit. ``verbose`` takes three levels in
-:py:func:`run_multistart_optimize`, :py:func:`prepare_sampling` and
-:py:func:`run_jax_nuts`: 1 or ``True`` (progress bars and a short summary),
-2 or ``"debug"`` (full diagnostics) and 0 or ``False`` (silent). In every
-function that takes the model, ``verbose`` defaults to None, which uses
-``model.verbose`` (default 1); an explicit argument overrides it.
+:py:class:`~spased.priors.SpatialPriorSet`. ``verbose`` takes three levels:
+1 or ``True`` (progress bars and a short summary), 2 or ``"debug"`` (full
+diagnostics) and 0 or ``False`` (silent); None uses ``model.verbose``.
 
 ``spased.fitting.production``
 -------------------------------
@@ -31,9 +146,11 @@ function that takes the model, ``verbose`` defaults to None, which uses
 
 .. py:data:: PRODUCTION_SETTINGS
 
-   The measured baseline configuration of the scene sampler: exact prior
-   draws as the reference, the adaptive ladder (``n_replicas="auto"``,
-   target pair rejection 0.3), independence proposals, fixed-length HMC with
+   The measured baseline configuration of the scene sampler, read from the
+   ``kernel``, ``warmup`` and ``preconditioners`` sections of
+   ``sampling.default.yaml`` (the single source): exact prior draws as the
+   reference, the adaptive ladder (``n_replicas="auto"``, target pair
+   rejection 0.3), independence proposals, fixed-length HMC with
    NUTS-calibrated trajectory lengths (``hmc_length_scale=0.25``), a
    per-temperature low-rank metric (rank 16), collective spatial slice moves
    (5 patterns per sweep) and ``batch_size=16``.

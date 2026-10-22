@@ -2,7 +2,7 @@ The modular spectral model
 ==========================
 
 The spectrum of each model pixel is computed by a
-:py:class:`~spased.spectral.SpectralModel` (package
+:py:class:`~spased.spectral.ModelComponents` (package
 :py:mod:`spased.spectral`). This page describes its design: the kinds of
 components, how they exchange information, how a model is assembled and
 evaluated, and the conventions that every component follows. The physics of
@@ -195,7 +195,7 @@ flagged as final and is not attenuated again.
 Evaluating the model
 --------------------
 
-:py:meth:`~spased.spectral.SpectralModel.evaluate` takes a dictionary of
+:py:meth:`~spased.spectral.ModelComponents.evaluate` takes a dictionary of
 parameter values and returns a
 :py:class:`~spased.spectral.SpectralOutput`. It broadcasts the parameters,
 applies the parameter ties, runs the components in order, and then:
@@ -252,13 +252,13 @@ their pickles and the network is evaluated with ``xp`` operations.
 Describing a model
 ------------------
 
-:py:meth:`~spased.spectral.SpectralModel.describe` prints the evaluation
+:py:meth:`~spased.spectral.ModelComponents.describe` prints the evaluation
 order, each component's channels and whether they are pre-attenuated, the
 provider of every required quantity, the screens the dust stage applies to
 each channel, and every parameter with its default, its units and the
-components that use it. :py:meth:`~spased.spectral.SpectralModel.scene_configs`
+components that use it. :py:meth:`~spased.spectral.ModelComponents.scene_configs`
 turns the parameter list into the configuration of the scene model, and
-:py:meth:`~spased.spectral.SpectralModel.get_galaxy_spectrum` lets the same
+:py:meth:`~spased.spectral.ModelComponents.get_galaxy_spectrum` lets the same
 model serve as the ``sps`` object of an ordinary 1D Prospector fit.
 
 Extending the model

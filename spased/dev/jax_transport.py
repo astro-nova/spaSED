@@ -753,7 +753,7 @@ def transport_move_costs(observations, model, sps, moves, thetas, spatial_priors
         ``terms`` (names), ``costs`` ``(n_moves, n_draws, n_deltas, n_terms)``,
         ``outside`` ``(n_moves, n_draws, n_deltas)``, ``moves``, ``deltas``.
     """
-    from ..priors import SpatialPriorSet, GMRFPrior
+    from ..priors import SpatialPriorSet, ContinuityPrior
     lvl = verbosity(verbose, model)
     layout = model.layout
     dtype = _float_dtype()
@@ -766,10 +766,10 @@ def transport_move_costs(observations, model, sps, moves, thetas, spatial_priors
     sp = (SpatialPriorSet(spatial_priors) if spatial_priors is not None
           and not isinstance(spatial_priors, SpatialPriorSet) else spatial_priors)
     for prior in ([] if sp is None else sp.priors):
-        if any(c.__name__ == "GMRFPrior" for c in type(prior).__mro__):
-            for name, lam in prior.smoothing.items():
-                single = GMRFPrior({name: lam})
-                terms.append((f"GMRF {name}", jax.jit(
+        if any(c.__name__ == "ContinuityPrior" for c in type(prior).__mro__):
+            for name, sig in prior.pixel_sigma.items():
+                single = ContinuityPrior({name: sig})
+                terms.append((f"continuity {name}", jax.jit(
                     lambda th, s=single: s.log_prior(layout.unpack(th, xp=jnp), layout))))
         else:
             terms.append((type(prior).__name__, jax.jit(

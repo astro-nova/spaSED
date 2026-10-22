@@ -18,7 +18,7 @@ the luminosity per unit formed mass.
 
 Settings the emulator does not take as inputs (dust-emission parameters,
 ``gas_logu``, ``dust1_index``) are constructor arguments; comparing the FSPS
-total with the emulator total (``JaxSceneModel.component_sed(..., sps=...)``)
+total with the emulator total (``Model.component_sed(..., sps=...)``)
 checks that they match the training setup.
 """
 
@@ -205,7 +205,7 @@ class ProspectorAlphaComponents:
                                        logsfr_ratios=log_ratios,
                                        agebins=agebins)
         dust2 = max(scalar("dust2"), 0.0)
-        # Birth-cloud dust: SpectralModel ``dust1`` or ``dust_ratio``, else
+        # Birth-cloud dust: ModelComponents ``dust1`` or ``dust_ratio``, else
         # the legacy emulator map's ``dust1_fraction``.
         if "dust1" in params:
             dust1 = max(scalar("dust1"), 0.0)

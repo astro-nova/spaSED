@@ -11,7 +11,7 @@ Create
 
    from spased.spectral import bl_nl_param
 
-   sm = SpectralModel([..., AGNDisk(), AGNLines("disk"), AGNBroadLines(),
+   sm = ModelComponents([..., AGNDisk(), AGNLines("disk"), AGNBroadLines(),
                        bl_nl_param()])
 
 ``bl_nl_param(normalization="disk", ratio="log_bl_nl", name="bl_nl")``:

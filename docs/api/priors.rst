@@ -14,19 +14,21 @@ Module                     Contents
 ``parameter_prior``        The JAX log-density of the whole parameter vector.
 ``base``                   :py:class:`SpatialPrior`, the interface of spatial priors, and
                            :py:class:`SpatialPriorSet`, their sum.
-``gmrf_prior``             :py:class:`GMRFPrior` (smoothness) and the GMRF whitening helpers.
-``agn_prior``              :py:class:`RadialAGNPrior` (AGN confined to the nucleus).
+``continuity_prior``       :py:class:`ContinuityPrior` (smoothness, physical-unit widths) and the
+                           DCT helpers of its Laplacian.
+``radial_prior``           :py:class:`RadialDecayPrior` (amplitudes pulled to an off value away
+                           from a centre).
 ``beta``                   Prospector-beta population priors (import it explicitly:
                            ``from spased.priors import beta``; needs astropy).
 =========================  ===================================================================
 
 The public names of all modules except ``beta`` are importable from the
-package itself (``from spased.priors import TopHat, GMRFPrior``). The
+package itself (``from spased.priors import TopHat, ContinuityPrior``). The
 spatial priors and ``parameter_prior`` need JAX; the distributions do not.
 
-The old locations, ``spased.models.priors``, ``spased.models.priors_beta``,
-``spased.models.jax_priors`` and ``spased.models.spatial_priors``, still
-import the same objects, and results pickled with them still load.
+The former locations under ``spased.models`` and the former class names
+(``GMRFPrior``, ``RadialAGNPrior``) were removed on 2026-10-21; results
+pickled with them must be regenerated.
 
 Spatial priors
 --------------
@@ -56,6 +58,11 @@ mathematics.
       :returns: a scalar log-density. It must be JAX-traceable: ``jax.numpy``
          only, and no Python control flow on parameter values.
 
+   .. py:method:: parameter_names()
+
+      The maps the prior acts on (default: its ``param_names`` attribute);
+      used to check that each parameter has at most one spatial prior.
+
    .. py:staticmethod:: components(field)
 
       A spatial field as ``(n_y, n_x, N)``, adding the component axis of a
@@ -65,8 +72,10 @@ mathematics.
    ``spased/priors/<name>_prior.py`` and export it from
    ``spased/priors/__init__.py``. Anything with a ``log_prior`` of this
    signature also works in a :py:class:`SpatialPriorSet`, subclass or not; the
-   samplers only use the class to recognise :py:class:`GMRFPrior` (for the
-   whitening and mass-matrix estimators) and :py:class:`RadialAGNPrior`. A
+   samplers only use the class to recognise :py:class:`ContinuityPrior` (for
+   exact prior draws and curvature estimates) and :py:class:`RadialDecayPrior`;
+   any other prior is tempered with the likelihood in the replica-exchange
+   reference. A
    prior written for the old flat interface (``log_prior(theta, theta_index,
    ...)``) is rejected with a ``TypeError``.
 
@@ -80,50 +89,47 @@ mathematics.
 
       The list of priors.
 
+   .. py:method:: coverage()
+
+      ``{parameter: [priors acting on it]}``.
+
+   .. py:method:: validate(layout)
+
+      Raises ``ValueError`` when a listed parameter is not a free spatial
+      parameter of the model, or has more than one spatial prior.
+
    .. py:method:: log_prior(params, layout)
 
       The sum of the priors' log-densities.
 
-``spased.priors.gmrf_prior``
-------------------------------
+``spased.priors.continuity_prior``
+----------------------------------
 
-.. py:class:: GMRFPrior(smoothing)
+.. py:class:: ContinuityPrior(pixel_sigma)
 
    First-order Gaussian Markov random field on the 4-connected grid,
-   :math:`\ln p = -\tfrac{\lambda}{2}\sum_{i\sim j}\big((x_i - x_j)/s\big)^2`
+   :math:`\ln p = -\tfrac12\sum_{i\sim j}\big((x_i - x_j)/\sigma\big)^2`
    for each listed parameter (component by component for multi-valued
-   parameters), where :math:`s` is the parameter's prior scale
-   (:py:func:`gmrf_prior_scale`). :math:`\lambda` is dimensionless and means
-   the same smoothness relative to the prior for every parameter. Every
-   pixel must share the same prior; only free parameters are smoothed.
+   parameters), with :math:`\sigma` in the parameter's physical units. The
+   width does not depend on the scalar prior; only free spatial parameters
+   are smoothed.
 
-   :param dict smoothing: ``{name: lambda}``; :math:`\lambda = (s/\sigma)^2`
-      for a neighbour step :math:`\sigma` in the parameter's units
-      (:py:func:`lambda_from_pixel_sigma`). Unlisted parameters are not
-      smoothed.
+   :param dict pixel_sigma: ``{name: sigma}``, finite and positive, a scalar
+      or one per component (e.g. ``{"logmass": 0.1}`` is 0.1 dex). Unlisted
+      parameters are not smoothed. A former dimensionless :math:`\lambda`
+      converts as :math:`\sigma = s/\sqrt{\lambda}` with :math:`s` the
+      prior's 68% half-width.
 
    .. py:method:: precision(name, layout)
 
-      :math:`\lambda/s^2` per component, shape ``(N,)``: the
-      precision on neighbour differences in the parameter's own units, as
-      used by the whitening and the mass-matrix estimators.
+      :math:`1/\sigma^2` per component, shape ``(N,)``: the precision on
+      neighbour differences used by the density, the exact prior draws and
+      the curvature estimates.
 
-.. py:function:: gmrf_prior_scale(prior, n_per_pixel=1)
+   .. py:method:: parameter_names()
 
-   The GMRF scale :math:`s = (F^{-1}(0.841) - F^{-1}(0.159))/2`, the
-   half-width of the prior's central 68% interval: :math:`\sigma` for a
-   ``Normal``, :math:`0.34\,(\mathrm{maxi} - \mathrm{mini})` for a
-   ``TopHat``, finite for a ``StudentT``. Returns shape ``(n_per_pixel,)``;
-   accepts a scalar, per-component or per-pixel prior, and raises if the
-   prior differs between pixels.
-
-.. py:function:: lambda_from_pixel_sigma(sigma, prior=None)
-
-   :math:`\lambda = (s/\sigma)^2`, the GMRF strength whose penalty terms
-   have width ``sigma``. Without ``prior``, ``sigma`` is in units of the
-   prior scale (:math:`s = 1`); with it, in the parameter's own units. The
-   typical interior neighbour step under the prior alone is about
-   :math:`\sigma/\sqrt{2}`.
+      The listed parameters (one spatial prior per parameter is checked by
+      :py:meth:`SpatialPriorSet.validate`).
 
 .. py:function:: gmrf_dct_eigenvalues(n_y, n_x)
 
@@ -136,42 +142,40 @@ mathematics.
    :math:`x \sim \mathcal{N}(0, (\lambda L)^{-1})` by DCT, scaling and
    inverse DCT; the constant mode gets variance ``zero_mode_var``. Here
    ``lam`` is the precision in the parameter's own units (scalar or one per
-   component), i.e. :py:meth:`GMRFPrior.precision`, not the dimensionless
-   :math:`\lambda`.
+   component), i.e. :py:meth:`ContinuityPrior.precision`.
 
 .. py:function:: gmrf_whiten_forward(x, lam, n_y, n_x, n_per_pixel=1, mu=None, zero_mode_var=1.0)
 
    The inverse of :py:func:`gmrf_whiten_inverse`.
 
-``spased.priors.agn_prior``
------------------------------
+``spased.priors.radial_prior``
+------------------------------
 
-.. py:class:: RadialAGNPrior(r_scale=2.0, param_names=None, center=None, off_values=None)
+.. py:class:: RadialDecayPrior(r_scale, param_names, off_values, center=None)
 
    :math:`\ln p = -\tfrac12\sum_i (r_i/r_{\rm scale})^2 (x_i - x_{\rm off})^2`,
-   with :math:`r_i` the distance in model pixels from the AGN centre. With a
-   free centre, :math:`-\sum_i \ln Z_i` is added, :math:`Z_i` being the
-   integral of pixel *i*'s Gaussian over the parameter's prior range.
+   with :math:`r_i` the distance in model pixels from the centre: amplitudes
+   pulled toward an explicit off value with increasing distance (not a
+   surface-brightness profile). With a free centre, :math:`-\sum_i \ln Z_i`
+   is added, :math:`Z_i` being the integral of pixel *i*'s Gaussian over the
+   parameter's prior range.
 
    :param float r_scale: Scale radius in model pixels.
-   :param list param_names: Parameters it applies to (default
-      ``["fagn", "fagn_bbb", "log_fagn_bbb"]``). Only free spatial
-      parameters are affected; absent names are skipped. For the absolute
-      AGN normalisations use e.g. ``["log_lagn_5500"]``.
+   :param list param_names: Free spatial parameters it applies to (e.g.
+      ``["log_lagn_5500"]``).
+   :param dict off_values: ``{name: value}`` for every listed parameter, the
+      value it is pulled to, in its own units.
    :param center: ``(y, x)`` in model-grid pixels (0-based, pixel centres at
       integers), default the grid midpoint. Each entry is a number or the
-      name of a shared scalar parameter, e.g. ``("agn_yc", "agn_xc")``,
-      fixed or free. A free centre needs ``Uniform``/``TopHat`` priors on the
-      penalised parameters.
-   :param dict off_values: ``{name: value}``, the "no AGN" value each
-      parameter is pulled to. Default: the lower bound of its prior.
+      name of a shared scalar parameter, fixed or free. A free centre needs
+      ``Uniform``/``TopHat`` priors on the penalised parameters.
 
-.. py:function:: agn_center_config(center, half_width=None, names=("agn_yc", "agn_xc"))
+.. py:function:: radial_center_config(center, half_width=None, names=("center_y", "center_x"))
 
-   Shared-config entries for the AGN centre, in model pixels, to pass as
-   ``extra_shared`` to ``SpectralModel.scene_configs``. Fixed at ``center``,
-   or free with ``TopHat(c - half_width, c + half_width)`` priors when
-   ``half_width`` is given.
+   Shared-config entries for the centre, in model pixels, to pass as
+   ``Model(..., extra_shared=...)``. Fixed at ``center``, or free with
+   ``TopHat(c - half_width, c + half_width)`` priors when ``half_width`` is
+   given.
 
 ``spased.priors.parameter_prior``
 -----------------------------------
@@ -197,5 +201,4 @@ mathematics.
 .. py:function:: prior_half_width(prior)
 
    The half-width of the prior's central 68% interval, element-wise over its
-   (broadcast) parameters: the scale of the GMRF smoothing strength and of
-   the MAP optimiser's coordinates.
+   (broadcast) parameters: the scale of the MAP optimiser's coordinates.

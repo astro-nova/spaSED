@@ -65,7 +65,7 @@ reference to ``beta = 1``), per-pair rejection rates and ``Lambda``, and
 regional-summary traces per temperature.
 
 :func:`replica_exchange` is the generic core (target given as functions);
-:func:`run_replica_exchange` builds the target for a :class:`JaxSceneModel`.
+:func:`run_replica_exchange` builds the target for a :class:`Model`.
 """
 
 import os
@@ -2782,21 +2782,21 @@ def _scene_reference(model, spatial_priors, reference):
     with the likelihood. Anything still not exactly sampleable is an
     explicit implementation requirement.
     """
-    from ..fitting.prior_draws import _exact_prior_plan, _gmrf_smoothing, _is_a
-    from ..priors.gmrf_prior import GMRFPrior
-    from ..priors.agn_prior import RadialAGNPrior
+    from ..fitting.prior_draws import _exact_prior_plan, _continuity_precision, _is_a
+    from ..priors.continuity_prior import ContinuityPrior
+    from ..priors.radial_prior import RadialDecayPrior
     plan, reason = _exact_prior_plan(model, spatial_priors)
     if plan is not None:
         return spatial_priors, [], "exact joint prior draws (q = prior)"
     if reference == "prior":
         raise NotImplementedError(f"exact prior draws do not apply ({reason})")
-    smoothing = _gmrf_smoothing(spatial_priors, model)
+    precision = _continuity_precision(spatial_priors, model)
     kept, omitted = [], []
     for p in (spatial_priors.priors if spatial_priors is not None else []):
-        if _is_a(p, GMRFPrior):
+        if _is_a(p, ContinuityPrior):
             kept.append(p)
-        elif _is_a(p, RadialAGNPrior) and not any(
-                smoothing.get(n, 0.0) > 0 for n in p.param_names):
+        elif _is_a(p, RadialDecayPrior) and not any(
+                np.any(np.asarray(precision.get(n, 0.0)) > 0) for n in p.param_names):
             kept.append(p)
         else:
             omitted.append(p)

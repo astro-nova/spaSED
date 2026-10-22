@@ -1,5 +1,44 @@
 .. :changelog:
 
+Unreleased (six-stage pipeline rework, 2026-10-21)
+++++++++++++++++++++++++++++++++++++++++++++++++++
+Implements ``todo/pipeline_rework.md``. Not run on a GPU yet.
+
+- **Breaking renames, no aliases:** ``JaxSceneModel`` → ``Model``,
+  ``SpectralModel`` → ``ModelComponents``, ``GMRFPrior`` → ``ContinuityPrior``,
+  ``RadialAGNPrior`` → ``RadialDecayPrior``, ``is_spectral_model`` →
+  ``is_model_components``, ``agn_center_config`` → ``radial_center_config``;
+  modules ``priors/gmrf_prior.py`` → ``continuity_prior.py``,
+  ``priors/agn_prior.py`` → ``radial_prior.py``. The shims
+  ``spased.models.{priors, priors_beta, jax_priors, spatial_priors}`` are
+  removed; pickles holding the old classes must be regenerated.
+- **Model:** ``Model(components, params, grid, spatial_priors=..., emulator=...)``;
+  ``Model.from_configs(shared, spatial, grid, components=...)`` for prepared
+  configs. At most one spatial prior per parameter (validated).
+- **ContinuityPrior(pixel_sigma=...)**: widths in each parameter's physical
+  units; ``lambda_from_pixel_sigma`` and ``gmrf_prior_scale`` removed. A former
+  λ converts as σ = s/√λ. Density, exact prior draws and curvature share
+  ``precision = 1/σ²``. ``RadialDecayPrior`` requires ``param_names`` and an
+  explicit ``off_values`` entry for each.
+- **Pipeline:** ``run_scene_pipeline`` / ``PIPELINE_SETTINGS`` replaced by six
+  stage calls exported from ``spased.fitting`` (``prepare_model``,
+  ``fit_integrated``, ``initialize_model``, ``warmup``, ``explore``,
+  ``sample``) returning ``Result`` subclasses with reports; ``BasicConfig`` /
+  ``SamplingConfig`` / ``PipelineConfig``; every numerical default in
+  ``spased/config/sampling.default.yaml`` (``PRODUCTION_SETTINGS`` reads it).
+- **ObservationSet** for native bands with explicit flux units; the image
+  error floor is applied once (``ImageObservation.input_uncertainty``).
+- **Storage:** every completed sweep of every temperature appended to the
+  stage HDF5 files (``SampleStore``; ``replica_exchange(sweep_store=...)``),
+  duplicate-free resume, disk-space pause.
+- **Integrated fit:** dynesty with each parameter's own prior; original
+  weighted samples kept; explicit emulator compatibility decision (no broad
+  fallback); rectangular footprints; best-fit initialization from the
+  highest-likelihood sample; validated lifting; amplitude-refinement outcomes.
+- Content-based kernel-cache keys (``spased.utils.fingerprint``); weighted
+  SED bands (``plot_scene_sed(weights=...)``); ``spased.utils.stats``.
+- New dependencies: dynesty, h5py, pyyaml.
+
 Unreleased (NUTS geometry and pipeline tools, 2026-10-01)
 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 From the NUTS geometry investigation (``todo/history.md``, full record in ``todo/archive/``).

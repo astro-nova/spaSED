@@ -2,11 +2,12 @@
 prior_draws.py -- exact independent draws of a scene model's joint prior.
 
 When every free parameter has a Uniform/TopHat prior and the spatial priors
-are :class:`~spased.priors.GMRFPrior` and/or
-:class:`~spased.priors.RadialAGNPrior` on different parameters, the joint
-prior factorizes into uniform shared parameters, box-truncated GMRF maps
-(exact rejection sampling in the 2D DCT basis) and radial maps whose pixels
-are independent truncated normals given the centre. These draws are the
+are :class:`~spased.priors.ContinuityPrior` and/or
+:class:`~spased.priors.RadialDecayPrior` on different parameters, the joint
+prior factorizes into uniform shared parameters, box-truncated continuity
+maps (exact rejection sampling in the 2D DCT basis, precision
+``1 / pixel_sigma^2``) and radial maps whose pixels are independent truncated
+normals given the centre. These draws are the
 replica-exchange reference ``q`` (the hot end of the ladder).
 
 - :func:`draw_exact_prior`: ``(theta, acceptance)`` for ``n`` draws.
@@ -18,7 +19,7 @@ replica-exchange reference ``q`` (the hot end of the ladder).
 
 import numpy as np
 
-from ..priors import SpatialPriorSet, GMRFPrior
+from ..priors import SpatialPriorSet, ContinuityPrior
 
 __all__ = ["draw_exact_prior"]
 
@@ -43,15 +44,18 @@ def _as_prior_set(spatial_priors):
     return SpatialPriorSet(spatial_priors)
 
 
-def _gmrf_smoothing(spatial_priors, model):
+def _continuity_precision(spatial_priors, model):
+    """``{name: precision per component}`` of the continuity priors on the
+    free spatial maps (:meth:`ContinuityPrior.precision`, ``1 / sigma^2``)."""
     out = {}
     if spatial_priors is None:
         return out
+    layout = model.layout
     for p in spatial_priors.priors:
-        if _is_a(p, GMRFPrior):
-            for name, lam in p.smoothing.items():
-                if name in model.theta_index and name in model.layout.spatial_names:
-                    out[name] = out.get(name, 0.0) + float(lam)
+        if _is_a(p, ContinuityPrior):
+            for name in p.parameter_names():
+                if name in model.theta_index and name in layout.spatial_names:
+                    out[name] = out.get(name, 0.0) + p.precision(name, layout)
     return out
 
 
@@ -60,7 +64,7 @@ def _sample_box_gmrf(n, n_y, n_x, a, b, alpha, rng, max_tries=None):
     ``p(x) ∝ exp(-alpha/2 x^T L x) 1{a <= x_i <= b}``.
 
     ``L`` is the 4-neighbour grid Laplacian with each edge once (the
-    :class:`GMRFPrior` convention) and ``alpha = lambda / s^2``. Write
+    :class:`ContinuityPrior` convention) and ``alpha = 1 / pixel_sigma^2``. Write
     ``x = m 1 + r`` with ``mean(r) = 0``: ``L 1 = 0``, so the energy depends
     on ``r`` only, and ``r`` restricted to the zero-mean subspace is a proper
     Gaussian, diagonal in the orthonormal 2D DCT (eigenvalues
@@ -100,13 +104,13 @@ def _sample_box_gmrf(n, n_y, n_x, a, b, alpha, rng, max_tries=None):
             n_out += int(keep.sum())
         if tried >= max_tries and n_out < n:
             raise RuntimeError(
-                f"box-GMRF rejection: {n_out} of {n} draws after {tried} "
-                "proposals; the smoothing is too weak for the box")
+                f"box-continuity rejection: {n_out} of {n} draws after {tried} "
+                "proposals; the continuity prior is too weak for the box")
     return np.concatenate(out)[:n], n_out / tried
 
 
 def _radial_centers(prior, model, theta):
-    """AGN centre ``(cy, cx)`` per draw, each ``(n,)``, as RadialAGNPrior resolves it."""
+    """Centre ``(cy, cx)`` per draw, each ``(n,)``, as RadialDecayPrior resolves it."""
     n = theta.shape[0]
     n_y, n_x = model.layout.grid_shape
     if prior.center is None:
@@ -123,7 +127,7 @@ def _radial_centers(prior, model, theta):
 
 
 def _sample_radial(theta, model, prior, name, c, sel, lo, hi, rng):
-    """Exact draws of one RadialAGNPrior map given each draw's centre.
+    """Exact draws of one RadialDecayPrior map given each draw's centre.
 
     Given the centre, each pixel is ``N(off, r_scale^2 / r_i^2)`` truncated to
     its prior range, independently (a pixel exactly on the centre is uniform).
@@ -139,11 +143,8 @@ def _sample_radial(theta, model, prior, name, c, sel, lo, hi, rng):
     r2 = ((yy.reshape(-1)[None, :] - cy[:, None]) ** 2
           + (xx.reshape(-1)[None, :] - cx[:, None]) ** 2)
     w = r2 / prior.r_scale ** 2                                  # (n, n_pix)
-    if name in prior.off_values:
-        off = np.broadcast_to(np.asarray(prior.off_values[name], dtype=float),
-                              (n_y, n_x, npp))[..., c].reshape(-1)
-    else:
-        off = lo
+    off = np.broadcast_to(np.asarray(prior.off_values[name], dtype=float),
+                          (n_y, n_x, npp))[..., c].reshape(-1)
     off = np.broadcast_to(off, w.shape)
     lo_b, hi_b = np.broadcast_to(lo, w.shape), np.broadcast_to(hi, w.shape)
     x = rng.uniform(lo_b, hi_b)
@@ -158,27 +159,27 @@ def _exact_prior_plan(model, spatial_priors):
     """Plan for exact prior draws, or ``(None, reason)``.
 
     Applies when every free parameter has a Uniform/TopHat prior and the
-    spatial priors are :class:`GMRFPrior` and/or :class:`RadialAGNPrior`,
-    with no parameter under both (nor under two radial priors). A GMRF map
+    spatial priors are :class:`ContinuityPrior` and/or :class:`RadialDecayPrior`,
+    with no parameter under both (nor under two radial priors). A continuity map
     needs the same bounds in every pixel. The joint prior is then a product
     of uniform shared parameters (including a free AGN centre), independent
-    box-truncated GMRF maps, and radial maps whose pixels are independent
+    box-truncated continuity maps, and radial maps whose pixels are independent
     truncated normals given the centre.
     """
     from ..priors.distributions import Uniform
-    from ..priors.agn_prior import RadialAGNPrior
+    from ..priors.radial_prior import RadialDecayPrior
     radial = {}
     if spatial_priors is not None:
         for p in spatial_priors.priors:
-            if _is_a(p, RadialAGNPrior):
+            if _is_a(p, RadialDecayPrior):
                 for name in p.param_names:
                     if name in model.layout.spatial_names and name in model.theta_index:
                         if name in radial:
                             return None, f"{name} has two RadialAGNPriors"
                         radial[name] = p
-            elif not _is_a(p, GMRFPrior):
+            elif not _is_a(p, ContinuityPrior):
                 return None, f"spatial prior {type(p).__name__}"
-    smoothing = _gmrf_smoothing(spatial_priors, model)
+    precision = _continuity_precision(spatial_priors, model)
     layout = model.layout
     n_y, n_x = layout.grid_shape
     lo, hi = layout.bounds()
@@ -197,14 +198,14 @@ def _exact_prior_plan(model, spatial_priors):
         npp = int(layout.n_per_pixel[name])
         idx3 = idx.reshape(n_y, n_x, npp)
         if name in radial:
-            if smoothing.get(name, 0.0) > 0:
-                return None, (f"{name} has both a GMRF and a RadialAGNPrior "
+            if np.any(np.asarray(precision.get(name, 0.0)) > 0):
+                return None, (f"{name} has both a ContinuityPrior and a RadialDecayPrior "
                               "(no exact draws)")
             for c in range(npp):
                 sel = idx3[..., c].reshape(-1)
                 plan.append(("radial", name, c, sel, lo[sel], hi[sel], radial[name]))
             continue
-        prec = GMRFPrior({name: smoothing.get(name, 0.0)}).precision(name, layout)
+        prec = np.broadcast_to(np.asarray(precision.get(name, 0.0), dtype=float), (npp,))
         for c in range(npp):
             sel = idx3[..., c].reshape(-1)
             if np.ptp(lo[sel]) > 0 or np.ptp(hi[sel]) > 0:
@@ -218,7 +219,7 @@ def draw_exact_prior(model, spatial_priors, n, rng):
     """Exact independent prior draws (physical theta ``(n, ndim)``).
 
     Raises ``ValueError`` if :func:`_exact_prior_plan` does not apply.
-    Returns ``(theta, acceptance)`` with the rejection rate per GMRF map.
+    Returns ``(theta, acceptance)`` with the rejection rate per continuity map.
     """
     spatial_priors = _as_prior_set(spatial_priors)
     plan, reason = _exact_prior_plan(model, spatial_priors)
@@ -228,7 +229,7 @@ def draw_exact_prior(model, spatial_priors, n, rng):
     n_y, n_x = layout.grid_shape
     theta = np.full((n, model.ndim), np.nan)
     acceptance = {}
-    # shared parameters (incl. a free AGN centre) and GMRF maps first; the
+    # shared parameters (incl. a free radial centre) and continuity maps first; the
     # radial maps depend on the centre
     for kind, name, c, idx, a, b, extra in plan:
         if kind == "shared":

@@ -7,6 +7,8 @@ import numpy as np
 
 from sedpy.smoothing import smoothspec
 
+from ..utils.stats import weighted_quantile, normalize_weights
+
 __all__ = ["convolve_spec", "to_nufnu", "plot_scene_sed",
            "plot_scene_components"]
 
@@ -64,8 +66,9 @@ _DIAGNOSTIC_LINES = (
 )
 
 
-def _draw_indices(samples, n_samples, seed=None):
-    """Random subset of draws to display; percentiles always use every draw."""
+def _draw_indices(samples, n_samples, seed=None, weights=None):
+    """Subset of draws to display (chosen with probability proportional to
+    their weights); percentiles always use every draw with its weight."""
     n = len(samples)
     if n_samples is None:
         return np.arange(n)
@@ -75,7 +78,10 @@ def _draw_indices(samples, n_samples, seed=None):
     k = min(int(n_samples), n)
     if k == 0:
         return np.array([], dtype=int)
-    return np.sort(np.random.default_rng(seed).choice(n, k, replace=False))
+    p = None if weights is None else normalize_weights(weights, n)
+    if p is not None:
+        k = min(k, int(np.count_nonzero(p)))
+    return np.sort(np.random.default_rng(seed).choice(n, k, replace=False, p=p))
 
 
 def _intrinsic(sed, field):
@@ -114,29 +120,31 @@ def _on_wave(sed, field, wave):
     return interpolated.reshape(values.shape[:-1] + wave.shape)
 
 
-def _quantiles(values):
-    return np.nanpercentile(np.stack(values), [16, 50, 84], axis=0)
+def _quantiles(values, weights=None):
+    """Weighted 16/50/84 percentiles over draws (the shared implementation,
+    :func:`spased.utils.stats.weighted_quantile`)."""
+    return weighted_quantile(np.stack(values), [0.16, 0.5, 0.84], weights, axis=0)
 
 
-def _spectrum_summary(model, samples, best_fit, key, wave):
+def _spectrum_summary(model, samples, best_fit, key, wave, weights=None):
     """Center spectrum (best fit or median) and its 16/84 band on ``wave``."""
     if not samples:
         return _on_wave(model, key, wave), None, None
     low, median, high = _quantiles([_on_wave(s, key, wave)
-                                    for s in samples])
+                                    for s in samples], weights)
     center = (_on_wave(best_fit, key, wave) if best_fit is not None
               else median)
     return center, low, high
 
 
-def _phot_summary(model, samples, best_fit, get):
+def _phot_summary(model, samples, best_fit, get, weights=None):
     """Center photometry and its 16/84 interval; ``get`` extracts one draw's."""
     if not samples:
         return get(model), None, None
     values = [get(s) for s in samples]
     if any(v is None for v in values):
         return None, None, None
-    low, median, high = _quantiles(values)
+    low, median, high = _quantiles(values, weights)
     center = get(best_fit) if best_fit is not None else median
     return center, low, high
 
@@ -404,7 +412,7 @@ def _warn_inconsistent():
 
 
 def plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None,
-                   pad=2.0, label=None, *, best_fit=None, N_samples=None,
+                   pad=2.0, label=None, *, weights=None, best_fit=None, N_samples=None,
                    seed=None, psf_uncorrected=False, apply_psf=None,
                    filters=None, show_filters=True, filter_height=0.15,
                    zred=None, show_lines=True, dynamic_range=1e3):
@@ -424,12 +432,16 @@ def plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None,
     Parameters
     ----------
     sed : dict, optional
-        Scene SED (``JaxSceneModel.pixel_sed`` or ``aperture_sed``), or a
+        Scene SED (``Model.pixel_sed`` or ``aperture_sed``), or a
         dictionary supplying observations and display metadata. With samples,
         this does not imply a best fit.
     samples : sequence of dict, optional
         SEDs evaluated at posterior draws. All draws determine the 16/50/84
-        percentiles of the spectrum and photometry.
+        percentiles of the spectrum and photometry, with ``weights``.
+    weights : array, optional
+        Posterior weight of each draw (unequal after combining regions);
+        None: equal weights. Percentiles are weighted and displayed draws
+        are chosen in proportion to their weights.
     ax, residual_ax : matplotlib Axes, optional
         Existing axes. Both are created when ``ax`` is None; the residual
         panel is drawn only when observed photometry is available.
@@ -499,10 +511,12 @@ def plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None,
         "posterior median" if samples else "model")
     kind = (" (aperture sum)" if display_base.get("sed_kind") == "aperture"
             else "")
-    _draw_curves(ax, samples, _draw_indices(samples, N_samples, seed),
+    if weights is not None and len(np.asarray(weights)) != len(samples):
+        raise ValueError(f"{len(np.asarray(weights))} weights for {len(samples)} draws")
+    _draw_curves(ax, samples, _draw_indices(samples, N_samples, seed, weights),
                  "spectrum", "0.5", "posterior draws")
     spectrum, spec_low, spec_high = _spectrum_summary(
-        model, samples, best_fit, "spectrum", wave)
+        model, samples, best_fit, "spectrum", wave, weights)
     if spec_low is not None:
         ax.fill_between(wave, spec_low, spec_high, color="k", alpha=0.25,
                         lw=0, label="16–84%")
@@ -514,7 +528,7 @@ def plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None,
     band_colors = _band_colors(fwave)
     if fwave.size:
         phot, phot_low, phot_high = _phot_summary(
-            model, samples, best_fit, lambda s: _model_phot(s, apply_psf))
+            model, samples, best_fit, lambda s: _model_phot(s, apply_psf), weights)
         _plot_band_phot(ax, fwave, phot, phot_low, phot_high, band_colors,
                         f"{center_name} photometry"
                         + (" (PSF-matched)" if apply_psf else ""))
@@ -568,7 +582,7 @@ _COMPONENT_STYLES = (
     ("nebular", "C4", "-", 0.6, "nebular"),
 )
 
-# SpectralModel emitter class -> color, linestyle, linewidth
+# ModelComponents emitter class -> color, linestyle, linewidth
 _EMITTER_STYLES = {
     "SpeculatorContinuum": ("C1", "-", 1.0),
     "YoungStars": ("C0", "-", 0.8),
@@ -585,7 +599,7 @@ _FALLBACK_COLORS = ("C3", "C5", "C6", "C8", "C9", "C7", "C0")
 def _component_styles(sed, components, component_colors):
     """``(key, color, ls, lw, label)`` of each component to draw.
 
-    SEDs from a SpectralModel list their emitters in ``components``; the
+    SEDs from a ModelComponents list their emitters in ``components``; the
     FSPS decomposition has the fixed keys of ``_COMPONENT_STYLES``.
     ``components`` selects by key (component name) or emitter class, given
     as a name or the class itself; None selects every component.
@@ -648,7 +662,7 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
                           show_lines=True):
     """Plot the physical decomposition of a pixel or aperture SED.
 
-    For ``component_sed`` of a SpectralModel, the components are its
+    For ``component_sed`` of a ModelComponents, the components are its
     emitters (``SpeculatorContinuum``, ``NebularLines``, ``AGNDisk``,
     ``DustEmission``, ...), each after dust attenuation; ``components``
     chooses which are drawn. For the FSPS decomposition they are the
@@ -665,13 +679,13 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
     follow :func:`plot_scene_sed`, including the filter curves; each band's
     curve, observed point and model box share one color. The age ranges are
     those chosen with ``component_sed(..., age_ranges=...)`` (plus
-    ``age_model=`` for a SpectralModel); without them the SED carries no
+    ``age_model=`` for a ModelComponents); without them the SED carries no
     age breakdown and none is drawn.
 
     Parameters
     ----------
     sed : dict, optional
-        ``JaxSceneModel.component_sed`` output, or a dictionary supplying
+        ``Model.component_sed`` output, or a dictionary supplying
         observations and display metadata; it is not treated as a best fit
         when samples are provided.
     ax, ratio_ax, residual_ax : matplotlib Axes, optional

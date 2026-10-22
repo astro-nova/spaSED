@@ -291,7 +291,7 @@ The settings
    * - Wavelength grid
      - the table's ``wave``
      - Becomes the model's wavelength grid, so ``SSPStars`` comes first in
-       the ``SpectralModel``, and the grid must cover every band at the
+       the ``ModelComponents``, and the grid must cover every band at the
        fitted redshift, including far-IR bands when dust emission is fitted.
        ``max_resolution`` (e.g. 500 for photometry) averages it into bins of
        at least :math:`\lambda/R`, which makes the model much faster.

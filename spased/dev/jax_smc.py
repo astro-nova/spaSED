@@ -42,11 +42,11 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
-from ..priors import SpatialPriorSet, GMRFPrior
+from ..priors import SpatialPriorSet, ContinuityPrior
 from ..utils.jax_dtype import float_dtype as _float_dtype
 from ..utils.verbosity import verbosity
 from ..fitting.diagnostics import summary_matrix, _ess, split_rhat
-from ..fitting.prior_draws import (_is_a, _as_prior_set, _gmrf_smoothing,      # noqa: F401
+from ..fitting.prior_draws import (_is_a, _as_prior_set, _continuity_precision,  # noqa: F401
                                    _exact_prior_plan, draw_exact_prior)
 
 __all__ = ["tempered_smc", "sample_joint_prior", "make_region_classifier",
@@ -823,7 +823,7 @@ def _dtheta_du(theta, lo, hi):
            np.where(fh, np.where(fh, hi, 0.0) - theta, 1.0)))
 
 
-def _prior_starts(model, smoothing, n, rng):
+def _prior_starts(model, precision, n, rng):
     """Approximate prior draws in bare-bijection u, as chain starts.
 
     Per parameter (and component): a map-wide level -- a uniform fraction of
@@ -835,7 +835,7 @@ def _prior_starts(model, smoothing, n, rng):
     prior spread across chains, so the cross-chain variance is a usable
     first metric.
     """
-    from ..priors.gmrf_prior import gmrf_whiten_inverse
+    from ..priors.continuity_prior import gmrf_whiten_inverse
     layout = model.layout
     n_y, n_x = layout.grid_shape
     lo, hi = layout.bounds()
@@ -863,8 +863,8 @@ def _prior_starts(model, smoothing, n, rng):
                 level[:, sel] = v
         u_level = _u_of_theta(level, lo[idx], hi[idx])
         if spatial:
-            if name in smoothing:
-                prec = GMRFPrior({name: smoothing[name]}).precision(name, layout)
+            if name in precision:
+                prec = precision[name]
                 z = rng.normal(size=(n, idx.size))
                 noise = np.stack([np.asarray(gmrf_whiten_inverse(
                     jnp.asarray(z[k], dtype=_float_dtype()), prec, n_y, n_x,
@@ -885,7 +885,7 @@ def sample_joint_prior(observations, model, sps, spatial_priors=None,
 
     ``method="exact"`` (used by ``"auto"`` whenever it applies): when every
     free parameter has a TopHat/Uniform prior and the spatial priors are
-    :class:`GMRFPrior` and/or :class:`RadialAGNPrior` on different
+    :class:`ContinuityPrior` and/or :class:`RadialDecayPrior` on different
     parameters (:func:`_exact_prior_plan`), the joint prior factorizes and
     is drawn exactly (:func:`draw_exact_prior`): shared parameters (incl. a
     free AGN centre) uniformly, each GMRF map by rejection
@@ -938,7 +938,7 @@ def sample_joint_prior(observations, model, sps, spatial_priors=None,
     """
     import blackjax
     from blackjax.adaptation.step_size import dual_averaging_adaptation
-    from ..priors.gmrf_prior import _dct2_spatial, _idct2_spatial
+    from ..priors.continuity_prior import _dct2_spatial, _idct2_spatial
 
     lvl = verbosity(verbose, model)
     spatial_priors = _as_prior_set(spatial_priors)
@@ -997,7 +997,7 @@ def sample_joint_prior(observations, model, sps, spatial_priors=None,
         return log_prior_u(y_to_u(y))
 
     rng = np.random.default_rng(rng_seed)
-    u0 = _prior_starts(model, _gmrf_smoothing(spatial_priors, model), n_draws, rng)
+    u0 = _prior_starts(model, _continuity_precision(spatial_priors, model), n_draws, rng)
     y0 = jax.vmap(u_to_y)(jnp.asarray(u0, dtype=dtype))
 
     def _floor(var):

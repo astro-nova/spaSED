@@ -18,7 +18,7 @@ What happens when the scene model sees the observations
 -------------------------------------------------------
 
 The first time a scene model is used with a list of observations (in
-:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.prepare_obs`, which is
+:py:meth:`~spased.models.jax_scene_model.Model.prepare_obs`, which is
 called automatically), it:
 
 * runs ``rectify()`` on each observation, which checks the array shapes,

@@ -1,8 +1,15 @@
 # === Notebook setup (reference; user's cell, recorded 2026-10-15; does not change) ===
 # The scene setup every cell in this directory assumes: TAG, obs_list, sm, params, spatial_priors, grid, model (with its
-# emulator). The imports (numpy as np, pickle, pandas as pd, sedpy's Filter, spased's PixelGrid / SpectralModel /
-# components / priors / JaxSceneModel, age_of_universe_yr, lambda_from_pixel_sigma) come from the notebook's import cell,
-# which is not recorded here.
+# emulator). The imports (numpy as np, pickle, pandas as pd, sedpy's Filter, spased's PixelGrid / ModelComponents /
+# components / priors / Model, age_of_universe_yr) come from the notebook's import cell, which is not recorded here.
+# Rework (agent, 2026-10-21): renamed classes (Model, ModelComponents, ContinuityPrior, RadialDecayPrior); the
+# continuity widths are physical (pixel_sigma). The former dimensionless lambda converts as sigma = s / sqrt(lambda),
+# s = 0.3413 (maxi - mini) for a TopHat prior, so the smoothness of the earlier runs is preserved exactly:
+#   AGN: lambda_from_pixel_sigma(0.1) = lambda 100 -> logmass TopHat(4, 12): 0.2731 dex; dust2 TopHat(0, 8): 0.2731;
+#        logzsol TopHat(-1.98, 0.19): 0.0741 dex.
+#   TNG: lambda 30 -> logmass TopHat(4, 11): 0.4363 dex; logzsol: 0.1352 dex; dust2 TopHat(0, 4): 0.2493;
+#        tage, tau: lambda_from_pixel_sigma(0.25, prior) = 0.25 Gyr each.
+# Pickled results and pipeline states that hold the old prior classes must be regenerated.
 # Note (agent, 2026-10-15): `np.argmin(dset[f]['pxscale'] for f in filts)` passes a generator, which numpy wraps as a
 # 0-d object array, so it always returns 0 (the first filter). Harmless here: the scene validates
 # obs.model_pixel_scale == grid.pixel_scale and raises otherwise, and the AGN fit runs (model grid 64 x 0.1" = 6.4";
@@ -37,7 +44,7 @@ if TAG == 'agn':
         obs_list = pickle.load(f)
     [obs.rectify() for obs in obs_list]
 
-    sm = SpectralModel(
+    sm = ModelComponents(
         [
             SSPStars(basis="ssp", sfh=DelayedTauSFH(), max_resolution=250),
             NebularLines(),
@@ -97,16 +104,16 @@ if TAG == 'agn':
         "igm_factor": {"spatial": False, "free": False, "init": 1},
     }
 
-    smoothing_dict = {
-        'logmass': lambda_from_pixel_sigma(0.1),
-        'dust2': lambda_from_pixel_sigma(0.1),
-        'logzsol': lambda_from_pixel_sigma(0.1),
+    pixel_sigma = {
+        'logmass': 0.2731,     # dex
+        'dust2': 0.2731,       # optical depth
+        'logzsol': 0.0741,     # dex
     }
 
-    agn_prior = RadialAGNPrior(r_scale=15.0, param_names=['log_lagn_5500'],
-                               center=(agn_yc_init, agn_xc_init), off_values={"log_lagn_5500": 2.1}
-                               )
-    spatial_priors = [GMRFPrior(smoothing=smoothing_dict), agn_prior]
+    radial_prior = RadialDecayPrior(r_scale=15.0, param_names=['log_lagn_5500'],
+                                    center=(agn_yc_init, agn_xc_init),
+                                    off_values={"log_lagn_5500": 2.1})
+    spatial_priors = [ContinuityPrior(pixel_sigma=pixel_sigma), radial_prior]
     emulator = pickle.load(open("emu_agn.pkl", "rb"))
 
 elif TAG == 'tng':
@@ -147,7 +154,7 @@ elif TAG == 'tng':
         obs_list.append(obs)
     [obs.rectify() for obs in obs_list]
 
-    sm = SpectralModel(
+    sm = ModelComponents(
         [SSPStars(basis="ssp", sfh=DelayedTauSFH(), max_resolution=250),
          DustAttenuation(curve="calzetti"),   # dust1 stays fixed at 0
          ]
@@ -166,14 +173,12 @@ elif TAG == 'tng':
         "logmass": {"init": 5, "free": True, "spatial": True, "prior": Tophat(4, 11)}
     }
 
-    smoothing = {"logmass": 30,
-                 "logzsol": 30,
-                 "dust2": 30,
-                 "tage": lambda_from_pixel_sigma(0.25, params["tage"]["prior"]),  # 0.2 Gyr, lambda ~ 75
-                 "tau": lambda_from_pixel_sigma(0.25, params["tau"]["prior"])}    # 0.5 Gyr, lambda ~ 46
-    spatial_priors = [GMRFPrior(smoothing=smoothing)]
+    pixel_sigma = {"logmass": 0.4363,   # dex
+                   "logzsol": 0.1352,   # dex
+                   "dust2": 0.2493,     # optical depth
+                   "tage": 0.25,        # Gyr
+                   "tau": 0.25}         # Gyr
+    spatial_priors = [ContinuityPrior(pixel_sigma=pixel_sigma)]
     emulator = pickle.load(open("emu.pkl", "rb"))
 
-shared, spatial = sm.scene_configs(params)
-model = JaxSceneModel(shared, spatial, grid)
-model.emulator = emulator
+model = Model(sm, params, grid, spatial_priors=spatial_priors, emulator=emulator)

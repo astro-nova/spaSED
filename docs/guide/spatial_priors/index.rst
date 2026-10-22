@@ -20,23 +20,26 @@ Two spatial priors are available:
    * - :doc:`gmrf`
      - neighbouring pixels have similar values of a parameter
    * - :doc:`radial_agn`
-     - AGN emission comes from the nucleus
+     - an amplitude (e.g. AGN emission) decays toward an off value away from
+       a centre
 
-They are passed to the optimiser and the sampler as a list, and their
-log-densities add:
+They are passed to the model as a list, and their log-densities add; at most
+one spatial prior may act on each parameter (checked when the model is
+built):
 
 .. code-block:: python
 
-   from spased.priors import GMRFPrior, RadialAGNPrior
+   from spased.priors import ContinuityPrior, RadialDecayPrior
 
    spatial_priors = [
-       GMRFPrior(smoothing={"logmass": 750, "logzsol": 200, "tage": 33, "tau": 46}),
-       RadialAGNPrior(r_scale=2.0, param_names=["fagn"]),
+       ContinuityPrior(pixel_sigma={"logmass": 0.1, "logzsol": 0.05, "tage": 0.3, "tau": 0.5}),
+       RadialDecayPrior(r_scale=2.0, param_names=["fagn"], off_values={"fagn": 0.0}),
    ]
+   model = Model(components, params, grid, spatial_priors=spatial_priors)
 
-The same list must be passed to every function that evaluates the posterior:
-``run_multistart_optimize``, ``prepare_sampling``, ``run_jax_nuts`` and the
-diagnostics.
+The pipeline stages read them from the model (``model.spatial_priors``).
+Local diagnostics (``run_multistart_optimize``, ``prepare_sampling``,
+``run_jax_nuts``) take the same list as ``spatial_priors=``.
 
 .. toctree::
    :maxdepth: 1

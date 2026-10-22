@@ -13,8 +13,8 @@ is described in :doc:`/guide/results/index` and :doc:`/guide/results/seds`.
 .. py:function:: plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None, pad=2.0, label=None, *, best_fit=None, N_samples=None, seed=None, psf_uncorrected=False, apply_psf=None, filters=None, show_filters=True, filter_height=0.15, zred=None, show_lines=True, dynamic_range=1e3)
 
    Plot a pixel or aperture SED (from
-   :py:meth:`~spased.models.jax_scene_model.JaxSceneModel.pixel_sed` or
-   :py:meth:`~spased.models.jax_scene_model.JaxSceneModel.aperture_sed`):
+   :py:meth:`~spased.models.jax_scene_model.Model.pixel_sed` or
+   :py:meth:`~spased.models.jax_scene_model.Model.aperture_sed`):
    the model spectrum, model and observed photometry, filter curves, line
    markers and a :math:`\chi` residual panel.
 
@@ -33,7 +33,7 @@ is described in :doc:`/guide/results/index` and :doc:`/guide/results/seds`.
 .. py:function:: plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True, wave_range=(1e3, 3e5), dynamic_range=1e4, label=None, *, components=None, component_colors=None, samples=None, best_fit=None, N_samples=None, seed=None, residual_ax=None, psf_uncorrected=False, apply_psf=None, show_component_phot=False, filters=None, show_filters=True, filter_height=0.15, zred=None, show_lines=True)
 
    Plot the physical decomposition from
-   :py:meth:`~spased.models.jax_scene_model.JaxSceneModel.component_sed`:
+   :py:meth:`~spased.models.jax_scene_model.Model.component_sed`:
    the total, each component (the spectral model's emitters, or the FSPS
    split), and each age range, with posterior bands if ``samples`` are
    given, the photometry and residuals, and the ln(FSPS/emulator) ratio when
@@ -97,7 +97,7 @@ in log10 yr, as returned by
 
       Only the age breakdown: ``age_bins``, ``agebins`` and ``mass``, one
       FSPS call per range. This is what ``component_sed`` uses for a
-      SpectralModel. Reads ``dust1``, ``dust_ratio`` or ``dust1_fraction``
+      ModelComponents. Reads ``dust1``, ``dust_ratio`` or ``dust1_fraction``
       for the birth-cloud dust.
 
    .. py:method:: components(params, zred, nebular=True, age_ranges=None, age_bins=True)

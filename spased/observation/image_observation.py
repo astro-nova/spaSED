@@ -10,9 +10,10 @@ __all__ = ["ImageObservation"]
 class ImageObservation:
     """A 2D image observation for a single photometric filter.
 
-    Each ImageObservation represents one band of imaging data. Multiple
-    ImageObservation instances (one per filter) are passed to JaxSceneModel
-    for spatially-resolved fitting.
+    Each ImageObservation represents one band of imaging data on the model's
+    pixel scale (its PSF resampled to the model grid). Build them from an
+    :class:`~spased.observation.ObservationSet`, which keeps the native
+    inputs and prepares these once the model grid is known.
 
     The 2D arrays for flux, uncertainty, and mask are stored as-is. The
     scene likelihood reads them through the observation's noise model,
@@ -108,6 +109,10 @@ class ImageObservation:
             uncertainty = uncertainty * counts_to_maggies
 
         self.error_floor = error_floor
+        # the uncertainty before the error floor, kept so that the floor is
+        # applied once (e.g. integrated photometry propagates this one and
+        # applies its own floor to the sums)
+        self.uncertainty_input = uncertainty.copy()
         if error_floor is not None and error_floor > 0:
             uncertainty = np.hypot(uncertainty, error_floor * np.abs(flux))
 
@@ -146,6 +151,18 @@ class ImageObservation:
         # This is explicit metadata for physical overlap/reprojection code.
         self.grid_center = self.spatial_offset
         self.psf_center = (0.0, 0.0)
+
+    def input_uncertainty(self):
+        """The 1-sigma uncertainty before the fractional error floor."""
+        u0 = getattr(self, "uncertainty_input", None)
+        if u0 is not None:
+            return np.asarray(u0, dtype=float)
+        floor = getattr(self, "error_floor", None)
+        unc = np.asarray(self.uncertainty, dtype=float)
+        if floor:
+            # uncertainty = hypot(u0, floor |flux|) exactly
+            return np.sqrt(np.maximum(unc ** 2 - (floor * np.abs(self.flux)) ** 2, 0.0))
+        return unc
 
     def __repr__(self):
         return (f"ImageObservation({self.name}, "

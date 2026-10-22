@@ -11,7 +11,7 @@ Create
 
 .. code-block:: python
 
-   sm = SpectralModel([SpeculatorContinuum(MODEL_DIR, max_resolution=500),
+   sm = ModelComponents([SpeculatorContinuum(MODEL_DIR, max_resolution=500),
                        NebularLines(),
                        DustAttenuation("kc13")],
                       param_ties={"gas_logz": "logzsol"})

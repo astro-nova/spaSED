@@ -1,11 +1,11 @@
 """Named model configurations ("use it like Prospector").
 
-A preset returns ``(SpectralModel, shared_config, spatial_config)``, ready
-for ``JaxSceneModel(shared, spatial, grid)``.  Only what is listed in each
+A preset returns ``(ModelComponents, shared_config, spatial_config)``, ready
+for ``Model.from_configs(shared, spatial, grid, components=sm)``.  Only what is listed in each
 preset is supported; anything else raises.
 """
 
-from .base import SpectralModel
+from .base import ModelComponents
 from .attenuation import DustAttenuation
 from .dust_emission import DustEmission
 from .agn import AGNTorus
@@ -80,7 +80,7 @@ def prospector_alpha(zred, backend="fsps_bins", table=None, nebular="auto",
     max_resolution : float or None
         Spectral binning of the stellar model (photometry only).
     spatial, free, init
-        Passed to :meth:`SpectralModel.scene_configs`; ``free`` defaults to
+        Passed to :meth:`ModelComponents.scene_configs`; ``free`` defaults to
         the Prospector-alpha priors of the fitted parameters (bounded).
     expect : dict, optional
         Required table meta; default :data:`PROSPECTOR_ALPHA_EXPECT`.
@@ -106,7 +106,7 @@ def prospector_alpha(zred, backend="fsps_bins", table=None, nebular="auto",
     comps = [stars] + neb + [DustAttenuation("kc13"), DustEmission()]
     if agn:
         comps.append(AGNTorus("fagn"))
-    sm = SpectralModel(comps, param_ties={"gas_logz": "logzsol"})
+    sm = ModelComponents(comps, param_ties={"gas_logz": "logzsol"})
     init = dict(init or {})
     init.setdefault("zred", zred)
     shared, spatial_cfg = sm.scene_configs(

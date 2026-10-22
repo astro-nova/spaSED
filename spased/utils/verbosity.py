@@ -8,7 +8,7 @@
   estimates, interpretation hints).
 
 Functions that take the scene model default to ``verbose=None``, which means
-"use ``model.verbose``" (set by ``JaxSceneModel(..., verbose=...)`` or by
+"use ``model.verbose``" (set by ``Model(..., verbose=...)`` or by
 assigning ``model.verbose`` later); an explicit argument overrides it.
 """
 

@@ -29,7 +29,7 @@ Where things live
    * - ``spased.models.pixel_grid``
      - :py:class:`~spased.models.pixel_grid.PixelGrid`, the model grid
    * - ``spased.models.jax_scene_model``
-     - :py:class:`~spased.models.jax_scene_model.JaxSceneModel` (forward model,
+     - :py:class:`~spased.models.jax_scene_model.Model` (forward model,
        log-posterior, SED extraction) and
        :py:func:`~spased.models.jax_scene_model.rebin_to_pixel_scale`
    * - ``spased.models.initialization``
@@ -39,14 +39,14 @@ Where things live
    * - ``spased.priors``
      - All priors: the distributions (``TopHat``, ``Normal``, ...), the
        spatial priors (:py:class:`~spased.priors.SpatialPrior`,
-       :py:class:`~spased.priors.GMRFPrior` in ``gmrf_prior``,
-       :py:class:`~spased.priors.RadialAGNPrior` in ``agn_prior``,
+       :py:class:`~spased.priors.ContinuityPrior` in ``continuity_prior``,
+       :py:class:`~spased.priors.RadialDecayPrior` in ``radial_prior``,
        :py:class:`~spased.priors.SpatialPriorSet`), GMRF whitening, and the
        JAX parameter log-prior (``parameter_prior``)
    * - ``spased.observation.image_observation``
      - :py:class:`~spased.observation.image_observation.ImageObservation`
    * - ``spased.spectral``
-     - :py:class:`~spased.spectral.SpectralModel` and all spectral components,
+     - :py:class:`~spased.spectral.ModelComponents` and all spectral components,
        including :py:class:`~spased.spectral.SSPStars` and the SFH families
    * - ``spased.spectral.data``, ``spased.spectral.builders``
      - The ``$SPASED_DATA`` table registry and the builders of its tables
@@ -62,7 +62,7 @@ Where things live
      - SED plots and SFH summaries
    * - ``spased.sources.fsps_components``
      - FSPS age ranges and comparison spectra for
-       :py:meth:`~spased.models.jax_scene_model.JaxSceneModel.component_sed`
+       :py:meth:`~spased.models.jax_scene_model.Model.component_sed`
    * - ``spased.utils.jax_dtype``
      - The float32/float64 switch
 
@@ -74,10 +74,10 @@ The most used names are re-exported by their packages:
 .. code-block:: python
 
    from spased import priors                            # priors.TopHat, ...
-   from spased.priors import GMRFPrior, RadialAGNPrior
-   from spased.models import JaxSceneModel, PixelGrid, initialize_logmass_from_image
+   from spased.priors import ContinuityPrior, RadialDecayPrior
+   from spased.models import Model, PixelGrid, initialize_logmass_from_image
    from spased.observation import ImageObservation
-   from spased.spectral import SpectralModel, SSPStars, SpeculatorContinuum, presets  # ...
+   from spased.spectral import ModelComponents, SSPStars, SpeculatorContinuum, presets  # ...
    from spased.fitting import (run_multistart_optimize, prepare_sampling, run_jax_nuts,
                                compare_chains, profile_forward_model, diagnose_posterior)
 

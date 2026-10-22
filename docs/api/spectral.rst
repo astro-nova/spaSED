@@ -13,7 +13,7 @@ parameter ranges and fitting choices for each component.
 The model
 ---------
 
-.. py:class:: SpectralModel(components, ties=None, param_ties=None, wave=None, backend="numpy")
+.. py:class:: ModelComponents(components, ties=None, param_ties=None, wave=None, backend="numpy")
 
    A per-pixel spectral model built from components.
 
@@ -64,7 +64,7 @@ The model
    .. py:method:: scene_configs(spatial=(), free=None, init=None, extra_shared=None)
 
       Split the parameters into ``(shared_config, spatial_config)`` for
-      :py:class:`~spased.models.jax_scene_model.JaxSceneModel`.
+      :py:class:`~spased.models.jax_scene_model.Model`.
 
       :param spatial: Names of parameters that vary per pixel.
       :param dict free: ``{name: prior}`` of parameters to fit.
@@ -104,7 +104,7 @@ The model
 
 .. py:class:: SpectralOutput
 
-   The result of :py:meth:`SpectralModel.evaluate`.
+   The result of :py:meth:`ModelComponents.evaluate`.
 
    .. py:attribute:: wave
 
@@ -132,7 +132,7 @@ The model
 
 .. py:function:: as_spectral_model(sps, backend=None)
 
-   Return ``sps`` if it is a :py:class:`SpectralModel`, or wrap a legacy
+   Return ``sps`` if it is a :py:class:`ModelComponents`, or wrap a legacy
    emulator basis in one.
 
 Stellar emission
@@ -705,7 +705,7 @@ Presets (``spased.spectral.presets``)
 
 .. py:function:: prospector_alpha(zred, backend="fsps_bins", table=None, nebular="auto", speculator_dir=None, max_resolution=500, agn=True, spatial=..., free=None, init=None, expect=None, sps_kwargs=None, auto_build=True)
 
-   The Prospector-α model: ``(SpectralModel, shared_config, spatial_config)``.
+   The Prospector-α model: ``(ModelComponents, shared_config, spatial_config)``.
    ``backend`` is ``"fsps_bins"`` (FSPS tables) or ``"speculator"``;
    ``nebular`` is ``"auto"`` (FSPS tables for this IMF), ``"shipped"`` or a
    table stem.

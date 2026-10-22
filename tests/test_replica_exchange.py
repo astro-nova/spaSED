@@ -651,10 +651,11 @@ LOGAGE = np.linspace(5.5, 10.1, 40)
 def _make_scene(tmp_path, monkeypatch, spatial):
     pytest.importorskip("sedpy")
     from spased.spectral import data, DustAttenuation
-    from spased.spectral.base import SpectralModel
+    from spased.spectral.base import ModelComponents
     from spased.spectral.ssp import SSPStars
     from spased.spectral.sfh import DelayedTauSFH
-    from spased.models import JaxSceneModel, PixelGrid, priors
+    from spased import priors
+    from spased.models import Model, PixelGrid
     from spased.observation.image_observation import ImageObservation
     monkeypatch.setenv("SPASED_DATA", str(tmp_path))
     lw = np.log10(WAVE)[None, None, :]
@@ -667,7 +668,7 @@ def _make_scene(tmp_path, monkeypatch, spatial):
                          mass_surviving=np.full((3, 40), 0.8), lbol=np.ones((3, 40)),
                          log_qh=np.full((3, 40), 45.0)),
                     {"schema": {"name": "fsps_ssp_grid", "version": 1}, "imf_type": 1})
-    sm = SpectralModel([SSPStars("smooth", basis="ssp", sfh=DelayedTauSFH()),
+    sm = ModelComponents([SSPStars("smooth", basis="ssp", sfh=DelayedTauSFH()),
                         DustAttenuation("calzetti")])
     shared, spatial = sm.scene_configs(
         spatial=spatial,
@@ -684,7 +685,7 @@ def _make_scene(tmp_path, monkeypatch, spatial):
     bands = ("sdss_g0", "sdss_r0", "sdss_i0")
     obs = [ImageObservation(np.full((3, 3), 1e-9), np.full((3, 3), 1e-10),
                             np.zeros((3, 3), bool), f, psf, 0.1, 0.1) for f in bands]
-    model = JaxSceneModel(shared, spatial, grid, verbose=False)
+    model = Model.from_configs(shared, spatial, grid, components=sm, verbose=False)
     pred, _ = model.predict(model.theta, obs, sps=sm)
     obs = [ImageObservation(np.asarray(p, dtype=float), 0.02 * np.asarray(p, dtype=float),
                             np.zeros((3, 3), bool), f, psf, 0.1, 0.1)
@@ -710,9 +711,9 @@ SCENE = dict(n_replicas=5, warmup_rounds=(4,), step_adapt_sweeps=4, batch_size=4
 def test_scene_replica_exchange_with_tempered_preconditioners(scene):
     from spased.fitting import (run_replica_exchange, build_tempered_preconditioners,
                                 pt_report)
-    from spased.priors import GMRFPrior
+    from spased.priors import ContinuityPrior
     model, obs, sm = scene
-    priors = GMRFPrior({"tage": 10.0, "dust2": 10.0})
+    priors = ContinuityPrior({"tage": 0.85, "dust2": 0.22})   # widths of the former lambda = 10
     pcs = build_tempered_preconditioners(obs, model, sm, spatial_priors=priors,
                                          betas=(1.0, 0.01), patch=2, verbose=0)
     assert [p["beta"] for p in pcs] == [1.0, 0.01]
@@ -744,9 +745,9 @@ def test_scene_shared_kernel_reproduces_each_band(scene):
     from spased.fitting import build_tempered_preconditioners
     from spased.fitting.jax_pt import _scene_target
     from spased.fitting.prior_draws import _as_prior_set
-    from spased.priors import GMRFPrior
+    from spased.priors import ContinuityPrior
     model, obs, sm = scene
-    priors = _as_prior_set(GMRFPrior({"tage": 10.0, "dust2": 10.0}))
+    priors = _as_prior_set(ContinuityPrior({"tage": 0.85, "dust2": 0.22}))
     pcs = build_tempered_preconditioners(obs, model, sm, spatial_priors=priors,
                                          betas=(1.0, 0.01), patch=2, verbose=0)
     target, _ = _scene_target(obs, model, sm, priors, pcs, slice_moves=None, verbose=0)
@@ -775,7 +776,7 @@ def test_scene_reference_without_unsampleable_prior(scene):
     """A spatial prior with no exact sampler leaves the reference and is
     tempered with the likelihood instead of being dropped."""
     from spased.fitting import run_replica_exchange
-    from spased.priors import GMRFPrior, SpatialPrior
+    from spased.priors import ContinuityPrior, SpatialPrior
 
     class Pull(SpatialPrior):
         def log_prior(self, params, layout):
@@ -783,7 +784,7 @@ def test_scene_reference_without_unsampleable_prior(scene):
 
     model, obs, sm = scene
     res = run_replica_exchange(obs, model, sm,
-                               spatial_priors=[GMRFPrior({"tage": 10.0}), Pull()],
+                               spatial_priors=[ContinuityPrior({"tage": 0.85}), Pull()],
                                preconditioners="identity", slice_moves=None,
                                num_sweeps=4, verbose=0, **SCENE)
     assert "without Pull" in res["reference"]
@@ -850,7 +851,8 @@ def test_production_ladder_settings_and_manifest(scene_shared):
     assert s["hmc_length_scale"] == PRODUCTION_SETTINGS["hmc_length_scale"]
     assert s["slices"] and s["slice_patterns_per_sweep"] >= 1
     m = res["manifest"]
-    assert m["overrides"] == {"n_replicas": 5, "batch_size": 4}
+    assert m["overrides"] == {"n_replicas": 5, "batch_size": 4, "warmup_rounds": (16,),
+                              "step_adapt_sweeps": 8, "max_tree_depth": 3}
     assert m["target"]["reference"].startswith("exact joint prior")
     assert set(m["target"]["free_shared"]) == {"tage", "tau"}
     stack = m["coordinates"]["bands"][0]["stack"]

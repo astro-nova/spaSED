@@ -98,10 +98,10 @@ The examples in this guide assume these imports and helpers:
 .. code-block:: python
 
    import numpy as np
-   from spased.priors import TopHat, ClippedNormal, GMRFPrior, RadialAGNPrior
-   from spased.models import JaxSceneModel, PixelGrid, initialize_logmass_from_image
+   from spased.priors import TopHat, ClippedNormal, ContinuityPrior, RadialDecayPrior
+   from spased.models import Model, PixelGrid, initialize_logmass_from_image
    from spased.observation import ImageObservation
-   from spased.spectral import (SpectralModel, SSPStars, DelayedTauSFH, age_of_universe_yr,
+   from spased.spectral import (ModelComponents, SSPStars, DelayedTauSFH, age_of_universe_yr,
                                 SpeculatorContinuum, presets,
                                 NebularLines, NebularContinuum, DustAttenuation,
                                 DustEmission, AGNTorus, AGNDisk, AGNLines, AGNBroadLines)

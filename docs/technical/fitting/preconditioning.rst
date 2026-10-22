@@ -314,10 +314,10 @@ It was enabled per parameter with ``whiten_gmrf={name: λ}``; the option was
 retired on 2026-10-16 (it made the geometry of the likelihood-dominated fits
 worse; git history has it). Two points determined how well it worked:
 
-* **The strength must match the prior.** The whitening :math:`\lambda` should
-  equal the ``GMRFPrior`` strength of that parameter (the same dimensionless
-  value; both are converted to :math:`\lambda/s^2` with the same prior scale
-  :math:`s`); that is what makes the decorrelation exact. The prior is still evaluated on the un-whitened map, so
+* **The strength must match the prior.** The whitening precision should
+  equal the continuity prior's precision of that parameter (then
+  :math:`\lambda/s^2` with the former dimensionless :math:`\lambda`, now
+  :math:`1/\sigma^2`); that is what makes the decorrelation exact. The prior is still evaluated on the un-whitened map, so
   a mismatch (or any choice of :math:`v_0`) affects only the efficiency, never
   the posterior.
 * **Whitening acts on the unconstrained coordinate.** The whitened slice

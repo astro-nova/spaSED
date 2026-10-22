@@ -6,12 +6,12 @@ build one and print its description:
 
 .. code-block:: python
 
-   from spased.spectral import (SpectralModel, SSPStars, DelayedTauSFH,
+   from spased.spectral import (ModelComponents, SSPStars, DelayedTauSFH,
                                 NebularLines, NebularContinuum, DustAttenuation)
    from spased.spectral.builders.fsps import resolve_nebular
 
    neb = resolve_nebular()
-   sm = SpectralModel([SSPStars(basis="ssp", sfh=DelayedTauSFH()),
+   sm = ModelComponents([SSPStars(basis="ssp", sfh=DelayedTauSFH()),
                        NebularLines(table=neb["lines"]), NebularContinuum(table=neb["cont"]),
                        DustAttenuation("calzetti")])
    print(sm.describe())

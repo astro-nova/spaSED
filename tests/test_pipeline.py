@@ -1,11 +1,10 @@
-"""The global-sampling pipeline (spased.fitting.pipeline) and its numpy pieces.
+"""The six-stage pipeline (spased.fitting stages and engine) and its numpy pieces.
 
-Unit tests with known answers for the kinetic-set rule (spased.fitting.msm)
-and the weight machinery (spased.fitting.hierarchy); then the benchmark-free
-end-to-end smoke test on the toy scene of test_replica_exchange.py: every
-stage, a stop and resume between stages, sample storage, weight
-normalization and partition coverage (the readiness gate of
-todo/cleanup_review.md, C4-C6).
+Unit tests with known answers for the kinetic-set rule (spased.fitting.msm),
+the weight machinery (spased.fitting.hierarchy), the sampling configuration
+and the per-sweep store; then the benchmark-free end-to-end smoke test on the
+toy scene of test_replica_exchange.py: every stage, a stop and resume between
+stages, unthinned sample storage, weight normalization and partition coverage.
 """
 import numpy as np
 import pytest
@@ -193,37 +192,101 @@ def test_leaf_log_z_and_weights():
 jax = pytest.importorskip("jax")
 pytest.importorskip("blackjax")
 
-SMOKE = dict(integrated=False, lift_maxiter=20, n_explore=40, keep_ladder_every=4, keep_every=2,
-             n_disc_lanes=4, n_disc=40, disc_burn=5, disc_keep_every=2, msm_lag=1, tica_lag=1,
-             n_micro=6, n_cross=1, dwell=1, acc_min=0.8, n_anchor_lanes=4, chunk=10,
-             min_settle=10, max_settle=20, anchor_tol=1e9, ladder_tol=1e9, min_tours=0, n_prod=10,
-             sample_every=2, block=5, n_boot=5, ladder_patience=20, overlap_min=0.0,
-             dominance_boot=5, n_heat_lanes=2, min_candidate_lanes=6)
-LADDER = dict(n_replicas=5, warmup_rounds=(16,), step_adapt_sweeps=8, batch_size=4,
-              max_tree_depth=3)
+SMOKE = {
+    "initialization": {"lift_maxiter": 20},
+    "exploration": {"n_explore": 40, "n_disc_lanes": 4, "n_disc": 40, "disc_burn": 5,
+                    "pool_stride": 2, "n_heat_lanes": 2, "min_candidate_lanes": 6,
+                    "splitting": {"msm_lag": 1, "tica_lag": 1, "n_micro": 6, "n_cross": 1,
+                                  "dwell": 1, "acc_min": 0.8}},
+    "sampling": {"n_anchor_lanes": 4, "chunk": 10, "min_settle": 10, "max_settle": 20,
+                 "anchor_tol": 1e9, "ladder_tol": 1e9, "min_tours": 0, "n_prod": 10,
+                 "ladder_patience": 20, "overlap_min": 0.0, "dominance_boot": 5},
+    "uncertainty": {"block": 5, "n_boot": 5, "n_windows": 2},
+    "kernel": {"n_replicas": 5, "batch_size": 4, "max_tree_depth": 3},
+    "warmup": {"rounds": [16], "step_adapt_sweeps": 8},
+    "preconditioners": {"betas": [1.0, 0.01], "patch": 2},
+    "storage": {"min_free_gb": 0.0},
+}
+
+
+def _merge(a, b):
+    out = dict(a)
+    for k, v in b.items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and k in out else v
+    return out
+
+
+def _config(wd, over=None):
+    from spased.fitting import BasicConfig, SamplingConfig, PipelineConfig
+    return PipelineConfig(BasicConfig(workdir=wd),
+                          SamplingConfig.from_dict(_merge(SMOKE, over or {})))
+
+
+def _through_warmup(model, obs, sm, wd, cfg):
+    from spased.fitting import prepare_model, fit_integrated, initialize_model, warmup
+    prepared = prepare_model(obs, model=model, workdir=wd, emulator="none", config=cfg)
+    integ = fit_integrated(prepared, source=None)
+    init = initialize_model(prepared, integ, method="configured")
+    assert init.adjusted.shape == (1, model.ndim)
+    return warmup(init)
+
+
+def test_sampling_config_refuses_unknown_and_mistyped_keys():
+    from spased.fitting import SamplingConfig
+    with pytest.raises(KeyError):
+        SamplingConfig.from_dict({"exploration": {"n_explor": 10}})
+    with pytest.raises(TypeError):
+        SamplingConfig.from_dict({"kernel": {"metric_rank": "16"}})
+    with pytest.raises(ValueError):
+        SamplingConfig.from_dict({"storage": {"save_every_step": False}})
+    c = SamplingConfig.from_dict({"kernel": {"n_replicas": 12}})
+    assert c.production_settings()["n_replicas"] == 12
+    assert c.differences(SamplingConfig.load_default()) == ["kernel.n_replicas"]
+
+
+def test_sample_store_appends_every_sweep_and_resumes_without_duplicates(tmp_path):
+    pytest.importorskip("h5py")
+    from spased.fitting.storage import SampleStore, read_run, read_refs
+    path = str(tmp_path / "s.h5")
+    st = SampleStore(path, "run", flush_every=3)
+    st.begin(0, ndim=2, summary_names=["a"])
+    betas = np.array([0.0, 0.5, 1.0])
+    for k in range(7):
+        st.append("production", -1, betas, k, k, np.full((3, 2), k), np.arange(3.0),
+                  np.zeros((3, 1)), np.arange(3), np.ones(3), np.zeros(3, bool), 0.1)
+    st.flush()
+    st2 = SampleStore(path, "run")
+    st2.begin(5, ndim=2)                       # the checkpoint being resumed had 5 sweeps
+    rec = read_run([path], "run", ("theta",), slots=2)
+    np.testing.assert_array_equal(rec["prod_index"], np.arange(5))
+    np.testing.assert_array_equal(rec["theta"][:, 0], np.arange(5))
+    th = read_refs([path], {"run": np.array(["run"] * 3), "prod_index": np.array([4, 1, 4]),
+                            "slot": np.array([1, 2, 0])})
+    np.testing.assert_array_equal(th[:, 0], [4, 1, 4])
 
 
 def test_futility_rule_and_colder_starts():
     """A flat disagreement far beyond tolerance is futile, a shrinking one is
     not; restricted-run starts come from the hottest rung not hotter than the
     slot (never a hot state at a cold slot)."""
-    from spased.fitting import pipeline as pl
+    from spased.fitting.engine import Engine
+    from spased.fitting import SamplingConfig
 
     class Fake:
-        S = dict(pl.PIPELINE_SETTINGS)
+        S = SamplingConfig.load_default().engine_settings()
 
     f, key = Fake(), ("segment", 1)
     f.ST = {"log": [(key, 300 + 100 * i, {"d": 330.0 - i, "se": 3.0}) for i in range(5)]}
-    assert pl._Pipeline.futile(f, key)
+    assert Engine.futile(f, key)
     f.ST = {"log": [(key, 300 + 100 * i, {"d": 330.0 * 0.6 ** i, "se": 3.0}) for i in range(5)]}
-    assert pl._Pipeline.futile(f, key) is None
+    assert Engine.futile(f, key) is None
     f.ST = {"log": [(key, 300, {"d": 330.0, "se": 3.0})]}
-    assert pl._Pipeline.futile(f, key) is None                # too few checks
+    assert Engine.futile(f, key) is None                # too few checks
     sb = np.array([0.0065, 0.0466, 0.28, 0.28, 1.0, 1.0])
     q = np.arange(6)
-    np.testing.assert_array_equal(pl._Pipeline.nearest_colder(f, q, 0.3, sb), [4, 5])
-    np.testing.assert_array_equal(pl._Pipeline.nearest_colder(f, q, 0.28, sb), [2, 3])
-    np.testing.assert_array_equal(pl._Pipeline.nearest_colder(f, q[:2], 0.5, sb), [1])
+    np.testing.assert_array_equal(Engine.nearest_colder(f, q, 0.3, sb), [4, 5])
+    np.testing.assert_array_equal(Engine.nearest_colder(f, q, 0.28, sb), [2, 3])
+    np.testing.assert_array_equal(Engine.nearest_colder(f, q[:2], 0.5, sb), [1])
 
 
 @pytest.fixture
@@ -233,26 +296,32 @@ def toy(tmp_path, monkeypatch):
 
 
 def test_pipeline_single_region_with_resume(toy, tmp_path, monkeypatch):
-    """Stops after exploration (simulated), resumes, ends with one region,
-    weight 1 and the exploration's beta = 1 samples."""
-    from spased.fitting import pipeline as pl
+    """Six stages; exploration stops (simulated) and resumes; one region,
+    weight 1, every exploration sweep stored and referenced; saved results
+    are read back instead of recomputed."""
+    from spased.fitting import engine as en, explore, sample, load_result, FitResult
     model, obs, sm = toy
     wd = str(tmp_path / "pipe")
-    monkeypatch.setattr(pl, "kinetic_sets", lambda trajs, **kw: _fake_sets(trajs, 1))
-    real = pl._Pipeline.discover
-    monkeypatch.setattr(pl._Pipeline, "discover", lambda self: False)
-    first = pl.run_scene_pipeline(obs, model, sm, workdir=wd, settings=SMOKE,
-                                  ladder_kwargs=LADDER, verbose=0)
-    assert first["status"] == "stopped" and first["stage"] == "discover"
-    monkeypatch.setattr(pl._Pipeline, "discover", real)
-    res = pl.run_scene_pipeline(obs, model, sm, workdir=wd, ladder_kwargs=LADDER, verbose=0)
-    assert res["status"] == "done" and res["complete"]
-    assert res["weights"] == {0: 1.0}
-    assert res["samples"].shape[1] == model.ndim and len(res["samples"]) > 0
-    np.testing.assert_allclose(res["sample_weight"].sum(), 1.0)
-    assert res["manifest"]["partition"]["single"]
-    again = pl.load_pipeline_result(wd)
-    np.testing.assert_array_equal(again["samples"], res["samples"])
+    cfg = _config(wd)
+    adapted = _through_warmup(model, obs, sm, wd, cfg)
+    assert adapted.status == "finished" and adapted.summary_info["finished"]
+    monkeypatch.setattr(en, "kinetic_sets", lambda trajs, **kw: _fake_sets(trajs, 1))
+    real = en.Engine.discover
+    monkeypatch.setattr(en.Engine, "discover", lambda self: False)
+    first = explore(adapted)
+    assert first.status == "stopped"
+    monkeypatch.setattr(en.Engine, "discover", real)
+    disc = explore(adapted)
+    assert disc.status == "finished" and disc.readiness["n_candidates"] == 1
+    fit = sample(disc)
+    assert isinstance(fit, FitResult) and fit.complete
+    assert fit.combined["weights"] == {0: 1.0}
+    th = fit.samples()
+    assert th.shape == (SMOKE["exploration"]["n_explore"], model.ndim)   # every sweep
+    np.testing.assert_allclose(fit.sample_weight.sum(), 1.0)
+    again = load_result(wd, 6)
+    np.testing.assert_array_equal(again.samples(), th)
+    assert sample(disc).created == fit.created           # read back, not recomputed
 
 
 def _fake_sets(trajs, n_sets):
@@ -271,60 +340,66 @@ def test_pipeline_two_regions_end_to_end(toy, tmp_path, monkeypatch, reuse):
     """Two (stand-in) kinetic sets at beta = 1: tree, frozen regions that
     partition the states, anchors and segments (from the exploration ladder,
     or restricted runs), weights that sum to 1 and per-sample weights over the
-    stored cold samples."""
-    from spased.fitting import pipeline as pl
-    from spased.fitting.jax_pt import _region_inside_np
+    stored cold samples; changed freezing rules rerun from the stored lanes."""
+    from spased.fitting import engine as en, explore, sample
+    from spased.fitting.results import _stage_path
     model, obs, sm = toy
     wd = str(tmp_path / "pipe2")
-    monkeypatch.setattr(pl, "kinetic_sets", lambda trajs, **kw: _fake_sets(trajs, 2))
-    extra = (dict(ladder_min_frames=4) if reuse == "ladder"
-             else dict(ladder_min_frames=10 ** 6))         # no coverage: restricted runs alongside
+    monkeypatch.setattr(en, "kinetic_sets", lambda trajs, **kw: _fake_sets(trajs, 2))
     # acc_min 0: the stand-in median split on 4 toy lanes is a poor held-out classification
     # problem (0.56-0.74 by lane); this test checks the stages' plumbing, not the classifier
-    # (test_freeze_split_and_region_constraints_partition does)
-    res = pl.run_scene_pipeline(obs, model, sm, workdir=wd, settings=dict(SMOKE, acc_min=0.0, **extra),
-                                ladder_kwargs=LADDER, verbose=0)
-    assert res["status"] == "done"
-    part = res["partition"]
+    over = {"exploration": {"splitting": {"acc_min": 0.0}},
+            "sampling": {"ladder_min_frames": 4 if reuse == "ladder" else 10 ** 6}}
+    cfg = _config(wd, over)
+    adapted = _through_warmup(model, obs, sm, wd, cfg)
+    disc = explore(adapted)
+    assert disc.status == "finished", disc.assessment
+    fit = sample(disc)
+    res = fit.combined
+    part = disc.partition
     assert "incomplete" not in part, part["incomplete"]
     leaves = part["leaves"]
     assert len(leaves) >= 2, f"the stand-in split did not freeze: {part.get('collapsed')}"
-    # partition coverage: every kept discovery state lies in exactly one leaf region
-    pipe = pl._Pipeline(obs, model, sm, None, wd, None, LADDER, None, 0)
-    _, kept = pipe.frames()
+    # partition coverage: every pooled discovery state lies in exactly one leaf region
+    files = {"warmup": _stage_path(wd, 4), "exploration": _stage_path(wd, 5),
+             "sampling": _stage_path(wd, 6)}
+    eng = en.Engine(obs, model, sm, None, str(tmp_path / "pipe2" / "restart" / "engine"), files,
+                    {}, {})
+    _, kept = eng.frames()
     S = kept["S"].reshape(-1, kept["S"].shape[-1])
     V = kept["V"].reshape(-1)
-    inside = np.stack([pl._inside(part["regions"][l], S, V) for l in leaves])
+    inside = np.stack([en._inside(part["regions"][l], S, V) for l in leaves])
     assert np.all(inside.sum(0) == 1)
     sources = set(res.get("sources", {}).values()) - {"empty", None}
     if res["complete"] and sources:
         assert sources == ({"ladder"} if reuse == "ladder" else {"runs"}), res["sources"]
     if res["complete"]:
         assert abs(sum(res["weights"].values()) - 1) < 1e-9
-        np.testing.assert_allclose(res["sample_weight"].sum(), 1.0)
-        assert res["samples"].shape == (len(res["sample_leaf"]), model.ndim)
+        np.testing.assert_allclose(fit.sample_weight.sum(), 1.0)
+        assert fit.samples().shape == (len(res["sample_leaf"]), model.ndim)
         for l in leaves:
             assert np.any(res["sample_leaf"] == l)
     else:
         assert res["weights"] is None and res["unresolved"]
-    st = pl._load(pl.os.path.join(wd, "pipeline_state.pkl"))
+    st = eng.ST
     assert st["confirm"] is not None and st["partition"]["confirm_labels"].shape[1] == len(
         st["confirm"]["lane_cand"])                     # min_candidate_lanes 6 > 4 discovery lanes
     if reuse == "runs":
-        # rerun from the frozen regions on the stored data with an impossible accuracy
-        # threshold: the root collapses -> one coarse region, gated in stage 4 on the
-        # exploration ladder's mixing between its candidates (no earlier GPU stage repeated)
-        again = pl.run_scene_pipeline(obs, model, sm, workdir=wd,
-                                      settings={"acc_min": 1.01, "ladder_min_frames": 4},
-                                      ladder_kwargs=LADDER, restart_from="freeze", verbose=0)
-        assert again["status"] == "done"
-        part = again["partition"]
+        # changed freezing rule (impossible accuracy) on the stored lanes: the root collapses ->
+        # one coarse region, gated in stage 6 on the exploration ladder's mixing between its
+        # candidates (no earlier GPU stage repeated)
+        cfg2 = _config(wd, _merge(over, {"exploration": {"splitting": {"acc_min": 1.01}},
+                                         "sampling": {"ladder_min_frames": 4}}))
+        disc2 = explore(adapted, config=cfg2)
+        part = disc2.partition
         root = part["root"]
         assert part["coarse_root"] and not part["single"] and part["leaves"] == [root]
+        fit2 = sample(disc2, config=cfg2)
+        again = fit2.combined
         if again["complete"]:
-            assert again["weights"] == {root: 1.0} and len(again["samples"]) > 0
+            assert again["weights"] == {root: 1.0} and len(fit2.samples()) > 0
             assert again["sources"][f"mix {root}"] == "ladder"
         else:
             assert again["unresolved"] == [f"mix {root}"]
-        st = pl._load(pl.os.path.join(wd, "pipeline_state.pkl"))
+        st = en._load(str(tmp_path / "pipe2" / "restart" / "engine" / "pipeline_state.pkl"))
         assert st["restarts"][-1]["stage"] == "freeze" and st["settings"]["acc_min"] == 1.01

@@ -265,7 +265,7 @@ Parameters
 
 Every curve has ``dust2``, the :math:`\tau_V` of the diffuse screen, usually
 spatial with ``TopHat(mini=0, maxi=4)``, started at 0.3 rather than on the
-bound, and with little or no GMRF smoothing (dust is patchy). Every curve also
+bound, and with little or no continuity prior (dust is patchy). Every curve also
 has the birth-cloud and AGN screen parameters, ``dust_ratio`` (or ``dust1``),
 ``dust1_index``, ``dust4`` and ``dust4_index``. Only the curves with a slope
 have ``dust_index``, and only some have a bump or :math:`R_V`. Each curve page

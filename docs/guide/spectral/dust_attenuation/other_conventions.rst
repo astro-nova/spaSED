@@ -11,13 +11,13 @@ Create
 
    from spased.spectral import cf00_dust_derived, bagpipes_dust_derived
 
-   sm = SpectralModel([..., DustAttenuation("power_law", birth="dust1"),
+   sm = ModelComponents([..., DustAttenuation("power_law", birth="dust1"),
                        cf00_dust_derived()])                  # tau_V_total, mu
    from spased.spectral import Screen, Parameter
 
    same_curve = Screen(lambda p, xp: p["dust_ratio"] * p["dust2"], "calzetti",
                        params=(Parameter("dust_ratio", 1.0),))
-   sm = SpectralModel([..., DustAttenuation("calzetti", screens={"birth": same_curve}),
+   sm = ModelComponents([..., DustAttenuation("calzetti", screens={"birth": same_curve}),
                        bagpipes_dust_derived(type="Calzetti")])   # Av, eta
 
 Parameters

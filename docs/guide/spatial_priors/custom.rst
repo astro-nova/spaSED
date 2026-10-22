@@ -36,7 +36,10 @@ with some scatter:
            r = jnp.hypot(y - yc, x - xc)
            return -0.5 * jnp.sum(((z - self.z0 - self.slope * r) / self.sigma)**2)
 
-   spatial_priors = [GMRFPrior(smoothing={"logmass": 750}), MetallicityGradientPrior()]
+       def parameter_names(self):
+           return ("logzsol",)      # the maps it acts on: one spatial prior per map
+
+   spatial_priors = [ContinuityPrior(pixel_sigma={"logmass": 0.1}), MetallicityGradientPrior()]
 
 It adds to the per-pixel ``logzsol`` prior rather than replacing it.
 ``layout.spec(name).prior`` and ``layout.field_bounds(name)`` give a

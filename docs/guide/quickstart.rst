@@ -25,8 +25,9 @@ model. Five parameters vary from pixel to pixel: ``logmass``, ``logzsol``,
      - What it does
      - Explained in
    * - 1
-     - Load the images, uncertainties, masks and PSFs; build the model grid
-       and one ``ImageObservation`` per band, with filter curves from files
+     - Load the images, uncertainties, masks and PSFs into an
+       ``ObservationSet`` (one ``add_band`` per band, with filter curves from
+       files and explicit flux units); build the model grid
      - :doc:`observations/index`
    * - 2
      - The spectral model: ``SSPStars(basis="ssp", sfh=DelayedTauSFH())``,
@@ -34,31 +35,25 @@ model. Five parameters vary from pixel to pixel: ``logmass``, ``logzsol``,
        ``DustEmission``; ``print(sm.describe())``
      - :doc:`spectral/index`, :doc:`spectral/ssp/delayed_tau`
    * - 3
-     - Spatial priors: GMRF smoothing with λ from the plausible step between
-       neighbours (``lambda_from_pixel_sigma``)
+     - Spatial priors: ``ContinuityPrior(pixel_sigma=...)`` with the plausible
+       step between neighbours in each parameter's own units
      - :doc:`spatial_priors/gmrf`
    * - 4
-     - Parameters: free, spatial, priors (``sm.scene_configs``)
+     - Parameters: free, spatial, priors; ``Model(sm, params, grid,
+       spatial_priors=...)``
      - :doc:`initialization/parameters`
    * - 5
      - Starting values: a ``logmass`` map from the F158 image; build the
-       ``JaxSceneModel``
+       ``Model``
      - :doc:`initialization/mass_map`
    * - 6
      - Checks: ``profile_forward_model``, ``diagnose_posterior``
      - :doc:`fitting/index`
    * - 7
-     - The best fit from several starts (``run_multistart_optimize``)
-     - :doc:`fitting/map`
-   * - 8
-     - The sampler's coordinates (``prepare_sampling``)
-     - :doc:`fitting/preparing`
-   * - 9
-     - Warm-up of one chain per start, ``compare_chains``
-     - :doc:`fitting/warmup`
-   * - 10
-     - Production run
-     - :doc:`fitting/production`
+     - The six stages: ``prepare_model``, ``fit_integrated``,
+       ``initialize_model``, ``warmup``, ``explore``, ``sample``, each with
+       its ``report()``
+     - :doc:`fitting/index`
    * - 11
      - Maps compared with the TNG truth, residual images, an aperture SED;
        the paper figure

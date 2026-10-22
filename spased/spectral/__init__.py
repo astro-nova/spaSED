@@ -2,26 +2,26 @@
 
 Build a model from components (emitters, stages, derived quantities)::
 
-    from spased.spectral import (SpectralModel, SpeculatorContinuum,
+    from spased.spectral import (ModelComponents, SpeculatorContinuum,
                                  NebularLines, AGNDisk, AGNLines,
                                  DustAttenuation)
-    sm = SpectralModel([SpeculatorContinuum(model_dir),
+    sm = ModelComponents([SpeculatorContinuum(model_dir),
                         NebularLines(), AGNDisk(), AGNLines(),
                         DustAttenuation("kc13")])
     print(sm.describe())
 
 or use the emulator for the dust-free stars only and model the rest::
 
-    sm = SpectralModel([SpeculatorContinuum(model_dir, intrinsic=True),
+    sm = ModelComponents([SpeculatorContinuum(model_dir, intrinsic=True),
                         NebularLines(), DustAttenuation("kc13"),
                         DustEmission(), AGNTorus("fagn")])
 
 or exact FSPS stellar spectra from precomputed tables, with a chosen SFH::
 
-    sm = SpectralModel([SSPStars(basis="bins", zred=0.3),       # found or built
+    sm = ModelComponents([SSPStars(basis="bins", zred=0.3),       # found or built
                         NebularLines(), NebularContinuum(),
                         DustAttenuation("salim18"), Casey12()])
-    sm = SpectralModel([SSPStars(basis="ssp", sfh=DelayedTauSFH()), ...])
+    sm = ModelComponents([SSPStars(basis="ssp", sfh=DelayedTauSFH()), ...])
 
 or a named configuration: ``presets.prospector_alpha(zred)``.
 
@@ -54,15 +54,15 @@ from . import presets
 
 
 def as_spectral_model(sps, backend=None):
-    """Return ``sps`` if it is a SpectralModel, else wrap a legacy speculator basis."""
-    if is_spectral_model(sps):
+    """Return ``sps`` if it is a ModelComponents, else wrap a legacy speculator basis."""
+    if is_model_components(sps):
         return sps
     if hasattr(sps, "log_spectrum_batch") and hasattr(sps, "_param_map"):
         cached = getattr(sps, "_as_spectral_model", None)
         if cached is None:
             if backend is None:
                 backend = "jax" if type(sps).__name__.startswith("Jax") else "numpy"
-            cached = SpectralModel([SpeculatorContinuum.from_basis(sps)], backend=backend)
+            cached = ModelComponents([SpeculatorContinuum.from_basis(sps)], backend=backend)
             sps._as_spectral_model = cached
         return cached
-    raise TypeError(f"Cannot build a SpectralModel from {type(sps).__name__}")
+    raise TypeError(f"Cannot build a ModelComponents from {type(sps).__name__}")

@@ -9,7 +9,7 @@ the young-age windows ``w`` ([0,10) and [10,20) Myr).  At runtime::
 ``sfr_young`` and ``logzsol`` are *quantities*: by default they come from the
 stellar emitter (e.g. the speculator SFH), so the nebular emission follows the
 star formation that the stellar templates imply.  Tie them elsewhere with
-``SpectralModel(ties=...)`` (e.g. a free ``log_sfr_young`` parameter).
+``ModelComponents(ties=...)`` (e.g. a free ``log_sfr_young`` parameter).
 
 Interpolation is linear in ln(L) within the grid and clamped at its edges
 (no extrapolation, like FSPS); gradients are piecewise constant.

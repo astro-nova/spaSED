@@ -22,7 +22,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from spased.spectral import (
-  AGNDisk, AGNTorus, Derived, DustEmission, SpectralModel,
+  AGNDisk, AGNTorus, Derived, DustEmission, ModelComponents,
   continuity_ln_sfrs, zred_to_agebins,
 )
 from spased.spectral.attenuation import curve_tau
@@ -138,7 +138,7 @@ def agn_disk():
         ("powerlaw", -0.44, r"power law: $\alpha_\nu=-0.44$", "--"),
         ("powerlaw", 0.3, r"power law: $\alpha_\nu=+0.3$", ":"),
     ]:
-        sm = SpectralModel([AGNDisk(template=template)], wave=wave)
+        sm = ModelComponents([AGNDisk(template=template)], wave=wave)
         p = {"log_lagn_5500": 0.0}
         if alpha is not None:
             p["agn_alpha_nu"] = alpha
@@ -154,7 +154,7 @@ def agn_disk():
 
 def torus():
     wave = np.geomspace(1e4, 1e7, 1000)
-    sm = SpectralModel([AGNTorus()], wave=wave)
+    sm = ModelComponents([AGNTorus()], wave=wave)
     fig, ax = plt.subplots(figsize=(8, 3.8), layout="constrained")
     for tau, style in zip([5, 20, 100], ["-", "--", ":"]):
         lnu = sm.evaluate({"log_ltorus": 0.0, "agn_tau": tau}, n_pix=1).lnu[0]
@@ -216,7 +216,7 @@ def dust_emission():
         lambda p, q, xp: {"L_absorbed": xp.ones(1),
                           "tau_diffuse": lambda w: xp.zeros((1, len(w)))},
         outputs_quantities=["L_absorbed", "tau_diffuse"], name="heating")
-    sm = SpectralModel([heating, DustEmission()], wave=wave)
+    sm = ModelComponents([heating, DustEmission()], wave=wave)
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.8), layout="constrained")
     variants = [
         [{"duste_umin": u} for u in [0.1, 1, 25]],

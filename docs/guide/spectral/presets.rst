@@ -24,7 +24,8 @@ source:
    sm, shared, spatial = presets.prospector_alpha(zred=1.2)                      # FSPS tables
    sm, shared, spatial = presets.prospector_alpha(zred=1.2, backend="speculator",
                                                   speculator_dir=MODEL_DIR)
-   model = JaxSceneModel(shared, spatial, grid)
+   model = Model.from_configs(shared, spatial, grid, components=sm,
+                              spatial_priors=spatial_priors)
 
 With ``backend="fsps_bins"`` (default), the stars are FSPS's own spectra of
 the Prospector-α bins at ``zred``, which reproduce Prospector's

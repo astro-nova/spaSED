@@ -44,7 +44,7 @@ reference to ``beta = 1``), per-pair rejection rates and ``Lambda``, and
 regional-summary traces per temperature.
 
 :func:`replica_exchange` is the generic core (target given as functions);
-:func:`run_replica_exchange` builds the target for a :class:`JaxSceneModel`;
+:func:`run_replica_exchange` builds the target for a :class:`Model`;
 :mod:`spased.fitting.production` fixes the production settings. Fixed-beta
 lanes (``exchange=False`` from :func:`fixed_temperature_start`) and frozen
 regions (``region=``) serve the hierarchical weights. The development hooks
@@ -712,7 +712,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                      keep_warmup_states=0, shared_kernel=True,
                      exchange=True, region="inherit",
                      stop_after_sweeps=None, call_start=None, compilation_cache=True,
-                     progress=True, rng_seed=0, verbose=1):
+                     progress=True, rng_seed=0, sweep_store=None, final_report=True,
+                     verbose=1):
     """Adaptive non-reversible replica exchange on a generic target.
 
     The generic defaults (NUTS, no metric adaptation) suit small targets; the
@@ -891,12 +892,24 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         warmup ends).
     compilation_cache : bool
         Turn on JAX's persistent compilation cache when none is configured.
-    progress : bool
-        tqdm bars and the closing report (with ``verbose >= 1``). False for
-        short chunked calls inside a larger loop that shows its own bar
-        (notes such as compilations still print).
+    progress : bool or "transient"
+        tqdm bars (with ``verbose >= 1``): sweeps completed of the current
+        round or production call, with the measured time remaining for it.
+        ``"transient"``: bars disappear when done (chunked calls inside a
+        larger loop). False: none (notes such as compilations still print).
+    final_report : bool
+        Print :func:`pt_report` after production (with ``progress``).
     result_extras : dict, optional
         Added to every result and checkpoint.
+    sweep_store : :class:`~spased.fitting.storage.SampleStore`, optional
+        Receives every completed sweep, warmup and production (every slot's
+        full physical state after the swaps, ``V``, summaries, identity,
+        acceptance, numerical-failure flags), unthinned; rows written after
+        the checkpoint being resumed are removed at the start of the call,
+        and buffered rows are flushed with every checkpoint. When its disk
+        has too little free space the run stops resumably
+        (``stop_reason="disk"``). ``keep_every`` / ``keep_ladder_every`` then
+        only control the in-memory copies kept in the result.
 
     Returns
     -------
@@ -1269,13 +1282,27 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
     def out_of_time():
         nonlocal overrun
         if stop_after_sweeps is not None and cnt["sweeps"] >= int(stop_after_sweeps):
+            cnt["stop_reason"] = "stop_after_sweeps"
+            return True
+        if sweep_store is not None and not sweep_store.disk_ok():
+            cnt["stop_reason"] = "disk"
+            if lvl >= 1:
+                _note("[replica exchange] pausing: too little free disk space for the sample "
+                      f"store ({sweep_store.path}); free space or move the output and continue")
             return True
         if time_budget is not None:
             el = time.time() - call_start
             if el > float(time_budget):
                 overrun = el - float(time_budget)
+                cnt["stop_reason"] = "time_budget"
                 return True
         return False
+
+    def store_sweep(out, phase, round_index, prod_index):
+        if sweep_store is not None:
+            sweep_store.append(phase, round_index, betas, n_done - 1, prod_index,
+                               np.asarray(TH), out["V"], out["S"], out["identity"],
+                               out["acceptance"], out["divergent"], out["seconds"])
 
     def batch_length(idx):
         """Leapfrog count of one batch: quantile of T_k / eps_k, jittered."""
@@ -1567,11 +1594,14 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                         "key": np.asarray(key), "rng_state": rng.bit_generator.state,
                         "sweep": n_done, "warm": warm}
         out["stopped_early"] = stopped
+        out["stop_reason"] = cnt.get("stop_reason") if stopped else None
         out["budget_overrun"] = float(overrun)
         out.update(extras)
         return out
 
     def save(phase, warm=None):
+        if sweep_store is not None:
+            sweep_store.flush()             # stored rows up to this checkpoint are on disk
         if checkpoint_path:
             tmp = checkpoint_path + ".tmp"
             with open(tmp, "wb") as f:
@@ -1587,6 +1617,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                   + "); continue with continue_from=<this result or the checkpoint>")
 
     n_done = 0 if prev is None else int(prev["state"]["sweep"])
+    if sweep_store is not None:
+        sweep_store.begin(n_done, ndim, names)
     band_of = _assign_bands(betas, band_betas)
     groups = _batches(band_of, batch_size, band_P is not None)
 
@@ -1670,7 +1702,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                     if stop_after_sweeps is not None:
                         end = min(n_sw, s_start + max(int(stop_after_sweeps)
                                                       - cnt["sweeps"], 0))
-                    rbar = tqdm(total=end, initial=s_start,
+                    rbar = tqdm(total=end, initial=s_start, leave=progress != "transient",
                                 desc=(f"PT round {r} ({N} replicas"
                                       + (f", stops at sweep {end} of {n_sw}" if end < n_sw
                                          else "") + ")" if respace
@@ -1704,6 +1736,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
                 collect_now = buf is not None and respace and s >= n_sw // 2
                 out = run_sweep(n_done, da, hmc_now, buf if collect_now else None)
                 n_done += 1
+                store_sweep(out, "warmup", r, -1)
                 t_round += out["seconds"]
                 timing["warmup"] += out["seconds"] - out["compile_seconds"]
                 for k in _TRACE_KEYS:
@@ -1902,7 +1935,8 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
             n_bar = int(num_sweeps)
             if stop_after_sweeps is not None:
                 n_bar = min(n_bar, max(int(stop_after_sweeps) - cnt["sweeps"], 0))
-            bar = tqdm(total=n_bar, desc=f"replica exchange ({len(betas)} replicas)")
+            bar = tqdm(total=n_bar, desc=f"replica exchange ({len(betas)} replicas)",
+                       leave=progress != "transient")
         except ImportError:
             pass
     if use_hmc and int(num_sweeps) > 0 and T_hmc is None:
@@ -1914,6 +1948,7 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         j = n_prod0 + s                       # production sweep index
         out = run_sweep(n_done, None, use_hmc)
         n_done += 1
+        store_sweep(out, "production", -1, j)
         timing["production"] += out["seconds"] - out["compile_seconds"]
         cnt["round_trips"] += out["trip"]
         if out["tour"]:
@@ -1950,9 +1985,12 @@ def replica_exchange(target, init_theta=None, n_replicas="auto", initial_replica
         bar.close()
     result = make_result("production")
     save("production")
+    if sweep_store is not None:
+        sweep_store.close()
     if stopped:
         stop_message("production")
-    if lvl >= 1 and progress and int(num_sweeps) > 0 and len(rec["V"]) and exchange:
+    if (lvl >= 1 and progress and final_report and int(num_sweeps) > 0 and len(rec["V"])
+            and exchange):
         # (fixed-temperature runs have no ladder, tours or beta = 1 stream to report)
         pt_report(result)
     return result
@@ -2070,26 +2108,26 @@ def _scene_reference(model, spatial_priors, reference):
     """Spatial priors of the reference ``q`` and those left to the ratio.
 
     ``q`` is the joint prior when its draws are exact. Otherwise ``q`` keeps
-    the GMRF priors and the radial priors on parameters without a GMRF, and
-    the other spatial priors move into ``V`` (``ln p - ln q``), tempered
-    with the likelihood. Anything still not exactly sampleable is an
-    explicit implementation requirement.
+    the continuity priors and the radial priors on parameters without a
+    continuity prior, and the other spatial priors move into ``V`` (``ln p -
+    ln q``), tempered with the likelihood. Anything still not exactly
+    sampleable is an explicit implementation requirement.
     """
-    from .prior_draws import _exact_prior_plan, _gmrf_smoothing, _is_a
-    from ..priors.gmrf_prior import GMRFPrior
-    from ..priors.agn_prior import RadialAGNPrior
+    from .prior_draws import _exact_prior_plan, _continuity_precision, _is_a
+    from ..priors.continuity_prior import ContinuityPrior
+    from ..priors.radial_prior import RadialDecayPrior
     plan, reason = _exact_prior_plan(model, spatial_priors)
     if plan is not None:
         return spatial_priors, [], "exact joint prior draws (q = prior)"
     if reference == "prior":
         raise NotImplementedError(f"exact prior draws do not apply ({reason})")
-    smoothing = _gmrf_smoothing(spatial_priors, model)
+    precision = _continuity_precision(spatial_priors, model)
     kept, omitted = [], []
     for p in (spatial_priors.priors if spatial_priors is not None else []):
-        if _is_a(p, GMRFPrior):
+        if _is_a(p, ContinuityPrior):
             kept.append(p)
-        elif _is_a(p, RadialAGNPrior) and not any(
-                smoothing.get(n, 0.0) > 0 for n in p.param_names):
+        elif _is_a(p, RadialDecayPrior) and not any(
+                np.any(np.asarray(precision.get(n, 0.0)) > 0) for n in p.param_names):
             kept.append(p)
         else:
             omitted.append(p)
@@ -2287,28 +2325,26 @@ _TARGET_CACHE_SIZE = 2
 
 def clear_kernel_cache():
     """Forget the scene targets and compiled kernels kept from earlier
-    :func:`run_replica_exchange` calls. Needed after editing model code in a
-    running session, or after changing the model, observations, priors or
-    preconditioners in place (the reuse check compares objects, not their
-    contents, except ``model.params`` and ``model.theta``)."""
+    :func:`run_replica_exchange` calls (e.g. after editing model code in a
+    running session; changed data, priors or model settings are detected by
+    content and need no clearing)."""
     _TARGET_CACHE.clear()
 
 
 def _target_key(observations, model, sps, spatial_priors, preconditioners, settings):
-    """Identity of a scene target: the objects it closes over (by identity),
-    the model's current parameter values (by content), dtype and settings."""
-    import hashlib
-    h = hashlib.sha1(np.asarray(model.theta, dtype=np.float64).tobytes())
-    params = getattr(model, "params", None) or {}
-    for k in sorted(params):
-        h.update(str(k).encode())
-        try:
-            h.update(np.ascontiguousarray(np.asarray(params[k], dtype=np.float64)).tobytes())
-        except (TypeError, ValueError):
-            h.update(repr(params[k]).encode())
+    """Identity of a scene target by content: the model's definition and
+    reference point, the observations, spectral components, spatial priors,
+    preconditioners and emulator (:mod:`spased.utils.fingerprint`), dtype and
+    settings. A changed flux, mask, PSF, prior or fixed value gives a new key,
+    whether the object was edited in place or replaced."""
+    from ..utils.fingerprint import fingerprint, model_fingerprint, observations_fingerprint
+    key = (model_fingerprint(model, include_state=True),
+           observations_fingerprint(observations), fingerprint(repr(sps)),
+           fingerprint(spatial_priors), fingerprint(preconditioners),
+           str(_float_dtype()), settings)
     objs = (observations, model, sps, spatial_priors, preconditioners,
             getattr(model, "emulator", None))
-    return tuple(id(o) for o in objs) + (h.hexdigest(), str(_float_dtype()), settings), objs
+    return key, objs
 
 
 def _cached_scene_target(observations, model, sps, priors_arg, spatial_priors,
@@ -2320,7 +2356,8 @@ def _cached_scene_target(observations, model, sps, priors_arg, spatial_priors,
     call in this session when it was built from the same objects and
     settings. ``priors_arg``: the spatial priors as passed (the key compares
     objects); ``spatial_priors``: as a prior set."""
-    simple = lambda x: x if x is None or isinstance(x, (str, bool)) else ("id", id(x))
+    from ..utils.fingerprint import fingerprint
+    simple = lambda x: x if x is None or isinstance(x, (str, bool)) else ("content", fingerprint(x))
     settings = (tuple(float(b) for b in precondition_betas), simple(reference), simple(slice_moves),
                 int(slice_patterns_per_sweep), float(slice_width), int(slice_max_steps),
                 simple(regions))
@@ -2335,8 +2372,8 @@ def _cached_scene_target(observations, model, sps, priors_arg, spatial_priors,
         if lvl >= 1:
             print(f"[replica exchange] reference: {extras['reference']}")
             print("[replica exchange] reusing the target and compiled kernels of an earlier "
-                  "call in this session (same model, data, priors and preconditioners; "
-                  "clear_kernel_cache() after editing model code or changing them in place)")
+                  "call in this session (same model, data, priors and preconditioners by "
+                  "content; clear_kernel_cache() after editing model code)")
         return target, extras
     target, extras = _scene_target(
         observations, model, sps, spatial_priors, preconditioners,
@@ -2374,7 +2411,7 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
     Parameters
     ----------
     observations, model, sps, spatial_priors :
-        The scene: image observations, :class:`JaxSceneModel`, spectral
+        The scene: image observations, :class:`Model`, spectral
         model, spatial priors.
     preconditioners : list of dict, "identity" or None
         ``{"beta", "mass_chol", "shared_coupling", "coarse_correction",
@@ -2403,13 +2440,13 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
         from it and checked against the model).
     reuse_kernels : bool
         Keep the target and its compiled kernels for later calls in this
-        session (the last two targets): a call with the same observations,
-        model, sps, spatial priors, preconditioners (e.g. through
-        ``continue_from``) and emulator objects, the same ``model.params`` /
-        ``model.theta`` and settings skips building and recompiling
-        (~4 min per band kernel otherwise). :func:`clear_kernel_cache`
-        forgets them (needed after editing model code in a running session
-        or changing those objects in place).
+        session (the last two targets): a call whose observations, model
+        (definition and ``model.theta``), spectral components, spatial
+        priors, preconditioners and emulator have the same contents
+        (:mod:`spased.utils.fingerprint`) and the same settings skips building
+        and recompiling (~4 min per band kernel otherwise); any content change
+        builds a new target. :func:`clear_kernel_cache` forgets them (needed
+        after editing model code in a running session).
     **kwargs :
         Passed to :func:`replica_exchange` (``num_sweeps``, ``batch_size``,
         ``time_budget`` (whole call, including building preconditioners),

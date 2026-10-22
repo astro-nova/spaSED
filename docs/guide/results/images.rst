@@ -1,7 +1,7 @@
 Model images and residuals
 ==========================
 
-:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.predict` returns the
+:py:meth:`~spased.models.jax_scene_model.Model.predict` returns the
 model image of every band for a parameter vector, on each image's own pixel
 grid, after the PSF convolution and pixel integration:
 
@@ -21,7 +21,7 @@ in them usually means something specific:
 * a residual with the shape of the galaxy in one band only: a zeropoint or
   filter issue.
 
-:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.predict_model_grid`
+:py:meth:`~spased.models.jax_scene_model.Model.predict_model_grid`
 returns the images on the fine model grid, before the PSF and pixel
 integration: the model's view of what is physically there in each band.
 

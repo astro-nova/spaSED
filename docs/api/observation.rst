@@ -1,6 +1,47 @@
 Observations
 ============
 
+``spased.observation.observation_set``
+--------------------------------------
+
+.. py:module:: spased.observation.observation_set
+
+.. py:class:: ObservationSet(sky_center=None, wcs=None)
+
+   Every band of one source at its native resolution, without the model
+   grid. Prepared on the model grid by :py:meth:`prepare`.
+
+   .. py:method:: add_band(name, image, uncertainty, psf, filter, pixel_scale, flux_unit, zeropoint=None, mask=None, psf_supersampling=1.0, error_floor=None, spatial_offset=(0.0, 0.0), allow_partial_overlap=False)
+
+      Validate and store a band. ``image`` is flux per pixel and
+      ``uncertainty`` 1σ in the same units; ``flux_unit`` one of
+      ``"counts"``, ``"counts/s"`` (both need the AB ``zeropoint``),
+      ``"maggies"``, ``"nanomaggies"``, ``"Jy"``, ``"mJy"``, ``"uJy"``,
+      ``"nJy"``. ``mask`` ``True`` = excluded; non-finite data and
+      non-positive uncertainties are excluded too (reasons kept). The PSF is
+      checked for centring and normalized (original kept). ``error_floor``
+      is applied once when prepared. ``spatial_offset`` ``(dy, dx)`` arcsec
+      from the common centre.
+
+   .. py:method:: prepare(pixel_grid)
+
+      One :py:class:`~spased.observation.image_observation.ImageObservation`
+      per band on the model grid's pixel scale (cached per grid).
+
+   .. py:method:: plot_thumbnails(filters=None, footprint=None)
+                  plot_psfs(filters=None)
+                  plot_sed(aperture=None, show_bandpasses=True)
+
+      Image and per-pixel S/N per band (masks, PSF FWHM from second
+      moments, AB magnitude of the unmasked aperture, integrated S/N);
+      PSFs; observed photometry with bandpasses (a preview before the model
+      footprint is fixed).
+
+   .. py:method:: aperture_photometry(name, height=None, width=None, center=(0.0, 0.0))
+                  mask(name)
+                  to_hdf5(group)
+                  from_hdf5(group)
+
 ``spased.observation.image_observation``
 ------------------------------------------
 
@@ -12,7 +53,9 @@ Observations
 
    :param flux: 2D image, in maggies (or in counts, with ``zeropoint``).
    :param uncertainty: 2D 1σ uncertainty in the same units.
-   :param mask: 2D boolean, ``True`` = bad pixel. Stored inverted.
+   :param mask: 2D boolean, ``True`` = bad pixel. Stored inverted. The
+      uncertainty before the error floor is kept as ``uncertainty_input``
+      (``input_uncertainty()``) so that the floor is applied once.
    :param filter_name: A sedpy filter name, or a ``sedpy.observate.Filter``.
    :param psf: 2D PSF on the image's pixel scale, or supersampled by
       ``psf_supersampling``. Resampled onto the model grid and normalised.

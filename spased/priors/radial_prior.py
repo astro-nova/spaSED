@@ -1,9 +1,10 @@
-"""Radial prior confining AGN amplitudes to the nucleus.
+"""Radial decay prior: amplitude maps pulled to an "off" value away from a centre.
 
-- :class:`RadialAGNPrior` pulls AGN amplitudes to their "no AGN" value away
-  from the AGN centre; the centre is fixed or a pair of shared model
-  parameters.
-- :func:`agn_center_config`: scene-config entries for a free AGN centre.
+- :class:`RadialDecayPrior` pulls the listed amplitude maps toward an
+  explicit off value with increasing distance from a centre (e.g. an AGN
+  amplitude confined to the nucleus); the centre is fixed or a pair of shared
+  model parameters.
+- :func:`radial_center_config`: scene-config entries for a free centre.
 """
 
 import numpy as np
@@ -15,11 +16,7 @@ from .base import SpatialPrior
 from ..utils.jax_dtype import float_dtype as _float_dtype
 
 
-__all__ = ["RadialAGNPrior", "agn_center_config"]
-
-
-# Linear or log AGN amplitudes whose prior lower bound means "no AGN".
-_AGN_AMPLITUDES = ("fagn", "fagn_bbb", "log_fagn_bbb")
+__all__ = ["RadialDecayPrior", "radial_center_config"]
 
 
 def _erf_ratio(q):
@@ -46,10 +43,10 @@ def _log_truncated_gaussian_norm(w, a, b):
     return jnp.log(z)
 
 
-class RadialAGNPrior(SpatialPrior):
-    """Radial prior confining AGN amplitudes to the nucleus.
+class RadialDecayPrior(SpatialPrior):
+    """Radial decay prior: amplitudes pulled toward an off value away from a centre.
 
-    For each listed parameter :math:`x` the log-prior is
+    For each listed parameter map :math:`x` the log-prior is
 
     .. math::
 
@@ -57,42 +54,41 @@ class RadialAGNPrior(SpatialPrior):
         \\,(x_i - x_{\\mathrm{off}})^2
 
     where :math:`r_i` is the distance, in model pixels, from pixel *i* to the
-    AGN centre and :math:`x_{\\mathrm{off}}` is the parameter's "no AGN"
-    value. At radius :math:`r` this is a Gaussian of width
+    centre and :math:`x_{\\mathrm{off}}` is the parameter's explicit off value.
+    At radius :math:`r` this is a Gaussian of width
     :math:`r_{\\mathrm{scale}}/r` on :math:`x - x_{\\mathrm{off}}` (in the
     parameter's own units): the pixel at the centre is left free and the
-    amplitude is pulled to "off" with increasing distance.
+    amplitude is pulled increasingly strongly to the off value with distance.
+    It is not a surface-brightness profile (not an exponential disk, not a
+    half-light radius): it says where emission of this kind may appear.
 
     Parameters
     ----------
     r_scale : float
-        Scale radius in model pixels. Smaller values confine the AGN more
-        tightly; a natural choice is the PSF half-width in model pixels.
+        Scale radius in model pixels. Smaller values confine the amplitude
+        more tightly; a natural choice is the PSF half-width in model pixels.
 
-    param_names : list of str, optional
-        Parameters to apply the prior to. Only free spatial parameters are
-        affected; names absent from the model are skipped. Default:
-        ``["fagn", "fagn_bbb", "log_fagn_bbb"]``.
+    param_names : list of str
+        Parameters the prior acts on: free spatial maps of the model (checked
+        when the model is built).
+
+    off_values : dict
+        ``{name: value}`` for every parameter in ``param_names``: the "off"
+        value each map is pulled to (a scalar, or one value per component),
+        in the parameter's own units (e.g. a log luminosity well below the
+        detection limit, or 0 for a linear fraction).
 
     center : pair, optional
-        AGN centre ``(y, x)`` in model-grid pixel coordinates (0-based
-        pixel indices; pixel centres at integers, ``x`` along columns). Each
-        entry is either a number (a fixed position) or the name of a shared
-        scalar model parameter, e.g. ``("agn_yc", "agn_xc")``. A named
-        parameter may be fixed (its ``init`` is used) or free, in which case
-        the centre is sampled together with everything else (see Notes).
-        Default: the middle of the grid, ``((n_y-1)/2, (n_x-1)/2)``.
-        :func:`agn_center_config` builds the shared-config entries and
+        Centre ``(y, x)`` in model-grid pixel coordinates (0-based pixel
+        indices; pixel centres at integers, ``x`` along columns). Each entry
+        is either a number (a fixed position) or the name of a shared scalar
+        model parameter, e.g. ``("agn_yc", "agn_xc")``. A named parameter may
+        be fixed (its ``init`` is used) or free, in which case the centre is
+        sampled together with everything else (see Notes). Default: the
+        middle of the grid, ``((n_y-1)/2, (n_x-1)/2)``.
+        :func:`radial_center_config` builds the shared-config entries and
         :func:`~spased.models.image_geometry.observation_to_model_pixel`
         converts a peak measured on an observed image.
-
-    off_values : dict, optional
-        ``{name: value}``: the "no AGN" value each parameter is pulled to
-        (a scalar, or one value per component). Parameters not listed use
-        the lower bound of their prior, which is 0 for a linear amplitude
-        such as ``fagn`` with a ``TopHat(0, ...)`` prior and the lowest
-        allowed value for a log amplitude such as ``log_fagn_bbb``. A
-        parameter whose prior has no finite lower bound must be listed.
 
     Notes
     -----
@@ -112,13 +108,26 @@ class RadialAGNPrior(SpatialPrior):
     and fixing the centre is usually both simpler and more precise.
     """
 
-    def __init__(self, r_scale=2.0, param_names=None, center=None,
-                 off_values=None):
+    def __init__(self, r_scale, param_names, off_values, center=None):
         if not np.isfinite(r_scale) or r_scale <= 0:
             raise ValueError("r_scale must be finite and positive")
         self.r_scale = float(r_scale)
-        self.param_names = list(param_names if param_names is not None
-                                else _AGN_AMPLITUDES)
+        if isinstance(param_names, str) or not param_names:
+            raise TypeError("RadialDecayPrior: param_names must be a non-empty list of "
+                            "parameter names")
+        self.param_names = list(param_names)
+        off_values = dict(off_values or {})
+        missing = [n for n in self.param_names if n not in off_values]
+        if missing:
+            raise ValueError(f"RadialDecayPrior: give an explicit off value for {missing} "
+                             "(off_values={name: value})")
+        extra = [n for n in off_values if n not in self.param_names]
+        if extra:
+            raise ValueError(f"RadialDecayPrior: off_values for {extra}, which are not in "
+                             "param_names")
+        for n, v in off_values.items():
+            if not np.all(np.isfinite(np.asarray(v, dtype=float))):
+                raise ValueError(f"RadialDecayPrior: off value of {n!r} must be finite")
         if center is not None:
             if len(center) != 2:
                 raise ValueError("center must be a (y, x) pair")
@@ -127,7 +136,10 @@ class RadialAGNPrior(SpatialPrior):
             if not all(isinstance(c, str) or np.isfinite(c) for c in center):
                 raise ValueError("numeric center coordinates must be finite")
         self.center = center
-        self.off_values = dict(off_values or {})
+        self.off_values = off_values
+
+    def parameter_names(self):
+        return tuple(self.param_names)
 
     def _resolve_center(self, params, layout):
         """Return ``((cy, cx), free)``; ``free`` if any coordinate is sampled.
@@ -143,30 +155,30 @@ class RadialAGNPrior(SpatialPrior):
                 coords.append(c)
                 continue
             if c in layout.spatial_names:
-                raise ValueError(f"RadialAGNPrior: center parameter {c!r} "
+                raise ValueError(f"RadialDecayPrior: center parameter {c!r} "
                                  "must be shared, not spatial")
             if c not in layout:
                 raise ValueError(
-                    f"RadialAGNPrior: center parameter {c!r} is not in the "
+                    f"RadialDecayPrior: center parameter {c!r} is not in the "
                     "model. Add it to the shared config (see "
-                    "agn_center_config) or pass a numeric center.")
+                    "radial_center_config) or pass a numeric center.")
             if layout.spec(c).size != 1:
-                raise ValueError(f"RadialAGNPrior: center parameter "
+                raise ValueError(f"RadialDecayPrior: center parameter "
                                  f"{c!r} must be a scalar")
             coords.append(params[c].reshape(()))
             free = free or layout.is_free(c)
         return tuple(coords), free
 
     def log_prior(self, params, layout):
-        """Evaluate the radial AGN log-prior.
+        """Evaluate the radial decay log-prior.
 
         Parameters
         ----------
         params : dict of str -> array
             Field-shaped parameters (see :meth:`SpatialPrior.log_prior`).
         layout : ParameterLayout
-            For the grid, the prior bounds (default ``off_values`` and the
-            free-centre normalisation) and which parameters are free.
+            For the grid, the prior bounds (free-centre normalisation) and
+            which parameters are free.
 
         Returns
         -------
@@ -189,29 +201,22 @@ class RadialAGNPrior(SpatialPrior):
             shape = (n_y, n_x, spec.n)
             field = self.components(params[name])
 
-            if center_free or name not in self.off_values:
+            if center_free:
                 lo, hi = (b.reshape(shape) for b in layout.field_bounds(name))
-            if name in self.off_values:
-                off = np.broadcast_to(
-                    np.asarray(self.off_values[name], dtype=float), shape)
-            else:
-                if not np.all(np.isfinite(lo)):
-                    raise ValueError(
-                        f"RadialAGNPrior: the prior of {name!r} has no finite "
-                        f"lower bound; pass off_values={{{name!r}: value}}")
-                off = lo
+            off = np.broadcast_to(
+                np.asarray(self.off_values[name], dtype=float), shape)
             delta = field - jnp.asarray(off, dtype=dtype)
             lnp = lnp - 0.5 * jnp.sum(weight * delta**2)
 
             if center_free:
                 if type(spec.prior) not in (_priors.Uniform, _priors.TopHat):
                     raise NotImplementedError(
-                        f"RadialAGNPrior with a free center needs a "
+                        f"RadialDecayPrior with a free center needs a "
                         f"Uniform/TopHat prior on {name!r} (got "
                         f"{type(spec.prior).__name__}) to normalise the prior")
                 if np.any(off < lo) or np.any(off > hi):
                     raise ValueError(
-                        f"RadialAGNPrior: off value of {name!r} must lie "
+                        f"RadialDecayPrior: off value of {name!r} must lie "
                         "within its prior range when the center is free")
                 lnp = lnp - jnp.sum(_log_truncated_gaussian_norm(
                     weight, jnp.asarray(lo - off, dtype=dtype),
@@ -220,8 +225,8 @@ class RadialAGNPrior(SpatialPrior):
         return lnp
 
 
-def agn_center_config(center, half_width=None, names=("agn_yc", "agn_xc")):
-    """Shared-config entries for a :class:`RadialAGNPrior` centre.
+def radial_center_config(center, half_width=None, names=("center_y", "center_x")):
+    """Shared-config entries for a :class:`RadialDecayPrior` centre.
 
     Parameters
     ----------
@@ -239,8 +244,9 @@ def agn_center_config(center, half_width=None, names=("agn_yc", "agn_xc")):
     -------
     dict
         Entries to merge into the shared config, e.g.
-        ``sm.scene_configs(..., extra_shared=agn_center_config((12.3, 14.8)))``,
-        used with ``RadialAGNPrior(center=("agn_yc", "agn_xc"))``.
+        ``Model(components, params, grid,
+        extra_shared=radial_center_config((12.3, 14.8)))``, used with
+        ``RadialDecayPrior(..., center=("center_y", "center_x"))``.
     """
     if len(center) != 2 or len(names) != 2:
         raise ValueError("center and names must be (y, x) pairs")

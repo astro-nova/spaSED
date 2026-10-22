@@ -41,6 +41,13 @@ class SpatialPrior:
         """
         raise NotImplementedError
 
+    def parameter_names(self):
+        """Names of the parameter maps this prior acts on (used to check
+        that no map has two spatial priors). The default reads a
+        ``param_names`` attribute; override it when the prior stores them
+        differently."""
+        return tuple(getattr(self, "param_names", ()))
+
     @staticmethod
     def components(field):
         """A spatial field as ``(n_y, n_x, N)``, adding the component axis of
@@ -73,10 +80,10 @@ class SpatialPriorSet:
 
     Examples
     --------
-    >>> gmrf = GMRFPrior(smoothing={"logmass": 400.0, "logzsol": 400.0,
-    ...                              "logsfr_ratios": 100.0})
-    >>> agn = RadialAGNPrior(r_scale=2.0)
-    >>> spatial_priors = SpatialPriorSet([gmrf, agn])
+    >>> smooth = ContinuityPrior(pixel_sigma={"logmass": 0.1, "logzsol": 0.1})
+    >>> radial = RadialDecayPrior(r_scale=2.0, param_names=["log_lagn_5500"],
+    ...                           off_values={"log_lagn_5500": 2.0})
+    >>> spatial_priors = SpatialPriorSet([smooth, radial])
     """
 
     def __init__(self, priors=None):
@@ -89,6 +96,42 @@ class SpatialPriorSet:
         for prior in priors:
             _check_interface(prior)
         self.priors = list(priors)
+
+    def coverage(self):
+        """``{parameter name: [priors acting on it]}``."""
+        out = {}
+        for prior in self.priors:
+            names = (prior.parameter_names() if hasattr(prior, "parameter_names")
+                     else tuple(getattr(prior, "param_names", ())))
+            for name in names:
+                out.setdefault(name, []).append(prior)
+        return out
+
+    def validate(self, layout):
+        """Check the priors against a model's parameters before fitting.
+
+        Every listed parameter must be a free spatial parameter of the model,
+        and at most one spatial prior may act on a parameter (in addition to
+        its scalar prior). Raises ``ValueError`` naming the conflict.
+        """
+        for name, priors in self.coverage().items():
+            if name not in layout:
+                raise ValueError(f"spatial prior {type(priors[0]).__name__}: {name!r} is not "
+                                 "a parameter of the model")
+            if name not in layout.spatial_names:
+                raise ValueError(f"spatial prior {type(priors[0]).__name__}: {name!r} is a "
+                                 "shared parameter; spatial priors act on parameter maps")
+            if not layout.is_free(name):
+                raise ValueError(f"spatial prior {type(priors[0]).__name__}: {name!r} is "
+                                 "fixed; spatial priors act on fitted maps")
+            if len(priors) > 1:
+                raise ValueError(
+                    f"{name!r} has {len(priors)} spatial priors "
+                    f"({', '.join(type(p).__name__ for p in priors)}); the pipeline supports "
+                    "at most one spatial prior per parameter")
+        for prior in self.priors:
+            if hasattr(prior, "validate"):
+                prior.validate(layout)
 
     def log_prior(self, params, layout):
         """Sum of the member log-priors (arguments as :meth:`SpatialPrior.log_prior`)."""

@@ -20,7 +20,10 @@ checkpoints or the generic driver's defaults: the measured baseline
 Entry points:
 
 - :data:`PRODUCTION_SETTINGS`: the settings, passed to
-  :func:`~spased.fitting.jax_pt.run_replica_exchange`.
+  :func:`~spased.fitting.jax_pt.run_replica_exchange`: the ``kernel``,
+  ``warmup`` and ``preconditioners`` sections of the packaged
+  ``sampling.default.yaml`` (:meth:`SamplingConfig.production_settings`), the
+  single source of these defaults.
 - :func:`run_production_ladder`: that call with the settings applied; the
   result carries a ``manifest``. :func:`production_feasibility`: the short
   cost screen in the same configuration.
@@ -37,25 +40,12 @@ __all__ = ["PRODUCTION_SETTINGS", "run_production_ladder", "production_feasibili
            "sampler_manifest"]
 
 
-PRODUCTION_SETTINGS = {
-    # reference and ladder
-    "reference": "auto",
-    "n_replicas": "auto",
-    "target_rejection": 0.3,
-    "independence": True,
-    # local kernel: fixed-length HMC, lengths from NUTS calibration in warmup
-    "local_kernel": "hmc",
-    "hmc_length_scale": 0.25,
-    "target_acceptance": 0.8,
-    # per-slot metric on top of the bands' preconditioners
-    "metric": "lowrank",
-    "metric_rank": 16,
-    # collective spatial slice moves (on when the model has free spatial parameters)
-    "slice_moves": "auto",
-    "slice_patterns_per_sweep": 5,
-    # replicas per kernel call (GPU memory; no per-chain loss beyond ~16 measured)
-    "batch_size": 16,
-}
+def _default_production_settings():
+    from .config import SamplingConfig
+    return SamplingConfig.load_default().production_settings()
+
+
+PRODUCTION_SETTINGS = _default_production_settings()
 
 # production settings that are fixed, not tunable, in this configuration
 _FIXED = {"local_kernel": ("hmc",), "reference": ("auto", "prior")}
@@ -97,6 +87,11 @@ def production_feasibility(observations, model, sps, spatial_priors=None,
     for :func:`run_production_ladder` and ``pt_feasibility`` (``rounds``,
     ``max_replicas``, ``time_budget``, ``continue_from``)."""
     settings, _ = _settings(kwargs, "production_feasibility")
+    # the feasibility rounds replace the warmup schedule; its replica cap is
+    # its own unless given
+    for key in ("warmup_rounds", "step_adapt_sweeps", "max_replicas"):
+        if key not in kwargs:
+            settings.pop(key, None)
     return pt_feasibility(observations, model, sps, spatial_priors=spatial_priors,
                           preconditioners=preconditioners, **settings)
 
@@ -151,7 +146,7 @@ def sampler_manifest(result, model=None, overrides=None):
     result : dict
         A result or checkpoint of :func:`run_replica_exchange` (or
         :func:`run_production_ladder`).
-    model : JaxSceneModel, optional
+    model : Model, optional
         Adds the grid, the free parameters and whether the photometry
         emulator was set.
     overrides : dict, optional

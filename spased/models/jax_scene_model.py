@@ -14,7 +14,7 @@ from .image_geometry import (overlap_matrix_1d as _physical_overlap_matrix_1d,
                              circular_aperture_weights, pixel_center,
                              covering_size, resample_flux, resample_psf)
 from ..utils.jax_dtype import float_dtype as _float_dtype
-from ..spectral.base import SpectralModel, OPTIONAL, pixel_param, is_spectral_model
+from ..spectral.base import ModelComponents, OPTIONAL, pixel_param, is_model_components
 from ..spectral.speculator import LN_MAGGIES_10PC_OFFSET
 from ..spectral.dust_emission import _nu_weights
 from ..sources.constants import to_cgs_at_10pc, ckms
@@ -76,7 +76,7 @@ def _luminosity_distance_mpc(z):
     return d_L
 
 
-__all__ = ["JaxSceneModel", "rebin_to_pixel_scale", "coarse_patch_basis"]
+__all__ = ["Model", "rebin_to_pixel_scale", "coarse_patch_basis"]
 
 
 def array_fingerprint(a):
@@ -159,7 +159,7 @@ def _rebin(model_image, wy, wx):
 
     ``wy`` (``(ny_out, ny)``) and ``wx`` (``(nx_out, nx)``) depend only on the
     grid shapes and are precomputed once per observation in
-    :meth:`JaxSceneModel.prepare_obs` (see :func:`_overlap_matrix_1d`).
+    :meth:`Model.prepare_obs` (see :func:`_overlap_matrix_1d`).
 
     Parameters
     ----------
@@ -318,7 +318,7 @@ class PreparedFilterProjection:
     spectrum_fn: object = None
     luminosity_distance: object = None
     ab_zero_counts: tuple = ()
-    fit_sps: object = None          # SpectralModel on a trimmed grid, if any
+    fit_sps: object = None          # ModelComponents on a trimmed grid, if any
     full_rest_wave: object = None   # the untrimmed grid (SED photometry)
     emulator: object = None         # PhotometryEmulator replacing the SED step
 
@@ -475,7 +475,7 @@ def _line_sigma_wave_obs(sm, params, line_wave_obs):
     ``None`` entries get sigma 0 (still exact, see :func:`_line_filter_matrix`),
     a float entry is a fixed FWHM (km/s), and a str entry is read from
     ``params`` inside the trace (a shared parameter, enforced by
-    :class:`~spased.spectral.base.SpectralModel`), so gradients w.r.t. it
+    :class:`~spased.spectral.base.ModelComponents`), so gradients w.r.t. it
     work. FWHM -> sigma in wavelength is rest/observed-frame invariant
     (Delta lambda / lambda = FWHM_kms / c), so the observed-frame sigma is
     ``line_wave_obs * FWHM_kms / c / (2 sqrt(2 ln2))``.
@@ -492,7 +492,7 @@ def _line_sigma_wave_obs(sm, params, line_wave_obs):
 
 
 def _spectral_distance_terms(zred, lumdist=None):
-    """ln continuum and ln line normalizations for a SpectralModel.
+    """ln continuum and ln line normalizations for a ModelComponents.
 
     Continuum: ``F_nu [maggies] = L_nu [Lsun/Hz] e^LN_MAGGIES_10PC (1+z) / (d_L/10pc)^2``.
     Lines: ``F [erg/s/cm^2] = L [Lsun] Lsun / (4 pi d_L^2)`` (no 1+z).
@@ -506,7 +506,7 @@ def _spectral_distance_terms(zred, lumdist=None):
 
 
 def _spectral_model_fluxes(params, sm, projection, n_pix):
-    """Filter fluxes ``(n_pix, n_filters)`` in maggies from a SpectralModel.
+    """Filter fluxes ``(n_pix, n_filters)`` in maggies from a ModelComponents.
 
     The spectral model returns absolute rest-frame ``L_nu`` (mass applied)
     and line luminosities. The continuum is projected with the normalized
@@ -552,7 +552,7 @@ def _compute_filter_fluxes(theta, sps, layout, combined_filter_matrix,
     Parameters
     ----------
     theta : jnp.ndarray of shape ``(ndim,)``
-    sps : SpectralModel or JaxSpeculatorBasis
+    sps : ModelComponents or JaxSpeculatorBasis
     layout : ParameterLayout
     combined_filter_matrix : PreparedFilterProjection or jnp.ndarray
     n_pix : int, optional
@@ -567,7 +567,7 @@ def _compute_filter_fluxes(theta, sps, layout, combined_filter_matrix,
     if n_pix is None:
         n_pix = layout.n_pix
 
-    if is_spectral_model(sps):
+    if is_model_components(sps):
         return _spectral_model_fluxes(params, sps, combined_filter_matrix, n_pix)
 
     # Pure call: build_theta_batch reads only its argument, so no traced
@@ -688,7 +688,7 @@ def jax_predict(theta, sps, obs_data_list, layout,
     theta : jnp.ndarray of shape ``(ndim,)``
         Free parameter vector.
 
-    sps : SpectralModel or JaxSpeculatorBasis
+    sps : ModelComponents or JaxSpeculatorBasis
         Per-pixel spectral model (or a legacy emulator basis).
 
     obs_data_list : list of dict
@@ -696,7 +696,7 @@ def jax_predict(theta, sps, obs_data_list, layout,
         ``psf``, ``filter_weights``, ``output_shape``.
 
     layout : ParameterLayout
-        The scene's parameters (``JaxSceneModel.layout``).
+        The scene's parameters (``Model.layout``).
 
     combined_filter_matrix : PreparedFilterProjection or jnp.ndarray
 
@@ -725,7 +725,7 @@ def jax_predict_on_grid(theta, sps, n_filters, layout,
     Parameters
     ----------
     theta : jnp.ndarray of shape ``(ndim,)``
-    sps : SpectralModel or JaxSpeculatorBasis
+    sps : ModelComponents or JaxSpeculatorBasis
     n_filters : int
         Number of filters/observations.
     layout : ParameterLayout
@@ -780,39 +780,56 @@ def _sedpy_phot(wave, spectra, filters):
                                                         len(filters))
 
 
-class JaxSceneModel:
-    """JAX-differentiable 2D spatially-resolved SED model.
+class Model:
+    """The scene model: spectral components, parameters, grid and spatial priors.
 
-    Parameters are stored in their field shapes by a
-    :class:`~spased.models.parameter_layout.ParameterLayout`
-    (``model.layout``): shared ones as ``(N,)`` vectors, spatial ones as
-    ``(n_y, n_x)`` maps (``(n_y, n_x, N)`` with ``N`` components per pixel).
-    Flattening happens only at the numerical boundary, the free-parameter
-    vector ``theta`` that the samplers and optimizers work on.
+    A JAX-differentiable, spatially resolved SED model. Parameters are stored
+    in their field shapes by a
+    :class:`~spased.models.parameter_layout.ParameterLayout` (``model.layout``):
+    shared ones as ``(N,)`` vectors, spatial ones as ``(n_y, n_x)`` maps
+    (``(n_y, n_x, N)`` with ``N`` components per pixel). Flattening happens
+    only at the numerical boundary, the free-parameter vector ``theta`` that
+    the samplers and optimizers work on.
 
     Parameters
     ----------
-    shared_config : dict
-        Shared (global) parameter specifications.
+    components : ModelComponents
+        The per-pixel spectral model (emitters, stages and ties).
 
-    spatial_config : dict
-        Per-pixel parameter specifications. ``init`` and prior parameters
-        may be scalars, one value per component, or one value per pixel
-        (an ``(n_y, n_x[, N])`` grid).
+    params : dict
+        ``{name: {"spatial", "free", "init", "prior"}}`` per parameter (see
+        :meth:`ModelComponents.scene_configs`). Fixed ``init`` values are the
+        model's actual values; free ``init`` values are provisional starting
+        values (finite and inside the prior) until initialization replaces
+        them. ``init`` of a spatial parameter may be an ``(n_y, n_x[, N])``
+        array.
 
     pixel_grid : PixelGrid
-        Model pixel grid.
+        Model pixel grid (shape, pixel scale, sky footprint).
+
+    spatial_priors : SpatialPrior, list or SpatialPriorSet, optional
+        Priors over the parameter maps (:class:`~spased.priors.ContinuityPrior`,
+        :class:`~spased.priors.RadialDecayPrior`, ...). Checked against the
+        parameters here: at most one spatial prior per parameter, each on a
+        free spatial map.
+
+    emulator : PhotometryEmulator, optional
+        An already-built per-run photometry emulator replacing the spectral
+        calculation in the forward model (``prepare_model`` builds, loads or
+        validates one; None: the full spectral model).
+
+    extra_shared : dict, optional
+        Additional shared-config entries outside the spectral model (e.g.
+        :func:`~spased.priors.radial_center_config`).
 
     verbose : int or bool, optional
         Default output level of the fitting functions this model is passed
         to (their ``verbose=None``): 0 / False silent, 1 / True (default)
         progress bars and short summaries, 2 / ``"debug"`` full diagnostics.
-        Can be changed later (``model.verbose = 2``); an explicit ``verbose=``
-        in a call overrides it.
 
-    **kwargs
-        Initial values overriding the configured ``init`` (``name=value``,
-        broadcast like ``init``).
+    trim_wavelengths : bool, optional
+        Fit the spectral model on the rest-frame range the filters can see
+        (default); displayed spectra keep the full grid.
 
     Attributes
     ----------
@@ -821,24 +838,57 @@ class JaxSceneModel:
         Current parameter values, field-shaped. :meth:`set_parameters` writes
         the free ones; :attr:`theta` packs them. Fixed parameters always
         enter the model at their configured ``init``.
+    components : ModelComponents
+    spatial_priors : SpatialPriorSet or None
     """
 
-    def __init__(self, shared_config, spatial_config, pixel_grid,
-                 verbose=True, trim_wavelengths=True, **kwargs):
+    def __init__(self, components, params, pixel_grid, spatial_priors=None,
+                 emulator=None, extra_shared=None, verbose=True, trim_wavelengths=True):
+        if not hasattr(components, "scene_configs"):
+            raise TypeError("Model: components must be a ModelComponents (spectral "
+                            "components and their ties); for prepared shared/spatial "
+                            "configs use Model.from_configs")
+        if not isinstance(params, dict):
+            raise TypeError("Model: params must be a dict {name: settings}")
+        shared, spatial = components.scene_configs(params, extra_shared=extra_shared)
+        self._setup(shared, spatial, pixel_grid, components, spatial_priors, emulator,
+                    verbose, trim_wavelengths)
+        self.param_settings = {k: dict(v) for k, v in params.items()}
+
+    @classmethod
+    def from_configs(cls, shared_config, spatial_config, pixel_grid, components=None,
+                     spatial_priors=None, emulator=None, verbose=True,
+                     trim_wavelengths=True):
+        """A model from prepared ``(shared_config, spatial_config)``
+        (Prospector-style specs, e.g. from
+        :meth:`ModelComponents.scene_configs`). ``components`` may be omitted
+        when the spectral source is passed to every call (legacy emulator
+        bases)."""
+        self = cls.__new__(cls)
+        self._setup(shared_config, spatial_config, pixel_grid, components, spatial_priors,
+                    emulator, verbose, trim_wavelengths)
+        self.param_settings = None
+        return self
+
+    def _setup(self, shared, spatial, pixel_grid, components, spatial_priors, emulator,
+               verbose, trim_wavelengths):
+        from ..priors.base import SpatialPriorSet
         self.pixel_grid = pixel_grid
         self.verbose = verbose
-        # Fit a SpectralModel on the rest-frame range the filters can see
-        # (see prepare_obs); displayed spectra keep the full grid.
         self.trim_wavelengths = trim_wavelengths
+        self.components = components
         # Optional PhotometryEmulator (build_photometry_emulator) replacing
         # the spectral model in the forward model; None = full model.
-        self.emulator = None
-        self.layout = ParameterLayout(shared_config, spatial_config,
+        self.emulator = emulator
+        self.layout = ParameterLayout(shared, spatial,
                                       (pixel_grid.n_y, pixel_grid.n_x))
         self.params = self.layout.initial_params()
-        for name, value in kwargs.items():
-            self.params[name] = self.layout.as_field(name, value)
         self.initial_theta = self.theta.copy()
+        if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
+            spatial_priors = SpatialPriorSet(spatial_priors)
+        if spatial_priors is not None:
+            spatial_priors.validate(self.layout)
+        self.spatial_priors = spatial_priors
 
         # Cache for precomputed observation data (populated by prepare_obs)
         self._obs_data_cache = None
@@ -904,7 +954,32 @@ class JaxSceneModel:
         return self.layout.n_pix
 
     def __repr__(self):
-        return f"JaxSceneModel\n{self.layout.describe()}"
+        return f"Model\n{self.layout.describe()}"
+
+    _CACHES = ("_obs_data_cache", "_combined_filter_matrix", "_obs_cache_key", "_sps_ref",
+               "_full_filter_matrix")
+
+    def __getstate__(self):
+        # prepared observation constants are rebuilt on demand (prepare_obs)
+        state = dict(self.__dict__)
+        for k in self._CACHES:
+            state.pop(k, None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._obs_data_cache = None
+        self._combined_filter_matrix = None
+        self._obs_cache_key = None
+
+    def fingerprint(self):
+        """Content hash of everything that defines the model's posterior
+        apart from the data: parameter layout (names, shapes, fixed values,
+        free/fixed, priors), current free values, grid, spectral components,
+        spatial priors and the emulator. Used for stage compatibility and
+        compiled-target reuse (an in-place change gives a new value)."""
+        from ..utils.fingerprint import model_fingerprint
+        return model_fingerprint(self)
 
     def prepare_obs(self, observations, sps):
         """Validate physical grids and cache immutable projection constants.
@@ -919,6 +994,8 @@ class JaxSceneModel:
         if not observations:
             raise ValueError("At least one image observation is required")
         if sps is None:
+            sps = self.components
+        if sps is None:
             raise ValueError("A spectral source is required to prepare observations")
         layout = self.layout
         if "zred" in layout.spatial_names:
@@ -928,7 +1005,7 @@ class JaxSceneModel:
         if not np.isfinite(zred_init) or zred_init < 0:
             raise ValueError("zred must be finite and nonnegative")
         free_zred = layout.is_free("zred")
-        spectral = is_spectral_model(sps)
+        spectral = is_model_components(sps)
         rest_wave = np.asarray(sps.wave if spectral else sps.wavelengths)
         if (rest_wave.ndim != 1 or rest_wave.size < 2
                 or not np.all(np.isfinite(rest_wave))
@@ -1067,7 +1144,7 @@ class JaxSceneModel:
             matrix = jnp.stack(combined_fit_cols, axis=1).astype(_float_dtype())
         spectrum_fn = None
         # Legacy emulator bases can evaluate only the in-filter wavelengths.
-        # A SpectralModel needs its full grid (energy balance, young split).
+        # A ModelComponents needs its full grid (energy balance, young split).
         if (not free_zred and not spectral
                 and hasattr(sps, "prepare_wavelength_subset")):
             indices = np.flatnonzero(np.any(np.asarray(matrix) != 0, axis=1))
@@ -1097,7 +1174,7 @@ class JaxSceneModel:
         ----------
         theta : ndarray or jnp.ndarray of shape ``(ndim,)``
         observations : list of ImageObservation
-        sps : SpectralModel or JaxSpeculatorBasis
+        sps : ModelComponents or JaxSpeculatorBasis
 
         Returns
         -------
@@ -1106,6 +1183,7 @@ class JaxSceneModel:
         """
         if sps is None:
             sps = getattr(self, "_sps_ref", None)
+            sps = self.components if sps is None else sps
 
         self.prepare_obs(observations, sps)
 
@@ -1125,7 +1203,7 @@ class JaxSceneModel:
         ----------
         theta : ndarray or jnp.ndarray of shape ``(ndim,)``
         observations : list of ImageObservation
-        sps : SpectralModel or JaxSpeculatorBasis
+        sps : ModelComponents or JaxSpeculatorBasis
 
         Returns
         -------
@@ -1135,6 +1213,7 @@ class JaxSceneModel:
         """
         if sps is None:
             sps = getattr(self, "_sps_ref", None)
+            sps = self.components if sps is None else sps
 
         self.prepare_obs(observations, sps)
 
@@ -1232,7 +1311,7 @@ class JaxSceneModel:
         Parameters
         ----------
         observations : list of ImageObservation
-        sps : SpectralModel or JaxSpeculatorBasis
+        sps : ModelComponents or JaxSpeculatorBasis
         spatial_priors : SpatialPriorSet, optional
             Spatial priors (GMRF, radial AGN, etc.)
         barrier_k : ignored, kept for backward compatibility
@@ -1430,9 +1509,9 @@ class JaxSceneModel:
         # pixel's other parameters; see models/amplitude_map.py). Everything
         # below (reparameterizations, centering) sees it as the bare u.
         if amplitude_map is not None:
-            if not is_spectral_model(sps):
+            if not is_model_components(sps):
                 raise NotImplementedError(
-                    "amplitude_map needs a SpectralModel (not a legacy basis)")
+                    "amplitude_map needs a ModelComponents (not a legacy basis)")
             from .amplitude_map import make_amplitude_transform
             amp_constrain_ldj, amp_unconstrain, _ = make_amplitude_transform(
                 amplitude_map, layout, ttype, safe_lo, safe_hi, widths,
@@ -2034,7 +2113,7 @@ class JaxSceneModel:
         """
         theta_jax = jnp.asarray(theta, dtype=_float_dtype())
         params, pixel_params = _unpack_scene_params(theta_jax, self.layout)
-        if is_spectral_model(sps):
+        if is_model_components(sps):
             return self._weighted_spectral_model_spectrum(
                 params, sps, flat_indices, weights, chunk_size)
         theta_batch = sps.build_theta_batch(pixel_params)
@@ -2092,7 +2171,7 @@ class JaxSceneModel:
 
     def _weighted_spectral_model_spectrum(self, params, sm, flat_indices,
                                           weights, chunk_size):
-        """:meth:`_weighted_spectrum` for a SpectralModel (lines included)."""
+        """:meth:`_weighted_spectrum` for a ModelComponents (lines included)."""
         zred = _scene_zred(params)
         ln_cont, _ = _spectral_distance_terms(zred)
         norm = jnp.exp(ln_cont)
@@ -2216,7 +2295,7 @@ class JaxSceneModel:
             Parameter vector (e.g. the MAP, or one posterior sample).
         observations : list of ImageObservation
             Defines the filters for the synthetic photometry.
-        sps : SpectralModel or JaxSpeculatorBasis
+        sps : ModelComponents or JaxSpeculatorBasis
         pixel : (int, int)
             Model-grid ``(iy, ix)``, same indexing as :meth:`get_pixel_map`.
 
@@ -2269,7 +2348,7 @@ class JaxSceneModel:
         ----------
         theta : ndarray of shape ``(ndim,)``
         observations : list of ImageObservation
-        sps : SpectralModel or JaxSpeculatorBasis
+        sps : ModelComponents or JaxSpeculatorBasis
         pixel : (int, int)
             Model-grid aperture centre.
         radius : float
@@ -2399,7 +2478,7 @@ class JaxSceneModel:
                                 apply_psf, geometry, intrinsic_flat,
                                 band_weights, flat, age_ranges, age_model,
                                 max_pixels):
-        """:meth:`component_sed` for a SpectralModel: one spectrum per emitter."""
+        """:meth:`component_sed` for a ModelComponents: one spectrum per emitter."""
         if observations is not None:
             self.prepare_obs(observations, sm)
         theta = np.asarray(theta, dtype=float)
@@ -2447,7 +2526,7 @@ class JaxSceneModel:
 
         if age_ranges is not None:
             if age_model is None:
-                raise ValueError("age_ranges with a SpectralModel needs "
+                raise ValueError("age_ranges with a ModelComponents needs "
                                  "age_model= (a ProspectorAlphaComponents)")
             if flat.size > max_pixels:
                 raise ValueError(
@@ -2506,8 +2585,8 @@ class JaxSceneModel:
 
         ``weights`` rows are the PSF band pullbacks (if any), then the
         intrinsic aperture. Parameters absent from the scene take the
-        SpectralModel defaults, and ``param_ties`` are applied, so FSPS sees
-        what the SpectralModel evaluated.
+        ModelComponents defaults, and ``param_ties`` are applied, so FSPS sees
+        what the ModelComponents evaluated.
         """
         params = {k: np.atleast_1d(np.asarray(v, dtype=float))
                   for k, v in params.items()}
@@ -2555,7 +2634,7 @@ class JaxSceneModel:
                       age_model=None):
         """Physical-component SED of a pixel or aperture.
 
-        With a :class:`~spased.spectral.SpectralModel` as ``components``
+        With a :class:`~spased.spectral.ModelComponents` as ``components``
         (normally the fitted ``sps``), every emitter of the model
         (``SpeculatorContinuum``, ``NebularLines``, ``AGNDisk``,
         ``DustEmission``, ...) gets its own spectrum, after all stages (dust
@@ -2576,12 +2655,12 @@ class JaxSceneModel:
         Parameters
         ----------
         theta : ndarray of shape ``(ndim,)``
-        components : SpectralModel or ProspectorAlphaComponents
+        components : ModelComponents or ProspectorAlphaComponents
         pixel : (int, int)
             Model-grid ``(iy, ix)``.
         radius : float, optional
             Aperture radius (arcsec). ``None`` decomposes the single pixel.
-        sps : SpectralModel or JaxSpeculatorBasis, optional
+        sps : ModelComponents or JaxSpeculatorBasis, optional
             If given, the emulator total over the same pixels is returned
             too, with an FSPS-vs-emulator check (see Returns). Recommended:
             the check verifies the FSPS setup matches the emulator training.
@@ -2610,7 +2689,7 @@ class JaxSceneModel:
             Each costs one FSPS call per pixel. Default: no age breakdown
             (``age_bins``, ``agebins`` and ``sfh_mass`` are omitted).
         age_model : ProspectorAlphaComponents, optional
-            With a SpectralModel, the FSPS model that computes ``age_bins``
+            With a ModelComponents, the FSPS model that computes ``age_bins``
             (the emulator cannot split the SFH); required with
             ``age_ranges``. Ignored for the FSPS decomposition.
 
@@ -2646,7 +2725,7 @@ class JaxSceneModel:
 
         Notes
         -----
-        With a SpectralModel, ``components`` lists the emitter names in model order and
+        With a ModelComponents, ``components`` lists the emitter names in model order and
         ``component_types`` maps each to its class name; each name is a key
         holding that emitter's spectrum (maggies), e.g. ``sed["agn_disk"]``.
         ``total``, ``wavelength``, ``zred``, ``sed_kind``, ``apply_psf``,
@@ -2713,11 +2792,11 @@ class JaxSceneModel:
                 np.abs(all_weights) > 1e-7 * scale, axis=0))
         else:
             flat = np.flatnonzero(intrinsic_flat > 0)
-        if is_spectral_model(components):
+        if is_model_components(components):
             if sps is not None:
                 raise ValueError(
                     "sps= compares FSPS components with the emulator; with a "
-                    "SpectralModel the components are the model itself")
+                    "ModelComponents the components are the model itself")
             return self._spectral_component_sed(
                 theta, components, (iy, ix), radius, observations, apply_psf,
                 geometry, intrinsic_flat, band_weights, flat, age_ranges,

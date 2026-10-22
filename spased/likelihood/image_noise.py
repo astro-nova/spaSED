@@ -3,7 +3,7 @@
 The scene likelihood supports exactly one noise model,
 :class:`IndependentGaussian`: independent Gaussian noise with a fixed
 uncertainty on every unmasked image pixel. It only prepares the per-image
-constants; ``JaxSceneModel.build_log_posterior_fn`` forms the chi-square
+constants; ``Model.build_log_posterior_fn`` forms the chi-square
 itself, in the reference-centred delta-chi2 form that keeps float32 sampling
 viable (see ``CLAUDE.md``, "Precision").
 

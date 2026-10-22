@@ -41,7 +41,7 @@ Parameters
      - ``TopHat(mini=-5, maxi=5)``, or ``ClippedNormal(mean=0, sigma=0.3, mini=-5, maxi=5)``
        to prefer smooth histories
      - 0
-     - spatial, with GMRF smoothing
+     - spatial, with a continuity prior
 
 Keep this prior bounded. Prospector-α's own ``StudentT(0, 0.3, df=2)`` is
 unbounded, and with the emulator the ratios must stay inside its training

@@ -31,7 +31,7 @@ The sampling coordinates
 ------------------------
 
 NUTS runs on the log-posterior returned by
-:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`
+:py:meth:`~spased.models.jax_scene_model.Model.build_log_posterior_fn`
 in the sampler's coordinates :math:`s`,
 
 .. math::

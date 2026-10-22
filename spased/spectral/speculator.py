@@ -1,4 +1,4 @@
-"""Speculator (Alsing et al. 2020) emulators as a SpectralModel emitter.
+"""Speculator (Alsing et al. 2020) emulators as a ModelComponents emitter.
 
 Conventions of the stock ``trained_models/prospector_alpha`` networks,
 verified against python-fsps (see ``MODULAR_SPECTRAL_MODEL.md``):

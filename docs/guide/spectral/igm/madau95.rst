@@ -12,7 +12,7 @@ Create
 
    from spased.spectral import IGMAbsorption
 
-   sm = SpectralModel([..., DustAttenuation("calzetti"), IGMAbsorption()], ...)
+   sm = ModelComponents([..., DustAttenuation("calzetti"), IGMAbsorption()], ...)
 
    IGMAbsorption(channels=None, name="igm")
 

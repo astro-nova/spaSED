@@ -2,7 +2,7 @@ The spectral model
 ==================
 
 The spectrum of every model pixel comes from a
-:py:class:`~spased.spectral.SpectralModel`, built from a list of
+:py:class:`~spased.spectral.ModelComponents`, built from a list of
 *components*. Each component describes one piece of physics: the stellar
 population, nebular emission, dust attenuation, dust emission, an AGN, or
 absorption by the intergalactic medium. *Emitters* produce light, *stages*
@@ -15,7 +15,7 @@ evaluation order from the quantities the components pass to each other.
    from spased.spectral.builders.fsps import resolve_nebular
 
    neb = resolve_nebular()
-   sm = SpectralModel(
+   sm = ModelComponents(
        [SSPStars(basis="ssp", sfh=DelayedTauSFH(), max_resolution=500),
         NebularLines(table=neb["lines"]), NebularContinuum(table=neb["cont"]),
         DustAttenuation("calzetti"),
@@ -115,7 +115,7 @@ of its parameters, the physics with references, and a figure.
 Reading ``describe()``
 ----------------------
 
-:py:meth:`~spased.spectral.SpectralModel.describe` prints how the components
+:py:meth:`~spased.spectral.ModelComponents.describe` prints how the components
 are linked and lists every parameter with its default. It is worth reading
 once for every new set-up. For a model with the emulator it looks like this
 (abridged):

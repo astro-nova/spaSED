@@ -200,7 +200,7 @@ def free_shared_indices(shared_names, theta_index):
 class ParameterLayout:
     """Field shapes, priors and the flat ``theta`` layout of a scene.
 
-    Immutable after construction. ``JaxSceneModel`` builds one from its two
+    Immutable after construction. ``Model`` builds one from its two
     configuration dicts; the forward model, the log-posterior, the spatial
     priors and the preconditioners all read their parameter bookkeeping from
     it.
@@ -235,9 +235,9 @@ class ParameterLayout:
             for name, entry in config.items():
                 if entry.get("depends_on") is not None:
                     raise TypeError(
-                        f"JaxSceneModel does not support 'depends_on' "
+                        f"Model does not support 'depends_on' "
                         f"(parameter {name!r}). Tie it in the spectral model "
-                        "instead, e.g. SpectralModel([...], param_ties="
+                        "instead, e.g. ModelComponents([...], param_ties="
                         "{'gas_logz': 'logzsol'}), and leave it out of the "
                         "config.")
                 n = int(entry.get("N", 1))

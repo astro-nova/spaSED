@@ -51,7 +51,7 @@ coordinates at the MAP can be of order :math:`|L^{\mathsf T}u_{\rm MAP}| \sim
 
 Both are solved by re-centring on a reference point :math:`u_{\rm ref}`, the
 MAP (``u_ref`` in
-:py:meth:`~spased.models.jax_scene_model.JaxSceneModel.build_log_posterior_fn`,
+:py:meth:`~spased.models.jax_scene_model.Model.build_log_posterior_fn`,
 ``center_at_init=True`` in the sampler, ``center=True`` in the optimiser).
 First, the sampler's variable becomes the offset from the reference,
 :math:`u = u_{\rm ref} + \mathcal{W}(\mathcal{B}s)`, so positions are of the

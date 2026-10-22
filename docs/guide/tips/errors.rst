@@ -14,7 +14,7 @@ Common errors
 ``Filter ... has no SPS wavelength coverage``
    The redshifted filter curve lies outside the model's wavelength grid, for
    example a band beyond 30 µm × (1 + z) with the emulator.
-``JaxSceneModel does not support 'depends_on'``
+``Model does not support 'depends_on'``
    Use ``param_ties`` in the spectral model instead
    (:doc:`/guide/spectral/linking`).
 ``Unsupported JAX prior type``

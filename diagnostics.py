@@ -13,11 +13,11 @@ def diagnose_flux_prediction(model, observations, theta, sps=None, return_compon
 
     Parameters
     ----------
-    model : SceneModel or JaxSceneModel
+    model : SceneModel or Model
     observations : list of ImageObservation
     theta : ndarray, shape (ndim,)
     sps : SpeculatorBasis or JaxSpeculatorBasis, optional
-        Speculator basis. Required for JaxSceneModel.
+        Speculator basis. Required for Model.
     return_components : bool
         If True, return intermediate forward model components for debugging.
 
@@ -81,7 +81,7 @@ def inspect_pixel_level_flux(model, observations, theta, sps=None, obs_idx=0, gr
     Parameters
     ----------
     sps : SpeculatorBasis or JaxSpeculatorBasis, optional
-        Speculator basis. Required for JaxSceneModel.
+        Speculator basis. Required for Model.
     obs_idx : int
         Which observation to inspect
     grid_size : tuple
@@ -128,7 +128,7 @@ def check_model_sensitivity(model, observations, theta, sps=None, param_name='lo
     Parameters
     ----------
     sps : SpeculatorBasis or JaxSpeculatorBasis, optional
-        Speculator basis. Required for JaxSceneModel.
+        Speculator basis. Required for Model.
     param_name : str
         Name of the parameter to perturb (e.g., 'logmass', 'dust2')
     delta : float
@@ -279,7 +279,7 @@ def print_flux_diagnostics(model, observations, theta, sps=None):
 
 if __name__ == '__main__':
     # Example usage (you'll need to import your model, observations, and sps)
-    # model = JaxSceneModel(...)
+    # model = Model(...)
     # observations = [ImageObservation(...), ...]
     # sps = JaxSpeculatorBasis(...)
     # theta = initial_theta

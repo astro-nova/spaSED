@@ -112,7 +112,7 @@ def run_jax_optimize(observations, model, sps,
     coordinates, for the IMM estimators and NUTS.
 
     Centering (``center=True``, default) optimizes the reference-centered
-    log-posterior (see ``JaxSceneModel.build_log_posterior_fn``) and then
+    log-posterior (see ``Model.build_log_posterior_fn``) and then
     **re-centers on the current best and re-solves** ``n_recenter`` times.
     This matters for actually reaching the mode: scipy's L-BFGS-B stopping
     test is *relative* (``df <= ftol * max(|f|, 1)``), so on an uncentered
@@ -487,7 +487,7 @@ def make_map_starts(model, n_starts=10, keep=("logmass",), include_current=True,
 
     Parameters
     ----------
-    model : JaxSceneModel
+    model : Model
     n_starts : int, optional
         Total number of starts, including the current point. Default 10.
     keep : sequence of str, optional
@@ -1393,7 +1393,7 @@ def estimate_block_diag_inverse_mass_matrix(observations, model, sps,
     The estimator returns the block IMM ``(H_ii)^{-1}`` and the lower-
     triangular Cholesky of ``H_ii`` (i.e. of the *mass* matrix). The
     Cholesky can be passed directly to
-    :func:`JaxSceneModel.build_log_posterior_fn` as ``mass_chol`` to apply
+    :func:`Model.build_log_posterior_fn` as ``mass_chol`` to apply
     the corresponding linear-transform reparameterization.
 
     Only spatial parameters with ``n_per_pixel == 1`` participate; the block
@@ -1531,8 +1531,8 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
                                   bijection_override=None):
     """Analytical spatial-prior + bijection log-Jacobian additions to block diagonals.
 
-    Spatial priors covered: ``GMRFPrior`` (per-pixel diagonal of the
-    neighbour Laplacian) and ``RadialAGNPrior`` (its diagonal
+    Spatial priors covered: ``ContinuityPrior`` (per-pixel diagonal of the
+    neighbour Laplacian) and ``RadialDecayPrior`` (its diagonal
     ``(r / r_scale)^2``, with the centre evaluated at ``u_map`` when free),
     both chain-ruled Gauss-Newton style (``f'(u)^2``).
 
@@ -1552,7 +1552,7 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
     analytic values at entries whose bare coordinate is not the elementwise
     bijection (an amplitude map).
     """
-    from ..priors import GMRFPrior, RadialAGNPrior
+    from ..priors import ContinuityPrior, RadialDecayPrior
 
     n_pix = pixel_block_indices.shape[0]
     n_block = pixel_block_indices.shape[1]
@@ -1607,20 +1607,20 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
     nbr[:, :-1] += 1
     nbr_flat = nbr.reshape(-1)
 
-    # GMRF precisions in each parameter's own units, per component (combine
-    # across multiple GMRFPriors if any).
+    # Continuity precisions 1 / pixel_sigma^2 in each parameter's own units,
+    # per component (combined across ContinuityPriors if several).
     gmrf_q = {}
     if spatial_priors is not None:
         for prior in spatial_priors.priors:
-            if isinstance(prior, GMRFPrior):
-                for name in prior.smoothing:
+            if isinstance(prior, ContinuityPrior):
+                for name in prior.parameter_names():
                     if (name not in theta_index
                             or name not in param_layout.spatial_names):
                         continue
                     gmrf_q[name] = gmrf_q.get(name, 0.0) + prior.precision(
                         name, param_layout)
 
-    # RadialAGNPrior: -0.5 * (r / r_scale)^2 * (x - off)^2 per pixel, so its
+    # RadialDecayPrior: -0.5 * (r / r_scale)^2 * (x - off)^2 per pixel, so its
     # theta-space Hessian is diagonal with weight (r / r_scale)^2.
     radial_w = {}
     if spatial_priors is not None:
@@ -1628,7 +1628,7 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
                              np.arange(n_x, dtype=np.float64), indexing="ij")
         fields = param_layout.unpack(theta_np, xp=np)
         for prior in spatial_priors.priors:
-            if not isinstance(prior, RadialAGNPrior):
+            if not isinstance(prior, RadialDecayPrior):
                 continue
             (cy, cx), _ = prior._resolve_center(fields, param_layout)
             w_r = (((yy - float(cy)) ** 2 + (xx - float(cx)) ** 2)
@@ -2349,7 +2349,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
     shared_coupling : bool, optional
         **Experimental.** Also estimate the shared-spatial coupling for
         ``run_jax_nuts(..., shared_coupling=info["shared_coupling"])``
-        (see ``JaxSceneModel.build_log_posterior_fn``). Default False.
+        (see ``Model.build_log_posterior_fn``). Default False.
 
         The per-pixel blocks miss the collective degeneracy between shared
         parameters (population, SFH) and every pixel's parameters (e.g. a
@@ -3041,7 +3041,7 @@ def make_slice_patterns(model, params=None, n_rings=3, include_constant=True,
 
     Parameters
     ----------
-    model : JaxSceneModel
+    model : Model
     params : sequence of str, optional
         Default: all free spatial parameters.
     n_rings : int, optional
@@ -3560,10 +3560,10 @@ def run_jax_nuts(observations, model, sps,
     observations : list of ImageObservation
         The image observations to fit.
 
-    model : JaxSceneModel
+    model : Model
         The JAX-differentiable 2D scene model.
 
-    sps : SpectralModel or JaxSpeculatorBasis
+    sps : ModelComponents or JaxSpeculatorBasis
         JAX spectral source.
 
     spatial_priors : SpatialPriorSet or list, optional
@@ -3643,7 +3643,7 @@ def run_jax_nuts(observations, model, sps,
         posterior is unchanged, but leapfrog positions become O(posterior
         width) instead of O(|u_map|) and the data term is evaluated in
         delta-chi2 form — both critical for float32 sampling (see
-        ``JaxSceneModel.build_log_posterior_fn``). The reference point is
+        ``Model.build_log_posterior_fn``). The reference point is
         stored in the result as ``"u_ref"`` and reused automatically when
         resuming from ``warmup_result``. Note: ``result["log_posterior"]``
         is then relative to the reference; the dropped constant is returned
