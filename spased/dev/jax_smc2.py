@@ -23,6 +23,11 @@ Entry points: the host primitives (:func:`normalize_log_weights`, :func:`ess`, :
 :func:`next_beta`, :func:`reweight`, :func:`systematic_resample`), the loop :func:`smc_run` (generic: any init /
 mutate callables), and :func:`lane_mutator` (mutation as fixed-temperature lanes of the production driver at explicit
 temperatures, borrowing a compatible slot's frozen settings from an exploration pilot).
+
+Waste-free variant (Dau & Chopin 2022; design and review ``todo/waste_free_smc_design.md``, 2026-10-26):
+:func:`smc_run_wastefree` (M multinomial seeds of N = M x P states every step, every chain state kept, a terminal
+sampling phase at beta_end), :func:`multinomial_resample`, :func:`lane_chain_mutator` (the same lanes, returning every
+sweep's state) and :func:`wastefree_terminal_samples`.
 """
 
 import os
@@ -33,7 +38,8 @@ import numpy as np
 from scipy.special import logsumexp
 
 __all__ = ["SMCStop", "normalize_log_weights", "ess", "cess_fraction", "next_beta", "reweight",
-           "systematic_resample", "smc_run", "lane_mutator", "lane_evaluator", "exact_prior_init",
+           "systematic_resample", "multinomial_resample", "smc_run", "smc_run_wastefree",
+           "wastefree_terminal_samples", "lane_mutator", "lane_chain_mutator", "lane_evaluator", "exact_prior_init",
            "load_smc_checkpoint"]
 
 
@@ -123,6 +129,13 @@ def systematic_resample(logW, rng):
     return np.searchsorted(c, u, side="left").astype(int)
 
 
+def multinomial_resample(logW, m, rng):
+    """``m`` parent indices drawn independently, with replacement, from normalized log weights (multinomial: the
+    waste-free seeds, Dau & Chopin 2022 Algorithm 2)."""
+    W = np.exp(np.asarray(logW, float) - logsumexp(logW))
+    return rng.choice(len(W), size=int(m), replace=True, p=W / W.sum()).astype(int)
+
+
 # ---------------------------------------------------------------------------
 # the loop
 # ---------------------------------------------------------------------------
@@ -187,7 +200,8 @@ def _movement(S_pre, S_trace, scale, parents_after):
 
 
 def smc_run(init, mutate, n_particles, k_sweeps=20, cess_target=0.8, ess_resample=0.5, beta_end=1.0,
-            seed=0, checkpoint_path=None, time_budget=None, labeler=None, summary_scale=None, verbose=1):
+            seed=0, checkpoint_path=None, time_budget=None, labeler=None, summary_scale=None, verbose=1,
+            progress=True):
     """Adaptive tempered SMC with checkpoint / exact resume.
 
     Parameters
@@ -208,6 +222,9 @@ def smc_run(init, mutate, n_particles, k_sweeps=20, cess_target=0.8, ess_resampl
         Evaluation-only labels per particle.
     summary_scale : array, optional
         Frozen per-summary scale for displacement diagnostics (e.g. the pilot's ``sd_ref``).
+    progress : bool
+        A tqdm bar over completed steps (the step count is not known in advance) with beta, ESS, families and the
+        last step's time; per-step lines (``verbose``) are written above it.
 
     Returns
     -------
@@ -236,6 +253,14 @@ def smc_run(init, mutate, n_particles, k_sweeps=20, cess_target=0.8, ess_resampl
         st["rng_state"] = rng.bit_generator.state
         _save(checkpoint_path, st)
     N = settings["n_particles"]
+    bar = None
+    if progress:
+        try:
+            from tqdm.auto import tqdm
+            bar = tqdm(initial=st["step"], unit="step", desc=f"SMC (N = {N}) to beta {settings['beta_end']:g}")
+            bar.set_postfix_str(f"beta {st['beta']:.4g}")
+        except ImportError:
+            pass
     while True:
         if st["pending"] is None:
             if st["beta"] >= settings["beta_end"]:
@@ -300,16 +325,349 @@ def smc_run(init, mutate, n_particles, k_sweeps=20, cess_target=0.8, ess_resampl
         st["pending"] = None
         _save(checkpoint_path, st)
         if verbose:
-            print(f"[smc] step {st['step']:4d}: beta {st['beta']:.6g} (CESS {rec['cess']:.2f}), ESS "
-                  f"{rec['ess_before']:.0f}{' -> resampled' if rec['resampled'] else ''}, log Z {st['log_Z']:.3f}, "
-                  f"families {rec['n_roots']} (largest {rec['largest_family']:.2f}), {sec:.1f} s", flush=True)
+            msg = (f"[smc] step {st['step']:4d}: beta {st['beta']:.6g} (CESS {rec['cess']:.2f}), ESS "
+                   f"{rec['ess_before']:.0f}{' -> resampled' if rec['resampled'] else ''}, log Z {st['log_Z']:.3f}, "
+                   f"families {rec['n_roots']} (largest {rec['largest_family']:.2f}), {sec:.1f} s")
+            bar.write(msg) if bar is not None else print(msg, flush=True)
+        if bar is not None:
+            bar.update(1)
+            bar.set_postfix_str(f"beta {st['beta']:.4g}, ESS {rec['ess_before']:.0f}, families {rec['n_roots']}, "
+                                f"{sec:.0f} s/step")
+    if bar is not None:
+        bar.set_postfix_str(f"beta {st['beta']:.4g}, {st['status']}")
+        bar.close()
     _save(checkpoint_path, st)
     return st
 
 
 # ---------------------------------------------------------------------------
-# mutation as fixed-temperature lanes of the production driver
+# waste-free SMC (Dau & Chopin 2022; design todo/waste_free_smc_design.md)
 # ---------------------------------------------------------------------------
+
+def _chain_movement(S_chain):
+    """Per summary, for chains ``(M, P, J)``: pooled within-chain sd / population sd, and the seed-to-last correlation
+    across chains (diagnostics, not autocorrelation times)."""
+    M, P, J = S_chain.shape
+    pop = S_chain.reshape(-1, J).std(0, ddof=1)
+    within = np.sqrt(((S_chain - S_chain.mean(1, keepdims=True)) ** 2).sum((0, 1)) / max(M * (P - 1), 1))
+    first, last = S_chain[:, 0], S_chain[:, -1]
+    corr = np.array([np.corrcoef(first[:, j], last[:, j])[0, 1] if first[:, j].std() > 0 and last[:, j].std() > 0
+                     else np.nan for j in range(J)])
+    return {"within_over_population_sd": within / np.where(pop > 0, pop, np.nan), "seed_last_corr": corr}
+
+
+def smc_run_wastefree(init, move, n_seeds, chain_length, cess_target=0.8, beta_end=1.0, seed=0, betas=None,
+                      terminal=None, terminal_chunk=10, checkpoint_path=None, time_budget=None, labeler=None,
+                      verbose=1, progress=True):
+    """Waste-free tempered SMC with checkpoint / exact resume and a terminal sampling phase.
+
+    Population: N = M x P states (M = ``n_seeds``, P = ``chain_length``), stored chain-major: state ``m * P + t`` is
+    position ``t`` of chain ``m`` (``t = 0`` its seed), all with weight 1 / N after every move. Initialization: N
+    independent draws of q (``init``), one root ID each. Per step:
+
+    1. next temperature: CESS >= ``cess_target`` over all N states (:func:`next_beta`), or the next entry of a fixed
+       schedule ``betas``;
+    2. reweight all N states by exp(+delta V) (:func:`reweight`); log Z += log R; weighted label / family statistics
+       are recorded here, before resampling;
+    3. M seeds by multinomial resampling of the N weighted states (:func:`multinomial_resample`);
+    4. each seed starts a chain of P - 1 sweeps at the new temperature (``move``); the seed and its P - 1 post-sweep
+       states (rejections repeat states) form the new population with equal weights. P = 1: resampling only.
+    5. checkpoint; a step whose reweighting and seed selection are done but whose move is not is stored as pending and
+       replayed with its stored seeds and move seed (never re-drawn).
+
+    Terminal phase (``terminal = {"n_seeds": M_end, "n_sweeps": P_end, "burn": B_end}``), after beta_end: M_end seeds
+    by multinomial resampling of the final population, P_end additional sweeps per chain at beta_end in chunks of
+    ``terminal_chunk`` (chunk c's move seed derives from the phase seed and c; restarting lanes between chunks is exact),
+    sweeps B_end + 1 .. P_end kept as the posterior sample, each with weight 1 / (M_end (P_end - B_end)). With a
+    checkpoint the kept states go to ``<checkpoint>.terminal_<c>.npy`` files; read them with
+    :func:`wastefree_terminal_samples`. No evidence increment in this phase.
+
+    Parameters
+    ----------
+    init : callable ``(n, rng) -> dict(theta, V, S)``
+        n independent exact draws of q with their V and summaries (S may be None).
+    move : callable ``(theta, beta, k_sweeps, seed, deadline) -> dict(theta, V, S, diag) or None``
+        k pi_beta-invariant sweeps from each row of ``theta``, returning every post-sweep state: ``theta``
+        ``(n, k, ndim)``, ``V`` ``(n, k)``, ``S`` ``(n, k, J)`` or None (e.g. :func:`lane_chain_mutator`); ``None`` if
+        stopped by the deadline.
+    n_seeds, chain_length, cess_target, beta_end, betas, terminal, terminal_chunk, seed : the frozen settings.
+    checkpoint_path, time_budget, labeler, verbose, progress : as :func:`smc_run`.
+
+    Returns
+    -------
+    dict: the state (``status`` "done" / "stopped" / "stopped: <reason>", ``phase`` "tempering" / "terminal" /
+    "done"), with ``theta``, ``V``, ``S``, ``logW``, ``log_Z``, ``beta``, ``roots``, ``seeds`` (per step), ``records``
+    and ``terminal`` (the terminal phase's chain states, traces and kept-state files).
+    """
+    M, P = int(n_seeds), int(chain_length)
+    if M < 1 or P < 1:
+        raise ValueError("n_seeds and chain_length must be >= 1")
+    N = M * P
+    sched = None if betas is None else [_f32(float(b)) for b in betas]      # the values the target receives
+    if sched is not None and (not sched or sched[-1] != _f32(float(beta_end))
+                              or any(b2 <= b1 for b1, b2 in zip([0.0] + sched[:-1], sched))):
+        raise ValueError("betas must increase (float32-distinct) from above 0 and end at beta_end")
+    term = None if terminal is None else {k: int(terminal[k]) for k in ("n_seeds", "n_sweeps", "burn")}
+    if term is not None and not (term["n_seeds"] >= 1 and 0 <= term["burn"] < term["n_sweeps"]):
+        raise ValueError("terminal needs n_seeds >= 1 and 0 <= burn < n_sweeps")
+    settings = {"n_seeds": M, "chain_length": P, "cess_target": float(cess_target), "beta_end": float(beta_end),
+                "seed": int(seed), "betas": sched, "terminal": term, "terminal_chunk": int(terminal_chunk)}
+    deadline = None if time_budget is None else time.time() + float(time_budget)
+    if checkpoint_path is not None and os.path.exists(checkpoint_path):
+        st = load_smc_checkpoint(checkpoint_path)
+        if st["settings"] != settings:
+            raise SMCStop(f"checkpoint settings {st['settings']} differ from {settings}")
+        if st["status"] == "done":
+            return st
+        rng = np.random.default_rng()
+        rng.bit_generator.state = st["rng_state"]
+    else:
+        rng = np.random.default_rng(int(seed))
+        t0 = time.time()
+        p0 = init(N, rng)
+        st = {"settings": settings, "status": "running", "phase": "tempering", "step": 0, "beta": 0.0,
+              "theta": np.asarray(p0["theta"], np.float32), "V": np.asarray(p0["V"], float),
+              "S": None if p0.get("S") is None else np.asarray(p0["S"], float),
+              "logW": np.full(N, -np.log(N)), "log_Z": 0.0, "roots": np.arange(N), "seeds": [], "records": [],
+              "pending": None, "terminal": None, "seconds": time.time() - t0}
+        if len(st["theta"]) != N or len(st["V"]) != N:
+            raise SMCStop(f"init returned {len(st['theta'])} states for N = {N}")
+        st["rng_state"] = rng.bit_generator.state
+        _save(checkpoint_path, st)
+    st["status"] = "running"
+    labels_of = lambda S, V: None if labeler is None or S is None else np.asarray(labeler(S, V))
+    bar = None
+    if progress:
+        try:
+            from tqdm.auto import tqdm
+            bar = tqdm(initial=st["step"], unit="step", desc=f"waste-free SMC (M = {M}, P = {P})")
+        except ImportError:
+            pass
+
+    def say(msg):
+        if verbose:
+            bar.write(msg) if bar is not None else print(msg, flush=True)
+
+    # ---- tempering --------------------------------------------------------
+    while st["phase"] == "tempering":
+        if st["pending"] is None:
+            if (st["step"] >= len(sched)) if sched is not None else (st["beta"] >= settings["beta_end"]):
+                st["phase"] = "terminal" if term is not None else "done"
+                break
+            if deadline is not None and time.time() > deadline:
+                st["status"] = "stopped"
+                break
+            try:
+                if sched is None:
+                    b_new, cess = next_beta(st["logW"], st["V"], st["beta"], settings["cess_target"],
+                                            settings["beta_end"])
+                else:
+                    b_new = sched[st["step"]]
+                    cess = cess_fraction(st["logW"], st["V"], b_new - st["beta"])
+                logW, logR = reweight(st["logW"], st["V"], b_new - st["beta"])
+            except SMCStop as err:
+                st["status"] = f"stopped: {err}"
+                break
+            seeds = multinomial_resample(logW, M, rng)
+            st["pending"] = {"beta_new": b_new, "delta": b_new - st["beta"], "cess": cess, "logR": logR,
+                             "ess_before": ess(logW), "labels_weighted": _label_stats(logW, labels_of(st["S"], st["V"])),
+                             "family_weighted": _family_stats(logW, st["roots"]), "seeds": seeds,
+                             "n_distinct_seeds": int(len(np.unique(seeds))), "mut_seed": int(rng.integers(0, 2 ** 62))}
+            st["rng_state"] = rng.bit_generator.state
+            _save(checkpoint_path, st)
+        pend = st["pending"]
+        seeds = pend["seeds"]
+        t0 = time.time()
+        th0, V0 = st["theta"][seeds], st["V"][seeds]
+        S0 = None if st["S"] is None else st["S"][seeds]
+        diag = None
+        if P > 1:
+            out = move(th0, pend["beta_new"], P - 1, pend["mut_seed"], deadline)
+            if out is None:
+                st["status"] = "stopped"
+                break
+            th = np.concatenate([th0[:, None], np.asarray(out["theta"], np.float32)], 1)
+            Vn = np.concatenate([V0[:, None], np.asarray(out["V"], float)], 1)
+            Sn = (None if S0 is None or out.get("S") is None else
+                  np.concatenate([S0[:, None], np.asarray(out["S"], float)], 1))
+            diag = out.get("diag")
+        else:
+            th, Vn, Sn = th0[:, None], V0[:, None], None if S0 is None else S0[:, None]
+        if th.shape[:2] != (M, P) or Vn.shape != (M, P):
+            raise SMCStop(f"the move returned chains of shape {th.shape[:2]} / {Vn.shape}, expected ({M}, {P})")
+        if not np.all(np.isfinite(Vn)):
+            st["status"] = "stopped: non-finite V after the move"
+            _save(checkpoint_path, st)
+            break
+        st["theta"] = th.reshape(N, th.shape[-1])
+        st["V"] = Vn.reshape(N)
+        st["S"] = None if Sn is None else Sn.reshape(N, Sn.shape[-1])
+        st["roots"] = np.repeat(st["roots"][seeds], P)
+        st["seeds"].append(seeds)
+        st["logW"] = np.full(N, -np.log(N))
+        st["log_Z"] += pend["logR"]
+        st["beta"] = pend["beta_new"]
+        st["step"] += 1
+        sec = time.time() - t0
+        st["seconds"] += sec
+        rec = {k: pend[k] for k in ("beta_new", "delta", "cess", "logR", "ess_before", "labels_weighted",
+                                    "family_weighted", "n_distinct_seeds")}
+        rec.update(step=st["step"], log_Z=st["log_Z"], seconds=sec, diag=diag,
+                   **_family_stats(st["logW"], st["roots"]),
+                   labels=_label_stats(st["logW"], labels_of(st["S"], st["V"])),
+                   movement=None if Sn is None or P < 2 else _chain_movement(Sn),
+                   V_quantiles=np.percentile(st["V"], [5, 50, 95]))
+        st["records"].append(rec)
+        st["pending"] = None
+        _save(checkpoint_path, st)
+        say(f"[wf-smc] step {st['step']:4d}: beta {st['beta']:.6g} (CESS {rec['cess']:.2f}), ESS before "
+            f"{rec['ess_before']:.0f}, {rec['n_distinct_seeds']} distinct seeds, log Z {st['log_Z']:.3f}, roots "
+            f"{rec['n_roots']} (largest {rec['largest_family']:.2f}), {sec:.1f} s")
+        if bar is not None:
+            bar.update(1)
+            bar.set_postfix_str(f"beta {st['beta']:.4g}, {sec:.0f} s/step")
+
+    # ---- terminal phase at beta_end ----------------------------------------
+    while st["phase"] == "terminal" and st["status"] == "running":
+        T = st["terminal"]
+        if T is None:
+            seeds = multinomial_resample(st["logW"], term["n_seeds"], rng)
+            T = st["terminal"] = {"seeds": seeds, "roots": st["roots"][seeds], "theta": st["theta"][seeds].copy(),
+                                  "done": 0, "chunk_seed": int(rng.integers(0, 2 ** 62)), "kept": [],
+                                  "kept_sweeps": [], "V": [], "S": [], "sweeps": [], "acceptance": [],
+                                  "n_leapfrog": [], "seconds": 0.0}
+            st["rng_state"] = rng.bit_generator.state
+            _save(checkpoint_path, st)
+        if T["done"] >= term["n_sweeps"]:
+            st["phase"] = "done"
+            break
+        if deadline is not None and time.time() > deadline:
+            st["status"] = "stopped"
+            break
+        c = T["done"] // settings["terminal_chunk"]
+        k = min(settings["terminal_chunk"], term["n_sweeps"] - T["done"])
+        t0 = time.time()
+        out = move(T["theta"], st["beta"], k,
+                   int(np.random.default_rng([T["chunk_seed"], c]).integers(0, 2 ** 62)), deadline)
+        if out is None:
+            st["status"] = "stopped"
+            break
+        th = np.asarray(out["theta"], np.float32)
+        if th.shape[:2] != (term["n_seeds"], k):
+            raise SMCStop(f"the terminal move returned {th.shape[:2]}, expected ({term['n_seeds']}, {k})")
+        sw = T["done"] + 1 + np.arange(k)
+        keep = sw > term["burn"]
+        if keep.any():
+            if checkpoint_path is not None:
+                fn = f"{checkpoint_path}.terminal_{c:04d}.npy"
+                np.save(fn, th[:, keep])
+                T["kept"].append(os.path.basename(fn))
+            else:
+                T["kept"].append(th[:, keep])
+            T["kept_sweeps"].append(sw[keep])
+        T["V"].append(np.asarray(out["V"], float))
+        if out.get("S") is not None:
+            T["S"].append(np.asarray(out["S"], float))
+        T["sweeps"].append(sw)
+        dg = out.get("diag") or {}
+        T["acceptance"].append(dg.get("acceptance", np.nan))
+        T["n_leapfrog"].append(dg.get("n_leapfrog", np.nan))
+        T["theta"] = th[:, -1]
+        T["done"] += k
+        sec = time.time() - t0
+        T["seconds"] += sec
+        st["seconds"] += sec
+        _save(checkpoint_path, st)
+        say(f"[wf-smc] terminal sweeps {T['done']} / {term['n_sweeps']} (keep > {term['burn']}), {sec:.1f} s")
+    if st["phase"] == "done":
+        st["status"] = "done"
+    if bar is not None:
+        bar.set_postfix_str(f"beta {st['beta']:.4g}, {st['phase']}, {st['status']}")
+        bar.close()
+    _save(checkpoint_path, st)
+    return st
+
+
+def wastefree_terminal_samples(st, checkpoint_path=None):
+    """The terminal posterior sample of :func:`smc_run_wastefree`: ``theta`` ``(n, ndim)`` float32 (chain-major: all
+    kept sweeps of chain 0, then chain 1, ...), equal ``weights`` (sum 1), and per state its ``chain``, ``sweep``
+    (1-based within the phase) and ``root``; ``S`` and ``V`` of the kept sweeps when recorded; ``complete`` False if
+    the phase stopped early (a partial sample, not a shorter run's result)."""
+    T = st["terminal"]
+    if T is None or not T["kept"]:
+        raise SMCStop("no terminal states kept yet")
+    base = "" if checkpoint_path is None else os.path.dirname(checkpoint_path)
+    th = np.concatenate([np.load(os.path.join(base, a)) if isinstance(a, str) else a for a in T["kept"]], axis=1)
+    sw = np.concatenate(T["kept_sweeps"])
+    n_ch, n_kept = th.shape[:2]
+    all_sw = np.concatenate(T["sweeps"])
+    sel = np.isin(all_sw, sw)
+    out = {"theta": th.reshape(-1, th.shape[-1]), "chain": np.repeat(np.arange(n_ch), n_kept),
+           "sweep": np.tile(sw, n_ch), "root": np.repeat(np.asarray(T["roots"]), n_kept),
+           "weights": np.full(n_ch * n_kept, 1.0 / (n_ch * n_kept)),
+           "complete": T["done"] >= st["settings"]["terminal"]["n_sweeps"],
+           "V": np.concatenate(T["V"], axis=1)[:, sel].reshape(-1)}
+    if T["S"]:
+        S_all = np.concatenate(T["S"], axis=1)[:, sel]
+        out["S"] = S_all.reshape(-1, S_all.shape[-1])
+    return out
+# ---------------------------------------------------------------------------
+
+def _lane_runner(pilot, run_lanes, independence="pilot"):
+    """The lane machinery shared by :func:`lane_mutator` and :func:`lane_chain_mutator`: ``(source_slot, beta_ind,
+    run)``, ``run(theta, beta, k_sweeps, seed, deadline) -> (result, source slot)`` or ``None`` when stopped early."""
+    from ..fitting.jax_pt import fixed_temperature_start, _assign_bands
+    betas_p = np.asarray(pilot["betas"], float)
+    band_betas = np.asarray(pilot["band_betas"], float)
+    band_p = _assign_bands(betas_p, band_betas)
+    mask_p = np.asarray(pilot["state"].get("independence_mask", np.zeros(len(betas_p), bool)), bool)
+    k = 1
+    while k < len(betas_p) and mask_p[k]:
+        k += 1
+    beta_ind = float(betas_p[k - 1]) if (independence == "pilot" and k > 1) else 0.0
+
+    def source_slot(beta):
+        b = int(_assign_bands([beta], band_betas)[0])
+        cand = np.flatnonzero((band_p == b) & (betas_p > 0))
+        cand = cand[cand >= 1]
+        if not len(cand):
+            raise SMCStop(f"no pilot slot in band {b} for beta = {beta:.6g}")
+        return int(cand[np.argmin(np.abs(np.log(betas_p[cand]) - np.log(beta)))])
+
+    def run(theta, beta, k_sweeps, seed, deadline):
+        theta = np.asarray(theta)
+        n = len(theta)
+        s = source_slot(float(beta))
+        start = fixed_temperature_start(pilot, np.full(n, s), theta, phase="production")
+        start["betas"] = np.asarray(start["betas"], float).copy()
+        start["betas"][1:] = float(beta)
+        st = start["state"]
+        st["independence_mask"] = np.concatenate([[False], np.full(n, 0.0 < beta <= beta_ind)])
+        r = np.random.default_rng(int(seed))
+        st["key"] = r.integers(0, 2 ** 31, 2).astype(np.uint32)
+        st["rng_state"] = np.random.default_rng(int(r.integers(0, 2 ** 62))).bit_generator.state
+        res = run_lanes(start, int(k_sweeps), deadline)
+        if res.get("stopped_early"):
+            return None
+        if np.asarray(res["betas"])[1:].size and not np.allclose(np.asarray(res["betas"])[1:], np.float32(beta)):
+            raise SMCStop("the driver did not keep the requested temperature")
+        return res, s
+
+    def diag(res, s, beta, n):
+        acc = np.asarray(res.get("acceptance", np.zeros((0, n + 1))), float)
+        nl = np.asarray(res.get("n_leapfrog", np.zeros((0, n + 1))), float)
+        ip = np.asarray(res.get("independence_p", np.zeros((0, n + 1))), float)
+        return {"source_slot": s, "source_beta": float(betas_p[s]), "band": int(band_p[s]),
+                "independence": bool(0.0 < beta <= beta_ind),
+                "acceptance": float(np.nanmean(acc[:, 1:])) if acc.size else np.nan,
+                "n_leapfrog": float(np.nanmean(nl[:, 1:])) if nl.size else np.nan,
+                "independence_acceptance": float(np.nanmean(ip[:, 1:])) if ip.size and
+                np.isfinite(ip[:, 1:]).any() else np.nan,
+                "seconds": float(np.sum(res.get("seconds", [0.0])))}
+
+    run.diag = diag
+    return source_slot, beta_ind, run
+
 
 def lane_mutator(pilot, run_lanes, record_sweeps=(2, 5, 10, 20), independence="pilot", verbose=0):
     """Mutation for :func:`smc_run`: all particles run as fixed-temperature lanes of the driver at the requested
@@ -332,63 +690,66 @@ def lane_mutator(pilot, run_lanes, record_sweeps=(2, 5, 10, 20), independence="p
     scene arguments, or :func:`spased.fitting.jax_pt.replica_exchange` with a toy target); it should return a
     result with ``stopped_early`` when the deadline cut it short.
     """
-    from ..fitting.jax_pt import fixed_temperature_start, _assign_bands
-    betas_p = np.asarray(pilot["betas"], float)
-    band_betas = np.asarray(pilot["band_betas"], float)
-    band_p = _assign_bands(betas_p, band_betas)
-    mask_p = np.asarray(pilot["state"].get("independence_mask", np.zeros(len(betas_p), bool)), bool)
-    k = 1
-    while k < len(betas_p) and mask_p[k]:
-        k += 1
-    beta_ind = float(betas_p[k - 1]) if (independence == "pilot" and k > 1) else 0.0
-
-    def source_slot(beta):
-        b = int(_assign_bands([beta], band_betas)[0])
-        cand = np.flatnonzero((band_p == b) & (betas_p > 0))
-        cand = cand[cand >= 1]
-        if not len(cand):
-            raise SMCStop(f"no pilot slot in band {b} for beta = {beta:.6g}")
-        return int(cand[np.argmin(np.abs(np.log(betas_p[cand]) - np.log(beta)))])
+    source_slot, beta_ind, run = _lane_runner(pilot, run_lanes, independence)
 
     def mutate(theta, beta, k_sweeps, seed, deadline):
-        theta = np.asarray(theta)
         n = len(theta)
-        s = source_slot(float(beta))
-        start = fixed_temperature_start(pilot, np.full(n, s), theta, phase="production")
-        start["betas"] = np.asarray(start["betas"], float).copy()
-        start["betas"][1:] = float(beta)
-        st = start["state"]
-        st["independence_mask"] = np.concatenate([[False], np.full(n, 0.0 < beta <= beta_ind)])
-        r = np.random.default_rng(int(seed))
-        st["key"] = r.integers(0, 2 ** 31, 2).astype(np.uint32)
-        st["rng_state"] = np.random.default_rng(int(r.integers(0, 2 ** 62))).bit_generator.state
-        res = run_lanes(start, int(k_sweeps), deadline)
-        if res.get("stopped_early"):
+        got = run(theta, beta, k_sweeps, seed, deadline)
+        if got is None:
             return None
+        res, s = got
         fin = res["state"]
-        if np.asarray(res["betas"])[1:].size and not np.allclose(np.asarray(res["betas"])[1:], np.float32(beta)):
-            raise SMCStop("the driver did not keep the requested temperature")
         out = {"theta": np.asarray(fin["theta"])[1:], "V": np.asarray(fin["V"], float)[1:],
                "S": None if fin.get("S") is None else np.asarray(fin["S"], float)[1:]}
         summ = res.get("summaries")
         if summ is not None and len(summ):
             summ = np.asarray(summ, float)
             out["S_trace"] = {int(j): summ[j - 1, 1:] for j in record_sweeps if 1 <= j <= len(summ)}
-        acc = np.asarray(res.get("acceptance", np.zeros((0, n + 1))), float)
-        nl = np.asarray(res.get("n_leapfrog", np.zeros((0, n + 1))), float)
-        ip = np.asarray(res.get("independence_p", np.zeros((0, n + 1))), float)
-        out["diag"] = {"source_slot": s, "source_beta": float(betas_p[s]), "band": int(band_p[s]),
-                       "independence": bool(0.0 < beta <= beta_ind),
-                       "acceptance": float(np.nanmean(acc[:, 1:])) if acc.size else np.nan,
-                       "n_leapfrog": float(np.nanmean(nl[:, 1:])) if nl.size else np.nan,
-                       "independence_acceptance": float(np.nanmean(ip[:, 1:])) if ip.size and
-                       np.isfinite(ip[:, 1:]).any() else np.nan,
-                       "seconds": float(np.sum(res.get("seconds", [0.0])))}
+        out["diag"] = run.diag(res, s, beta, n)
         return out
 
     mutate.beta_independence = beta_ind
     mutate.source_slot = source_slot
     return mutate
+
+
+def lane_chain_mutator(pilot, run_lanes, independence="pilot"):
+    """Move for :func:`smc_run_wastefree`: the same lanes as :func:`lane_mutator` (frozen source-slot settings at the
+    requested temperature, own random streams, slot 0 excluded), returning every sweep's state, not only the endpoint.
+
+    ``run_lanes`` must keep every sweep: ``keep_ladder_every=1`` and ``trace_every=1`` (besides ``exchange=False``,
+    ``region=None``). Returns ``move(theta, beta, k_sweeps, seed, deadline) -> dict`` with ``theta``
+    ``(n, k_sweeps, ndim)`` float32, ``V`` ``(n, k_sweeps)`` and ``S`` ``(n, k_sweeps, J)`` (or None): the states after
+    sweeps 1..k_sweeps (the driver's per-sweep record 0 is the state after the first sweep; the starting states are not
+    included), and ``diag``; ``None`` when stopped early. The last stored sweep is checked against the final state.
+    """
+    source_slot, beta_ind, run = _lane_runner(pilot, run_lanes, independence)
+
+    def move(theta, beta, k_sweeps, seed, deadline):
+        n, k = len(theta), int(k_sweeps)
+        got = run(theta, beta, k, seed, deadline)
+        if got is None:
+            return None
+        res, s = got
+        LS = np.asarray(res.get("ladder_samples", []), np.float32)
+        V = np.asarray(res.get("V", []), float)
+        if LS.ndim != 3 or len(LS) != k or len(V) != k:
+            raise SMCStop(f"the lane runner kept {len(LS)} states and {len(V)} V rows for {k} sweeps: run it with "
+                          "keep_ladder_every=1 and trace_every=1")
+        if not np.array_equal(LS[-1, 1:], np.asarray(res["state"]["theta"], np.float32)[1:]):
+            raise SMCStop("the last kept sweep is not the final lane state (record alignment)")
+        summ = res.get("summaries")
+        S = None
+        if summ is not None and len(summ):
+            summ = np.asarray(summ, float)
+            if len(summ) != k:
+                raise SMCStop(f"{len(summ)} summary rows for {k} sweeps: run the lanes with trace_every=1")
+            S = np.transpose(summ[:, 1:], (1, 0, 2))
+        return {"theta": np.transpose(LS[:, 1:], (1, 0, 2)), "V": V[:, 1:].T, "S": S, "diag": run.diag(res, s, beta, n)}
+
+    move.beta_independence = beta_ind
+    move.source_slot = source_slot
+    return move
 
 
 def lane_evaluator(pilot, run_lanes):

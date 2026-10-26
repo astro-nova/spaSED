@@ -4,11 +4,14 @@
 # components / priors / Model, age_of_universe_yr) come from the notebook's import cell, which is not recorded here.
 # Rework (agent, 2026-10-21): renamed classes (Model, ModelComponents, ContinuityPrior, RadialDecayPrior); the
 # continuity widths are physical (pixel_sigma). The former dimensionless lambda converts as sigma = s / sqrt(lambda),
-# s = 0.3413 (maxi - mini) for a TopHat prior, so the smoothness of the earlier runs is preserved exactly:
-#   AGN: lambda_from_pixel_sigma(0.1) = lambda 100 -> logmass TopHat(4, 12): 0.2731 dex; dust2 TopHat(0, 8): 0.2731;
-#        logzsol TopHat(-1.98, 0.19): 0.0741 dex.
-#   TNG: lambda 30 -> logmass TopHat(4, 11): 0.4363 dex; logzsol: 0.1352 dex; dust2 TopHat(0, 4): 0.2493;
-#        tage, tau: lambda_from_pixel_sigma(0.25, prior) = 0.25 Gyr each.
+# s = (Phi(1) - 1/2) (maxi - mini) = 0.3413447 (maxi - mini) for a TopHat prior (the old code's half-width of the central
+# 68.27%). Computed exactly below: the first version rounded to 4 digits (0.2731, 0.0741, ...), which changed the prior
+# by up to ~0.1 nat between states (SYNC0 [POST], 2026-10-22: residuals explained with R^2 = 0.9998 by the roughness
+# terms; implied old widths 0.273076 / 0.074072):
+#   AGN: lambda 100 -> logmass TopHat(4, 12): 0.2730758 dex; dust2 TopHat(0, 8): 0.2730758;
+#        logzsol TopHat(-1.98, 0.19): 0.0740718 dex.
+#   TNG: lambda 30 -> logmass TopHat(4, 11): 0.4362452 dex; logzsol: 0.1352360 dex; dust2 TopHat(0, 4): 0.2492830;
+#        tage, tau: lambda_from_pixel_sigma(0.25, prior) = 0.25 Gyr each (exact).
 # Pickled results and pipeline states that hold the old prior classes must be regenerated.
 # Note (agent, 2026-10-15): `np.argmin(dset[f]['pxscale'] for f in filts)` passes a generator, which numpy wraps as a
 # 0-d object array, so it always returns 0 (the first filter). Harmless here: the scene validates
@@ -104,10 +107,11 @@ if TAG == 'agn':
         "igm_factor": {"spatial": False, "free": False, "init": 1},
     }
 
+    _w = lambda lo, hi, lam: (0.8413447460685429 - 0.5) * (hi - lo) / lam ** 0.5   # Phi(1) - 1/2; exact old widths
     pixel_sigma = {
-        'logmass': 0.2731,     # dex
-        'dust2': 0.2731,       # optical depth
-        'logzsol': 0.0741,     # dex
+        'logmass': _w(4, 12, 100),          # dex (0.2730758)
+        'dust2': _w(0, 8, 100),             # optical depth (0.2730758)
+        'logzsol': _w(-1.98, 0.19, 100),    # dex (0.0740718)
     }
 
     radial_prior = RadialDecayPrior(r_scale=15.0, param_names=['log_lagn_5500'],
@@ -173,11 +177,12 @@ elif TAG == 'tng':
         "logmass": {"init": 5, "free": True, "spatial": True, "prior": Tophat(4, 11)}
     }
 
-    pixel_sigma = {"logmass": 0.4363,   # dex
-                   "logzsol": 0.1352,   # dex
-                   "dust2": 0.2493,     # optical depth
-                   "tage": 0.25,        # Gyr
-                   "tau": 0.25}         # Gyr
+    _w = lambda lo, hi, lam: (0.8413447460685429 - 0.5) * (hi - lo) / lam ** 0.5   # Phi(1) - 1/2; exact old widths
+    pixel_sigma = {"logmass": _w(4, 11, 30),          # dex (0.4362452)
+                   "logzsol": _w(-1.98, 0.19, 30),    # dex (0.1352360)
+                   "dust2": _w(0, 4, 30),             # optical depth (0.2492830)
+                   "tage": 0.25,                      # Gyr
+                   "tau": 0.25}                       # Gyr
     spatial_priors = [ContinuityPrior(pixel_sigma=pixel_sigma)]
     emulator = pickle.load(open("emu.pkl", "rb"))
 

@@ -6,6 +6,12 @@ path with analytic ln Z (exact independent mutation), mode weights of 1-D bimoda
 (including a mode that is rare on the path but dominant at beta = 1), exact interrupted-versus-uninterrupted replay,
 and the lane mutator on the driver: lanes at a temperature between two ladder slots sample that temperature, not the
 borrowed slot's; slot 0 is excluded; the source slot is in the target's band; seeds own the randomness.
+
+Waste-free SMC (todo/waste_free_smc_design.md): multinomial M-of-N seeds, the Gaussian path with a correlated invariant
+move (positive-V convention; adaptive log Z and moments; fixed-schedule Z-hat unbiasedness), bimodal mode weights,
+bookkeeping (seed at position 0, constant V, P = 1, terminal indexing and weights), exact interrupted replay in the
+tempering and terminal phases, and the chain mutator on the driver (every sweep's state, V and summaries aligned, at
+the requested temperature).
 """
 import numpy as np
 import pytest
@@ -220,6 +226,209 @@ def test_lane_mutator_samples_the_requested_temperature():
     # recorded lane states from sweep 50 on (summaries are theta for this target): the requested temperature's
     # variance, not the borrowed slot's
     x = np.concatenate([out["S_trace"][j] for j in out["S_trace"]] + [other["S_trace"][j] for j in other["S_trace"]])
+    v_hat = np.var(x, axis=0).mean()
+    v_src = var(out["diag"]["source_beta"])
+    assert abs(v_hat - var(pick)) < 0.2 * var(pick), (v_hat, var(pick), v_src)
+    assert abs(v_hat - var(pick)) < abs(v_hat - v_src), (v_hat, var(pick), v_src)
+
+
+# ---------------------------------------------------------------------------
+# waste-free SMC (design todo/waste_free_smc_design.md)
+# ---------------------------------------------------------------------------
+
+from spased.dev.jax_smc2 import (multinomial_resample, smc_run_wastefree, wastefree_terminal_samples)  # noqa: E402
+
+
+def test_multinomial_resample_frequencies():
+    rng = np.random.default_rng(20)
+    logW = normalize_log_weights(np.log([0.5, 0.3, 0.15, 0.05, 1e-12]))
+    idx = multinomial_resample(logW, 200000, rng)
+    freq = np.bincount(idx, minlength=5) / len(idx)
+    np.testing.assert_allclose(freq, np.exp(logW), atol=0.005)
+    assert multinomial_resample(logW, 7, rng).shape == (7,)                    # explicit M, not N
+
+
+def _gauss_chain_path(d=3, tau=3.0, sig=0.4, m=1.0, rho=0.7):
+    """The Gaussian path of _gauss_path with a correlated pi_beta-invariant AR(1) move returning every step."""
+    init, _, lnZ = _gauss_path(d, tau, sig, m)
+
+    def move(theta, beta, k, seed, deadline):
+        r = np.random.default_rng(seed)
+        prec = 1 / tau ** 2 + beta / sig ** 2
+        mu, sd = (beta / sig ** 2) * m / prec, 1 / np.sqrt(prec)
+        x = np.asarray(theta, float)
+        out = []
+        for _ in range(int(k)):
+            x = mu + rho * (x - mu) + np.sqrt(1 - rho ** 2) * sd * r.standard_normal(x.shape)
+            out.append(x)
+        th = np.stack(out, 1)
+        return {"theta": th, "V": -0.5 * np.sum((th - m) ** 2, -1) / sig ** 2, "S": th}
+
+    post_mean = (1 / sig ** 2) * m / (1 / tau ** 2 + 1 / sig ** 2)
+    return init, move, lnZ, post_mean
+
+
+def test_wastefree_gaussian_path_adaptive_evidence_and_moments():
+    """Positive-V convention, adaptive schedule, correlated invariant moves: log Z and the beta = 1 mean."""
+    init, move, lnZ, mu1 = _gauss_chain_path()
+    runs = [smc_run_wastefree(init, move, 50, 8, seed=s, verbose=0, progress=False) for s in range(10)]
+    est = np.array([r["log_Z"] for r in runs])
+    assert abs(est.mean() - lnZ) < 4 * est.std(ddof=1) / np.sqrt(len(est)) + 0.05, (est, lnZ)
+    means = np.array([r["theta"].mean(0) for r in runs])                          # equal weights after the move
+    assert np.all(np.abs(means.mean(0) - mu1) < 0.05), (means.mean(0), mu1)
+    assert all(r["theta"].shape == (400, 3) and r["beta"] == 1.0 for r in runs)
+
+
+def test_wastefree_fixed_schedule_zhat_unbiased():
+    """Fixed schedule: Z-hat (not log Z-hat) averages to Z over replicates (Dau & Chopin, Proposition 2)."""
+    init, move, lnZ, _ = _gauss_chain_path()
+    sched = list(np.r_[np.geomspace(1e-3, 0.5, 12), 1.0])
+    est = np.array([smc_run_wastefree(init, move, 40, 5, seed=100 + s, betas=sched, verbose=0,
+                                      progress=False)["log_Z"] for s in range(60)])
+    ratio = np.exp(est - lnZ)
+    assert abs(ratio.mean() - 1) < 4 * ratio.std(ddof=1) / np.sqrt(len(ratio)) + 0.02, (ratio.mean(), ratio.std())
+
+
+def _mh_chain(logpost_1d, step):
+    """Random-walk Metropolis on pi_beta returning every step (rejections repeat states)."""
+    def move(theta, beta, k, seed, deadline):
+        r = np.random.default_rng(seed)
+        x = theta[:, 0].astype(float).copy()
+        lp = logpost_1d(x, beta)
+        out = []
+        for _ in range(int(k)):
+            y = x + step * r.standard_normal(len(x))
+            ly = logpost_1d(y, beta)
+            acc = np.log(r.random(len(x))) < ly - lp
+            x[acc], lp[acc] = y[acc], ly[acc]
+            out.append(x.copy())
+        xs = np.stack(out, 1)
+        return {"theta": xs[..., None], "V": _V1(xs), "S": xs[..., None]}
+    return move
+
+
+@pytest.mark.parametrize("modes", [((0.5, -2.0, 0.3), (0.5, 2.0, 0.3)),
+                                   ((0.03, -2.0, 1.2), (0.97, 2.0, 0.02))])     # rare on the path, large at beta = 1
+def test_wastefree_bimodal_mode_weights(modes):
+    global _MODES
+    _MODES = modes
+    tau = 3.0
+    exact = _mode_mass_exact(tau)
+    lp = lambda x, b: norm.logpdf(x, 0, tau) + b * _V1(x)
+
+    def init(n, rng):
+        x = tau * rng.standard_normal(n)
+        return {"theta": x[:, None], "V": _V1(x), "S": x[:, None]}
+
+    # many seeds: a known-answer check of the weighting; seed loss at small M is a screen diagnostic, not tested here
+    fr = [float(np.mean(smc_run_wastefree(init, _mh_chain(lp, 0.05), 1000, 4, seed=30 + s, verbose=0,
+                                          progress=False)["theta"][:, 0] > 0)) for s in range(4)]
+    assert abs(np.mean(fr) - exact) < 0.06, (fr, exact)
+
+
+def test_wastefree_bookkeeping_and_terminal_phase():
+    M, P, d = 6, 4, 2
+
+    def init(n, rng):
+        th = rng.standard_normal((n, d))
+        return {"theta": th, "V": np.full(n, 7.0), "S": th}
+
+    def frozen(theta, beta, k, seed, deadline):                                  # identity move: repeats its start
+        th = np.repeat(np.asarray(theta, float)[:, None], k, 1)
+        return {"theta": th, "V": np.full(th.shape[:2], 7.0), "S": th}
+
+    st = smc_run_wastefree(init, frozen, M, P, seed=1, terminal={"n_seeds": 5, "n_sweeps": 12, "burn": 4},
+                           terminal_chunk=5, verbose=0, progress=False)
+    assert st["status"] == "done" and st["phase"] == "done"
+    assert len(st["records"]) == 1 and st["beta"] == 1.0                         # constant V: CESS 1, one step
+    assert st["log_Z"] == pytest.approx(7.0)                                     # no terminal increment
+    chains = st["theta"].reshape(M, P, d)
+    np.testing.assert_array_equal(chains[:, 0], chains[:, -1])                   # seed at position 0, P states
+    np.testing.assert_array_equal(st["roots"].reshape(M, P)[:, 0], st["roots"].reshape(M, P)[:, -1])
+    assert np.allclose(np.exp(st["logW"]), 1 / (M * P))
+    ts = wastefree_terminal_samples(st)
+    assert ts["theta"].shape == (5 * 8, d) and ts["complete"]                    # sweeps 5..12 kept per chain
+    assert ts["weights"].sum() == pytest.approx(1.0)
+    np.testing.assert_array_equal(np.unique(ts["sweep"]), np.arange(5, 13))
+    # P = 1: resampling only
+    one = smc_run_wastefree(init, frozen, 10, 1, seed=2, verbose=0, progress=False)
+    assert one["status"] == "done" and one["theta"].shape == (10, d)
+
+
+def test_wastefree_interrupted_run_replays_exactly(tmp_path):
+    init, move, _, _ = _gauss_chain_path()
+    kw = dict(seed=5, terminal={"n_seeds": 10, "n_sweeps": 25, "burn": 10}, terminal_chunk=10, verbose=0,
+              progress=False)
+    full_path = str(tmp_path / "full.pkl")
+    full = smc_run_wastefree(init, move, 20, 4, checkpoint_path=full_path, **kw)
+    n_steps = len(full["records"])
+    calls = {"n": 0}
+    fail_at = {3, n_steps + 3}                     # inside the 3rd tempering move and the 2nd terminal chunk
+
+    def flaky(theta, beta, k, seed, deadline):
+        calls["n"] += 1
+        return None if calls["n"] in fail_at else move(theta, beta, k, seed, deadline)
+
+    path = str(tmp_path / "part.pkl")
+    statuses = []
+    for _ in range(5):
+        res = smc_run_wastefree(init, flaky, 20, 4, checkpoint_path=path, **kw)
+        statuses.append(res["status"])
+        if res["status"] == "done":
+            break
+    assert statuses == ["stopped", "stopped", "done"], statuses
+    np.testing.assert_array_equal(res["theta"], full["theta"])
+    assert res["log_Z"] == full["log_Z"]
+    assert [r["beta_new"] for r in res["records"]] == [r["beta_new"] for r in full["records"]]
+    a, b = wastefree_terminal_samples(res, path), wastefree_terminal_samples(full, full_path)
+    np.testing.assert_array_equal(a["theta"], b["theta"])
+    with pytest.raises(SMCStop):                                                  # changed settings refuse it
+        smc_run_wastefree(init, move, 20, 5, checkpoint_path=path, **kw)
+
+
+def test_lane_chain_mutator_returns_every_sweep_at_the_requested_temperature():
+    pytest.importorskip("jax")
+    pytest.importorskip("blackjax")
+    import jax.numpy as jnp
+    from spased.fitting.jax_pt import replica_exchange, _assign_bands
+    from spased.dev.jax_smc2 import lane_chain_mutator
+    from test_replica_exchange import _linear_band, _gaussian_reference, SMALL
+    d, tau, sig = 2, 3.0, 0.3
+    log_q, sample = _gaussian_reference(tau, d)
+    Vf = lambda th: -0.5 * jnp.sum(th ** 2) / sig ** 2
+    target = {"ndim": d, "V_theta": Vf, "sample_reference": sample,
+              "bands": [_linear_band(1.0, np.zeros(d), np.full(d, sig), log_q, Vf),
+                        _linear_band(0.01, np.zeros(d), np.full(d, tau), log_q, Vf)]}
+    kw = dict(SMALL, local_kernel="hmc", metric="lowrank")
+    pilot = replica_exchange(target, num_sweeps=200, rng_seed=4, **kw)
+    betas = np.asarray(pilot["betas"])
+    bands = _assign_bands(betas, np.asarray(pilot["band_betas"]))
+    var = lambda b: 1.0 / (1 / tau ** 2 + b / sig ** 2)
+    pick = None
+    for k in range(1, len(betas) - 1):
+        bt = float(np.float32(np.sqrt(betas[k] * betas[k + 1])))
+        if bands[k] == bands[k + 1] == _assign_bands([bt], pilot["band_betas"])[0] and \
+                min(abs(var(bt) - var(betas[k])), abs(var(bt) - var(betas[k + 1]))) > 0.25 * var(bt):
+            pick = bt
+            break
+    if pick is None:
+        pytest.skip("pilot ladder too dense for a distinguishing non-slot temperature")
+
+    def run_lanes(start, n, deadline):
+        return replica_exchange(target, num_sweeps=n, continue_from=start, exchange=False, trace_every=1,
+                                keep_ladder_every=1, **dict(kw, batch_size=8))
+
+    mv = lane_chain_mutator(pilot, run_lanes)
+    n, k = 16, 300
+    th0 = np.sqrt(var(pick)) * np.random.default_rng(5).standard_normal((n, d))
+    out = mv(th0, pick, k, seed=11, deadline=None)
+    assert out["theta"].shape == (n, k, d) and out["V"].shape == (n, k) and out["S"].shape == (n, k, d)
+    # V and summaries belong to the stored states (summaries are theta for this target)
+    np.testing.assert_allclose(out["V"], -0.5 * np.sum(out["theta"].astype(float) ** 2, -1) / sig ** 2, rtol=1e-4)
+    np.testing.assert_allclose(out["S"], out["theta"], rtol=1e-5, atol=1e-6)
+    again = mv(th0, pick, k, seed=11, deadline=None)
+    np.testing.assert_array_equal(again["theta"], out["theta"])                    # the seed owns the randomness
+    x = out["theta"][:, 50:].reshape(-1, d).astype(float)
     v_hat = np.var(x, axis=0).mean()
     v_src = var(out["diag"]["source_beta"])
     assert abs(v_hat - var(pick)) < 0.2 * var(pick), (v_hat, var(pick), v_src)
