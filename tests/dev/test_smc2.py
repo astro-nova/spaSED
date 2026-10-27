@@ -248,6 +248,41 @@ def test_multinomial_resample_frequencies():
     assert multinomial_resample(logW, 7, rng).shape == (7,)                    # explicit M, not N
 
 
+def test_systematic_m_of_n_counts_within_one_of_expected():
+    logW = normalize_log_weights(np.log(np.random.default_rng(21).random(300)))
+    for m in (7, 128, 1000):
+        for s in range(20):
+            cnt = np.bincount(systematic_resample(logW, np.random.default_rng(s), m), minlength=300)
+            assert cnt.sum() == m and np.all(np.abs(cnt - m * np.exp(logW)) < 1 + 1e-9)
+    a = systematic_resample(logW, np.random.default_rng(3))                       # default m = N: S1's stream
+    np.testing.assert_array_equal(a, systematic_resample(logW, np.random.default_rng(3), 300))
+
+
+def test_wastefree_seed_and_crossing_diagnostics_and_stage_files(tmp_path):
+    from spased.dev.jax_smc2 import wastefree_stage_log
+    init, move, _, _ = _gauss_chain_path()
+    lab = lambda S, V: (S[:, 0] > 0).astype(int)
+    path = str(tmp_path / "wf.pkl")
+    M, P = 16, 5
+    st = smc_run_wastefree(init, move, M, P, seed=8, labeler=lab, seed_scheme="systematic", log_stages=True,
+                           checkpoint_path=path, terminal={"n_seeds": 4, "n_sweeps": 3, "burn": 1}, verbose=0,
+                           progress=False)
+    assert st["status"] == "done" and st["settings"]["seed_scheme"] == "systematic"
+    log = wastefree_stage_log(path)
+    assert len(log) == len(st["records"]) + 1 and bool(log[-1]["terminal"])
+    for k, (r, z) in enumerate(zip(st["records"], log)):
+        np.testing.assert_array_equal(z["seeds"], st["seeds"][k])
+        assert sum(r["seed_labels"].values()) == M
+        assert r["seed_labels"] == {int(l): int(n) for l, n in zip(*np.unique(lab(z["S"], z["V"])[z["seeds"]],
+                                                                               return_counts=True))}
+        assert r["crossings"]["changes"] >= r["crossings"]["chains"] >= 0
+        assert (r["seeds_post_crossing"] is None) == (k == 0)
+    np.testing.assert_array_equal(log[-1]["seeds"], st["terminal"]["seeds"])
+    with pytest.raises(SMCStop):                                                  # the scheme is a frozen setting
+        smc_run_wastefree(init, move, M, P, seed=8, checkpoint_path=path, labeler=lab,
+                          terminal={"n_seeds": 4, "n_sweeps": 3, "burn": 1}, verbose=0, progress=False)
+
+
 def _gauss_chain_path(d=3, tau=3.0, sig=0.4, m=1.0, rho=0.7):
     """The Gaussian path of _gauss_path with a correlated pi_beta-invariant AR(1) move returning every step."""
     init, _, lnZ = _gauss_path(d, tau, sig, m)

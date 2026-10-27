@@ -39,7 +39,7 @@ from scipy.special import logsumexp
 
 __all__ = ["SMCStop", "normalize_log_weights", "ess", "cess_fraction", "next_beta", "reweight",
            "systematic_resample", "multinomial_resample", "smc_run", "smc_run_wastefree",
-           "wastefree_terminal_samples", "lane_mutator", "lane_chain_mutator", "lane_evaluator", "exact_prior_init",
+           "wastefree_terminal_samples", "wastefree_stage_log", "lane_mutator", "lane_chain_mutator", "lane_evaluator", "exact_prior_init",
            "load_smc_checkpoint"]
 
 
@@ -119,13 +119,14 @@ def reweight(logW, V, delta):
     return t - logR, logR
 
 
-def systematic_resample(logW, rng):
-    """Parent indices by systematic resampling of normalized log weights."""
+def systematic_resample(logW, rng, m=None):
+    """Parent indices by systematic resampling of normalized log weights: ``m`` of them (default N, S1's form)."""
     W = np.exp(np.asarray(logW, float))
     N = len(W)
+    m = N if m is None else int(m)
     c = np.cumsum(W)
     c[-1] = 1.0
-    u = (rng.random() + np.arange(N)) / N
+    u = (rng.random() + np.arange(m)) / m
     return np.searchsorted(c, u, side="left").astype(int)
 
 
@@ -344,6 +345,42 @@ def smc_run(init, mutate, n_particles, k_sweeps=20, cess_target=0.8, ess_resampl
 # waste-free SMC (Dau & Chopin 2022; design todo/waste_free_smc_design.md)
 # ---------------------------------------------------------------------------
 
+def _label_counts(labels):
+    return None if labels is None else {int(l): int(n) for l, n in zip(*np.unique(labels, return_counts=True))}
+
+
+def _chain_crossings(labels, M, P):
+    """Label changes along the chains of a chain-major population: counts, and a mask of the states after their
+    chain's first change (to follow whether crossings are selected as seeds next step)."""
+    L = np.asarray(labels).reshape(M, P)
+    changed = L[:, 1:] != L[:, :-1]
+    after = np.concatenate([np.zeros((M, 1), bool), np.cumsum(changed, 1) > 0], 1).reshape(-1)
+    pairs = {}
+    for a, b in zip(L[:, :-1][changed], L[:, 1:][changed]):
+        pairs[f"{int(a)}->{int(b)}"] = pairs.get(f"{int(a)}->{int(b)}", 0) + 1
+    return {"chains": int(changed.any(1).sum()), "changes": int(changed.sum()), "pairs": pairs}, after
+
+
+def _write_stage(path, k, st, logW, seeds, beta_new, terminal=False):
+    """``<checkpoint>.stage_<k>.npz``: the population a step selects from (S, V, roots, weights after reweighting)
+    and its seeds; evaluation-only labelings can be applied afterwards."""
+    S = np.zeros((len(st["V"]), 0), np.float32) if st["S"] is None else np.asarray(st["S"], np.float32)
+    np.savez(f"{path}.stage_{k:04d}.npz", S=S, V=np.asarray(st["V"], float), roots=np.asarray(st["roots"]),
+             logW=np.asarray(logW, float), seeds=np.asarray(seeds), beta=float(st["beta"]), beta_new=float(beta_new),
+             terminal=bool(terminal))
+
+
+def wastefree_stage_log(checkpoint_path):
+    """The per-step populations written by :func:`smc_run_wastefree` with ``log_stages=True``, in step order (the last
+    entry is the terminal phase's selection when it started)."""
+    import glob
+    out = []
+    for fn in sorted(glob.glob(f"{checkpoint_path}.stage_*.npz")):
+        with np.load(fn) as z:
+            out.append({k: z[k] for k in z.files})
+    return out
+
+
 def _chain_movement(S_chain):
     """Per summary, for chains ``(M, P, J)``: pooled within-chain sd / population sd, and the seed-to-last correlation
     across chains (diagnostics, not autocorrelation times)."""
@@ -358,7 +395,7 @@ def _chain_movement(S_chain):
 
 def smc_run_wastefree(init, move, n_seeds, chain_length, cess_target=0.8, beta_end=1.0, seed=0, betas=None,
                       terminal=None, terminal_chunk=10, checkpoint_path=None, time_budget=None, labeler=None,
-                      verbose=1, progress=True):
+                      verbose=1, progress=True, seed_scheme="multinomial", log_stages=False):
     """Waste-free tempered SMC with checkpoint / exact resume and a terminal sampling phase.
 
     Population: N = M x P states (M = ``n_seeds``, P = ``chain_length``), stored chain-major: state ``m * P + t`` is
@@ -369,7 +406,10 @@ def smc_run_wastefree(init, move, n_seeds, chain_length, cess_target=0.8, beta_e
        schedule ``betas``;
     2. reweight all N states by exp(+delta V) (:func:`reweight`); log Z += log R; weighted label / family statistics
        are recorded here, before resampling;
-    3. M seeds by multinomial resampling of the N weighted states (:func:`multinomial_resample`);
+    3. M seeds by resampling the N weighted states: multinomial (:func:`multinomial_resample`, the paper's form) or
+       systematic M-of-N (:func:`systematic_resample` with ``m = M``; ``seed_scheme``). Both are unbiased (expected
+       count M W_i), so log Z-hat and the weighting are unchanged; systematic seeds are not independent, so the
+       between-chain conditional SE no longer has its multinomial reading;
     4. each seed starts a chain of P - 1 sweeps at the new temperature (``move``); the seed and its P - 1 post-sweep
        states (rejections repeat states) form the new population with equal weights. P = 1: resampling only.
     5. checkpoint; a step whose reweighting and seed selection are done but whose move is not is stored as pending and
@@ -390,8 +430,15 @@ def smc_run_wastefree(init, move, n_seeds, chain_length, cess_target=0.8, beta_e
         k pi_beta-invariant sweeps from each row of ``theta``, returning every post-sweep state: ``theta``
         ``(n, k, ndim)``, ``V`` ``(n, k)``, ``S`` ``(n, k, J)`` or None (e.g. :func:`lane_chain_mutator`); ``None`` if
         stopped by the deadline.
-    n_seeds, chain_length, cess_target, beta_end, betas, terminal, terminal_chunk, seed : the frozen settings.
-    checkpoint_path, time_budget, labeler, verbose, progress : as :func:`smc_run`.
+    n_seeds, chain_length, cess_target, beta_end, betas, terminal, terminal_chunk, seed, seed_scheme : the frozen
+        settings (``seed_scheme`` "multinomial" | "systematic", also for the terminal seeds; checkpoints written before
+        the option existed are multinomial).
+    checkpoint_path, time_budget, labeler, verbose, progress : as :func:`smc_run`. With a ``labeler`` each record also
+        holds ``seed_labels`` (seed counts per label), ``seeds_post_crossing`` (seeds taken from chain states after a
+        label change) and ``crossings`` (label changes along this step's chains).
+    log_stages : bool
+        Write each step's selection population to ``<checkpoint>.stage_<k>.npz`` (:func:`wastefree_stage_log`);
+        needs ``checkpoint_path``. Diagnostics only.
 
     Returns
     -------
@@ -410,11 +457,17 @@ def smc_run_wastefree(init, move, n_seeds, chain_length, cess_target=0.8, beta_e
     term = None if terminal is None else {k: int(terminal[k]) for k in ("n_seeds", "n_sweeps", "burn")}
     if term is not None and not (term["n_seeds"] >= 1 and 0 <= term["burn"] < term["n_sweeps"]):
         raise ValueError("terminal needs n_seeds >= 1 and 0 <= burn < n_sweeps")
+    if seed_scheme not in ("multinomial", "systematic"):
+        raise ValueError(f"seed_scheme {seed_scheme!r}: 'multinomial' or 'systematic'")
+    if log_stages and checkpoint_path is None:
+        raise ValueError("log_stages needs checkpoint_path")
     settings = {"n_seeds": M, "chain_length": P, "cess_target": float(cess_target), "beta_end": float(beta_end),
-                "seed": int(seed), "betas": sched, "terminal": term, "terminal_chunk": int(terminal_chunk)}
+                "seed": int(seed), "betas": sched, "terminal": term, "terminal_chunk": int(terminal_chunk),
+                "seed_scheme": seed_scheme}
     deadline = None if time_budget is None else time.time() + float(time_budget)
     if checkpoint_path is not None and os.path.exists(checkpoint_path):
         st = load_smc_checkpoint(checkpoint_path)
+        st["settings"].setdefault("seed_scheme", "multinomial")             # checkpoints from before the option
         if st["settings"] != settings:
             raise SMCStop(f"checkpoint settings {st['settings']} differ from {settings}")
         if st["status"] == "done":
@@ -436,6 +489,8 @@ def smc_run_wastefree(init, move, n_seeds, chain_length, cess_target=0.8, beta_e
         _save(checkpoint_path, st)
     st["status"] = "running"
     labels_of = lambda S, V: None if labeler is None or S is None else np.asarray(labeler(S, V))
+    pick = ((lambda lw, m: multinomial_resample(lw, m, rng)) if seed_scheme == "multinomial"
+            else (lambda lw, m: systematic_resample(lw, rng, m)))
     bar = None
     if progress:
         try:
@@ -468,11 +523,17 @@ def smc_run_wastefree(init, move, n_seeds, chain_length, cess_target=0.8, beta_e
             except SMCStop as err:
                 st["status"] = f"stopped: {err}"
                 break
-            seeds = multinomial_resample(logW, M, rng)
+            seeds = pick(logW, M)
+            lab = labels_of(st["S"], st["V"])
+            post = st.get("post_crossing")
             st["pending"] = {"beta_new": b_new, "delta": b_new - st["beta"], "cess": cess, "logR": logR,
-                             "ess_before": ess(logW), "labels_weighted": _label_stats(logW, labels_of(st["S"], st["V"])),
+                             "ess_before": ess(logW), "labels_weighted": _label_stats(logW, lab),
+                             "seed_labels": None if lab is None else _label_counts(lab[seeds]),
+                             "seeds_post_crossing": None if post is None else int(post[seeds].sum()),
                              "family_weighted": _family_stats(logW, st["roots"]), "seeds": seeds,
                              "n_distinct_seeds": int(len(np.unique(seeds))), "mut_seed": int(rng.integers(0, 2 ** 62))}
+            if log_stages:
+                _write_stage(checkpoint_path, st["step"], st, logW, seeds, b_new)
             st["rng_state"] = rng.bit_generator.state
             _save(checkpoint_path, st)
         pend = st["pending"]
@@ -510,11 +571,18 @@ def smc_run_wastefree(init, move, n_seeds, chain_length, cess_target=0.8, beta_e
         st["step"] += 1
         sec = time.time() - t0
         st["seconds"] += sec
+        lab_new = labels_of(st["S"], st["V"])
+        cross = None
+        if lab_new is not None and P > 1:
+            cross, st["post_crossing"] = _chain_crossings(lab_new, M, P)
+        else:
+            st["post_crossing"] = None
         rec = {k: pend[k] for k in ("beta_new", "delta", "cess", "logR", "ess_before", "labels_weighted",
                                     "family_weighted", "n_distinct_seeds")}
-        rec.update(step=st["step"], log_Z=st["log_Z"], seconds=sec, diag=diag,
+        rec.update({k: pend.get(k) for k in ("seed_labels", "seeds_post_crossing")})
+        rec.update(step=st["step"], log_Z=st["log_Z"], seconds=sec, diag=diag, crossings=cross,
                    **_family_stats(st["logW"], st["roots"]),
-                   labels=_label_stats(st["logW"], labels_of(st["S"], st["V"])),
+                   labels=_label_stats(st["logW"], lab_new),
                    movement=None if Sn is None or P < 2 else _chain_movement(Sn),
                    V_quantiles=np.percentile(st["V"], [5, 50, 95]))
         st["records"].append(rec)
@@ -531,7 +599,9 @@ def smc_run_wastefree(init, move, n_seeds, chain_length, cess_target=0.8, beta_e
     while st["phase"] == "terminal" and st["status"] == "running":
         T = st["terminal"]
         if T is None:
-            seeds = multinomial_resample(st["logW"], term["n_seeds"], rng)
+            seeds = pick(st["logW"], term["n_seeds"])
+            if log_stages:
+                _write_stage(checkpoint_path, st["step"], st, st["logW"], seeds, st["beta"], terminal=True)
             T = st["terminal"] = {"seeds": seeds, "roots": st["roots"][seeds], "theta": st["theta"][seeds].copy(),
                                   "done": 0, "chunk_seed": int(rng.integers(0, 2 ** 62)), "kept": [],
                                   "kept_sweeps": [], "V": [], "S": [], "sweeps": [], "acceptance": [],
