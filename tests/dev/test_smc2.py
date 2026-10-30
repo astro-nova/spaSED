@@ -468,3 +468,83 @@ def test_lane_chain_mutator_returns_every_sweep_at_the_requested_temperature():
     v_src = var(out["diag"]["source_beta"])
     assert abs(v_hat - var(pick)) < 0.2 * var(pick), (v_hat, var(pick), v_src)
     assert abs(v_hat - var(pick)) < abs(v_hat - v_src), (v_hat, var(pick), v_src)
+
+
+import os  # noqa: E402
+
+from spased.dev.jax_smc2 import (branch_wastefree, load_smc_checkpoint, wastefree_branch_path,  # noqa: E402
+                                 wastefree_stage_log)
+
+
+def test_wastefree_chain_length_schedule_population_and_evidence(tmp_path):
+    """A predetermined schedule: each step's P follows its beta_new, N = M P_k, stage logs carry P; log Z unbiased."""
+    init, move, lnZ, mu1 = _gauss_chain_path()
+    sched = ((0.0, 3), (0.1, 7))
+    path = str(tmp_path / "s.pkl")
+    st = smc_run_wastefree(init, move, 20, sched, seed=3, checkpoint_path=path, log_stages=True, verbose=0,
+                           progress=False)
+    assert st["status"] == "done"
+    for r in st["records"]:
+        assert r["chain_length"] == (7 if r["beta_new"] >= 0.1 else 3)
+    assert any(r["chain_length"] == 3 for r in st["records"]) and st["theta"].shape == (20 * 7, 3)
+    assert np.allclose(np.exp(st["logW"]), 1 / (20 * 7)) and len(st["roots"]) == 20 * 7
+    logs = wastefree_stage_log(path)
+    assert int(logs[0]["P_pop"]) == 3
+    for lg, r in zip(logs, st["records"]):
+        assert int(lg["P_next"]) == r["chain_length"] and len(lg["V"]) == 20 * int(lg["P_pop"])
+    est = np.array([smc_run_wastefree(init, move, 40, sched, seed=50 + s, verbose=0, progress=False)["log_Z"]
+                    for s in range(10)])
+    assert abs(est.mean() - lnZ) < 4 * est.std(ddof=1) / np.sqrt(len(est)) + 0.05, (est, lnZ)
+    with pytest.raises(ValueError):
+        smc_run_wastefree(init, move, 20, ((0.1, 3), (0.2, 7)), verbose=0, progress=False)
+
+
+def test_wastefree_branch_continues_exactly_with_an_interruption(tmp_path):
+    """Base run to a branch point, branch with a longer P, interrupted after the switch and resumed == one run with
+    that schedule; the base run continued == the fixed-P run (branches share the stream: paired)."""
+    init, move, _, _ = _gauss_chain_path()
+    B, sched = 0.1, ((0.0, 4), (0.1, 8))
+    kw = dict(seed=11, verbose=0, progress=False)
+    full = smc_run_wastefree(init, move, 20, sched, checkpoint_path=str(tmp_path / "full.pkl"), **kw)
+    fixed = smc_run_wastefree(init, move, 20, 4, checkpoint_path=str(tmp_path / "fixed.pkl"), **kw)
+    base_path = str(tmp_path / "base.pkl")
+    base = smc_run_wastefree(init, move, 20, 4, checkpoint_path=base_path, branch_at=(B,), stop_at_branch=True, **kw)
+    assert base["status"].startswith("stopped: branch") and os.path.exists(wastefree_branch_path(base_path, B))
+    assert all(r["beta_new"] < B for r in base["records"])
+    br_path = str(tmp_path / "branch.pkl")
+    branch_wastefree(wastefree_branch_path(base_path, B), br_path, chain_length=sched)
+    calls = {"n": 0}
+
+    def flaky(theta, beta, k, seed, deadline):
+        calls["n"] += 1
+        return None if calls["n"] == 2 else move(theta, beta, k, seed, deadline)   # inside the 2nd branch move
+
+    res = smc_run_wastefree(init, flaky, 20, sched, checkpoint_path=br_path, **kw)
+    assert res["status"] == "stopped"
+    res = smc_run_wastefree(init, flaky, 20, sched, checkpoint_path=br_path, **kw)
+    assert res["status"] == "done"
+    np.testing.assert_array_equal(res["theta"], full["theta"])
+    assert res["log_Z"] == full["log_Z"]
+    assert [r["chain_length"] for r in res["records"]] == [r["chain_length"] for r in full["records"]]
+    cont = smc_run_wastefree(init, move, 20, 4, checkpoint_path=base_path, branch_at=(B,), stop_at_branch=True, **kw)
+    assert cont["status"] == "done" and cont["log_Z"] == fixed["log_Z"]
+    np.testing.assert_array_equal(cont["theta"], fixed["theta"])
+
+
+def test_branch_refuses_inconsistent_changes(tmp_path):
+    init, move, _, _ = _gauss_chain_path()
+    base_path = str(tmp_path / "base.pkl")
+    smc_run_wastefree(init, move, 20, 4, seed=2, checkpoint_path=base_path, branch_at=(0.1,), stop_at_branch=True,
+                      verbose=0, progress=False)
+    bp = wastefree_branch_path(base_path, 0.1)
+    with pytest.raises(SMCStop):                                                   # initial P differs
+        branch_wastefree(bp, str(tmp_path / "a.pkl"), chain_length=((0.0, 5), (0.1, 8)))
+    st = load_smc_checkpoint(bp)
+    b_mid = st["records"][-1]["beta_new"]                                          # a completed step's beta
+    with pytest.raises(SMCStop):                                                   # changes a completed step's P
+        branch_wastefree(bp, str(tmp_path / "b.pkl"), chain_length=((0.0, 4), (b_mid, 8)))
+    with pytest.raises(SMCStop):                                                   # beta_end below the branch
+        branch_wastefree(bp, str(tmp_path / "c.pkl"), beta_end=st["beta"] / 2)
+    branch_wastefree(bp, str(tmp_path / "d.pkl"), chain_length=((0.0, 4), (0.1, 8)))
+    with pytest.raises(SMCStop):                                                   # never overwrites
+        branch_wastefree(bp, str(tmp_path / "d.pkl"))

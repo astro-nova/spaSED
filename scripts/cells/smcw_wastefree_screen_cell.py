@@ -848,3 +848,259 @@ for bq in (0.0197, 0.06):
 print("(d) reading (pre-stated): " + ("S1 lags too: no SMC run here is a log Z reference across 0.015-0.025"
       if s1_lags else "S1 is the reference; the waste-free deficit over the transition is lag" if s1_lags is False
       else "S1 A missing: reported"))
+
+
+# %% [7e] What lags in SC's transition (CPU; after [7c], same kernel; evaluation only). Written 2026-10-30 after SMCW-T4
+# (toy not informative: no lag at P = 20; at equal work waste-free was no worse than S1 there, unlike the scene).
+# Before any scene run: which coordinates distinguish SC's lagging states? Steps with beta_new in LAG_WIN (V drift
+# z >= 3 in [7c]). Per step: (1) SC chain population vs the ladder slot, standardized mean difference per summary (ladder
+# sd); (2) within SC, the low-V tail (V below the ladder's 5% quantile): its share, and per summary the standardized
+# difference tail vs rest (SC sd); (3) per summary the along-chain drift (last - seed) / population sd.
+# Pre-stated reading (over the LAG_WIN steps):
+#   localized: <= 5 summaries reach |tail vs rest| >= 1 at most steps and the same ones differ from the ladder by
+#     >= 0.5 -> the lag runs along a few slow coordinates (names reported, evaluation only): the local kernel's slow
+#     directions (cf. the parked within-region kernel item) are the lever to examine;
+#   diffuse: no summary reaches 1 at most steps -> a broad contraction lag: move count / schedule is the lever to
+#     examine;
+#   otherwise mixed, reported.
+LAG_WIN = (0.016, 0.023)
+hits_tail, hits_lad, n_lw = {}, {}, 0
+for k, lg in enumerate(logs):
+    bn = lg["beta_new"]
+    if not LAG_WIN[0] <= bn <= LAG_WIN[1]:
+        continue
+    n_lw += 1
+    src = logs[k + 1] if k + 1 < len(logs) else sc
+    S_c, V_c = np.asarray(src["S"], float), np.asarray(src["V"], float)
+    CS = S_c.reshape(M_sc, P_sc, -1)
+    j_l = int(np.argmin(np.abs(np.log(b_lad) - np.log(bn))))
+    Sl, Vl = S_lad[:, j_l].astype(float), V_lad[:, j_l]
+    sdl = np.where(Sl.std(0) > 0, Sl.std(0), np.nan)
+    d_lad = (S_c.mean(0) - Sl.mean(0)) / sdl
+    tail = V_c < np.percentile(Vl, 5)
+    sdc = np.where(S_c.std(0) > 0, S_c.std(0), np.nan)
+    d_tail = (S_c[tail].mean(0) - S_c[~tail].mean(0)) / sdc if 10 <= tail.sum() <= len(tail) - 10 else np.full(len(sdc), np.nan)
+    d_ch = (CS[:, -1].mean(0) - CS[:, 0].mean(0)) / sdc
+    top_t = np.argsort(-np.nan_to_num(np.abs(d_tail)))[:6]
+    top_l = np.argsort(-np.nan_to_num(np.abs(d_lad)))[:6]
+    for j in np.nonzero(np.abs(np.nan_to_num(d_tail)) >= 1)[0]:
+        hits_tail[names_s[j]] = hits_tail.get(names_s[j], 0) + 1
+    for j in np.nonzero(np.abs(np.nan_to_num(d_lad)) >= 0.5)[0]:
+        hits_lad[names_s[j]] = hits_lad.get(names_s[j], 0) + 1
+    print(f"(e) beta {bn:.4g} (ladder slot {b_lad[j_l]:.3g}): low-V tail {tail.mean():.2f} of SC (ladder 0.05)")
+    print("    tail vs rest: " + ", ".join(f"{names_s[j]} {d_tail[j]:+.2f}" for j in top_t))
+    print("    SC vs ladder: " + ", ".join(f"{names_s[j]} {d_lad[j]:+.2f} (chain drift {d_ch[j]:+.2f})" for j in top_l))
+most = lambda h: sorted([nm for nm, c in h.items() if c > n_lw / 2])
+loc_t, loc_l = most(hits_tail), most(hits_lad)
+both = sorted(set(loc_t) & set(loc_l))
+print(f"(e) summaries with |tail vs rest| >= 1 at most of {n_lw} steps: {loc_t or 'none'}; |SC vs ladder| >= 0.5: "
+      f"{loc_l or 'none'}; both: {both or 'none'}")
+print("(e) reading (pre-stated): " + ("localized along " + ", ".join(both) if both and len(loc_t) <= 5 else
+      "diffuse: a broad contraction lag" if not loc_t else "mixed: reported"))
+
+
+# %% [7f] How far SC's chains move each coordinate in the transition (CPU; after [7e], same kernel; evaluation only).
+# Written 2026-10-30 after [7e]: its pre-stated reading printed "diffuse", but SC's offsets from the ladder at
+# 0.016-0.023 concentrated in galaxy-wide coordinates (shared tage, dust4, log_hbeta_to_l5500 at 0.5-1.6 ladder sd; the
+# three logzsol regional means in lockstep, i.e. its smooth level) with along-chain drift <= 0.13 sd per 19 moves.
+# From SC's records (movement over each step's chains): seed-to-last correlation across chains and pooled within-chain
+# sd / population sd, for those coordinates, dust1 and the median over all summaries.
+# Pre-stated reading: seed-to-last correlation >= 0.9 for tage, dust4, log_hbeta_to_l5500 and logzsol[mid] at most
+# LAG_WIN steps while the median over summaries is < 0.7 -> within a stage the chains barely move the galaxy-wide
+# coordinates (consistent with a lag along them; a hypothesis for a prospective test, not a verdict); otherwise reported.
+FOCUS = ["tage", "dust4", "log_hbeta_to_l5500", "logzsol[mid]", "dust1"]
+j_f = [names_s.index(n_) for n_ in FOCUS]
+n_ok, n_st = 0, 0
+print("(f) beta_new | seed-last corr: " + ", ".join(FOCUS) + ", median all | within / population sd: same")
+for rec in sc["records"]:
+    bn = rec["beta_new"]
+    mv = rec.get("movement")
+    if mv is None or not (0.01 <= bn <= 0.03):
+        continue
+    cr, wp = np.asarray(mv["seed_last_corr"], float), np.asarray(mv["within_over_population_sd"], float)
+    print(f"  {bn:.4g} | " + " ".join(f"{cr[j]:.2f}" for j in j_f) + f" {np.nanmedian(cr):.2f} | "
+          + " ".join(f"{wp[j]:.2f}" for j in j_f) + f" {np.nanmedian(wp):.2f}")
+    if LAG_WIN[0] <= bn <= LAG_WIN[1]:
+        n_st += 1
+        n_ok += int(np.all(cr[j_f[:4]] >= 0.9) and np.nanmedian(cr) < 0.7)
+print(f"(f) reading (pre-stated): {n_ok} / {n_st} LAG_WIN steps meet it -> "
+      + ("the chains barely move the galaxy-wide coordinates within a stage" if n_st and n_ok > n_st / 2
+         else "reported (not met)"))
+
+
+# %% [8] SB projection (CPU; needs [0] and [6]'s definitions). Written 2026-10-30 (review of the SB design adopted):
+# a fresh population, M = 256 systematic, CESS 0.8, P = 20 to the branch point beta B_BR, then P = 40 to B_END (a
+# predetermined schedule; the window comes from SC's log Z gap, not from configuration labels: a mechanism screen, not
+# a method). Projection from SC's measured per-stage move seconds: hot part as SC's stages with beta_new < B_BR, the
+# window's move seconds x 39 / 19, non-move time per stage (selection, checkpoint saves, stage logs; from SC's logged
+# wall when present) scaled by N; stages beyond B_END omitted. SC's adaptive path stands in for the new run's (its
+# stage count can change with P); this is an unverified projection. The cap is frozen at 1.25 x the projection
+# (rounded up to 0.25 h) in SB_CAP_FILE on the first run of [9].
+B_BR, B_END = 0.012, 0.03
+sc_recs = smc.load_smc_checkpoint(SC_CKPT)["records"]
+b_r = np.array([r["beta_new"] for r in sc_recs])
+sec_r = np.array([r["seconds"] for r in sc_recs])
+walls_sc = json.load(open(SC_WALL)) if os.path.exists(SC_WALL) else []
+wall_sc = sum(w["seconds"] for w in walls_sc)
+over = (wall_sc - sec_r.sum()) / len(sec_r) if walls_sc else np.nan
+hot_m, win_m = b_r < B_BR, (b_r >= B_BR) & (b_r <= B_END)
+proj = {}
+for P_w in (20, 40, 80):
+    mv = sec_r[hot_m].sum() + sec_r[win_m].sum() * (P_w - 1) / 19
+    ov = np.nan_to_num(over) * (hot_m.sum() + win_m.sum() * P_w / 20)
+    proj[P_w] = (mv + ov) / 3600
+print(f"SC: {len(sec_r)} stages, move {sec_r.sum() / 3600:.2f} h, logged wall {wall_sc / 3600:.2f} h "
+      f"({len(walls_sc)} calls), non-move {over:.0f} s per stage; hot part (beta_new < {B_BR}) {hot_m.sum()} stages "
+      f"{sec_r[hot_m].sum() / 3600:.2f} h move; window [{B_BR}, {B_END}] {win_m.sum()} stages {sec_r[win_m].sum() / 3600:.2f} h")
+print("SB projection to beta " + f"{B_END}: " + ", ".join(f"P = {p} in the window {h:.2f} h" for p, h in proj.items())
+      + (" (non-move time unknown: SC wall log missing)" if not walls_sc else ""))
+SB_PROJ_H = proj[40]
+
+
+# %% [9] SB (GPU; needs the user's go): base population (P = 20) to the branch point, a complete branch checkpoint
+# there, then the P = 40 branch to B_END. Own seed and prior draws (independent of SC); labeler as SC (evaluation only);
+# stage logs on. Cap frozen in SB_CAP_FILE (incl. setup and the branch save), logged per call; rerun to continue (exact
+# resume of both phases). Host memory ~1 GB per population copy at P = 40 (two checkpoint saves per stage). The base
+# run, continued later with P = 20, is a paired P = 20 arm (shared history and stream); P = 80 is a later option.
+SB_SEED = 20261104
+SCHED40 = ((0.0, 20), (B_BR, 40))
+SB = dict(n_seeds=256, cess_target=0.8, beta_end=B_END, seed_scheme="systematic", log_stages=True)
+SB_CKPT, SB40_CKPT = os.path.join(WD, "smcw_sb.pkl"), os.path.join(WD, "smcw_sb40.pkl")
+SB_WALL, SB_CAP_FILE = os.path.join(WD, "smcw_sb_wall.json"), os.path.join(WD, "smcw_sb_cap.json")
+if not os.path.exists(SB_CAP_FILE):
+    json.dump({"cap_h": float(np.ceil(1.25 * SB_PROJ_H * 4) / 4), "projection_h": float(SB_PROJ_H),
+               "written": time.strftime("%Y-%m-%d %H:%M")}, open(SB_CAP_FILE, "w"))
+SB_CAP_H = json.load(open(SB_CAP_FILE))["cap_h"]
+walls_sb = json.load(open(SB_WALL)) if os.path.exists(SB_WALL) else []
+left_sb = lambda: 3600 * SB_CAP_H - sum(w["seconds"] for w in walls_sb)
+SB_BRANCH = smc.wastefree_branch_path(SB_CKPT, B_BR)
+
+
+def sb_call(what, fn):
+    t_call = time.time()
+    try:
+        return fn()
+    finally:
+        walls_sb.append({"seconds": time.time() - t_call, "what": what, "ended": time.strftime("%Y-%m-%d %H:%M")})
+        json.dump(walls_sb, open(SB_WALL, "w"))
+
+
+print(f"SB: cap {SB_CAP_H} h (projection {json.load(open(SB_CAP_FILE))['projection_h']:.2f} h), "
+      f"{left_sb() / 3600:.2f} h left")
+if left_sb() > 60 and not os.path.exists(SB_BRANCH):
+    sb = sb_call("base", lambda: smc.smc_run_wastefree(
+        init, move, chain_length=20, seed=SB_SEED, checkpoint_path=SB_CKPT, time_budget=left_sb(), labeler=labeler_d1,
+        verbose=1, branch_at=(B_BR,), stop_at_branch=True, **SB))
+    print(f"SB base: status {sb['status']}; beta {sb['beta']:.4g}; stages {sb['step']}; log Z {sb['log_Z']:.3f}")
+if os.path.exists(SB_BRANCH) and not os.path.exists(SB40_CKPT):
+    smc.branch_wastefree(SB_BRANCH, SB40_CKPT, chain_length=SCHED40)
+if os.path.exists(SB40_CKPT):
+    st40 = smc.load_smc_checkpoint(SB40_CKPT)
+    if st40["status"] != "done" and left_sb() > 60:
+        st40 = sb_call("P40", lambda: smc.smc_run_wastefree(
+            init, move, chain_length=SCHED40, seed=SB_SEED, checkpoint_path=SB40_CKPT, time_budget=left_sb(),
+            labeler=labeler_d1, verbose=1, **SB))
+    print(f"SB P = 40: status {st40['status']}; beta {st40['beta']:.4g}; stages {st40['step']}; log Z "
+          f"{st40['log_Z']:.3f}; wall {sum(w['seconds'] for w in walls_sb) / 3600:.2f} h over {len(walls_sb)} call(s); "
+          f"host max RSS {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6:.2f} GB")
+elif left_sb() <= 60:
+    print(f"SB: cap used ({SB_CAP_H} h); continuing needs the user's go")
+model.set_parameters(np.asarray(ST["init"]["theta_ref"], float))
+
+
+# %% [10] SB reading (CPU; after [9]; self-contained apart from [0], [6], [8]-[9] definitions). Frozen 2026-10-30
+# before the run (review adopted). Quantities, the same code for SC (P = 20) and SB40:
+#   E (evidence): the window increment ln Z-hat(0.025) - ln Z-hat(0.015) (interpolated in ln beta) against the
+#     ladder's TI over the same window; discrepancy d = ladder - increment. SC: d = 12.75 - 8.67 = 4.08 (recomputed).
+#   O (offsets): on the grid G_SB = 0.016, 0.018, 0.020, 0.022, 0.024, the chain population after the step nearest each
+#     grid beta (|d ln beta| <= 0.1) against the nearest ladder slot: the RMS over FOCUS_SB of the standardized mean
+#     differences (ladder sd), averaged over the grid. FOCUS_SB fixed now: dust4, tage, log_hbeta_to_l5500, logzsol[mid].
+#   Reported, not gated: the mean V difference to the ladder per grid beta (ladder sd), distinct roots at the end, the
+#     window's stage count and P, cap hits (status), measured wall per phase, log Z at B_BR against SC and S1 A / B.
+# Outcomes (pre-stated; one new population against historical SC is a screen, not a causal verdict: run-to-run
+# variability and the ladder's uncertainty remain, and a larger P changes N and the adaptive temperatures):
+#   both improve (d_SB <= 0.6 d_SC, i.e. <= 2.45 at SC's 4.08, and O_SB <= 0.6 O_SC) -> evidence that longer chains
+#     help, consistent with insufficient relaxation; next an independent bounded repeat (user's go) before any full run;
+#   neither improves -> P = 40 did not resolve the discrepancy (does not rule out chain length; P = 80 or the paired
+#     P = 20 continuation are options);
+#   one improves, not the other -> inconclusive.
+G_SB = (0.016, 0.018, 0.020, 0.022, 0.024)
+FOCUS_SB = ["dust4", "tage", "log_hbeta_to_l5500", "logzsol[mid]"]
+W_SB = (0.015, 0.025)
+names_sb = list(pilot["summary_names"])
+j_sb = [names_sb.index(n_) for n_ in FOCUS_SB]
+bl_sb = np.asarray(pilot["betas"], float)
+sw_sb = np.asarray(pilot["summary_sweeps"])
+kp_sb = sw_sb >= 1000
+S_l_sb = np.asarray(pilot["summaries"], np.float32)[kp_sb]
+V_l_sb = np.asarray(pilot["V"], float)[sw_sb][kp_sb]
+o_sb = np.argsort(bl_sb)
+E_l_sb = V_l_sb[:, o_sb].mean(0)
+
+
+def ti_sb(lo, hi):
+    b, e = bl_sb[o_sb], E_l_sb
+    m = (b > lo) & (b < hi)
+    return float(np.trapz(np.r_[np.interp(lo, b, e), e[m], np.interp(hi, b, e)], np.r_[lo, b[m], hi]))
+
+
+def read_run(ckpts):
+    """Records of the last checkpoint (they include a branch's shared history) and its stage logs, preceded by the base
+    run's logs before the branch point (a continued base run's later logs belong to another arm)."""
+    st_ = smc.load_smc_checkpoint(ckpts[-1])
+    lg_ = [lg for c in ckpts[:-1] for lg in smc.wastefree_stage_log(c) if float(lg["beta_new"]) < B_BR]
+    lg_ = sorted(lg_ + smc.wastefree_stage_log(ckpts[-1]), key=lambda d: float(d["beta_new"]))
+    return st_, lg_
+
+
+def readings(ckpts):
+    st_, lg_ = read_run(ckpts)
+    b = np.array([r["beta_new"] for r in st_["records"]])
+    z = np.array([r["log_Z"] for r in st_["records"]])
+    inc = float(np.diff(np.interp(np.log(W_SB), np.log(b), z))[0])
+    d = ti_sb(*W_SB) - inc
+    rms, dv = [], []
+    b_lg = np.array([float(l_["beta_new"]) for l_ in lg_])
+    for g in G_SB:
+        k = int(np.argmin(np.abs(np.log(b_lg) - np.log(g))))
+        if abs(np.log(b_lg[k]) - np.log(g)) > 0.1:
+            rms.append(np.nan)
+            dv.append(np.nan)
+            continue
+        pop = lg_[k + 1] if k + 1 < len(lg_) else st_
+        S_c, V_c = np.asarray(pop["S"], float), np.asarray(pop["V"], float)
+        j_l = int(np.argmin(np.abs(np.log(bl_sb) - np.log(g))))
+        Sl = S_l_sb[:, j_l].astype(float)
+        dd = (S_c[:, j_sb].mean(0) - Sl[:, j_sb].mean(0)) / Sl[:, j_sb].std(0)
+        rms.append(float(np.sqrt(np.mean(dd ** 2))))
+        dv.append(float((V_c.mean() - V_l_sb[:, j_l].mean()) / V_l_sb[:, j_l].std()))
+    win = (b >= W_SB[0]) & (b <= W_SB[1])
+    return {"inc": inc, "d": d, "O": float(np.nanmean(rms)), "rms": rms, "dV": dv, "roots": st_["records"][-1]["n_roots"],
+            "n_win": int(win.sum()), "P_win": sorted({r.get("chain_length", 20) for r, w_ in zip(st_["records"], win) if w_}),
+            "status": st_["status"], "beta": st_["beta"], "zbr": float(np.interp(np.log(B_BR), np.log(b), z))}
+
+
+rd = {"SC (P = 20)": readings([SC_CKPT]), "SB40": readings([SB_CKPT, SB40_CKPT])}
+print(f"ladder TI over {W_SB}: {ti_sb(*W_SB):.2f}")
+for nm, r in rd.items():
+    print(f"{nm}: status {r['status']} (beta {r['beta']:.4g}); window increment {r['inc']:.2f}, d {r['d']:.2f}; O {r['O']:.2f} "
+          f"(grid " + " ".join(f"{x:.2f}" for x in r["rms"]) + "); mean V vs ladder (sd) "
+          + " ".join(f"{x:+.2f}" for x in r["dV"]) + f"; window stages {r['n_win']} at P {r['P_win']}; roots at the end "
+          f"{r['roots']}; log Z at {B_BR}: {r['zbr']:.2f}")
+for p1 in ("A", "B"):
+    fn = os.path.join(WD, f"smc_s1_{p1}.pkl")
+    if os.path.exists(fn):
+        r1 = smc.load_smc_checkpoint(fn)["records"]
+        print(f"S1 {p1} log Z at {B_BR}: "
+              f"{np.interp(np.log(B_BR), np.log([r['beta_new'] for r in r1]), [r['log_Z'] for r in r1]):.2f}")
+walls_rd = json.load(open(SB_WALL)) if os.path.exists(SB_WALL) else []
+print("SB wall: " + ", ".join(f"{w['what']} {w['seconds'] / 3600:.2f} h" for w in walls_rd)
+      + f"; total {sum(w['seconds'] for w in walls_rd) / 3600:.2f} h (cap {SB_CAP_H} h)")
+r0, r1_ = rd["SC (P = 20)"], rd["SB40"]
+e_ok, o_ok = r1_["d"] <= 0.6 * r0["d"], r1_["O"] <= 0.6 * r0["O"]
+print("SB reading (pre-stated): " + (
+    "both improve: evidence that longer chains help (consistent with insufficient relaxation); next an independent "
+    "bounded repeat (user's go)" if e_ok and o_ok else
+    "neither improves: P = 40 did not resolve the discrepancy (chain length not ruled out)" if not (e_ok or o_ok) else
+    f"inconclusive (evidence {'improves' if e_ok else 'does not'}, offsets {'improve' if o_ok else 'do not'})")
+      + ("" if r1_["status"] == "done" else f"; SB40 not done ({r1_['status']}): provisional"))
