@@ -371,3 +371,480 @@ if g1:
                                       "unresolved or failed: name the gate(s) above; check the mixing diagnostics"))
 else:
     print("reading (pre-stated): incomplete: no W1 comparison")
+
+# %% [6] SC (GPU; user's go 2026-10-29): one logged waste-free population to beta_end = 0.06, M x P = 256 x 20 with
+# systematic seeds (SMCW-T2's candidate: B lost 0.010 vs S1 0.065 at S1's work), own prior draws and seed, adaptive
+# CESS 0.8, no terminal phase. Cap SC_CAP_H wall incl. setup, logged per call; rerun to continue after an interruption
+# (exact resume). Projection ~3.5-4 GPU h (W1's ~160 s per stage at 128 lanes doubled, ~44 stages to 0.06 as in S0;
+# 256 lanes not timed; ~0.5 GB float32 per population on the host, two checkpoint saves per stage).
+# Labels: K2's diagnostic dust1 split (0 low, 1 high), evaluation only: the labeler feeds the records (seed_labels,
+# crossings, seeds_post_crossing), never the algorithm. log_stages writes every step's selection population (S, V,
+# roots, weights, seeds) for [7].
+SC = dict(n_seeds=256, chain_length=20, cess_target=0.8, beta_end=0.06, seed_scheme="systematic", log_stages=True)
+SC_SEED, SC_CAP_H = 20261103, 4.5
+SC_CKPT = os.path.join(WD, "smcw_sc.pkl")
+SC_WALL = os.path.join(WD, "smcw_sc_wall.json")
+D1_THR = 0.686
+J_D1 = list(pilot["summary_names"]).index("dust1")
+
+
+def labeler_d1(S, V):
+    return (np.asarray(S, float)[:, J_D1] >= D1_THR).astype(int)
+
+
+walls_sc = json.load(open(SC_WALL)) if os.path.exists(SC_WALL) else []
+left_sc = 3600 * SC_CAP_H - sum(w["seconds"] for w in walls_sc)
+status_sc = smc.load_smc_checkpoint(SC_CKPT)["status"] if os.path.exists(SC_CKPT) else "not started"
+if status_sc == "done":
+    print("SC: done")
+elif left_sc <= 60:
+    print(f"SC: cap used ({SC_CAP_H} h wall), status {status_sc!r}; continuing needs the user's go")
+else:
+    t_call = time.time()
+    try:
+        sc = smc.smc_run_wastefree(init, move, seed=SC_SEED, checkpoint_path=SC_CKPT, time_budget=left_sc,
+                                   labeler=labeler_d1, verbose=1, **SC)
+    finally:
+        walls_sc.append({"seconds": time.time() - t_call, "ended": time.strftime("%Y-%m-%d %H:%M")})
+        json.dump(walls_sc, open(SC_WALL, "w"))
+    print(f"SC: status {sc['status']}; beta {sc['beta']:.4g}; stages {sc['step']}; log Z {sc['log_Z']:.3f}; wall "
+          f"{sum(w['seconds'] for w in walls_sc) / 3600:.2f} h over {len(walls_sc)} call(s); host max RSS "
+          f"{resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6:.2f} GB")
+model.set_parameters(np.asarray(ST["init"]["theta_ref"], float))
+
+# %% [7] SC reading (CPU; after [6]; needs [0] and [6]'s definitions, not the GPU). Pre-stated before the run
+# (2026-10-29); the reading is on these quantities, not on whether low dust1 survives (one population cannot measure a
+# loss rate):
+#   R1 dust1 profile: per step the weighted dust1 10/50/90% and the share of high-dust1 mass at dust1 >= 4 (WA sat at
+#      ~5.7 at beta = 1; the ladder's front high states at a median 5.6). Reported.
+#   R2 selection: low-dust1 seeds vs M x weighted low share per step. PASS if |n - M w| <= 2 at every step with
+#      M w >= 1 (systematic selection; the population is not sorted, so +-1 is typical, not guaranteed); else debug the
+#      seed path before any further run.
+#   R3 transfer: committed in-chain entries into low dust1 (low for the next C_COMMIT chain states) by the source's
+#      dust1 bin, pooled over chains run at beta 0.01-0.06, against the ladder's fresh depth-binned rates (SMCW-C
+#      [C1c]) x the population's high chain-states per bin. Within [1/3, 3] of expected -> the ladder's rates transfer;
+#      Poisson 95% upper bound of observed < 1/3 of expected -> the population's high states cross less than the
+#      ladder's: a crossing move is the lever (tempered transitions, toy first); > 3 -> reported.
+#   R4 leak and retention: of those entries, the fraction still low at the chain's end; seeds taken next step from
+#      states after an entry, vs M x their weight.
+#   R5 context: low-dust1 weighted share and distinct roots among low states per step; log Z at beta_end against S1
+#      A / B interpolated in ln beta (reported, not gated).
+#   R6 (review 2026-10-29) at beta 0.01-0.06: raw entries (high at t, low at t + 1) and their residence length in the
+#      chain (censored at the chain's end), committed reverse crossings low -> high per low chain-state, and the
+#      source-depth distribution of high chain-states. The ladder's rates are clues (persistence along replicas that
+#      change temperature), not fixed-temperature SMC rates, so R3 is a comparison, not a calibration.
+# Outcomes (review 2026-10-29; each that applies is reported):
+#   lost at selection: R2 FAIL, or a step with M w_low >= 1 before selection and no low seed -> allocation / resampling;
+#   mutation: R3 below, or entries revert (median residence < C_COMMIT and < 25% of raw entries still low at their
+#     chain's end) -> a mutation improvement;
+#   healthy: none of the above, R3 within or above -> independent full runs to beta = 1 with posterior and evidence
+#     comparisons (cost to the user). This screen cannot resolve communication across beta 0.06-0.3.
+from scipy.stats import chi2
+
+C_COMMIT, FRONT = 5, (0.01, 0.06)
+LADDER_FRONT = {(D1_THR, 1.0): (9, 52), (1.0, 2.0): (9, 509), (2.0, 4.0): (15, 7849), (4.0, np.inf): (7, 36337)}
+sc = smc.load_smc_checkpoint(SC_CKPT)
+logs = smc.wastefree_stage_log(SC_CKPT)
+M_sc, P_sc = SC["n_seeds"], SC["chain_length"]
+print(f"SC: status {sc['status']}, stages {sc['step']}, beta {sc['beta']:.4g}, log Z {sc['log_Z']:.3f}, "
+      f"{len(logs)} stage logs")
+
+
+def wq(x, w, qs):
+    o = np.argsort(x)
+    c = (np.cumsum(w[o]) - 0.5 * w[o]) / w.sum()
+    return np.interp(qs, c, x[o])
+
+
+r2_ok, n_obs, n_exp = True, {b: 0 for b in LADDER_FRONT}, {b: 0.0 for b in LADDER_FRONT}
+n_hi_bin = {b: 0 for b in LADDER_FRONT}
+leak_end, n_ent_all, ret_seeds, ret_exp = 0, 0, 0, 0.0
+res_len, res_cens, n_rev, n_low_src, zero_seed_steps = [], [], 0, 0, []
+print("step  beta_new  | low share  low seeds (M w)  low roots | dust1 10/50/90%  high at >= 4 | entries  still low at end")
+for k, lg in enumerate(logs):
+    w = np.exp(np.asarray(lg["logW"], float))
+    w /= w.sum()
+    d1 = np.asarray(lg["S"], float)[:, J_D1]
+    low = d1 < D1_THR
+    seeds = np.asarray(lg["seeds"])
+    w_low, n_low = float(w[low].sum()), int(low[seeds].sum())
+    if M_sc * w_low >= 1 and abs(n_low - M_sc * w_low) > 2:
+        r2_ok = False
+    if M_sc * w_low >= 1 and n_low == 0:
+        zero_seed_steps.append(k)
+    roots_low = len(np.unique(np.asarray(lg["roots"])[low & (w > 0)]))
+    q = wq(d1, w, (0.1, 0.5, 0.9))
+    hi_deep = float(w[d1 >= 4].sum() / max(w[~low].sum(), 1e-300))
+    # the chains this step ran (at beta_new): the next log's population, or the final one
+    C = np.asarray(logs[k + 1]["S"] if k + 1 < len(logs) else sc["S"], float)
+    ent_txt = ""
+    if C.shape[0] == M_sc * P_sc and P_sc > C_COMMIT + 1:
+        dc = C[:, J_D1].reshape(M_sc, P_sc)
+        lc = dc < D1_THR
+        tmax = P_sc - C_COMMIT                                      # sources t = 0 .. P - C_COMMIT - 1
+        ent = ~lc[:, :tmax].copy()
+        for c in range(1, C_COMMIT + 1):
+            ent &= lc[:, c:tmax + c]
+        n_e = int(ent.sum())
+        n_ent_all += n_e if FRONT[0] <= lg["beta_new"] <= FRONT[1] else 0
+        leak = int(np.sum(ent.any(1) & ~lc[:, -1]))
+        ent_txt = f"{n_e:5d}    {int(np.sum(ent.any(1) & lc[:, -1]))}/{int(ent.any(1).sum())} chains"
+        if FRONT[0] <= lg["beta_new"] <= FRONT[1]:
+            leak_end += leak
+            raw = ~lc[:, :-1] & lc[:, 1:]                           # raw entries t -> t + 1, residence after them
+            for m_i, t_i in zip(*np.nonzero(raw)):
+                run = lc[m_i, t_i + 1:]
+                res_cens.append(bool(run.all()))
+                res_len.append(int(len(run) if run.all() else np.argmin(run)))
+            rev = lc[:, :tmax].copy()                               # committed reverse crossings low -> high
+            for c in range(1, C_COMMIT + 1):
+                rev &= ~lc[:, c:tmax + c]
+            n_rev += int(rev.sum())
+            n_low_src += int(lc[:, :tmax].sum())
+            src = dc[:, :tmax]
+            for (b0, b1), (k_l, n_l) in LADDER_FRONT.items():
+                inb = ~lc[:, :tmax] & (src >= b0) & (src < b1)
+                n_obs[(b0, b1)] += int((ent & inb).sum())
+                n_exp[(b0, b1)] += int(inb.sum()) * k_l / n_l
+                n_hi_bin[(b0, b1)] += int(inb.sum())
+            if k + 1 < len(logs):                                   # retention: next step's seeds after an entry
+                first = np.where(ent.any(1), ent.argmax(1), P_sc)
+                post = (np.arange(P_sc)[None, :] > first[:, None]) & lc
+                wn = np.exp(np.asarray(logs[k + 1]["logW"], float))
+                wn /= wn.sum()
+                pm = post.reshape(-1)
+                ret_seeds += int(pm[np.asarray(logs[k + 1]["seeds"])].sum())
+                ret_exp += M_sc * float(wn[pm].sum())
+    print(f"{k:4d}  {lg['beta_new']:.4g}  | {w_low:.4f}  {n_low:4d} ({M_sc * w_low:6.1f})  {roots_low:5d} | "
+          + "/".join(f"{v:.2f}" for v in q) + f"  {hi_deep:.2f} | {ent_txt}")
+print(f"R2 selection: {'PASS' if r2_ok else 'FAIL (debug the seed path)'}")
+k_o, e_o = sum(n_obs.values()), sum(n_exp.values())
+ub = 0.5 * chi2.ppf(0.975, 2 * k_o + 2)
+print("R3 entries at beta 0.01-0.06 by source dust1 (observed / expected from the ladder's fresh rates): "
+      + ", ".join(f"[{b0:.3g}, {b1:.3g}) {n_obs[(b0, b1)]}/{n_exp[(b0, b1)]:.1f}" for b0, b1 in LADDER_FRONT)
+      + f"; total {k_o}/{e_o:.1f} (95% upper {ub:.1f})")
+r3 = ("within" if e_o > 0 and 1 / 3 <= k_o / e_o <= 3 else "below" if ub < e_o / 3 else
+      "above" if e_o > 0 and k_o > 3 * e_o else "inconclusive")
+print(f"R3 transfer: {r3}")
+print(f"R4 leak / retention (front): chains with an entry but high at their end {leak_end}; next-step seeds after an "
+      f"entry {ret_seeds} (expected M x weight {ret_exp:.1f})")
+for p1 in ("A", "B"):
+    fn = os.path.join(WD, f"smc_s1_{p1}.pkl")
+    if os.path.exists(fn):
+        r1 = smc.load_smc_checkpoint(fn)["records"]
+        b1 = np.array([r["beta_new"] for r in r1])
+        z1 = np.array([r["log_Z"] for r in r1])
+        print(f"R5 log Z at beta {sc['beta']:.4g}: SC {sc['log_Z']:.2f}, S1 {p1} "
+              f"{np.interp(np.log(sc['beta']), np.log(b1), z1):.2f}")
+n_hi = sum(n_hi_bin.values())
+print("R6 high chain-states at beta 0.01-0.06 by dust1: " + ", ".join(
+    f"[{b0:.3g}, {b1:.3g}) {n_hi_bin[(b0, b1)] / max(n_hi, 1):.3f}" for b0, b1 in LADDER_FRONT) + f" (of {n_hi})")
+rl, rc = np.array(res_len), np.array(res_cens, bool)
+persist = float(rc.mean()) if len(rc) else np.nan
+print(f"R6 raw entries {len(rl)}: residence median {np.median(rl) if len(rl) else np.nan:.1f} states (censored at the "
+      f"chain's end), still low at the end {persist:.2f}; committed reverse crossings {n_rev} per {n_low_src} low "
+      f"chain-states ({n_rev / max(n_low_src, 1):.3g})")
+found = []
+if not r2_ok or zero_seed_steps:
+    found.append(f"lost at selection (R2 {'PASS' if r2_ok else 'FAIL'}; steps with M w >= 1 and no low seed: "
+                 f"{zero_seed_steps or 'none'}) -> allocation / resampling")
+reverting = len(rl) > 0 and np.median(rl) < C_COMMIT and persist < 0.25
+if r3 == "below" or reverting:
+    found.append(f"mutation (R3 {r3}{'; entries revert' if reverting else ''}) -> a mutation improvement")
+if not found and r3 in ("within", "above"):
+    found.append("healthy -> independent full runs to beta = 1 with posterior and evidence comparisons (cost to the user)")
+print("reading (pre-stated): " + ("; ".join(found) if found else f"no outcome applies (R3 {r3}): reported"))
+
+
+# %% [7b] SC follow-up checks (CPU; after [7], same kernel). Written 2026-10-30 after the [7] output, so these are
+# post-hoc checks of [7]'s readings, labelled as such:
+#   (a) R2 used |n - M w| <= 2, which holds only for low states contiguous in the population order; at the hot steps
+#       they were spread over ~100-400 lineages, where systematic M-of-N gives binomial-like scatter. Here: is every
+#       logged seed set an exact systematic draw (a u in [0, 1) reproducing it), and is each step's low count consistent
+#       with the exact distribution of the count over u (mid-p in [0.001, 0.999]; chi2 of the z's within its 99%)?
+#       PASS -> "lost at selection" does not apply; FAIL -> debug the seed path before any further run.
+#   (b) R6's "entries revert" pooled every crossing of the 0.686 threshold, including jitter of shallow states near it
+#       (dust1 10% quantile 0.6-0.9 over the hot steps). Here by the depth of the entered state, deep (< 0.2, the
+#       beta = 1 basin sits at 0.088) vs shallow [0.2, 0.686), and by front window: residence, still low at the chain's
+#       end, committed reverse crossings per low chain-state. Deep entries that persist (median residence >= C_COMMIT or
+#       >= 25% still low at the end) -> "reverting" was the threshold's jitter, not the basin's.
+#   (c) R5: SC's log Z at 0.06 is 4.1 / 4.6 nat below S1 A / B (A - B 0.5). Where does the gap open? Per SC step the
+#       gap to S1 (interpolated in ln beta), gap / beta, and the median V difference at matched beta. Same prior draws
+#       at beta ~ 0 make the step-0 V quantiles directly comparable. Reading: V medians shifted by a constant from
+#       beta ~ 0 on and gap ~ -beta x that constant -> a V offset between the runs' setups (check the reference before
+#       any further run); V medians equal at beta ~ 0 and the gap opening in a window -> the population missed mass
+#       there (report the window; the dust1 split does not show it -> other summaries, evaluation only); W1 WA / WB
+#       against S1 at the same betas for scale (WB kept low dust1 and ended 0.84 nat below S1 at beta = 1).
+U_GRID = (np.arange(4096) + 0.5) / 4096
+
+
+def sys_interval(logW, seeds, m):
+    """The u-interval [lo, hi) of systematic_resample(logW, m) reproducing ``seeds`` (empty if lo >= hi)."""
+    c = np.cumsum(np.exp(np.asarray(logW, float)))
+    c[-1] = 1.0
+    c0 = np.concatenate([[0.0], c[:-1]])
+    k = np.arange(m)
+    s = np.asarray(seeds, int)
+    return max(0.0, float(np.max(m * c0[s] - k))), min(1.0, float(np.min(m * c[s] - k)))
+
+
+def sys_counts(logW, mask, m):
+    c = np.cumsum(np.exp(np.asarray(logW, float)))
+    c[-1] = 1.0
+    idx = np.searchsorted(c, (U_GRID[:, None] + np.arange(m)[None, :]) / m, side="left")
+    return mask[idx].sum(1)
+
+
+# (a)
+bad_path, zs, mids, rows_a = [], [], [], []
+for k, lg in enumerate(logs):
+    w = np.exp(np.asarray(lg["logW"], float))
+    w /= w.sum()
+    low = np.asarray(lg["S"], float)[:, J_D1] < D1_THR
+    seeds = np.asarray(lg["seeds"])
+    lo, hi = sys_interval(lg["logW"], seeds, M_sc)
+    if not (hi - lo > -1e-9 and np.all(np.diff(seeds) >= 0)):
+        bad_path.append(k)
+    n = int(low[seeds].sum())
+    cnt = sys_counts(lg["logW"], low, M_sc)
+    mu, sd = cnt.mean(), cnt.std()
+    if M_sc * w[low].sum() >= 1:
+        mid = float(np.mean(cnt < n) + 0.5 * np.mean(cnt == n))
+        mids.append(mid)
+        if sd > 0:
+            zs.append((n - mu) / sd)
+    rows_a.append((k, n, mu, sd, np.sqrt(M_sc * w[low].sum() * (1 - w[low].sum())), len(np.unique(np.asarray(lg["roots"])[low]))))
+print("(a) step: low seeds, exact systematic mean +- sd over u (binomial sd), low roots")
+print("   " + "; ".join(f"{k}: {n} {mu:.1f}+-{sd:.1f} ({sb:.1f}) r{r}" for k, n, mu, sd, sb, r in rows_a[::5]))
+zs, mids = np.array(zs), np.array(mids)
+chi_ok = np.sum(zs ** 2) <= chi2.ppf(0.99, len(zs))
+mid_ok = np.all((mids >= 0.001) & (mids <= 0.999))
+print(f"(a) seed path: {'every step an exact systematic draw' if not bad_path else f'NOT reproducible at steps {bad_path}'}; "
+      f"sum of (n - mean) {np.sum([r[1] - r[2] for r in rows_a]):+.1f}; chi2 {np.sum(zs ** 2):.1f} / {len(zs)} "
+      f"(99% {chi2.ppf(0.99, len(zs)):.1f}); mid-p range {mids.min():.3f}-{mids.max():.3f}")
+print(f"(a) selection (post hoc): {'PASS' if not bad_path and chi_ok and mid_ok else 'FAIL (debug the seed path)'}")
+
+# (b)
+DEEP, WINS = 0.2, {"0.01-0.03": (0.01, 0.03), "0.03-0.06": (0.03, 0.0601)}
+acc_b = {(wn, d): {"res": [], "cens": []} for wn in WINS for d in ("deep", "shallow")}
+rev_b = {(wn, d): [0, 0] for wn in WINS for d in ("deep", "shallow")}
+for k, lg in enumerate(logs):
+    wn = next((n_ for n_, (a, b) in WINS.items() if a <= lg["beta_new"] < b), None)
+    if wn is None:
+        continue
+    C = np.asarray(logs[k + 1]["S"] if k + 1 < len(logs) else sc["S"], float)
+    dc = C[:, J_D1].reshape(M_sc, P_sc)
+    lc = dc < D1_THR
+    for m_i, t_i in zip(*np.nonzero(~lc[:, :-1] & lc[:, 1:])):
+        d = "deep" if dc[m_i, t_i + 1] < DEEP else "shallow"
+        run = lc[m_i, t_i + 1:]
+        acc_b[(wn, d)]["cens"].append(bool(run.all()))
+        acc_b[(wn, d)]["res"].append(int(len(run) if run.all() else np.argmin(run)))
+    tmax = P_sc - C_COMMIT
+    rev = lc[:, :tmax].copy()
+    for c in range(1, C_COMMIT + 1):
+        rev &= ~lc[:, c:tmax + c]
+    deep_src = dc[:, :tmax] < DEEP
+    for d, sel in (("deep", deep_src), ("shallow", ~deep_src)):
+        rev_b[(wn, d)][0] += int((rev & sel).sum())
+        rev_b[(wn, d)][1] += int((lc[:, :tmax] & sel).sum())
+print("(b) raw entries into low dust1 by the entered state's depth (residence censored at the chain's end):")
+persist_deep = []
+for (wn, d), v in acc_b.items():
+    r_, c_ = np.array(v["res"]), np.array(v["cens"], bool)
+    pr = float(c_.mean()) if len(c_) else np.nan
+    if d == "deep" and len(r_):
+        persist_deep.append(np.median(r_) >= C_COMMIT or pr >= 0.25)
+    nr, nl = rev_b[(wn, d)]
+    print(f"    beta {wn} {d:7s}: {len(r_):5d} entries, residence median {np.median(r_) if len(r_) else np.nan:.1f}, "
+          f"still low at the end {pr:.2f}; committed reverse crossings {nr} per {nl} low chain-states "
+          f"({nr / max(nl, 1):.3g})")
+print("(b) reading (post hoc): " + ("deep entries persist: 'reverting' was the threshold's jitter" if persist_deep
+      and all(persist_deep) else "deep entries revert too: the mutation outcome stands" if persist_deep
+      else "no deep entries at the front: reported"))
+
+# (c)
+def path_of(fn):
+    rr = smc.load_smc_checkpoint(fn)["records"]
+    return (np.array([r["beta_new"] for r in rr]), np.array([r["log_Z"] for r in rr]),
+            np.array([r["V_quantiles"] for r in rr], float))
+
+
+b_sc, z_sc, vq_sc = path_of(SC_CKPT)
+refs = {f"S1 {p}": os.path.join(WD, f"smc_s1_{p}.pkl") for p in ("A", "B")}
+refs.update({f"W1 {p}": os.path.join(WD, f"smcw_w1_{p}.pkl") for p in ("WA", "WB")})     # [4] not run here
+B_SHOW = (1e-6, 1e-4, 1e-3, 0.003, 0.006, 0.01, 0.015, 0.02, 0.025, 0.03, 0.04, 0.05, 0.06)
+print("(c) log Z gap to S1 A at beta " + " ".join(f"{b:g}" for b in B_SHOW))
+pa = path_of(refs["S1 A"])
+zA = lambda bb: np.interp(np.log(bb), np.log(pa[0]), pa[1])
+for name, fn in [("SC", SC_CKPT)] + list(refs.items())[1:]:
+    if not os.path.exists(fn):
+        continue
+    b_, z_, _ = path_of(fn) if name != "SC" else (b_sc, z_sc, vq_sc)
+    g = [np.interp(np.log(bb), np.log(b_), z_) - zA(bb) if b_[0] <= bb <= b_[-1] else np.nan for bb in B_SHOW]
+    print(f"    {name:6s} " + " ".join(f"{x:+.2f}" for x in g))
+g_sc = z_sc - zA(b_sc)
+sel = b_sc >= 0.005
+print(f"(c) SC gap / beta over beta >= 0.005: {np.round(g_sc[sel] / b_sc[sel], 1)}")
+vqA = np.array([np.interp(np.log(b_sc), np.log(pa[0]), pa[2][:, j]) for j in range(3)]).T
+print(f"(c) step-0 V 5/50/95%: SC {np.round(vq_sc[0], 1)}, S1 A first record {np.round(pa[2][0], 1)} (beta "
+      f"{b_sc[0]:.2g} / {pa[0][0]:.2g})")
+print("(c) median V, SC - S1 A at matched beta: " + ", ".join(
+    f"{b_sc[k]:.3g}: {vq_sc[k, 1] - vqA[k, 1]:+.1f}" for k in range(0, len(b_sc), 5)))
+
+
+# %% [7c] Where the waste-free log Z gap comes from (CPU; after [7b], same kernel). Written 2026-10-30 after [7b](c):
+# all three waste-free populations (SC 256 x 20 systematic, WA / WB 128 x 20 multinomial) fall 2.3-4.6 nat below S1
+# A over beta 0.006-0.025 and stay flat after; S1 B tracks A within 0.6. Not a V offset (gap / beta not constant,
+# median V differences of both signs) and not the dust1 basin (SC kept it, WA lost it, both ~ -4). Two general
+# candidates: (i) lag: the population trails the moving target at the front (a waste-free state at chain position t
+# has t moves since its seed, ~9.5 on average per stage vs S1's 20 at a similar stage count; Z-hat stays unbiased for
+# invariant kernels, but ln Z-hat then falls low with a heavy right tail); (ii) a configuration S1 holds and the
+# waste-free populations miss (not dust1).
+# Primary, reference-free: the drift along SC's chains at fixed beta_new. Seeds selected from an equilibrated population
+# give a stationary chain (E V_t constant in t); a lagging population relaxes along the chain. Drift of V (last minus
+# seed, mean over the M chains, z against its standard error) and of each summary (in population sd).
+# Secondary: SC's chain population vs the exploration ladder's slot states at the nearest rung (|d ln beta| <= 0.15,
+# sweeps >= BURN_L): standardized summary differences and V quantiles; S1 A / B's median V from their records.
+# Pre-stated reading:
+#   lag: at >= half of the steps with beta_new in 0.006-0.025 the V drift is positive with z >= 3, and at beta >= 0.04
+#     the drift is within z < 3 and no summary differs from the ladder by > 0.3 sd -> relaxation per stage at the
+#     front is the lever: a general adaptive move count (more moves per lineage while the along-chain drift is
+#     significant), a bounded scene screen over the gap window first (user's go);
+#   missed configuration: some summary differs from the ladder by > 0.5 sd at every matched step over 0.025-0.06 ->
+#     report which (evaluation only) before any full run;
+#   neither: reported; the gap stays unexplained (waste-free ln Z-hat scatter).
+BURN_L, GAP_WIN, LATE = 1000, (0.006, 0.025), 0.04
+names_s = list(pilot["summary_names"])
+b_lad = np.asarray(pilot["betas"], float)
+sw_l = np.asarray(pilot["summary_sweeps"])
+keep_l = sw_l >= BURN_L
+S_lad = np.asarray(pilot["summaries"], np.float32)[keep_l]           # (T, slots, J), slot order
+V_lad = np.asarray(pilot["V"], float)[sw_l][keep_l]                  # (T, slots), slot order
+pb = path_of(refs["S1 B"]) if os.path.exists(refs["S1 B"]) else None
+print("(c2) beta_new | V drift seed->last (z) | top summary drift (sd) | SC V 5/50/95 | ladder slot beta, V 5/50/95 | "
+      "S1 A / B median V | max |SC - ladder| (sd)")
+win_z, late_ok, miss = [], [], {}
+for k, lg in enumerate(logs):
+    bn = lg["beta_new"]
+    if bn < 0.003:
+        continue
+    src = logs[k + 1] if k + 1 < len(logs) else sc
+    CS = np.asarray(src["S"], float).reshape(M_sc, P_sc, -1)
+    CV = np.asarray(src["V"], float).reshape(M_sc, P_sc)
+    dv = CV[:, -1] - CV[:, 0]
+    z = dv.mean() / (dv.std(ddof=1) / np.sqrt(M_sc))
+    sd_pop = CS.reshape(-1, CS.shape[-1]).std(0)
+    ds = (CS[:, -1].mean(0) - CS[:, 0].mean(0)) / np.where(sd_pop > 0, sd_pop, np.nan)
+    j_top = int(np.nanargmax(np.abs(ds)))
+    flat_S, flat_V = CS.reshape(-1, CS.shape[-1]), CV.reshape(-1)
+    txt_l, dmax = "        -", np.nan
+    j_l = int(np.argmin(np.abs(np.log(b_lad) - np.log(bn))))
+    if abs(np.log(b_lad[j_l]) - np.log(bn)) <= 0.15:
+        Sl, Vl = S_lad[:, j_l].astype(float), V_lad[:, j_l]
+        sdl = Sl.std(0)
+        dd = (flat_S.mean(0) - Sl.mean(0)) / np.where(sdl > 0, sdl, np.nan)
+        j_m = int(np.nanargmax(np.abs(dd)))
+        dmax = float(np.abs(dd[j_m]))
+        txt_l = (f"{b_lad[j_l]:.3g}, " + "/".join(f"{v:.0f}" for v in np.percentile(Vl, [5, 50, 95]))
+                 + f" | ... | {dmax:.2f} ({names_s[j_m]})")
+        if 0.025 <= bn <= 0.06:
+            for j in np.nonzero(np.abs(dd) > 0.5)[0]:
+                miss[names_s[j]] = miss.get(names_s[j], 0) + 1
+            miss["_n"] = miss.get("_n", 0) + 1
+        if bn >= LATE:
+            late_ok.append(z < 3 and dmax <= 0.3)
+    elif bn >= LATE:
+        late_ok.append(z < 3)
+    if GAP_WIN[0] <= bn <= GAP_WIN[1]:
+        win_z.append(z)
+    s1 = f"{np.interp(np.log(bn), np.log(pa[0]), pa[2][:, 1]):.0f}" + (
+        f" / {np.interp(np.log(bn), np.log(pb[0]), pb[2][:, 1]):.0f}" if pb is not None else "")
+    txt_l = txt_l.replace("...", s1) if "..." in txt_l else txt_l + f" | {s1} | -"
+    print(f"  {bn:.4g} | {dv.mean():+8.1f} ({z:+5.1f}) | {names_s[j_top]} {ds[j_top]:+.2f} | "
+          + "/".join(f"{v:.0f}" for v in np.percentile(flat_V, [5, 50, 95])) + f" | {txt_l}")
+win_z = np.array(win_z)
+lag = len(win_z) > 0 and np.mean(win_z >= 3) >= 0.5 and len(late_ok) > 0 and all(late_ok)
+n_m = miss.pop("_n", 0)
+missed = [nm for nm, c in miss.items() if n_m > 0 and c == n_m]
+print(f"(c2) gap window {GAP_WIN}: V drift z >= 3 at {int(np.sum(win_z >= 3))} / {len(win_z)} steps; beta >= {LATE}: "
+      f"settled {sum(late_ok)} / {len(late_ok)}; summaries > 0.5 sd from the ladder at every matched step over "
+      f"0.025-0.06 ({n_m} steps): {missed or 'none'}")
+print("(c2) reading (pre-stated): " + "; ".join(
+    [s for s, ok in (("lag -> relaxation per stage at the front (adaptive move count; bounded screen, user's go)", lag),
+                     (f"missed configuration in {missed} (evaluation only) before any full run", bool(missed))) if ok]
+    or ["neither: the gap stays unexplained (waste-free ln Z-hat scatter)"]))
+
+
+# %% [7d] log Z increments by thermodynamic integration (CPU; after [7c], same kernel). Written 2026-10-30 after [7c]
+# (post hoc, labelled): [7c]'s pre-stated reading printed "neither", but its window (0.006-0.025, from the coarse gap
+# table) was wider than where the gap opens. Over beta 0.016-0.023 SC's median V (= log-likelihood, same convention as
+# the ladder) sat 300-900 below the ladder's and 30-500 below S1's, with the along-chain drift at z >= 3 in 4 of 6
+# steps; S1 itself sat below the ladder at 0.018-0.020. d ln Z / d beta = E_beta[V], so each population's own mean V
+# integrated over beta should reproduce its ln Z-hat increments, and the ladder's gives a third, independent increment.
+# Per window: TI of the ladder's slot means (trapezoid over the slots; SE from 10 batch means per slot, and the
+# half-grid trapezoid as a discretization check), TI of SC's chain-population means, and the ln Z-hat increments of SC,
+# S1 A / B, WA / WB (interpolated in ln beta).
+# Pre-stated reading:
+#   SC's TI matches SC's ln Z-hat increment within 0.5 nat in each window -> the gap is SC's population's V, not the
+#     estimator's bookkeeping;
+#   the ladder's TI exceeds S1's increment over 0.015-0.025 by > max(1 nat, 3 SE + discretization) -> S1 lags too, so
+#     no SMC run here is a log Z reference across this transition; within that -> S1 is the reference and the waste-free
+#     deficit there is lag;
+#   logmass[core] (SC vs ladder 0.58-0.77 sd at beta 0.03-0.06 in [7c], V matching) is reported by quantiles,
+#     evaluation only.
+TI_WIN = ((0.006, 0.015), (0.015, 0.025), (0.025, 0.06), (0.006, 0.06))
+
+
+def ti(b, e, lo, hi):
+    """Trapezoid of e(b) over [lo, hi], e interpolated linearly in b at the ends."""
+    m = (b > lo) & (b < hi)
+    bb = np.concatenate([[lo], b[m], [hi]])
+    ee = np.concatenate([[np.interp(lo, b, e)], e[m], [np.interp(hi, b, e)]])
+    return float(np.trapz(ee, bb))
+
+
+o_l = np.argsort(b_lad)
+bl = b_lad[o_l]
+El = V_lad[:, o_l].mean(0)
+nb = 10
+Tb = V_lad.shape[0] // nb
+Eb = V_lad[:nb * Tb, o_l].reshape(nb, Tb, -1).mean(1)              # (batches, slots)
+b_c, E_c = [], []
+for k, lg in enumerate(logs):
+    src = logs[k + 1] if k + 1 < len(logs) else sc
+    b_c.append(lg["beta_new"])
+    E_c.append(float(np.mean(np.asarray(src["V"], float))))
+b_c, E_c = np.array(b_c), np.array(E_c)
+zpath = {"SC": (b_sc, z_sc)}
+for nm in ("S1 A", "S1 B", "W1 WA", "W1 WB"):
+    if os.path.exists(refs[nm]):
+        p_ = path_of(refs[nm])
+        zpath[nm] = (p_[0], p_[1])
+inc = lambda nm, lo, hi: float(np.diff(np.interp(np.log([lo, hi]), np.log(zpath[nm][0]), zpath[nm][1]))[0])
+s1_lags = None
+print("(d) window | ladder TI (SE, half-grid diff) | SC TI of its chain means | ln Z-hat increments: "
+      + ", ".join(zpath))
+for lo, hi in TI_WIN:
+    t_l = ti(bl, El, lo, hi)
+    se = np.std([ti(bl, Eb[i], lo, hi) for i in range(nb)], ddof=1) / np.sqrt(nb)
+    disc = abs(ti(bl[::2], El[::2], lo, hi) - t_l)
+    t_c = ti(b_c, E_c, lo, hi)
+    incs = {nm: inc(nm, lo, hi) for nm in zpath}
+    print(f"  [{lo:g}, {hi:g}] | {t_l:9.2f} ({se:.2f}, {disc:.2f}) | {t_c:9.2f} (vs own {incs['SC']:+.2f}: "
+          f"{t_c - incs['SC']:+.2f}) | " + ", ".join(f"{v:9.2f}" for v in incs.values()))
+    if (lo, hi) == (0.015, 0.025) and "S1 A" in incs:
+        s1_ref = max(incs["S1 A"], incs.get("S1 B", -np.inf))
+        s1_lags = t_l - s1_ref > max(1.0, 3 * se + disc)
+J_LMC = names_s.index("logmass[core]")
+for bq in (0.0197, 0.06):
+    k_ = int(np.argmin(np.abs(np.log(b_c) - np.log(bq))))
+    src = logs[k_ + 1] if k_ + 1 < len(logs) else sc
+    j_l = int(np.argmin(np.abs(np.log(b_lad) - np.log(bq))))
+    print(f"(d) logmass[core] 5/25/50/75/95% at beta {b_c[k_]:.3g}: SC "
+          + "/".join(f"{v:.2f}" for v in np.percentile(np.asarray(src["S"], float)[:, J_LMC], [5, 25, 50, 75, 95]))
+          + f"; ladder slot {b_lad[j_l]:.3g} "
+          + "/".join(f"{v:.2f}" for v in np.percentile(S_lad[:, j_l, J_LMC], [5, 25, 50, 75, 95])))
+print("(d) reading (pre-stated): " + ("S1 lags too: no SMC run here is a log Z reference across 0.015-0.025"
+      if s1_lags else "S1 is the reference; the waste-free deficit over the transition is lag" if s1_lags is False
+      else "S1 A missing: reported"))

@@ -9,7 +9,13 @@
       "Bash(grep -n \"^=\\\\+\\\\|^-\\\\+\\\\|^~\\\\+\\\\|^[A-Z].*$\" /home/liza/projects/prospector2D/docs/algorithm/reparameterization.rst)",
       "Bash(python -m py_compile /home/liza/projects/prospector2D/prospector2D/prospect/fitting/jax_sampling.py)",
       "Bash(python -m py_compile /home/liza/projects/prospector2D/prospector2D/prospect/observation/image_observation.py)",
-      "Bash(python -m py_compile prospector2D/prospect/models/jax_scene_model.py)"
+      "Bash(python -m py_compile prospector2D/prospect/models/jax_scene_model.py)",
+      "Bash(python -c \"import ast; ast.parse\\(open\\('scripts/cells/smcw_t3_scene_rate_cell.py'\\).read\\(\\)\\); print\\('ok'\\)\")",
+      "Bash(grep -o \"\\\\*\\\\*\\\\[observed 2026-10-29\\\\] SMCW-T2.\\\\{0,1200\\\\}\" todo/new_plan.md)",
+      "Bash(python -c \"import ast; ast.parse\\(open\\('scripts/cells/smcw_wastefree_screen_cell.py'\\).read\\(\\)\\); print\\('ok'\\)\")",
+      "Bash(sed -n '/%% \\\\[7\\\\]/,$p' scripts/cells/smcw_wastefree_screen_cell.py)",
+      "Bash(python -c \"import ast; ast.parse\\(open\\('scripts/cells/smcw_wastefree_screen_cell.py'\\).read\\(\\)\\)\")",
+      "Bash(python -c \"import ast; ast.parse\\(open\\('scripts/cells/smcw_t4_chain_length_cell.py'\\).read\\(\\)\\)\")"
     ]
   }
 }
