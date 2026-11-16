@@ -24,7 +24,9 @@
       "Read(//home/liza/miniconda3/envs/astro/bin/**)",
       "Read(//usr/bin/**)",
       "Read(//home/liza/miniconda3/pkgs/**)",
-      "Bash(python3 -m py_compile tests/test_pipeline.py)"
+      "Bash(python3 -m py_compile tests/test_pipeline.py)",
+      "Bash(python3 -m py_compile scripts/cells/mock1_pipeline_cell.py)",
+      "Read(//home/liza/software/qsogen/**)"
     ]
   }
 }
