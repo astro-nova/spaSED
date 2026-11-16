@@ -30,6 +30,7 @@ All numerical rules come from the resolved sampling configuration
 import os
 import pickle
 import time
+import zlib
 
 import numpy as np
 
@@ -60,6 +61,17 @@ def _save(path, obj):
 def _load(path):
     with open(path, "rb") as f:
         return pickle.load(f)
+
+
+def _reseed(start, seed, tag):
+    """Own random streams for a run started by ``fixed_temperature_start``, which copies
+    the source run's JAX key and host generator: both from ``(seed, tag)``, so runs with
+    different tags (e.g. the two ladders of a segment) are independent, not coupled."""
+    ss = np.random.SeedSequence([int(seed), zlib.crc32(str(tag).encode())])
+    k_jax, k_host = ss.spawn(2)
+    start["state"]["key"] = k_jax.generate_state(2).astype(np.uint32)
+    start["state"]["rng_state"] = np.random.default_rng(k_host).bit_generator.state
+    return start
 
 
 def _n_rec(res):
@@ -354,10 +366,8 @@ class Engine:
             for k in range(n_seed):
                 rows.append(seeds[-1 - k]); kind.append("seed")
             lane_slot += [s] * n_l
-        start = fixed_temperature_start(res, np.asarray(lane_slot), np.asarray(rows),
-                                        phase="production")
-        start["state"]["key"] = np.asarray(np.random.default_rng(S["seed"] + 1).integers(
-            0, 2 ** 31, 2), dtype=np.uint32)
+        start = _reseed(fixed_temperature_start(res, np.asarray(lane_slot), np.asarray(rows),
+                                                phase="production"), S["seed"], "discovery")
         file = "discovery.pkl"
         _save(self.path(file), start)
         return {"file": file, "slots": slots, "rung_betas": betas[slots].tolist(),
@@ -463,10 +473,8 @@ class Engine:
                     cand.append(k)
         if not rows:
             return None
-        start = fixed_temperature_start(exp, np.asarray(lane_slot), np.asarray(rows),
-                                        phase="production")
-        start["state"]["key"] = np.asarray(np.random.default_rng(S["seed"] + 2).integers(
-            0, 2 ** 31, 2), dtype=np.uint32)
+        start = _reseed(fixed_temperature_start(exp, np.asarray(lane_slot), np.asarray(rows),
+                                                phase="production"), S["seed"], "heat")
         file = "heat.pkl"
         _save(self.path(file), start)
         return {"file": file, "lane_slot": np.asarray(lane_slot), "lane_cand": np.asarray(cand),
@@ -492,10 +500,9 @@ class Engine:
         if not rows:
             return None
         exp = _load(self.path("explore.pkl"))
-        start = fixed_temperature_start(exp, np.full(len(rows), D["slots"][-1]), np.asarray(rows),
-                                        phase="production")
-        start["state"]["key"] = np.asarray(np.random.default_rng(S["seed"] + 3).integers(
-            0, 2 ** 31, 2), dtype=np.uint32)
+        start = _reseed(fixed_temperature_start(exp, np.full(len(rows), D["slots"][-1]),
+                                                np.asarray(rows), phase="production"),
+                        S["seed"], "confirm")
         file = "confirm.pkl"
         _save(self.path(file), start)
         return {"file": file, "lane_cand": np.asarray(cand),
@@ -849,8 +856,9 @@ class Engine:
             n_l = int(S["n_anchor_lanes"])
             grp = np.repeat([0, 1], [n_l // 2, n_l - n_l // 2])
             rows = np.stack([th[self.rng.choice(pools[g])] for g in grp])
-            start = fixed_temperature_start(exp, np.full(n_l, s0), rows, phase="production")
             f = f"anchor_{n}.pkl"
+            start = _reseed(fixed_temperature_start(exp, np.full(n_l, s0), rows,
+                                                    phase="production"), S["seed"], f)
             _save(self.path(f), start)
             part.update(runs={"files": [f], "group": grp, "settle_end": None, "phase": "settle",
                               "top": s0 == N - 1})
@@ -875,8 +883,10 @@ class Engine:
         files = []
         for g, q in zip("AB", groups):
             rows = np.stack([th[self.rng.choice(self.nearest_colder(q, bex[k], sb))] for k in slots])
-            start = fixed_temperature_start(exp, slots, rows, phase="production")
             f = f"segment_{c}_{g}.pkl"
+            # A and B need independent streams: their agreement is a gate
+            start = _reseed(fixed_temperature_start(exp, slots, rows, phase="production"),
+                            S["seed"], f)
             _save(self.path(f), start)
             files.append(f)
         part.update(runs={"files": files, "settle_end": None, "phase": "settle"})

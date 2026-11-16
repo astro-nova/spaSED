@@ -6,6 +6,8 @@ and the per-sweep store; then the benchmark-free end-to-end smoke test on the
 toy scene of test_replica_exchange.py: every stage, a stop and resume between
 stages, unthinned sample storage, weight normalization and partition coverage.
 """
+import os
+
 import numpy as np
 import pytest
 
@@ -287,6 +289,61 @@ def test_futility_rule_and_colder_starts():
     np.testing.assert_array_equal(Engine.nearest_colder(f, q, 0.3, sb), [4, 5])
     np.testing.assert_array_equal(Engine.nearest_colder(f, q, 0.28, sb), [2, 3])
     np.testing.assert_array_equal(Engine.nearest_colder(f, q[:2], 0.5, sb), [1])
+
+
+def test_fingerprint_sees_every_prior():
+    """A change in any of several priors changes the fingerprint (freed temporary
+    attribute dicts must not be mistaken for already-hashed objects)."""
+    from spased.utils.fingerprint import fingerprint
+    from spased.priors.distributions import TopHat
+
+    def cfg(hi_b, hi_c):
+        out = {"a": {"prior": TopHat(mini=0, maxi=1)}, "b": {"prior": TopHat(mini=0, maxi=hi_b)},
+               "c": {"prior": TopHat(mini=0, maxi=hi_c)}}
+        for v in out.values():
+            vars(v["prior"])
+        return out
+    base = fingerprint(cfg(1.0, 1.0))
+    assert fingerprint(cfg(1.0, 1.0)) == base
+    assert fingerprint(cfg(2.0, 1.0)) != base
+    assert fingerprint(cfg(1.0, 2.0)) != base
+
+
+def test_restricted_runs_get_independent_streams():
+    """Runs started from one source get their own JAX key and host generator per tag
+    (the two ladders of a segment must not share random numbers), reproducibly."""
+    from spased.fitting.engine import _reseed
+    src = {"key": np.zeros(2, np.uint32), "rng_state": np.random.default_rng(0).bit_generator.state}
+    a, b, a2 = ({"state": dict(src)} for _ in range(3))
+    _reseed(a, 7, "segment_3_A.pkl"), _reseed(b, 7, "segment_3_B.pkl"), _reseed(a2, 7, "segment_3_A.pkl")
+    assert not np.array_equal(a["state"]["key"], b["state"]["key"])
+    assert a["state"]["key"].dtype == np.uint32 and a["state"]["key"].shape == (2,)
+
+    def draw(start):
+        r = np.random.default_rng()
+        r.bit_generator.state = start["state"]["rng_state"]
+        return r.random(4)
+    assert not np.allclose(draw(a), draw(b))
+    np.testing.assert_array_equal(draw(a), draw(a2))
+    np.testing.assert_array_equal(a["state"]["key"], a2["state"]["key"])
+
+
+def test_archiving_exploration_keeps_the_engine(tmp_path):
+    """Changed exploration run settings archive stages 5-6 but leave the engine (and its
+    stored warmup end) in place, with a copy in the revision; a new warmup moves it."""
+    from spased.fitting.stages import _archive
+    wd = str(tmp_path)
+    eng = tmp_path / "restart" / "engine"
+    eng.mkdir(parents=True)
+    (eng / "warmup_end.pkl").write_bytes(b"x")
+    (tmp_path / "05_exploration.h5").write_bytes(b"y")
+    dest = _archive(wd, [5, 6], note="test")
+    assert (eng / "warmup_end.pkl").exists()
+    assert os.path.exists(os.path.join(dest, "engine", "warmup_end.pkl"))
+    assert os.path.exists(os.path.join(dest, "05_exploration.h5"))
+    assert not (tmp_path / "05_exploration.h5").exists()
+    dest2 = _archive(wd, [4, 5, 6], note="test")
+    assert not eng.exists() and os.path.exists(os.path.join(dest2, "engine", "warmup_end.pkl"))
 
 
 @pytest.fixture

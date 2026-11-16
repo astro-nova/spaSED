@@ -106,7 +106,11 @@ def _config(config, previous, workdir=None):
 
 def _archive(workdir, stages, copy=False, note=""):
     """Move (or copy) the outputs of ``stages`` to ``revisions/<time>/``."""
-    dest = os.path.join(workdir, "revisions", time.strftime("rev_%Y%m%d_%H%M%S"))
+    base = os.path.join(workdir, "revisions", time.strftime("rev_%Y%m%d_%H%M%S"))
+    dest, k = base, 1
+    while os.path.exists(dest):              # two revisions within one second
+        k += 1
+        dest = f"{base}_{k}"
     moved = []
     for st in stages:
         for p in (_stage_path(workdir, st), _restart_path(workdir, st)):
@@ -119,8 +123,15 @@ def _archive(workdir, stages, copy=False, note=""):
         eng = os.path.join(workdir, "restart", "engine")
         if os.path.isdir(eng):
             os.makedirs(dest, exist_ok=True)
-            shutil.move(eng, os.path.join(dest, "engine"))
-            moved.append("restart/engine")
+            if 4 in stages:
+                # a new warmup: the engine starts over
+                shutil.move(eng, os.path.join(dest, "engine"))
+                moved.append("restart/engine")
+            else:
+                # exploration restarts from the engine's stored warmup end: the engine
+                # stays, the revision keeps a copy of its state
+                shutil.copytree(eng, os.path.join(dest, "engine"))
+                moved.append("restart/engine (copied)")
     if moved:
         with open(os.path.join(dest, "REVISION.txt"), "a") as f:
             f.write(f"{time.ctime()}: {'copied' if copy else 'moved'} {moved}. {note}\n")

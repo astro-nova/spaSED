@@ -16,7 +16,15 @@
       "Bash(sed -n '/%% \\\\[7\\\\]/,$p' scripts/cells/smcw_wastefree_screen_cell.py)",
       "Bash(python -c \"import ast; ast.parse\\(open\\('scripts/cells/smcw_wastefree_screen_cell.py'\\).read\\(\\)\\)\")",
       "Bash(python -c \"import ast; ast.parse\\(open\\('scripts/cells/smcw_t4_chain_length_cell.py'\\).read\\(\\)\\)\")",
-      "Bash(python -c \"import ast; ast.parse\\(open\\('tests/dev/test_smc2.py'\\).read\\(\\)\\)\")"
+      "Bash(python -c \"import ast; ast.parse\\(open\\('tests/dev/test_smc2.py'\\).read\\(\\)\\)\")",
+      "Bash(awk -F/ '{print $1\"/\"$2}')",
+      "Bash(/home/liza/miniconda3/envs/astro/bin/python -c \"import pyflakes; print\\('pyflakes', pyflakes.__version__\\)\")",
+      "Bash(/home/liza/miniconda3/envs/astro/bin/python -c \"import flake8; print\\('flake8'\\)\")",
+      "Bash(/home/liza/miniconda3/envs/astro/bin/python -c \"import pylint; print\\('pylint'\\)\")",
+      "Read(//home/liza/miniconda3/envs/astro/bin/**)",
+      "Read(//usr/bin/**)",
+      "Read(//home/liza/miniconda3/pkgs/**)",
+      "Bash(python3 -m py_compile tests/test_pipeline.py)"
     ]
   }
 }

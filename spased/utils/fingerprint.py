@@ -42,7 +42,17 @@ def _update(h, obj, depth=0, seen=None):
     if id(obj) in seen or depth > _MAX_DEPTH:
         h.update(type(obj).__name__.encode())
         return
+    # ``seen`` holds the objects on the current path only (cycle guard): the temporary
+    # attribute dicts below are freed after use, and a later object reusing a freed id
+    # must still be hashed by content
     seen.add(id(obj))
+    try:
+        _update_contents(h, obj, depth, seen)
+    finally:
+        seen.discard(id(obj))
+
+
+def _update_contents(h, obj, depth, seen):
     if isinstance(obj, dict):
         for k in sorted(obj, key=repr):
             h.update(repr(k).encode())

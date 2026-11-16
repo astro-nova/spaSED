@@ -303,13 +303,23 @@ def run_nested(model1, observations1, sps, nlive=500, dlogz=0.1, maxcall=None, b
                 reason = "likelihood plateau"
             else:
                 reason = "unknown"
-    sampler.add_live_points()
+    # dynesty's add_live_points is a generator: the final live points join the saved run
+    # only when it is iterated (a plain call adds nothing)
+    added = sampler.add_live_points()
+    if added is not None:
+        for _ in added:
+            pass
     if bar is not None:
         bar.close()
     r = sampler.results
     n = len(r.logl)
+    n_added = n - it
+    if n_added != int(nlive):
+        import warnings
+        warnings.warn(f"nested sampling: {n} saved samples after {it} iterations, i.e. {n_added} "
+                      f"final live points added (expected {int(nlive)})", RuntimeWarning)
     is_live = np.zeros(n, bool)
-    is_live[-int(nlive):] = True
+    is_live[n - max(n_added, 0):] = True
     return {"samples": np.asarray(r.samples, float), "logl": np.asarray(r.logl, float),
             "logwt": np.asarray(r.logwt, float), "logvol": np.asarray(r.logvol, float),
             "logz": np.asarray(r.logz, float), "logzerr": np.asarray(r.logzerr, float),
@@ -319,6 +329,7 @@ def run_nested(model1, observations1, sps, nlive=500, dlogz=0.1, maxcall=None, b
             "stop": {"dlogz_requested": float(dlogz), "dlogz_achieved": float(delta),
                      "reason": reason, "met": bool(reason == "dlogz"),
                      "ncall": int(np.sum(r.ncall)), "niter": int(it), "nlive": int(nlive),
+                     "live_points_added": int(n_added),
                      "maxcall": maxcall, "bound": bound, "sample": sample,
                      "seconds": time.time() - t0},
             "seed": int(seed),
