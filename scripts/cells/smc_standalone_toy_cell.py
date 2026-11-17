@@ -19,14 +19,20 @@ from spased.fitting.jax_pt import build_tempered_preconditioners
 # VARIANT "baseline": the published baseline (run 2026-11-17: underdispersed along the galaxy-wide ridge, history).
 # VARIANT "slices": + collective slice moves after each HMC transition (extension; the composed kernel is
 # nonreversible, so tau uses the Tukey-Hanning estimator; slice settings 5 patterns / sweep, width 0.1 prior
-# scales, <= 8 steps: the values of the earlier NUTS / NRPT tests, to be confirmed). Separate checkpoints: each
-# variant is a clean run from beta = 0.
-VARIANT = "slices"
-_NAME = {"baseline": "smc_standalone_toy", "slices": "smc_standalone_toy_slices"}
+# scales, <= 8 steps: the values of the earlier NUTS / NRPT tests, to be confirmed). Run 2026-11-17: NOT a test of
+# slices -- the Tukey-Hanning bandwidth floor(sqrt(P)) caps tau at ~1.5 at P = 10, so P never grew (history).
+# VARIANT "collective" (user, 2026-11-17: options 1 + 2): the baseline plus (1) the chain-length rule on V, every
+# galaxy-wide coordinate (shared values, grid means) and every regional summary (core / mid / outer means), and
+# (2) a low-rank mass-matrix correction on the galaxy-wide subspace with shape and scale from the population.
+# Separate checkpoints: each variant is a clean run from beta = 0.
+VARIANT = "collective"
+_NAME = {"baseline": "smc_standalone_toy", "slices": "smc_standalone_toy_slices",
+         "collective": "smc_standalone_toy_collective"}
+_VARIANT_SETTINGS = {"baseline": {}, "slices": {"slices": True, "variance": "tukey_hanning"},
+                     "collective": {"metric": "collective", "chain_length_monitor": "V+collective+regions"}}
 SMC_S_CKPT = os.path.join(WORKDIR, _NAME[VARIANT] + ".pkl")
 SMC_S_WALL = os.path.join(WORKDIR, _NAME[VARIANT] + "_wall.json")
-S = sm.SMCSettings(seed=int(config.basic.seed),            # documented defaults; record any change here
-                   **({"slices": True, "variance": "tukey_hanning"} if VARIANT == "slices" else {}))
+S = sm.SMCSettings(seed=int(config.basic.seed), **_VARIANT_SETTINGS[VARIANT])   # documented defaults otherwise
 S1_CAP_H = 0.3                                            # feasibility cap (wall, this call)
 
 theta_ref = np.asarray(initial.starts[-1], float)         # stage 3's reference (highest posterior start)
@@ -39,6 +45,7 @@ target = sm.scene_target(prepared.observations, model, model.components, model.s
 if target["slice"] is not None:
     print(f"slice patterns: {np.asarray(target['slice']['patterns']).shape[0]} "
           f"({target['slice']['n_per']} per sweep)")
+print(f"galaxy-wide directions: {target['collective']['names']}; regional summaries: {target['summary_names']}")
 print(f"reference: {target['reference']}; bands at beta {target['band_betas']}; ndim {target['ndim']}; "
       f"setup {(time.time() - t0) / 60:.1f} min")
 print(f"settings ({'baseline' if S.is_baseline else 'EXTENSION'}): {S.to_dict()}")
@@ -58,12 +65,16 @@ def smc_call(cap_h):
 
 
 def stage_table(st):
-    print("stage  beta        P   tau    eps*    mean L  acc   seeds roots  log Z       s")
+    print("stage  beta        P   tau    limited by          eps*    mean L  acc   seeds roots  log Z       s   metric")
     for r in st["records"]:
-        pr = r["pretuning"]
-        print(f"{r['stage']:5d}  {r['beta_new']:.4e}  {r['P']:3d} {r['taus'][-1][1]:5.2f}  "
+        pr, mi = r["pretuning"], r["metric"]
+        lim = r.get("taus_detail", [{}])[-1].get("limit", "V") if r.get("taus_detail") else "V"
+        ev = mi.get("eigenvalues")
+        met = (f"{mi['kind']}" + (f" ev {min(ev):.2g}..{max(ev):.2g}" if ev else "")
+               + (" FALLBACK" if mi.get("fallback") else ""))
+        print(f"{r['stage']:5d}  {r['beta_new']:.4e}  {r['P']:3d} {r['taus'][-1][1]:5.2f}  {lim:>18s}  "
               f"{pr.get('eps_next', np.nan):.3g}  {pr.get('selected_mean_L', np.nan):6.1f}  {r['acceptance']:.2f}  "
-              f"{r['n_distinct_seeds']:5d} {r['n_roots']:5d}  {r['log_Z']:10.3f}  {r['seconds']:6.1f}")
+              f"{r['n_distinct_seeds']:5d} {r['n_roots']:5d}  {r['log_Z']:10.3f}  {r['seconds']:6.1f}  {met}")
 
 
 # %% [S1] bounded feasibility run and projection (GPU, cap S1_CAP_H)
@@ -105,11 +116,11 @@ qs = [q for q in resolve_quantities(model, None, verbose=False)
       if not (q.name.startswith("mw_") and q.name[3:] in TRUTH_SHARED)]
 x_true = evaluate_quantities(model, qs, theta_true[None])[0]
 runs = {f"SMC-S {VARIANT}": (th_new, w_new)}
-_other = [v for v in _NAME if v != VARIANT][0]
-_p = os.path.join(WORKDIR, _NAME[_other] + ".pkl")
-if os.path.exists(_p) and sm.load_checkpoint(_p)["status"] == "done":
-    _po = sm.final_population(sm.load_checkpoint(_p))
-    runs[f"SMC-S {_other}"] = (np.asarray(_po["theta"], float), _po["weights"])
+for _other in [v for v in _NAME if v != VARIANT]:          # other finished variants (read only)
+    _p = os.path.join(WORKDIR, _NAME[_other] + ".pkl")
+    if os.path.exists(_p) and sm.load_checkpoint(_p)["status"] == "done":
+        _po = sm.final_population(sm.load_checkpoint(_p))
+        runs[f"SMC-S {_other}"] = (np.asarray(_po["theta"], float), _po["weights"])
 if "fit" in globals():                                    # NRPT (stage 6 of the notebook)
     o = fit.export()
     runs["NRPT"] = (np.asarray(o["theta"], float), np.asarray(o["weight"], float) / np.sum(o["weight"]))

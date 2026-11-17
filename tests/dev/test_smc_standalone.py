@@ -283,6 +283,80 @@ def test_slice_sweep_moves_the_state():
                                atol=1e-4)
 
 
+def ridge_target(s_long=10.0, s_short=1.0, sig=0.1, tag="ridge"):
+    """2-D ridge V cannot see: q = N(0, R diag(s_long^2, s_short^2) R^T) with R a 45 degree rotation (exact
+    draws); V depends only on the short direction (theta_0 - theta_1) / sqrt(2), with sd sig. The posterior keeps
+    the prior's variance s_long^2 along (1, 1) / sqrt(2) and has variance s_short^2 sig^2 / (s_short^2 + sig^2)
+    across it. A diagonal metric cannot align with the ridge; V decorrelates long before the position along it.
+    Collective directions: (1, 0), (0, 1) and the "uniform shift" (1, 1)."""
+    R = np.array([[1.0, -1.0], [1.0, 1.0]]) / np.sqrt(2.0)
+    Sig = R @ np.diag([s_long ** 2, s_short ** 2]) @ R.T
+    P_ = np.linalg.inv(Sig)
+    Lc = np.linalg.cholesky(Sig)
+    Pj = jnp.asarray(P_, jnp.float32)
+
+    def V(th):
+        return -0.5 * (((th[0] - th[1]) / np.sqrt(2.0)) / sig) ** 2
+
+    band = {"to_u": lambda th: th, "to_theta": lambda u: u, "parts": lambda u: (-0.5 * u @ Pj @ u, V(u))}
+    coll = {"names": ["x0", "x1", "level"], "directions": np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])}
+    t = make_target([band], V, lambda rng, n: rng.normal(size=(n, 2)) @ Lc.T, 2, fingerprint=tag,
+                    collective=coll, summary_matrix=np.eye(2), summary_names=["x0", "x1"])
+    t["truth"] = {"var_long": s_long ** 2, "var_short": s_short ** 2 * sig ** 2 / (s_short ** 2 + sig ** 2)}
+    return t
+
+
+def _ridge_vars(pop):
+    th = np.asarray(pop["theta"], float)
+    return np.var((th[:, 0] + th[:, 1]) / np.sqrt(2)), np.var((th[:, 0] - th[:, 1]) / np.sqrt(2))
+
+
+def test_extended_monitors_bound_every_monitored_function():
+    t = ridge_target()
+    for monitor in ("V+collective", "V+collective+regions"):
+        s = SMCSettings(n_seeds=128, batch_size=128, chain_length_monitor=monitor, seed=5)
+        assert not s.is_baseline
+        st = run_smc(t, s, progress=False, verbose=0)
+        assert st["status"] == "done"
+        for r in st["records"]:
+            d = r["taus_detail"][-1]
+            assert d["P"] == r["P"]
+            assert "mean level" in d and (monitor.endswith("regions") == ("x0" in d))
+            for name, tau in d.items():
+                if name in ("P", "limit") or tau is None or not np.isfinite(tau):
+                    continue
+                assert r["P"] > s.kappa * tau, (name, tau, r["P"])
+        v_long, v_short = _ridge_vars(final_population(st))
+        tr = t["truth"]
+        assert 0.6 < v_long / tr["var_long"] < 1.6, v_long
+        assert 0.6 < v_short / tr["var_short"] < 1.6, v_short
+
+
+def test_collective_metric_aligns_with_the_ridge():
+    t = ridge_target(tag="ridge-metric")
+    s = SMCSettings(n_seeds=128, batch_size=128, metric="collective", chain_length_monitor="V+collective", seed=6)
+    st = run_smc(t, s, progress=False, verbose=0)
+    assert st["status"] == "done"
+    last = st["records"][-1]["metric"]
+    assert last["kind"] == "collective" and last["fallback"] is None
+    # in the diagonally scaled coordinates both axes have unit variance; the ridge makes them almost perfectly
+    # correlated, so the subspace covariance has one tiny eigenvalue (across the ridge): a strong squeeze
+    ev = np.asarray(last["eigenvalues"])
+    assert last["rank"] == 2 and ev.max() / ev.min() > 100.0, ev
+    v_long, v_short = _ridge_vars(final_population(st))
+    tr = t["truth"]
+    assert 0.6 < v_long / tr["var_long"] < 1.6, v_long
+    assert 0.6 < v_short / tr["var_short"] < 1.6, v_short
+
+
+def test_monitors_and_collective_metric_need_collective_directions():
+    s = SMCSettings(n_seeds=8, batch_size=8, initial_chain_length=4, metric="collective")
+    with pytest.raises(ValueError):
+        run_smc(gaussian_target(d=2, tag="nocoll"), s, progress=False, verbose=0)
+    with pytest.raises(ValueError):
+        SMCSettings(chain_length_monitor="everything")
+
+
 def test_structured_metric_switch_runs():
     t = gaussian_target(d=4)
     s = SMCSettings(n_seeds=64, batch_size=64, metric="structured", metric_rank=2, seed=3)

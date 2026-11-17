@@ -62,12 +62,13 @@ __all__ = ["SMCSettings", "make_target", "scene_target", "run_smc", "final_popul
            "load_checkpoint", "mchain_autocovariance", "tau_geyer_ims", "tau_tukey_hanning",
            "median_regression_slope", "pretune_update", "ALGORITHM_VERSION"]
 
-ALGORITHM_VERSION = "2026-11-17a"
+ALGORITHM_VERSION = "2026-11-17b"
 
-_SWITCHES = {"metric": ("diagonal", "structured"),
+_SWITCHES = {"metric": ("diagonal", "structured", "collective"),
              "variance": ("geyer_ims", "tukey_hanning"),
              "pretuning": ("buchholz_pr", "fixed"),
-             "seed_selection": ("multinomial", "systematic")}
+             "seed_selection": ("multinomial", "systematic"),
+             "chain_length_monitor": ("V", "V+collective", "V+collective+regions")}
 
 # purposes of the counter-based random streams (seed, stage, purpose, index)
 _R_INIT, _R_SELECT, _R_PILOT, _R_PILOT_KEY, _R_SWEEP, _R_SWEEP_KEY = range(6)
@@ -102,6 +103,7 @@ class SMCSettings:
     initial_chain_length: int = 10
     kappa: float = 5.0
     variance: str = "geyer_ims"
+    chain_length_monitor: str = "V"
     max_chain_length: Optional[int] = None
     # HMC pretuning (Buchholz, Chopin & Jacob 2021, Algorithm 6; hsmc code)
     pretuning: str = "buchholz_pr"
@@ -132,6 +134,11 @@ class SMCSettings:
         if self.slices and self.variance != "tukey_hanning":
             raise ValueError("slices=True makes the mutation kernel nonreversible: Geyer's estimator does not apply; "
                              "set variance='tukey_hanning' (design §4)")
+        if self.variance == "tukey_hanning":
+            import warnings
+            warnings.warn("variance='tukey_hanning' with bandwidth floor(sqrt(P)) cannot report tau above ~1.5 at "
+                          "P = 10 (observed 2026-11-17: the P rule could not see slow mixing); not for production use",
+                          stacklevel=2)
         if not (isinstance(self.chain_length, str) and self.chain_length == "dau_chopin"):
             if isinstance(self.chain_length, str) or int(self.chain_length) < 2:
                 raise ValueError("chain_length: 'dau_chopin' or a fixed int P >= 2 (P counts the seed)")
@@ -167,7 +174,7 @@ class SMCSettings:
         """True when every switch is at its published-baseline value (design §4)."""
         return (self.metric == "diagonal" and not self.slices and self.variance == "geyer_ims"
                 and self.pretuning == "buchholz_pr" and not self.fixed_P
-                and self.seed_selection == "multinomial")
+                and self.seed_selection == "multinomial" and self.chain_length_monitor == "V")
 
     def to_dict(self):
         return dataclasses.asdict(self)
@@ -275,8 +282,43 @@ def pretune_update(eps, L, dH, acc_prob, jump2, L_max, s):
 # targets
 # ---------------------------------------------------------------------------
 
+def collective_directions(model):
+    """The galaxy-wide directions of a scene, from the model's structure (the same rule on every image): each
+    free shared parameter (per component) and a uniform shift of each free spatial parameter (per component) over
+    the whole grid. Returns ``{"names", "directions"}`` with ``directions`` ``(k, ndim)`` in physical
+    coordinates (unit vectors and 0/1 indicators); the collective *coordinates* are the shared values and the grid
+    means (:func:`_collective_matrix`)."""
+    lay = model.layout
+    n_pix = int(np.prod(lay.grid_shape))
+    all_idx = np.arange(model.ndim)
+    names, rows = [], []
+    for name in list(lay.shared_names) + list(lay.spatial_names):
+        if name not in model.theta_index:
+            continue
+        idx = all_idx[model.theta_index[name]].reshape(-1)
+        if name in lay.spatial_names:
+            n_comp = len(idx) // n_pix
+            groups = [(idx[c::n_comp], c) for c in range(n_comp)]          # C order: pixel-major, components last
+        else:
+            n_comp = len(idx)
+            groups = [(idx[c:c + 1], c) for c in range(n_comp)]
+        for g, c in groups:
+            r = np.zeros(model.ndim)
+            r[g] = 1.0
+            rows.append(r)
+            names.append(name if n_comp == 1 else f"{name}[{c}]")
+    return {"names": names, "directions": np.asarray(rows)}
+
+
+def _collective_matrix(target):
+    """``(ndim, k)``: physical theta -> collective coordinates (shared values, grid means)."""
+    D = np.asarray(target["collective"]["directions"], np.float64)
+    return (D / D.sum(axis=1, keepdims=True)).T
+
+
 def make_target(bands, V_theta, sample_reference, ndim, band_betas=None, summary_matrix=None,
-                summary_names=None, slice_cfg=None, fingerprint=None, reference="exact draws of q", extras=None):
+                summary_names=None, slice_cfg=None, fingerprint=None, reference="exact draws of q", extras=None,
+                collective=None):
     """A target for :func:`run_smc` from functions.
 
     ``bands``: list of ``{"to_u", "to_theta", "parts"}`` (JAX functions of one state): coordinates of each fixed
@@ -285,14 +327,21 @@ def make_target(bands, V_theta, sample_reference, ndim, band_betas=None, summary
     nearest the current beta in ln beta is used); one band needs none. ``V_theta(theta)``: the tempered log
     ratio V (SMC weights, records). ``sample_reference(rng, n)``: exact independent draws of q ``(n, ndim)``.
     ``slice_cfg``: the scene target's slice configuration (needed only with ``slices=True``). ``fingerprint``:
-    a string identifying the target's contents (checked on resume)."""
+    a string identifying the target's contents (checked on resume). ``collective``: ``{"names", "directions"}``
+    (:func:`collective_directions`), needed by ``metric="collective"`` and the ``"V+collective..."`` monitors;
+    ``summary_matrix`` ``(ndim, n_summ)`` (physical theta -> summaries) is the ``"+regions"`` monitor."""
     if len(bands) > 1 and (band_betas is None or len(band_betas) != len(bands)):
         raise ValueError("several bands need their band_betas")
+    if collective is not None:
+        D = np.asarray(collective["directions"], np.float64)
+        if D.ndim != 2 or D.shape[1] != int(ndim) or np.any(D.sum(axis=1) == 0):
+            raise ValueError("collective directions: (k, ndim) rows with non-zero sums")
+        collective = {"names": list(collective["names"]), "directions": D}
     return {"bands": list(bands), "band_betas": None if band_betas is None else [float(b) for b in band_betas],
             "V_theta": V_theta, "sample_reference": sample_reference, "ndim": int(ndim),
             "summary_matrix": None if summary_matrix is None else np.asarray(summary_matrix, np.float64),
             "summary_names": summary_names, "slice": slice_cfg, "fingerprint": fingerprint,
-            "reference": reference, "extras": extras or {}, "_compiled": {}}
+            "reference": reference, "extras": extras or {}, "collective": collective, "_compiled": {}}
 
 
 def scene_target(observations, model, sps, spatial_priors=None, preconditioners=None,
@@ -320,7 +369,8 @@ def scene_target(observations, model, sps, spatial_priors=None, preconditioners=
                        band_betas=[b["beta"] for b in tg["bands"]], summary_matrix=tg["summary_matrix"],
                        summary_names=tg["summary_names"], slice_cfg=tg["slice"], fingerprint=fp,
                        reference=extras["reference"],
-                       extras={"preconditioners": extras["preconditioners"], "theta_ref": extras["theta_ref"]})
+                       extras={"preconditioners": extras["preconditioners"], "theta_ref": extras["theta_ref"]},
+                       collective=collective_directions(model))
 
 
 def _band_index(target, beta):
@@ -426,6 +476,12 @@ def _compiled(target, name, k=None, slices=False, div_thr=1000.0):
         fn = jax.jit(jax.vmap(target["bands"][k]["to_u"]))
     elif name == "V":
         fn = jax.jit(jax.vmap(target["V_theta"]))
+    elif name == "jvp":
+        to_u = target["bands"][k]["to_u"]
+
+        def jv(theta, D):
+            return jax.vmap(lambda v: jax.jvp(to_u, (theta,), (v,))[1])(D)
+        fn = jax.jit(jv)
     elif name == "grad":
         parts = target["bands"][k]["parts"]
 
@@ -528,6 +584,34 @@ def _stage_metric(target, s, st, pend):
     sig = np.sqrt(var).astype(np.float32)
     Um, sm = np.zeros((len(sig), 0), np.float32), np.zeros(0, np.float32)
     info.update(sig_min=float(sig.min()), sig_max=float(sig.max()))
+    if s.metric == "collective":
+        # a low-rank correction on the galaxy-wide subspace: the model's collective directions mapped into the
+        # band's coordinates at the population's weighted mean (Jacobian-vector products), scaled by the diagonal;
+        # shape and scale from the weighted population's covariance on that subspace (k x k, well determined)
+        if target.get("collective") is None:
+            raise ValueError("metric='collective': the target has no collective directions")
+        W = np.exp(pend["logW"])
+        W = W / W.sum()
+        th_bar = W @ np.asarray(st["theta"], np.float64)
+        D = np.asarray(target["collective"]["directions"], np.float64)
+        Du = np.asarray(_compiled(target, "jvp", k)(jnp.asarray(th_bar, _float_dtype()),
+                                                     jnp.asarray(D, _float_dtype())), np.float64)
+        Dx = Du / sig[None, :]
+        Q, R = np.linalg.qr(Dx.T)
+        keep = np.abs(np.diag(R)) > 1e-8 * np.abs(np.diag(R)).max()
+        Q = Q[:, keep]
+        Ux = (np.asarray(U_all, np.float64) - W @ np.asarray(U_all, np.float64)) / sig[None, :]
+        Y = Ux @ Q
+        Ck = (Y * W[:, None]).T @ Y / max(1.0 - np.sum(W ** 2), 1e-300)
+        lam, Wv = np.linalg.eigh(0.5 * (Ck + Ck.T))
+        if np.all(np.isfinite(lam)) and np.all(lam > 0) and np.all(np.isfinite(Q)):
+            Um = (Q @ Wv).astype(np.float32)
+            sm = (np.sqrt(lam) - 1.0).astype(np.float32)
+            info.update(kind="collective", rank=int(Q.shape[1]), eigenvalues=lam.tolist(),
+                        directions=list(np.asarray(target["collective"]["names"])[keep]))
+        else:
+            info.update(fallback=f"collective metric not fitted (eigenvalues {lam.tolist()}); Buchholz diagonal "
+                                 "used")
     if s.metric == "structured":
         from ..fitting.jax_pt import _fit_metric
         seeds = np.unique(pend["seeds"])
@@ -561,8 +645,34 @@ def _progress(bar, st):
     if pend["phase"] == "chains":
         txt += f": state {len(pend['chain_theta'])}/{pend['P_target']}"
         if pend.get("taus"):
-            txt += f" (tau {pend['taus'][-1][1]:.2f} at P {pend['taus'][-1][0]})"
+            txt += f" (tau {pend['taus'][-1][1]:.2f} at P {pend['taus'][-1][0]}"
+            txt += f", {pend['taus_detail'][-1]['limit']})" if pend.get("taus_detail") else ")"
     bar.set_postfix_str(txt)
+
+
+def _monitored_taus(target, s, pend):
+    """tau of V (Dau & Chopin's phi) and, with the extended monitors, of every collective coordinate (shared
+    values, grid means) and every regional summary, from the stage's M chains. A function constant over the
+    population is skipped (None); a non-finite tau of a function other than V (Geyer: anticorrelated, i.e.
+    mixing at least as fast as independent draws) does not limit P. Returns ``(tau_V, {name: tau})``."""
+    tau_fn = tau_geyer_ims if s.variance == "geyer_ims" else tau_tukey_hanning
+    tau_v = tau_fn(np.stack(pend["chain_V"], axis=1))
+    detail = {}
+    if s.chain_length_monitor == "V":
+        return tau_v, detail
+    if target.get("collective") is None:
+        raise ValueError(f"chain_length_monitor={s.chain_length_monitor!r}: the target has no collective directions")
+    th = np.stack(pend["chain_theta"], axis=1).astype(np.float64)                 # (M, P, d)
+    funcs = {f"mean {n}": th @ c for n, c in zip(target["collective"]["names"], _collective_matrix(target).T)}
+    if s.chain_length_monitor == "V+collective+regions":
+        if pend.get("chain_S") is None:
+            raise ValueError("chain_length_monitor='V+collective+regions': the target has no summary matrix")
+        S = np.stack(pend["chain_S"], axis=1)                                     # (M, P, n_summ)
+        names = target["summary_names"] or [f"s{j}" for j in range(S.shape[2])]
+        funcs.update({n: S[:, :, j] for j, n in enumerate(names)})
+    for name, x in funcs.items():
+        detail[name] = None if not np.var(x) > 0 else float(tau_fn(x))
+    return tau_v, detail
 
 
 def _say(msg, verbose, bar):
@@ -734,11 +844,15 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                 pend["acc_prob"].append(float(np.mean(acc)))
                 pend["divergent"].append(int(np.sum(dv)))
             else:
-                Vc = np.stack(pend["chain_V"], axis=1)                       # (M, P)
-                tau = tau_geyer_ims(Vc) if s.variance == "geyer_ims" else tau_tukey_hanning(Vc)
+                tau_v, detail = _monitored_taus(target, s, pend)
+                tau, limit = tau_v, "V"
+                for name, t in detail.items():
+                    if t is not None and np.isfinite(t) and t > tau:
+                        tau, limit = t, name
                 pend["taus"].append((P_now, tau))
+                pend.setdefault("taus_detail", []).append({"P": P_now, "limit": limit, "V": tau_v, **detail})
                 if not s.fixed_P and not P_now > s.kappa * tau:
-                    if not np.isfinite(tau):
+                    if not np.isfinite(tau_v):
                         stop(f"stage {stage}: tau of V undefined at P = {P_now} (incomplete stage)")
                         break
                     if s.max_chain_length is not None and 2 * P_now > int(s.max_chain_length):
@@ -760,7 +874,8 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                    "band_beta": None if target["band_betas"] is None else target["band_betas"][k],
                    "n_distinct_seeds": int(len(np.unique(seeds))), "n_roots": int(len(fam)),
                    "largest_family": float(fam.max()), "metric": pend["metric_info"], "pretuning": pend["pr_info"],
-                   "P": P, "taus": pend["taus"], "acceptance": float(np.mean(pend["accepted"])),
+                   "P": P, "taus": pend["taus"], "taus_detail": pend.get("taus_detail", []),
+                   "acceptance": float(np.mean(pend["accepted"])),
                    "acc_prob": float(np.mean(pend["acc_prob"])), "divergent": int(np.sum(pend["divergent"])),
                    "V_quantiles": np.percentile(np.concatenate(pend["chain_V"]), [5, 50, 95]),
                    "seconds": pend["seconds"] + (time.time() - t_unit)}
@@ -781,7 +896,8 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
             _save(checkpoint_path, st)
             units += 1
             pr = rec["pretuning"]
-            _say(f"[smc] stage {stage:3d}: beta {st['beta']:.6g}, P {P} (tau {rec['taus'][-1][1]:.3g}), "
+            lim = rec["taus_detail"][-1]["limit"] if rec["taus_detail"] else "V"
+            _say(f"[smc] stage {stage:3d}: beta {st['beta']:.6g}, P {P} (tau {rec['taus'][-1][1]:.3g}, {lim}), "
                  f"acceptance {rec['acceptance']:.2f}"
                  + ("" if pr.get("fixed") else f", eps* {pr['eps_next']:.3g}, L_max {pr['L_max_next']}")
                  + f", seeds {rec['n_distinct_seeds']}, roots {rec['n_roots']}, log Z {st['log_Z']:.3f}, "
