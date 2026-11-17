@@ -552,7 +552,7 @@ def _make_reflective_hmc(target, div_thr):
     return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, None, None, None, None)))
 
 
-def affine_reflect_drift(z, p, theta, eps, apply_A, row_A, lo, hi, max_collisions=None):
+def affine_reflect_drift(z, p, theta, eps, apply_A, row_A, lo, hi, max_collisions=None, count_zero_steps=False):
     """Exact drift of ``z`` by ``eps p`` for theta = c + A z inside the axis-aligned box [lo, hi] (physical theta),
     with elastic reflections in the metric (Neal 2011, sec. 5.1; Pakman & Paninski 2014): the earliest wall crossing
     along the velocity A p, then the momentum reflected about the wall's normal in z, n = A^T e_i
@@ -562,16 +562,17 @@ def affine_reflect_drift(z, p, theta, eps, apply_A, row_A, lo, hi, max_collision
     z. ``max_collisions`` None: no cap (the reference). With a cap (the number of collisions allowed per drift,
     0 included), ``capped`` marks drifts that would need more (the loop stops at the first collision beyond it); the
     caller rejects the whole proposal (the per-drift collision counts are time-reversal symmetric, so the admissible
-    set is reversal-invariant). Returns ``(z, p, theta, n_collisions, capped)``."""
+    set is reversal-invariant). Returns ``(z, p, theta, n_collisions, capped)``, plus the number of collisions at
+    zero elapsed time (corners, rounding at a wall) with ``count_zero_steps``."""
     big = jnp.asarray(jnp.inf, z.dtype)
 
     def cond(st):
-        _, _, _, trem, n = st
+        _, _, _, trem, n, _ = st
         go = trem > 0
         return go if max_collisions is None else go & (n <= max_collisions)
 
     def body(st):
-        z, p, th, trem, n = st
+        z, p, th, trem, n, n0 = st
         v = apply_A(p)
         t_hi = jnp.where(v > 0, (hi - th) / jnp.where(v > 0, v, 1.0), big)
         t_lo = jnp.where(v < 0, (lo - th) / jnp.where(v < 0, v, 1.0), big)
@@ -585,12 +586,12 @@ def affine_reflect_drift(z, p, theta, eps, apply_A, row_A, lo, hi, max_collision
         p_ref = p - 2.0 * (row @ p) / (row @ row) * row
         th_wall = th.at[i].set(jnp.where(v[i] > 0, hi[i], lo[i]))
         return (z, jnp.where(hit, p_ref, p), jnp.where(hit, th_wall, th), trem - step,
-                n + hit.astype(jnp.int32))
+                n + hit.astype(jnp.int32), n0 + (hit & (step <= 0)).astype(jnp.int32))
 
-    z, p, th, trem, n = jax.lax.while_loop(cond, body, (z, p, theta, jnp.asarray(eps, z.dtype),
-                                                         jnp.zeros((), jnp.int32)))
+    z, p, th, trem, n, n0 = jax.lax.while_loop(cond, body, (z, p, theta, jnp.asarray(eps, z.dtype),
+                                                             jnp.zeros((), jnp.int32), jnp.zeros((), jnp.int32)))
     capped = jnp.zeros((), bool) if max_collisions is None else n > max_collisions
-    return z, p, th, n, capped
+    return (z, p, th, n, capped, n0) if count_zero_steps else (z, p, th, n, capped)
 
 
 def _dense_ops(A):
@@ -626,29 +627,30 @@ def _make_affine_reflective_hmc(target, div_thr, max_collisions):
         H0 = -lp0 + 0.5 * jnp.sum(p0 * p0)
 
         def leap(i, carry):
-            z, p, th, lp, g, err, cap, nc = carry
+            z, p, th, lp, g, err, cap, nc, nz = carry
             act = i < L
             p1 = p + 0.5 * eps * g
-            z1, p1, th1, n1, c1 = affine_reflect_drift(z, p1, th, eps, ops["apply"], ops["row"], lo, hi,
-                                                       max_collisions)
+            z1, p1, th1, n1, c1, n01 = affine_reflect_drift(z, p1, th, eps, ops["apply"], ops["row"], lo, hi,
+                                                            max_collisions, count_zero_steps=True)
             lp1, g1 = vg(z1)
             p1 = p1 + 0.5 * eps * g1
             e = (-lp1 + 0.5 * jnp.sum(p1 * p1)) - H0
             e = jnp.where(jnp.isnan(e), jnp.inf, e)
             sel = lambda new, old: jnp.where(act, new, old)
             return (sel(z1, z), sel(p1, p), sel(th1, th), sel(lp1, lp), sel(g1, g),
-                    sel(jnp.maximum(err, e), err), cap | (act & c1), nc + jnp.where(act, n1, 0))
+                    sel(jnp.maximum(err, e), err), cap | (act & c1), nc + jnp.where(act, n1, 0),
+                    nz + jnp.where(act, n01, 0))
 
-        zL, pL, _, lpL, _, err, cap, ncoll = jax.lax.fori_loop(
+        zL, pL, _, lpL, _, err, cap, ncoll, nzero = jax.lax.fori_loop(
             0, L_cap, leap, (z0, p0, theta, lp0, g0, jnp.zeros((), z0.dtype), jnp.zeros((), bool),
-                             jnp.zeros((), jnp.int32)))
+                             jnp.zeros((), jnp.int32), jnp.zeros((), jnp.int32)))
         dH = (-lpL + 0.5 * jnp.sum(pL * pL)) - H0
         dH = jnp.where(jnp.isnan(dH) | cap, jnp.inf, dH)
         acc_prob = jnp.exp(jnp.minimum(0.0, -dH))
         take = jnp.log(jax.random.uniform(k_u, dtype=z0.dtype)) < -dH
         jump2 = jnp.where(cap, 0.0, jnp.sum((zL - z0) ** 2))
         theta_new = jnp.where(take, jnp.clip(c + ops["apply"](zL), lo, hi), theta)
-        return theta_new, V_theta(theta_new), dH, acc_prob, jump2, take, (err > div_thr) | cap, ncoll
+        return theta_new, V_theta(theta_new), dH, acc_prob, jump2, take, (err > div_thr) | cap, ncoll, nzero
 
     return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, None, None, None, None)))
 
