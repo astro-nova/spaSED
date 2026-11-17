@@ -243,6 +243,46 @@ def test_fixed_chain_length_and_fixed_step():
     assert len(st["V"]) == 32 * 6
 
 
+def _toy_slice_cfg(d, s0, n_per=2):
+    """Slice configuration for a toy target: single-coordinate and all-coordinates directions, physical density
+    log q, a wide box (the toy has no bounds)."""
+    pats = np.concatenate([np.eye(d), np.ones((1, d)) / np.sqrt(d)]).astype(np.float32)
+    return {"patterns": jnp.asarray(pats), "n_per": int(n_per), "width": jnp.asarray(0.5, jnp.float32),
+            "max_steps": 8, "lo": jnp.full(d, -1e3, jnp.float32), "hi": jnp.full(d, 1e3, jnp.float32),
+            "phys_log_ref": lambda th: -0.5 * jnp.sum((th / s0) ** 2)}
+
+
+def test_slices_extension_keeps_the_target():
+    # HMC followed by a slice sweep: invariant (pi H = pi, pi S = pi) but nonreversible, so the run needs the
+    # spectral estimator; known log Z and moments as for the baseline
+    t = gaussian_target(d=4, tag="slices")
+    t["slice"] = _toy_slice_cfg(4, 3.0)
+    s = SMCSettings(n_seeds=128, batch_size=128, slices=True, variance="tukey_hanning", seed=4)
+    st = run_smc(t, s, progress=False, verbose=0)
+    assert st["status"] == "done" and not st["baseline"]
+    pop = final_population(st)
+    tr = t["truth"]
+    assert abs(st["log_Z"] - tr["log_Z"]) < 0.5, (st["log_Z"], tr["log_Z"])
+    m, v = pop["theta"].mean(0), pop["theta"].var(0)
+    assert np.all(np.abs(m - tr["mean"]) < 0.15), m
+    assert np.all((v / tr["var"] > 0.7) & (v / tr["var"] < 1.4)), v
+
+
+def test_slice_sweep_moves_the_state():
+    t = gaussian_target(d=3, tag="slices-kernel")
+    t["slice"] = _toy_slice_cfg(3, 3.0)
+    kern = _compiled(t, "hmc", 0, True)
+    n = 64
+    keys = jax.vmap(lambda i: jax.random.fold_in(jax.random.PRNGKey(2), i))(jnp.arange(n))
+    th = np.random.default_rng(3).normal(1.4, 0.5, size=(n, 3)).astype(np.float32)
+    # an HMC step that is always rejected (huge eps) isolates the slice sweep: the states still move
+    out = _hmc_call(kern, keys, th, np.full(n, 50.0), np.full(n, 3), 1.0, _metric(3), 16)
+    theta_new, V = out[0], out[1]
+    assert np.mean(np.any(theta_new != th, axis=1)) > 0.9
+    np.testing.assert_allclose(V, np.asarray(jax.vmap(t["V_theta"])(jnp.asarray(theta_new))), rtol=1e-5,
+                               atol=1e-4)
+
+
 def test_structured_metric_switch_runs():
     t = gaussian_target(d=4)
     s = SMCSettings(n_seeds=64, batch_size=64, metric="structured", metric_rank=2, seed=3)

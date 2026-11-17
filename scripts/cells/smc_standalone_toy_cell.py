@@ -1,0 +1,179 @@
+# === SMC-S: standalone waste-free SMC with adaptive HMC on the toy of nbs/09 "Pipeline example" ===
+# Design: todo/smc_standalone_design.md (revision 3); code: spased/dev/smc_mutation.py (tests passed 2026-11-17).
+# The published baseline (Dau & Chopin waste-free SMC with adaptive P; Buchholz et al. HMC pretuning and diagonal
+# mass; ESS-rule temperatures), settings at their documented defaults (SMCSettings). No replica exchange: it needs
+# only the notebook's stages 1-3 (prepared, initial, model, config); stages 4-6 are not used. The preconditioner
+# bands are rebuilt here at stage 3's reference with the config's preconditioner settings (clean run, nothing
+# borrowed from the NRPT warmup).
+# Append after the notebook's stage-3 cell (or anywhere after it). One GPU job at a time.
+# [S0] setup (GPU, a few minutes: preconditioner bands and compilation); [S1] bounded feasibility run with a cost
+# projection (cap S1_CAP_H) -> bring the projection to the user; [S2] continue the same run to beta = 1 (same
+# checkpoint, its own cap, user's go); [S3] comparison with the truth (and with SMC-T / NRPT when available).
+
+# %% [S0] setup
+import json, os, time
+import numpy as np
+from spased.dev import smc_mutation as sm
+from spased.fitting.jax_pt import build_tempered_preconditioners
+
+# VARIANT "baseline": the published baseline (run 2026-11-17: underdispersed along the galaxy-wide ridge, history).
+# VARIANT "slices": + collective slice moves after each HMC transition (extension; the composed kernel is
+# nonreversible, so tau uses the Tukey-Hanning estimator; slice settings 5 patterns / sweep, width 0.1 prior
+# scales, <= 8 steps: the values of the earlier NUTS / NRPT tests, to be confirmed). Separate checkpoints: each
+# variant is a clean run from beta = 0.
+VARIANT = "slices"
+_NAME = {"baseline": "smc_standalone_toy", "slices": "smc_standalone_toy_slices"}
+SMC_S_CKPT = os.path.join(WORKDIR, _NAME[VARIANT] + ".pkl")
+SMC_S_WALL = os.path.join(WORKDIR, _NAME[VARIANT] + "_wall.json")
+S = sm.SMCSettings(seed=int(config.basic.seed),            # documented defaults; record any change here
+                   **({"slices": True, "variance": "tukey_hanning"} if VARIANT == "slices" else {}))
+S1_CAP_H = 0.3                                            # feasibility cap (wall, this call)
+
+theta_ref = np.asarray(initial.starts[-1], float)         # stage 3's reference (highest posterior start)
+model.set_parameters(theta_ref)
+t0 = time.time()
+pcs = build_tempered_preconditioners(prepared.observations, model, model.components, model.spatial_priors,
+                                     **config.sampling.preconditioner_settings())
+target = sm.scene_target(prepared.observations, model, model.components, model.spatial_priors,
+                         preconditioners=pcs, slices=(VARIANT == "slices"))
+if target["slice"] is not None:
+    print(f"slice patterns: {np.asarray(target['slice']['patterns']).shape[0]} "
+          f"({target['slice']['n_per']} per sweep)")
+print(f"reference: {target['reference']}; bands at beta {target['band_betas']}; ndim {target['ndim']}; "
+      f"setup {(time.time() - t0) / 60:.1f} min")
+print(f"settings ({'baseline' if S.is_baseline else 'EXTENSION'}): {S.to_dict()}")
+
+
+def smc_call(cap_h):
+    """One resumable call with its wall time logged (setup excluded; every call's wall time is kept)."""
+    walls = json.load(open(SMC_S_WALL)) if os.path.exists(SMC_S_WALL) else []
+    t = time.time()
+    try:
+        model.set_parameters(theta_ref)
+        return sm.run_smc(target, S, checkpoint_path=SMC_S_CKPT, time_budget=3600 * cap_h, verbose=1)
+    finally:
+        walls.append({"seconds": time.time() - t, "cap_h": cap_h, "ended": time.strftime("%Y-%m-%d %H:%M")})
+        json.dump(walls, open(SMC_S_WALL, "w"))
+        model.set_parameters(theta_ref)
+
+
+def stage_table(st):
+    print("stage  beta        P   tau    eps*    mean L  acc   seeds roots  log Z       s")
+    for r in st["records"]:
+        pr = r["pretuning"]
+        print(f"{r['stage']:5d}  {r['beta_new']:.4e}  {r['P']:3d} {r['taus'][-1][1]:5.2f}  "
+              f"{pr.get('eps_next', np.nan):.3g}  {pr.get('selected_mean_L', np.nan):6.1f}  {r['acceptance']:.2f}  "
+              f"{r['n_distinct_seeds']:5d} {r['n_roots']:5d}  {r['log_Z']:10.3f}  {r['seconds']:6.1f}")
+
+
+# %% [S1] bounded feasibility run and projection (GPU, cap S1_CAP_H)
+st = smc_call(S1_CAP_H)
+stage_table(st)
+R = st["records"]
+print(f"status {st['status']}; beta {st['beta']:.4g} after {len(R)} stages, {st['seconds'] / 60:.1f} min of work")
+if st["status"] != "done" and len(R) >= 3:
+    # Remaining stages from the ESS rule with equal incoming weights: ESS/N ~ exp(-dbeta^2 sd(V)^2), so
+    # dbeta ~ sqrt(-ln alpha) / sd(V). For a likelihood-dominated posterior sd(V) ~ c / beta (c ~ sqrt(d_eff / 2)),
+    # giving ~ c ln(1 / beta) / sqrt(-ln alpha) stages to beta = 1, with c measured as sd(V) x beta now.
+    # Assumptions (stated, not checked): that scaling holds from here on; the cost per stage stays at the last
+    # stages' level (P may still grow, as may L).
+    sdV = float(np.std(st["V"]))
+    c = sdV * st["beta"]
+    n_rest = c * np.log(1.0 / st["beta"]) / np.sqrt(-np.log(S.ess_target))
+    sec_stage = float(np.median([r["seconds"] for r in R[-3:]]))
+    print(f"sd(V) {sdV:.3g} at beta {st['beta']:.3g} (c = {c:.3g}); ~{n_rest:.0f} more stages at ~{sec_stage:.0f} s "
+          f"-> ~{n_rest * sec_stage / 3600:.2f} h more (rough; P {R[-1]['P']} at the last stage)")
+
+# %% [S2] continue to beta = 1 (GPU; the user's go and cap; rerun to continue after an interruption)
+S2_CAP_H = None                                           # set from [S1]'s projection before running
+assert S2_CAP_H is not None, "set S2_CAP_H from [S1]'s projection (user's go)"
+st = smc_call(S2_CAP_H)
+stage_table(st)
+print(f"status {st['status']}; beta {st['beta']:.4g}; log Z {st['log_Z']:.3f}; "
+      f"wall {sum(w['seconds'] for w in json.load(open(SMC_S_WALL))) / 3600:.2f} h over all calls")
+
+# %% [S3] comparison with the truth (CPU, plus 32 forward models per run for chi^2); SMC-T and NRPT when available
+from spased.fitting.quantities import resolve_quantities, evaluate_quantities
+
+st = sm.load_checkpoint(SMC_S_CKPT)
+assert st["status"] == "done", f"not finished: {st['status']} at beta {st['beta']:.4g}"
+pop = sm.final_population(st)
+th_new, w_new = np.asarray(pop["theta"], float), pop["weights"]
+theta_true = model.layout.pack({"logmass": data["truth_logmass"], "dust2": data["truth_dust2"],
+                                **{k: [v] for k, v in TRUTH_SHARED.items()}})
+qs = [q for q in resolve_quantities(model, None, verbose=False)
+      if not (q.name.startswith("mw_") and q.name[3:] in TRUTH_SHARED)]
+x_true = evaluate_quantities(model, qs, theta_true[None])[0]
+runs = {f"SMC-S {VARIANT}": (th_new, w_new)}
+_other = [v for v in _NAME if v != VARIANT][0]
+_p = os.path.join(WORKDIR, _NAME[_other] + ".pkl")
+if os.path.exists(_p) and sm.load_checkpoint(_p)["status"] == "done":
+    _po = sm.final_population(sm.load_checkpoint(_p))
+    runs[f"SMC-S {_other}"] = (np.asarray(_po["theta"], float), _po["weights"])
+if "fit" in globals():                                    # NRPT (stage 6 of the notebook)
+    o = fit.export()
+    runs["NRPT"] = (np.asarray(o["theta"], float), np.asarray(o["weight"], float) / np.sum(o["weight"]))
+if os.path.exists(os.path.join(WORKDIR, "smc_wf_toy.pkl")):  # SMC-T (mixed baseline)
+    from spased.dev import jax_smc2
+    stt = jax_smc2.load_smc_checkpoint(os.path.join(WORKDIR, "smc_wf_toy.pkl"))
+    runs["SMC-T"] = (np.asarray(stt["theta"], float), np.full(len(stt["theta"]), 1.0 / len(stt["theta"])))
+
+
+def rows_of(th_, w_):
+    out_ = {k: weighted_quantile(th_[:, model.theta_index[k]].ravel(), [0.16, 0.5, 0.84], w_) for k in TRUTH_SHARED}
+    Q_ = weighted_quantile(evaluate_quantities(model, qs, th_), [0.16, 0.5, 0.84], w_)
+    out_.update({q.name: Q_[:, j] for j, q in enumerate(qs)})
+    return out_
+
+
+truths = {**TRUTH_SHARED, **{q.name: x_true[j] for j, q in enumerate(qs)}}
+R_all = {k: rows_of(*v) for k, v in runs.items()}
+zf = lambda t, q: (t - q[1]) / max(0.5 * (q[2] - q[0]), 1e-12)
+print(f"SMC-S: {len(st['records'])} stages, {st['seconds'] / 3600:.2f} h of work, log Z {st['log_Z']:.2f}; "
+      f"population {pop['M']} chains x {pop['P']}; roots {st['records'][-1]['n_roots']}")
+print(f"{'':>16s}  {'truth':>8s}  " + "  ".join(f"{k + ' median [16, 84]':>30s}  z    " for k in runs))
+for name, t in truths.items():
+    print(f"{name:>16s}  {t:8.3f}  " + "  ".join(
+        f"{R_all[k][name][1]:8.3f} [{R_all[k][name][0]:8.3f}, {R_all[k][name][2]:8.3f}]  {zf(t, R_all[k][name]):+.2f}"
+        for k in runs))
+for name in ("logmass", "dust2"):
+    t = data[f"truth_{name}"].ravel()
+    for k, (th_, w_) in runs.items():
+        P_ = weighted_quantile(th_[:, model.theta_index[name]], [0.16, 0.5, 0.84], w_)
+        zp = (t - P_[1]) / np.maximum(0.5 * (P_[2] - P_[0]), 1e-12)
+        print(f"{name:>8s} {k:>6s}: truth inside 16-84% in {np.mean((t >= P_[0]) & (t <= P_[2])):.2f} of the "
+              f"pixels; pixel z mean {zp.mean():+.2f}, sd {zp.std():.2f}")
+obs_p = prepared.observations
+good = [np.asarray(o_.mask, bool) for o_ in obs_p]
+chi2 = lambda imgs: float(sum(np.sum((((np.asarray(m_, float) - o_.flux) / o_.uncertainty) ** 2)[g_])
+                              for m_, o_, g_ in zip(imgs, obs_p, good)))
+current = model.theta.copy()
+for k, (th_, w_) in runs.items():
+    pick = np.random.default_rng(1).choice(len(th_), size=32, p=w_)
+    c2 = np.array([chi2(model.predict(th_[i], obs_p)[0]) for i in pick])
+    print(f"chi^2 {k}: draws {c2.mean():.0f} (sd {c2.std():.0f})")
+model.set_parameters(current)
+print(f"chi^2 true images {chi2([data[f'{b}_true'] for b in BANDS]):.0f}")
+
+# %% [S4] mixing of the final population (CPU, seconds): does the stage's chain length cover the slow quantities?
+# Per quantity: tau (Geyer, M chains; Tukey-Hanning with slices), P / tau, within-chain / total variance, and the
+# share of the variance between surviving families (roots). Baseline run 2026-11-17: V tau 1.5, galaxy-wide
+# quantities tau 7-9 at P = 10, within-chain / total 0.01-0.27 (underdispersed along the ridge).
+pop = sm.final_population(sm.load_checkpoint(SMC_S_CKPT))
+M, P = pop["M"], pop["P"]
+X = np.asarray(pop["theta"], float)
+cols = {k: X[:, model.theta_index[k]].ravel() for k in TRUTH_SHARED}
+Q = evaluate_quantities(model, qs, X)
+cols.update({q.name: Q[:, j] for j, q in enumerate(qs)})
+cols["V"] = np.asarray(pop["V"], float)
+roots = np.asarray(pop["root"])
+tau_fn = sm.tau_tukey_hanning if S.variance == "tukey_hanning" else sm.tau_geyer_ims
+print(f"{VARIANT}: final population {M} chains x {P}, {len(np.unique(roots))} roots")
+print(f"{'':>16s}  {'tau':>6s}  {'P/tau':>6s}  within-chain / total var  between-root share")
+for name, x in cols.items():
+    C = x.reshape(M, P)
+    tau = tau_fn(C)
+    within = C.var(axis=1, ddof=1).mean() / x.var(ddof=1)
+    mr = {r: x[roots == r].mean() for r in np.unique(roots)}
+    between = np.var([mr[r] for r in roots]) / x.var()
+    print(f"{name:>16s}  {tau:6.2f}  {P / tau:6.1f}  {within:24.2f}  {between:18.2f}")
