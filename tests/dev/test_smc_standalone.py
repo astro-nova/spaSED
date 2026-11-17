@@ -357,6 +357,57 @@ def test_monitors_and_collective_metric_need_collective_directions():
         SMCSettings(chain_length_monitor="everything")
 
 
+def test_independence_proposals_keep_the_target():
+    # independence MH from the exact reference q, before or after HMC at random: log Z and moments unchanged
+    t = gaussian_target(d=4, tag="indep")
+    s = SMCSettings(n_seeds=128, batch_size=128, independence="always", seed=8)
+    assert not s.is_baseline
+    st = run_smc(t, s, progress=False, verbose=0)
+    assert st["status"] == "done"
+    tr = t["truth"]
+    pop = final_population(st)
+    assert abs(st["log_Z"] - tr["log_Z"]) < 0.5, (st["log_Z"], tr["log_Z"])
+    m, v = pop["theta"].mean(0), pop["theta"].var(0)
+    assert np.all(np.abs(m - tr["mean"]) < 0.15), m
+    assert np.all((v / tr["var"] > 0.7) & (v / tr["var"] < 1.4)), v
+    acc = [r["independence_acceptance"] for r in st["records"]]
+    assert acc[0] > 0.3                                   # near the prior, most proposals are accepted
+    assert all(a is not None for a in acc)                 # "always": every stage
+
+
+def test_independence_until_zero_switches_off_for_good():
+    t = gaussian_target(d=6, s0=5.0, sig=0.05, tag="indep-off")   # a posterior far narrower than the prior
+    s = SMCSettings(n_seeds=64, batch_size=64, independence="until_zero", seed=9)
+    st = run_smc(t, s, progress=False, verbose=0)
+    acc = [r["independence_acceptance"] for r in st["records"]]
+    assert acc[0] is not None and acc[0] > 0.3
+    off = [i for i, a in enumerate(acc) if a == 0.0]
+    assert off, acc                                         # some stage accepted nothing
+    assert all(a is None for a in acc[off[0] + 1:])         # and it stayed off afterwards
+    assert all(a is not None for a in acc[:off[0] + 1])
+
+
+def test_resume_with_independence_equals_uninterrupted(tmp_path):
+    s = SMCSettings(n_seeds=16, batch_size=16, initial_chain_length=4, independence="always", seed=11)
+    full = run_smc(gaussian_target(d=2, tag="ri"), s, progress=False, verbose=0)
+    for k in (3, 6, 9, 14):
+        path = str(tmp_path / f"ri_{k}.pkl")
+        run_smc(gaussian_target(d=2, tag="ri"), s, checkpoint_path=path, stop_after=k, progress=False, verbose=0)
+        st = run_smc(gaussian_target(d=2, tag="ri"), s, checkpoint_path=path, progress=False, verbose=0)
+        assert st["status"] == "done"
+        _same_run(st, full)
+
+
+def test_settings_from_older_checkpoints_match_at_defaults():
+    s = SMCSettings()
+    stored = s.to_dict()
+    del stored["independence"]                              # written before the setting existed
+    assert s.matches(stored)
+    assert not SMCSettings(independence="always").matches(stored)
+    stored["unknown"] = 1
+    assert not s.matches(stored)
+
+
 def test_structured_metric_switch_runs():
     t = gaussian_target(d=4)
     s = SMCSettings(n_seeds=64, batch_size=64, metric="structured", metric_rank=2, seed=3)

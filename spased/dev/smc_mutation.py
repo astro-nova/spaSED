@@ -68,10 +68,11 @@ _SWITCHES = {"metric": ("diagonal", "structured", "collective"),
              "variance": ("geyer_ims", "tukey_hanning"),
              "pretuning": ("buchholz_pr", "fixed"),
              "seed_selection": ("multinomial", "systematic"),
-             "chain_length_monitor": ("V", "V+collective", "V+collective+regions")}
+             "chain_length_monitor": ("V", "V+collective", "V+collective+regions"),
+             "independence": ("off", "always", "until_zero")}
 
 # purposes of the counter-based random streams (seed, stage, purpose, index)
-_R_INIT, _R_SELECT, _R_PILOT, _R_PILOT_KEY, _R_SWEEP, _R_SWEEP_KEY = range(6)
+_R_INIT, _R_SELECT, _R_PILOT, _R_PILOT_KEY, _R_SWEEP, _R_SWEEP_KEY, _R_INDEP, _R_ORDER = range(8)
 
 
 # ---------------------------------------------------------------------------
@@ -118,6 +119,10 @@ class SMCSettings:
     # extensions (off by default)
     metric: str = "diagonal"
     slices: bool = False
+    # independence proposals from the exact reference q (extension; added 2026-11-17 after the near-prior stages
+    # needed P 320-640): "off"; "always"; "until_zero" (switched off for the rest of the run after a stage in which
+    # no proposal was accepted -- a rule without a tunable number, but a choice for the user to confirm)
+    independence: str = "off"
     metric_rank: int = 16
     metric_cutoff: float = 2.0
     metric_max_stretch: float = 30.0
@@ -174,10 +179,20 @@ class SMCSettings:
         """True when every switch is at its published-baseline value (design §4)."""
         return (self.metric == "diagonal" and not self.slices and self.variance == "geyer_ims"
                 and self.pretuning == "buchholz_pr" and not self.fixed_P
-                and self.seed_selection == "multinomial" and self.chain_length_monitor == "V")
+                and self.seed_selection == "multinomial" and self.chain_length_monitor == "V"
+                and self.independence == "off")
 
     def to_dict(self):
         return dataclasses.asdict(self)
+
+    def matches(self, stored):
+        """True when ``stored`` (a checkpoint's settings) equals these settings; a key missing from ``stored``
+        (written before that setting existed) matches when this value is its default."""
+        cur = self.to_dict()
+        defaults = SMCSettings().to_dict()
+        if set(stored) - set(cur):
+            return False
+        return all(stored[k] == v if k in stored else v == defaults[k] for k, v in cur.items())
 
 
 # ---------------------------------------------------------------------------
@@ -652,6 +667,22 @@ def _progress(bar, st):
     bar.set_postfix_str(txt)
 
 
+def _independence_step(target, s, stage, j, theta, V, beta):
+    """Independence Metropolis-Hastings from the reference q (exact draws): for pi_beta = q exp(beta V) the
+    acceptance probability is min(1, exp(beta (V' - V))). Draws and uniforms come from the (seed, stage, sweep)
+    stream, so a replay repeats them. Returns the new states, V and the number of accepted proposals."""
+    M = len(theta)
+    rr = _rng(s, stage, _R_INDEP, j)
+    prop = np.asarray(target["sample_reference"](rr, M), np.float32)
+    Vp = np.asarray(_batched(_compiled(target, "V"), [jnp.asarray(prop, _float_dtype())], s.batch_size, M), float)
+    log_u = np.log(rr.uniform(size=M))
+    with np.errstate(invalid="ignore", over="ignore"):
+        take = np.isfinite(Vp) & (log_u < float(beta) * (Vp - np.asarray(V, float)))
+    theta = np.where(take[:, None], prop, np.asarray(theta, np.float32))
+    V = np.where(take, Vp, np.asarray(V, float))
+    return theta, V, int(np.sum(take))
+
+
 def _monitored_taus(target, s, pend):
     """tau of V (Dau & Chopin's phi) and, with the extended monitors, of every collective coordinate (shared
     values, grid means) and every regional summary, from the stage's M chains. A function constant over the
@@ -711,7 +742,7 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
     M, dtype = int(s.n_seeds), _float_dtype()
     if checkpoint_path is not None and os.path.exists(checkpoint_path):
         st = load_checkpoint(checkpoint_path)
-        if st["settings"] != s.to_dict():
+        if not s.matches(st["settings"]):
             raise SMCStop(f"checkpoint settings differ: stored {st['settings']}, given {s.to_dict()}")
         if st["version"] != ALGORITHM_VERSION:
             raise SMCStop(f"checkpoint written by algorithm version {st['version']}, this is {ALGORITHM_VERSION}")
@@ -752,6 +783,7 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
               "status": "running", "stage": 0, "beta": 0.0, "theta": theta, "V": V,
               "S": _summaries(target, theta), "roots": np.arange(n0), "log_Z": 0.0, "records": [],
               "eps_max": float(s.epsilon_initial), "L_max": int(s.L_max_initial), "pending": None,
+              "independence_active": s.independence != "off",
               "seconds": time.time() - t_unit}
         _save(checkpoint_path, st)
         units += 1
@@ -822,7 +854,8 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                 pend["pr_info"] = info
             pend.update(phase="chains", chain_theta=[th0], chain_V=[st["V"][pend["seeds"]]],
                         chain_S=None if st["S"] is None else [st["S"][pend["seeds"]]],
-                        P_target=s.p0, taus=[], accepted=[], divergent=[], acc_prob=[])
+                        P_target=s.p0, taus=[], accepted=[], divergent=[], acc_prob=[],
+                        independence=bool(st.get("independence_active", False)), ind_accepted=[])
         elif pend["phase"] == "chains":                      # ---- one sweep, or a P decision
             P_now = len(pend["chain_theta"])
             if P_now < pend["P_target"]:
@@ -831,10 +864,24 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                 d = pend["dist"]
                 idx = r.choice(len(d["p"]), size=M, p=d["p"])
                 kern = _compiled(target, "hmc", k, s.slices, s.divergence_threshold)
+                th_cur, V_cur = pend["chain_theta"][-1], pend["chain_V"][-1]
+                # the independence step runs before or after HMC with probability 1/2 each, independently of the
+                # state: the sweep kernel is the mixture (IH + HI) / 2 of reversible kernels, hence reversible
+                ind = pend.get("independence", False)
+                ind_first = ind and bool(_rng(s, stage, _R_ORDER, j).integers(2))
+                n_ind = 0
+                if ind_first:
+                    th_cur, V_cur, n_ind = _independence_step(target, s, stage, j, th_cur, V_cur,
+                                                              pend["beta_new"])
                 th, V, _, acc, _, take, dv = _hmc_call(kern, _chain_keys(s, stage, _R_SWEEP_KEY, j, M),
-                                                       pend["chain_theta"][-1], d["eps"][idx], d["L"][idx],
+                                                       th_cur, d["eps"][idx], d["L"][idx],
                                                        pend["beta_new"], pend["metric"], s.batch_size)
                 V = np.asarray(V, float)
+                if ind and not ind_first:
+                    th, V, n_ind = _independence_step(target, s, stage, j, np.asarray(th, np.float32), V,
+                                                      pend["beta_new"])
+                if ind:
+                    pend["ind_accepted"].append(int(n_ind))
                 if not np.all(np.isfinite(V)):
                     stop("non-finite V after a sweep")
                     break
@@ -879,6 +926,8 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                    "P": P, "taus": pend["taus"], "taus_detail": pend.get("taus_detail", []),
                    "acceptance": float(np.mean(pend["accepted"])),
                    "acc_prob": float(np.mean(pend["acc_prob"])), "divergent": int(np.sum(pend["divergent"])),
+                   "independence_acceptance": (float(np.sum(pend["ind_accepted"])) / (M * len(pend["ind_accepted"]))
+                                               if pend.get("ind_accepted") else None),
                    "V_quantiles": np.percentile(np.concatenate(pend["chain_V"]), [5, 50, 95]),
                    "seconds": pend["seconds"] + (time.time() - t_unit)}
             st["theta"] = th.reshape(M * P, -1)
@@ -892,6 +941,9 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
             if s.pretuning != "fixed":
                 st["eps_max"] = pend["pr_info"]["eps_next"]
                 st["L_max"] = pend["pr_info"]["L_max_next"]
+            if (s.independence == "until_zero" and pend.get("independence")
+                    and int(np.sum(pend.get("ind_accepted", []))) == 0):
+                st["independence_active"] = False                # no proposal accepted in this stage: off
             st["records"].append(rec)
             st["pending"] = None
             st["seconds"] += rec["seconds"]
@@ -901,6 +953,8 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
             lim = rec["taus_detail"][-1]["limit"] if rec["taus_detail"] else "V"
             _say(f"[smc] stage {stage:3d}: beta {st['beta']:.6g}, P {P} (tau {rec['taus'][-1][1]:.3g}, {lim}), "
                  f"acceptance {rec['acceptance']:.2f}"
+                 + ("" if rec["independence_acceptance"] is None
+                    else f", independence {rec['independence_acceptance']:.3f}")
                  + ("" if pr.get("fixed") else f", eps* {pr['eps_next']:.3g}, L_max {pr['L_max_next']}")
                  + f", seeds {rec['n_distinct_seeds']}, roots {rec['n_roots']}, log Z {st['log_Z']:.3f}, "
                    f"{rec['seconds']:.1f} s", verbose, bar)

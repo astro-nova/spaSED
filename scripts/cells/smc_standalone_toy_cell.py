@@ -26,10 +26,15 @@ from spased.fitting.jax_pt import build_tempered_preconditioners
 # (2) a low-rank mass-matrix correction on the galaxy-wide subspace with shape and scale from the population.
 # Separate checkpoints: each variant is a clean run from beta = 0.
 VARIANT = "collective"
+# VARIANT "collective_indep": "collective" plus independence proposals from the exact prior (one change on top of
+# "collective"; written 2026-11-17 for the near-prior stages, which needed P 320-640). The switch-off rule
+# ("until_zero" here, or "always") is the user's choice.
 _NAME = {"baseline": "smc_standalone_toy", "slices": "smc_standalone_toy_slices",
-         "collective": "smc_standalone_toy_collective"}
+         "collective": "smc_standalone_toy_collective", "collective_indep": "smc_standalone_toy_collective_indep"}
 _VARIANT_SETTINGS = {"baseline": {}, "slices": {"slices": True, "variance": "tukey_hanning"},
-                     "collective": {"metric": "collective", "chain_length_monitor": "V+collective+regions"}}
+                     "collective": {"metric": "collective", "chain_length_monitor": "V+collective+regions"},
+                     "collective_indep": {"metric": "collective", "chain_length_monitor": "V+collective+regions",
+                                          "independence": "until_zero"}}
 SMC_S_CKPT = os.path.join(WORKDIR, _NAME[VARIANT] + ".pkl")
 SMC_S_WALL = os.path.join(WORKDIR, _NAME[VARIANT] + "_wall.json")
 S = sm.SMCSettings(seed=int(config.basic.seed), **_VARIANT_SETTINGS[VARIANT])   # documented defaults otherwise
