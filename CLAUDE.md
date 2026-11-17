@@ -8,8 +8,8 @@ Build a **general global sampling pipeline** for scene fits: one adaptive proced
 across images, models, filters and supported priors, under 10 h per source, without
 manual regional fits merged with unknown weights. Computed configuration weights are
 acceptable (user, 2026-10-15) when the configurations are discovered automatically by
-the procedure itself (hot ladder states quenched to β = 1, then the automatic rule),
-not by multistart optimization; precedent: per-mode evidences (MultiNest) and BAR/MBAR
+the procedure itself (e.g. by the sampler's own population or ladder, then the
+automatic rule), not by multistart optimization; precedent: per-mode evidences (MultiNest) and BAR/MBAR
 free-energy differences between metastable states.
 
 **Read [todo/new_plan.md](todo/new_plan.md) for the current work order, status and
@@ -18,10 +18,11 @@ gates.** [todo/history.md](todo/history.md) records the experiments;
 cells. Archived plans, investigations and the local-fitting recipe below are
 background, not competing next steps.
 
-Keep exact prior draws, the emulator, amplitude-map coordinates, fixed-length HMC,
-per-temperature adapted metrics and collective slices as the baseline, with NRPT
-as the global framework. Experiment status, the current hypothesis and the queue
-live only in the plan.
+Keep exact prior draws, the emulator, amplitude-map coordinates, HMC with an adapted
+metric and collective slices as the baseline building blocks. The global sampler stays
+open until one works well (user, 2026-11-17). SMC is being explored. The six-stage
+pipeline still runs NRPT and becomes SMC-only before the AGN-host rerun. Experiment
+status, the current hypothesis and the queue live only in the plan.
 
 Plan maintenance (user rule, 2026-10-15): keep `todo/new_plan.md` a concise current
 work order of 100–150 lines (goal, essential rules, current findings and uncertainties,
@@ -40,8 +41,27 @@ Persistent rules:
   mode menu, per-image code or assumption of an exhaustive basin catalogue.
 - Freeze adapted settings for production; recompute state-dependent compensation
   at the current state. Exact reverse/density/Jacobian accounting is required.
-- One GPU job at a time, bounded screens first. Follow the plan's cost gates and
-  matched-wall-time E1–E5 comparisons; both images are required before adoption.
+- Design ground rules (user, 2026-11-17):
+  - **No arbitrary numbers.** Every numerical choice in a method (breakpoints, chain lengths,
+    cutoffs, tolerances, gate thresholds) is either derived automatically by the procedure from
+    the run itself, or a general default the user has explicitly confirmed. User-facing choices
+    (e.g. ESS target, number of seeds) are config entries with a sourced default, recorded per run. When proposing one,
+    state where it comes from. Existing values in `sampling.default.yaml` and the cells don't count
+    as confirmed just because they exist; check where they came from before relying on them.
+  - **No transfer of tuning between images.** A value found or tuned on one image (e.g. SB's chain
+    length 20 → 40 at β 0.012, set from the AGN host's β 0.015–0.025 transition) is not a setting
+    for another image or a default. If one is reused for comparability, label it as image-specific
+    and get the user's agreement.
+  - **No mixing of complex algorithms** unless necessary and agreed with the user. A method must
+    not run on another method's driver or adapted state (e.g. SMC moves through the
+    replica-exchange driver with NRPT-tuned step sizes and metrics), so that failures can be
+    attributed. Shared low-level pieces are fine: target, emulator, preconditioners, HMC step,
+    metric map, slice moves.
+  - **Prefer a clean restart** over continuing a run under a changed or mixed method, unless the
+    user says otherwise.
+- One GPU job at a time, bounded screens first. Follow the plan's gates (thresholds
+  set by the user) and compare samplers at matched wall time; both images are
+  required before adoption.
 - Do not require cold-chain convergence or proof that cold NUTS fails before
   pursuing global exploration. This does not waive the comparative kernel gates.
 - Benchmark rule (user, 2026-10-15): the AGN L/H residual branches and L/M/M′/H
@@ -193,7 +213,8 @@ spased/
                             # run_production_ladder (run_replica_exchange with them; refuses dev options;
                             # attaches a manifest), sampler_manifest (target, coordinate stack, warmup,
                             # frozen kernel, ladder, diagnostics); work order: todo/cleanup_review.md
-    jax_pt.py               # adaptive non-reversible replica exchange (the global sampler):
+    jax_pt.py               # adaptive non-reversible replica exchange (the pipeline's current sampler;
+                            # sampler choice open, SMC explored in spased/dev/jax_smc2.py):
                             # replica_exchange (generic core: first ladder from reweighted reference
                             # draws, whole-call time budget, exact stop/resume in warmup and production,
                             # per-sweep records incl. local vs swap movement, independence proposals;
@@ -218,6 +239,8 @@ spased/
     diagnostics.py          # profile_forward_model, diagnose_posterior, compare_chains, split_rhat,
                             # summary_matrix (regional-mean summaries used by the driver)
   dev/                      # experimental code, not in the production path (importable for the cells;
+                            # smc_mutation.py: standalone waste-free SMC + adaptive HMC, no NRPT driver
+                            # (design todo/smc_standalone_design.md; baseline default, extensions behind switches);
                             # spased.dev re-exports it; tests in tests/dev/; every experiment cell
                             # imports the driver as `import spased.dev.jax_pt_dev as jpt`)
     jax_pt_dev.py           # frozen copy of the driver at revision 2026-10-16a WITH the hooks:
@@ -252,7 +275,9 @@ This describes the available local-sampling API and its historical regional
 workflow. Separate regional inference is not the deliverable or a fallback for
 the active global-sampler task; follow `todo/new_plan.md`. These calls remain useful
 for initialization and local diagnostics (EXAMPLES.md section 2,
-docs/guide/fitting/):
+docs/guide/fitting/). The numbers below (tolerances, start counts, iteration counts,
+speed-ups) were measured on one fit, the TNG galaxy. They are not confirmed general
+defaults (see the design ground rules above):
 
 1. `run_multistart_optimize` — staged (logmass first) L-BFGS from the current theta + 9 dispersed galaxy-wide starts (`n_starts=10`), `tol=1e-4`, `n_recenter=1`, `maxiter=5000` (tested: within 2 lnP of tol=1e-6 at ~half the time; tol=1e-4 without recentering stopped ~350 lnP short; tol=1e-3 stopped after 30–100 iterations next to the starts, so all 10 looked distinct); groups optima by regional means (`region_tol=0.2` prior scales), then merges optima whose straight connecting path dips < `barrier_tol=50` (flat ridges such as delayed-τ tage–tau, where runs stop at different points) and prints how many distinct optima (candidate regions) it found with their regional means (`success=False` is common in float32 at a usable optimum).
 2. `prepare_sampling(obs, model, sps, map_result)` — Jacobian-adjusted reference from the best optimum (left in `model.theta`), `mass_chol` + `coarse_correction` there, `assess_inverse_mass_matrix` (cond ~100 good), and `chain_starts` (one per distinct optimum; `n_reference_chains=1` adds a reference + jitter chain, useful with a single optimum).
@@ -299,7 +324,7 @@ Converting the former dimensionless `lambda` (2026-09-26 to 2026-10-21; measured
 python -m pytest tests/
 ```
 
-The suite covers only the sampler code still under development: `test_pipeline.py` (msm/hierarchy known answers; config and sample-store checks; the six stages end to end on the toy scene with resume), `test_replica_exchange.py` (NRPT driver, production configuration: HMC + low-rank metric + slice moves; toy targets with known answers, exact stop/resume, scene smoke tests, `run_production_ladder` + manifest) and `test_slice_moves.py`; `tests/dev/` tests the development modules against `spased.dev.jax_pt_dev`: `test_pt_dev.py` (shared slices, pooled metric, extra moves, block regularization), `test_simulated_tempering.py` (NRST), `test_umbrella.py` (bias hook, MBAR, umbrella analysis). Tests of finished or abandoned functionality (spectral modules, FSPS parity, emulator, amplitude map, scene contracts, upstream 1D Prospector, transport, SMC, compensated moves, shared coupling) were removed on 2026-10-09 and live in git history (commit `c7e99de`); restore one with `git show c7e99de:tests/<file>` when that code changes again. Built tables live in `$SPASED_DATA` (default `~/.spased`): `python scripts/build_spased_data.py prospector-alpha --zred <z>`. `sedpy` on PyPI is a different package; install `astro-sedpy`.
+The suite covers only the sampler code still under development: `test_pipeline.py` (msm/hierarchy known answers; config and sample-store checks; the six stages end to end on the toy scene with resume), `test_replica_exchange.py` (NRPT driver, production configuration: HMC + low-rank metric + slice moves; toy targets with known answers, exact stop/resume, scene smoke tests, `run_production_ladder` + manifest) and `test_slice_moves.py`; `tests/dev/` tests the development modules against `spased.dev.jax_pt_dev`: `test_pt_dev.py` (shared slices, pooled metric, extra moves, block regularization), `test_simulated_tempering.py` (NRST), `test_umbrella.py` (bias hook, MBAR, umbrella analysis), `test_smc_standalone.py` (standalone waste-free SMC + adaptive HMC: estimators, pretuning, kernel, known-answer runs, fresh-target resume; no NRPT). Tests of finished or abandoned functionality (spectral modules, FSPS parity, emulator, amplitude map, scene contracts, upstream 1D Prospector, transport, SMC, compensated moves, shared coupling) were removed on 2026-10-09 and live in git history (commit `c7e99de`); restore one with `git show c7e99de:tests/<file>` when that code changes again. Built tables live in `$SPASED_DATA` (default `~/.spased`): `python scripts/build_spased_data.py prospector-alpha --zred <z>`. `sedpy` on PyPI is a different package; install `astro-sedpy`.
 
 ## Dependencies
 

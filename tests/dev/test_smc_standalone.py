@@ -1,0 +1,300 @@
+"""Standalone waste-free SMC with adaptive HMC (spased.dev.smc_mutation; design todo/smc_standalone_design.md).
+
+CPU checks on toy targets with known answers:
+- estimators: M-chain Geyer / Tukey-Hanning tau of AR(1) chains (Dau & Chopin's convention tau = v / (2 Var));
+  median regression without intercept; the PR update (scores from proposals, L_max rule, failure on zero scores);
+- the HMC kernel: masked leapfrog steps beyond a chain's L change nothing; the reported jump and dH are those of
+  the proposal (also when it is rejected);
+- settings: switch validation and refusals; baseline flag;
+- the whole sampler: Gaussian path with analytic log Z and posterior moments; a two-mode posterior's weights;
+  fixed P and fixed (eps, L); the structured-metric switch runs;
+- resume: interrupted at every kind of work unit and continued with a newly built target equals the
+  uninterrupted run exactly; changed settings are refused.
+
+Test tolerances are test parameters (several Monte Carlo standard errors), not method settings.
+"""
+import numpy as np
+import pytest
+import jax
+import jax.numpy as jnp
+from scipy.stats import norm
+
+from spased.dev.jax_smc2 import SMCStop
+from spased.dev.smc_mutation import (SMCSettings, make_target, run_smc, final_population, tau_geyer_ims,
+                                     tau_tukey_hanning, median_regression_slope, pretune_update, _compiled,
+                                     _hmc_call)
+
+
+# ---------------------------------------------------------------------------
+# toy targets
+# ---------------------------------------------------------------------------
+
+def gaussian_target(d=4, s0=3.0, mu=1.5, sig=0.5, tag="gauss"):
+    """q = N(0, s0^2 I) (exact draws), V = normalized Gaussian log likelihood of mu with sd sig per coordinate:
+    log Z = sum_i log N(mu; 0, s0^2 + sig^2); posterior N(mu s0^2 / (s0^2 + sig^2), s0^2 sig^2 / (s0^2 + sig^2))."""
+    def V(th):
+        return jnp.sum(-0.5 * ((th - mu) / sig) ** 2) - d * np.log(sig * np.sqrt(2 * np.pi))
+
+    band = {"to_u": lambda th: th, "to_theta": lambda u: u,
+            "parts": lambda u: (-0.5 * jnp.sum((u / s0) ** 2), V(u))}
+    t = make_target([band], V, lambda rng, n: rng.normal(scale=s0, size=(n, d)), d, fingerprint=tag)
+    t["truth"] = {"log_Z": d * norm.logpdf(mu, scale=np.sqrt(s0 ** 2 + sig ** 2)),
+                  "mean": mu * s0 ** 2 / (s0 ** 2 + sig ** 2),
+                  "var": s0 ** 2 * sig ** 2 / (s0 ** 2 + sig ** 2)}
+    return t
+
+
+def two_mode_target(s0=3.0, m=3.0, sig=0.4, w=0.3):
+    """2-D: q = N(0, s0^2 I); likelihood w N(theta; (m, 0), sig^2 I) + (1 - w) N(theta; (-m, 0), sig^2 I).
+    The modes are symmetric under q, so the posterior mass of theta_0 > 0 is w."""
+    a = jnp.array([m, 0.0])
+
+    def V(th):
+        l1 = jnp.sum(norm_logpdf(th - a, sig))
+        l2 = jnp.sum(norm_logpdf(th + a, sig))
+        return jnp.logaddexp(jnp.log(w) + l1, jnp.log(1 - w) + l2)
+
+    band = {"to_u": lambda th: th, "to_theta": lambda u: u,
+            "parts": lambda u: (-0.5 * jnp.sum((u / s0) ** 2), V(u))}
+    t = make_target([band], V, lambda rng, n: rng.normal(scale=s0, size=(n, 2)), 2, fingerprint="two-mode")
+    t["truth"] = {"mass_plus": w}
+    return t
+
+
+def norm_logpdf(x, sd):
+    return -0.5 * (x / sd) ** 2 - jnp.log(sd * jnp.sqrt(2 * jnp.pi))
+
+
+# ---------------------------------------------------------------------------
+# estimators and the PR update
+# ---------------------------------------------------------------------------
+
+def ar1(M, P, rho, seed=0):
+    rng = np.random.default_rng(seed)
+    X = np.empty((M, P))
+    X[:, 0] = rng.normal(size=M)
+    e = rng.normal(size=(M, P)) * np.sqrt(1 - rho ** 2)
+    for t in range(1, P):
+        X[:, t] = rho * X[:, t - 1] + e[:, t]
+    return X
+
+
+@pytest.mark.parametrize("rho", [0.0, 0.5, 0.8])
+def test_geyer_tau_of_ar1(rho):
+    tau_true = (1 + rho) / (2 * (1 - rho))                  # v / (2 Var); 1/2 for uncorrelated states
+    tau = tau_geyer_ims(ar1(200, 500, rho))
+    assert abs(tau / tau_true - 1) < 0.15, (tau, tau_true)
+
+
+def test_tukey_hanning_tau_of_ar1():
+    tau_true = 1.5 / 0.5 / 2
+    tau = tau_tukey_hanning(ar1(200, 400, 0.5, seed=1))
+    assert abs(tau / tau_true - 1) < 0.2, (tau, tau_true)
+
+
+def test_tau_undefined_for_constant_chains():
+    assert np.isnan(tau_geyer_ims(np.ones((10, 20))))
+    assert np.isnan(tau_tukey_hanning(np.ones((10, 20))))
+
+
+def test_median_regression_slope_without_intercept():
+    rng = np.random.default_rng(0)
+    x = rng.uniform(0.01, 1.0, 500)
+    y = 3.0 * x
+    y[:100] *= 50.0                                          # gross outliers: the median fit ignores them
+    assert abs(median_regression_slope(x, y) - 3.0) < 1e-9
+    assert np.isnan(median_regression_slope(np.zeros(5), np.ones(5)))
+
+
+def test_pretune_update_scores_and_L_max_rule():
+    s = SMCSettings()
+    eps = np.array([0.1, 0.2, 0.3, 0.4])
+    L = np.array([1, 100, 100, 50])
+    dH = np.array([0.01, 0.02, 5.0, np.inf])
+    acc = np.exp(np.minimum(0, -dH))
+    j2 = np.array([1.0, 4.0, 9.0, 16.0])
+    dist, info = pretune_update(eps, L, dH, acc, j2, 100, s)
+    score = j2 * acc / L
+    np.testing.assert_allclose(dist["p"], score / score.sum())
+    assert dist["p"][3] == 0.0                               # non-finite dH: zero score
+    at_max = dist["p"][L == 100].sum()
+    assert info["L_max_next"] == (105 if at_max > 0.1 else 95 if at_max < 0.05 else 100)
+    # eps*: the larger of the regression value and the largest pilot eps with |dE| below |log 0.9|
+    target = abs(np.log(0.9))
+    assert info["eps_empirical"] == 0.2
+    assert info["eps_next"] == pytest.approx(max(info["eps_regression"], 0.2))
+    assert np.isfinite(info["eps_regression"]) and info["eps_regression"] == pytest.approx(
+        np.sqrt(target / median_regression_slope(eps ** 2, np.clip(np.where(np.isfinite(dH), np.abs(dH), 1e6),
+                                                                    0, 1e6))))
+    with pytest.raises(SMCStop):
+        pretune_update(eps, L, dH, np.zeros(4), j2, 100, s)
+
+
+# ---------------------------------------------------------------------------
+# the HMC kernel
+# ---------------------------------------------------------------------------
+
+def _metric(d):
+    return (np.ones(d, np.float32), np.zeros((d, 0), np.float32), np.zeros(0, np.float32))
+
+
+def test_masked_leapfrog_steps_change_nothing():
+    t = gaussian_target(d=3)
+    kern = _compiled(t, "hmc", 0)
+    keys = jax.vmap(lambda i: jax.random.fold_in(jax.random.PRNGKey(3), i))(jnp.arange(2))
+    th = np.array([[0.5, -1.0, 2.0], [1.0, 1.0, 1.0]], np.float32)
+    eps = jnp.array([0.2, 0.2], jnp.float32)
+    L = jnp.array([3, 3], jnp.int32)
+    m = [jnp.asarray(a) for a in _metric(3)]
+    a = kern(keys, jnp.asarray(th), eps, L, jnp.int32(3), jnp.float32(0.5), *m)
+    b = kern(keys, jnp.asarray(th), eps, L, jnp.int32(9), jnp.float32(0.5), *m)
+    for x, y in zip(a, b):
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
+
+
+def test_kernel_reports_the_proposal_when_rejected():
+    t = gaussian_target(d=3)
+    kern = _compiled(t, "hmc", 0)
+    n = 32
+    keys = jax.vmap(lambda i: jax.random.fold_in(jax.random.PRNGKey(0), i))(jnp.arange(n))
+    th = np.random.default_rng(0).normal(size=(n, 3)).astype(np.float32)
+    out = _hmc_call(kern, keys, th, np.full(n, 1.5), np.full(n, 10), 1.0, _metric(3), 8)   # unstable steps
+    theta_new, V, dH, acc, j2, take, dv = out
+    rej = ~take
+    assert rej.any()
+    np.testing.assert_array_equal(theta_new[rej], th[rej])  # rejected: the state is unchanged
+    assert np.all(np.isfinite(j2[rej]) & (j2[rej] > 0))     # but the proposal's jump is reported
+    np.testing.assert_allclose(acc, np.exp(np.minimum(0, -dH)), rtol=1e-6)
+
+
+def test_batch_grouping_does_not_change_results():
+    t = gaussian_target(d=2)
+    kern = _compiled(t, "hmc", 0)
+    n = 12
+    keys = jax.vmap(lambda i: jax.random.fold_in(jax.random.PRNGKey(5), i))(jnp.arange(n))
+    rng = np.random.default_rng(1)
+    th = rng.normal(size=(n, 2)).astype(np.float32)
+    eps, L = rng.uniform(0.05, 0.3, n), rng.integers(1, 15, n)
+    a = _hmc_call(kern, keys, th, eps, L, 0.7, _metric(2), 4)
+    b = _hmc_call(kern, keys, th, eps, L, 0.7, _metric(2), 12)
+    for x, y in zip(a, b):
+        np.testing.assert_allclose(x, y, rtol=1e-6, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# settings
+# ---------------------------------------------------------------------------
+
+def test_settings_validation_and_baseline_flag():
+    assert SMCSettings().is_baseline
+    with pytest.raises(ValueError):
+        SMCSettings(slices=True)                             # nonreversible: needs the spectral estimator
+    with pytest.raises(ValueError):
+        SMCSettings(metric="lowrank")
+    with pytest.raises(ValueError):
+        SMCSettings(pretuning="fixed")                       # no fixed eps / L
+    with pytest.raises(ValueError):
+        SMCSettings(chain_length=1)
+    assert not SMCSettings(slices=True, variance="tukey_hanning").is_baseline
+    assert not SMCSettings(chain_length=8).is_baseline
+    with pytest.raises(ValueError):
+        run_smc(gaussian_target(), SMCSettings(n_seeds=8, slices=True, variance="tukey_hanning",
+                                               batch_size=8), progress=False, verbose=0)
+
+
+# ---------------------------------------------------------------------------
+# the whole sampler
+# ---------------------------------------------------------------------------
+
+def test_gaussian_log_z_and_moments():
+    t = gaussian_target(d=4)
+    s = SMCSettings(n_seeds=128, batch_size=128, seed=1)
+    st = run_smc(t, s, progress=False, verbose=0)
+    assert st["status"] == "done"
+    pop = final_population(st)
+    tr = t["truth"]
+    assert abs(st["log_Z"] - tr["log_Z"]) < 0.5, (st["log_Z"], tr["log_Z"])
+    m, v = pop["theta"].mean(0), pop["theta"].var(0)
+    assert np.all(np.abs(m - tr["mean"]) < 0.15), m
+    assert np.all((v / tr["var"] > 0.7) & (v / tr["var"] < 1.4)), v
+    for r in st["records"]:                                  # D&C rule met at every stage
+        P, tau = r["taus"][-1]
+        assert P == r["P"] and P > s.kappa * tau
+        assert r["metric"]["kind"] == "diagonal" and r["metric"]["fallback"] is None
+
+
+def test_two_mode_weights():
+    # once the modes separate, each stage's M-seed selection adds variance ~ w (1 - w) / M to the split
+    # (design §5): M = 1024 keeps the sd over a few stages near 0.03, so 0.1 is ~3 sd
+    t = two_mode_target()
+    st = run_smc(t, SMCSettings(n_seeds=1024, batch_size=1024, seed=2), progress=False, verbose=0)
+    assert st["status"] == "done"
+    pop = final_population(st)
+    mass = np.mean(pop["theta"][:, 0] > 0)
+    assert abs(mass - t["truth"]["mass_plus"]) < 0.1, mass
+
+
+def test_fixed_chain_length_and_fixed_step():
+    t = gaussian_target(d=2)
+    s = SMCSettings(n_seeds=32, batch_size=32, chain_length=6, pretuning="fixed", fixed_epsilon=0.2, fixed_L=10)
+    st = run_smc(t, s, progress=False, verbose=0)
+    assert st["status"] == "done" and not st["baseline"]
+    assert all(r["P"] == 6 for r in st["records"])
+    assert len(st["V"]) == 32 * 6
+
+
+def test_structured_metric_switch_runs():
+    t = gaussian_target(d=4)
+    s = SMCSettings(n_seeds=64, batch_size=64, metric="structured", metric_rank=2, seed=3)
+    st = run_smc(t, s, progress=False, verbose=0)
+    assert st["status"] == "done" and not st["baseline"]
+    assert abs(st["log_Z"] - t["truth"]["log_Z"]) < 0.8
+    assert all(r["metric"]["kind"] in ("structured", "diagonal") for r in st["records"])
+
+
+# ---------------------------------------------------------------------------
+# resume
+# ---------------------------------------------------------------------------
+
+def _same_run(a, b):
+    np.testing.assert_array_equal(a["theta"], b["theta"])
+    np.testing.assert_array_equal(a["V"], b["V"])
+    assert a["log_Z"] == b["log_Z"]
+    assert [r["P"] for r in a["records"]] == [r["P"] for r in b["records"]]
+
+
+def test_resume_in_fresh_target_equals_uninterrupted(tmp_path):
+    # work units with initial_chain_length 4: 1 initialization, then per stage selection, metric, calibration,
+    # 3 sweeps, a P decision (+ further sweeps and decisions when P doubles), commit
+    s = SMCSettings(n_seeds=16, batch_size=16, initial_chain_length=4, seed=7)
+    full = run_smc(gaussian_target(d=2, tag="r"), s, progress=False, verbose=0)
+    assert full["status"] == "done"
+    for k in (1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 15, 20):         # interrupt after k units, then continue
+        path = str(tmp_path / f"run_{k}.pkl")
+        st = run_smc(gaussian_target(d=2, tag="r"), s, checkpoint_path=path, stop_after=k,
+                     progress=False, verbose=0)
+        assert st["status"] in ("stopped", "done")
+        st = run_smc(gaussian_target(d=2, tag="r"), s, checkpoint_path=path,   # a newly built target
+                     progress=False, verbose=0)
+        assert st["status"] == "done"
+        _same_run(st, full)
+    path = str(tmp_path / "repeated.pkl")                        # many interruptions, one target
+    t = gaussian_target(d=2, tag="r")
+    st, calls = {"status": "stopped"}, 0
+    while st["status"] != "done":
+        st = run_smc(t, s, checkpoint_path=path, stop_after=7, progress=False, verbose=0)
+        calls += 1
+        assert calls < 5000
+    _same_run(st, full)
+
+
+def test_resume_refuses_changed_settings_or_target(tmp_path):
+    path = str(tmp_path / "run.pkl")
+    s = SMCSettings(n_seeds=8, batch_size=8, initial_chain_length=4)
+    run_smc(gaussian_target(d=2, tag="a"), s, checkpoint_path=path, stop_after=2, progress=False, verbose=0)
+    with pytest.raises(SMCStop):
+        run_smc(gaussian_target(d=2, tag="a"), SMCSettings(n_seeds=8, batch_size=8, initial_chain_length=4,
+                                                           ess_target=0.6),
+                checkpoint_path=path, progress=False, verbose=0)
+    with pytest.raises(SMCStop):
+        run_smc(gaussian_target(d=2, tag="b"), s, checkpoint_path=path, progress=False, verbose=0)

@@ -1,0 +1,803 @@
+"""
+smc_mutation.py -- standalone waste-free SMC with adaptive HMC (development).
+
+Design: ``todo/smc_standalone_design.md`` (revision 3, 2026-11-17). No replica-exchange driver, no ladder
+warmup, no settings borrowed from another run: the sampler needs only the target (pipeline stages 1-3 for a
+scene). The default is the published baseline:
+
+- **Population:** Dau & Chopin (2022), waste-free SMC, Algorithm 2: M seeds by multinomial selection from the
+  weighted population; each seed starts a chain; the seed and its P - 1 post-sweep states (P counts the seed)
+  form the next population with equal weights.
+- **Chain length:** Dau & Chopin §4.4: start every stage at P0 and double P until P > kappa * tau, where
+  tau = v_inf / (2 Var) of V (equivalent to phi = log G) from the stage's own M chains, estimated with the M-chain
+  autocovariances and Geyer's initial monotone sequence (§4.3; valid for reversible kernels).
+- **Temperatures:** the next beta solves ESS(incremental weights) = alpha N (adaptive tempering as in the
+  ``particles`` library; incoming weights are equal after every waste-free move, so CESS gives the same beta).
+- **Mutation:** one HMC transition per sweep (fresh momentum, L leapfrog steps, Metropolis correction) with
+  Buchholz, Chopin & Jacob (2021) pretuning, Algorithm 6, following the authors' code (``hsmc``,
+  ``functions_smc_help.py``) where the paper is ambiguous: a discarded pilot transition per seed with
+  eps ~ U[0, eps*] and L ~ U{1..L_max}; median regression without intercept of |dE| on eps^2 and
+  eps* = max(sqrt(|log a*| / b), largest pilot eps with |dE| < |log a*|); score = Mahalanobis jump of the
+  *proposal* x min(1, exp(-dH)) / L; the stage's (eps, L) distribution is categorical over the pilot values with
+  probabilities proportional to the score (no jitter); L_max +-step when the resampled mass at L_max is above /
+  below the two fractions. Inverse mass matrix = diagonal of the weighted particle covariance (Buchholz Eq. 4; in
+  ``hsmc`` momentum ~ N(0, C^-1) and the position update uses C), estimated from the weighted population before
+  selection in the band's coordinates.
+
+HMC with momentum refresh and (eps, L) drawn independently of the state is reversible, so the default estimator
+and the P rule apply as published. Fixed reparameterizations (a scene's preconditioner bands: amplitude map,
+Gauss-Newton blocks, coarse correction) only change coordinates; the Jacobian is in the band's density.
+
+**Extensions behind switches (off by default; design §4):** ``metric="structured"`` (diagonal + low rank from
+positions and gradients, :func:`spased.fitting.jax_pt._fit_metric`), ``slices=True`` (collective slice sweep after
+each HMC transition: the composition is invariant but nonreversible, so it requires ``variance="tukey_hanning"``),
+``seed_selection="systematic"``, a fixed chain length, fixed (eps, L). Runs with any non-default switch are
+extensions, never the baseline (``SMCSettings.is_baseline``).
+
+Adaptive SMC: every kernel is pi_beta-invariant given its settings, but the settings are learned from the same
+particles; the justification is asymptotic (Beskos, Jasra, Kantas & Thiery 2016), not finite-population exact.
+
+Resume: the checkpoint holds the complete state; every random draw derives from (seed, stage, purpose, index),
+so a resumed run in a fresh process repeats the uninterrupted one exactly in the same numerical environment.
+
+Entry points: :class:`SMCSettings`, :func:`make_target` (any target from functions), :func:`scene_target`
+(a :class:`~spased.models.Model` scene), :func:`run_smc`, :func:`final_population`, and the estimators
+:func:`mchain_autocovariance`, :func:`tau_geyer_ims`, :func:`tau_tukey_hanning`.
+"""
+
+import dataclasses
+import os
+import pickle
+import time
+from typing import Optional, Union
+
+import numpy as np
+import jax
+import jax.numpy as jnp
+
+from ..utils.jax_dtype import float_dtype as _float_dtype
+from .jax_smc2 import SMCStop, next_beta, reweight, multinomial_resample, systematic_resample
+
+__all__ = ["SMCSettings", "make_target", "scene_target", "run_smc", "final_population",
+           "load_checkpoint", "mchain_autocovariance", "tau_geyer_ims", "tau_tukey_hanning",
+           "median_regression_slope", "pretune_update", "ALGORITHM_VERSION"]
+
+ALGORITHM_VERSION = "2026-11-17a"
+
+_SWITCHES = {"metric": ("diagonal", "structured"),
+             "variance": ("geyer_ims", "tukey_hanning"),
+             "pretuning": ("buchholz_pr", "fixed"),
+             "seed_selection": ("multinomial", "systematic")}
+
+# purposes of the counter-based random streams (seed, stage, purpose, index)
+_R_INIT, _R_SELECT, _R_PILOT, _R_PILOT_KEY, _R_SWEEP, _R_SWEEP_KEY = range(6)
+
+
+# ---------------------------------------------------------------------------
+# settings
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class SMCSettings:
+    """Settings of :func:`run_smc` (the future ``smc`` section of the sampling config).
+
+    Defaults and their sources (design §6): ``ess_target`` 0.5 (``particles`` ``AdaptiveTempering(ESSrmin=0.5)``;
+    Buchholz et al.'s runs used 0.99); ``n_seeds`` 256 (this project: the SMC-T toy and the AGN screens; a
+    cost/diversity choice); ``initial_chain_length`` 10 (``particles`` default ``len_chain``); ``kappa`` 5
+    (Dau & Chopin §4.4); ``initial_draws`` M x P0 (Dau & Chopin Algorithm 2); ``epsilon_initial`` 0.1,
+    ``target_acceptance`` 0.9 (Buchholz et al. paper and code); ``L_max_initial`` 100 (paper), ``L_max_step`` 5 and
+    the fractions 0.1 / 0.05 (``hsmc`` code); ``divergence_threshold`` 1000 (BlackJAX convention, recorded only);
+    ``batch_size`` 16 (GPU memory; hardware). Structured-metric numbers (16, 2, 30, 5) are the project's NRPT
+    config values and need confirmation before that switch is used.
+    """
+
+    # population and tempering
+    n_seeds: int = 256
+    ess_target: float = 0.5
+    beta_end: float = 1.0
+    initial_draws: Optional[int] = None
+    seed_selection: str = "multinomial"
+    # chain length (Dau & Chopin 2022, §4.4)
+    chain_length: Union[str, int] = "dau_chopin"
+    initial_chain_length: int = 10
+    kappa: float = 5.0
+    variance: str = "geyer_ims"
+    max_chain_length: Optional[int] = None
+    # HMC pretuning (Buchholz, Chopin & Jacob 2021, Algorithm 6; hsmc code)
+    pretuning: str = "buchholz_pr"
+    epsilon_initial: float = 0.1
+    target_acceptance: float = 0.9
+    L_max_initial: int = 100
+    L_max_step: int = 5
+    L_max_upper_fraction: float = 0.1
+    L_max_lower_fraction: float = 0.05
+    fixed_epsilon: Optional[float] = None
+    fixed_L: Optional[int] = None
+    # extensions (off by default)
+    metric: str = "diagonal"
+    slices: bool = False
+    metric_rank: int = 16
+    metric_cutoff: float = 2.0
+    metric_max_stretch: float = 30.0
+    metric_shrinkage: float = 5.0
+    # numerics and randomness
+    batch_size: int = 16
+    divergence_threshold: float = 1000.0
+    seed: int = 0
+
+    def __post_init__(self):
+        for k, allowed in _SWITCHES.items():
+            if getattr(self, k) not in allowed:
+                raise ValueError(f"{k}={getattr(self, k)!r}: one of {allowed}")
+        if self.slices and self.variance != "tukey_hanning":
+            raise ValueError("slices=True makes the mutation kernel nonreversible: Geyer's estimator does not apply; "
+                             "set variance='tukey_hanning' (design §4)")
+        if not (isinstance(self.chain_length, str) and self.chain_length == "dau_chopin"):
+            if isinstance(self.chain_length, str) or int(self.chain_length) < 2:
+                raise ValueError("chain_length: 'dau_chopin' or a fixed int P >= 2 (P counts the seed)")
+        if int(self.initial_chain_length) < 2:
+            raise ValueError("initial_chain_length must be >= 2 (P counts the seed; tau needs >= 2 states)")
+        if self.pretuning == "fixed" and (self.fixed_epsilon is None or self.fixed_L is None
+                                          or self.fixed_epsilon <= 0 or int(self.fixed_L) < 1):
+            raise ValueError("pretuning='fixed' needs fixed_epsilon > 0 and fixed_L >= 1")
+        if not 0.0 < self.ess_target < 1.0:
+            raise ValueError("ess_target must lie in (0, 1)")
+        if not 0.0 < self.target_acceptance < 1.0:
+            raise ValueError("target_acceptance must lie in (0, 1)")
+        if int(self.n_seeds) < 2 or self.kappa <= 0 or self.epsilon_initial <= 0 or int(self.L_max_initial) < 1:
+            raise ValueError("n_seeds >= 2, kappa > 0, epsilon_initial > 0 and L_max_initial >= 1 are required")
+        if self.max_chain_length is not None and int(self.max_chain_length) < self.p0:
+            raise ValueError("max_chain_length is below the initial chain length")
+
+    @property
+    def p0(self):
+        """Chain length of a stage's first block (P counts the seed)."""
+        return int(self.chain_length) if self.fixed_P else int(self.initial_chain_length)
+
+    @property
+    def fixed_P(self):
+        return not (isinstance(self.chain_length, str) and self.chain_length == "dau_chopin")
+
+    @property
+    def n_initial(self):
+        return int(self.initial_draws) if self.initial_draws is not None else int(self.n_seeds) * self.p0
+
+    @property
+    def is_baseline(self):
+        """True when every switch is at its published-baseline value (design §4)."""
+        return (self.metric == "diagonal" and not self.slices and self.variance == "geyer_ims"
+                and self.pretuning == "buchholz_pr" and not self.fixed_P
+                and self.seed_selection == "multinomial")
+
+    def to_dict(self):
+        return dataclasses.asdict(self)
+
+
+# ---------------------------------------------------------------------------
+# estimators (host, float64)
+# ---------------------------------------------------------------------------
+
+def mchain_autocovariance(X):
+    """Autocovariances ``gamma_k``, k = 0..P-1, pooled over M chains ``X`` ``(M, P)`` around the overall mean
+    (Dau & Chopin 2022, §4.3): ``gamma_k = sum_m sum_t xc[m, t] xc[m, t + k] / (M (P - k))``."""
+    X = np.asarray(X, dtype=np.float64)
+    M, P = X.shape
+    xc = X - X.mean()
+    n = 1 << int(np.ceil(np.log2(2 * P)))
+    f = np.fft.rfft(xc, n=n, axis=1)
+    acf = np.fft.irfft(f * np.conj(f), n=n, axis=1)[:, :P].sum(axis=0)
+    return acf / (M * (P - np.arange(P)))
+
+
+def _tau(v, gamma0):
+    if not (np.isfinite(v) and np.isfinite(gamma0)) or gamma0 <= 0 or v <= 0:
+        return np.nan
+    return float(v / (2.0 * gamma0))
+
+
+def tau_geyer_ims(X):
+    """Dau & Chopin's autocorrelation time ``tau = v_inf / (2 Var)`` of chains ``X`` ``(M, P)``, with v_inf from
+    Geyer's (1992) initial monotone sequence on the pooled autocovariances (reversible kernels). With this
+    convention an uncorrelated chain has tau = 1/2. NaN when undefined (constant statistic, non-positive
+    estimate)."""
+    g = mchain_autocovariance(X)
+    n = len(g) // 2
+    if n < 1:
+        return np.nan
+    G = g[0:2 * n:2] + g[1:2 * n:2]
+    bad = np.flatnonzero(G <= 0)
+    m = int(bad[0]) if bad.size else n
+    if m == 0:
+        return np.nan
+    G = np.minimum.accumulate(G[:m])
+    return _tau(-g[0] + 2.0 * G.sum(), g[0])
+
+
+def tau_tukey_hanning(X):
+    """Spectral (Tukey-Hanning window) version of :func:`tau_geyer_ims` for nonreversible kernels (Flegal & Jones
+    2010), bandwidth ``b = floor(sqrt(P))`` (their n^(1/2) rule applied to the chain length). Extension; its
+    calibration must be validated before it controls P (design §4)."""
+    g = mchain_autocovariance(X)
+    P = len(g)
+    b = max(1, int(np.floor(np.sqrt(P))))
+    k = np.arange(1, min(b, P))
+    w = 0.5 * (1.0 + np.cos(np.pi * k / b))
+    return _tau(g[0] + 2.0 * np.sum(w * g[k]), g[0])
+
+
+def median_regression_slope(x, y):
+    """Slope b of the median (least absolute deviation) regression ``y ~ b x`` without intercept, x >= 0: the
+    weighted median of ``y / x`` with weights ``x`` (rows with x = 0 carry no information)."""
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    ok = (x > 0) & np.isfinite(y)
+    if not ok.any():
+        return np.nan
+    r, w = y[ok] / x[ok], x[ok]
+    o = np.argsort(r)
+    c = np.cumsum(w[o])
+    return float(r[o][np.searchsorted(c, 0.5 * c[-1])])
+
+
+def pretune_update(eps, L, dH, acc_prob, jump2, L_max, s):
+    """Buchholz et al. (2021) Algorithm 6 from one pilot transition per particle (``hsmc`` details): returns
+    ``(dist, info)`` with the stage's categorical (eps, L) distribution ``dist = {"eps", "L", "p"}``, the next
+    eps* and L_max in ``info``. Raises :class:`SMCStop` when every score is zero or non-finite."""
+    eps, L = np.asarray(eps, float), np.asarray(L, int)
+    target = abs(np.log(s.target_acceptance))
+    absE = np.where(np.isfinite(dH), np.abs(dH), 1e6)
+    absE = np.clip(absE, 0.0, 1e6)
+    b = median_regression_slope(eps ** 2, absE)
+    eps_reg = float(np.sqrt(target / b)) if np.isfinite(b) and b > 0 else np.inf
+    below = absE < target
+    eps_emp = float(eps[below].max()) if below.any() else float(eps.max())
+    eps_next = max(eps_reg, eps_emp) if np.isfinite(eps_reg) else eps_emp
+    score = np.asarray(jump2, float) * np.clip(np.asarray(acc_prob, float), 0.0, 1.0) / L
+    score = np.where(np.isfinite(score) & (score > 0), score, 0.0)
+    tot = score.sum()
+    if not tot > 0:
+        raise SMCStop("pretuning failed: every pilot score is zero or non-finite (incomplete calibration)")
+    p = score / tot
+    at_max = float(p[L == L_max].sum())
+    L_next = int(L_max)
+    if at_max > s.L_max_upper_fraction:
+        L_next = L_max + int(s.L_max_step)
+    elif at_max < s.L_max_lower_fraction and L_max - int(s.L_max_step) >= 1:
+        L_next = L_max - int(s.L_max_step)
+    info = {"slope": b, "eps_regression": eps_reg, "eps_empirical": eps_emp, "eps_next": float(eps_next),
+            "L_max": int(L_max), "L_max_next": L_next, "mass_at_L_max": at_max,
+            "pilot_acceptance": float(np.mean(np.clip(acc_prob, 0, 1))),
+            "pilot_zero_scores": int(np.sum(score == 0)),
+            "selected_mean_eps": float(p @ eps), "selected_mean_L": float(p @ L)}
+    return {"eps": eps, "L": L, "p": p}, info
+
+
+# ---------------------------------------------------------------------------
+# targets
+# ---------------------------------------------------------------------------
+
+def make_target(bands, V_theta, sample_reference, ndim, band_betas=None, summary_matrix=None,
+                summary_names=None, slice_cfg=None, fingerprint=None, reference="exact draws of q", extras=None):
+    """A target for :func:`run_smc` from functions.
+
+    ``bands``: list of ``{"to_u", "to_theta", "parts"}`` (JAX functions of one state): coordinates of each fixed
+    reparameterization and ``parts(u) -> (log q(theta(u)) + log|J|, V_band(u))``; the band's V only drives the
+    HMC dynamics and may differ from ``V_theta`` by a constant. ``band_betas``: the bands' temperatures (the band
+    nearest the current beta in ln beta is used); one band needs none. ``V_theta(theta)``: the tempered log
+    ratio V (SMC weights, records). ``sample_reference(rng, n)``: exact independent draws of q ``(n, ndim)``.
+    ``slice_cfg``: the scene target's slice configuration (needed only with ``slices=True``). ``fingerprint``:
+    a string identifying the target's contents (checked on resume)."""
+    if len(bands) > 1 and (band_betas is None or len(band_betas) != len(bands)):
+        raise ValueError("several bands need their band_betas")
+    return {"bands": list(bands), "band_betas": None if band_betas is None else [float(b) for b in band_betas],
+            "V_theta": V_theta, "sample_reference": sample_reference, "ndim": int(ndim),
+            "summary_matrix": None if summary_matrix is None else np.asarray(summary_matrix, np.float64),
+            "summary_names": summary_names, "slice": slice_cfg, "fingerprint": fingerprint,
+            "reference": reference, "extras": extras or {}, "_compiled": {}}
+
+
+def scene_target(observations, model, sps, spatial_priors=None, preconditioners=None,
+                 precondition_betas=(1.0, 0.1, 0.01, 0.001), slices=False, slice_patterns_per_sweep=5,
+                 slice_width=0.1, slice_max_steps=8, regions=None, verbose=1):
+    """The target of a scene: the tempered density ``q exp(beta V)`` with q the exact joint prior (refused with
+    the reason otherwise), the preconditioner bands built at ``model.theta`` (the stage-3 reference; built here
+    when ``preconditioners`` is None), and the regional-mean summaries. Shared building blocks of
+    :mod:`spased.fitting.jax_pt`; no replica exchange. Slice settings are only used with ``slices=True`` (an
+    extension; the numbers are the project's NRPT defaults and need confirmation)."""
+    from ..fitting.jax_pt import _cached_scene_target
+    from ..fitting.prior_draws import _as_prior_set
+    from ..utils.fingerprint import fingerprint, model_fingerprint, observations_fingerprint
+    priors_arg = spatial_priors
+    sp = _as_prior_set(spatial_priors)
+    tg, extras = _cached_scene_target(
+        observations, model, sps, priors_arg, sp, preconditioners, precondition_betas=precondition_betas,
+        reference="prior", slice_moves="auto" if slices else None,
+        slice_patterns_per_sweep=slice_patterns_per_sweep, slice_width=slice_width,
+        slice_max_steps=slice_max_steps, regions=regions, reuse_kernels=True, lvl=verbose)
+    bands = [{"to_u": b["to_u"], "to_theta": b["to_theta"], "parts": b["parts"]} for b in tg["bands"]]
+    fp = fingerprint(model_fingerprint(model, include_state=True), observations_fingerprint(observations),
+                     repr(sps), sp, extras["preconditioners"], bool(slices))
+    return make_target(bands, tg["V_theta"], tg["sample_reference"], model.ndim,
+                       band_betas=[b["beta"] for b in tg["bands"]], summary_matrix=tg["summary_matrix"],
+                       summary_names=tg["summary_names"], slice_cfg=tg["slice"], fingerprint=fp,
+                       reference=extras["reference"],
+                       extras={"preconditioners": extras["preconditioners"], "theta_ref": extras["theta_ref"]})
+
+
+def _band_index(target, beta):
+    """The band nearest ``beta`` (> 0) in ln beta; the end bands cover temperatures outside their range."""
+    bb = target["band_betas"]
+    if bb is None or len(bb) == 1:
+        return 0
+    return int(np.argmin(np.abs(np.log(np.asarray(bb)) - np.log(beta))))
+
+
+# ---------------------------------------------------------------------------
+# compiled pieces (cached on the target; never pickled)
+# ---------------------------------------------------------------------------
+
+def _metric_maps(sig, U, s):
+    from ..fitting.jax_pt import _metric_maps as mm
+    return mm(sig, U, s)
+
+
+def _slice_finish(key, theta, b, cfg, V_theta):
+    """Collective slice sweep in physical coordinates (as the driver's ``_finish_local``); returns the end state
+    and V there."""
+    from ..fitting.jax_sampling import _slice_sweep
+    prepare = cfg.get("prepare")
+    if prepare is not None:
+        tables = prepare(theta)
+        V_fn = lambda th: cfg["V_tables"](th, tables)
+    else:
+        V_fn = V_theta
+
+    def dens(th):
+        v = V_fn(th)
+        return cfg["phys_log_ref"](th) + b * v, v
+
+    theta, _, _, (_, v), _ = _slice_sweep(key, theta, cfg["patterns"], cfg["n_per"], dens, cfg["lo"], cfg["hi"],
+                                          cfg["width"], cfg["max_steps"], has_aux=True, count=True)
+    return theta, v
+
+
+def _make_hmc(target, k, slices, div_thr):
+    """Vmapped single HMC transition in band k with per-chain (eps, L) (leapfrog steps beyond a chain's L are
+    masked; the batch runs to ``L_cap``), metric ``u = sig * (z + U (s * U^T z))``, then optionally a slice
+    sweep. Returns ``(theta_new, V_new, dH, acc_prob, jump2, accepted, divergent)``: dH and jump2 (squared
+    distance in the metric coordinates, i.e. the Mahalanobis jump) refer to the *proposal*, before the
+    Metropolis decision."""
+    band = target["bands"][k]
+    to_u, to_theta, parts = band["to_u"], band["to_theta"], band["parts"]
+    V_theta = target["V_theta"]
+    cfg = target["slice"]
+    if slices and cfg is None:
+        raise ValueError("slices=True: this target has no slice configuration")
+
+    def one(key, theta, eps, L, L_cap, b, sig, U, s):
+        fwd, inv = _metric_maps(sig, U, s)
+
+        def f(z):
+            a, v = parts(fwd(z))
+            return a + b * v
+
+        vg = jax.value_and_grad(f)
+        z0 = inv(to_u(theta))
+        lp0, g0 = vg(z0)
+        k_p, k_u, k_s = jax.random.split(key, 3)
+        p0 = jax.random.normal(k_p, z0.shape, dtype=z0.dtype)
+        H0 = -lp0 + 0.5 * jnp.sum(p0 * p0)
+
+        def leap(i, c):
+            z, p, lp, g, err = c
+            act = i < L
+            p1 = p + 0.5 * eps * g
+            z1 = z + eps * p1
+            lp1, g1 = vg(z1)
+            p1 = p1 + 0.5 * eps * g1
+            e = (-lp1 + 0.5 * jnp.sum(p1 * p1)) - H0
+            e = jnp.where(jnp.isnan(e), jnp.inf, e)
+            return (jnp.where(act, z1, z), jnp.where(act, p1, p), jnp.where(act, lp1, lp),
+                    jnp.where(act, g1, g), jnp.where(act, jnp.maximum(err, e), err))
+
+        zL, pL, lpL, _, err = jax.lax.fori_loop(0, L_cap, leap, (z0, p0, lp0, g0, jnp.zeros((), z0.dtype)))
+        dH = (-lpL + 0.5 * jnp.sum(pL * pL)) - H0
+        dH = jnp.where(jnp.isnan(dH), jnp.inf, dH)
+        acc_prob = jnp.exp(jnp.minimum(0.0, -dH))
+        take = jnp.log(jax.random.uniform(k_u, dtype=z0.dtype)) < -dH
+        jump2 = jnp.sum((zL - z0) ** 2)
+        theta_new = jnp.where(take, to_theta(fwd(zL)), theta)
+        if slices:
+            theta_new, v_new = _slice_finish(k_s, theta_new, b, cfg, V_theta)
+        else:
+            v_new = V_theta(theta_new)
+        return theta_new, v_new, dH, acc_prob, jump2, take, err > div_thr
+
+    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, None, None, None, None)))
+
+
+def _compiled(target, name, k=None, slices=False, div_thr=1000.0):
+    cache = target["_compiled"]
+    key = (name, k, bool(slices), float(div_thr))
+    if key in cache:
+        return cache[key]
+    if name == "hmc":
+        fn = _make_hmc(target, k, slices, div_thr)
+    elif name == "to_u":
+        fn = jax.jit(jax.vmap(target["bands"][k]["to_u"]))
+    elif name == "V":
+        fn = jax.jit(jax.vmap(target["V_theta"]))
+    elif name == "grad":
+        parts = target["bands"][k]["parts"]
+
+        def g(u, b):
+            return jax.grad(lambda x: (lambda a, v: a + b * v)(*parts(x)))(u)
+        fn = jax.jit(jax.vmap(g, in_axes=(0, None)))
+    else:
+        raise KeyError(name)
+    cache[key] = fn
+    return fn
+
+
+def _batched(fn, args, batch_size, n, shared=()):
+    """``fn(*[a[idx] for a in args], *shared)`` in padded batches of ``batch_size``; outputs concatenated (NumPy)."""
+    outs = None
+    for i in range(0, n, batch_size):
+        idx = np.arange(i, min(n, i + batch_size))
+        pidx = np.concatenate([idx, np.full(batch_size - len(idx), idx[-1])])
+        res = fn(*[a[pidx] for a in args], *shared)
+        res = res if isinstance(res, tuple) else (res,)
+        res = [np.asarray(r)[:len(idx)] for r in res]
+        outs = [[r] for r in res] if outs is None else [o + [r] for o, r in zip(outs, res)]
+    out = tuple(np.concatenate(o) for o in outs)
+    return out if len(out) > 1 else out[0]
+
+
+def _hmc_call(kern, keys, theta, eps, L, b, metric, batch_size):
+    """One HMC transition per chain; chains grouped by L (state-independent ordering) so each batch runs close
+    to its own L. Outputs in the original chain order."""
+    n = len(theta)
+    dtype = _float_dtype()
+    order = np.argsort(L, kind="stable")
+    sig, U, s = (jnp.asarray(a, dtype) for a in metric)
+    th = jnp.asarray(theta, dtype)
+    res = [None] * 7
+    for i in range(0, n, batch_size):
+        idx = order[i:i + batch_size]
+        pidx = np.concatenate([idx, np.full(batch_size - len(idx), idx[-1])])
+        out = kern(keys[pidx], th[pidx], jnp.asarray(eps[pidx], dtype), jnp.asarray(L[pidx], jnp.int32),
+                   jnp.int32(int(L[idx].max())), jnp.asarray(b, dtype), sig, U, s)
+        for j, o in enumerate(out):
+            o = np.asarray(o)[:len(idx)]
+            if res[j] is None:
+                res[j] = np.empty((n,) + o.shape[1:], o.dtype)
+            res[j][idx] = o
+    return tuple(res)
+
+
+# ---------------------------------------------------------------------------
+# the run
+# ---------------------------------------------------------------------------
+
+def _rng(s, *tag):
+    return np.random.default_rng([int(s.seed)] + [int(t) for t in tag])
+
+
+def _chain_keys(s, stage, purpose, index, n):
+    base = jax.random.PRNGKey(int(_rng(s, stage, purpose, index).integers(0, 2 ** 31 - 1)))
+    return jax.vmap(lambda i: jax.random.fold_in(base, i))(jnp.arange(n))
+
+
+def _summaries(target, theta):
+    A = target["summary_matrix"]
+    return None if A is None else np.asarray(theta, np.float64) @ A
+
+
+def _save(path, st):
+    if path is None:
+        return
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        pickle.dump(st, f, protocol=4)
+    os.replace(tmp, path)
+
+
+def load_checkpoint(path):
+    with open(path, "rb") as f:
+        return pickle.load(f)
+
+
+def _weighted_variance(U, W):
+    """Per-coordinate weighted variance with the reliability-weight correction of ``np.cov(aweights=W)``."""
+    W = W / W.sum()
+    mu = W @ U
+    v = W @ (U - mu) ** 2
+    return v / max(1.0 - np.sum(W ** 2), 1e-300)
+
+
+def _stage_metric(target, s, st, pend):
+    """Metric of the stage in the band's coordinates: Buchholz's diagonal (inverse mass = weighted particle
+    variance of the pre-selection population), or the structured extension."""
+    k = pend["band"]
+    to_u = _compiled(target, "to_u", k)
+    U_all = _batched(to_u, [jnp.asarray(st["theta"], _float_dtype())], s.batch_size, len(st["theta"]))
+    var = _weighted_variance(np.asarray(U_all, np.float64), np.exp(pend["logW"]))
+    info = {"kind": "diagonal", "fallback": None}
+    if not np.all(np.isfinite(var)) or np.any(var <= 0):
+        raise SMCStop(f"mass matrix: {int(np.sum(~(np.isfinite(var) & (var > 0))))} coordinate(s) with zero or "
+                      "non-finite weighted variance")
+    sig = np.sqrt(var).astype(np.float32)
+    Um, sm = np.zeros((len(sig), 0), np.float32), np.zeros(0, np.float32)
+    info.update(sig_min=float(sig.min()), sig_max=float(sig.max()))
+    if s.metric == "structured":
+        from ..fitting.jax_pt import _fit_metric
+        seeds = np.unique(pend["seeds"])
+        X = np.asarray(U_all, np.float64)[seeds]
+        G = _batched(_compiled(target, "grad", k), [jnp.asarray(X, _float_dtype())], s.batch_size, len(X),
+                     shared=(jnp.asarray(pend["beta_new"], _float_dtype()),))
+        try:
+            sg, Us, ss, finfo = _fit_metric(X, np.asarray(G, np.float64), int(s.metric_rank), s.metric_cutoff,
+                                            s.metric_max_stretch, s.metric_shrinkage)
+            ok = (np.all(np.isfinite(sg)) and np.all(sg > 0) and np.all(np.isfinite(Us))
+                  and np.all(np.isfinite(ss)))
+        except np.linalg.LinAlgError as err:
+            ok, finfo = False, {"error": str(err)}
+        if ok:
+            sig, Um, sm = sg, Us, ss
+            info.update(kind="structured", n_distinct=int(len(seeds)), eigenvalues=finfo.get("eigenvalues"),
+                        sig_min=float(sg.min()), sig_max=float(sg.max()))
+        else:
+            info.update(fallback=f"structured metric not fitted ({finfo}); Buchholz diagonal used",
+                        n_distinct=int(len(seeds)))
+    return (sig, Um, sm), info
+
+
+def _say(msg, verbose, bar):
+    if verbose:
+        bar.write(msg) if bar is not None else print(msg, flush=True)
+
+
+def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbose=1, progress=True,
+            stop_after=None):
+    """Waste-free SMC with adaptive HMC from beta = 0 (exact draws of q) to ``settings.beta_end``.
+
+    Parameters
+    ----------
+    target : dict
+        From :func:`make_target` or :func:`scene_target`.
+    settings : SMCSettings, optional
+        Defaults: the published baseline (design §6).
+    checkpoint_path : str, optional
+        Resumed if it exists; the stored settings, algorithm version and target fingerprint must match.
+    time_budget : float, optional
+        Seconds for this call; the run stops between work units and resumes exactly.
+    stop_after : int, optional
+        Testing: stop after this many work units (initialization, a stage's selection, its calibration, one
+        sweep, a commit).
+
+    Returns
+    -------
+    dict: the state, with ``status`` ("done", "stopped", "stopped: <reason>"), ``beta``, ``theta``, ``V``,
+    ``roots``, ``log_Z``, ``records`` (one per stage) and ``pending`` (a stage in progress).
+    """
+    s = settings or SMCSettings()
+    t_call = time.time()
+    deadline = None if time_budget is None else t_call + float(time_budget)
+    M, dtype = int(s.n_seeds), _float_dtype()
+    if checkpoint_path is not None and os.path.exists(checkpoint_path):
+        st = load_checkpoint(checkpoint_path)
+        if st["settings"] != s.to_dict():
+            raise SMCStop(f"checkpoint settings differ: stored {st['settings']}, given {s.to_dict()}")
+        if st["version"] != ALGORITHM_VERSION:
+            raise SMCStop(f"checkpoint written by algorithm version {st['version']}, this is {ALGORITHM_VERSION}")
+        if target.get("fingerprint") is not None and st.get("fingerprint") != target["fingerprint"]:
+            raise SMCStop("checkpoint target fingerprint differs from this target")
+        if st["status"] == "done":
+            return st
+    else:
+        st = None
+    units = 0
+    bar = None
+    if progress:
+        try:
+            from tqdm.auto import tqdm
+            bar = tqdm(initial=0 if st is None else st["stage"], unit="stage",
+                       desc=f"waste-free SMC (M = {M}{', baseline' if s.is_baseline else ', EXTENSION'})")
+        except ImportError:
+            pass
+
+    def stop(reason=None):
+        st["status"] = "stopped" if reason is None else f"stopped: {reason}"
+        st["seconds"] += time.time() - t_unit
+        _save(checkpoint_path, st)
+
+    def out_of_time():
+        return ((deadline is not None and time.time() > deadline)
+                or (stop_after is not None and units >= int(stop_after)))
+
+    t_unit = time.time()
+    if st is None:                                           # ---- initialization: exact draws of q
+        n0 = s.n_initial
+        theta = np.asarray(target["sample_reference"](_rng(s, 0, _R_INIT, 0), n0), np.float32)
+        V = np.asarray(_batched(_compiled(target, "V"), [jnp.asarray(theta, dtype)], s.batch_size, n0), float)
+        if not np.all(np.isfinite(V)):
+            raise SMCStop(f"{int(np.sum(~np.isfinite(V)))} initial draw(s) with non-finite V")
+        st = {"version": ALGORITHM_VERSION, "settings": s.to_dict(), "baseline": s.is_baseline,
+              "fingerprint": target.get("fingerprint"), "reference": target.get("reference"),
+              "status": "running", "stage": 0, "beta": 0.0, "theta": theta, "V": V,
+              "S": _summaries(target, theta), "roots": np.arange(n0), "log_Z": 0.0, "records": [],
+              "eps_max": float(s.epsilon_initial), "L_max": int(s.L_max_initial), "pending": None,
+              "seconds": time.time() - t_unit}
+        _save(checkpoint_path, st)
+        units += 1
+    st["status"] = "running"
+
+    while True:
+        t_unit = time.time()
+        pend = st["pending"]
+        if pend is None:
+            if st["beta"] >= s.beta_end:
+                st["status"] = "done"
+                break
+            if out_of_time():
+                stop()
+                break
+            # ---- selection: next beta, weights, seeds
+            N = len(st["V"])
+            logW0 = np.full(N, -np.log(N))
+            try:
+                b_new, ess_frac = next_beta(logW0, st["V"], st["beta"], s.ess_target, s.beta_end)
+                logW, logR = reweight(logW0, st["V"], b_new - st["beta"])
+            except SMCStop as err:
+                stop(str(err))
+                break
+            r = _rng(s, st["stage"] + 1, _R_SELECT, 0)
+            seeds = (multinomial_resample(logW, M, r) if s.seed_selection == "multinomial"
+                     else systematic_resample(logW, r, m=M))
+            st["pending"] = pend = {"phase": "metric", "beta_new": float(b_new), "delta": float(b_new - st["beta"]),
+                                    "ess_fraction": float(ess_frac), "logR": float(logR), "logW": logW,
+                                    "seeds": seeds, "band": _band_index(target, b_new), "seconds": 0.0}
+            pend["seconds"] += time.time() - t_unit
+            _save(checkpoint_path, st)
+            units += 1
+            continue
+        if out_of_time():
+            stop()
+            break
+        stage = st["stage"] + 1
+        k = pend["band"]
+        phase_before = pend["phase"]
+        if pend["phase"] == "metric":                        # ---- metric of the stage
+            try:
+                pend["metric"], pend["metric_info"] = _stage_metric(target, s, st, pend)
+            except SMCStop as err:
+                stop(str(err))
+                break
+            pend["phase"] = "calibrate"
+        elif pend["phase"] == "calibrate":                   # ---- Buchholz PR (discarded pilot transitions)
+            th0 = st["theta"][pend["seeds"]]
+            if s.pretuning == "fixed":
+                pend["dist"] = {"eps": np.array([float(s.fixed_epsilon)]), "L": np.array([int(s.fixed_L)]),
+                                "p": np.ones(1)}
+                pend["pr_info"] = {"fixed": True}
+            else:
+                r = _rng(s, stage, _R_PILOT, 0)
+                eps = r.uniform(0.0, st["eps_max"], M)
+                L = r.integers(1, st["L_max"] + 1, M)
+                kern = _compiled(target, "hmc", k, False, s.divergence_threshold)
+                _, _, dH, acc, j2, _, dv = _hmc_call(kern, _chain_keys(s, stage, _R_PILOT_KEY, 0, M), th0, eps, L,
+                                                     pend["beta_new"], pend["metric"], s.batch_size)
+                try:
+                    pend["dist"], info = pretune_update(eps, L, dH, acc, j2, st["L_max"], s)
+                except SMCStop as err:
+                    stop(str(err))
+                    break
+                info["pilot_divergent"] = int(np.sum(dv))
+                pend["pr_info"] = info
+            pend.update(phase="chains", chain_theta=[th0], chain_V=[st["V"][pend["seeds"]]],
+                        chain_S=None if st["S"] is None else [st["S"][pend["seeds"]]],
+                        P_target=s.p0, taus=[], accepted=[], divergent=[], acc_prob=[])
+        elif pend["phase"] == "chains":                      # ---- one sweep, or a P decision
+            P_now = len(pend["chain_theta"])
+            if P_now < pend["P_target"]:
+                j = P_now                                     # sweep index within the stage (1-based)
+                r = _rng(s, stage, _R_SWEEP, j)
+                d = pend["dist"]
+                idx = r.choice(len(d["p"]), size=M, p=d["p"])
+                kern = _compiled(target, "hmc", k, s.slices, s.divergence_threshold)
+                th, V, _, acc, _, take, dv = _hmc_call(kern, _chain_keys(s, stage, _R_SWEEP_KEY, j, M),
+                                                       pend["chain_theta"][-1], d["eps"][idx], d["L"][idx],
+                                                       pend["beta_new"], pend["metric"], s.batch_size)
+                V = np.asarray(V, float)
+                if not np.all(np.isfinite(V)):
+                    stop("non-finite V after a sweep")
+                    break
+                pend["chain_theta"].append(np.asarray(th, np.float32))
+                pend["chain_V"].append(V)
+                if pend["chain_S"] is not None:
+                    pend["chain_S"].append(_summaries(target, th))
+                pend["accepted"].append(float(np.mean(take)))
+                pend["acc_prob"].append(float(np.mean(acc)))
+                pend["divergent"].append(int(np.sum(dv)))
+            else:
+                Vc = np.stack(pend["chain_V"], axis=1)                       # (M, P)
+                tau = tau_geyer_ims(Vc) if s.variance == "geyer_ims" else tau_tukey_hanning(Vc)
+                pend["taus"].append((P_now, tau))
+                if not s.fixed_P and not P_now > s.kappa * tau:
+                    if not np.isfinite(tau):
+                        stop(f"stage {stage}: tau of V undefined at P = {P_now} (incomplete stage)")
+                        break
+                    if s.max_chain_length is not None and 2 * P_now > int(s.max_chain_length):
+                        stop(f"stage {stage}: P = {P_now} <= kappa tau = {s.kappa * tau:.3g} and doubling exceeds "
+                             f"max_chain_length {s.max_chain_length} (incomplete stage)")
+                        break
+                    pend["P_target"] = 2 * P_now
+                else:
+                    pend["phase"] = "commit"
+        elif pend["phase"] == "commit":                      # ---- the new population, exactly once
+            P = len(pend["chain_theta"])
+            th = np.stack(pend["chain_theta"], axis=1)                       # (M, P, d): chain-major
+            seeds = pend["seeds"]
+            fam = np.bincount(st["roots"][seeds])
+            fam = fam[fam > 0] / M
+            rec = {"stage": stage, "beta_new": pend["beta_new"], "delta": pend["delta"],
+                   "ess_fraction": pend["ess_fraction"], "logR": pend["logR"],
+                   "log_Z": st["log_Z"] + pend["logR"], "band": k,
+                   "band_beta": None if target["band_betas"] is None else target["band_betas"][k],
+                   "n_distinct_seeds": int(len(np.unique(seeds))), "n_roots": int(len(fam)),
+                   "largest_family": float(fam.max()), "metric": pend["metric_info"], "pretuning": pend["pr_info"],
+                   "P": P, "taus": pend["taus"], "acceptance": float(np.mean(pend["accepted"])),
+                   "acc_prob": float(np.mean(pend["acc_prob"])), "divergent": int(np.sum(pend["divergent"])),
+                   "V_quantiles": np.percentile(np.concatenate(pend["chain_V"]), [5, 50, 95]),
+                   "seconds": pend["seconds"] + (time.time() - t_unit)}
+            st["theta"] = th.reshape(M * P, -1)
+            st["V"] = np.stack(pend["chain_V"], axis=1).reshape(M * P)
+            st["S"] = (None if pend["chain_S"] is None
+                       else np.stack(pend["chain_S"], axis=1).reshape(M * P, -1))
+            st["roots"] = np.repeat(st["roots"][seeds], P)
+            st["log_Z"] += pend["logR"]
+            st["beta"] = pend["beta_new"]
+            st["stage"] = stage
+            if s.pretuning != "fixed":
+                st["eps_max"] = pend["pr_info"]["eps_next"]
+                st["L_max"] = pend["pr_info"]["L_max_next"]
+            st["records"].append(rec)
+            st["pending"] = None
+            st["seconds"] += rec["seconds"]
+            _save(checkpoint_path, st)
+            units += 1
+            pr = rec["pretuning"]
+            _say(f"[smc] stage {stage:3d}: beta {st['beta']:.6g}, P {P} (tau {rec['taus'][-1][1]:.3g}), "
+                 f"acceptance {rec['acceptance']:.2f}"
+                 + ("" if pr.get("fixed") else f", eps* {pr['eps_next']:.3g}, L_max {pr['L_max_next']}")
+                 + f", seeds {rec['n_distinct_seeds']}, roots {rec['n_roots']}, log Z {st['log_Z']:.3f}, "
+                   f"{rec['seconds']:.1f} s", verbose, bar)
+            if bar is not None:
+                bar.update(1)
+                bar.set_postfix_str(f"beta {st['beta']:.4g}, P {P}")
+            continue
+        pend["seconds"] += time.time() - t_unit
+        # checkpoint at phase changes and block ends (a stop saves the partial block; replay is deterministic)
+        block_end = pend["phase"] == "chains" and len(pend["chain_theta"]) == pend["P_target"]
+        if pend["phase"] != phase_before or block_end:
+            _save(checkpoint_path, st)
+        units += 1
+    if st["status"] == "done":
+        _save(checkpoint_path, st)
+    if bar is not None:
+        bar.set_postfix_str(f"beta {st['beta']:.4g}, {st['status']}")
+        bar.close()
+    return st
+
+
+def final_population(st):
+    """The population of the last committed stage: ``theta`` ``(M P, ndim)`` chain-major (state m P + t is position
+    t of chain m, t = 0 its seed), equal ``weights``, ``chain``, ``position``, ``root``, ``V``, ``S``, ``log_Z``,
+    ``beta``. A correlated approximation to pi_beta, not independent draws."""
+    if not st["records"]:
+        raise SMCStop("no committed stage")
+    P = st["records"][-1]["P"]
+    n = len(st["V"])
+    M = n // P
+    return {"theta": st["theta"], "V": st["V"], "S": st["S"], "weights": np.full(n, 1.0 / n),
+            "chain": np.repeat(np.arange(M), P), "position": np.tile(np.arange(P), M), "root": st["roots"],
+            "log_Z": st["log_Z"], "beta": st["beta"], "P": P, "M": M, "complete": st["status"] == "done"}

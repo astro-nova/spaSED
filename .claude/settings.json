@@ -26,7 +26,15 @@
       "Read(//home/liza/miniconda3/pkgs/**)",
       "Bash(python3 -m py_compile tests/test_pipeline.py)",
       "Bash(python3 -m py_compile scripts/cells/mock1_pipeline_cell.py)",
-      "Read(//home/liza/software/qsogen/**)"
+      "Read(//home/liza/software/qsogen/**)",
+      "Bash(awk 'NR>=253 && NR<=520 && /return /' spased/fitting/jax_sampling.py)",
+      "Bash(awk -F: '$1>92 && $1<600')",
+      "Bash(python -m py_compile scripts/cells/smc_toy_cell.py)",
+      "Bash(sed -i 's/^c = np.sqrt\\(-np.log\\(WF\\\\[\"cess_target\"\\\\]\\)\\)$/c_cess = np.sqrt\\(-np.log\\(WF[\"cess_target\"]\\)\\)/; s/if b0 < 0.012\\) \\\\/ c$/if b0 < 0.012\\) \\\\/ c_cess/; s/if b1 > 0.012\\) \\\\/ c$/if b1 > 0.012\\) \\\\/ c_cess/' scripts/cells/smc_toy_cell.py)",
+      "Bash(grep -n \"c_cess\\\\|/ c$\" scripts/cells/smc_toy_cell.py)",
+      "Bash(grep -vn \"^\\\\s*#\\\\|^\\\\s*$\" spased/config/sampling.default.yaml)",
+      "Bash(python -m py_compile spased/dev/smc_mutation.py)",
+      "Bash(grep -n \"tests/dev/\\\\` tests the development modules\" CLAUDE.md)"
     ]
   }
 }

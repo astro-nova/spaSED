@@ -14,6 +14,9 @@ package (:mod:`spased.fitting`) never imports from here.
   tempered transitions. Every experiment cell and the modules below use it.
 - :mod:`.jax_st`: non-reversible simulated tempering (NRST), BAR helpers.
 - :mod:`.jax_umbrella`: umbrella windows, MBAR, origin labels, CV selection.
+- :mod:`.smc_mutation`: standalone waste-free SMC with adaptive HMC (Dau & Chopin
+  2022 + Buchholz, Chopin & Jacob 2021; design ``todo/smc_standalone_design.md``),
+  no replica-exchange driver; extensions (structured metric, slices) behind switches.
 - :mod:`.jax_smc`: adaptive tempered SMC, prior-only NUTS draws
   (``sample_joint_prior``), summary-distance region classifier.
 - :mod:`.jax_batched`: lockstep batched NUTS at fixed temperatures.
