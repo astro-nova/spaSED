@@ -63,7 +63,7 @@ __all__ = ["SMCSettings", "make_target", "scene_target", "run_smc", "final_popul
            "load_checkpoint", "mchain_autocovariance", "tau_geyer_ims", "tau_tukey_hanning",
            "median_regression_slope", "pretune_update", "ALGORITHM_VERSION"]
 
-ALGORITHM_VERSION = "2026-11-17b"
+ALGORITHM_VERSION = "2026-11-17c"
 
 _SWITCHES = {"metric": ("diagonal", "structured", "collective", "affine_dense"),
              "variance": ("geyer_ims", "tukey_hanning"),
@@ -142,10 +142,12 @@ class SMCSettings:
     # dense_max_ndim): theta = c + A z with A A^T = Sigma, Sigma^{-1} ~ Q (continuity, exact) + beta G (Gauss-Newton at
     # the population mean) on the complement of the collective subspace, and the population covariance on that
     # subspace (constant modes, shared parameters); reflections at the axis-aligned box with the metric
-    # (earliest collision, repeated). max_collisions: None (no cap, the reference; counts are reported) or a cap per
-    # drift beyond which the whole proposal is rejected (a production value to be chosen from measured counts);
-    # dense_max_ndim: memory / time guard of the dense validation metric.
-    max_collisions: Optional[int] = None
+    # (earliest collision, repeated). max_collisions: None (no cap, the reference; counts are reported), an int, or
+    # "ndim" (the number of free parameters): a cap per drift beyond which the whole proposal is rejected (exact: the
+    # admissible set is reversal-invariant). "ndim" is a provisional runtime safeguard chosen as a cost limit
+    # (2026-11-17, after a toy sweep stalled on three chains needing 7e3-1e5+ collisions), not a derived threshold;
+    # cap rejections are reported separately. dense_max_ndim: memory / time guard of the dense validation metric.
+    max_collisions: Optional[Union[int, str]] = None
     dense_max_ndim: int = 2000
     metric_rank: int = 16
     metric_cutoff: float = 2.0
@@ -164,6 +166,9 @@ class SMCSettings:
                                                           or self.slices):
             raise ValueError("coordinates='physical_reflective' supports metric='diagonal' or 'affine_dense' and no "
                              "radial slices; collective slices and independence proposals are allowed")
+        if self.max_collisions is not None and not (self.max_collisions == "ndim" or (
+                not isinstance(self.max_collisions, str) and int(self.max_collisions) >= 0)):
+            raise ValueError("max_collisions: None, 'ndim' or an int >= 0")
         if self.metric == "affine_dense" and self.coordinates != "physical_reflective":
             raise ValueError("metric='affine_dense' needs coordinates='physical_reflective'")
         if self.slices and self.variance != "tukey_hanning":
@@ -604,8 +609,9 @@ def _dense_ops(A):
 def _make_affine_reflective_hmc(target, div_thr, max_collisions):
     """Vmapped HMC transition in physical theta with an affine metric theta = c + A z (dense here: A lower
     triangular, A A^T = Sigma), per-chain (eps, L), reflections by :func:`affine_reflect_drift`, density
-    log q + beta V with no Jacobian terms (A is constant). VALIDATION ONLY (dense). Outputs as :func:`_make_hmc` plus
-    the transition's collision count; with a cap, a trajectory that would exceed it is rejected and flagged."""
+    log q + beta V with no Jacobian terms (A is constant). VALIDATION ONLY (dense). Outputs as :func:`_make_hmc`
+    (index 6 = energy divergence or cap) plus: 7 the transition's collisions, 8 those at zero elapsed time, 9 the
+    largest count in one drift, 10 the cap flag alone. With a cap, a trajectory that would exceed it is rejected."""
     cfg = target["slice"]
     if cfg is None:
         raise ValueError("metric='affine_dense': the target has no physical configuration (box, log q)")
@@ -627,30 +633,35 @@ def _make_affine_reflective_hmc(target, div_thr, max_collisions):
         H0 = -lp0 + 0.5 * jnp.sum(p0 * p0)
 
         def leap(i, carry):
-            z, p, th, lp, g, err, cap, nc, nz = carry
+            z, p, th, lp, g, err, cap, nc, nz, nmax = carry
             act = i < L
+            # a chain past its own L, or whose proposal is already capped (to be rejected), drifts for zero time:
+            # its collision loop exits at once instead of running in lockstep with the batch (review 2026-11-17)
+            go = act & ~cap
             p1 = p + 0.5 * eps * g
-            z1, p1, th1, n1, c1, n01 = affine_reflect_drift(z, p1, th, eps, ops["apply"], ops["row"], lo, hi,
-                                                            max_collisions, count_zero_steps=True)
+            z1, p1, th1, n1, c1, n01 = affine_reflect_drift(z, p1, th, jnp.where(go, eps, 0.0), ops["apply"],
+                                                            ops["row"], lo, hi, max_collisions, count_zero_steps=True)
             lp1, g1 = vg(z1)
             p1 = p1 + 0.5 * eps * g1
             e = (-lp1 + 0.5 * jnp.sum(p1 * p1)) - H0
             e = jnp.where(jnp.isnan(e), jnp.inf, e)
-            sel = lambda new, old: jnp.where(act, new, old)
+            sel = lambda new, old: jnp.where(go, new, old)
             return (sel(z1, z), sel(p1, p), sel(th1, th), sel(lp1, lp), sel(g1, g),
-                    sel(jnp.maximum(err, e), err), cap | (act & c1), nc + jnp.where(act, n1, 0),
-                    nz + jnp.where(act, n01, 0))
+                    sel(jnp.maximum(err, e), err), cap | (go & c1), nc + jnp.where(go, n1, 0),
+                    nz + jnp.where(go, n01, 0), jnp.maximum(nmax, jnp.where(go, n1, 0)))
 
-        zL, pL, _, lpL, _, err, cap, ncoll, nzero = jax.lax.fori_loop(
+        zero_i = jnp.zeros((), jnp.int32)
+        zL, pL, _, lpL, _, err, cap, ncoll, nzero, nmax = jax.lax.fori_loop(
             0, L_cap, leap, (z0, p0, theta, lp0, g0, jnp.zeros((), z0.dtype), jnp.zeros((), bool),
-                             jnp.zeros((), jnp.int32), jnp.zeros((), jnp.int32)))
+                             zero_i, zero_i, zero_i))
         dH = (-lpL + 0.5 * jnp.sum(pL * pL)) - H0
         dH = jnp.where(jnp.isnan(dH) | cap, jnp.inf, dH)
         acc_prob = jnp.exp(jnp.minimum(0.0, -dH))
         take = jnp.log(jax.random.uniform(k_u, dtype=z0.dtype)) < -dH
         jump2 = jnp.where(cap, 0.0, jnp.sum((zL - z0) ** 2))
         theta_new = jnp.where(take, jnp.clip(c + ops["apply"](zL), lo, hi), theta)
-        return theta_new, V_theta(theta_new), dH, acc_prob, jump2, take, (err > div_thr) | cap, ncoll, nzero
+        return (theta_new, V_theta(theta_new), dH, acc_prob, jump2, take, (err > div_thr) | cap, ncoll, nzero,
+                nmax, cap)
 
     return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, None, None, None, None)))
 
@@ -898,7 +909,8 @@ def _kernel(target, s, k, slices):
     """The stage's HMC kernel for the coordinates and metric in use."""
     if s.coordinates == "physical_reflective":
         if s.metric == "affine_dense":
-            return _compiled(target, "arhmc", s.max_collisions, False, s.divergence_threshold)
+            cap = int(target["ndim"]) if s.max_collisions == "ndim" else s.max_collisions
+            return _compiled(target, "arhmc", cap, False, s.divergence_threshold)
         return _compiled(target, "rhmc", None, False, s.divergence_threshold)
     return _compiled(target, "hmc", k, slices, s.divergence_threshold)
 
@@ -1297,6 +1309,11 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                             pend.setdefault("collisions", []).append(float(np.mean(out_h[7])))
                             if len(out_h) > 8:                # collisions after a zero-length step
                                 pend.setdefault("zero_collisions", []).append(float(np.mean(out_h[8])))
+                            if len(out_h) > 10:               # largest drift; cap rejections, per chain of the stage
+                                pend["max_drift_collisions"] = max(int(pend.get("max_drift_collisions", 0)),
+                                                                   int(np.max(out_h[9])))
+                                cb = pend.setdefault("cap_by_chain", np.zeros(M, np.int64))
+                                cb += np.asarray(out_h[10], bool)
                     elif blk == "S":
                         th, V, ne = _batched(_compiled(target, "cslice", int(s.collective_slice_max_steps)),
                                              [_chain_keys(s, stage, _R_SLICE_KEY, j, M),
@@ -1362,6 +1379,12 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                                                  else None),
                    "zero_collisions_per_transition": (float(np.mean(pend["zero_collisions"]))
                                                       if pend.get("zero_collisions") else None),
+                   "max_drift_collisions": pend.get("max_drift_collisions"),
+                   # cap rejections (also counted in "divergent"): total, chains rejected in >= 2 sweeps, worst chain
+                   "cap_rejections": (None if pend.get("cap_by_chain") is None else
+                                      {"total": int(pend["cap_by_chain"].sum()),
+                                       "chains_repeated": int(np.sum(pend["cap_by_chain"] >= 2)),
+                                       "max_per_chain": int(pend["cap_by_chain"].max())}),
                    "V_quantiles": np.percentile(np.concatenate(pend["chain_V"]), [5, 50, 95]),
                    "seconds": pend["seconds"] + (time.time() - t_unit)}
             st["theta"] = th.reshape(M * P, -1)

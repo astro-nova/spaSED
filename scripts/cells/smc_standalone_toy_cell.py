@@ -44,10 +44,15 @@ VARIANT = "affine_dense"
 # block (constant modes + shared parameters) replaced by the population covariance (block construction: the
 # collective marginal is exactly the population's, the contrasts keep their conditional curvature), no collision
 # cap (counts reported), no jitter (a non-positive-definite block stops the run). If it works: the scalable form next.
+# Run 2026-11-17: stage 1 fine (P 10, tau 0.88, acceptance 0.98, 25.8 s); stage 2's first sweep stalled: 3 of 256
+# chains needed 7e3 to 1e5+ collisions in one transition (the rest <= 17); cause under investigation.
+# VARIANT "affine_dense_cap": the same with max_collisions="ndim" per drift (provisional runtime safeguard, a cost
+# limit, not a derived threshold; whole proposal rejected; cap rejections reported separately; review 2026-11-17).
 _NAME = {"baseline": "smc_standalone_toy", "slices": "smc_standalone_toy_slices",
          "collective": "smc_standalone_toy_collective", "collective_indep": "smc_standalone_toy_collective_indep",
          "collective_cslices": "smc_standalone_toy_collective_cslices", "cslices": "smc_standalone_toy_cslices",
-         "physical": "smc_standalone_toy_physical", "affine_dense": "smc_standalone_toy_affine_dense"}
+         "physical": "smc_standalone_toy_physical", "affine_dense": "smc_standalone_toy_affine_dense",
+         "affine_dense_cap": "smc_standalone_toy_affine_dense_cap"}
 _VARIANT_SETTINGS = {"baseline": {}, "slices": {"slices": True, "variance": "tukey_hanning"},
                      "collective": {"metric": "collective", "chain_length_monitor": "V+collective+regions"},
                      "collective_indep": {"metric": "collective", "chain_length_monitor": "V+collective+regions",
@@ -57,7 +62,9 @@ _VARIANT_SETTINGS = {"baseline": {}, "slices": {"slices": True, "variance": "tuk
                      "cslices": {"chain_length_monitor": "V+collective+regions", "collective_slices": True},
                      "physical": {"coordinates": "physical_reflective", "chain_length_monitor": "V+collective+regions"},
                      "affine_dense": {"coordinates": "physical_reflective", "metric": "affine_dense",
-                                      "chain_length_monitor": "V+collective+regions"}}
+                                      "chain_length_monitor": "V+collective+regions"},
+                     "affine_dense_cap": {"coordinates": "physical_reflective", "metric": "affine_dense",
+                                          "chain_length_monitor": "V+collective+regions", "max_collisions": "ndim"}}
 SMC_S_CKPT = os.path.join(WORKDIR, _NAME[VARIANT] + ".pkl")
 SMC_S_WALL = os.path.join(WORKDIR, _NAME[VARIANT] + "_wall.json")
 S = sm.SMCSettings(seed=int(config.basic.seed), **_VARIANT_SETTINGS[VARIANT])   # documented defaults otherwise
@@ -101,10 +108,14 @@ def stage_table(st):
         met = (f"{mi['kind']}" + (f" ev {min(ev):.2g}..{max(ev):.2g}" if ev else "")
                + (" FALLBACK" if mi.get("fallback") else ""))
         coll = r.get("collisions_per_transition")
+        capr = r.get("cap_rejections")
         print(f"{r['stage']:5d}  {r['beta_new']:.4e}  {r['P']:3d} {r['taus'][-1][1]:5.2f}  {lim:>18s}  "
               f"{pr.get('eps_next', np.nan):.3g}  {pr.get('selected_mean_L', np.nan):6.1f}  {r['acceptance']:.2f}  "
               f"{r['n_distinct_seeds']:5d} {r['n_roots']:5d}  {r['log_Z']:10.3f}  {r['seconds']:6.1f}  {met}"
-              + ("" if coll is None else f"  collisions/transition {coll:.1f}"))
+              + ("" if coll is None else f"  collisions/transition {coll:.1f}, max/drift {r.get('max_drift_collisions')}")
+              + ("" if capr is None else f", cap rejections {capr['total']} (chains repeated {capr['chains_repeated']}, "
+                                         f"worst {capr['max_per_chain']}), energy divergences "
+                                         f"{r['divergent'] - capr['total']}"))
 
 
 # %% [S1] bounded feasibility run and projection (GPU, cap S1_CAP_H)

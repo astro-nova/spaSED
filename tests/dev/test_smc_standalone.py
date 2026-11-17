@@ -644,7 +644,7 @@ def tilted_box_target(tag="tilted", mu=(0.15, 0.1), sds=(0.2, 0.3), rho=0.9):
     return t
 
 
-@pytest.mark.parametrize("cap", [None, 0])
+@pytest.mark.parametrize("cap", [None, 0, "ndim"])
 def test_affine_reflective_hmc_tilted_gaussian_in_a_box(cap):
     t = tilted_box_target(tag=f"tilted-{cap}")
     s = SMCSettings(n_seeds=128, batch_size=128, coordinates="physical_reflective", metric="affine_dense",
@@ -659,8 +659,22 @@ def test_affine_reflective_hmc_tilted_gaussian_in_a_box(cap):
     assert np.all((v / tr["var"] > 0.75) & (v / tr["var"] < 1.33)), (v, tr["var"])
     last = st["records"][-1]
     assert last["metric"]["kind"].startswith("affine") and last["collisions_per_transition"] is not None
-    if cap is not None:                                    # cap 0: any wall contact rejects the proposal; still exact
-        assert sum(r["divergent"] for r in st["records"]) > 0
+    if cap is not None:                                    # cap rejections recorded separately; still exact
+        capr = [r["cap_rejections"] for r in st["records"]]
+        assert all(c is not None for c in capr)
+        assert all(c["total"] <= r["divergent"] for c, r in zip(capr, st["records"]))
+        bound = 0 if cap == 0 else 2                         # "ndim": 2 collisions per drift on this target
+        assert all(r["max_drift_collisions"] <= bound + 1 for r in st["records"])
+    if cap == 0:                                           # any wall contact rejects the proposal
+        assert sum(r["cap_rejections"]["total"] for r in st["records"]) > 0
+
+
+def test_max_collisions_setting():
+    SMCSettings(coordinates="physical_reflective", metric="affine_dense", max_collisions="ndim")
+    SMCSettings(coordinates="physical_reflective", metric="affine_dense", max_collisions=0)
+    for bad in ("all", -1):
+        with pytest.raises(ValueError):
+            SMCSettings(coordinates="physical_reflective", metric="affine_dense", max_collisions=bad)
 
 
 def gmrf_box_target(n=4, sigma=0.15, s_lo=0.4, s_hi=0.8, center=0.4, tag="gmrf"):
