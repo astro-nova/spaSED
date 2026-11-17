@@ -545,6 +545,217 @@ def test_physical_coordinates_with_slices_and_resume(tmp_path):
         _same_run(st, full)
 
 
+# ---------------------------------------------------------------------------
+# option 3: affine metric in physical theta with reflections (dense validation)
+# ---------------------------------------------------------------------------
+
+def test_affine_reflect_drift_reversible_and_in_the_box():
+    from spased.dev.smc_mutation import affine_reflect_drift, _dense_ops
+    rng = np.random.default_rng(0)
+    A = np.tril(rng.normal(size=(3, 3)) * 0.3) + np.diag([0.6, 0.5, 0.4])
+    ops = _dense_ops(jnp.asarray(A, jnp.float32))
+    lo, hi = jnp.zeros(3), jnp.ones(3)
+    for trial in range(20):
+        th0 = rng.uniform(0.1, 0.9, 3)
+        z0 = np.linalg.solve(A, th0)
+        p0 = rng.normal(size=3) * 2
+        z1, p1, th1, n1, cap1 = affine_reflect_drift(jnp.asarray(z0, jnp.float32), jnp.asarray(p0, jnp.float32),
+                                                     jnp.asarray(th0, jnp.float32), 3.0, ops["apply"], ops["row"],
+                                                     lo, hi)
+        th1, z1, p1 = np.asarray(th1), np.asarray(z1), np.asarray(p1)
+        assert not bool(cap1)
+        assert np.all((th1 >= -1e-5) & (th1 <= 1 + 1e-5))
+        np.testing.assert_allclose(th1, A @ z1, atol=1e-4)            # tracked theta = A z
+        np.testing.assert_allclose(np.linalg.norm(p1), np.linalg.norm(p0), rtol=1e-5)
+        z2, p2, th2, n2, _ = affine_reflect_drift(jnp.asarray(z1), -jnp.asarray(p1), jnp.asarray(th1), 3.0,
+                                                  ops["apply"], ops["row"], lo, hi)
+        np.testing.assert_allclose(np.asarray(z2), z0, atol=2e-4)       # reversible
+        np.testing.assert_allclose(-np.asarray(p2), p0, atol=2e-4)
+        assert int(n2) == int(n1)                                       # same collisions backwards
+    # a cap below the needed count marks the drift
+    z0 = np.linalg.solve(A, np.full(3, 0.5))
+    *_, n_free, _ = affine_reflect_drift(jnp.asarray(z0, jnp.float32), jnp.full(3, 3.0), jnp.full(3, 0.5), 5.0,
+                                         ops["apply"], ops["row"], lo, hi)
+    assert int(n_free) > 2
+    *_, n_cap, capped = affine_reflect_drift(jnp.asarray(z0, jnp.float32), jnp.full(3, 3.0), jnp.full(3, 0.5), 5.0,
+                                             ops["apply"], ops["row"], lo, hi, max_collisions=2)
+    assert bool(capped) and int(n_cap) == 3                             # stops at the first collision beyond 2
+    *_, n_ok, capped_ok = affine_reflect_drift(jnp.asarray(z0, jnp.float32), jnp.full(3, 3.0), jnp.full(3, 0.5),
+                                               5.0, ops["apply"], ops["row"], lo, hi, max_collisions=int(n_free))
+    assert not bool(capped_ok) and int(n_ok) == int(n_free)             # exactly the cap: allowed
+
+
+def test_affine_metric_keeps_the_population_covariance_of_the_collective_block():
+    from spased.dev.smc_mutation import affine_dense_covariance
+    rng = np.random.default_rng(1)
+    d, k = 7, 2
+    Mx = rng.normal(size=(d, d))
+    H0 = Mx @ Mx.T + d * np.eye(d)                                       # couples collective and contrasts
+    U, _ = np.linalg.qr(rng.normal(size=(d, d)))
+    S, C = U[:, :k], U[:, k:]
+    assert np.linalg.norm(S.T @ H0 @ C) > 1.0                            # E != 0
+    Cm = rng.normal(size=(k, k))
+    Ca = Cm @ Cm.T + 0.5 * np.eye(k)
+    Sigma, rep = affine_dense_covariance(H0, S, C, Ca)
+    np.testing.assert_allclose(S.T @ Sigma @ S, Ca, rtol=1e-9, atol=1e-12)          # marginal = population
+    P = np.linalg.inv(Sigma)
+    np.testing.assert_allclose(C.T @ P @ C, C.T @ H0 @ C, rtol=1e-8)                # contrasts: D kept
+    np.testing.assert_allclose(S.T @ P @ C, S.T @ H0 @ C, rtol=1e-8, atol=1e-8)     # coupling E kept
+    assert rep["coupling_norm"] > 1.0 and rep["collective_condition"] >= 1.0
+    with pytest.raises(SMCStop):                                         # rank-deficient population block
+        affine_dense_covariance(H0, S, C, np.outer([1.0, 2.0], [1.0, 2.0]))
+    with pytest.raises(SMCStop):                                         # non-positive-definite contrasts
+        affine_dense_covariance(-H0, S, C, Ca)
+
+
+def tilted_box_target(tag="tilted", mu=(0.15, 0.1), sds=(0.2, 0.3), rho=0.9):
+    """Uniform prior on [0, 1]^2; V = normalized Gaussian log likelihood with correlation rho, centred near a
+    corner; weighted predictions R (theta - mu) with R^T R = the Gaussian's precision. Both coordinates are
+    collective directions, so the population sets the whole metric (with no continuity prior, the conditional scale
+    from beta G alone is far wider than the box near beta = 0; the coupled case is in the field test and the unit
+    test). Truth by quadrature."""
+    mu = np.asarray(mu, float)
+    Cov = np.array([[sds[0] ** 2, rho * sds[0] * sds[1]], [rho * sds[0] * sds[1], sds[1] ** 2]])
+    Pm = np.linalg.inv(Cov)
+    R = np.linalg.cholesky(Pm).T
+    lognorm = -0.5 * np.log(np.linalg.det(2 * np.pi * Cov))
+    Pj, Rj, muj = jnp.asarray(Pm, jnp.float32), jnp.asarray(R, jnp.float32), jnp.asarray(mu, jnp.float32)
+
+    def V(th):
+        r = th - muj
+        return -0.5 * r @ Pj @ r + lognorm
+
+    lo, hi = 1e-6, 1.0 - 1e-6
+    band = {"to_u": lambda th: th, "to_theta": lambda u: u, "parts": lambda u: (jnp.zeros((), u.dtype), V(u))}
+    cfg = {"patterns": jnp.eye(2, dtype=jnp.float32), "n_per": 1, "width": jnp.asarray(0.5, jnp.float32),
+           "max_steps": 8, "lo": jnp.full(2, lo, jnp.float32), "hi": jnp.full(2, hi, jnp.float32),
+           "phys_log_ref": lambda th: jnp.zeros((), th.dtype)}
+    t = make_target([band], V, lambda rng, n: rng.uniform(lo, hi, size=(n, 2)), 2, fingerprint=tag, slice_cfg=cfg,
+                    collective={"names": ["x0", "x1"], "directions": np.eye(2)},
+                    metric_parts={"continuity": [], "weighted_predictions": lambda th: Rj @ (th - muj)})
+    g = (np.arange(1200) + 0.5) / 1200
+    X, Y = np.meshgrid(g, g, indexing="ij")
+    Rr = np.stack([X - mu[0], Y - mu[1]], -1)
+    dens = np.exp(-0.5 * np.einsum("...i,ij,...j->...", Rr, Pm, Rr) + lognorm)
+    Z = dens.mean()
+    m = np.array([(dens * X).mean(), (dens * Y).mean()]) / Z
+    v = np.array([(dens * X ** 2).mean(), (dens * Y ** 2).mean()]) / Z - m ** 2
+    t["truth"] = {"log_Z": np.log(Z), "mean": m, "var": v}
+    return t
+
+
+@pytest.mark.parametrize("cap", [None, 0])
+def test_affine_reflective_hmc_tilted_gaussian_in_a_box(cap):
+    t = tilted_box_target(tag=f"tilted-{cap}")
+    s = SMCSettings(n_seeds=128, batch_size=128, coordinates="physical_reflective", metric="affine_dense",
+                    chain_length_monitor="V+collective", max_collisions=cap, seed=17)
+    st = run_smc(t, s, progress=False, verbose=0)
+    assert st["status"] == "done"
+    tr = t["truth"]
+    pop = final_population(st)
+    assert abs(st["log_Z"] - tr["log_Z"]) < 0.2, (st["log_Z"], tr["log_Z"])
+    m, v = pop["theta"].mean(0), pop["theta"].var(0)
+    assert np.all(np.abs(m - tr["mean"]) < 0.02), (m, tr["mean"])
+    assert np.all((v / tr["var"] > 0.75) & (v / tr["var"] < 1.33)), (v, tr["var"])
+    last = st["records"][-1]
+    assert last["metric"]["kind"].startswith("affine") and last["collisions_per_transition"] is not None
+    if cap is not None:                                    # cap 0: any wall contact rejects the proposal; still exact
+        assert sum(r["divergent"] for r in st["records"]) > 0
+
+
+def gmrf_box_target(n=4, sigma=0.15, s_lo=0.4, s_hi=0.8, center=0.4, tag="gmrf"):
+    """A 4 x 4 field on [0, 1]: continuity prior (sigma) x the box, exact draws by rejection (uniform level on a
+    covering range plus mean-zero GMRF contrasts); weak per-pixel likelihood around ``center`` (sd s_lik). The
+    constant mode is set by the box and the likelihood only. Per-pixel likelihood widths s_lo .. s_hi make G
+    non-uniform, so the level couples to the contrasts (E != 0). Reference at beta = 1 by importance weights of exact
+    draws (log Z = log E_q[e^V])."""
+    d = n * n
+    s_lik = np.linspace(s_lo, s_hi, d)
+    s_j = jnp.asarray(s_lik, jnp.float32)
+    idx = np.arange(d).reshape(n, n, 1)
+    tmp = {"metric_parts": {"continuity": [{"idx": idx, "prec": np.array([1 / sigma ** 2])}]}}
+    from spased.dev.smc_mutation import _continuity_dense
+    Qm = _continuity_dense(tmp, d)
+    ev, Ev = np.linalg.eigh(Qm)
+    nz = ev > 1e-9 * ev.max()
+    lo, hi = 1e-6, 1.0 - 1e-6
+    Qj = jnp.asarray(Qm, jnp.float32)
+
+    def draw(rng, m):
+        out = []
+        while sum(len(o) for o in out) < m:
+            k = 4 * m
+            lev = rng.uniform(-1.0, 2.0, size=(k, 1))
+            cz = (rng.normal(size=(k, int(nz.sum()))) / np.sqrt(ev[nz])) @ Ev[:, nz].T
+            x = lev + cz
+            out.append(x[np.all((x > lo) & (x < hi), axis=1)])
+        return np.concatenate(out)[:m]
+
+    lnorm = -float(np.sum(np.log(s_lik * np.sqrt(2 * np.pi))))
+
+    def V(th):
+        return jnp.sum(-0.5 * ((th - center) / s_j) ** 2) + lnorm
+
+    band = {"to_u": lambda th: th, "to_theta": lambda u: u,
+            "parts": lambda u: (-0.5 * u @ Qj @ u, V(u))}
+    cfg = {"patterns": jnp.eye(d, dtype=jnp.float32), "n_per": 1, "width": jnp.asarray(0.5, jnp.float32),
+           "max_steps": 8, "lo": jnp.full(d, lo, jnp.float32), "hi": jnp.full(d, hi, jnp.float32),
+           "phys_log_ref": lambda th: -0.5 * th @ Qj @ th}
+    t = make_target([band], V, draw, d, fingerprint=tag, slice_cfg=cfg,
+                    collective={"names": ["level"], "directions": np.ones((1, d))},
+                    metric_parts={"continuity": [{"idx": idx, "prec": np.array([1 / sigma ** 2])}],
+                                  "weighted_predictions": lambda th: (th - center) / s_j})
+    ref = draw(np.random.default_rng(123), 60000)
+    lv = -0.5 * np.sum(((ref - center) / s_lik) ** 2, 1) + lnorm
+    w = np.exp(lv - lv.max())
+    w /= w.sum()
+    level = ref.mean(1)
+    contrast = ref[:, 0] - ref[:, -1]
+    t["truth"] = {"log_Z": float(np.log(np.mean(np.exp(lv - lv.max()))) + lv.max()),
+                  "level_mean": float(w @ level), "level_var": float(w @ level ** 2 - (w @ level) ** 2),
+                  "contrast_var": float(w @ contrast ** 2 - (w @ contrast) ** 2)}
+    return t
+
+
+def test_affine_reflective_hmc_continuity_field_in_a_box():
+    t = gmrf_box_target()
+    s = SMCSettings(n_seeds=128, batch_size=128, coordinates="physical_reflective", metric="affine_dense",
+                    chain_length_monitor="V+collective", seed=18)
+    st = run_smc(t, s, progress=False, verbose=0)
+    assert st["status"] == "done"
+    tr = t["truth"]
+    th = final_population(st)["theta"].astype(float)
+    assert abs(st["log_Z"] - tr["log_Z"]) < 0.15, (st["log_Z"], tr["log_Z"])
+    level, contrast = th.mean(1), th[:, 0] - th[:, -1]
+    assert abs(level.mean() - tr["level_mean"]) < 0.02, (level.mean(), tr["level_mean"])
+    assert 0.7 < level.var() / tr["level_var"] < 1.4, (level.var(), tr["level_var"])
+    assert 0.7 < contrast.var() / tr["contrast_var"] < 1.4, (contrast.var(), tr["contrast_var"])
+    for r in st["records"]:                                # the metric keeps the population's level covariance
+        assert r["metric"]["rank_collective"] == 1 and r["metric"]["fallback"] is None
+        assert r["metric"]["coupling_norm"] > 0.0             # level and contrasts coupled through G
+
+
+def test_affine_reflective_resume_equals_uninterrupted(tmp_path):
+    s = SMCSettings(n_seeds=16, batch_size=16, initial_chain_length=4, coordinates="physical_reflective",
+                    metric="affine_dense", chain_length_monitor="V+collective", seed=19)
+    full = run_smc(tilted_box_target(tag="ar"), s, progress=False, verbose=0)
+    for k in (4, 9, 15):
+        path = str(tmp_path / f"ar_{k}.pkl")
+        run_smc(tilted_box_target(tag="ar"), s, checkpoint_path=path, stop_after=k, progress=False, verbose=0)
+        st = run_smc(tilted_box_target(tag="ar"), s, checkpoint_path=path, progress=False, verbose=0)
+        _same_run(st, full)
+
+
+def test_affine_dense_is_validation_only():
+    with pytest.raises(ValueError):
+        SMCSettings(metric="affine_dense")                               # needs physical coordinates
+    t = tilted_box_target(tag="cap-nd")
+    s = SMCSettings(n_seeds=8, batch_size=8, initial_chain_length=4, coordinates="physical_reflective",
+                    metric="affine_dense", dense_max_ndim=1)
+    st = run_smc(t, s, progress=False, verbose=0)
+    assert st["status"].startswith("stopped") and "validation tool" in st["status"]
+
+
 def test_physical_coordinates_refuse_unsupported_metrics():
     with pytest.raises(ValueError):
         SMCSettings(coordinates="physical_reflective", metric="collective")
