@@ -258,7 +258,8 @@ def pretune_update(eps, L, dH, acc_prob, jump2, L_max, s):
     below = absE < target
     eps_emp = float(eps[below].max()) if below.any() else float(eps.max())
     eps_next = max(eps_reg, eps_emp) if np.isfinite(eps_reg) else eps_emp
-    score = np.asarray(jump2, float) * np.clip(np.asarray(acc_prob, float), 0.0, 1.0) / L
+    with np.errstate(invalid="ignore", over="ignore"):              # inf jump x zero acceptance -> score 0
+        score = np.asarray(jump2, float) * np.clip(np.asarray(acc_prob, float), 0.0, 1.0) / L
     score = np.where(np.isfinite(score) & (score > 0), score, 0.0)
     tot = score.sum()
     if not tot > 0:
@@ -597,9 +598,10 @@ def _stage_metric(target, s, st, pend):
         Du = np.asarray(_compiled(target, "jvp", k)(jnp.asarray(th_bar, _float_dtype()),
                                                      jnp.asarray(D, _float_dtype())), np.float64)
         Dx = Du / sig[None, :]
-        Q, R = np.linalg.qr(Dx.T)
-        keep = np.abs(np.diag(R)) > 1e-8 * np.abs(np.diag(R)).max()
-        Q = Q[:, keep]
+        # orthonormal basis of the subspace the directions span (its rank may be below k, e.g. k > ndim or
+        # dependent directions); basis vectors do not correspond one-to-one to the named directions
+        Qs, sv, _ = np.linalg.svd(Dx.T, full_matrices=False)
+        Q = Qs[:, sv > 1e-8 * sv.max()]
         Ux = (np.asarray(U_all, np.float64) - W @ np.asarray(U_all, np.float64)) / sig[None, :]
         Y = Ux @ Q
         Ck = (Y * W[:, None]).T @ Y / max(1.0 - np.sum(W ** 2), 1e-300)
@@ -608,7 +610,7 @@ def _stage_metric(target, s, st, pend):
             Um = (Q @ Wv).astype(np.float32)
             sm = (np.sqrt(lam) - 1.0).astype(np.float32)
             info.update(kind="collective", rank=int(Q.shape[1]), eigenvalues=lam.tolist(),
-                        directions=list(np.asarray(target["collective"]["names"])[keep]))
+                        directions=list(target["collective"]["names"]))
         else:
             info.update(fallback=f"collective metric not fitted (eigenvalues {lam.tolist()}); Buchholz diagonal "
                                  "used")
