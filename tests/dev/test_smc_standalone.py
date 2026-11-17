@@ -457,6 +457,101 @@ def test_resume_with_all_blocks_equals_uninterrupted(tmp_path):
         _same_run(st, full)
 
 
+def test_reflect_drift_folds_and_is_reversible():
+    from spased.dev.smc_mutation import reflect_drift
+    a, b = jnp.zeros(1), jnp.ones(1)
+    z, p = reflect_drift(jnp.array([0.9]), jnp.array([1.0]), 0.3, a, b)        # one bounce at 1
+    np.testing.assert_allclose([float(z[0]), float(p[0])], [0.8, -1.0], atol=1e-6)
+    z, p = reflect_drift(jnp.array([0.5]), jnp.array([1.0]), 2.3, a, b)        # bounces at 1 (t 0.5) and 0 (t 1.5)
+    np.testing.assert_allclose([float(z[0]), float(p[0])], [0.8, 1.0], atol=1e-6)   # then up to 0.8, moving up
+    inf = jnp.array([jnp.inf])
+    z, p = reflect_drift(jnp.array([0.1]), jnp.array([-1.0]), 0.3, a, inf)     # lower wall only
+    np.testing.assert_allclose([float(z[0]), float(p[0])], [0.2, 1.0], atol=1e-6)
+    z, p = reflect_drift(jnp.array([3.0]), jnp.array([-1.0]), 0.3, -inf, inf)  # no walls
+    np.testing.assert_allclose([float(z[0]), float(p[0])], [2.7, -1.0], atol=1e-6)
+    rng = np.random.default_rng(0)                                              # reversibility, many bounces
+    lo, hi = jnp.asarray(rng.uniform(-2, 0, 50)), jnp.asarray(rng.uniform(0.5, 2, 50))
+    z0 = jnp.asarray(rng.uniform(np.asarray(lo), np.asarray(hi)))
+    p0 = jnp.asarray(rng.normal(size=50) * 3)
+    z1, p1 = reflect_drift(z0, p0, 1.7, lo, hi)
+    assert np.all((np.asarray(z1) >= np.asarray(lo)) & (np.asarray(z1) <= np.asarray(hi)))
+    np.testing.assert_allclose(np.abs(np.asarray(p1)), np.abs(np.asarray(p0)))   # speed preserved
+    z2, p2 = reflect_drift(z1, -p1, 1.7, lo, hi)
+    np.testing.assert_allclose(np.asarray(z2), np.asarray(z0), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(-p2), np.asarray(p0), atol=1e-5)
+
+
+def truncated_gaussian_target(d=4, mu=0.1, sd=0.15, tag="trunc"):
+    """Uniform prior on [0, 1]^d (exact draws), V = normalized Gaussian log likelihood (mean mu, sd sd): the
+    posterior is a truncated normal per coordinate, piled against the lower wall; log Z = d log(Phi((1 - mu) / sd)
+    - Phi(-mu / sd)). The move box is the prior box pulled in by 1e-6 (as for scenes)."""
+    from scipy.stats import truncnorm
+
+    def V(th):
+        return jnp.sum(-0.5 * ((th - mu) / sd) ** 2) - d * np.log(sd * np.sqrt(2 * np.pi))
+
+    lo, hi = 1e-6, 1.0 - 1e-6
+    band = {"to_u": lambda th: th, "to_theta": lambda u: u, "parts": lambda u: (jnp.zeros((), u.dtype), V(u))}
+    cfg = {"patterns": jnp.eye(d, dtype=jnp.float32), "n_per": 1, "width": jnp.asarray(0.5, jnp.float32),
+           "max_steps": 8, "lo": jnp.full(d, lo, jnp.float32), "hi": jnp.full(d, hi, jnp.float32),
+           "phys_log_ref": lambda th: jnp.zeros((), th.dtype)}
+    t = make_target([band], V, lambda rng, n: rng.uniform(lo, hi, size=(n, d)), d, fingerprint=tag, slice_cfg=cfg,
+                    collective={"names": ["level"], "directions": np.ones((1, d))})
+    tn = truncnorm((0 - mu) / sd, (1 - mu) / sd, loc=mu, scale=sd)
+    t["truth"] = {"log_Z": d * np.log(norm.cdf((1 - mu) / sd) - norm.cdf(-mu / sd)), "mean": tn.mean(),
+                  "var": tn.var()}
+    return t
+
+
+def test_reflective_hmc_conserves_energy_at_the_walls():
+    t = truncated_gaussian_target(d=3, tag="trunc-energy")
+    kern = _compiled(t, "rhmc", None, False, 1000.0)
+    n = 32
+    keys = jax.vmap(lambda i: jax.random.fold_in(jax.random.PRNGKey(4), i))(jnp.arange(n))
+    th = np.random.default_rng(1).uniform(0.01, 0.2, size=(n, 3)).astype(np.float32)
+    metric = (np.full(3, 0.1, np.float32), np.full(3, 0.1, np.float32), np.zeros(1, np.float32))
+    out = _hmc_call(kern, keys, th, np.full(n, 0.01), np.full(n, 200), 1.0, metric, 32)   # long, small steps
+    theta_new, V, dH, acc = out[0], out[1], out[2], out[3]
+    assert np.all((theta_new >= 0) & (theta_new <= 1))
+    assert np.median(np.abs(dH)) < 0.01 and np.mean(acc) > 0.95       # reflections keep the energy
+
+
+def test_reflective_physical_hmc_truncated_gaussian():
+    t = truncated_gaussian_target(d=4)
+    s = SMCSettings(n_seeds=128, batch_size=128, coordinates="physical_reflective", seed=15)
+    assert not s.is_baseline
+    st = run_smc(t, s, progress=False, verbose=0)
+    assert st["status"] == "done"
+    assert all(r["metric"]["kind"] == "physical diagonal" for r in st["records"])
+    tr = t["truth"]
+    pop = final_population(st)
+    assert np.all((pop["theta"] > 0) & (pop["theta"] < 1))
+    assert abs(st["log_Z"] - tr["log_Z"]) < 0.3, (st["log_Z"], tr["log_Z"])
+    m, v = pop["theta"].mean(0), pop["theta"].var(0)
+    assert np.all(np.abs(m - tr["mean"]) < 0.02), (m, tr["mean"])
+    assert np.all((v / tr["var"] > 0.75) & (v / tr["var"] < 1.33)), (v, tr["var"])
+
+
+def test_physical_coordinates_with_slices_and_resume(tmp_path):
+    s = SMCSettings(n_seeds=16, batch_size=16, initial_chain_length=4, coordinates="physical_reflective",
+                    collective_slices=True, chain_length_monitor="V+collective", seed=16)
+    full = run_smc(truncated_gaussian_target(d=2, tag="tp"), s, progress=False, verbose=0)
+    assert full["status"] == "done"
+    for k in (4, 9, 15):
+        path = str(tmp_path / f"tp_{k}.pkl")
+        run_smc(truncated_gaussian_target(d=2, tag="tp"), s, checkpoint_path=path, stop_after=k, progress=False,
+                verbose=0)
+        st = run_smc(truncated_gaussian_target(d=2, tag="tp"), s, checkpoint_path=path, progress=False, verbose=0)
+        _same_run(st, full)
+
+
+def test_physical_coordinates_refuse_unsupported_metrics():
+    with pytest.raises(ValueError):
+        SMCSettings(coordinates="physical_reflective", metric="collective")
+    with pytest.raises(ValueError):
+        SMCSettings(coordinates="physical_reflective", slices=True, variance="tukey_hanning")
+
+
 def test_structured_metric_switch_runs():
     t = gaussian_target(d=4)
     s = SMCSettings(n_seeds=64, batch_size=64, metric="structured", metric_rank=2, seed=3)

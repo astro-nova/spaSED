@@ -58,7 +58,7 @@ import jax.numpy as jnp
 from ..utils.jax_dtype import float_dtype as _float_dtype
 from .jax_smc2 import SMCStop, next_beta, reweight, multinomial_resample, systematic_resample
 
-__all__ = ["SMCSettings", "make_target", "scene_target", "run_smc", "final_population",
+__all__ = ["SMCSettings", "make_target", "scene_target", "run_smc", "final_population", "reflect_drift",
            "load_checkpoint", "mchain_autocovariance", "tau_geyer_ims", "tau_tukey_hanning",
            "median_regression_slope", "pretune_update", "ALGORITHM_VERSION"]
 
@@ -69,7 +69,8 @@ _SWITCHES = {"metric": ("diagonal", "structured", "collective"),
              "pretuning": ("buchholz_pr", "fixed"),
              "seed_selection": ("multinomial", "systematic"),
              "chain_length_monitor": ("V", "V+collective", "V+collective+regions"),
-             "independence": ("off", "always", "until_zero")}
+             "independence": ("off", "always", "until_zero"),
+             "coordinates": ("sampler", "physical_reflective")}
 
 # purposes of the counter-based random streams (seed, stage, purpose, index)
 _R_INIT, _R_SELECT, _R_PILOT, _R_PILOT_KEY, _R_SWEEP, _R_SWEEP_KEY, _R_INDEP, _R_ORDER, _R_SLICE_KEY = range(9)
@@ -130,6 +131,12 @@ class SMCSettings:
     # the project's earlier slice default, to be confirmed) and shrinkage. Random axis order per sweep.
     collective_slices: bool = False
     collective_slice_max_steps: int = 8
+    # coordinates of the HMC transition (extension; added 2026-11-17): "sampler" = the preconditioner bands'
+    # unconstrained coordinates (bijections + amplitude map, with their log-Jacobians); "physical_reflective" =
+    # physical theta with Buchholz's diagonal metric (per-coordinate scale from the weighted population) and exact
+    # reflections at the prior box (Neal 2011, sec. 5.1): no Jacobian terms (the toy's energy limit came entirely
+    # from them, history 2026-11-17)
+    coordinates: str = "sampler"
     metric_rank: int = 16
     metric_cutoff: float = 2.0
     metric_max_stretch: float = 30.0
@@ -143,6 +150,9 @@ class SMCSettings:
         for k, allowed in _SWITCHES.items():
             if getattr(self, k) not in allowed:
                 raise ValueError(f"{k}={getattr(self, k)!r}: one of {allowed}")
+        if self.coordinates == "physical_reflective" and (self.metric != "diagonal" or self.slices):
+            raise ValueError("coordinates='physical_reflective' supports metric='diagonal' (axis-aligned walls) and no "
+                             "radial slices; collective slices and independence proposals are allowed")
         if self.slices and self.variance != "tukey_hanning":
             raise ValueError("slices=True makes the mutation kernel nonreversible: Geyer's estimator does not apply; "
                              "set variance='tukey_hanning' (design §4)")
@@ -187,7 +197,8 @@ class SMCSettings:
         return (self.metric == "diagonal" and not self.slices and self.variance == "geyer_ims"
                 and self.pretuning == "buchholz_pr" and not self.fixed_P
                 and self.seed_selection == "multinomial" and self.chain_length_monitor == "V"
-                and self.independence == "off" and not self.collective_slices)
+                and self.independence == "off" and not self.collective_slices
+                and self.coordinates == "sampler")
 
     def to_dict(self):
         return dataclasses.asdict(self)
@@ -433,6 +444,74 @@ def _slice_finish(key, theta, b, cfg, V_theta):
     return theta, v
 
 
+def reflect_drift(z, p, eps, a, b):
+    """Exact drift ``z + eps p`` inside the box [a, b] with elastic reflections at the walls, per coordinate
+    (axis-aligned walls separate): the position folds back into the interval and the momentum flips once per
+    bounce. Infinite bounds: no wall on that side. Volume-preserving and reversible (Neal 2011, sec. 5.1)."""
+    y = z + eps * p
+    fin_a, fin_b = jnp.isfinite(a), jnp.isfinite(b)
+    both = fin_a & fin_b
+    w = jnp.where(both, b - a, 1.0)
+    m = jnp.mod(jnp.where(both, y - a, 0.0), 2.0 * w)
+    fold = m > w
+    z_both = a + jnp.where(fold, 2.0 * w - m, m)
+    p_both = jnp.where(fold, -p, p)
+    lo_hit = fin_a & ~fin_b & (y < a)                     # one wall below
+    hi_hit = fin_b & ~fin_a & (y > b)                     # one wall above
+    z_one = jnp.where(lo_hit, 2.0 * a - y, jnp.where(hi_hit, 2.0 * b - y, y))
+    p_one = jnp.where(lo_hit | hi_hit, -p, p)
+    return jnp.where(both, z_both, z_one), jnp.where(both, p_both, p_one)
+
+
+def _make_reflective_hmc(target, div_thr):
+    """Vmapped HMC transition in physical theta with per-chain (eps, L): coordinates z = (theta - c) / sig
+    (Buchholz's diagonal metric, centred at the population mean c for float32 precision), leapfrog with exact
+    reflections at the prior box (the move box, a hair inside the bounds), density log q(theta) + beta V(theta)
+    with no Jacobian terms. Same outputs as :func:`_make_hmc` (dH, jump2 of the proposal)."""
+    cfg = target["slice"]
+    if cfg is None:
+        raise ValueError("coordinates='physical_reflective': the target has no physical configuration (box, log q)")
+    V_theta, log_q = target["V_theta"], cfg["phys_log_ref"]
+    lo, hi = cfg["lo"], cfg["hi"]
+
+    def one(key, theta, eps, L, L_cap, b, sig, c, _unused):
+        a_w, b_w = (lo - c) / sig, (hi - c) / sig
+
+        def f(z):
+            th = c + sig * z
+            return log_q(th) + b * V_theta(th)
+
+        vg = jax.value_and_grad(f)
+        z0 = (theta - c) / sig
+        lp0, g0 = vg(z0)
+        k_p, k_u = jax.random.split(key)
+        p0 = jax.random.normal(k_p, z0.shape, dtype=z0.dtype)
+        H0 = -lp0 + 0.5 * jnp.sum(p0 * p0)
+
+        def leap(i, carry):
+            z, p, lp, g, err = carry
+            act = i < L
+            p1 = p + 0.5 * eps * g
+            z1, p1 = reflect_drift(z, p1, eps, a_w, b_w)
+            lp1, g1 = vg(z1)
+            p1 = p1 + 0.5 * eps * g1
+            e = (-lp1 + 0.5 * jnp.sum(p1 * p1)) - H0
+            e = jnp.where(jnp.isnan(e), jnp.inf, e)
+            return (jnp.where(act, z1, z), jnp.where(act, p1, p), jnp.where(act, lp1, lp),
+                    jnp.where(act, g1, g), jnp.where(act, jnp.maximum(err, e), err))
+
+        zL, pL, lpL, _, err = jax.lax.fori_loop(0, L_cap, leap, (z0, p0, lp0, g0, jnp.zeros((), z0.dtype)))
+        dH = (-lpL + 0.5 * jnp.sum(pL * pL)) - H0
+        dH = jnp.where(jnp.isnan(dH), jnp.inf, dH)
+        acc_prob = jnp.exp(jnp.minimum(0.0, -dH))
+        take = jnp.log(jax.random.uniform(k_u, dtype=z0.dtype)) < -dH
+        jump2 = jnp.sum((zL - z0) ** 2)
+        theta_new = jnp.where(take, jnp.clip(c + sig * zL, lo, hi), theta)
+        return theta_new, V_theta(theta_new), dH, acc_prob, jump2, take, err > div_thr
+
+    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, None, None, None, None)))
+
+
 def _make_collective_slice(target, max_steps):
     """Vmapped slice sweep along given physical directions (an argument: they change per stage): all directions
     once, in a random order, Neal's stepping-out (``max_steps`` widths) and shrinkage, the tempered physical
@@ -544,6 +623,8 @@ def _compiled(target, name, k=None, slices=False, div_thr=1000.0):
         fn = jax.jit(jax.vmap(target["bands"][k]["to_u"]))
     elif name == "V":
         fn = jax.jit(jax.vmap(target["V_theta"]))
+    elif name == "rhmc":
+        fn = _make_reflective_hmc(target, div_thr)
     elif name == "cslice":
         fn = _make_collective_slice(target, int(k))
     elif name == "jvp":
@@ -644,6 +725,20 @@ def _stage_metric(target, s, st, pend):
     """Metric of the stage in the band's coordinates: Buchholz's diagonal (inverse mass = weighted particle
     variance of the pre-selection population), or the structured extension."""
     k = pend["band"]
+    if s.coordinates == "physical_reflective":
+        # Buchholz's diagonal in physical theta: per-coordinate weighted variance of the pre-selection population,
+        # centred at its weighted mean; the kernel's metric tuple is (sig, centre, unused)
+        W = np.exp(pend["logW"])
+        W = W / W.sum()
+        TH = np.asarray(st["theta"], np.float64)
+        var = _weighted_variance(TH, W)
+        if not np.all(np.isfinite(var)) or np.any(var <= 0):
+            raise SMCStop(f"mass matrix: {int(np.sum(~(np.isfinite(var) & (var > 0))))} coordinate(s) with zero or "
+                          "non-finite weighted variance")
+        sig = np.sqrt(var).astype(np.float32)
+        return ((sig, (W @ TH).astype(np.float32), np.zeros(1, np.float32)),
+                {"kind": "physical diagonal", "fallback": None, "sig_min": float(sig.min()),
+                 "sig_max": float(sig.max())})
     to_u = _compiled(target, "to_u", k)
     U_all = _batched(to_u, [jnp.asarray(st["theta"], _float_dtype())], s.batch_size, len(st["theta"]))
     var = _weighted_variance(np.asarray(U_all, np.float64), np.exp(pend["logW"]))
@@ -898,7 +993,9 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                 r = _rng(s, stage, _R_PILOT, 0)
                 eps = r.uniform(0.0, st["eps_max"], M)
                 L = r.integers(1, st["L_max"] + 1, M)
-                kern = _compiled(target, "hmc", k, False, s.divergence_threshold)
+                kern = (_compiled(target, "rhmc", None, False, s.divergence_threshold)
+                        if s.coordinates == "physical_reflective"
+                        else _compiled(target, "hmc", k, False, s.divergence_threshold))
                 _, _, dH, acc, j2, _, dv = _hmc_call(kern, _chain_keys(s, stage, _R_PILOT_KEY, 0, M), th0, eps, L,
                                                      pend["beta_new"], pend["metric"], s.batch_size)
                 try:
@@ -920,7 +1017,9 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                 r = _rng(s, stage, _R_SWEEP, j)
                 d = pend["dist"]
                 idx = r.choice(len(d["p"]), size=M, p=d["p"])
-                kern = _compiled(target, "hmc", k, s.slices, s.divergence_threshold)
+                kern = (_compiled(target, "rhmc", None, False, s.divergence_threshold)
+                        if s.coordinates == "physical_reflective"
+                        else _compiled(target, "hmc", k, s.slices, s.divergence_threshold))
                 th, V = pend["chain_theta"][-1], pend["chain_V"][-1]
                 # the sweep's blocks (HMC; collective slices; independence) run in a uniformly random order drawn
                 # independently of the state: the sweep kernel is the average over all orders of compositions of

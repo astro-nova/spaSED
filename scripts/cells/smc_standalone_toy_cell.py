@@ -25,7 +25,7 @@ from spased.fitting.jax_pt import build_tempered_preconditioners
 # galaxy-wide coordinate (shared values, grid means) and every regional summary (core / mid / outer means), and
 # (2) a low-rank mass-matrix correction on the galaxy-wide subspace with shape and scale from the population.
 # Separate checkpoints: each variant is a clean run from beta = 0.
-VARIANT = "collective"
+VARIANT = "physical"
 # VARIANT "collective_indep": "collective" plus independence proposals from the exact prior (one change on top of
 # "collective"; written 2026-11-17 for the near-prior stages, which needed P 320-640). The switch-off rule
 # ("until_zero" here, or "always") is the user's choice.
@@ -33,15 +33,23 @@ VARIANT = "collective"
 # coordinates (principal axes of the population's covariance of the shared values and grid means, width = the
 # population sd along each axis, stepping-out <= 8 widths), HMC and slices in random order per sweep (reversible,
 # Geyer). Written 2026-11-17 after the collective run: dust2 level tau 30-45 at every beta to 1.8e-3.
+# VARIANT "cslices" (proposed next, 2026-11-17): Buchholz's diagonal metric (no galaxy-wide metric) + the extended
+# monitor + collective slices: do the slices alone fix the dust level? If so, the custom metric can be dropped.
+# VARIANT "physical" (2026-11-17): HMC in physical theta with Buchholz's diagonal metric and exact reflections at the
+# prior box (no sigmoid / amplitude-map Jacobians: at beta 0.014 the cslices population had sd(E) 59 in the sampler's
+# coordinates vs 15.0 in physical theta, and every regional coupling to E vanished there), extended monitor, no slices.
 _NAME = {"baseline": "smc_standalone_toy", "slices": "smc_standalone_toy_slices",
          "collective": "smc_standalone_toy_collective", "collective_indep": "smc_standalone_toy_collective_indep",
-         "collective_cslices": "smc_standalone_toy_collective_cslices"}
+         "collective_cslices": "smc_standalone_toy_collective_cslices", "cslices": "smc_standalone_toy_cslices",
+         "physical": "smc_standalone_toy_physical"}
 _VARIANT_SETTINGS = {"baseline": {}, "slices": {"slices": True, "variance": "tukey_hanning"},
                      "collective": {"metric": "collective", "chain_length_monitor": "V+collective+regions"},
                      "collective_indep": {"metric": "collective", "chain_length_monitor": "V+collective+regions",
                                           "independence": "until_zero"},
                      "collective_cslices": {"metric": "collective", "chain_length_monitor": "V+collective+regions",
-                                            "collective_slices": True}}
+                                            "collective_slices": True},
+                     "cslices": {"chain_length_monitor": "V+collective+regions", "collective_slices": True},
+                     "physical": {"coordinates": "physical_reflective", "chain_length_monitor": "V+collective+regions"}}
 SMC_S_CKPT = os.path.join(WORKDIR, _NAME[VARIANT] + ".pkl")
 SMC_S_WALL = os.path.join(WORKDIR, _NAME[VARIANT] + "_wall.json")
 S = sm.SMCSettings(seed=int(config.basic.seed), **_VARIANT_SETTINGS[VARIANT])   # documented defaults otherwise
@@ -200,3 +208,37 @@ for name, x in cols.items():
     mr = {r: x[roots == r].mean() for r in np.unique(roots)}
     between = np.var([mr[r] for r in roots]) / x.var()
     print(f"{name:>16s}  {tau:6.2f}  {P / tau:6.1f}  {within:24.2f}  {between:18.2f}")
+
+# %% [S5] energy diagnostic of the final population (GPU briefly, ~1 min): E-BFMI (Betancourt 2016) of the HMC
+# potential energy in the band's coordinates, and its coupling to the galaxy-wide coordinates. The collective run
+# (2026-11-17, stage 12): E-BFMI 0.116, sd(E) 51.5 vs ~15 for a Gaussian in 453 dims, corr(ridge, E) +0.53 entirely
+# from the prior + Jacobian part: energy-limited HMC along the ridge.
+import jax, jax.numpy as jnp
+st5 = sm.load_checkpoint(SMC_S_CKPT)
+P5, b5 = st5["records"][-1]["P"], st5["beta"]
+TH5 = np.asarray(st5["theta"], np.float32).reshape(-1, P5, st5["theta"].shape[1])
+sub5 = np.random.default_rng(0).choice(TH5.shape[0], min(64, TH5.shape[0]), replace=False)
+flat5 = TH5[sub5].reshape(-1, TH5.shape[2])
+kb5 = sm._band_index(target, b5)
+if S.coordinates == "physical_reflective":      # the energy of the coordinates the kernel moves in
+    X5 = flat5
+    f_parts5 = jax.jit(jax.vmap(lambda th: (target["slice"]["phys_log_ref"](th), target["V_theta"](th))))
+else:
+    X5 = sm._batched(sm._compiled(target, "to_u", kb5), [jnp.asarray(flat5)], 16, len(flat5))
+    f_parts5 = jax.jit(jax.vmap(target["bands"][kb5]["parts"]))
+a5, v5 = [], []
+for i in range(0, len(X5), 256):
+    a_, v_ = f_parts5(jnp.asarray(X5[i:i + 256]))
+    a5.append(np.asarray(a_, np.float64)); v5.append(np.asarray(v_, np.float64))
+a5, v5 = np.concatenate(a5), np.concatenate(v5)
+E5 = -(a5 + b5 * v5)
+Ec5 = E5.reshape(len(sub5), P5)
+acf5 = sm.mchain_autocovariance(Ec5)
+lags5 = [l for l in (1, 5, 20) if l < P5]
+print(f"{VARIANT}, beta {b5:.3g}, P {P5}: E-BFMI {np.mean((Ec5[:, 1:] - Ec5[:, :-1]) ** 2) / E5.var():.3f}; "
+      f"sd(E) {E5.std():.1f} (Gaussian in {flat5.shape[1]} dims: ~{np.sqrt(flat5.shape[1] / 2):.0f}); energy "
+      f"autocorrelation at lags {lags5}: {np.round(acf5[lags5] / acf5[0], 2).tolist()}")
+C5 = flat5.astype(np.float64) @ sm._collective_matrix(target)
+for j, n in enumerate(target["collective"]["names"]):
+    print(f"  corr({n} mean, E) {np.corrcoef(C5[:, j], E5)[0, 1]:+.2f} (prior + Jacobian part "
+          f"{np.corrcoef(C5[:, j], -a5)[0, 1]:+.2f}, beta V {np.corrcoef(C5[:, j], b5 * v5)[0, 1]:+.2f})")
