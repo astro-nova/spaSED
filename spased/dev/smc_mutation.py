@@ -1295,6 +1295,8 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                         th, V, acc, take, dv = out_h[0], out_h[1], out_h[3], out_h[5], out_h[6]
                         if len(out_h) > 7:                    # reflective affine kernel: collision counts
                             pend.setdefault("collisions", []).append(float(np.mean(out_h[7])))
+                            if len(out_h) > 8:                # collisions after a zero-length step
+                                pend.setdefault("zero_collisions", []).append(float(np.mean(out_h[8])))
                     elif blk == "S":
                         th, V, ne = _batched(_compiled(target, "cslice", int(s.collective_slice_max_steps)),
                                              [_chain_keys(s, stage, _R_SLICE_KEY, j, M),
@@ -1358,6 +1360,8 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                                          if pend.get("slice_evals") else None),
                    "collisions_per_transition": (float(np.mean(pend["collisions"])) if pend.get("collisions")
                                                  else None),
+                   "zero_collisions_per_transition": (float(np.mean(pend["zero_collisions"]))
+                                                      if pend.get("zero_collisions") else None),
                    "V_quantiles": np.percentile(np.concatenate(pend["chain_V"]), [5, 50, 95]),
                    "seconds": pend["seconds"] + (time.time() - t_unit)}
             st["theta"] = th.reshape(M * P, -1)
