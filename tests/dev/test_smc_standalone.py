@@ -234,6 +234,57 @@ def test_two_mode_weights():
     assert abs(mass - t["truth"]["mass_plus"]) < 0.1, mass
 
 
+def test_pilot_step_limit_rule_and_time_preservation():
+    from spased.dev.smc_mutation import pilot_step_limit, limit_step_distribution
+    eps = np.array([0.01, 0.02, 0.05, 0.08, 0.1, 0.12])
+    assert pilot_step_limit(eps, np.zeros(6, bool)) is None                       # inert without divergences
+    assert pilot_step_limit(eps, [0, 0, 0, 1, 0, 1]) == 0.05                      # below the smallest diverging
+    assert pilot_step_limit(eps, [0, 0, 1, 0, 0, 0]) == 0.02                      # larger stable steps excluded
+    with pytest.raises(SMCStop):                                                  # smallest step diverged
+        pilot_step_limit(eps, [1, 0, 0, 0, 0, 0])
+    dist = {"eps": np.array([0.03, 0.05, 0.11, 0.2]), "L": np.array([7, 3, 10, 1]), "p": np.array([.1, .2, .3, .4])}
+    out = limit_step_distribution(dist, 0.05)
+    np.testing.assert_allclose(out["eps"] * out["L"], dist["eps"] * dist["L"], rtol=1e-12)   # T kept
+    assert np.all(out["eps"] <= 0.05 + 1e-15) and out["L"].dtype.kind == "i"
+    np.testing.assert_array_equal(out["L"], [7, 3, 22, 4])                        # ceil(T / eps_s) where limited
+    np.testing.assert_array_equal(out["eps"][:2], dist["eps"][:2])                 # at or below eps_s: unchanged
+    np.testing.assert_array_equal(out["p"], dist["p"])
+    with pytest.raises(ValueError):
+        SMCSettings(step_limit="pilot_divergence", pretuning="fixed", fixed_epsilon=0.1, fixed_L=5)
+    assert not SMCSettings(step_limit="pilot_divergence").is_baseline
+
+
+def test_step_limit_keeps_the_target():
+    # a low divergence threshold (a test parameter) makes the pilot report energy divergences, so the rule acts
+    t = gaussian_target(d=4, tag="sl")
+    s = SMCSettings(n_seeds=128, batch_size=128, seed=1, step_limit="pilot_divergence", divergence_threshold=0.3)
+    st = run_smc(t, s, progress=False, verbose=0)
+    assert st["status"] == "done"
+    pop = final_population(st)
+    tr = t["truth"]
+    assert abs(st["log_Z"] - tr["log_Z"]) < 0.5, (st["log_Z"], tr["log_Z"])
+    m, v = pop["theta"].mean(0), pop["theta"].var(0)
+    assert np.all(np.abs(m - tr["mean"]) < 0.15), m
+    assert np.all((v / tr["var"] > 0.7) & (v / tr["var"] < 1.4)), v
+    sls = [r["pretuning"]["step_limit"] for r in st["records"]]
+    assert all(x["pilot_size"] == s.n_seeds for x in sls)
+    active = [x for x in sls if x["eps_s"] is not None]
+    assert active and all(x["eps_s"] < x["smallest_diverging"] for x in active)
+    assert any(x["limited_mass"] > 0 for x in active)
+
+
+def test_resume_with_step_limit_equals_uninterrupted(tmp_path):
+    s = SMCSettings(n_seeds=16, batch_size=16, initial_chain_length=4, seed=7, step_limit="pilot_divergence",
+                    divergence_threshold=0.3)
+    full = run_smc(gaussian_target(d=2, tag="slr"), s, progress=False, verbose=0)
+    assert full["status"] == "done"
+    for k in (3, 4, 5, 9, 15):
+        path = str(tmp_path / f"sl_{k}.pkl")
+        run_smc(gaussian_target(d=2, tag="slr"), s, checkpoint_path=path, stop_after=k, progress=False, verbose=0)
+        st = run_smc(gaussian_target(d=2, tag="slr"), s, checkpoint_path=path, progress=False, verbose=0)
+        _same_run(st, full)
+
+
 def test_fixed_chain_length_and_fixed_step():
     t = gaussian_target(d=2)
     s = SMCSettings(n_seeds=32, batch_size=32, chain_length=6, pretuning="fixed", fixed_epsilon=0.2, fixed_L=10)

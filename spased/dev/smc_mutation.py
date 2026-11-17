@@ -61,7 +61,8 @@ from .jax_smc2 import SMCStop, next_beta, reweight, multinomial_resample, system
 __all__ = ["SMCSettings", "make_target", "scene_target", "run_smc", "final_population", "reflect_drift",
            "affine_reflect_drift", "affine_dense_covariance",
            "load_checkpoint", "mchain_autocovariance", "tau_geyer_ims", "tau_tukey_hanning",
-           "median_regression_slope", "pretune_update", "ALGORITHM_VERSION"]
+           "median_regression_slope", "pretune_update", "pilot_step_limit", "limit_step_distribution",
+           "ALGORITHM_VERSION"]
 
 ALGORITHM_VERSION = "2026-11-17c"
 
@@ -71,7 +72,8 @@ _SWITCHES = {"metric": ("diagonal", "structured", "collective", "affine_dense"),
              "seed_selection": ("multinomial", "systematic"),
              "chain_length_monitor": ("V", "V+collective", "V+collective+regions"),
              "independence": ("off", "always", "until_zero"),
-             "coordinates": ("sampler", "physical_reflective")}
+             "coordinates": ("sampler", "physical_reflective"),
+             "step_limit": ("off", "pilot_divergence")}
 
 # purposes of the counter-based random streams (seed, stage, purpose, index)
 _R_INIT, _R_SELECT, _R_PILOT, _R_PILOT_KEY, _R_SWEEP, _R_SWEEP_KEY, _R_INDEP, _R_ORDER, _R_SLICE_KEY = range(9)
@@ -138,6 +140,16 @@ class SMCSettings:
     # reflections at the prior box (Neal 2011, sec. 5.1): no Jacobian terms (the toy's energy limit came entirely
     # from them, history 2026-11-17)
     coordinates: str = "sampler"
+    # step_limit (extension; added 2026-11-17 after the toy's fixed-beta test [S6]: steps limited to the pilot's
+    # largest stable step gave 1.3-2.1x ESS/s on every monitored function at equal wall time): "off"; or
+    # "pilot_divergence": per stage, eps_s = the largest pilot step below the smallest pilot step with an energy
+    # divergence (cap rejections excluded), from that stage's own pilot (one transition per seed); every (eps, L) of
+    # the stage's distribution keeps its integration time T = eps L with L' = ceil(T / min(eps, eps_s)),
+    # eps' = T / L'. Inert when the pilot has no energy divergence; the run stops (incomplete calibration) when the
+    # smallest pilot step diverged. An empirical limit, not a stability guarantee. The published tuning's eps* and
+    # L_max updates for the next stage are unchanged. Not published: Buchholz et al. learn (eps, L) from the
+    # population; this limiting rule is ours.
+    step_limit: str = "off"
     # metric="affine_dense" (physical coordinates only; VALIDATION ONLY, never a pipeline option -- refused above
     # dense_max_ndim): theta = c + A z with A A^T = Sigma, Sigma^{-1} ~ Q (continuity, exact) + beta G (Gauss-Newton at
     # the population mean) on the complement of the collective subspace, and the population covariance on that
@@ -169,6 +181,8 @@ class SMCSettings:
         if self.max_collisions is not None and not (self.max_collisions == "ndim" or (
                 not isinstance(self.max_collisions, str) and int(self.max_collisions) >= 0)):
             raise ValueError("max_collisions: None, 'ndim' or an int >= 0")
+        if self.step_limit != "off" and self.pretuning != "buchholz_pr":
+            raise ValueError("step_limit needs pretuning='buchholz_pr' (it limits the pilot-derived distribution)")
         if self.metric == "affine_dense" and self.coordinates != "physical_reflective":
             raise ValueError("metric='affine_dense' needs coordinates='physical_reflective'")
         if self.slices and self.variance != "tukey_hanning":
@@ -216,7 +230,7 @@ class SMCSettings:
                 and self.pretuning == "buchholz_pr" and not self.fixed_P
                 and self.seed_selection == "multinomial" and self.chain_length_monitor == "V"
                 and self.independence == "off" and not self.collective_slices
-                and self.coordinates == "sampler")
+                and self.coordinates == "sampler" and self.step_limit == "off")
 
     def to_dict(self):
         return dataclasses.asdict(self)
@@ -328,6 +342,34 @@ def pretune_update(eps, L, dH, acc_prob, jump2, L_max, s):
             "pilot_zero_scores": int(np.sum(score == 0)),
             "selected_mean_eps": float(p @ eps), "selected_mean_L": float(p @ L)}
     return {"eps": eps, "L": L, "p": p}, info
+
+
+def pilot_step_limit(eps, energy_divergent):
+    """``step_limit="pilot_divergence"``: the largest pilot step below the smallest pilot step whose transition had
+    an energy divergence. None when no pilot transition diverged (the rule is inert). Raises :class:`SMCStop` when
+    the smallest pilot step diverged (no smaller observed step: incomplete calibration, no fallback)."""
+    eps = np.asarray(eps, float)
+    div = np.asarray(energy_divergent, bool)
+    if not div.any():
+        return None
+    e_div = float(eps[div].min())
+    below = eps < e_div
+    if not below.any():
+        raise SMCStop(f"step limit: the smallest pilot step ({e_div:.3g}) had an energy divergence; no smaller "
+                      "observed step (incomplete calibration)")
+    return float(eps[below].max())
+
+
+def limit_step_distribution(dist, eps_s):
+    """Every (eps, L) of ``dist`` with eps > eps_s becomes (T / L', L') with T = eps L and L' = ceil(T / eps_s):
+    the integration time is kept, the step is at most eps_s; entries with eps <= eps_s and the probabilities are
+    unchanged."""
+    eps, L = np.asarray(dist["eps"], float), np.asarray(dist["L"], int)
+    over = eps > eps_s
+    T = eps * L
+    L2 = np.where(over, np.ceil(T / eps_s).astype(int), L)
+    eps2 = np.where(over, T / L2, eps)
+    return {"eps": eps2, "L": L2, "p": np.asarray(dist["p"], float)}
 
 
 # ---------------------------------------------------------------------------
@@ -1277,6 +1319,24 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                     stop(str(err))
                     break
                 info["pilot_divergent"] = int(np.sum(dv))
+                if s.step_limit == "pilot_divergence":
+                    capf = np.asarray(out_p[10], bool) if len(out_p) > 10 else np.zeros(len(eps), bool)
+                    ediv = np.asarray(dv, bool) & ~capf               # energy divergences only, not cap rejections
+                    try:
+                        eps_s = pilot_step_limit(eps, ediv)
+                    except SMCStop as err:
+                        stop(f"stage {stage}: {err}")
+                        break
+                    sl = {"rule": "pilot_divergence", "pilot_size": int(len(eps)),
+                          "energy_divergences": int(ediv.sum()),
+                          "smallest_diverging": float(eps[ediv].min()) if ediv.any() else None, "eps_s": eps_s,
+                          "limited_mass": 0.0, "selected_mean_L": info["selected_mean_L"]}
+                    if eps_s is not None:
+                        d0 = pend["dist"]
+                        sl["limited_mass"] = float(d0["p"][d0["eps"] > eps_s].sum())
+                        pend["dist"] = limit_step_distribution(d0, eps_s)
+                        sl["selected_mean_L"] = float(pend["dist"]["p"] @ pend["dist"]["L"])
+                    info["step_limit"] = sl
                 pend["pr_info"] = info
             pend.update(phase="chains", chain_theta=[th0], chain_V=[st["V"][pend["seeds"]]],
                         chain_S=None if st["S"] is None else [st["S"][pend["seeds"]]],
