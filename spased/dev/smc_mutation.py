@@ -57,9 +57,12 @@ import jax.numpy as jnp
 
 from ..utils.jax_dtype import float_dtype as _float_dtype
 from .jax_smc2 import SMCStop, next_beta, reweight, multinomial_resample, systematic_resample
+from . import physical_kernel as pk
+from . import physical_kernel
+from .physical_kernel import reflect_drift, affine_reflect_drift, affine_dense_covariance
 
 __all__ = ["SMCSettings", "make_target", "scene_target", "run_smc", "final_population", "reflect_drift",
-           "affine_reflect_drift", "affine_dense_covariance",
+           "affine_reflect_drift", "affine_dense_covariance", "physical_kernel",
            "load_checkpoint", "mchain_autocovariance", "tau_geyer_ims", "tau_tukey_hanning",
            "median_regression_slope", "pretune_update", "pilot_step_limit", "limit_step_distribution",
            "ALGORITHM_VERSION"]
@@ -160,6 +163,13 @@ class SMCSettings:
     # (2026-11-17, after a toy sweep stalled on three chains needing 7e3-1e5+ collisions), not a derived threshold;
     # cap rejections are reported separately. dense_max_ndim: memory / time guard of the dense validation metric.
     max_collisions: Optional[Union[int, str]] = None
+    # amplitude_shear (extension; added 2026-11-17 after the toy's shear pre-check): with metric="affine_dense",
+    # the kernel moves in w = theta except, for each declared log10 amplitude, u = m + g(phi) (g = log10 of the
+    # component's noise-weighted flux response at a fixed amplitude: unit Jacobian, explicit inverse), so the
+    # mass normalization follows the flux when the SFH, dust or metallicity change; amplitude bounds become curved
+    # walls, enforced by rejecting the whole proposal (reversal-invariant). Shared kernel: spased.dev.physical_kernel
+    # (design todo/physical_kernel.md).
+    amplitude_shear: bool = False
     dense_max_ndim: int = 2000
     metric_rank: int = 16
     metric_cutoff: float = 2.0
@@ -183,6 +193,8 @@ class SMCSettings:
             raise ValueError("max_collisions: None, 'ndim' or an int >= 0")
         if self.step_limit != "off" and self.pretuning != "buchholz_pr":
             raise ValueError("step_limit needs pretuning='buchholz_pr' (it limits the pilot-derived distribution)")
+        if self.amplitude_shear and self.metric != "affine_dense":
+            raise ValueError("amplitude_shear needs metric='affine_dense' (coordinates='physical_reflective')")
         if self.metric == "affine_dense" and self.coordinates != "physical_reflective":
             raise ValueError("metric='affine_dense' needs coordinates='physical_reflective'")
         if self.slices and self.variance != "tukey_hanning":
@@ -412,7 +424,7 @@ def _collective_matrix(target):
 
 def make_target(bands, V_theta, sample_reference, ndim, band_betas=None, summary_matrix=None,
                 summary_names=None, slice_cfg=None, fingerprint=None, reference="exact draws of q", extras=None,
-                collective=None, metric_parts=None):
+                collective=None, metric_parts=None, shear=None):
     """A target for :func:`run_smc` from functions.
 
     ``bands``: list of ``{"to_u", "to_theta", "parts"}`` (JAX functions of one state): coordinates of each fixed
@@ -425,7 +437,9 @@ def make_target(bands, V_theta, sample_reference, ndim, band_betas=None, summary
     (:func:`collective_directions`), needed by ``metric="collective"`` and the ``"V+collective..."`` monitors;
     ``summary_matrix`` ``(ndim, n_summ)`` (physical theta -> summaries) is the ``"+regions"`` monitor.
     ``metric_parts`` (for ``metric="affine_dense"``): ``{"continuity": [{"idx": (n_y, n_x, n_comp) theta indices,
-    "prec": (n_comp,) 1 / pixel_sigma^2}], "weighted_predictions": theta -> sqrt(w) * prediction (flat) or None}``."""
+    "prec": (n_comp,) 1 / pixel_sigma^2}], "weighted_predictions": theta -> sqrt(w) * prediction (flat) or None}``.
+    ``shear`` (for ``amplitude_shear=True``): ``{"idx", "x_d", "g", "names"}`` as in
+    :func:`spased.dev.physical_kernel.make_space` (a scene's: :func:`spased.dev.physical_kernel.scene_shear`)."""
     if len(bands) > 1 and (band_betas is None or len(band_betas) != len(bands)):
         raise ValueError("several bands need their band_betas")
     if collective is not None:
@@ -438,7 +452,7 @@ def make_target(bands, V_theta, sample_reference, ndim, band_betas=None, summary
             "summary_matrix": None if summary_matrix is None else np.asarray(summary_matrix, np.float64),
             "summary_names": summary_names, "slice": slice_cfg, "fingerprint": fingerprint,
             "reference": reference, "extras": extras or {}, "collective": collective,
-            "metric_parts": metric_parts, "_compiled": {}}
+            "metric_parts": metric_parts, "shear": shear, "_compiled": {}}
 
 
 def scene_target(observations, model, sps, spatial_priors=None, preconditioners=None,
@@ -468,7 +482,8 @@ def scene_target(observations, model, sps, spatial_priors=None, preconditioners=
                        reference=extras["reference"],
                        extras={"preconditioners": extras["preconditioners"], "theta_ref": extras["theta_ref"]},
                        collective=collective_directions(model),
-                       metric_parts=_scene_metric_parts(observations, model, sps, sp))
+                       metric_parts=_scene_metric_parts(observations, model, sps, sp),
+                       shear=pk.scene_shear(observations, model, sps))
 
 
 def _scene_metric_parts(observations, model, sps, sp):
@@ -531,25 +546,6 @@ def _slice_finish(key, theta, b, cfg, V_theta):
     return theta, v
 
 
-def reflect_drift(z, p, eps, a, b):
-    """Exact drift ``z + eps p`` inside the box [a, b] with elastic reflections at the walls, per coordinate
-    (axis-aligned walls separate): the position folds back into the interval and the momentum flips once per
-    bounce. Infinite bounds: no wall on that side. Volume-preserving and reversible (Neal 2011, sec. 5.1)."""
-    y = z + eps * p
-    fin_a, fin_b = jnp.isfinite(a), jnp.isfinite(b)
-    both = fin_a & fin_b
-    w = jnp.where(both, b - a, 1.0)
-    m = jnp.mod(jnp.where(both, y - a, 0.0), 2.0 * w)
-    fold = m > w
-    z_both = a + jnp.where(fold, 2.0 * w - m, m)
-    p_both = jnp.where(fold, -p, p)
-    lo_hit = fin_a & ~fin_b & (y < a)                     # one wall below
-    hi_hit = fin_b & ~fin_a & (y > b)                     # one wall above
-    z_one = jnp.where(lo_hit, 2.0 * a - y, jnp.where(hi_hit, 2.0 * b - y, y))
-    p_one = jnp.where(lo_hit | hi_hit, -p, p)
-    return jnp.where(both, z_both, z_one), jnp.where(both, p_both, p_one)
-
-
 def _make_reflective_hmc(target, div_thr):
     """Vmapped HMC transition in physical theta with per-chain (eps, L): coordinates z = (theta - c) / sig
     (Buchholz's diagonal metric, centred at the population mean c for float32 precision), leapfrog with exact
@@ -599,215 +595,44 @@ def _make_reflective_hmc(target, div_thr):
     return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, None, None, None, None)))
 
 
-def affine_reflect_drift(z, p, theta, eps, apply_A, row_A, lo, hi, max_collisions=None, count_zero_steps=False):
-    """Exact drift of ``z`` by ``eps p`` for theta = c + A z inside the axis-aligned box [lo, hi] (physical theta),
-    with elastic reflections in the metric (Neal 2011, sec. 5.1; Pakman & Paninski 2014): the earliest wall crossing
-    along the velocity A p, then the momentum reflected about the wall's normal in z, n = A^T e_i
-    (``p - 2 (n.p / n.n) n``: flips the normal velocity component, preserves |p|), repeated for the remaining time.
-    The metric enters only through ``apply_A(p) -> A p`` and ``row_A(i) -> A^T e_i`` (row i of A), so a structured
-    (scalable) metric can replace the dense one without changing the collision logic. ``theta`` is tracked alongside
-    z. ``max_collisions`` None: no cap (the reference). With a cap (the number of collisions allowed per drift,
-    0 included), ``capped`` marks drifts that would need more (the loop stops at the first collision beyond it); the
-    caller rejects the whole proposal (the per-drift collision counts are time-reversal symmetric, so the admissible
-    set is reversal-invariant). Returns ``(z, p, theta, n_collisions, capped)``, plus the number of collisions at
-    zero elapsed time (corners, rounding at a wall) with ``count_zero_steps``."""
-    big = jnp.asarray(jnp.inf, z.dtype)
-
-    def cond(st):
-        _, _, _, trem, n, _ = st
-        go = trem > 0
-        return go if max_collisions is None else go & (n <= max_collisions)
-
-    def body(st):
-        z, p, th, trem, n, n0 = st
-        v = apply_A(p)
-        t_hi = jnp.where(v > 0, (hi - th) / jnp.where(v > 0, v, 1.0), big)
-        t_lo = jnp.where(v < 0, (lo - th) / jnp.where(v < 0, v, 1.0), big)
-        t = jnp.maximum(jnp.minimum(t_hi, t_lo), 0.0)
-        i = jnp.argmin(t)
-        hit = t[i] < trem
-        step = jnp.where(hit, t[i], trem)
-        z = z + step * p
-        th = th + step * v
-        row = row_A(i)
-        p_ref = p - 2.0 * (row @ p) / (row @ row) * row
-        th_wall = th.at[i].set(jnp.where(v[i] > 0, hi[i], lo[i]))
-        return (z, jnp.where(hit, p_ref, p), jnp.where(hit, th_wall, th), trem - step,
-                n + hit.astype(jnp.int32), n0 + (hit & (step <= 0)).astype(jnp.int32))
-
-    z, p, th, trem, n, n0 = jax.lax.while_loop(cond, body, (z, p, theta, jnp.asarray(eps, z.dtype),
-                                                             jnp.zeros((), jnp.int32), jnp.zeros((), jnp.int32)))
-    capped = jnp.zeros((), bool) if max_collisions is None else n > max_collisions
-    return (z, p, th, n, capped, n0) if count_zero_steps else (z, p, th, n, capped)
+def _space(target, shear=False):
+    """The target's physical space for :mod:`spased.dev.physical_kernel` (cached on the target), with or without
+    the luminosity shear of its declared amplitudes."""
+    key = ("space", bool(shear))
+    cache = target["_compiled"]
+    if key not in cache:
+        cfg = target["slice"]
+        if cfg is None:
+            raise ValueError("physical coordinates: the target has no physical configuration (box, log q)")
+        if shear and target.get("shear") is None:
+            raise ValueError("amplitude_shear=True: the target declares no amplitude parameters to shear")
+        cache[key] = pk.make_space(cfg["phys_log_ref"], target["V_theta"], cfg["lo"], cfg["hi"], target["ndim"],
+                                   metric_parts=target.get("metric_parts"), collective=target.get("collective"),
+                                   shear=target.get("shear") if shear else None)
+    return cache[key]
 
 
-def _dense_ops(A):
-    """The dense metric's operations for :func:`affine_reflect_drift` and the kernel (A lower triangular)."""
-    hp = jax.lax.Precision.HIGHEST
-    return {"apply": lambda v: jnp.matmul(A, v, precision=hp), "row": lambda i: A[i],
-            "solve": lambda r: jax.scipy.linalg.solve_triangular(A, r, lower=True)}
-
-
-def _make_affine_reflective_hmc(target, div_thr, max_collisions):
-    """Vmapped HMC transition in physical theta with an affine metric theta = c + A z (dense here: A lower
-    triangular, A A^T = Sigma), per-chain (eps, L), reflections by :func:`affine_reflect_drift`, density
-    log q + beta V with no Jacobian terms (A is constant). VALIDATION ONLY (dense). Outputs as :func:`_make_hmc`
-    (index 6 = energy divergence or cap) plus: 7 the transition's collisions, 8 those at zero elapsed time, 9 the
-    largest count in one drift, 10 the cap flag alone. With a cap, a trajectory that would exceed it is rejected."""
-    cfg = target["slice"]
-    if cfg is None:
-        raise ValueError("metric='affine_dense': the target has no physical configuration (box, log q)")
-    V_theta, log_q = target["V_theta"], cfg["phys_log_ref"]
-    lo, hi = cfg["lo"], cfg["hi"]
-
-    def one(key, theta, eps, L, L_cap, b, A, c, _unused):
-        ops = _dense_ops(A)
-
-        def f(z):
-            th = jnp.clip(c + ops["apply"](z), lo, hi)       # float rounding guard at the walls
-            return log_q(th) + b * V_theta(th)
-
-        vg = jax.value_and_grad(f)
-        z0 = ops["solve"](theta - c)
-        lp0, g0 = vg(z0)
-        k_p, k_u = jax.random.split(key)
-        p0 = jax.random.normal(k_p, z0.shape, dtype=z0.dtype)
-        H0 = -lp0 + 0.5 * jnp.sum(p0 * p0)
-
-        def leap(i, carry):
-            z, p, th, lp, g, err, cap, nc, nz, nmax = carry
-            act = i < L
-            # a chain past its own L, or whose proposal is already capped (to be rejected), drifts for zero time:
-            # its collision loop exits at once instead of running in lockstep with the batch (review 2026-11-17)
-            go = act & ~cap
-            p1 = p + 0.5 * eps * g
-            z1, p1, th1, n1, c1, n01 = affine_reflect_drift(z, p1, th, jnp.where(go, eps, 0.0), ops["apply"],
-                                                            ops["row"], lo, hi, max_collisions, count_zero_steps=True)
-            lp1, g1 = vg(z1)
-            p1 = p1 + 0.5 * eps * g1
-            e = (-lp1 + 0.5 * jnp.sum(p1 * p1)) - H0
-            e = jnp.where(jnp.isnan(e), jnp.inf, e)
-            sel = lambda new, old: jnp.where(go, new, old)
-            return (sel(z1, z), sel(p1, p), sel(th1, th), sel(lp1, lp), sel(g1, g),
-                    sel(jnp.maximum(err, e), err), cap | (go & c1), nc + jnp.where(go, n1, 0),
-                    nz + jnp.where(go, n01, 0), jnp.maximum(nmax, jnp.where(go, n1, 0)))
-
-        zero_i = jnp.zeros((), jnp.int32)
-        zL, pL, _, lpL, _, err, cap, ncoll, nzero, nmax = jax.lax.fori_loop(
-            0, L_cap, leap, (z0, p0, theta, lp0, g0, jnp.zeros((), z0.dtype), jnp.zeros((), bool),
-                             zero_i, zero_i, zero_i))
-        dH = (-lpL + 0.5 * jnp.sum(pL * pL)) - H0
-        dH = jnp.where(jnp.isnan(dH) | cap, jnp.inf, dH)
-        acc_prob = jnp.exp(jnp.minimum(0.0, -dH))
-        take = jnp.log(jax.random.uniform(k_u, dtype=z0.dtype)) < -dH
-        jump2 = jnp.where(cap, 0.0, jnp.sum((zL - z0) ** 2))
-        theta_new = jnp.where(take, jnp.clip(c + ops["apply"](zL), lo, hi), theta)
-        return (theta_new, V_theta(theta_new), dH, acc_prob, jump2, take, (err > div_thr) | cap, ncoll, nzero,
-                nmax, cap)
-
-    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, None, None, None, None)))
+_dense_ops = pk.dense_ops
 
 
 def _continuity_dense(target, d):
-    """Dense Q: the continuity prior's curvature, q times the 4-neighbour graph Laplacian per smoothed parameter and
-    component (the density is -1/2 sum q (theta_i - theta_j)^2 over vertical and horizontal neighbours)."""
-    Q = np.zeros((d, d))
-    for blk in (target.get("metric_parts") or {}).get("continuity", []):
-        idx = np.asarray(blk["idx"])
-        for cc in range(idx.shape[2]):
-            q = float(np.asarray(blk["prec"]).reshape(-1)[cc])
-            if q == 0:
-                continue
-            ids = idx[:, :, cc]
-            a = np.concatenate([ids[1:, :].ravel(), ids[:, 1:].ravel()])
-            b = np.concatenate([ids[:-1, :].ravel(), ids[:, :-1].ravel()])
-            np.add.at(Q, (a, a), q)
-            np.add.at(Q, (b, b), q)
-            np.add.at(Q, (a, b), -q)
-            np.add.at(Q, (b, a), -q)
-    return Q
+    """Dense Q of the target's continuity priors (:func:`spased.dev.physical_kernel.continuity_dense`)."""
+    return pk.continuity_dense(target.get("metric_parts"), d)
 
 
-_RANK_TOL = 1e-12          # numerical criterion: eigenvalue <= _RANK_TOL x the largest counts as rank deficient
-
-
-def affine_dense_covariance(H0, S, C, Ca):
-    """The metric covariance of the block construction (review, 2026-11-17). In the orthonormal basis [S | C]
-    (collective coordinates a = S^T dtheta, contrasts b = C^T dtheta), with H0 = Q + beta G partitioned as
-    [[B, E], [E^T, D]] and Ca the population covariance of a, the metric precision is
-    [[Ca^{-1} + E D^{-1} E^T, E], [E^T, D]]: the marginal covariance of a is exactly Ca, and b | a keeps the
-    curvature-based conditional (precision D, mean -D^{-1} E^T a). R = this precision minus H0 is a replacement of
-    the collective block, not a positive regularization. Returns Sigma in theta coordinates (float64) and a report;
-    raises :class:`SMCStop` (no repair) if Ca or D is not numerically positive definite."""
-    k, m = S.shape[1], C.shape[1]
-    rep = {"rank_collective": k}
-    blocks = {}
-    if k:
-        ev = np.linalg.eigvalsh(0.5 * (Ca + Ca.T))
-        rep.update(collective_eigenvalues=ev.tolist(), collective_condition=float(ev.max() / max(ev.min(), 1e-300)))
-        if not (np.all(np.isfinite(ev)) and ev.min() > _RANK_TOL * ev.max()):
-            raise SMCStop(f"affine metric: population covariance of the collective coordinates is not numerically "
-                          f"positive definite (eigenvalues {ev.tolist()}): investigate (ancestry / duplicates)")
-    if m:
-        D = C.T @ H0 @ C
-        evd = np.linalg.eigvalsh(0.5 * (D + D.T))
-        rep.update(contrast_min_eigenvalue=float(evd.min()), contrast_condition=float(evd.max() / max(evd.min(),
-                                                                                                       1e-300)))
-        if not (np.all(np.isfinite(evd)) and evd.min() > _RANK_TOL * evd.max()):
-            raise SMCStop(f"affine metric: Q + beta G is not numerically positive definite on the contrasts "
-                          f"(min eigenvalue {evd.min():.3g}): investigate (an unsmoothed spatial parameter?)")
-        Dinv = np.linalg.inv(0.5 * (D + D.T))
-    if k and m:
-        E = S.T @ H0 @ C
-        X = Dinv @ E.T                                         # D^{-1} E^T, (m, k)
-        rep["coupling_norm"] = float(np.linalg.norm(E))
-        Sab = np.block([[Ca, -(X @ Ca).T], [-(X @ Ca), Dinv + X @ Ca @ X.T]])
-        U = np.concatenate([S, C], axis=1)
-    elif k:
-        Sab, U = Ca, S
-    else:
-        Sab, U = Dinv, C
-    return U @ Sab @ U.T, rep
+def _make_affine_reflective_hmc(target, div_thr, max_collisions, shear=False):
+    """The shared affine reflective kernel (:func:`spased.dev.physical_kernel.make_affine_kernel`) on the target's
+    space, one metric and beta for all chains (an SMC stage). VALIDATION ONLY (dense)."""
+    return pk.make_affine_kernel(_space(target, shear), div_thr, max_collisions)
 
 
 def _affine_dense_metric(target, s, st, pend):
-    """The dense validation metric (design §9 + review): H0 = Q + beta G (Q: continuity curvature, exact; G = J^T J
-    of the weighted predictions at the population's weighted mean c, the stage's frozen point), the collective
-    block replaced by the weighted pre-selection population's covariance (:func:`affine_dense_covariance`),
-    A = chol(Sigma) in float64. No jitter: a failed factorization stops the run for investigation."""
-    d = int(target["ndim"])
-    if d > int(s.dense_max_ndim):
-        raise SMCStop(f"metric='affine_dense' is a validation tool: ndim {d} > dense_max_ndim {s.dense_max_ndim}")
-    W = np.exp(pend["logW"])
-    W = W / W.sum()
-    TH = np.asarray(st["theta"], np.float64)
-    c = W @ TH
-    H0 = _continuity_dense(target, d)
-    wp = (target.get("metric_parts") or {}).get("weighted_predictions")
-    if wp is not None:
-        J = np.asarray(_compiled(target, "wpjac")(jnp.asarray(c, _float_dtype())), np.float64).reshape(-1, d)
-        H0 = H0 + float(pend["beta_new"]) * (J.T @ J)
-    Dc = (np.asarray(target["collective"]["directions"], np.float64) if target.get("collective") is not None
-          else np.zeros((0, d)))
-    if len(Dc):
-        U_, sv, _ = np.linalg.svd(Dc.T, full_matrices=True)
-        k = int(np.sum(sv > 1e-10 * sv.max()))
-    else:
-        U_, k = np.eye(d), 0
-    S, C = U_[:, :k], U_[:, k:]
-    Ca = None
-    if k:
-        Y = (TH - c) @ S
-        Ca = (Y * W[:, None]).T @ Y / max(1.0 - np.sum(W ** 2), 1e-300)
-    Sigma, rep = affine_dense_covariance(H0, S, C, Ca)
-    try:
-        A = np.linalg.cholesky(0.5 * (Sigma + Sigma.T))
-    except np.linalg.LinAlgError as err:
-        raise SMCStop(f"affine metric: Cholesky of Sigma failed ({err}): investigate, no automatic repair")
-    sd = np.sqrt(np.diag(Sigma))
-    info = {"kind": "affine dense (validation)", "fallback": None, "sd_min": float(sd.min()),
-            "sd_max": float(sd.max()), **rep}
-    return (A.astype(np.float32), c.astype(np.float32), np.zeros(1, np.float32)), info
+    """The stage's dense validation metric from the weighted pre-selection population
+    (:func:`spased.dev.physical_kernel.build_affine_metric`; design §9 + review), in the kernel's coordinates
+    (with ``amplitude_shear``: the luminosity shear)."""
+    logW = np.asarray(pend["logW"], np.float64)
+    return pk.build_affine_metric(_space(target, s.amplitude_shear), st["theta"], np.exp(logW - logW.max()),
+                                  pend["beta_new"], max_ndim=s.dense_max_ndim)
 
 
 def _make_collective_slice(target, max_steps):
@@ -923,10 +748,8 @@ def _compiled(target, name, k=None, slices=False, div_thr=1000.0):
         fn = jax.jit(jax.vmap(target["V_theta"]))
     elif name == "rhmc":
         fn = _make_reflective_hmc(target, div_thr)
-    elif name == "arhmc":
-        fn = _make_affine_reflective_hmc(target, div_thr, None if k is None else int(k))
-    elif name == "wpjac":
-        fn = jax.jit(jax.jacfwd(target["metric_parts"]["weighted_predictions"]))
+    elif name in ("arhmc", "arhmc_shear"):
+        fn = _make_affine_reflective_hmc(target, div_thr, None if k is None else int(k), shear=name == "arhmc_shear")
     elif name == "cslice":
         fn = _make_collective_slice(target, int(k))
     elif name == "jvp":
@@ -952,7 +775,8 @@ def _kernel(target, s, k, slices):
     if s.coordinates == "physical_reflective":
         if s.metric == "affine_dense":
             cap = int(target["ndim"]) if s.max_collisions == "ndim" else s.max_collisions
-            return _compiled(target, "arhmc", cap, False, s.divergence_threshold)
+            return _compiled(target, "arhmc_shear" if s.amplitude_shear else "arhmc", cap, False,
+                             s.divergence_threshold)
         return _compiled(target, "rhmc", None, False, s.divergence_threshold)
     return _compiled(target, "hmc", k, slices, s.divergence_threshold)
 
@@ -1320,8 +1144,7 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                     break
                 info["pilot_divergent"] = int(np.sum(dv))
                 if s.step_limit == "pilot_divergence":
-                    capf = np.asarray(out_p[10], bool) if len(out_p) > 10 else np.zeros(len(eps), bool)
-                    ediv = np.asarray(dv, bool) & ~capf               # energy divergences only, not cap rejections
+                    ediv = pk.energy_divergent(out_p)                 # energy divergences only (not cap / boundary)
                     try:
                         eps_s = pilot_step_limit(eps, ediv)
                     except SMCStop as err:
@@ -1374,6 +1197,9 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                                                                    int(np.max(out_h[9])))
                                 cb = pend.setdefault("cap_by_chain", np.zeros(M, np.int64))
                                 cb += np.asarray(out_h[10], bool)
+                            if len(out_h) > 11:               # boundary rejections (luminosity shear), per chain
+                                bb = pend.setdefault("boundary_by_chain", np.zeros(M, np.int64))
+                                bb += np.asarray(out_h[11], bool)
                     elif blk == "S":
                         th, V, ne = _batched(_compiled(target, "cslice", int(s.collective_slice_max_steps)),
                                              [_chain_keys(s, stage, _R_SLICE_KEY, j, M),
@@ -1445,6 +1271,11 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                                       {"total": int(pend["cap_by_chain"].sum()),
                                        "chains_repeated": int(np.sum(pend["cap_by_chain"] >= 2)),
                                        "max_per_chain": int(pend["cap_by_chain"].max())}),
+                   # boundary rejections (amplitude left its box under the shear; also counted in "divergent")
+                   "boundary_rejections": (None if pend.get("boundary_by_chain") is None else
+                                           {"total": int(pend["boundary_by_chain"].sum()),
+                                            "chains_repeated": int(np.sum(pend["boundary_by_chain"] >= 2)),
+                                            "max_per_chain": int(pend["boundary_by_chain"].max())}),
                    "V_quantiles": np.percentile(np.concatenate(pend["chain_V"]), [5, 50, 95]),
                    "seconds": pend["seconds"] + (time.time() - t_unit)}
             st["theta"] = th.reshape(M * P, -1)

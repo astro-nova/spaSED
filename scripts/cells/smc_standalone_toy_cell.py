@@ -52,12 +52,16 @@ VARIANT = "affine_dense_step"
 # transitions; [S6] at beta 2.99e-3: steps limited to the pilot's largest stable step gave 1.3-2.1x ESS/s.
 # VARIANT "affine_dense_step": "affine_dense_cap" + step_limit="pilot_divergence" (each stage's own pilot sets the
 # limit; integration time kept; inert without pilot divergences). Clean restart from beta = 0.
+# Run 2026-11-17: 26 stages to beta 0.033 (17 min to beta 0.012); then P 1280 -> 2560 (tau 377, mean tau): stopped.
+# VARIANT "affine_dense_shear": "affine_dense_step" + amplitude_shear (shared kernel spased.dev.physical_kernel:
+# u = logmass + g(phi), the log10 noise-weighted flux response; design todo/physical_kernel.md). Clean run.
 _NAME = {"baseline": "smc_standalone_toy", "slices": "smc_standalone_toy_slices",
          "collective": "smc_standalone_toy_collective", "collective_indep": "smc_standalone_toy_collective_indep",
          "collective_cslices": "smc_standalone_toy_collective_cslices", "cslices": "smc_standalone_toy_cslices",
          "physical": "smc_standalone_toy_physical", "affine_dense": "smc_standalone_toy_affine_dense",
          "affine_dense_cap": "smc_standalone_toy_affine_dense_cap",
-         "affine_dense_step": "smc_standalone_toy_affine_dense_step"}
+         "affine_dense_step": "smc_standalone_toy_affine_dense_step",
+         "affine_dense_shear": "smc_standalone_toy_affine_dense_shear"}
 _VARIANT_SETTINGS = {"baseline": {}, "slices": {"slices": True, "variance": "tukey_hanning"},
                      "collective": {"metric": "collective", "chain_length_monitor": "V+collective+regions"},
                      "collective_indep": {"metric": "collective", "chain_length_monitor": "V+collective+regions",
@@ -72,7 +76,10 @@ _VARIANT_SETTINGS = {"baseline": {}, "slices": {"slices": True, "variance": "tuk
                                           "chain_length_monitor": "V+collective+regions", "max_collisions": "ndim"},
                      "affine_dense_step": {"coordinates": "physical_reflective", "metric": "affine_dense",
                                            "chain_length_monitor": "V+collective+regions", "max_collisions": "ndim",
-                                           "step_limit": "pilot_divergence"}}
+                                           "step_limit": "pilot_divergence"},
+                     "affine_dense_shear": {"coordinates": "physical_reflective", "metric": "affine_dense",
+                                            "chain_length_monitor": "V+collective+regions", "max_collisions": "ndim",
+                                            "step_limit": "pilot_divergence", "amplitude_shear": True}}
 SMC_S_CKPT = os.path.join(WORKDIR, _NAME[VARIANT] + ".pkl")
 SMC_S_WALL = os.path.join(WORKDIR, _NAME[VARIANT] + "_wall.json")
 S = sm.SMCSettings(seed=int(config.basic.seed), **_VARIANT_SETTINGS[VARIANT])   # documented defaults otherwise
@@ -118,16 +125,19 @@ def stage_table(st):
         coll = r.get("collisions_per_transition")
         capr = r.get("cap_rejections")
         slim = pr.get("step_limit")
+        bndr = r.get("boundary_rejections")
         print(f"{r['stage']:5d}  {r['beta_new']:.4e}  {r['P']:3d} {r['taus'][-1][1]:5.2f}  {lim:>18s}  "
               f"{pr.get('eps_next', np.nan):.3g}  {pr.get('selected_mean_L', np.nan):6.1f}  {r['acceptance']:.2f}  "
               f"{r['n_distinct_seeds']:5d} {r['n_roots']:5d}  {r['log_Z']:10.3f}  {r['seconds']:6.1f}  {met}"
               + ("" if coll is None else f"  collisions/transition {coll:.1f}, max/drift {r.get('max_drift_collisions')}")
               + ("" if capr is None else f", cap rejections {capr['total']} (chains repeated {capr['chains_repeated']}, "
                                          f"worst {capr['max_per_chain']}), energy divergences "
-                                         f"{r['divergent'] - capr['total']}")
+                                         f"{r['divergent'] - capr['total'] - ((r.get('boundary_rejections') or {}).get('total') or 0)}")
               + ("" if slim is None or slim["eps_s"] is None else
                  f", step limit {slim['eps_s']:.3g} (pilot divergences {slim['energy_divergences']}/{slim['pilot_size']}, "
-                 f"limited mass {slim['limited_mass']:.2f}, mean L {slim['selected_mean_L']:.1f})"))
+                 f"limited mass {slim['limited_mass']:.2f}, mean L {slim['selected_mean_L']:.1f})")
+              + ("" if bndr is None or not bndr["total"] else
+                 f", boundary rejections {bndr['total']} (chains repeated {bndr['chains_repeated']})"))
 
 
 # %% [S1] bounded feasibility run and projection (GPU, cap S1_CAP_H)
@@ -279,99 +289,194 @@ for j, n in enumerate(target["collective"]["names"]):
     print(f"  corr({n} mean, E) {np.corrcoef(C5[:, j], E5)[0, 1]:+.2f} (prior + Jacobian part "
           f"{np.corrcoef(C5[:, j], -a5)[0, 1]:+.2f}, beta V {np.corrcoef(C5[:, j], b5 * v5)[0, 1]:+.2f})")
 
-# %% [S6] fixed-beta step-size test (review 2026-11-17; GPU ~15 min): at the pending stage's beta, with its metric,
-# seeds and pretuned (eps, L) distribution, the current kernel (A) vs a smaller fixed step at EQUAL integration time
-# (B: eps_B = min(eps, eps_s), L_B = round(eps L / eps_B) per draw), same draws and momenta per sweep. eps_s comes
-# from a discarded pilot of this run: the largest pilot step below the smallest step that gave an energy divergence.
-# Question: when integration is stable, does this kernel explore well enough to be worth accelerating? Reading
-# (review): B mixes well but wastes work -> locally adaptive steps have a purpose; B still mixes poorly or
-# reflections stay costly -> stop extending this kernel; B already competitive -> keep it. Criterion: exploration per
-# wall time (ESS / s, movement per sweep), not divergences alone. Nothing is written to the checkpoint.
+# # %% [S6] fixed-beta step-size test (review 2026-11-17; GPU ~15 min): at the pending stage's beta, with its metric,
+# # seeds and pretuned (eps, L) distribution, the current kernel (A) vs a smaller fixed step at EQUAL integration time
+# # (B: eps_B = min(eps, eps_s), L_B = round(eps L / eps_B) per draw), same draws and momenta per sweep. eps_s comes
+# # from a discarded pilot of this run: the largest pilot step below the smallest step that gave an energy divergence.
+# # Question: when integration is stable, does this kernel explore well enough to be worth accelerating? Reading
+# # (review): B mixes well but wastes work -> locally adaptive steps have a purpose; B still mixes poorly or
+# # reflections stay costly -> stop extending this kernel; B already competitive -> keep it. Criterion: exploration per
+# # wall time (ESS / s, movement per sweep), not divergences alone. Nothing is written to the checkpoint.
+# import jax, jax.numpy as jnp
+# from tqdm.auto import tqdm
+# S6_SWEEPS = 160                                   # states per chain and kernel (stage 13's P; tau up to ~32 under kappa 5)
+# st6 = sm.load_checkpoint(SMC_S_CKPT)
+# pd6 = st6["pending"]
+# if pd6 is None or pd6["phase"] != "chains":
+#     raise RuntimeError("[S6] needs a pending stage in its chains phase (metric, seeds, (eps, L) distribution)")
+# b6, met6, d6 = pd6["beta_new"], pd6["metric"], pd6["dist"]
+# th6 = np.asarray(pd6["chain_theta"][0], np.float32)
+# V6 = np.asarray(pd6["chain_V"][0], float)
+# M6 = len(th6)
+# kern6 = sm._kernel(target, S, pd6["band"], False)
+
+
+# def keys6(tag, j, n):
+#     base = jax.random.fold_in(jax.random.PRNGKey(606), tag * 100000 + j)
+#     return jax.vmap(lambda i: jax.random.fold_in(base, i))(jnp.arange(n))
+
+
+# # discarded pilot (as Buchholz's: eps ~ U[0, eps_max], L ~ U{1..L_max}), two transitions per seed
+# r6 = np.random.default_rng(606)
+# pil = np.tile(np.arange(M6), 2)
+# eps_p = r6.uniform(0.0, st6["eps_max"], len(pil))
+# L_p = r6.integers(1, st6["L_max"] + 1, len(pil))
+# out_p = sm._hmc_call(kern6, keys6(0, 0, len(pil)), th6[pil], eps_p, L_p, b6, met6, S.batch_size)
+# ediv_p = np.asarray(out_p[6], bool) & ~np.asarray(out_p[10], bool)
+# if ediv_p.any() and np.any(eps_p < eps_p[ediv_p].min()):
+#     eps_s = float(eps_p[eps_p < eps_p[ediv_p].min()].max())
+# else:
+#     eps_s = float(eps_p.max())
+# print(f"[S6] beta {b6:.4g}, M {M6}; pilot: {int(ediv_p.sum())} energy divergences in {len(pil)}, smallest diverging "
+#       f"step {eps_p[ediv_p].min() if ediv_p.any() else float('nan'):.4f} -> eps_s {eps_s:.4f} "
+#       f"(stage distribution: median eps {np.median(d6['eps']):.4f}, eps* {st6['eps_max']:.4f})")
+
+
+# def run6(label, small):
+#     th, V = th6.copy(), V6.copy()
+#     ch_th, ch_V, ch_S = [th], [V], [sm._summaries(target, th)]
+#     fail = np.zeros(M6, int)
+#     acc, ediv_r, cap_r, coll, steps = [], [], [], [], []
+#     t0 = time.time()
+#     for j in tqdm(range(1, S6_SWEEPS), desc=f"[S6] {label}"):
+#         r = np.random.default_rng([606, j])                          # same draws for A and B
+#         idx = r.choice(len(d6["p"]), size=M6, p=d6["p"])
+#         eps, L = d6["eps"][idx].astype(float), d6["L"][idx].astype(int)
+#         if small:
+#             e2 = np.minimum(eps, eps_s)
+#             L = np.maximum(1, np.round(eps * L / e2)).astype(int)
+#             eps = e2
+#         out = sm._hmc_call(kern6, keys6(1, j, M6), th, eps, L, b6, met6, S.batch_size)
+#         th, V = np.asarray(out[0], np.float32), np.asarray(out[1], float)
+#         capf = np.asarray(out[10], bool)
+#         ed = np.asarray(out[6], bool) & ~capf
+#         fail += capf | ed
+#         acc.append(float(np.mean(out[5]))); ediv_r.append(float(ed.mean())); cap_r.append(float(capf.mean()))
+#         coll.append(float(np.mean(out[7]))); steps.append(float(L.mean()))
+#         ch_th.append(th); ch_V.append(V); ch_S.append(sm._summaries(target, th))
+#     sec = time.time() - t0
+#     tv, det = sm._monitored_taus(target, S, {"chain_theta": ch_th, "chain_V": ch_V, "chain_S": ch_S})
+#     TH = np.stack(ch_th, axis=1).astype(np.float64)
+#     SS = np.stack(ch_S, axis=1)
+#     funcs = {"V": np.stack(ch_V, axis=1)}
+#     funcs.update({f"mean {n}": TH @ c for n, c in zip(target["collective"]["names"], sm._collective_matrix(target).T)})
+#     funcs.update({n: SS[:, :, i] for i, n in enumerate(target["summary_names"])})
+#     msj = {n: float(np.mean((x[:, 1:] - x[:, :-1]) ** 2) / x.var()) if x.var() > 0 else np.nan
+#            for n, x in funcs.items()}
+#     tau = {"V": tv, **det}
+#     P = len(ch_th)
+#     return {"sec": sec, "tau": tau, "msj": msj,
+#             "ess_s": {n: (M6 * P / (2 * t) / sec if t is not None and np.isfinite(t) and t > 0 else np.nan)
+#                       for n, t in tau.items()},
+#             "acc": np.mean(acc), "ediv": np.mean(ediv_r), "cap": np.mean(cap_r), "coll": np.mean(coll),
+#             "steps": np.mean(steps), "chains_failing_25pct": int(np.sum(fail >= 0.25 * (P - 1))),
+#             "worst_chain_failures": int(fail.max())}
+
+
+# res6 = {"A current": run6("A current", False), "B small step": run6("B small step", True)}
+# A6, B6 = res6["A current"], res6["B small step"]
+# for lab, r in res6.items():
+#     print(f"{lab:13s}: {r['sec'] / 60:5.1f} min, mean L {r['steps']:6.1f}, acceptance {r['acc']:.2f}, energy divergences "
+#           f"{r['ediv']:.3%}, cap rejections {r['cap']:.3%}, collisions/transition {r['coll']:.1f}, chains failing in "
+#           f">= 25% of sweeps {r['chains_failing_25pct']}, worst chain {r['worst_chain_failures']} of {S6_SWEEPS - 1}")
+# print(f"{'function':22s} {'tau A':>7s} {'tau B':>7s}  {'move/sweep A':>12s} {'B':>6s}  {'ESS/s A':>8s} {'ESS/s B':>8s}  B/A")
+# for n in A6["tau"]:
+#     ta, tb = A6["tau"][n], B6["tau"][n]
+#     ea, eb = A6["ess_s"][n], B6["ess_s"][n]
+#     print(f"{n:22s} {ta if ta is not None else np.nan:7.2f} {tb if tb is not None else np.nan:7.2f}  "
+#           f"{A6['msj'][n]:12.3f} {B6['msj'][n]:6.3f}  {ea:8.2f} {eb:8.2f}  {eb / ea if ea > 0 else np.nan:5.2f}")
+
+# %% [S7] fixed-beta kernel test of the luminosity shear (GPU ~20-30 min; design todo/physical_kernel.md): at the
+# affine_dense_step checkpoint's pending stage (its beta, weighted population and seeds), kernel A = affine_dense_step
+# (no shear) and kernel B = + amplitude_shear, EACH with its own metric (from the same weighted population) and its
+# own pilot and tuning by the same rules (Buchholz PR + step_limit, one pilot transition per seed), then S7_SWEEPS
+# states per chain with the same (eps, L) draw indices and momentum keys per sweep. Judged by ESS / s on the
+# galaxy-wide and regional quantities, numerical reliability (energy divergences, cap, boundary rejections,
+# persistently failing chains) and cost per transition (review 2026-11-17). Nothing is written to the checkpoint.
+# The low-beta check is the clean [S1] screen of VARIANT "affine_dense_shear" (its stages vs affine_dense_step's).
+import dataclasses
 import jax, jax.numpy as jnp
 from tqdm.auto import tqdm
-S6_SWEEPS = 160                                   # states per chain and kernel (stage 13's P; tau up to ~32 under kappa 5)
-st6 = sm.load_checkpoint(SMC_S_CKPT)
-pd6 = st6["pending"]
-if pd6 is None or pd6["phase"] != "chains":
-    raise RuntimeError("[S6] needs a pending stage in its chains phase (metric, seeds, (eps, L) distribution)")
-b6, met6, d6 = pd6["beta_new"], pd6["metric"], pd6["dist"]
-th6 = np.asarray(pd6["chain_theta"][0], np.float32)
-V6 = np.asarray(pd6["chain_V"][0], float)
-M6 = len(th6)
-kern6 = sm._kernel(target, S, pd6["band"], False)
+from spased.dev import physical_kernel as pk
+S7_SWEEPS = 160                                   # states per chain and kernel (tau up to ~32 resolvable under kappa 5)
+st7 = sm.load_checkpoint(os.path.join(WORKDIR, _NAME["affine_dense_step"] + ".pkl"))
+pd7 = st7["pending"]
+if pd7 is None:
+    raise RuntimeError("[S7] needs the affine_dense_step checkpoint stopped inside a stage (a pending stage)")
+b7 = pd7["beta_new"]
+th7 = np.asarray(st7["theta"], np.float32)[pd7["seeds"]]
+V7 = np.asarray(st7["V"], float)[pd7["seeds"]]
+M7 = len(th7)
+S_by = {"A no shear": sm.SMCSettings(seed=int(config.basic.seed), **_VARIANT_SETTINGS["affine_dense_step"]),
+        "B shear": sm.SMCSettings(seed=int(config.basic.seed), **_VARIANT_SETTINGS["affine_dense_shear"])}
 
 
-def keys6(tag, j, n):
-    base = jax.random.fold_in(jax.random.PRNGKey(606), tag * 100000 + j)
+def keys7(tag, j, n):
+    base = jax.random.fold_in(jax.random.PRNGKey(707), tag * 100000 + j)
     return jax.vmap(lambda i: jax.random.fold_in(base, i))(jnp.arange(n))
 
 
-# discarded pilot (as Buchholz's: eps ~ U[0, eps_max], L ~ U{1..L_max}), two transitions per seed
-r6 = np.random.default_rng(606)
-pil = np.tile(np.arange(M6), 2)
-eps_p = r6.uniform(0.0, st6["eps_max"], len(pil))
-L_p = r6.integers(1, st6["L_max"] + 1, len(pil))
-out_p = sm._hmc_call(kern6, keys6(0, 0, len(pil)), th6[pil], eps_p, L_p, b6, met6, S.batch_size)
-ediv_p = np.asarray(out_p[6], bool) & ~np.asarray(out_p[10], bool)
-if ediv_p.any() and np.any(eps_p < eps_p[ediv_p].min()):
-    eps_s = float(eps_p[eps_p < eps_p[ediv_p].min()].max())
-else:
-    eps_s = float(eps_p.max())
-print(f"[S6] beta {b6:.4g}, M {M6}; pilot: {int(ediv_p.sum())} energy divergences in {len(pil)}, smallest diverging "
-      f"step {eps_p[ediv_p].min() if ediv_p.any() else float('nan'):.4f} -> eps_s {eps_s:.4f} "
-      f"(stage distribution: median eps {np.median(d6['eps']):.4f}, eps* {st6['eps_max']:.4f})")
-
-
-def run6(label, small):
-    th, V = th6.copy(), V6.copy()
-    ch_th, ch_V, ch_S = [th], [V], [sm._summaries(target, th)]
-    fail = np.zeros(M6, int)
-    acc, ediv_r, cap_r, coll, steps = [], [], [], [], []
+def tune7(label, s_):
+    """Metric from the weighted population, then the stage calibration as run_smc does it (one pilot per seed)."""
     t0 = time.time()
-    for j in tqdm(range(1, S6_SWEEPS), desc=f"[S6] {label}"):
-        r = np.random.default_rng([606, j])                          # same draws for A and B
-        idx = r.choice(len(d6["p"]), size=M6, p=d6["p"])
-        eps, L = d6["eps"][idx].astype(float), d6["L"][idx].astype(int)
-        if small:
-            e2 = np.minimum(eps, eps_s)
-            L = np.maximum(1, np.round(eps * L / e2)).astype(int)
-            eps = e2
-        out = sm._hmc_call(kern6, keys6(1, j, M6), th, eps, L, b6, met6, S.batch_size)
+    met, info = sm._stage_metric(target, s_, st7, pd7)
+    kern = sm._kernel(target, s_, pd7["band"], False)
+    r = np.random.default_rng([707, 0])                            # same pilot draws for A and B
+    eps = r.uniform(0.0, st7["eps_max"], M7)
+    L = r.integers(1, st7["L_max"] + 1, M7)
+    out = sm._hmc_call(kern, keys7(0, 0, M7), th7, eps, L, b7, met, s_.batch_size)
+    dist, pr = sm.pretune_update(eps, L, out[2], out[3], out[4], st7["L_max"], s_)
+    ed = pk.energy_divergent(out)
+    eps_s = sm.pilot_step_limit(eps, ed)
+    if eps_s is not None:
+        dist = sm.limit_step_distribution(dist, eps_s)
+    print(f"[S7] {label}: metric {info['kind']} (shear {info.get('shear')}), sd {info['sd_min']:.3g}..{info['sd_max']:.3g}; "
+          f"pilot: energy divergences {int(ed.sum())}, cap {int(np.sum(out[10]))}, boundary {int(np.sum(out[11]))}; "
+          f"step limit {eps_s}; selected mean L {float(dist['p'] @ dist['L']):.1f}; setup {time.time() - t0:.0f} s")
+    return met, kern, dist
+
+
+def run7(label, s_, met, kern, dist):
+    th, V = th7.copy(), V7.copy()
+    ch_th, ch_V, ch_S = [th], [V], [sm._summaries(target, th)]
+    fail = np.zeros(M7, int)
+    acc, ediv, cap, bnd, coll, steps = [], [], [], [], [], []
+    t0 = time.time()
+    for j in tqdm(range(1, S7_SWEEPS), desc=f"[S7] {label}"):
+        r = np.random.default_rng([707, j])                       # same draw indices for A and B
+        idx = r.choice(len(dist["p"]), size=M7, p=dist["p"])
+        out = sm._hmc_call(kern, keys7(1, j, M7), th, dist["eps"][idx], dist["L"][idx], b7, met, s_.batch_size)
         th, V = np.asarray(out[0], np.float32), np.asarray(out[1], float)
-        capf = np.asarray(out[10], bool)
-        ed = np.asarray(out[6], bool) & ~capf
-        fail += capf | ed
-        acc.append(float(np.mean(out[5]))); ediv_r.append(float(ed.mean())); cap_r.append(float(capf.mean()))
-        coll.append(float(np.mean(out[7]))); steps.append(float(L.mean()))
+        e_, c_, b_ = pk.energy_divergent(out), np.asarray(out[10], bool), np.asarray(out[11], bool)
+        fail += e_ | c_ | b_
+        acc.append(float(np.mean(out[5]))); ediv.append(e_.mean()); cap.append(c_.mean()); bnd.append(b_.mean())
+        coll.append(float(np.mean(out[7]))); steps.append(float(np.mean(dist["L"][idx])))
         ch_th.append(th); ch_V.append(V); ch_S.append(sm._summaries(target, th))
     sec = time.time() - t0
-    tv, det = sm._monitored_taus(target, S, {"chain_theta": ch_th, "chain_V": ch_V, "chain_S": ch_S})
-    TH = np.stack(ch_th, axis=1).astype(np.float64)
-    SS = np.stack(ch_S, axis=1)
-    funcs = {"V": np.stack(ch_V, axis=1)}
-    funcs.update({f"mean {n}": TH @ c for n, c in zip(target["collective"]["names"], sm._collective_matrix(target).T)})
-    funcs.update({n: SS[:, :, i] for i, n in enumerate(target["summary_names"])})
-    msj = {n: float(np.mean((x[:, 1:] - x[:, :-1]) ** 2) / x.var()) if x.var() > 0 else np.nan
-           for n, x in funcs.items()}
+    tv, det = sm._monitored_taus(target, s_, {"chain_theta": ch_th, "chain_V": ch_V, "chain_S": ch_S})
     tau = {"V": tv, **det}
     P = len(ch_th)
-    return {"sec": sec, "tau": tau, "msj": msj,
-            "ess_s": {n: (M6 * P / (2 * t) / sec if t is not None and np.isfinite(t) and t > 0 else np.nan)
+    n_tr = M7 * (P - 1)
+    return {"sec": sec, "tau": tau, "ms_per_transition": 1000 * sec / n_tr,
+            "ess_s": {n: (M7 * P / (2 * t) / sec if t is not None and np.isfinite(t) and t > 0 else np.nan)
                       for n, t in tau.items()},
-            "acc": np.mean(acc), "ediv": np.mean(ediv_r), "cap": np.mean(cap_r), "coll": np.mean(coll),
-            "steps": np.mean(steps), "chains_failing_25pct": int(np.sum(fail >= 0.25 * (P - 1))),
-            "worst_chain_failures": int(fail.max())}
+            "acc": np.mean(acc), "ediv": np.mean(ediv), "cap": np.mean(cap), "bnd": np.mean(bnd),
+            "coll": np.mean(coll), "steps": np.mean(steps), "failing_25pct": int(np.sum(fail >= 0.25 * (P - 1))),
+            "worst": int(fail.max())}
 
 
-res6 = {"A current": run6("A current", False), "B small step": run6("B small step", True)}
-A6, B6 = res6["A current"], res6["B small step"]
-for lab, r in res6.items():
-    print(f"{lab:13s}: {r['sec'] / 60:5.1f} min, mean L {r['steps']:6.1f}, acceptance {r['acc']:.2f}, energy divergences "
-          f"{r['ediv']:.3%}, cap rejections {r['cap']:.3%}, collisions/transition {r['coll']:.1f}, chains failing in "
-          f">= 25% of sweeps {r['chains_failing_25pct']}, worst chain {r['worst_chain_failures']} of {S6_SWEEPS - 1}")
-print(f"{'function':22s} {'tau A':>7s} {'tau B':>7s}  {'move/sweep A':>12s} {'B':>6s}  {'ESS/s A':>8s} {'ESS/s B':>8s}  B/A")
-for n in A6["tau"]:
-    ta, tb = A6["tau"][n], B6["tau"][n]
-    ea, eb = A6["ess_s"][n], B6["ess_s"][n]
-    print(f"{n:22s} {ta if ta is not None else np.nan:7.2f} {tb if tb is not None else np.nan:7.2f}  "
-          f"{A6['msj'][n]:12.3f} {B6['msj'][n]:6.3f}  {ea:8.2f} {eb:8.2f}  {eb / ea if ea > 0 else np.nan:5.2f}")
+res7 = {}
+for lab, s_ in S_by.items():
+    res7[lab] = run7(lab, s_, *tune7(lab, s_))
+print(f"\n[S7] beta {b7:.4g}, M {M7}, {S7_SWEEPS} states per chain")
+for lab, r in res7.items():
+    print(f"{lab:11s}: {r['sec'] / 60:5.1f} min ({r['ms_per_transition']:.2f} ms / transition), mean L {r['steps']:5.1f}, "
+          f"acceptance {r['acc']:.2f}, energy div {r['ediv']:.2%}, cap {r['cap']:.2%}, boundary {r['bnd']:.2%}, "
+          f"collisions {r['coll']:.1f}; chains failing >= 25% of sweeps {r['failing_25pct']} (worst {r['worst']})")
+A7, B7 = res7["A no shear"], res7["B shear"]
+print(f"{'function':22s} {'tau A':>7s} {'tau B':>7s}   {'ESS/s A':>8s} {'ESS/s B':>8s}   B/A")
+for n in A7["tau"]:
+    ta, tb = A7["tau"][n], B7["tau"][n]
+    ea, eb = A7["ess_s"][n], B7["ess_s"][n]
+    print(f"{n:22s} {ta if ta is not None else np.nan:7.1f} {tb if tb is not None else np.nan:7.1f}   "
+          f"{ea:8.2f} {eb:8.2f}   {eb / ea if ea > 0 else np.nan:5.2f}")

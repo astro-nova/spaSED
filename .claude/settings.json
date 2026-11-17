@@ -37,7 +37,9 @@
       "Bash(grep -n \"tests/dev/\\\\` tests the development modules\" CLAUDE.md)",
       "Bash(python -m py_compile scripts/cells/smc_standalone_toy_cell.py)",
       "Bash(python -m py_compile spased/dev/smc_mutation.py tests/dev/test_smc_standalone.py)",
-      "Bash(python -m py_compile spased/dev/smc_mutation.py tests/dev/test_smc_standalone.py scripts/cells/smc_standalone_toy_cell.py)"
+      "Bash(python -m py_compile spased/dev/smc_mutation.py tests/dev/test_smc_standalone.py scripts/cells/smc_standalone_toy_cell.py)",
+      "Bash(python -m py_compile spased/dev/__init__.py spased/dev/physical_kernel.py spased/dev/smc_mutation.py)",
+      "Bash(python -m py_compile spased/dev/physical_kernel.py spased/dev/smc_mutation.py tests/dev/test_physical_kernel.py tests/dev/test_smc_standalone.py scripts/cells/smc_standalone_toy_cell.py)"
     ]
   }
 }

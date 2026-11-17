@@ -17,6 +17,9 @@ package (:mod:`spased.fitting`) never imports from here.
 - :mod:`.smc_mutation`: standalone waste-free SMC with adaptive HMC (Dau & Chopin
   2022 + Buchholz, Chopin & Jacob 2021; design ``todo/smc_standalone_design.md``),
   no replica-exchange driver; extensions (structured metric, slices) behind switches.
+- :mod:`.physical_kernel`: reflective HMC in physical coordinates shared by the samplers
+  (box reflections, affine metric from weighted samples, luminosity shear of the
+  amplitudes; per-chain or shared metric and beta; design ``todo/physical_kernel.md``).
 - :mod:`.jax_smc`: adaptive tempered SMC, prior-only NUTS draws
   (``sample_joint_prior``), summary-distance region classifier.
 - :mod:`.jax_batched`: lockstep batched NUTS at fixed temperatures.
