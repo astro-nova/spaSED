@@ -29,12 +29,19 @@ VARIANT = "collective"
 # VARIANT "collective_indep": "collective" plus independence proposals from the exact prior (one change on top of
 # "collective"; written 2026-11-17 for the near-prior stages, which needed P 320-640). The switch-off rule
 # ("until_zero" here, or "always") is the user's choice.
+# VARIANT "collective_cslices": "collective" plus slice moves along the galaxy-wide subspace in physical
+# coordinates (principal axes of the population's covariance of the shared values and grid means, width = the
+# population sd along each axis, stepping-out <= 8 widths), HMC and slices in random order per sweep (reversible,
+# Geyer). Written 2026-11-17 after the collective run: dust2 level tau 30-45 at every beta to 1.8e-3.
 _NAME = {"baseline": "smc_standalone_toy", "slices": "smc_standalone_toy_slices",
-         "collective": "smc_standalone_toy_collective", "collective_indep": "smc_standalone_toy_collective_indep"}
+         "collective": "smc_standalone_toy_collective", "collective_indep": "smc_standalone_toy_collective_indep",
+         "collective_cslices": "smc_standalone_toy_collective_cslices"}
 _VARIANT_SETTINGS = {"baseline": {}, "slices": {"slices": True, "variance": "tukey_hanning"},
                      "collective": {"metric": "collective", "chain_length_monitor": "V+collective+regions"},
                      "collective_indep": {"metric": "collective", "chain_length_monitor": "V+collective+regions",
-                                          "independence": "until_zero"}}
+                                          "independence": "until_zero"},
+                     "collective_cslices": {"metric": "collective", "chain_length_monitor": "V+collective+regions",
+                                            "collective_slices": True}}
 SMC_S_CKPT = os.path.join(WORKDIR, _NAME[VARIANT] + ".pkl")
 SMC_S_WALL = os.path.join(WORKDIR, _NAME[VARIANT] + "_wall.json")
 S = sm.SMCSettings(seed=int(config.basic.seed), **_VARIANT_SETTINGS[VARIANT])   # documented defaults otherwise

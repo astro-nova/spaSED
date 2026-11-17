@@ -72,7 +72,7 @@ _SWITCHES = {"metric": ("diagonal", "structured", "collective"),
              "independence": ("off", "always", "until_zero")}
 
 # purposes of the counter-based random streams (seed, stage, purpose, index)
-_R_INIT, _R_SELECT, _R_PILOT, _R_PILOT_KEY, _R_SWEEP, _R_SWEEP_KEY, _R_INDEP, _R_ORDER = range(8)
+_R_INIT, _R_SELECT, _R_PILOT, _R_PILOT_KEY, _R_SWEEP, _R_SWEEP_KEY, _R_INDEP, _R_ORDER, _R_SLICE_KEY = range(9)
 
 
 # ---------------------------------------------------------------------------
@@ -123,6 +123,13 @@ class SMCSettings:
     # needed P 320-640): "off"; "always"; "until_zero" (switched off for the rest of the run after a stage in which
     # no proposal was accepted -- a rule without a tunable number, but a choice for the user to confirm)
     independence: str = "off"
+    # slice moves along the galaxy-wide subspace in physical coordinates (extension; added 2026-11-17 after the
+    # collective run's dust2 level kept tau 30-45 at every beta): per stage, the principal axes of the weighted
+    # population's covariance of the collective coordinates, each scaled by the population sd along it (width 1 in
+    # those units, a run-derived scale); Neal's stepping-out (at most ``collective_slice_max_steps`` widths; 8 is
+    # the project's earlier slice default, to be confirmed) and shrinkage. Random axis order per sweep.
+    collective_slices: bool = False
+    collective_slice_max_steps: int = 8
     metric_rank: int = 16
     metric_cutoff: float = 2.0
     metric_max_stretch: float = 30.0
@@ -180,7 +187,7 @@ class SMCSettings:
         return (self.metric == "diagonal" and not self.slices and self.variance == "geyer_ims"
                 and self.pretuning == "buchholz_pr" and not self.fixed_P
                 and self.seed_selection == "multinomial" and self.chain_length_monitor == "V"
-                and self.independence == "off")
+                and self.independence == "off" and not self.collective_slices)
 
     def to_dict(self):
         return dataclasses.asdict(self)
@@ -375,7 +382,7 @@ def scene_target(observations, model, sps, spatial_priors=None, preconditioners=
     sp = _as_prior_set(spatial_priors)
     tg, extras = _cached_scene_target(
         observations, model, sps, priors_arg, sp, preconditioners, precondition_betas=precondition_betas,
-        reference="prior", slice_moves="auto" if slices else None,
+        reference="prior", slice_moves="auto",
         slice_patterns_per_sweep=slice_patterns_per_sweep, slice_width=slice_width,
         slice_max_steps=slice_max_steps, regions=regions, reuse_kernels=True, lvl=verbose)
     bands = [{"to_u": b["to_u"], "to_theta": b["to_theta"], "parts": b["parts"]} for b in tg["bands"]]
@@ -424,6 +431,51 @@ def _slice_finish(key, theta, b, cfg, V_theta):
     theta, _, _, (_, v), _ = _slice_sweep(key, theta, cfg["patterns"], cfg["n_per"], dens, cfg["lo"], cfg["hi"],
                                           cfg["width"], cfg["max_steps"], has_aux=True, count=True)
     return theta, v
+
+
+def _make_collective_slice(target, max_steps):
+    """Vmapped slice sweep along given physical directions (an argument: they change per stage): all directions
+    once, in a random order, Neal's stepping-out (``max_steps`` widths) and shrinkage, the tempered physical
+    density ``log q + beta V``. Returns ``(theta_new, V_new, n_evaluations)``. Shared parameters may move, so the
+    emulator's conditional tables are not reused."""
+    from ..fitting.jax_sampling import _slice_sweep
+    cfg = target["slice"]
+    if cfg is None:
+        raise ValueError("collective_slices: the target has no physical slice configuration (box, reference density)")
+    V_theta = target["V_theta"]
+
+    def one(key, theta, b, patterns, width):
+        def dens(th):
+            v = V_theta(th)
+            return cfg["phys_log_ref"](th) + b * v, v
+
+        th, _, _, (_, v), n = _slice_sweep(key, theta, patterns, patterns.shape[0], dens, cfg["lo"], cfg["hi"],
+                                           width, int(max_steps), has_aux=True, count=True)
+        return th, v, n
+
+    return jax.jit(jax.vmap(one, in_axes=(0, 0, None, None, None)))
+
+
+def _collective_slice_patterns(target, st, pend):
+    """The stage's slice directions in physical theta: principal axes of the weighted pre-selection population's
+    covariance of the collective coordinates c = A theta (shared values, grid means), each scaled by the population
+    sd along it. The physical displacement that moves c by ``v`` within the span of the directions D is
+    ``D^T pinv(A D^T) v``; for disjoint directions (a scene: shared parameters, separate spatial fields)
+    A D^T = I and this is ``D^T v`` (a uniform shift by d moves its grid mean by d)."""
+    if target.get("collective") is None:
+        raise ValueError("collective_slices: the target has no collective directions")
+    W = np.exp(pend["logW"])
+    W = W / W.sum()
+    At = _collective_matrix(target)                                                       # (d, k) = A^T
+    C = np.asarray(st["theta"], np.float64) @ At                                          # (N, k)
+    Cc = C - W @ C
+    cov = (Cc * W[:, None]).T @ Cc / max(1.0 - np.sum(W ** 2), 1e-300)
+    lam, Vv = np.linalg.eigh(0.5 * (cov + cov.T))
+    ok = np.isfinite(lam) & (lam > 1e-12 * max(np.max(np.abs(lam)), 1e-300))              # numerically non-zero
+    D = np.asarray(target["collective"]["directions"], np.float64)                        # (k, d)
+    T = D.T @ np.linalg.pinv(At.T @ D.T)                                                  # (d, k): c-displacement -> theta
+    pats = (T @ (Vv[:, ok] * np.sqrt(lam[ok]))).T                                         # (k_ok, d)
+    return pats.astype(np.float32), {"eigenvalues": lam.tolist(), "n_axes": int(ok.sum())}
 
 
 def _make_hmc(target, k, slices, div_thr):
@@ -492,6 +544,8 @@ def _compiled(target, name, k=None, slices=False, div_thr=1000.0):
         fn = jax.jit(jax.vmap(target["bands"][k]["to_u"]))
     elif name == "V":
         fn = jax.jit(jax.vmap(target["V_theta"]))
+    elif name == "cslice":
+        fn = _make_collective_slice(target, int(k))
     elif name == "jvp":
         to_u = target["bands"][k]["to_u"]
 
@@ -831,6 +885,8 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
             except SMCStop as err:
                 stop(str(err))
                 break
+            if s.collective_slices:
+                pend["cslice"], pend["cslice_info"] = _collective_slice_patterns(target, st, pend)
             pend["phase"] = "calibrate"
         elif pend["phase"] == "calibrate":                   # ---- Buchholz PR (discarded pilot transitions)
             th0 = st["theta"][pend["seeds"]]
@@ -855,7 +911,8 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
             pend.update(phase="chains", chain_theta=[th0], chain_V=[st["V"][pend["seeds"]]],
                         chain_S=None if st["S"] is None else [st["S"][pend["seeds"]]],
                         P_target=s.p0, taus=[], accepted=[], divergent=[], acc_prob=[],
-                        independence=bool(st.get("independence_active", False)), ind_accepted=[])
+                        independence=bool(st.get("independence_active", False)), ind_accepted=[],
+                        slice_evals=[])
         elif pend["phase"] == "chains":                      # ---- one sweep, or a P decision
             P_now = len(pend["chain_theta"])
             if P_now < pend["P_target"]:
@@ -864,22 +921,30 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                 d = pend["dist"]
                 idx = r.choice(len(d["p"]), size=M, p=d["p"])
                 kern = _compiled(target, "hmc", k, s.slices, s.divergence_threshold)
-                th_cur, V_cur = pend["chain_theta"][-1], pend["chain_V"][-1]
-                # the independence step runs before or after HMC with probability 1/2 each, independently of the
-                # state: the sweep kernel is the mixture (IH + HI) / 2 of reversible kernels, hence reversible
+                th, V = pend["chain_theta"][-1], pend["chain_V"][-1]
+                # the sweep's blocks (HMC; collective slices; independence) run in a uniformly random order drawn
+                # independently of the state: the sweep kernel is the average over all orders of compositions of
+                # reversible kernels, which is reversible (each order's adjoint is the reversed order)
                 ind = pend.get("independence", False)
-                ind_first = ind and bool(_rng(s, stage, _R_ORDER, j).integers(2))
+                blocks = ["H"] + (["S"] if s.collective_slices else []) + (["I"] if ind else [])
+                order = list(_rng(s, stage, _R_ORDER, j).permutation(blocks)) if len(blocks) > 1 else blocks
                 n_ind = 0
-                if ind_first:
-                    th_cur, V_cur, n_ind = _independence_step(target, s, stage, j, th_cur, V_cur,
-                                                              pend["beta_new"])
-                th, V, _, acc, _, take, dv = _hmc_call(kern, _chain_keys(s, stage, _R_SWEEP_KEY, j, M),
-                                                       th_cur, d["eps"][idx], d["L"][idx],
-                                                       pend["beta_new"], pend["metric"], s.batch_size)
-                V = np.asarray(V, float)
-                if ind and not ind_first:
-                    th, V, n_ind = _independence_step(target, s, stage, j, np.asarray(th, np.float32), V,
-                                                      pend["beta_new"])
+                for blk in order:
+                    if blk == "H":
+                        th, V, _, acc, _, take, dv = _hmc_call(kern, _chain_keys(s, stage, _R_SWEEP_KEY, j, M),
+                                                               th, d["eps"][idx], d["L"][idx],
+                                                               pend["beta_new"], pend["metric"], s.batch_size)
+                    elif blk == "S":
+                        th, V, ne = _batched(_compiled(target, "cslice", int(s.collective_slice_max_steps)),
+                                             [_chain_keys(s, stage, _R_SLICE_KEY, j, M),
+                                              jnp.asarray(th, _float_dtype())], s.batch_size, M,
+                                             shared=(jnp.asarray(pend["beta_new"], _float_dtype()),
+                                                     jnp.asarray(pend["cslice"]), jnp.asarray(1.0, _float_dtype())))
+                        pend["slice_evals"].append(float(np.mean(ne)))
+                    else:
+                        th, V, n_ind = _independence_step(target, s, stage, j, np.asarray(th, np.float32), V,
+                                                          pend["beta_new"])
+                    th, V = np.asarray(th, np.float32), np.asarray(V, float)
                 if ind:
                     pend["ind_accepted"].append(int(n_ind))
                 if not np.all(np.isfinite(V)):
@@ -928,6 +993,8 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                    "acc_prob": float(np.mean(pend["acc_prob"])), "divergent": int(np.sum(pend["divergent"])),
                    "independence_acceptance": (float(np.sum(pend["ind_accepted"])) / (M * len(pend["ind_accepted"]))
                                                if pend.get("ind_accepted") else None),
+                   "collective_slices": (dict(pend["cslice_info"], mean_evaluations=float(np.mean(pend["slice_evals"])))
+                                         if pend.get("slice_evals") else None),
                    "V_quantiles": np.percentile(np.concatenate(pend["chain_V"]), [5, 50, 95]),
                    "seconds": pend["seconds"] + (time.time() - t_unit)}
             st["theta"] = th.reshape(M * P, -1)

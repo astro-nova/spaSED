@@ -300,8 +300,11 @@ def ridge_target(s_long=10.0, s_short=1.0, sig=0.1, tag="ridge"):
 
     band = {"to_u": lambda th: th, "to_theta": lambda u: u, "parts": lambda u: (-0.5 * u @ Pj @ u, V(u))}
     coll = {"names": ["x0", "x1", "level"], "directions": np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])}
+    slice_cfg = {"patterns": jnp.eye(2, dtype=jnp.float32), "n_per": 2, "width": jnp.asarray(0.5, jnp.float32),
+                 "max_steps": 8, "lo": jnp.full(2, -1e3, jnp.float32), "hi": jnp.full(2, 1e3, jnp.float32),
+                 "phys_log_ref": lambda th: -0.5 * th @ Pj @ th}
     t = make_target([band], V, lambda rng, n: rng.normal(size=(n, 2)) @ Lc.T, 2, fingerprint=tag,
-                    collective=coll, summary_matrix=np.eye(2), summary_names=["x0", "x1"])
+                    collective=coll, summary_matrix=np.eye(2), summary_names=["x0", "x1"], slice_cfg=slice_cfg)
     t["truth"] = {"var_long": s_long ** 2, "var_short": s_short ** 2 * sig ** 2 / (s_short ** 2 + sig ** 2)}
     return t
 
@@ -406,6 +409,52 @@ def test_settings_from_older_checkpoints_match_at_defaults():
     assert not SMCSettings(independence="always").matches(stored)
     stored["unknown"] = 1
     assert not s.matches(stored)
+
+
+def test_collective_slices_keep_the_target():
+    # slices along the population's principal axes of the collective coordinates (physical coordinates), with HMC
+    # in a random order per sweep: Gaussian log Z and moments unchanged
+    t = gaussian_target(d=4, tag="cslice")
+    t["slice"] = _toy_slice_cfg(4, 3.0)
+    t["collective"] = {"names": ["level", "x0"], "directions": np.array([[1.0] * 4, [1.0, 0, 0, 0]])}
+    s = SMCSettings(n_seeds=128, batch_size=128, collective_slices=True, seed=12)
+    assert not s.is_baseline
+    st = run_smc(t, s, progress=False, verbose=0)
+    assert st["status"] == "done"
+    tr = t["truth"]
+    pop = final_population(st)
+    assert abs(st["log_Z"] - tr["log_Z"]) < 0.5, (st["log_Z"], tr["log_Z"])
+    m, v = pop["theta"].mean(0), pop["theta"].var(0)
+    assert np.all(np.abs(m - tr["mean"]) < 0.15), m
+    assert np.all((v / tr["var"] > 0.7) & (v / tr["var"] < 1.4)), v
+    cs = st["records"][-1]["collective_slices"]
+    assert cs["n_axes"] == 2 and cs["mean_evaluations"] >= 3 * 2
+
+
+def test_collective_slices_move_the_ridge():
+    # the ridge V cannot see: slices along the population's principal axes of (x0, x1, level) move along it in
+    # physical coordinates; with the extended monitor, both variances come out right
+    t = ridge_target(tag="ridge-cslice")
+    s = SMCSettings(n_seeds=128, batch_size=128, collective_slices=True, chain_length_monitor="V+collective",
+                    seed=13)
+    st = run_smc(t, s, progress=False, verbose=0)
+    assert st["status"] == "done"
+    v_long, v_short = _ridge_vars(final_population(st))
+    tr = t["truth"]
+    assert 0.6 < v_long / tr["var_long"] < 1.6, v_long
+    assert 0.6 < v_short / tr["var_short"] < 1.6, v_short
+
+
+def test_resume_with_all_blocks_equals_uninterrupted(tmp_path):
+    s = SMCSettings(n_seeds=16, batch_size=16, initial_chain_length=4, independence="always",
+                    collective_slices=True, chain_length_monitor="V+collective", seed=14)
+    full = run_smc(ridge_target(tag="rall"), s, progress=False, verbose=0)
+    for k in (4, 7, 11, 16):
+        path = str(tmp_path / f"rall_{k}.pkl")
+        run_smc(ridge_target(tag="rall"), s, checkpoint_path=path, stop_after=k, progress=False, verbose=0)
+        st = run_smc(ridge_target(tag="rall"), s, checkpoint_path=path, progress=False, verbose=0)
+        assert st["status"] == "done"
+        _same_run(st, full)
 
 
 def test_structured_metric_switch_runs():
