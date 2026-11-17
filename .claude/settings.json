@@ -34,7 +34,8 @@
       "Bash(grep -n \"c_cess\\\\|/ c$\" scripts/cells/smc_toy_cell.py)",
       "Bash(grep -vn \"^\\\\s*#\\\\|^\\\\s*$\" spased/config/sampling.default.yaml)",
       "Bash(python -m py_compile spased/dev/smc_mutation.py)",
-      "Bash(grep -n \"tests/dev/\\\\` tests the development modules\" CLAUDE.md)"
+      "Bash(grep -n \"tests/dev/\\\\` tests the development modules\" CLAUDE.md)",
+      "Bash(python -m py_compile scripts/cells/smc_standalone_toy_cell.py)"
     ]
   }
 }

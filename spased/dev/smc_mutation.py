@@ -551,6 +551,20 @@ def _stage_metric(target, s, st, pend):
     return (sig, Um, sm), info
 
 
+def _progress(bar, st):
+    """Within-stage progress on the bar (the bar itself counts committed stages; the first call of a band also
+    compiles its kernel)."""
+    pend = st.get("pending")
+    if bar is None or pend is None:
+        return
+    txt = f"beta {st['beta']:.3g} -> {pend['beta_new']:.3g}, {pend['phase']}"
+    if pend["phase"] == "chains":
+        txt += f": state {len(pend['chain_theta'])}/{pend['P_target']}"
+        if pend.get("taus"):
+            txt += f" (tau {pend['taus'][-1][1]:.2f} at P {pend['taus'][-1][0]})"
+    bar.set_postfix_str(txt)
+
+
 def _say(msg, verbose, bar):
     if verbose:
         bar.write(msg) if bar is not None else print(msg, flush=True)
@@ -659,6 +673,7 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
             pend["seconds"] += time.time() - t_unit
             _save(checkpoint_path, st)
             units += 1
+            _progress(bar, st)
             continue
         if out_of_time():
             stop()
@@ -781,6 +796,7 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
         if pend["phase"] != phase_before or block_end:
             _save(checkpoint_path, st)
         units += 1
+        _progress(bar, st)
     if st["status"] == "done":
         _save(checkpoint_path, st)
     if bar is not None:
