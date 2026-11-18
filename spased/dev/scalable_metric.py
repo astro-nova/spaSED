@@ -558,7 +558,7 @@ def _bmulT(A, X):
 def _pix_ops(st, kind, patch=2):
     """``(apply, apply_T, solve)`` of A_pix on ``(n_pix, n_b)`` arrays, given the metric pytree M."""
     if kind == "m1":
-        cells = _m1_cells(st, patch)
+        cells = _m1_cells(st, patch, reach=(1, 1))                    # cells only (the reach does not matter here)
         cell, sqrtc, n_cells = cells["cell"], cells["sqrt_count"], cells["n_cells"]
 
         def Vt(y):
@@ -679,10 +679,13 @@ def _b0_blocks(st, P, Gpp, Cinv_ss):
     return {"Kt": Kt, "Kinv_T": Kinv_T, "Tw": T, "Tinv": np.linalg.inv(T)}, {"K_max_block_condition": cond}
 
 
-def _m1_cells(st, patch):
+def _m1_cells(st, patch, reach=None):
     """M1's coarse cells (``patch x patch``, edge cells smaller): cell of every pixel, sqrt of the cell counts,
-    which cells couple through R's local reach, and a colouring of the cells such that no cell couples to two cells
-    of one colour (so one probe per colour and slot recovers whole Galerkin columns). Once per structure and patch."""
+    which cells couple through a local operator of ``reach`` (default the structure's, at least 1), and a colouring
+    of the cells such that no cell couples to two cells of one colour (one probe per colour and slot then recovers
+    whole Galerkin columns). Once per structure, patch and reach."""
+    r = (max(1, st["reach"][0]), max(1, st["reach"][1])) if reach is None else (int(reach[0]), int(reach[1]))
+
     def make():
         p = int(patch)
         if p < 1:
@@ -696,7 +699,7 @@ def _m1_cells(st, patch):
         cy, cx = np.divmod(np.arange(n_cells), n_cx)
         y0, y1 = cy * p, np.minimum(cy * p + p - 1, n_y - 1)
         x0, x1 = cx * p, np.minimum(cx * p + p - 1, n_x - 1)
-        ry, rx = max(1, st["reach"][0]), max(1, st["reach"][1])
+        ry, rx = r
         # couple[i, j]: cell j's box dilated by the reach meets cell i's box
         couple = (((y0[:, None] <= y1[None, :] + ry) & (y1[:, None] >= y0[None, :] - ry))
                   & ((x0[:, None] <= x1[None, :] + rx) & (x1[:, None] >= x0[None, :] - rx)))
@@ -711,22 +714,68 @@ def _m1_cells(st, patch):
             colour[j] = c
         I, J = np.nonzero(couple)
         return {"cell": cell, "sqrt_count": np.sqrt(count), "n_cells": int(n_cells), "colour": colour,
-                "n_colours": int(colour.max() + 1), "pairs": (I, J), "patch": p, "reach": (ry, rx)}
-    return _st_cached(st, ("m1_cells", int(patch)), make)
+                "n_colours": int(colour.max() + 1), "pairs": (I, J), "patch": p, "reach": r}
+    return _st_cached(st, ("m1_cells", int(patch), r), make)
+
+
+def _pixel_response(st):
+    """The image response of every model pixel, once per structure (parameter-independent): ``R`` ``(n_data,
+    n_pix)`` (on the device) with R[:, p] = apply_L of a unit flux in pixel p in every band, and the data rows of each
+    band (band f's outputs depend only on input channel f, so a unit image in all bands gives every band's column;
+    a band's rows are where a unit image in that band alone responds). n_pix applications of L."""
+    def make():
+        dtype = _float_dtype()
+        n_pix, n_f = st["n_pix"], st["n_f"]
+
+        def one(p):
+            return st["apply_L"](_grid(st, jnp.zeros((n_pix, n_f), dtype).at[p].set(1.0)))
+
+        f = jax.jit(jax.vmap(one))
+        cols = []
+        for i in range(0, n_pix, _PROBE_BATCH):
+            idx = np.arange(i, min(n_pix, i + _PROBE_BATCH))
+            idx_pad = np.concatenate([idx, np.full(_PROBE_BATCH - len(idx), idx[-1])])
+            cols.append(f(jnp.asarray(idx_pad))[:len(idx)])
+        R = jnp.concatenate(cols, axis=0).T
+        rows = []
+        for fb in range(n_f):
+            ones = jnp.zeros((n_pix, n_f), dtype).at[:, fb].set(1.0)
+            rows.append(np.flatnonzero(np.asarray(st["apply_L"](_grid(st, ones))) != 0))
+        return {"R": R, "rows": rows}
+    return _st_cached(st, "pixel_response", make)
+
+
+def _h_q(st, V, P):
+    """The continuity part of H0 in w on the slots: T^T Q T (reach 1 pixel)."""
+    q = jnp.asarray(st["q"], V.dtype)
+    t = jnp.einsum("pij,pj->pi", P["T"], V, precision=_HP)
+    return jnp.einsum("pji,pj->pi", P["T"], q * _flat(st, _laplacian(_grid(st, t))), precision=_HP)
 
 
 def _m1_blocks(st, P, Binv_T, comp_Cinv_ss, patch):
-    """M1's coarse matrix S_c = V^T R V (R = B^{-1} H_bar_ss B^{-T}): the local part by one coloured probe per
-    colour and slot, the completion's rank-n_b part analytically; its Cholesky factor (dense, no jitter)."""
+    """M1's coarse matrix S_c = V^T R V (R = B^{-1} H_bar_ss B^{-T}), assembled exactly in three parts:
+    - the data part beta V^T B^{-1} T^T g^T L^T L g T B^{-T} V as a Gram matrix, sum_f Y_f^T Y_f, with
+      Y_f = R_f Phi_f from the stored pixel response (:func:`_pixel_response`): Phi_f's column (cell, slot) is the
+      photometry tangent of that coarse basis vector, nonzero on the cell's pixels only (a segment sum);
+    - the continuity part by coloured probes of T^T Q T (reach 1 pixel: few colours);
+    - the completion's rank-n_b part analytically.
+    Then its Cholesky factor (dense, float64, no jitter): positive definiteness from the factorization and LAPACK's
+    condition estimate (dpocon; the module's rule: reciprocal condition > _RANK_TOL), no eigendecomposition."""
+    from scipy.linalg import lapack
     dtype = _float_dtype()
-    n_pix, n_b = st["n_pix"], st["n_b"]
-    cells = _m1_cells(st, patch)
+    n_pix, n_b, n_f = st["n_pix"], st["n_b"], st["n_f"]
+    t_ = {}
+    cells = _m1_cells(st, patch, reach=(1, 1))
     cell, sqrtc, n_cells, colour = cells["cell"], cells["sqrt_count"], cells["n_cells"], cells["colour"]
     nc = cells["n_colours"]
+    n_c = n_cells * n_b
     Bj = jnp.asarray(Binv_T, dtype)
 
     def Vt(y):
         return jax.ops.segment_sum(y, cell, num_segments=n_cells) / sqrtc[:, None]
+
+    # the continuity part: coloured probes (reach 1)
+    t0 = time.perf_counter()
 
     def make_probe():
         colour_j = jnp.asarray(colour)
@@ -735,37 +784,78 @@ def _m1_blocks(st, P, Binv_T, comp_Cinv_ss, patch):
             c, b = cb // n_b, cb % n_b
             u = jnp.where((colour_j == c)[:, None] & (jnp.arange(n_b) == b)[None, :], 1.0, 0.0).astype(dtype)
             y = (u / sqrtc[:, None])[cell]
-            return Vt(_bmulT(Bj, _h_local(st, _bmul(Bj, y), Pj)))
+            return Vt(_bmulT(Bj, _h_q(st, _bmul(Bj, y), Pj)))
         return jax.jit(jax.vmap(probe, in_axes=(0, None, None)))
 
-    f = _st_cached(st, ("m1_probe", int(patch)), make_probe)
+    f = _st_cached(st, ("m1_probe_q", int(patch)), make_probe)
     S4 = np.zeros((n_cells, n_b, n_cells, n_b))
     I, J = cells["pairs"]
     n_probes = nc * n_b
+    PT = {"T": P["T"]}
     for i in range(0, n_probes, _PROBE_BATCH):
         cbs = np.arange(i, min(n_probes, i + _PROBE_BATCH))
         cbs_pad = np.concatenate([cbs, np.full(_PROBE_BATCH - len(cbs), cbs[-1])])
-        out = np.asarray(f(jnp.asarray(cbs_pad), Bj, P), np.float64)
+        out = np.asarray(f(jnp.asarray(cbs_pad), Bj, PT), np.float64)
         for j, cb in enumerate(cbs):
             sel = colour[J] == cb // n_b
             S4[I[sel], :, J[sel], cb % n_b] = out[j][I[sel]]
+    S = S4.reshape(n_c, n_c)
+    t_["continuity_probes"] = time.perf_counter() - t0
+    # the data part: Gram matrices from the stored pixel response
+    if st["pixel_phot"] is not None:
+        t0 = time.perf_counter()
+        t_["pixel_response_built_now"] = "pixel_response" not in st["_cache"]
+        resp = _pixel_response(st)
+        Psi = jnp.einsum("pij,pjk->pik", P["T"], Bj, precision=_HP)             # T_p B_p^{-T}
+        phi = jnp.einsum("pfi,pib->pfb", P["g"], Psi, precision=_HP)            # (n_pix, n_f, n_b)
+        sq = jnp.asarray(sqrtc, dtype)
+
+        def gram_fn():
+            def g(Rf, phi_f):
+                Y = jax.ops.segment_sum(Rf.T[:, :, None] * phi_f[:, None, :], cell, num_segments=n_cells)
+                Y = (Y / sq[:, None, None]).transpose(1, 0, 2).reshape(Rf.shape[0], -1)   # (n_df, n_c)
+                return jnp.matmul(Y.T, Y, precision=_HP)
+            return jax.jit(g)
+
+        gram = _st_cached(st, "m1_gram", gram_fn)
+        SG = jnp.zeros((n_c, n_c), dtype)
+        for fb in range(n_f):
+            rows = resp["rows"][fb]
+            if rows.size:
+                SG = SG + gram(resp["R"][rows], phi[:, fb, :])
+        S = S + float(P["beta"]) * np.asarray(SG, np.float64)
+        t_["data_gram"] = time.perf_counter() - t0
     # the completion: mean over pixels of slot a of B^{-T} V e_(cell, b)
     Mm = np.stack([np.asarray(Vt(_bmulT(Bj, jnp.zeros((n_pix, n_b), dtype).at[:, a].set(1.0))), np.float64)
                    for a in range(n_b)]) / n_pix                     # (n_b, n_cells, n_b)
-    S4 = S4 + np.einsum("aib,ac,cjd->ibjd", Mm, np.asarray(comp_Cinv_ss, np.float64), Mm)
-    n_c = n_cells * n_b
-    S = S4.reshape(n_c, n_c)
+    S = S + np.einsum("aib,ac,cjd->ibjd", Mm, np.asarray(comp_Cinv_ss, np.float64), Mm).reshape(n_c, n_c)
     S = 0.5 * (S + S.T)
-    ev = np.linalg.eigvalsh(S)
-    if not (np.all(np.isfinite(ev)) and ev[0] > _RANK_TOL * ev[-1] and ev[-1] > 0):
-        raise SMCStop(f"scalable metric: M1 coarse matrix is not numerically positive definite (eigenvalues "
-                      f"{ev[0]:.3g} .. {ev[-1]:.3g}): investigate, no repair")
-    LS = np.linalg.cholesky(S)
-    LS_T = LS.T
-    return ({"LS_T": LS_T, "LSinv_T": np.linalg.inv(LS_T)},
-            {"n_probes": int(n_probes), "n_colours": int(nc), "probe_reach": list(cells["reach"]),
+    t0 = time.perf_counter()
+    Lc, info = lapack.dpotrf(S, lower=1, clean=1)
+    if info != 0:
+        raise SMCStop(f"scalable metric: M1 coarse matrix is not positive definite (Cholesky failed at column "
+                      f"{info}): investigate, no repair")
+    Lc = np.tril(Lc)
+    anorm = float(np.abs(S).sum(axis=0).max())
+    try:                                                    # scipy's f2py wrapper: rcond, info = dpocon(a, anorm, uplo)
+        rcond, info2 = lapack.dpocon(Lc, anorm, uplo="L")
+    except TypeError:
+        rcond, info2 = lapack.dpocon(Lc, anorm, lower=1)
+    if info2 != 0 or not (np.isfinite(rcond) and rcond > _RANK_TOL):
+        raise SMCStop(f"scalable metric: M1 coarse matrix is not numerically positive definite (reciprocal "
+                      f"condition estimate {rcond:.3g}): investigate, no repair")
+    LS_T = np.ascontiguousarray(Lc.T)
+    LSinv_T, info3 = lapack.dtrtri(LS_T, lower=0)
+    if info3 != 0:
+        raise SMCStop("scalable metric: M1 coarse factor is singular: investigate, no repair")
+    LSinv_T = np.triu(LSinv_T)
+    t_["factor"] = time.perf_counter() - t0
+    return ({"LS_T": LS_T, "LSinv_T": LSinv_T},
+            {"n_probes": int(n_probes), "n_colours": int(nc), "probe_reach": [1, 1],
+             "data_part": "gram (stored pixel response)" if st["pixel_phot"] is not None else None,
              "patch": cells["patch"], "n_cells": n_cells, "n_coarse": int(n_c),
-             "coarse_condition": float(ev[-1] / ev[0]), "coarse_MB_float32": float(2 * n_c * n_c * 4 / 2 ** 20)})
+             "coarse_condition": float(1.0 / rcond), "coarse_condition_kind": "1-norm estimate (LAPACK dpocon)",
+             "coarse_MB_float32": float(2 * n_c * n_c * 4 / 2 ** 20), "coarse_seconds": t_})
 
 
 # ---------------------------------------------------------------------------

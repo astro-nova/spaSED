@@ -46,11 +46,11 @@ lo_t, hi_t = model.layout.bounds()
 space_t = pk.make_space(_phys.log_prior, _phys.log_likelihood, lo_t, hi_t, model.ndim,
                         metric_parts=dict(parts_t, structure=st_t), collective=smc.collective_directions(model),
                         shear=pk.scene_shear(obs_list, model, sm))
-_cells = smet._m1_cells(st_t, 2)
+_cells = smet._m1_cells(st_t, 2, reach=(1, 1))              # the continuity probes' colouring
 n_c_t = _cells["n_cells"] * st_t["n_b"]
 print(f"TNG: {st_t['n_y']} x {st_t['n_x']} x {st_t['n_b']} slots {st_t['slot_names']} (q {np.round(st_t['q'], 3).tolist()}), "
       f"{st_t['n_s']} shared, d {model.ndim}; reach {st_t['reach']}; M1 coarse n_c {n_c_t} "
-      f"({2 * n_c_t ** 2 * 4 / 2 ** 20:.0f} MB float32 for its two factors), {_cells['n_colours']} cell colours; "
+      f"({2 * n_c_t ** 2 * 4 / 2 ** 20:.0f} MB float32 for its two factors), {_cells['n_colours']} cell colours for the continuity probes; "
       f"shear on {space_t['shear']['names'] if space_t['shear'] else None}; setup {time.time() - t0:.0f} s")
 _n80 = 80 * 80
 _nc80 = (40 * 40) * st_t["n_b"]
@@ -105,6 +105,7 @@ for lab, b_, th in pops_t:
         except Exception:
             peak = None
         row[kind] = {"wall_s": wall, "build_seconds": info["build_seconds"], "n_probes": info.get("n_probes"),
+                     "coarse_seconds": info.get("coarse_seconds"),
                      "coarse_condition": info.get("coarse_condition"), "coarse_MB": info.get("coarse_MB_float32"),
                      "B_max_block_condition": info.get("B_max_block_condition"),
                      "K_max_block_condition": info.get("K_max_block_condition"),
@@ -121,6 +122,9 @@ for lab, b_, th in pops_t:
               f"{r_['coarse_condition']}, {r_['coarse_MB']} MB); decoupling CG {r_['cg_iterations']} it, kappa_ritz "
               f"{r_['kappa_ritz']:.3g}, mu est {r_['mu_before_est']:.3g} -> {r_['mu_after_est']:.2g}; collective "
               f"{r_['collective_rel_err']:.2g}; peak {r_['device_peak_GB']}")
+        bs = {k_: round(v_, 2) for k_, v_ in r_["build_seconds"].items()}
+        print(f"      steps (s): {bs}" + ("" if not r_["coarse_seconds"] else
+                                         f"; coarse: {r_['coarse_seconds']}"))
     probe_rows.append(row)
 with open(OUT_T, "w") as f:
     json.dump({"rows": probe_rows}, f, indent=1, default=float)
