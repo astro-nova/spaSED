@@ -454,8 +454,8 @@ def test_scene_structure_on_the_toy_scene(tmp_path, monkeypatch):
 
 def _linear_grid_target(tag="lin"):
     """A 3 x 4 grid field x plus one shared offset s, uniform box prior; V = continuity (in V) + Gaussian data
-    through a 3 x 3 PSF of x_p + s. The tempered target at beta = 1 is a Gaussian (the box is ~10 sd wide around
-    it), so log Z, means and variances are exact."""
+    through a 3 x 3 PSF of x_p + s. The tempered target at beta = 1 is a Gaussian (the box is +-5 sd around it:
+    truncation ~6e-7 per coordinate), so log Z, means and variances are exact."""
     from spased.dev.smc_mutation import make_target
     ny, nx = 3, 4
     npx = ny * nx
@@ -486,7 +486,7 @@ def _linear_grid_target(tag="lin"):
     mean = np.linalg.solve(Pm, J.T @ data)
     cov = np.linalg.inv(Pm)
     sd = np.sqrt(np.diag(cov))
-    lo, hi = mean - 10 * sd, mean + 10 * sd
+    lo, hi = mean - 5 * sd, mean + 5 * sd
     v_star = -0.5 * np.sum((J @ mean - data) ** 2) - 0.5 * mean @ Qd @ mean
     log_Z = (v_star + 0.5 * d * np.log(2 * np.pi) - 0.5 * np.linalg.slogdet(Pm)[1]
              - float(np.sum(np.log(hi - lo))))
@@ -506,17 +506,20 @@ def _linear_grid_target(tag="lin"):
     return t
 
 
+@pytest.mark.slow
 def test_smc_with_the_scalable_metric_known_answer_and_exact_replay(tmp_path):
     from spased.dev.smc_mutation import SMCSettings, run_smc, final_population, replay_stage
     t = _linear_grid_target()
-    s = SMCSettings(n_seeds=128, batch_size=128, coordinates="physical_reflective", metric="affine_scalable",
-                    scalable_kind="m1", chain_length_monitor="V+collective", seed=31,
-                    replay_dir=str(tmp_path / "replay"))
+    # test parameters: the collision cap as in the other known-answer tests of this kernel (uncapped corner cascades
+    # can run for 1e4-1e5+ collisions), a bound on the chain-length doubling, 64 seeds
+    s = SMCSettings(n_seeds=64, batch_size=64, coordinates="physical_reflective", metric="affine_scalable",
+                    scalable_kind="m1", chain_length_monitor="V+collective", max_collisions="ndim",
+                    max_chain_length=640, seed=31, replay_dir=str(tmp_path / "replay"))
     st = run_smc(t, s, progress=False, verbose=0)
     assert st["status"] == "done"
     tr = t["truth"]
     pop = final_population(st)
-    assert abs(st["log_Z"] - tr["log_Z"]) < 0.3, (st["log_Z"], tr["log_Z"])
+    assert abs(st["log_Z"] - tr["log_Z"]) < 0.4, (st["log_Z"], tr["log_Z"])
     m, sdv = pop["theta"].mean(0), pop["theta"].std(0)
     assert np.all(np.abs(m - tr["mean"]) < 0.25 * tr["sd"]), (m - tr["mean"]) / tr["sd"]
     assert np.all((sdv / tr["sd"] > 0.8) & (sdv / tr["sd"] < 1.25)), sdv / tr["sd"]

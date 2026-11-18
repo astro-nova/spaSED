@@ -65,7 +65,8 @@
       "Bash(sed -i '/^  Parked \\(table\\): the ridge-window fixed-β test; the 2-D ridge map\\\\.$/d' todo/new_plan.md)",
       "Bash(python -m py_compile spased/fitting/stages.py tests/test_pipeline.py)",
       "Bash(python3 -m py_compile spased/dev/scalable_metric.py spased/dev/smc_mutation.py scripts/cells/scalable_metric_tng_probe_cell.py)",
-      "Bash(python3 -m py_compile scripts/cells/smc_standalone_toy_cell.py)"
+      "Bash(python3 -m py_compile scripts/cells/smc_standalone_toy_cell.py)",
+      "Bash(python3 -m py_compile tests/conftest.py tests/dev/test_scalable_metric.py)"
     ]
   }
 }
