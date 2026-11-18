@@ -122,7 +122,7 @@ populate this directory.
 
 | Cell | Runs on | Use |
 |---|---|---|
-| ~~setup_native_obs.py~~ | CPU | Moved 2026-11-18 to the importable `spased.dev.utils.native_resampling` (`build_obs_list(filts, thumbs, (slice_y, slice_x), pxscale, filters)`): grid phase and σ factor measured from the noise of full thumbnails. R0b's hand-entered values are in the cell's git history (`phase_from_centre_shift` converts their phase). |
+| ~~setup_native_obs.py~~ | CPU | Moved 2026-11-18 to the importable `spased.dev.utils.native_resampling` (`native_cutouts(obsdict, (slice_y, slice_x))`: thumbnail obsdict in, cutout obsdict out): grid phase and σ factor measured from the noise of full thumbnails. R0b's hand-entered values are in the cell's git history (`phase_from_centre_shift` converts their phase). |
 | [pilot_report_cell.py](pilot_report_cell.py) | CPU | Saved NRPT pilot: tours, ideal-swap comparison, origin memory and cold ESS. |
 | [u_lane_cost_cell.py](u_lane_cost_cell.py) | CPU | Locate slow lanes, leapfrog counts and step sizes in a restrained run. |
 | [u_chain_trace_cell.py](u_chain_trace_cell.py) | CPU | Inspect drifting/mismatched summary traces, acceptance and trends. |

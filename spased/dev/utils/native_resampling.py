@@ -4,8 +4,9 @@ Moved from the cell ``scripts/cells/setup_native_obs.py`` (2026-11-18). Input: f
 every band, all on one fine grid (the same resampled images the fit cutout comes from), plus one
 ``(slice_y, slice_x)`` defining the cutout. For each band with a native pixel scale, the native-grid
 phase and the sigma factor are measured from the noise of the whole thumbnail and applied to the
-cutout (:func:`build_obs_list`). They replace the AGN host's hand-entered values from R0b (phase:
-4 x 4 scan on the cutout) and M3 (sigma factor from residuals against a posterior-mean model).
+cutout (:func:`native_cutouts`: obsdict of thumbnails in, obsdict of cutouts out). They replace
+the AGN host's hand-entered values from R0b (phase: 4 x 4 scan on the cutout) and M3 (sigma factor
+from residuals against a posterior-mean model).
 Only the native pixel scales are inputs (instrument properties). The thumbnail needs plenty of sky:
 the reported quadrant spread of f shows the actual scatter.
 
@@ -35,16 +36,13 @@ Only native pixels fully inside the cutout and free of masked fine pixels are ke
 pixels with >= 5% coverage; f is measured on full native pixels, so partial ones would carry a
 different noise factor).
 """
-import os
-
 import numpy as np
 from scipy.optimize import minimize_scalar
 
 from spased.models.image_geometry import covering_size
-from spased.observation.image_observation import ImageObservation
 
-__all__ = ["NATIVE_SCALE", "CLIP_SIGMA", "SOKAL_C", "estimate_native_noise", "to_native",
-           "build_obs_list", "phase_from_centre_shift"]
+__all__ = ["NATIVE_SCALE", "CLIP_SIGMA", "SOKAL_C", "estimate_native_noise", "native_cutouts",
+           "phase_from_centre_shift"]
 
 # native pixel scale ["] by filter-name key (instrument properties: DECam 0.2637", Euclid NISP 0.3");
 # a filter matches the first key contained in its name
@@ -235,25 +233,20 @@ def phase_from_centre_shift(shift, shape, pxscale, native_scale):
 
 # ---------------------------------------------------------------- native observation
 
-def to_native(band, filter_name, pxscale, model_pixel_scale, native_scale, phase, sigma_factor,
-              error_floor, spatial_offset=(0.0, 0.0)):
-    """Area-sum one cutout band onto its native grid (phase in the cutout's frame)."""
+def _native_cutout(band, phase, sigma_factor, native_scale):
+    """Area-sum one cutout band (fine-grid obsdict entry) onto its native grid; phase in the
+    cutout's frame. Returns an obsdict entry with the native-scale maps."""
     sci, unc = np.asarray(band['sci'], float), np.asarray(band['unc'], float)
     bad = np.asarray(band['mask'], bool) | ~np.isfinite(sci) | ~np.isfinite(unc) | (unc <= 0)
-    ratio = float(native_scale) / float(pxscale)
+    pxscale = float(band['pxscale'])
     d, v, t, ey, ex = _native_maps(np.where(bad, 0.0, sci), np.where(bad, 0.0, unc ** 2), bad,
-                                   ratio, phase)
+                                   native_scale / pxscale, phase)
     out = t | (v <= 0)
-    s = np.sqrt(np.where(out, 1.0, v)) * sigma_factor
-    # native grid centre (centred-grid convention, as ImageObservation.spatial_offset)
-    lower = [spatial_offset[a] - 0.5 * sci.shape[a] * pxscale for a in (0, 1)]
-    centre = tuple(lower[a] + 0.5 * (e[0] + e[-1]) * pxscale for a, e in ((0, ey), (1, ex)))
-    return ImageObservation(
-        flux=np.where(out, 0.0, d), uncertainty=np.where(out, 1.0, s), mask=out,   # mask: True = bad
-        filter_name=filter_name, psf=band['psf'], pixel_scale=native_scale,
-        model_pixel_scale=model_pixel_scale, psf_supersampling=native_scale / band['psf_pxscale'],
-        zeropoint=band['zp'], error_floor=error_floor, spatial_offset=centre,
-        allow_partial_overlap=True)
+    # native grid centre relative to the cutout centre ["] (centred-grid convention, (y, x))
+    centre = tuple(0.5 * (e[0] + e[-1] - n) * pxscale for e, n in ((ey, sci.shape[0]), (ex, sci.shape[1])))
+    return dict(band, sci=np.where(out, 0.0, d),
+                unc=np.where(out, 1.0, np.sqrt(np.where(out, 1.0, v)) * sigma_factor),
+                mask=out, pxscale=float(native_scale), spatial_offset=centre)
 
 
 def _cut_offset(cut, shape):
@@ -269,54 +262,52 @@ def _cut_offset(cut, shape):
     return tuple(out)
 
 
-def _load_filter(filt, filters):
-    from sedpy.observate import Filter
-    if isinstance(filters, (str, os.PathLike)):
-        data = np.loadtxt(os.path.join(filters, f"{filt}.dat"))
-        return Filter(filt, data=data.T)
-    return filters[filt]
-
-
-def build_obs_list(filts, thumbs, cut, pxscale, filters, native_scale=NATIVE_SCALE,
-                   error_floor=0.02, verbose=True, return_diagnostics=False):
-    """Observation list of the cutout ``cut = (slice_y, slice_x)`` of the thumbnails ``thumbs``.
+def native_cutouts(obsdict, cut, native_scale=NATIVE_SCALE, verbose=True, return_diagnostics=False):
+    """Cut ``obsdict`` to ``cut = (slice_y, slice_x)``, putting resampled bands on their native grid.
 
     Parameters
     ----------
-    filts : band names, in observation order.
-    thumbs : ``{filt: {'sci', 'unc', 'mask' (True = bad), 'psf', 'pxscale', 'psf_pxscale', 'zp'}}``,
-        the full fine-grid thumbnails (all bands on the same grid; no error floor in ``'unc'``).
-    cut : ``(slice_y, slice_x)``, contiguous, shared by all bands; the model grid is the cut's shape.
-    pxscale : the model grid's pixel scale (= the thumbnails' fine scale).
-    filters : a directory holding ``<filt>.dat`` (two columns: wavelength, transmission) or a
-        ``{filt: sedpy Filter}`` mapping.
-    native_scale : ``{name key: native scale ["]}``; a band matching a key goes back to that native
-        grid, the others are just cut. Pass ``{}`` for images whose bands are all at native scale.
-    error_floor : fractional floor applied once by :class:`ImageObservation` (the setup's 0.02).
+    obsdict : ``{filt: {'sci', 'unc', 'psf', 'mask' (True = bad), 'pxscale', 'psf_pxscale', 'zp'}}``
+        full thumbnails, all bands on one fine grid (the resampled images the fit cutout comes
+        from); ``'unc'`` without error floor.
+    cut : ``(slice_y, slice_x)``, contiguous, shared by all bands; the model grid is the cut's shape
+        at the thumbnails' pixel scale.
+    native_scale : ``{name key: native scale ["]}``; a band whose name contains a key goes back to
+        that native grid, the others are only cut. ``{}`` cuts every band.
 
-    Returns the observation list, and with ``return_diagnostics=True`` also ``{filt: estimate}``
-    (see :func:`estimate_native_noise`, plus ``offset`` and ``phase_cutout``).
+    Returns
+    -------
+    A new obsdict with the same keys per band (the input is not modified):
+
+    - only cut: ``'sci'``, ``'unc'``, ``'mask'`` sliced; everything else unchanged.
+    - native: ``'sci'`` = native-pixel area sums of the cutout (fully covered native pixels only;
+      same units, so ``'zp'`` is unchanged), ``'unc'`` = sqrt(summed variance) x sigma factor (no
+      error floor), ``'mask'`` (True = bad: touches a bad fine pixel), ``'pxscale'`` = native scale;
+      ``'psf'`` and ``'psf_pxscale'`` unchanged. One added key, ``'spatial_offset'`` = the native
+      grid's centre relative to the cutout's centre ["], (y, x). The native footprint lies inside
+      the cutout, so build its observation with ``ImageObservation(...,
+      pixel_scale=obs['pxscale'], psf_supersampling=obs['pxscale'] / obs['psf_pxscale'],
+      spatial_offset=obs['spatial_offset'], allow_partial_overlap=True)``.
+
+    With ``return_diagnostics=True`` also ``{filt: estimate}`` (see :func:`estimate_native_noise`,
+    plus ``offset`` = the cut's start and ``phase_cutout``).
     """
-    shapes = {np.shape(thumbs[f]['sci']) for f in filts}
+    filts = list(obsdict)
+    shapes = {np.shape(obsdict[f]['sci']) for f in filts}
     if len(shapes) != 1:
         raise ValueError(f"thumbnails must share one grid, got shapes {sorted(shapes)}")
-    scales = {float(thumbs[f]['pxscale']) for f in filts}
-    if scales != {float(pxscale)}:
-        raise ValueError(f"thumbnail pixel scales {sorted(scales)} differ from the model grid's {pxscale}")
+    scales = np.array([float(obsdict[f]['pxscale']) for f in filts])
+    if not np.allclose(scales, scales[0], rtol=1e-6, atol=0.0):     # header/WCS rounding only
+        raise ValueError(f"thumbnail pixel scales differ: {dict(zip(filts, scales))}")
     offset = _cut_offset(cut, shapes.pop())
-    obs_list, diag = [], {}
+    new, diag = {}, {}
     for filt in filts:
-        filter_name = _load_filter(filt, filters)
-        t = thumbs[filt]
-        b = dict(t, sci=np.asarray(t['sci'])[cut], unc=np.asarray(t['unc'])[cut],
-                 mask=np.asarray(t['mask'], bool)[cut])
+        t = obsdict[filt]
+        b = dict(t, sci=np.asarray(t['sci'])[cut].copy(), unc=np.asarray(t['unc'])[cut].copy(),
+                 mask=np.asarray(t['mask'], bool)[cut].copy())
         key = next((k for k in native_scale if k in filt), None)
         if key is None:
-            obs_list.append(ImageObservation(
-                flux=b['sci'], uncertainty=b['unc'], mask=b['mask'], filter_name=filter_name,
-                psf=b['psf'], pixel_scale=b['pxscale'], model_pixel_scale=pxscale,
-                zeropoint=b['zp'], error_floor=error_floor,
-                psf_supersampling=b['pxscale'] / b['psf_pxscale']))
+            new[filt] = b
             continue
         s_n = float(native_scale[key])
         est = estimate_native_noise(t['sci'], t['unc'], t['mask'], t['pxscale'], s_n)
@@ -324,12 +315,12 @@ def build_obs_list(filts, thumbs, cut, pxscale, filters, native_scale=NATIVE_SCA
         phase = tuple((est['phase'][a] - offset[a] / ratio) % 1.0 for a in (0, 1))
         est.update(offset=offset, phase_cutout=phase)
         diag[filt] = est
+        new[filt] = _native_cutout(b, phase, est['sigma_factor'], s_n)
         if verbose:
-            print(f"{filt:12s} phase(y,x) = ({phase[0]:.3f}, {phase[1]:.3f}) native px "
+            ny, nx = new[filt]['sci'].shape
+            print(f"{filt:12s} {ny}x{nx} at {s_n}\"  phase(y,x) = ({phase[0]:.3f}, {phase[1]:.3f}) native px "
                   f"(lag-1 corr {est['lag1_corr'][0]:+.3f}, {est['lag1_corr'][1]:+.3f}); "
                   f"f = {est['f']:.3f} -> sigma x {est['sigma_factor']:.3f} "
                   f"(v {est['v']:.3f}, A {est['area']:.2f}, window R = {est['window']}, "
                   f"{est['n_sky']} sky px; quadrants {', '.join(f'{q:.3f}' for q in est['f_quadrants'])})")
-        obs_list.append(to_native(b, filter_name, b['pxscale'], pxscale, s_n, phase,
-                                  est['sigma_factor'], error_floor=error_floor))
-    return (obs_list, diag) if return_diagnostics else obs_list
+    return (new, diag) if return_diagnostics else new
