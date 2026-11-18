@@ -836,7 +836,7 @@ def collective_decoupling(st, kind, patch, Mj, Pj, Dc, max_error=None):
         G = np.asarray(R.T @ Z, np.float64)
         return float(np.sqrt(max(np.trace(CaS @ (0.5 * (G + G.T))), 0.0)))
 
-    B = -Dop(Sj)                                                       # right-hand sides -P_C H0 s_j
+    B = -PC(vm["H0"](Sj, Pj))                                          # right-hand sides -P_C H0 s_j (s_j itself unprojected)
     U = U_c
     R = B - Dop(U)
     Z = Mop(R)
