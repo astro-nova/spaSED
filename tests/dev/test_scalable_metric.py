@@ -133,6 +133,13 @@ def _rel(a, b):
     return float(np.max(np.abs(np.asarray(a) - np.asarray(b))) / max(np.max(np.abs(np.asarray(b))), 1e-300))
 
 
+def _block_rel(a, b):
+    """The largest per-block relative error (each block against its own norm)."""
+    a, b = np.asarray(a), np.asarray(b)
+    num = np.linalg.norm((a - b).reshape(len(b), -1), axis=1)
+    return float(np.max(num / np.maximum(np.linalg.norm(b.reshape(len(b), -1), axis=1), 1e-300)))
+
+
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("shape", [(1, 5), (2, 3), (5, 7), (8, 8), (3, 1), (4, 6)])
@@ -195,12 +202,16 @@ def test_coloured_probing_recovers_the_dense_blocks_and_needs_the_composed_reach
     (M, _, _), info, parts = sm.build_structured_metric(space, theta, w, 0.3, kind="m2", return_parts=True)
     Kt = np.asarray(M["Kt"], np.float64)
     K = np.einsum("pji,pjk->pik", Kt, Kt)                              # C C^T from C^T
-    assert _rel(K, _dense_K(space, M, parts)) < 1e-3
+    err_good = _block_rel(K, _dense_K(space, M, parts))
+    assert err_good < 1e-4
     assert info["probe_reach"] == list(REACH)
+    # an understated reach (the probing's floor of 1 instead of 3): couplings at distance 2-3 contaminate blocks.
+    # With this weak-tailed 3 x 3 kernel the contamination is ~1e-3 per block, far above the float32 level.
     bad = _space(reach=(0, 0))
     (Mb, _, _), info_b, parts_b = sm.build_structured_metric(bad, theta, w, 0.3, kind="m2", return_parts=True)
     Ktb = np.asarray(Mb["Kt"], np.float64)
-    assert _rel(np.einsum("pji,pjk->pik", Ktb, Ktb), _dense_K(bad, Mb, parts_b)) > 1e-2
+    err_bad = _block_rel(np.einsum("pji,pjk->pik", Ktb, Ktb), _dense_K(bad, Mb, parts_b))
+    assert err_bad > 1e-4 and err_bad > 10 * err_good
 
 
 @pytest.mark.parametrize("kind", sm.KINDS)

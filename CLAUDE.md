@@ -185,7 +185,8 @@ spased/
     jax_speculator_basis.py # JaxSpeculatorBasis (legacy emulator-only source, JAX)
     fsps_components.py      # FSPS age-bin / legacy component spectra for component_sed
     galaxy_basis.py         # FastStepBasis (FSPS; used by fsps_components)
-    constants.py, agn_data/ # physical constants; AGN template tables (read by spectral/agn.py)
+    constants.py, agn_data/ # physical constants; AGN template tables (read by spectral/agn.py; incl. the
+                            # QSOGen table agn_qsogen_t21.npz from builders/agn.build_qsogen_table)
   likelihood/
     noise_model.py          # NoiseModel (kept so pickled observations with the old default load)
     image_noise.py          # IndependentGaussian (the scene likelihood's image noise model), image_noise(obs)
