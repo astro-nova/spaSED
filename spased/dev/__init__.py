@@ -30,6 +30,9 @@ package (:mod:`spased.fitting`) never imports from here.
 - :mod:`.jax_pt_transport`: transport-assisted replica swaps.
 - :mod:`.jax_compensated`: compensated collective moves (maps A/B).
 - :mod:`.jax_chees`: ChEES adaptive HMC (never worked reliably).
+- :mod:`.utils.native_resampling`: native-scale observations from images resampled onto a finer
+  common grid (native-grid phase and correlated-noise sigma factor measured from the noise).
+  Not re-exported; import ``spased.dev.utils.native_resampling``.
 """
 
 from .jax_chees import run_jax_chees

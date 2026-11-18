@@ -1,10 +1,13 @@
-"""AGN host: put the bands that were resampled onto the 0.1" grid back on their native pixel scale.
+"""Native-scale observations from images that were resampled onto a finer common grid.
 
-Rework (agent, 2026-11-18): the native-grid phase and the per-band sigma factor are now measured
-automatically from the noise, on a full (uncropped) image of the band when one is given, otherwise on
-the cutout itself (few sky pixels: noisier, see the printed spread). They replace the hand-entered
-values from R0b (phase: 4 x 4 scan on the cutout) and M3 (sigma factor from residuals against a
-posterior-mean model). Only the native pixel scales below are inputs (instrument properties).
+Moved from the cell ``scripts/cells/setup_native_obs.py`` (2026-11-18). Input: full thumbnails of
+every band, all on one fine grid (the same resampled images the fit cutout comes from), plus one
+``(slice_y, slice_x)`` defining the cutout. For each band with a native pixel scale, the native-grid
+phase and the sigma factor are measured from the noise of the whole thumbnail and applied to the
+cutout (:func:`build_obs_list`). They replace the AGN host's hand-entered values from R0b (phase:
+4 x 4 scan on the cutout) and M3 (sigma factor from residuals against a posterior-mean model).
+Only the native pixel scales are inputs (instrument properties). The thumbnail needs plenty of sky:
+the reported quadrant spread of f shows the actual scatter.
 
 Definitions (fine = the resampled 0.1" grid, native = the band's original pixel grid):
 - grid phase psi (per axis, in native pixels): native pixel edges lie at (psi + k) * s_native from
@@ -32,13 +35,19 @@ Only native pixels fully inside the cutout and free of masked fine pixels are ke
 pixels with >= 5% coverage; f is measured on full native pixels, so partial ones would carry a
 different noise factor).
 """
+import os
+
 import numpy as np
-import pandas as pd
 from scipy.optimize import minimize_scalar
-from sedpy.observate import Filter
+
+from spased.models.image_geometry import covering_size
 from spased.observation.image_observation import ImageObservation
 
-# native pixel scale ["] of the bands that were resampled onto the fine grid (AGN host only)
+__all__ = ["NATIVE_SCALE", "CLIP_SIGMA", "SOKAL_C", "estimate_native_noise", "to_native",
+           "build_obs_list", "phase_from_centre_shift"]
+
+# native pixel scale ["] by filter-name key (instrument properties: DECam 0.2637", Euclid NISP 0.3");
+# a filter matches the first key contained in its name
 NATIVE_SCALE = {
     "DECAM_g": 0.2637, "DECAM_r": 0.2637, "DECAM_i": 0.2637, "DECAM_z": 0.2637,
     "EUCLID_Y": 0.3, "EUCLID_J": 0.3, "EUCLID_H": 0.3,
@@ -210,48 +219,17 @@ def estimate_native_noise(sci, unc, bad, pxscale, native_scale,
                 f_quadrants=tuple(float(q) for q in quads), ratio=ratio)
 
 
-# ---------------------------------------------------------------- cutout <-> full image
+# ---------------------------------------------------------------- old phase convention
 
-def locate_cutout(cutout, full):
-    """(row, col) of cutout pixel 0 in the full image; the cutout must be an exact sub-array."""
-    cut = np.asarray(cutout)
-    full = np.asarray(full).astype(cut.dtype, copy=False)
-    fin = np.isfinite(cut)
-    i0, j0 = np.unravel_index(int(np.argmax(np.where(fin, cut, -np.inf))), cut.shape)
-    hits = []
-    for big_i, big_j in np.argwhere(full == cut[i0, j0]):
-        r0, c0 = big_i - i0, big_j - j0
-        if (r0 < 0 or c0 < 0 or r0 + cut.shape[0] > full.shape[0]
-                or c0 + cut.shape[1] > full.shape[1]):
-            continue
-        if np.array_equal(full[r0:r0 + cut.shape[0], c0:c0 + cut.shape[1]], cut, equal_nan=True):
-            hits.append((int(r0), int(c0)))
-    if len(hits) != 1:
-        raise ValueError(f"cutout found {len(hits)} times in the full image; pass full[filt]['offset'] "
-                         "= (row, col) of cutout pixel 0 in the full image")
-    return hits[0]
-
-
-# ---------------------------------------------------------------- comparison with R0b
-
-# The hand-entered R0b values (grid phase in R0b's convention, sigma factor from M3); printed next to
-# the new estimates for comparison only, never used as inputs.
-R0B = {
-    "DECAM_g": ((0.25, 0.00), 1.21), "DECAM_r": ((0.25, 0.75), 1.23),
-    "DECAM_i": ((0.25, 0.75), 1.12), "DECAM_z": ((0.50, 0.75), 1.05),
-    "EUCLID_Y": ((0.50, 0.75), 0.91), "EUCLID_J": ((0.25, 0.50), 0.74),
-    "EUCLID_H": ((0.75, 0.25), 0.91),
-}
-
-
-def r0b_phase(phi_old, shape, pxscale, native_scale):
-    """R0b's phase (native-grid centre shift on a covering_size + 1 grid) in this file's convention
-    (native edges at (psi + k) * s_native from the cutout's lower edge)."""
-    from spased.models.image_geometry import covering_size
+def phase_from_centre_shift(shift, shape, pxscale, native_scale):
+    """Convert a phase in the old cell's convention (native-grid centre shifted by ``shift`` native
+    pixels from the cutout centre, on a ``covering_size + 1`` grid; R0b's hand-entered values, in git
+    history of ``scripts/cells/setup_native_obs.py``) to this module's (native edges at
+    ``(psi + k) * s_native`` from the cutout's lower edge)."""
     out = []
     for a in (0, 1):
         n_out = covering_size(shape[a], pxscale, native_scale) + 1
-        out.append((phi_old[a] + 0.5 * shape[a] * pxscale / native_scale - 0.5 * n_out) % 1.0)
+        out.append((shift[a] + 0.5 * shape[a] * pxscale / native_scale - 0.5 * n_out) % 1.0)
     return tuple(out)
 
 
@@ -278,49 +256,80 @@ def to_native(band, filter_name, pxscale, model_pixel_scale, native_scale, phase
         allow_partial_overlap=True)
 
 
-def build_obs_list(filts, dset, pxscale, TAG, full=None, return_diagnostics=False):
-    """Observation list; AGN-host bands in NATIVE_SCALE go back to their native grid.
+def _cut_offset(cut, shape):
+    """Start (row, col) of the cutout; slices must be contiguous and inside the thumbnail."""
+    out = []
+    for sl, n in zip(cut, shape):
+        start, stop, step = sl.indices(n)
+        if step != 1 or stop - start < 1:
+            raise ValueError(f"cutout slices must be contiguous and non-empty, got {sl}")
+        if (sl.start is not None and not 0 <= sl.start < n) or (sl.stop is not None and not 0 < sl.stop <= n):
+            raise ValueError(f"cutout slice {sl} lies outside the thumbnail (size {n})")
+        out.append(start)
+    return tuple(out)
 
-    full : optional {filt: {'sci', 'unc', 'mask' (optional, True = bad), 'offset' (optional)}}, the
-           uncropped fine-grid image of a band (same pixel scale as the cutout). Phase and sigma
-           factor are measured on it; without it, on the cutout itself. 'offset' = (row, col) of
-           cutout pixel 0 in the full image; found by exact matching when omitted.
+
+def _load_filter(filt, filters):
+    from sedpy.observate import Filter
+    if isinstance(filters, (str, os.PathLike)):
+        data = np.loadtxt(os.path.join(filters, f"{filt}.dat"))
+        return Filter(filt, data=data.T)
+    return filters[filt]
+
+
+def build_obs_list(filts, thumbs, cut, pxscale, filters, native_scale=NATIVE_SCALE,
+                   error_floor=0.02, verbose=True, return_diagnostics=False):
+    """Observation list of the cutout ``cut = (slice_y, slice_x)`` of the thumbnails ``thumbs``.
+
+    Parameters
+    ----------
+    filts : band names, in observation order.
+    thumbs : ``{filt: {'sci', 'unc', 'mask' (True = bad), 'psf', 'pxscale', 'psf_pxscale', 'zp'}}``,
+        the full fine-grid thumbnails (all bands on the same grid; no error floor in ``'unc'``).
+    cut : ``(slice_y, slice_x)``, contiguous, shared by all bands; the model grid is the cut's shape.
+    pxscale : the model grid's pixel scale (= the thumbnails' fine scale).
+    filters : a directory holding ``<filt>.dat`` (two columns: wavelength, transmission) or a
+        ``{filt: sedpy Filter}`` mapping.
+    native_scale : ``{name key: native scale ["]}``; a band matching a key goes back to that native
+        grid, the others are just cut. Pass ``{}`` for images whose bands are all at native scale.
+    error_floor : fractional floor applied once by :class:`ImageObservation` (the setup's 0.02).
+
+    Returns the observation list, and with ``return_diagnostics=True`` also ``{filt: estimate}``
+    (see :func:`estimate_native_noise`, plus ``offset`` and ``phase_cutout``).
     """
+    shapes = {np.shape(thumbs[f]['sci']) for f in filts}
+    if len(shapes) != 1:
+        raise ValueError(f"thumbnails must share one grid, got shapes {sorted(shapes)}")
+    scales = {float(thumbs[f]['pxscale']) for f in filts}
+    if scales != {float(pxscale)}:
+        raise ValueError(f"thumbnail pixel scales {sorted(scales)} differ from the model grid's {pxscale}")
+    offset = _cut_offset(cut, shapes.pop())
     obs_list, diag = [], {}
     for filt in filts:
-        filter_df = pd.read_csv(f'../data/filters/{filt}.dat', sep=r'\s+', names=['wave', 'flux'])
-        filter_name = Filter(filt, data=filter_df.values.T)
-        b = dset[filt]
-        key = next((k for k in NATIVE_SCALE if k in filt), None)
-        if TAG != "agn" or key is None:
+        filter_name = _load_filter(filt, filters)
+        t = thumbs[filt]
+        b = dict(t, sci=np.asarray(t['sci'])[cut], unc=np.asarray(t['unc'])[cut],
+                 mask=np.asarray(t['mask'], bool)[cut])
+        key = next((k for k in native_scale if k in filt), None)
+        if key is None:
             obs_list.append(ImageObservation(
                 flux=b['sci'], uncertainty=b['unc'], mask=b['mask'], filter_name=filter_name,
                 psf=b['psf'], pixel_scale=b['pxscale'], model_pixel_scale=pxscale,
-                zeropoint=b['zp'], error_floor=0.02,
+                zeropoint=b['zp'], error_floor=error_floor,
                 psf_supersampling=b['pxscale'] / b['psf_pxscale']))
             continue
-        s_n = NATIVE_SCALE[key]
-        src = (full or {}).get(filt)
-        if src is None:
-            src, offset = b, (0, 0)
-        else:
-            offset = src.get('offset') or locate_cutout(b['sci'], src['sci'])
-        est = estimate_native_noise(src['sci'], src['unc'], src.get('mask'), b['pxscale'], s_n)
+        s_n = float(native_scale[key])
+        est = estimate_native_noise(t['sci'], t['unc'], t['mask'], t['pxscale'], s_n)
         ratio = est['ratio']
         phase = tuple((est['phase'][a] - offset[a] / ratio) % 1.0 for a in (0, 1))
-        est.update(source="full image" if src is not b else "cutout", offset=tuple(offset),
-                   phase_cutout=phase)
+        est.update(offset=offset, phase_cutout=phase)
         diag[filt] = est
-        print(f"{filt:12s} [{est['source']}] phase(y,x) = ({phase[0]:.3f}, {phase[1]:.3f}) native px "
-              f"(lag-1 corr {est['lag1_corr'][0]:+.3f}, {est['lag1_corr'][1]:+.3f}); "
-              f"f = {est['f']:.3f} -> sigma x {est['sigma_factor']:.3f} "
-              f"(v {est['v']:.3f}, A {est['area']:.2f}, window R = {est['window']}, "
-              f"{est['n_sky']} sky px; quadrants {', '.join(f'{q:.3f}' for q in est['f_quadrants'])})")
-        old = R0B.get(key)
-        if old is not None:
-            old_phase = r0b_phase(old[0], b['sci'].shape, b['pxscale'], s_n)
-            print(f"{'':12s} R0b (comparison only): phase ({old_phase[0]:.3f}, {old_phase[1]:.3f}), "
-                  f"sigma x {old[1]:.3f}")
+        if verbose:
+            print(f"{filt:12s} phase(y,x) = ({phase[0]:.3f}, {phase[1]:.3f}) native px "
+                  f"(lag-1 corr {est['lag1_corr'][0]:+.3f}, {est['lag1_corr'][1]:+.3f}); "
+                  f"f = {est['f']:.3f} -> sigma x {est['sigma_factor']:.3f} "
+                  f"(v {est['v']:.3f}, A {est['area']:.2f}, window R = {est['window']}, "
+                  f"{est['n_sky']} sky px; quadrants {', '.join(f'{q:.3f}' for q in est['f_quadrants'])})")
         obs_list.append(to_native(b, filter_name, b['pxscale'], pxscale, s_n, phase,
-                                  est['sigma_factor'], error_floor=0.02))
+                                  est['sigma_factor'], error_floor=error_floor))
     return (obs_list, diag) if return_diagnostics else obs_list
