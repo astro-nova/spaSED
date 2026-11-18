@@ -477,7 +477,11 @@ def _population_moments(space, st, theta, W, batch=_MAP_BATCH):
         c += Wb @ X
         s1 += Wb @ a
         s2 += (a * Wb[:, None]).T @ a
-    Ca = (s2 - np.outer(s1, s1)) / max(1.0 - float(np.sum(W ** 2)), 1e-300)
+    sw2 = float(np.sum(W ** 2))
+    if not 1.0 - sw2 > np.finfo(np.float64).eps:
+        raise SMCStop(f"scalable metric: degenerate weights (effective sample size {1.0 / sw2:.3g} of {len(W)} "
+                      f"states): the population covariance is undefined; investigate the stage's reweighting")
+    Ca = (s2 - np.outer(s1, s1)) / (1.0 - sw2)
     return c, 0.5 * (Ca + Ca.T)
 
 
@@ -1072,7 +1076,9 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     ev = np.linalg.eigvalsh(Ca)
     if not (np.all(np.isfinite(ev)) and ev.min() > _RANK_TOL * ev.max()):
         raise SMCStop(f"scalable metric: population covariance of the collective coordinates is not numerically "
-                      f"positive definite (eigenvalues {ev.tolist()}): investigate (ancestry / duplicates)")
+                      f"positive definite (eigenvalues {ev.tolist()}; weights' effective sample size "
+                      f"{'n/a' if moments is not None else f'{1.0 / float(np.sum(W ** 2)):.3g} of {len(W)}'}): "
+                      f"investigate (ancestry / duplicates)")
     Cinv = np.linalg.inv(Ca)
     n_s = st["n_s"]
     Cinv_ss = Cinv[n_s:, n_s:]

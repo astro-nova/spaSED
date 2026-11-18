@@ -516,7 +516,12 @@ def test_smc_with_the_scalable_metric_known_answer_and_exact_replay(tmp_path):
                     scalable_kind="m1", chain_length_monitor="V+collective", max_collisions="ndim",
                     max_chain_length=640, seed=31, replay_dir=str(tmp_path / "replay"))
     st = run_smc(t, s, progress=False, verbose=0)
-    assert st["status"] == "done"
+    hist = [(r["stage"], round(r["beta_new"], 6), r["P"], round(r["acceptance"], 2), round(r["ess_fraction"], 3),
+             r["n_distinct_seeds"], r["divergent"], r["metric"].get("decoupling", {}) and
+             round(r["metric"]["decoupling"]["kappa_ritz"], 2)) for r in st["records"]]
+    pend = st.get("pending") or {}
+    assert st["status"] == "done", (st["status"], "stages (stage, beta, P, acc, ess, seeds, divergent, kappa_ritz):",
+                                    hist, "pending:", {k: pend.get(k) for k in ("beta_new", "ess_fraction", "phase")})
     tr = t["truth"]
     pop = final_population(st)
     assert abs(st["log_Z"] - tr["log_Z"]) < 0.4, (st["log_Z"], tr["log_Z"])
