@@ -453,9 +453,11 @@ def test_scene_structure_on_the_toy_scene(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def _linear_grid_target(tag="lin"):
-    """A 3 x 4 grid field x plus one shared offset s, uniform box prior; V = continuity (in V) + Gaussian data
-    through a 3 x 3 PSF of x_p + s. The tempered target at beta = 1 is a Gaussian (the box is +-5 sd around it:
-    truncation ~6e-7 per coordinate), so log Z, means and variances are exact."""
+    """A 3 x 4 grid field x plus one shared offset s, uniform box prior; V = continuity (in V) + Gaussian data in
+    two bands through a 3 x 3 PSF: band 0 sees x_p + s, band 1 sees s (without it, a uniform shift of x against s
+    would leave every prediction and the continuity term unchanged: an improper direction). The tempered target at
+    beta = 1 is a proper Gaussian and the box is +-5 sd around it (truncation ~6e-7 per coordinate), so log Z, means
+    and variances are exact."""
     from spased.dev.smc_mutation import make_target
     ny, nx = 3, 4
     npx = ny * nx
@@ -466,31 +468,33 @@ def _linear_grid_target(tag="lin"):
     wts = jnp.asarray(np.random.default_rng(5).uniform(0.5, 2.0, (ny, nx)), jnp.float32)
 
     def phot(th):
-        return (th[1:] + th[0])[:, None]
+        return jnp.stack([th[1:] + th[0], jnp.broadcast_to(th[0], (npx,))], axis=1)
 
     def L(img):
-        return (jnp.sqrt(wts) * jax.scipy.signal.convolve2d(img[..., 0], ker, mode="same") * 3.0).ravel()
+        return jnp.concatenate([(jnp.sqrt(wts) * jax.scipy.signal.convolve2d(img[..., f], ker, mode="same")
+                                 * 3.0).ravel() for f in range(2)])
 
     cont = {"continuity": [{"name": "x", "idx": pix.reshape(ny, nx, 1), "prec": [q]}]}
     Qd = pk.continuity_dense(cont, d)
-    J = np.asarray(jax.jacfwd(lambda th: L(phot(th).reshape(ny, nx, 1)))(jnp.zeros(d, jnp.float32)), np.float64)
+    J = np.asarray(jax.jacfwd(lambda th: L(phot(th).reshape(ny, nx, 2)))(jnp.zeros(d, jnp.float32)), np.float64)
     th_true = np.concatenate([[0.3], 0.2 * np.sin(np.arange(npx))])
     data = J @ th_true + 0.1 * np.random.default_rng(6).standard_normal(J.shape[0])
     Qj, dj = jnp.asarray(Qd, jnp.float32), jnp.asarray(data, jnp.float32)
 
     def V(th):
-        r = L(phot(th).reshape(ny, nx, 1)) - dj
+        r = L(phot(th).reshape(ny, nx, 2)) - dj
         return -0.5 * jnp.sum(r ** 2) - 0.5 * th @ Qj @ th
 
     Pm = Qd + J.T @ J
     mean = np.linalg.solve(Pm, J.T @ data)
     cov = np.linalg.inv(Pm)
     sd = np.sqrt(np.diag(cov))
+    assert np.linalg.eigvalsh(Pm).min() > 1e-3 * np.linalg.eigvalsh(Pm).max()     # a proper, well-posed Gaussian
     lo, hi = mean - 5 * sd, mean + 5 * sd
     v_star = -0.5 * np.sum((J @ mean - data) ** 2) - 0.5 * mean @ Qd @ mean
     log_Z = (v_star + 0.5 * d * np.log(2 * np.pi) - 0.5 * np.linalg.slogdet(Pm)[1]
              - float(np.sum(np.log(hi - lo))))
-    st = sm.make_structure((ny, nx), pix, [0], [q], d, pixel_phot=phot, apply_L=L, n_f=1, reach=(2, 2))
+    st = sm.make_structure((ny, nx), pix, [0], [q], d, pixel_phot=phot, apply_L=L, n_f=2, reach=(2, 2))
     band = {"to_u": lambda th: th, "to_theta": lambda u: u, "parts": lambda u: (jnp.zeros((), u.dtype), V(u))}
     cfg = {"patterns": jnp.eye(d, dtype=jnp.float32), "n_per": 1, "width": jnp.asarray(0.5, jnp.float32),
            "max_steps": 8, "lo": jnp.asarray(lo, jnp.float32), "hi": jnp.asarray(hi, jnp.float32),
@@ -500,7 +504,7 @@ def _linear_grid_target(tag="lin"):
     D_[1, 1:] = 1.0
     t = make_target([band], V, lambda rng, n: rng.uniform(lo, hi, size=(n, d)), d, fingerprint=tag, slice_cfg=cfg,
                     collective={"names": ["s", "x"], "directions": D_},
-                    metric_parts=dict(cont, weighted_predictions=lambda th: L(phot(th).reshape(ny, nx, 1)),
+                    metric_parts=dict(cont, weighted_predictions=lambda th: L(phot(th).reshape(ny, nx, 2)),
                                       structure=st))
     t["truth"] = {"log_Z": log_Z, "mean": mean, "sd": sd}
     return t
