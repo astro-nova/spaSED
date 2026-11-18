@@ -60,6 +60,11 @@ VARIANT = "affine_dense_shear"
 # correction + collective decoupling; spased.dev.scalable_metric); every other setting identical, so the comparison
 # isolates the metric. max_collisions "ndim" kept from the dense run for comparability (still provisional). Replay
 # records (tests / development only) in WORKDIR/replay_affine_scalable_shear. Clean run.
+# TNG 2026-11-18: stage 1 (the prior) did not converge (tau of the galaxy-wide levels >> P); [S8] traced it to the
+# shear's boundary rejections (tau 30-44 vs < 1 without the shear). Paused.
+# VARIANT "affine_scalable" (2026-11-18): "affine_scalable_shear" without amplitude_shear (logmass keeps its
+# axis-aligned reflective walls), to locate on TNG where the kernel without the shear slows (the toy's no-shear run,
+# affine_dense_step, stalled at beta 0.033). Clean run from beta = 0; replay records in WORKDIR/replay_affine_scalable.
 _NAME = {"baseline": "smc_standalone_toy", "slices": "smc_standalone_toy_slices",
          "collective": "smc_standalone_toy_collective", "collective_indep": "smc_standalone_toy_collective_indep",
          "collective_cslices": "smc_standalone_toy_collective_cslices", "cslices": "smc_standalone_toy_cslices",
@@ -67,7 +72,8 @@ _NAME = {"baseline": "smc_standalone_toy", "slices": "smc_standalone_toy_slices"
          "affine_dense_cap": "smc_standalone_toy_affine_dense_cap",
          "affine_dense_step": "smc_standalone_toy_affine_dense_step",
          "affine_dense_shear": "smc_standalone_toy_affine_dense_shear",
-         "affine_scalable_shear": "smc_standalone_toy_affine_scalable_shear"}
+         "affine_scalable_shear": "smc_standalone_toy_affine_scalable_shear",
+         "affine_scalable": "smc_standalone_toy_affine_scalable"}
 _VARIANT_SETTINGS = {"baseline": {}, "slices": {"slices": True, "variance": "tukey_hanning"},
                      "collective": {"metric": "collective", "chain_length_monitor": "V+collective+regions"},
                      "collective_indep": {"metric": "collective", "chain_length_monitor": "V+collective+regions",
@@ -90,7 +96,11 @@ _VARIANT_SETTINGS = {"baseline": {}, "slices": {"slices": True, "variance": "tuk
                                                "scalable_kind": "m1", "chain_length_monitor": "V+collective+regions",
                                                "max_collisions": "ndim", "step_limit": "pilot_divergence",
                                                "amplitude_shear": True,
-                                               "replay_dir": os.path.join(WORKDIR, "replay_affine_scalable_shear")}}
+                                               "replay_dir": os.path.join(WORKDIR, "replay_affine_scalable_shear")},
+                     "affine_scalable": {"coordinates": "physical_reflective", "metric": "affine_scalable",
+                                         "scalable_kind": "m1", "chain_length_monitor": "V+collective+regions",
+                                         "max_collisions": "ndim", "step_limit": "pilot_divergence",
+                                         "replay_dir": os.path.join(WORKDIR, "replay_affine_scalable")}}
 SMC_S_CKPT = os.path.join(WORKDIR, _NAME[VARIANT] + ".pkl")
 SMC_S_WALL = os.path.join(WORKDIR, _NAME[VARIANT] + "_wall.json")
 S = sm.SMCSettings(seed=int(config.basic.seed), **_VARIANT_SETTINGS[VARIANT])   # documented defaults otherwise
@@ -175,6 +185,42 @@ if st["status"] != "done" and len(R) >= 3:
     print(f"sd(V) {sdV:.3g} at beta {st['beta']:.3g} (c = {c:.3g}); ~{n_rest:.0f} more stages at ~{sec_stage:.0f} s "
           f"-> ~{n_rest * sec_stage / 3600:.2f} h more (rough; P {R[-1]['P']} at the last stage)")
 
+# %% [S1d] the stage in progress (CPU only; reads the checkpoint, so run it after a call has stopped): where the
+# time goes (sweep cost, step distribution, collisions) and which monitored coordinates set P
+std = sm.load_checkpoint(SMC_S_CKPT)
+pd_ = std["pending"]
+assert pd_ is not None and pd_["phase"] == "chains", f"no stage in its chains phase ({std['status']})"
+nsw = len(pd_["chain_theta"]) - 1
+pr_, d_, mi_ = pd_["pr_info"], pd_["dist"], pd_["metric_info"]
+walls_ = json.load(open(SMC_S_WALL)) if os.path.exists(SMC_S_WALL) else []
+print(f"stage {std['stage'] + 1}: beta {std['beta']:.3g} -> {pd_['beta_new']:.3g}; {nsw} sweeps of P_target "
+      f"{pd_['P_target']}; stage work {pd_['seconds'] / 60:.1f} min (~{pd_['seconds'] / max(nsw, 1):.0f} s per sweep "
+      f"incl. metric + pilot); calls {[round(w['seconds'] / 60, 1) for w in walls_]} min")
+print(f"metric: build {mi_.get('build_seconds')}; decoupling "
+      f"{ {k: (mi_.get('decoupling') or {}).get(k) for k in ('kappa_ritz', 'iterations')} }")
+print("pilot:", {k: pr_.get(k) for k in ("eps_next", "L_max", "L_max_next", "mass_at_L_max", "pilot_acceptance",
+                                          "pilot_zero_scores", "selected_mean_eps", "selected_mean_L",
+                                          "pilot_divergent")})
+print("step limit:", pr_.get("step_limit"))
+top_ = np.argsort(d_["p"])[::-1][:8]
+print("most selected (eps, L, p):", [(round(float(d_["eps"][i]), 4), int(d_["L"][i]), round(float(d_["p"][i]), 3))
+                                     for i in top_])
+print(f"acceptance {np.mean(pd_['accepted']):.3f}, acc prob {np.mean(pd_['acc_prob']):.3f}, "
+      f"rejections (divergent + cap + boundary) per sweep {np.mean(pd_['divergent']):.1f} of {S.n_seeds}")
+print(f"collisions per transition {np.mean(pd_.get('collisions', [np.nan])):.1f}, largest per drift "
+      f"{pd_.get('max_drift_collisions')} (cap {target['ndim'] if S.max_collisions == 'ndim' else S.max_collisions})")
+if pd_.get("max_drift_hist"):
+    print("largest-drift tail (transitions):", " ".join(f"{('0' if j == 0 else f'>={2 ** (j - 1)}')}:{n}"
+                                                       for j, n in enumerate(pd_["max_drift_hist"]) if n))
+for nm_ in ("cap_by_chain", "boundary_by_chain"):
+    if pd_.get(nm_) is not None:
+        print(f"{nm_}: total {int(pd_[nm_].sum())}, chains >= 2 {int(np.sum(pd_[nm_] >= 2))}, worst {int(pd_[nm_].max())}")
+for td_ in pd_.get("taus_detail", []):
+    rest_ = sorted(((k, v) for k, v in td_.items() if k not in ("P", "limit") and v is not None and np.isfinite(v)),
+                   key=lambda kv: -kv[1])[:6]
+    print(f"P {td_['P']}: limit {td_['limit']}; largest taus " + ", ".join(f"{k} {v:.1f}" for k, v in rest_))
+print(f"chain states in memory: {(nsw + 1) * S.n_seeds * target['ndim'] * 4 / 1e9:.2f} GB")
+
 # %% [S2] continue to beta = 1 (GPU; the user's go and cap; rerun to continue after an interruption)
 S2_CAP_H = None                                           # set from [S1]'s projection before running
 assert S2_CAP_H is not None, "set S2_CAP_H from [S1]'s projection (user's go)"
@@ -184,6 +230,7 @@ print(f"status {st['status']}; beta {st['beta']:.4g}; log Z {st['log_Z']:.3f}; "
       f"wall {sum(w['seconds'] for w in json.load(open(SMC_S_WALL))) / 3600:.2f} h over all calls")
 
 # %% [S3] comparison with the truth (CPU, plus 32 forward models per run for chi^2); SMC-T and NRPT when available
+# TOY ONLY (needs the toy's truth `data`, TRUTH_SHARED, BANDS): skip on real images (TNG, AGN host).
 from spased.fitting.quantities import resolve_quantities, evaluate_quantities
 
 st = sm.load_checkpoint(SMC_S_CKPT)
@@ -250,12 +297,19 @@ print(f"chi^2 true images {chi2([data[f'{b}_true'] for b in BANDS]):.0f}")
 # Per quantity: tau (Geyer, M chains; Tukey-Hanning with slices), P / tau, within-chain / total variance, and the
 # share of the variance between surviving families (roots). Baseline run 2026-11-17: V tau 1.5, galaxy-wide
 # quantities tau 7-9 at P = 10, within-chain / total 0.01-0.27 (underdispersed along the ridge).
+# Self-contained (no [S3], no truth: runs on any image): the free shared parameters, the report quantities, the
+# target's regional summaries (all-spatial models such as TNG have no shared parameters) and V.
+from spased.fitting.quantities import resolve_quantities, evaluate_quantities
 pop = sm.final_population(sm.load_checkpoint(SMC_S_CKPT))
 M, P = pop["M"], pop["P"]
 X = np.asarray(pop["theta"], float)
-cols = {k: X[:, model.theta_index[k]].ravel() for k in TRUTH_SHARED}
-Q = evaluate_quantities(model, qs, X)
-cols.update({q.name: Q[:, j] for j, q in enumerate(qs)})
+cols = {k: X[:, model.theta_index[k]].ravel() for k in model.layout.shared_names if k in model.theta_index}
+qs4 = resolve_quantities(model, None, verbose=False)
+Q = evaluate_quantities(model, qs4, X)
+cols.update({q.name: Q[:, j] for j, q in enumerate(qs4)})
+if target.get("summary_matrix") is not None:
+    Sm4 = X @ target["summary_matrix"]
+    cols.update({f"region {n}": Sm4[:, j] for j, n in enumerate(target["summary_names"] or range(Sm4.shape[1]))})
 cols["V"] = np.asarray(pop["V"], float)
 roots = np.asarray(pop["root"])
 tau_fn = sm.tau_tukey_hanning if S.variance == "tukey_hanning" else sm.tau_geyer_ims
@@ -497,3 +551,109 @@ for n in A7["tau"]:
     ea, eb = A7["ess_s"][n], B7["ess_s"][n]
     print(f"{n:22s} {ta if ta is not None else np.nan:7.1f} {tb if tb is not None else np.nan:7.1f}   "
           f"{ea:8.2f} {eb:8.2f}   {eb / ea if ea > 0 else np.nan:5.2f}")
+
+# %% [S8] which kernel component slows the pending stage (GPU ~30 min; any image; nothing written to the checkpoint).
+# Written 2026-11-18 for TNG stage 1 of affine_scalable_shear (beta 9.3e-8, the prior): tau of the galaxy-wide tage /
+# logzsol levels grew with P (7.9 / 14 / 23 / 37 at P 10-80, i.e. tau >> P) while 25% of transitions were boundary
+# rejections (an amplitude leaving its box under the shear; every chain >= 2 times). Arms at the SAME stage (its beta,
+# weighted population for the metric, a random subset of its seeds), each with its own metric and the stage's
+# calibration rules (Buchholz PR + step limit, one pilot per chain), then S8_SWEEPS states with the same (eps, L) draw
+# indices and momentum keys per sweep:
+#   "M1 shear"    = the run's kernel (reference);
+#   "M1 no shear" = the same without amplitude_shear (axis-aligned reflective walls for logmass): isolates the shear;
+#   "B0 no shear" = the DCT benchmark (exact at the prior: kappa 1 vs M1's 12): isolates M1's remaining mismatch.
+#   "M1 zero shear" (review 2026-11-18) = g = 0 with the amplitude-rejection rule: wall handling alone.
+# Run 2026-11-18 (first three arms): shear tau 30-44 on the levels, no shear 0.6-0.8 (history). Then set
+# S8_RUN = ["M1 zero shear"] to add the fourth arm in the same session.
+# Reading: tau per monitored function (resolvable up to ~S8_SWEEPS / 5), ESS/s, ms per transition, rejections by kind.
+import jax, jax.numpy as jnp
+from tqdm.auto import tqdm
+from spased.dev import physical_kernel as pk
+S8_SWEEPS = 80                                    # states per chain and arm (tau up to ~16 resolvable under kappa 5)
+S8_CHAINS = 64                                    # of the stage's seeds (cost; tau estimates over 64 chains)
+S8_CKPT = SMC_S_CKPT                              # the paused shear run: os.path.join(WORKDIR, _NAME["affine_scalable_shear"] + ".pkl")
+st8 = sm.load_checkpoint(S8_CKPT)
+pd8 = st8["pending"]
+assert pd8 is not None, "[S8] needs the checkpoint stopped inside a stage"
+b8 = pd8["beta_new"]
+sub8 = np.sort(np.random.default_rng([808, 0]).choice(len(pd8["seeds"]), S8_CHAINS, replace=False))
+th8 = np.asarray(st8["theta"], np.float32)[pd8["seeds"][sub8]]
+V8 = np.asarray(st8["V"], float)[pd8["seeds"][sub8]]
+_base8 = dict(_VARIANT_SETTINGS["affine_scalable_shear"], replay_dir=None)
+S8_ARMS = {"M1 shear": sm.SMCSettings(seed=int(config.basic.seed), **_base8),
+           "M1 no shear": sm.SMCSettings(seed=int(config.basic.seed), **dict(_base8, amplitude_shear=False)),
+           "B0 no shear": sm.SMCSettings(seed=int(config.basic.seed),
+                                         **dict(_base8, amplitude_shear=False, scalable_kind="b0")),
+           # review 2026-11-18: g = 0 with the amplitude-rejection rule kept (identity coordinates, so its metric
+           # equals the no-shear one); vs "M1 no shear" it isolates the wall handling (rejection vs reflection),
+           # vs "M1 shear" the coupling through g. Its own target copy (same amplitude indices) and compiled caches.
+           "M1 zero shear": sm.SMCSettings(seed=int(config.basic.seed), **_base8)}
+_n_amp8 = len(target["shear"]["idx"])
+TARGET8 = {lab: target for lab in S8_ARMS}
+TARGET8["M1 zero shear"] = dict(target, _compiled={},
+                                shear=dict(target["shear"], g=lambda th: jnp.zeros(_n_amp8, th.dtype)))
+S8_RUN = list(S8_ARMS)                            # arms to run (e.g. ["M1 zero shear"] after the first three)
+
+
+def keys8(tag, j, n):
+    base = jax.random.fold_in(jax.random.PRNGKey(808), tag * 100000 + j)
+    return jax.vmap(lambda i: jax.random.fold_in(base, i))(jnp.arange(n))
+
+
+def run8(label, s_):
+    tgt = TARGET8[label]
+    t0 = time.time()
+    met, info = sm._stage_metric(tgt, s_, st8, pd8)
+    kern = sm._kernel(tgt, s_, pd8["band"], False)
+    r = np.random.default_rng([808, 1])                            # same pilot draws for every arm
+    eps = r.uniform(0.0, st8["eps_max"], S8_CHAINS)
+    L = r.integers(1, st8["L_max"] + 1, S8_CHAINS)
+    out = sm._hmc_call(kern, keys8(0, 0, S8_CHAINS), th8, eps, L, b8, met, s_.batch_size)
+    dist, pr = sm.pretune_update(eps, L, out[2], out[3], out[4], st8["L_max"], s_)
+    ed = pk.energy_divergent(out)
+    eps_s = sm.pilot_step_limit(eps, ed)
+    if eps_s is not None:
+        dist = sm.limit_step_distribution(dist, eps_s)
+    dec = info.get("decoupling") or {}
+    print(f"[S8] {label}: kappa_ritz {dec.get('kappa_ritz')}; pilot energy div {int(ed.sum())}, boundary "
+          f"{int(np.sum(out[11]))}; step limit {eps_s}; selected mean eps {float(dist['p'] @ dist['eps']):.3g}, "
+          f"mean L {float(dist['p'] @ dist['L']):.1f}; setup {time.time() - t0:.0f} s")
+    th, V = th8.copy(), V8.copy()
+    ch_th, ch_V, ch_S = [th], [V], [sm._summaries(target, th)]
+    acc, ediv, cap, bnd, coll, steps = [], [], [], [], [], []
+    t0 = time.time()
+    for j in tqdm(range(1, S8_SWEEPS), desc=f"[S8] {label}"):
+        r = np.random.default_rng([808, 2, j])                    # same draw indices for every arm
+        idx = r.choice(len(dist["p"]), size=S8_CHAINS, p=dist["p"])
+        out = sm._hmc_call(kern, keys8(1, j, S8_CHAINS), th, dist["eps"][idx], dist["L"][idx], b8, met,
+                           s_.batch_size)
+        th, V = np.asarray(out[0], np.float32), np.asarray(out[1], float)
+        e_, c_, b_ = pk.energy_divergent(out), np.asarray(out[10], bool), np.asarray(out[11], bool)
+        acc.append(float(np.mean(out[5]))); ediv.append(e_.mean()); cap.append(c_.mean()); bnd.append(b_.mean())
+        coll.append(float(np.mean(out[7]))); steps.append(float(np.mean(dist["L"][idx])))
+        ch_th.append(th); ch_V.append(V); ch_S.append(sm._summaries(target, th))
+    sec = time.time() - t0
+    tv, det = sm._monitored_taus(target, s_, {"chain_theta": ch_th, "chain_V": ch_V, "chain_S": ch_S})
+    tau = {"V": tv, **det}
+    n_st = S8_CHAINS * len(ch_th)
+    return {"sec": sec, "tau": tau, "ms": 1000 * sec / (S8_CHAINS * (len(ch_th) - 1)),
+            "ess_s": {n: (n_st / (2 * t) / sec if t is not None and np.isfinite(t) and t > 0 else np.nan)
+                      for n, t in tau.items()},
+            "acc": np.mean(acc), "ediv": np.mean(ediv), "cap": np.mean(cap), "bnd": np.mean(bnd),
+            "coll": np.mean(coll), "steps": np.mean(steps)}
+
+
+res8 = globals().get("res8", {})                 # keeps arms already run in this session
+res8.update({lab: run8(lab, S8_ARMS[lab]) for lab in S8_RUN})
+print(f"\n[S8] beta {b8:.4g}, {S8_CHAINS} chains, {S8_SWEEPS} states each")
+for lab, r in res8.items():
+    print(f"{lab:12s}: {r['sec'] / 60:5.1f} min ({r['ms']:.1f} ms / transition), mean L {r['steps']:5.1f}, acceptance "
+          f"{r['acc']:.2f}, energy div {r['ediv']:.1%}, cap {r['cap']:.1%}, boundary {r['bnd']:.1%}, "
+          f"collisions {r['coll']:.1f}")
+labs8 = list(res8)
+print(f"{'function':22s} " + " ".join(f"{'tau ' + l:>16s}" for l in labs8) + "   "
+      + " ".join(f"{'ESS/s ' + l:>18s}" for l in labs8))
+for n in res8[labs8[0]]["tau"]:
+    ts = [res8[l]["tau"].get(n) for l in labs8]
+    print(f"{n:22s} " + " ".join(f"{(t if t is not None else np.nan):16.1f}" for t in ts) + "   "
+          + " ".join(f"{res8[l]['ess_s'].get(n, np.nan):18.2f}" for l in labs8))
