@@ -259,6 +259,56 @@ def test_operations_inverse_adjoint_row_and_collective_covariance(kind):
     assert _rel(sm.collective_check(ops, parts["Dc"]), parts["Ca"]) < 1e-3
 
 
+def _split_blocks(Sigma, S, C):
+    U = np.concatenate([S, C], axis=1)
+    Sg = U.T @ Sigma @ U
+    k = S.shape[1]
+    Saa, Sba, Sbb = Sg[:k, :k], Sg[k:, :k], Sg[k:, k:]
+    R = Sba @ np.linalg.inv(Saa)
+    return Saa, R, Sbb - R @ Saa @ R.T
+
+
+def _kappa(Sig, Sig_ref):
+    import scipy.linalg
+    L = np.linalg.cholesky(0.5 * (Sig_ref + Sig_ref.T))
+    lam = np.linalg.svd(scipy.linalg.solve_triangular(L, np.linalg.cholesky(0.5 * (Sig + Sig.T)), lower=True),
+                        compute_uv=False) ** 2
+    return float(lam.max() / lam.min())
+
+
+@pytest.mark.parametrize("kind", sm.KINDS)
+def test_decoupling_reaches_the_dense_regression_and_keeps_the_rest(kind):
+    """With the decoupling, the metric's regression of the contrasts on the collective coordinates is the dense
+    metric's (in conditional sd per collective sd), while the collective marginal and the conditional contrast
+    covariance are the candidate's; kappa against the dense metric is then the counterfactual of [G4]."""
+    space = _space()
+    theta, w = _population()
+    st = space["metric_parts"]["structure"]
+    (M0, _, _), _, parts = sm.build_structured_metric(space, theta, w, 0.3, kind=kind, decouple=False,
+                                                      return_parts=True)
+    (M1, _, _), info = sm.build_structured_metric(space, theta, w, 0.3, kind=kind)
+    ops = sm.make_structured_ops(st, kind)
+    A0, A1 = sm.materialize(ops(M0)["apply"], D), sm.materialize(ops(M1)["apply"], D)
+    H0 = sm.materialize(parts["h0"], D)
+    H0 = 0.5 * (H0 + H0.T)
+    S, C, Rd = _complete_qr(parts["Dc"])
+    Caa0, R0, Cb0 = _split_blocks(A0 @ A0.T, S, C)
+    Caa1, R1, Cb1 = _split_blocks(A1 @ A1.T, S, C)
+    Dm = C.T @ H0 @ C
+    R_dense = -np.linalg.solve(Dm, C.T @ H0 @ S)
+    Ld, La = np.linalg.cholesky(Dm), np.linalg.cholesky(Caa0)
+    mu0 = np.linalg.norm(Ld.T @ (R0 - R_dense) @ La, 2)
+    mu1 = np.linalg.norm(Ld.T @ (R1 - R_dense) @ La, 2)
+    assert mu1 < 0.1 and mu1 < 1e-2 * mu0, (mu0, mu1, info["decoupling"])
+    assert _rel(Caa1, Caa0) < 1e-4 and _rel(Cb1, Cb0) < 1e-3
+    rep = info["decoupling"]
+    assert rep["iterations"] >= 1 and rep["mu_estimate"] < rep["mu_candidate_estimate"]
+    Sigma_d, _ = pk.affine_dense_covariance(H0, S, C, Caa0)
+    U = np.concatenate([S, C], axis=1)
+    Sfix = U @ np.block([[Caa0, Caa0 @ R_dense.T], [R_dense @ Caa0, Cb0 + R_dense @ Caa0 @ R_dense.T]]) @ U.T
+    assert abs(_kappa(A1 @ A1.T, Sigma_d) / _kappa(Sfix, Sigma_d) - 1) < 0.05
+
+
 def _complete_qr(Dc):
     k = Dc.shape[0]
     Qf, Rf = np.linalg.qr(Dc.T, mode="complete")

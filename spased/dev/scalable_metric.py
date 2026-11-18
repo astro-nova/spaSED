@@ -12,7 +12,7 @@ weighted population mean. The free parameters split into **spatial slots** (ever
 component, ``(n_pix, n_b)`` in C order) and **shared** entries ``(n_s,)``; ``D_c`` extracts the k = n_s + n_b
 collective coordinates (shared values, then each slot's grid mean) and ``C_a`` is their population covariance.
 
-The factor chain (z -> x), A = A_f U_c, A_f = [[A_pix, M_s], [0, I]]:
+The factor chain (z -> x), A = Lambda A_f U_c, A_f = [[A_pix, M_s], [0, I]]:
 
 0. **Collective completion** H_bar = H0 + D_c^T C_a^{-1} D_c, used only to build the factors (the target density is
    unchanged): at beta -> 0, H0 = T^T Q T has exact null modes (the constant modes), and every block containing one
@@ -33,6 +33,9 @@ The factor chain (z -> x), A = A_f U_c, A_f = [[A_pix, M_s], [0, I]]:
 2. **Shared coupling** M_s = -A_pix A_pix^T E^T (E^T: H_bar's pixel-shared block).
 3. **Collective correction** U_c = I + V_c (G_c - I) V_c^T from the QR decomposition A_f^T D_c^T = V_c R_k^T and
    G_c = R_k^{-1} chol(C_a): the collective coordinates get exactly the population covariance.
+4. **Collective decoupling** Lambda = I + dU S^T (outermost; :func:`collective_decoupling`): the contrasts'
+   regression on the collective coordinates replaced by the dense metric's, from k build-time CG solves (on the
+   toy this regression was every candidate's dominant error, review 2026-11-18). A = Lambda A_f U_c.
 
 H0 = T^T (Q + beta G) T is applied without forming it, from the stage's local Jacobians: per-pixel photometry
 derivatives ``g`` (n_pix, n_f, n_b) and ``h`` (shared), the shear Jacobian ``T`` (n_pix, n_b, n_b) and ``Tps``
@@ -776,6 +779,120 @@ def collective_correction(apply_fT, Dc, Ca):
     return Vc, G, np.linalg.inv(G)
 
 
+def _orth_collective(Dc):
+    """S: an orthonormal basis of span D_c^T (d, k), float64."""
+    S, _ = np.linalg.qr(np.asarray(Dc, np.float64).T)
+    return S
+
+
+def collective_decoupling(st, kind, patch, Mj, Pj, Dc, max_error=None):
+    """The decoupling Lambda = I + dU S^T after the factor A = A_f U_c (design § Toy geometry results and proposed
+    collective decoupling; second review of the toy results, 2026-11-18): it replaces the candidate's regression of
+    the contrasts on the collective coordinates, U_c = P_C A Y (Y^T Y)^{-1} with Y = A^T S, by the dense metric's,
+    U_d = -C D^{-1} E^T (D = C^T H0 C, E = S^T H0 C), and keeps the collective marginal and the conditional contrast
+    covariance. U_d's k columns come from preconditioned conjugate gradients on span C, in lockstep, started at U_c,
+    preconditioned by the candidate's conditional contrast covariance F F^T, F = P_C A (I - Pi) (Pi the projector
+    onto span Y), with H0 applied matrix-free. Inexact solves change only the metric's quality, never its exactness
+    (Lambda has an explicit inverse for any dU in span C).
+
+    Accuracy is measured in the review's units: the regression error in conditional standard deviations weighted by
+    the collective covariance, mu = ||D^{1/2} (U - U_d) C_aS^{1/2}||_F, estimated from the residuals R as
+    sqrt(tr(C_aS R^T M R)) with the preconditioner M ~ D^{-1} (``mu_estimate``; the candidate's own regression error
+    is the estimate at the start). Stopping: ``max_error`` (mu) when given; otherwise the float32 floor: the estimate
+    at float32 round-off relative to its start, or no new minimum for ceil(sqrt(kappa_ritz)) iterations (CG's error
+    falls ~e^-2 per sqrt(kappa) iterations, so no progress over that span is stagnation; kappa_ritz: the
+    preconditioned operator's condition from the CG coefficients, run-derived), or the dimension of span C. The best
+    iterate is kept. The rule is provisional (the user's choice is pending, 2026-11-18).
+    Returns ``(S, dU, report)`` (float64)."""
+    dtype = _float_dtype()
+    d = st["ndim"]
+    S = _orth_collective(Dc)
+    k = S.shape[1]
+    Sj = jnp.asarray(S, dtype)
+    ops_fn = make_structured_ops(st, kind, patch)
+    vm = _st_cached(st, ("decouple_ops", kind, int(patch)), lambda: {
+        "A": jax.jit(lambda X, M_: jax.vmap(ops_fn(M_)["apply"], in_axes=1, out_axes=1)(X)),
+        "AT": jax.jit(lambda X, M_: jax.vmap(ops_fn(M_)["apply_T"], in_axes=1, out_axes=1)(X)),
+        "H0": jax.jit(lambda X, P_: jax.vmap(lambda x: _h_full(st, x, P_, completion=False),
+                                             in_axes=1, out_axes=1)(X))})
+
+    def PC(X):
+        return X - Sj @ (Sj.T @ X)
+
+    Y = vm["AT"](Sj, Mj)                                               # A^T S (d, k)
+    Qp, _ = jnp.linalg.qr(Y)
+    CaS = np.asarray(Y.T @ Y, np.float64)                              # the collective covariance in the basis S
+    U_c = PC(vm["A"](jnp.asarray(np.asarray(Y, np.float64) @ np.linalg.inv(CaS), dtype), Mj))
+
+    def Dop(X):
+        return PC(vm["H0"](PC(X), Pj))
+
+    def Mop(X):
+        Z = vm["AT"](PC(X), Mj)
+        Z = Z - Qp @ (Qp.T @ Z)
+        return PC(vm["A"](Z, Mj))
+
+    def mu_est(R, Z):
+        G = np.asarray(R.T @ Z, np.float64)
+        return float(np.sqrt(max(np.trace(CaS @ (0.5 * (G + G.T))), 0.0)))
+
+    B = -Dop(Sj)                                                       # right-hand sides -P_C H0 s_j
+    U = U_c
+    R = B - Dop(U)
+    Z = Mop(R)
+    P = Z
+    rz = jnp.sum(R * Z, axis=0)
+    mu0 = mu_est(R, Z)
+    best, best_U, since, it = mu0, U, 0, 0
+    alphas, betas = [], []
+    kappa_ritz = 1.0
+    m = d - k
+    hist = [mu0]
+    while it < m:
+        if max_error is not None and best <= max_error:
+            break
+        Q = Dop(P)
+        a = rz / jnp.sum(P * Q, axis=0)
+        U = U + a[None, :] * P
+        R = R - a[None, :] * Q
+        Z = Mop(R)
+        rz_new = jnp.sum(R * Z, axis=0)
+        bta = rz_new / rz
+        P = Z + bta[None, :] * P
+        rz = rz_new
+        it += 1
+        alphas.append(np.asarray(a, np.float64))
+        betas.append(np.asarray(bta, np.float64))
+        mu = mu_est(R, Z)
+        hist.append(mu)
+        if mu < best:
+            best, best_U, since = mu, U, 0
+        else:
+            since += 1
+        # the preconditioned operator's condition from the CG coefficients (Lanczos tridiagonal, per column)
+        A_ = np.stack(alphas)
+        B_ = np.stack(betas)
+        ks = []
+        for j in range(k):
+            n_ = len(A_)
+            diag = 1.0 / A_[:, j] + np.concatenate([[0.0], B_[:-1, j] / A_[:-1, j]])
+            off = np.sqrt(np.maximum(B_[:-1, j], 0.0)) / A_[:-1, j]
+            Tm = np.diag(diag) + np.diag(off, 1) + np.diag(off, -1) if n_ > 1 else np.diag(diag)
+            ev = np.linalg.eigvalsh(Tm)
+            if ev[0] > 0:
+                ks.append(ev[-1] / ev[0])
+        kappa_ritz = max(ks) if ks else kappa_ritz
+        if max_error is None and (since >= int(np.ceil(np.sqrt(kappa_ritz)))
+                                  or best <= float(np.finfo(np.float32).eps) * mu0):
+            break
+    dU = np.asarray(PC(best_U - U_c), np.float64)
+    dU = dU - S @ (S.T @ dU)                                          # exactly in span C (float64)
+    rep = {"iterations": int(it), "mu_candidate_estimate": mu0, "mu_estimate": float(best),
+           "kappa_ritz": float(kappa_ritz), "rule": "max_error" if max_error is not None else "float32 floor",
+           "max_error": max_error, "mu_history": [float(x) for x in hist]}
+    return S, dU, rep
+
+
 def make_structured_ops(st, kind, patch=2):
     """``ops(M)`` -> ``{"apply", "apply_T", "solve", "row"}`` on d-vectors for the metric pytree ``M`` of
     :func:`build_structured_metric` (pass as ``ops_fn`` to :func:`spased.dev.physical_kernel.make_affine_kernel`;
@@ -785,6 +902,14 @@ def make_structured_ops(st, kind, patch=2):
 
     def ops(M):
         Ms, Vc, G, Gi = M["Ms"], M["Vc"], M["Gc"], M["Gc_inv"]
+        Sb, dU = M["Sb"], M["dU"]
+
+        def Lam(x, sign=1.0):
+            """The collective decoupling Lambda = I + dU Sb^T (inverse: the minus sign; Sb^T dU = 0)."""
+            return x + sign * jnp.matmul(dU, jnp.matmul(Sb.T, x, precision=_HP), precision=_HP)
+
+        def LamT(y):
+            return y + jnp.matmul(Sb, jnp.matmul(dU.T, y, precision=_HP), precision=_HP)
 
         def U(z, Gm):
             y = jnp.matmul(Vc.T, z, precision=_HP)
@@ -803,9 +928,10 @@ def make_structured_ops(st, kind, patch=2):
             return _merge(st, pix_solve(M, X - jnp.einsum("pbs,s->pb", Ms, xs, precision=_HP)), xs)
 
         def apply_T(y):
-            return U(AfT(y), G.T)
+            return U(AfT(LamT(y)), G.T)
 
-        return {"apply": lambda z: Af(U(z, G)), "apply_T": apply_T, "solve": lambda x: U(Afinv(x), Gi),
+        return {"apply": lambda z: Lam(Af(U(z, G))), "apply_T": apply_T,
+                "solve": lambda x: U(Afinv(Lam(x, -1.0)), Gi),
                 "row": lambda i: apply_T(jnp.zeros(d, Vc.dtype).at[i].set(1.0))}
     return ops
 
@@ -814,19 +940,22 @@ def _base_ops(st, kind, M, patch=2):
     """A_f's three operations (U_c not applied) on d-vectors, for the build."""
     full = make_structured_ops(st, kind, patch)
     k = len(st["shared_idx"]) + st["n_b"]
-    Mb = dict(M, Vc=jnp.zeros((st["ndim"], k), M["Ms"].dtype), Gc=jnp.eye(k, dtype=M["Ms"].dtype),
-              Gc_inv=jnp.eye(k, dtype=M["Ms"].dtype))
+    z = jnp.zeros((st["ndim"], k), M["Ms"].dtype)
+    Mb = dict(M, Vc=z, Gc=jnp.eye(k, dtype=M["Ms"].dtype), Gc_inv=jnp.eye(k, dtype=M["Ms"].dtype), Sb=z, dU=z)
     return full(Mb)
 
 
-def build_structured_metric(space, theta, weights, beta, kind="m2", return_parts=False, seed=0, patch=2):
+def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts=False, seed=0, patch=2,
+                            decouple=True, decouple_max_error=None):
     """The scalable metric of a stage from weighted samples ``theta`` ``(n, ndim)`` (physical) with ``weights``
     ``(n,)`` at temperature ``beta``, for a space whose ``metric_parts["structure"]`` is a :func:`make_structure`.
     Returns ``((M, c, zeros(1)), info)`` like :func:`spased.dev.physical_kernel.build_affine_metric` (M a pytree of
     float32 arrays for :func:`make_structured_ops`), plus the stage's operator parts with ``return_parts`` (for the
     diagnostics: H0 / H_bar applies at this stage). ``patch`` (M1 only): the cell size, 2 = the finest
-    aggregation; larger only when the dense coarse factor (2 n_c^2 floats) does not fit (a cost setting). No jitter:
-    a block that is not numerically positive definite raises :class:`SMCStop`."""
+    aggregation; larger only when the dense coarse factor (2 n_c^2 floats) does not fit (a cost setting).
+    ``decouple``: the collective decoupling (:func:`collective_decoupling`; ``decouple_max_error`` its stopping rule,
+    None = the float32 floor, pending the user's choice). No jitter: a block that is not numerically positive
+    definite raises :class:`SMCStop`."""
     if kind not in KINDS:
         raise ValueError(f"scalable metric: kind must be one of {KINDS}")
     st = (space.get("metric_parts") or {}).get("structure")
@@ -901,11 +1030,23 @@ def build_structured_metric(space, theta, weights, beta, kind="m2", return_parts
     Vc, G, Gi = collective_correction(lambda y: AfT(jnp.asarray(y, dtype), Mj), Dc, Ca)
     M.update(Vc=Vc, Gc=G, Gc_inv=Gi)
     times["collective"] = time.perf_counter() - t0
+    # the collective decoupling (the contrasts' regression on the collective coordinates)
+    t0 = time.perf_counter()
+    rep_dec = None
+    S_ = _orth_collective(Dc)
+    if decouple:
+        Mfull = dict(Mj, Vc=jnp.asarray(Vc, dtype), Gc=jnp.asarray(G, dtype), Gc_inv=jnp.asarray(Gi, dtype),
+                     Sb=jnp.zeros(S_.shape, dtype), dU=jnp.zeros(S_.shape, dtype))
+        S_, dU, rep_dec = collective_decoupling(st, kind, patch, Mfull, Pj, Dc, max_error=decouple_max_error)
+    else:
+        dU = np.zeros_like(S_)
+    M.update(Sb=S_, dU=dU)
+    times["decoupling"] = time.perf_counter() - t0
     Mout = {k: jnp.asarray(np.asarray(v, np.float64), jnp.float32) for k, v in M.items()}
     times["total"] = time.perf_counter() - t_all
     info = {"kind": f"structured {kind}", "fallback": None, "version": SCALABLE_VERSION, "beta": float(beta),
             "collective_eigenvalues": ev.tolist(), "collective_condition": float(ev.max() / ev.min()),
-            "build_seconds": times, **loc, **rep_k}
+            "build_seconds": times, "decoupling": rep_dec, **loc, **rep_k}
     if st["pixel_phot"] is not None:
         wp = (space.get("metric_parts") or {}).get("weighted_predictions")
         if wp is not None:

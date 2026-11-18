@@ -249,7 +249,8 @@ spased/
                             # HMC in physical coordinates shared by the samplers (affine metric from weighted samples,
                             # luminosity shear of the amplitudes, per-chain or shared metric; todo/physical_kernel.md);
                             # scalable_metric.py: its exactly invertible structured metric for large grids (completion,
-                            # per-pixel blocks, CDF 5/3 lifting "m2" / DCT benchmark "b0", collective correction;
+                            # per-pixel blocks + dense coarse "m1" (leading) / CDF 5/3 lifting "m2" (parked) / DCT
+                            # benchmark "b0", collective correction + decoupling;
                             # make_affine_kernel(ops_fn=make_structured_ops(...))); every experiment cell
                             # imports the driver as `import spased.dev.jax_pt_dev as jpt`)
     jax_pt_dev.py           # frozen copy of the driver at revision 2026-10-16a WITH the hooks:

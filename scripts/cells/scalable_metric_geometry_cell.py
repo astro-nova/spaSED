@@ -217,3 +217,45 @@ print(f"\nM2 at R = I ({st_g['n_y']} x {st_g['n_x']}, {len(_strides)} levels): c
       f"W^T W {(_ev.max() / _ev.min()):.3g} (eigenvalues {_ev.min():.3g} .. {_ev.max():.3g})")
 with open(os.path.join(WORKDIR, "scalable_geometry_toy_diagnosis.json"), "w") as f:
     json.dump(diag_rows, f, indent=1, default=float)
+
+# %% [G5] the collective decoupling (CPU + builds, a few minutes; after [G4]): M1 (now the leading candidate, review
+# 2026-11-18) and B0 rebuilt with decouple=True (the default; CG stopping rule provisional: the float32 floor). Per
+# population: kappa against the dense metric (expected: [G4]'s "kappa with the dense regression"), the true
+# regression error mu after the decoupling (dense, the review's units: conditional sd weighted by the collective
+# covariance) against the solver's estimate, the candidate's own mu before (true / estimated), CG iterations, the
+# Ritz condition of the preconditioned operator and the decoupling's build time. M2 is parked (not rebuilt).
+KINDS_G5 = ("m1", "b0")
+_g4 = {r["population"]: r for r in diag_rows}
+dec_rows = []
+for lab, beta, th, w in pops:
+    (Ad, _, _), _ = pk.build_affine_metric(space_g, th, w, beta)
+    Ad = np.asarray(Ad, np.float64)
+    Sig_d = Ad @ Ad.T
+    out = {"population": lab, "beta": beta}
+    for kind in KINDS_G5:
+        try:
+            (M, _, _), info, parts = smet.build_structured_metric(space_g, th, w, beta, kind=kind, return_parts=True)
+        except SMCStop as e:
+            out[kind] = {"stop": str(e)}
+            continue
+        A = smet.materialize(smet.make_structured_ops(st_g, kind)(M)["apply"], d_g)
+        S, C = _basis(parts["Dc"])
+        Caa, R_d, _ = _blocks(Sig_d, S, C)
+        _, R_c, _ = _blocks(A @ A.T, S, C)
+        H0 = smet.materialize(parts["h0"], d_g)
+        Dm = C.T @ (0.5 * (H0 + H0.T)) @ C
+        mu_true = np.linalg.norm(np.linalg.cholesky(Dm).T @ (R_c - R_d) @ np.linalg.cholesky(Caa), 2)
+        rep = info["decoupling"]
+        out[kind] = {"kappa": _gen_kappa(A @ A.T, Sig_d), "kappa_G4_fixed": _g4[lab][kind].get("kappa_fixed_regression"),
+                     "mu_true": float(mu_true), "mu_estimate": rep["mu_estimate"],
+                     "mu_before_true": _g4[lab][kind].get("reg_mismatch"),
+                     "mu_before_estimate": rep["mu_candidate_estimate"], "iterations": rep["iterations"],
+                     "kappa_ritz": rep["kappa_ritz"], "seconds": info["build_seconds"]["decoupling"]}
+    dec_rows.append(out)
+    print(f"{lab:22s} beta {beta:9.4g} | " + " | ".join(
+        (f"{kd}: kappa {o['kappa']:.3g} (G4 fixed {o['kappa_G4_fixed']:.3g}); mu {o['mu_before_true']:.3g} -> "
+         f"{o['mu_true']:.2g} (est {o['mu_before_estimate']:.3g} -> {o['mu_estimate']:.2g}); CG {o['iterations']} it, "
+         f"kappa_ritz {o['kappa_ritz']:.3g}, {o['seconds']:.2f} s") if "kappa" in (o := out.get(kd, {})) else
+        f"{kd}: STOP" for kd in KINDS_G5))
+with open(os.path.join(WORKDIR, "scalable_geometry_toy_decoupled.json"), "w") as f:
+    json.dump(dec_rows, f, indent=1, default=float)
