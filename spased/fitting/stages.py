@@ -26,8 +26,9 @@ Each call returns a :class:`~spased.fitting.results.Result` with a
   those of every later stage go to ``revisions/`` as above. Stages 1-4
   start from scratch (stage 4 with a new engine); stage 5 restarts from the
   frozen end of warmup; stage 6 recomputes the probabilities with fresh
-  restricted runs while the exploration ladder continues from where it is
-  (``explore(..., rerun=True)`` resets the ladder too).
+  restricted runs (one candidate set: only the combination) while the
+  exploration ladder continues from where it is (``explore(..., rerun=True)``
+  resets the ladder too).
 
 ``config=None`` inherits the configuration saved with the previous stage.
 The numerical method underneath is the global replica-exchange sampler
@@ -1037,9 +1038,11 @@ def sample(exploration_result, *, config=None, extend_prod=None, rerun=False):
     under ``revisions/``).
 
     ``rerun=True``: recompute the probabilities even when the inputs match,
-    with fresh restricted runs (the previous result is kept under
-    ``revisions/``). The exploration ladder is shared with stage 5 and
-    continues from where it is; ``explore(..., rerun=True)`` resets it.
+    with fresh restricted runs where the partition has them (one candidate
+    set: only the combination of the stored ladder is redone). The previous
+    result is kept under ``revisions/``. The exploration ladder is shared
+    with stage 5 and continues from where it is; ``explore(..., rerun=True)``
+    resets it.
     """
     _check_previous(exploration_result, ExplorationResult, "sample")
     if rerun and extend_prod:
@@ -1062,14 +1065,19 @@ def sample(exploration_result, *, config=None, extend_prod=None, rerun=False):
         print("[6/6] the saved stage-6 result matches these inputs: loaded")
         budget.close()
         return old
-    from .engine import _STAGES
     if rerun:
-        _archive(workdir, [6], copy=True, note="Rerun of stage 6 requested: the probabilities "
-                                               "are recomputed with fresh restricted runs.")
-        if _STAGES.index(eng.ST["stage"]) >= _STAGES.index("estimate"):
-            eng.restart("estimate", {k: new[k] for k in changed6})
-        else:                                     # stage 6 has not started: nothing to discard
-            eng.S.update({k: new[k] for k in changed6})
+        _archive(workdir, [6], copy=True, note="Rerun of stage 6 requested.")
+        settings = {k: new[k] for k in changed6}
+        if "parts" in eng.ST:                     # restricted calculations: start them afresh
+            eng.restart("estimate", settings)
+        else:
+            # no stage-6 runs to discard: not started yet, or a partition stage 6 only
+            # combines (one set: the ladder's beta = 1 stream) or cannot weight (incomplete)
+            eng.S.update(settings)
+            if eng.ST["stage"] == "done" and eng.ST.get("partition", {}).get("single"):
+                eng.ST["stage"] = "combine"
+                if os.path.exists(eng.path("pipeline_result.pkl")):
+                    os.remove(eng.path("pipeline_result.pkl"))
             eng.save()
     elif changed6 - _UNCERTAINTY_KEYS and "parts" in eng.ST:
         _archive(workdir, [6], copy=True, note=f"Probability rules changed "
