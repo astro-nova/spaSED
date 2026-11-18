@@ -598,8 +598,7 @@ class AGNTorusTable(Emitter):
 # QSOGen (Temple, Hewett & Banerji 2021): the full empirical quasar SED
 # ---------------------------------------------------------------------------
 
-DEFAULT_QSOGEN_TABLE = os.path.join(os.path.dirname(__file__), "data",
-                                    "agn_qsogen_t21.npz")
+DEFAULT_QSOGEN_TABLE = os.path.join(_AGN_DATA, "agn_qsogen_t21.npz")   # spased/sources/agn_data
 _QSOGEN_TABLES = {}
 
 
@@ -705,7 +704,7 @@ class QSOGenAGN(Emitter):
     emline_type : float, optional
         Fixed line type ``t`` (low-level comparisons with upstream only).
     table : str, optional
-        QSOGen table; default the shipped ``agn_qsogen_t21.npz``.
+        QSOGen table; default the shipped ``spased/sources/agn_data/agn_qsogen_t21.npz``.
 
     Provides ``agn_log_l5500`` and, when consumed, ``agn_lbol_disk`` [Lsun]: the
     power law alone integrated over the template range (analytic, so the same

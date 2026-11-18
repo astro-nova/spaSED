@@ -180,7 +180,7 @@ spased/
                             # Exponential/DelayedTau/Constant/Burst/DoublePowerLaw/LogNormal SFH
     igm.py, cosmology.py
     build_tables.py         # builds all data tables from $SPS_HOME (needs python-fsps)
-    data/                   # shipped .npz tables (nebular, young stars, DL07, torus, QSOGen: builders/agn.build_qsogen_table)
+    data/                   # shipped .npz tables (nebular, young stars, DL07, torus)
   sources/
     jax_speculator_basis.py # JaxSpeculatorBasis (legacy emulator-only source, JAX)
     fsps_components.py      # FSPS age-bin / legacy component spectra for component_sed

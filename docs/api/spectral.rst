@@ -495,7 +495,7 @@ AGN
 .. py:function:: qsogen_table(path=None)
 
    ``(arrays, meta)`` of the QSOGen table (default: the shipped
-   ``agn_qsogen_t21.npz``, built by ``builders.agn.build_qsogen_table``).
+   ``spased/sources/agn_data/agn_qsogen_t21.npz``, built by ``builders.agn.build_qsogen_table``).
 
 IGM
 ---

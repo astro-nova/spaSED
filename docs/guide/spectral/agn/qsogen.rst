@@ -49,7 +49,7 @@ Create
        convention)
    * - ``table``
      - shipped
-     - the QSOGen table (``spased/spectral/data/agn_qsogen_t21.npz``)
+     - the QSOGen table (``spased/sources/agn_data/agn_qsogen_t21.npz``)
 
 It refuses :doc:`disk_temple21`, :doc:`broad_lines`, :doc:`feii` and
 :doc:`balmer_continuum` in the same model (their light is in the templates),

@@ -47,7 +47,8 @@
       "Bash(awk '!/^#/{if\\($1>4930&&$1<5030\\)a++; if\\($1>1150&&$1<1200\\)b++} END{print a,b}' qsosed_emlines_20210625.dat)",
       "Bash(python -c \"import ast; ast.parse\\(open\\('tests/test_qsogen_agn.py'\\).read\\(\\)\\); ast.parse\\(open\\('spased/models/jax_scene_model.py'\\).read\\(\\)\\); ast.parse\\(open\\('spased/fitting/results.py'\\).read\\(\\)\\); ast.parse\\(open\\('spased/spectral/attenuation.py'\\).read\\(\\)\\); ast.parse\\(open\\('scripts/build_spased_data.py'\\).read\\(\\)\\)\")",
       "Bash(python3 -m py_compile spased/dev/scalable_metric.py spased/dev/physical_kernel.py tests/dev/test_scalable_metric.py)",
-      "Bash(python3 -m pyflakes spased/dev/scalable_metric.py tests/dev/test_scalable_metric.py)"
+      "Bash(python3 -m pyflakes spased/dev/scalable_metric.py tests/dev/test_scalable_metric.py)",
+      "Bash(python3 -m py_compile spased/dev/scalable_metric.py)"
     ]
   }
 }

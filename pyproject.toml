@@ -83,7 +83,7 @@ namespaces = false
 
 [tool.setuptools.package-data]
 "spased.priors.prior_data" = ["*.txt"]
-"spased.sources.agn_data" = ["*.txt"]
+"spased.sources.agn_data" = ["*.txt", "*.npz"]
 "spased.spectral" = ["data/*.npz"]
 "spased.config" = ["*.yaml"]
 

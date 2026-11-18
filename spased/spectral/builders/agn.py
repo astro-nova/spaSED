@@ -2,7 +2,7 @@
 
 Fe II and SKIRTOR are not redistributed with the package; point the builders at
 local copies. The QSOGen table (MIT licence) is small and shipped as
-``spased/spectral/data/agn_qsogen_t21.npz``; :func:`build_qsogen_table` makes it
+``spased/sources/agn_data/agn_qsogen_t21.npz``; :func:`build_qsogen_table` makes it
 from a QSOGen checkout.
 
 Fe II
@@ -195,7 +195,7 @@ def build_qsogen_table(qsogen_dir, out=None, overwrite=False):
     qsogen_dir : str
         The QSOGen checkout.
     out : str, optional
-        Output path; default ``spased/spectral/data/agn_qsogen_t21.npz``.
+        Output path; default ``spased/sources/agn_data/agn_qsogen_t21.npz``.
 
     Returns
     -------

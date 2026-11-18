@@ -106,12 +106,21 @@ def make_structure(grid_shape, pix_idx, shared_idx, cont_prec, ndim, pixel_phot=
     deg[:-1] += 1
     deg[:, 1:] += 1
     deg[:, :-1] += 1
-    return {"n_y": n_y, "n_x": n_x, "n_pix": n_pix, "n_b": n_b, "n_s": int(shared_idx.size), "ndim": int(ndim),
-            "pix_idx": pix_idx, "shared_idx": shared_idx, "q": q, "degree": deg.reshape(-1),
-            "pixel_phot": pixel_phot, "apply_L": apply_L, "n_f": int(n_f) if pixel_phot is not None else 0,
-            "reach": (int(reach[0]), int(reach[1])),
-            "slot_names": list(slot_names) if slot_names is not None else [f"slot{b}" for b in range(n_b)],
-            "_cache": {}}
+    st = {"n_y": n_y, "n_x": n_x, "n_pix": n_pix, "n_b": n_b, "n_s": int(shared_idx.size), "ndim": int(ndim),
+          "pix_idx": pix_idx, "shared_idx": shared_idx, "q": q, "degree": deg.reshape(-1),
+          "pixel_phot": pixel_phot, "apply_L": apply_L, "n_f": int(n_f) if pixel_phot is not None else 0,
+          "reach": (int(reach[0]), int(reach[1])),
+          "slot_names": list(slot_names) if slot_names is not None else [f"slot{b}" for b in range(n_b)],
+          "_cache": {}}
+    # the exact transposes, built here (outside any trace) so that no cached value can hold a tracer
+    dtype = _float_dtype()
+    strides = lifting_strides(n_y, n_x)
+    wt = jax.linear_transpose(lambda C: lift_synthesis(C, strides), jax.ShapeDtypeStruct((n_y, n_x, n_b), dtype))
+    st["_WT"] = lambda Y: wt(Y)[0]
+    if apply_L is not None:
+        lt = jax.linear_transpose(apply_L, jax.ShapeDtypeStruct((n_y, n_x, int(n_f)), dtype))
+        st["_LT"] = lambda y: lt(y)[0]
+    return st
 
 
 def _st_cached(st, key, make):
@@ -121,19 +130,13 @@ def _st_cached(st, key, make):
     return c[key]
 
 
-def _index_arrays(st):
-    return _st_cached(st, "idx", lambda: (jnp.asarray(st["pix_idx"], jnp.int32),
-                                          jnp.asarray(st["shared_idx"], jnp.int32)))
-
-
 def _split(st, x):
-    pj, sj = _index_arrays(st)
-    return x[pj], x[sj]
+    """(d,) -> ((n_pix, n_b), (n_s,)); the indices are NumPy (static), never cached JAX values."""
+    return x[st["pix_idx"]], x[st["shared_idx"]]
 
 
 def _merge(st, X, xs):
-    pj, sj = _index_arrays(st)
-    return jnp.zeros(st["ndim"], X.dtype).at[pj].set(X).at[sj].set(xs.astype(X.dtype))
+    return jnp.zeros(st["ndim"], X.dtype).at[st["pix_idx"]].set(X).at[st["shared_idx"]].set(xs.astype(X.dtype))
 
 
 def _grid(st, X):
@@ -371,12 +374,8 @@ def _laplacian(F):
 
 
 def _LT(st):
-    """The transpose of the image response (exact, by linear transposition)."""
-    def make():
-        ex = jnp.zeros((st["n_y"], st["n_x"], st["n_f"]), _float_dtype())
-        t = jax.linear_transpose(st["apply_L"], ex)
-        return lambda y: t(y)[0]
-    return _st_cached(st, "LT", make)
+    """The transpose of the image response (exact, by linear transposition; built in :func:`make_structure`)."""
+    return st["_LT"]
 
 
 def _gn_local(st, t, g):
@@ -573,13 +572,9 @@ def _pix_ops(st, kind):
 
 
 def _wt(st):
-    """W^T, the transpose of the lifting synthesis (exact, by linear transposition)."""
-    def make():
-        strides = lifting_strides(st["n_y"], st["n_x"])
-        ex = jnp.zeros((st["n_y"], st["n_x"], st["n_b"]), _float_dtype())
-        t = jax.linear_transpose(lambda C: lift_synthesis(C, strides), ex)
-        return lambda Y: t(Y)[0]
-    return _st_cached(st, "WT", make)
+    """W^T, the transpose of the lifting synthesis (exact, by linear transposition; built in
+    :func:`make_structure`)."""
+    return st["_WT"]
 
 
 def _m2_colouring(st):

@@ -15,7 +15,7 @@ FSPS tables need python-fsps and $SPS_HOME.  Examples::
     # AGN templates from downloaded files
     python scripts/build_spased_data.py feii --file fe_uv.txt --name feii_vw01
     python scripts/build_spased_data.py skirtor --dir /path/to/skirtor --column 4
-    # QSOGen templates + extinction curve (shipped in spased/spectral/data; MIT)
+    # QSOGen templates + extinction curve (shipped in spased/sources/agn_data; MIT)
     python scripts/build_spased_data.py qsogen --dir /path/to/qsogen [--file out.npz]
 
 Add --imf-type to change the IMF (default Chabrier, 1) and --overwrite to
