@@ -902,7 +902,7 @@ def collective_decoupling(st, kind, patch, Mj, Pj, Dc, max_error=None):
     at float32 round-off relative to its start, or no new minimum for ceil(sqrt(kappa_ritz)) iterations (CG's error
     falls ~e^-2 per sqrt(kappa) iterations, so no progress over that span is stagnation; kappa_ritz: the
     preconditioned operator's condition from the CG coefficients, run-derived), or the dimension of span C. The best
-    iterate is kept. The rule is provisional (the user's choice is pending, 2026-11-18).
+    iterate is kept. The float32 floor is the default rule (user, 2026-11-18).
     Returns ``(S, dU, report)`` (float64)."""
     dtype = _float_dtype()
     d = st["ndim"]
@@ -1054,7 +1054,7 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     diagnostics: H0 / H_bar applies at this stage). ``patch`` (M1 only): the cell size, 2 = the finest
     aggregation; larger only when the dense coarse factor (2 n_c^2 floats) does not fit (a cost setting).
     ``decouple``: the collective decoupling (:func:`collective_decoupling`; ``decouple_max_error`` its stopping rule,
-    None = the float32 floor, pending the user's choice). ``moments``: ``(c, C_a)`` in place of the population
+    None = the float32 floor, the default confirmed by the user 2026-11-18). ``moments``: ``(c, C_a)`` in place of the population
     (``theta`` and ``weights`` are then ignored): everything else depends only on them, so a stage's metric can be
     rebuilt from its replay record. ``map_batch``: states per call when mapping the population into w (memory
     only). No jitter: a block that is not numerically positive definite raises :class:`SMCStop`."""

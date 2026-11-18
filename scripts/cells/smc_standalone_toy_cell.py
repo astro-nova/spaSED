@@ -151,7 +151,10 @@ def stage_table(st):
                  f", step limit {slim['eps_s']:.3g} (pilot divergences {slim['energy_divergences']}/{slim['pilot_size']}, "
                  f"limited mass {slim['limited_mass']:.2f}, mean L {slim['selected_mean_L']:.1f})")
               + ("" if bndr is None or not bndr["total"] else
-                 f", boundary rejections {bndr['total']} (chains repeated {bndr['chains_repeated']})"))
+                 f", boundary rejections {bndr['total']} (chains repeated {bndr['chains_repeated']})")
+              + ("" if not r.get("max_drift_hist") else
+                 ", largest-drift tail " + " ".join(f"{('0' if j == 0 else f'>={2 ** (j - 1)}')}:{n}"
+                                                    for j, n in enumerate(r["max_drift_hist"]) if n)))
 
 
 # %% [S1] bounded feasibility run and projection (GPU, cap S1_CAP_H)

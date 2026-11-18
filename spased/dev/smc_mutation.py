@@ -177,7 +177,7 @@ class SMCSettings:
     # after the toy geometry, review 2026-11-18), "b0" (DCT benchmark) or "m2" (CDF 5/3 lifting; parked); the
     # completion, collective correction and collective decoupling always on (the regression was the toy's dominant
     # error). scalable_patch 2: the finest aggregation (larger only for memory: a cost setting). The decoupling's CG
-    # stopping rule is provisional (the float32 floor; the user's choice pending).
+    # stops at the float32 floor (default rule, user 2026-11-18).
     scalable_kind: str = "m1"
     scalable_patch: int = 2
     # replay_dir (tests and development runs only, user 2026-11-18; never in the pipeline): a directory receiving one
@@ -1301,6 +1301,15 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                             if len(out_h) > 10:               # largest drift; cap rejections, per chain of the stage
                                 pend["max_drift_collisions"] = max(int(pend.get("max_drift_collisions", 0)),
                                                                    int(np.max(out_h[9])))
+                                # the tail of the transitions' largest per-drift collision count, in power-of-2 bins
+                                # (bin 0: none, bin j >= 1: [2^(j-1), 2^j)), for choosing a cap from data
+                                md = np.asarray(out_h[9], np.int64)
+                                bins = np.where(md > 0, np.floor(np.log2(np.maximum(md, 1))).astype(int) + 1, 0)
+                                h = np.bincount(bins)
+                                hh = pend.setdefault("max_drift_hist", [])
+                                hh.extend([0] * (len(h) - len(hh)))
+                                for i_, v_ in enumerate(h):
+                                    hh[i_] += int(v_)
                                 cb = pend.setdefault("cap_by_chain", np.zeros(M, np.int64))
                                 cb += np.asarray(out_h[10], bool)
                             if len(out_h) > 11:               # boundary rejections (luminosity shear), per chain
@@ -1372,6 +1381,7 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                    "zero_collisions_per_transition": (float(np.mean(pend["zero_collisions"]))
                                                       if pend.get("zero_collisions") else None),
                    "max_drift_collisions": pend.get("max_drift_collisions"),
+                   "max_drift_hist": pend.get("max_drift_hist"),
                    # cap rejections (also counted in "divergent"): total, chains rejected in >= 2 sweeps, worst chain
                    "cap_rejections": (None if pend.get("cap_by_chain") is None else
                                       {"total": int(pend["cap_by_chain"].sum()),
