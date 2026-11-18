@@ -302,9 +302,17 @@ def test_adaptive_strength_known_answer_with_an_active_curved_wall():
     assert np.all(np.abs(m - tr["mean"]) < 0.03), (m, tr["mean"])
     assert np.all((v / tr["var"] > 0.75) & (v / tr["var"] < 1.33)), (v, tr["var"])
     assert np.all(pop["theta"][:, 0] >= 0.0) and np.all(pop["theta"][:, 1] >= 0.0)
+    # s is estimated from each stage's reweighted population (targeting its new beta): on this 2-D target stage 1
+    # already sits at a beta where the data couple m and phi (3 stages to beta = 1), so s rises with beta from there
+    # (observed 0.42 / 0.60 / 0.76); the prior itself is checked on exact draws below
     ss = [r["metric"]["shear_strength"]["fields"][0]["quantiles_0_5_25_50_75_95_100"][3] for r in st["records"]]
-    assert abs(ss[0]) < 0.2, ss                            # the prior: m and phi independent
-    assert ss[-1] > 0.5, ss                                # beta = 1: m + h(phi) tight (sig 0.15 vs a 3-wide box)
+    betas = [r["beta_new"] for r in st["records"]]
+    assert all(b_ > a_ for a_, b_ in zip(ss, ss[1:])) and ss[-1] > 0.5, (ss, betas)
+    # the prior: m and phi independent, so s ~ 0 up to estimator noise (sd ~ sd(m) / (sd(g) sqrt(n)) ~ 0.04 here)
+    th0 = np.asarray(t["sample_reference"](np.random.default_rng(3), 1280), np.float32)
+    s0, _ = pk.shear_strength(pk.make_space(lambda th: jnp.zeros((), th.dtype), t["V_theta"], [0.0, 0.0],
+                                            [3.0, 1.0], 2, shear=t["shear"]), th0, np.ones(len(th0)))
+    assert abs(s0[0]) < 0.2, s0
 
 
 def _spatial_nuisance_target(tag="spatial_nuisance"):
