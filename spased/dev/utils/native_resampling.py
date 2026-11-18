@@ -169,36 +169,51 @@ def _shell_cov(z, sky, r):
 
 
 def _noise_factor(z, sky, c=SOKAL_C):
-    """f = sum of all lag covariances, with Sokal's automatic window."""
+    """f = sum of all lag covariances, with Sokal's automatic window.
+
+    Returns f, v and the window R, plus the correlation area A(r) = f(r) / v for r = 0..R."""
     v = _robust_var(z[sky])
-    f, r = v, 0
+    f, r, curve = v, 0, [1.0]
     while True:
         r += 1
         if 2 * r >= min(z.shape):
-            raise ValueError(f"noise window reached the image size (R = {r}); pass a larger image")
+            show = sorted({1, 2, 3, 5, 10, 20, 40, 80, r - 1} & set(range(1, r)))
+            raise ValueError(
+                f"noise window reached the image size (R = {r}, native map {z.shape}, "
+                f"{int(sky.sum())} sky px): the correlation area keeps growing, "
+                + ", ".join(f"A({q}) = {curve[q]:.2f}" for q in show)
+                + f"; Sokal's rule needs R >= {c:g} sqrt(A). Steady growth = large-scale structure in "
+                "the standardized sky (background residuals, unmasked extended light, a trend in the "
+                "unc map); erratic jumps = too few sky pixels.")
         f += _shell_cov(z, sky, r)
+        curve.append(f / v)
         if r >= c * np.sqrt(max(f / v, 0.0)):
-            return f, v, r
+            return f, v, r, np.array(curve)
 
 
 def _f_fixed_window(z, sky, r):
     return _robust_var(z[sky]) + sum(_shell_cov(z, sky, q) for q in range(1, r + 1))
 
 
-def estimate_native_noise(sci, unc, bad, pxscale, native_scale,
+def estimate_native_noise(sci, unc, bad, pxscale, native_scale, segmask=None,
                           clip_sigma=CLIP_SIGMA, sokal_c=SOKAL_C):
     """Native-grid phase (y, x) and noise factor f of one resampled band, measured on its noise.
 
     sci, unc : fine-grid flux and 1-sigma maps (any consistent unit; no error floor in unc)
     bad      : True = bad pixel (user convention)
+    segmask  : detected sources (True or a nonzero segmentation id = source); excluded from the
+               sky together with the bad pixels, before the clipping
     The phase refers to the lower edge of fine pixel 0 of this image.
     """
     sci, unc = np.asarray(sci, float), np.asarray(unc, float)
     bad = (np.asarray(bad, bool) if bad is not None else np.zeros(sci.shape, bool))
     bad = bad | ~np.isfinite(sci) | ~np.isfinite(unc) | (unc <= 0)
+    seg = np.zeros(sci.shape, bool) if segmask is None else (np.asarray(segmask) != 0)
+    if seg.shape != sci.shape:
+        raise ValueError(f"segmask shape {seg.shape} differs from the image's {sci.shape}")
     ratio = float(native_scale) / float(pxscale)
     zf = np.where(bad, 0.0, sci / np.where(bad, 1.0, unc))
-    src = ~_clip(zf, bad, clip_sigma)                      # bad pixels and fine-grid sources
+    src = ~_clip(zf, bad | seg, clip_sigma)                # bad, detected and clipped pixels
     s0, v0 = np.where(bad, 0.0, sci), np.where(bad, 0.0, unc ** 2)
     phase, corr = [], []
     for axis in (0, 1):
@@ -208,13 +223,14 @@ def estimate_native_noise(sci, unc, bad, pxscale, native_scale,
     d, v, t, _, _ = _native_maps(s0, v0, src, ratio, phase)
     z, out = _standardize(d, v, t)
     sky = _clip(z, out, clip_sigma)
-    f, var1, r = _noise_factor(z, sky, sokal_c)
+    f, var1, r, curve = _noise_factor(z, sky, sokal_c)
     hy, hx = z.shape[0] // 2, z.shape[1] // 2
     quads = [_f_fixed_window(z[a:b, c_:d_], sky[a:b, c_:d_], r)
              for a, b in ((0, hy), (hy, None)) for c_, d_ in ((0, hx), (hx, None))]
     return dict(phase=tuple(phase), lag1_corr=tuple(corr), f=float(f), sigma_factor=float(np.sqrt(f)),
                 v=float(var1), area=float(f / var1), window=int(r), n_sky=int(sky.sum()),
-                f_quadrants=tuple(float(q) for q in quads), ratio=ratio)
+                f_quadrants=tuple(float(q) for q in quads), area_curve=curve, ratio=ratio,
+                n_segmask=int(seg.sum()))
 
 
 # ---------------------------------------------------------------- old phase convention
@@ -262,7 +278,8 @@ def _cut_offset(cut, shape):
     return tuple(out)
 
 
-def native_cutouts(obsdict, cut, native_scale=NATIVE_SCALE, verbose=True, return_diagnostics=False):
+def native_cutouts(obsdict, cut, native_scale=NATIVE_SCALE, segmask=None, verbose=True,
+                   return_diagnostics=False):
     """Cut ``obsdict`` to ``cut = (slice_y, slice_x)``, putting resampled bands on their native grid.
 
     Parameters
@@ -274,6 +291,10 @@ def native_cutouts(obsdict, cut, native_scale=NATIVE_SCALE, verbose=True, return
         at the thumbnails' pixel scale.
     native_scale : ``{name key: native scale ["]}``; a band whose name contains a key goes back to
         that native grid, the others are only cut. ``{}`` cuts every band.
+    segmask : detected sources on the thumbnail grid (True or a nonzero segmentation id = source),
+        one array for all bands or ``{filt: array}``; a band's ``obsdict[filt]['segmask']`` is used
+        when this is None. Only removes pixels from the noise estimate (sky); the cutout's data and
+        bad-pixel mask are unchanged. Without it, sources are found by clipping alone.
 
     Returns
     -------
@@ -305,12 +326,17 @@ def native_cutouts(obsdict, cut, native_scale=NATIVE_SCALE, verbose=True, return
         t = obsdict[filt]
         b = dict(t, sci=np.asarray(t['sci'])[cut].copy(), unc=np.asarray(t['unc'])[cut].copy(),
                  mask=np.asarray(t['mask'], bool)[cut].copy())
+        if 'segmask' in t:
+            b['segmask'] = np.asarray(t['segmask'])[cut].copy()
         key = next((k for k in native_scale if k in filt), None)
         if key is None:
             new[filt] = b
             continue
         s_n = float(native_scale[key])
-        est = estimate_native_noise(t['sci'], t['unc'], t['mask'], t['pxscale'], s_n)
+        seg = segmask.get(filt) if isinstance(segmask, dict) else segmask
+        if seg is None:
+            seg = t.get('segmask')
+        est = estimate_native_noise(t['sci'], t['unc'], t['mask'], t['pxscale'], s_n, segmask=seg)
         ratio = est['ratio']
         phase = tuple((est['phase'][a] - offset[a] / ratio) % 1.0 for a in (0, 1))
         est.update(offset=offset, phase_cutout=phase)
