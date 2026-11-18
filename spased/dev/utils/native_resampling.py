@@ -20,9 +20,12 @@ Definitions (fine = the resampled 0.1" grid, native = the band's original pixel 
 - sigma factor sqrt(f): f = sum over all lags l of Cov(z_i, z_{i+l}), z = native sum / sqrt(summed
   variance map), on sky pixels. f * sigma_map^2 is the per-pixel variance that gives an
   independent-pixel likelihood the right information for signals smoother than the noise
-  correlation (M3's f = v * A). Covariances: robust Gnanadesikan-Kettenring. The lag window R is
-  Sokal's automatic window (smallest R with R >= c * sqrt(A(R)), A = f / v the correlation area),
-  the 2D form of the rule emcee uses for integrated autocorrelation times.
+  correlation (M3's f = v * A). Covariances: robust Gnanadesikan-Kettenring. Short range only
+  (2026-11-18, user): smooth large-scale structure in the sky (background residuals, faint extended
+  light) is not noise of the resampling and is removed: a shell of lags r = max(|ly|, |lx|) is
+  short-range while its mean covariance exceeds the straight-line extrapolation of the next two
+  shells by more than SHORT_RANGE_Z standard errors; f sums the covariances inside that window
+  minus the tail, the same straight line extrapolated inwards to every lag (lag 0 included).
 - sky pixels: the stated mask, minus sources removed by iterative clipping at CLIP_SIGMA robust
   standard deviations around the median (first on the fine grid; native pixels touching a clipped
   fine pixel are excluded; then again on the native sums).
@@ -30,7 +33,8 @@ Definitions (fine = the resampled 0.1" grid, native = the band's original pixel 
 Defaults that are conventions, not measured (to be confirmed by the user):
   CLIP_SIGMA = 3: the background clipping level of SExtractor (Bertin & Arnouts 1996) and the
                   default of astropy.stats.sigma_clip.
-  SOKAL_C = 5:    the window constant of emcee's integrated_time (Sokal 1989 windowing).
+  SHORT_RANGE_Z = 1.645: the one-sided 5% significance level, for the test that ends the short
+                  range (a spurious extra shell costs little: it adds the tail's curvature only).
 
 Only native pixels fully inside the cutout and free of masked fine pixels are kept (R0b kept edge
 pixels with >= 5% coverage; f is measured on full native pixels, so partial ones would carry a
@@ -41,7 +45,7 @@ from scipy.optimize import minimize_scalar
 
 from spased.models.image_geometry import covering_size
 
-__all__ = ["NATIVE_SCALE", "CLIP_SIGMA", "SOKAL_C", "estimate_native_noise", "native_cutouts",
+__all__ = ["NATIVE_SCALE", "CLIP_SIGMA", "SHORT_RANGE_Z", "estimate_native_noise", "native_cutouts",
            "phase_from_centre_shift"]
 
 # native pixel scale ["] by filter-name key (instrument properties: DECam 0.2637", Euclid NISP 0.3");
@@ -51,8 +55,9 @@ NATIVE_SCALE = {
     "EUCLID_Y": 0.3, "EUCLID_J": 0.3, "EUCLID_H": 0.3,
 }
 CLIP_SIGMA = 3.0
-SOKAL_C = 5.0
+SHORT_RANGE_Z = 1.645
 _MAD_TO_SIGMA = 1.482602218505602        # 1 / Phi^-1(3/4): MAD -> standard deviation for a Gaussian
+_MAD_EFFICIENCY = 0.3675                 # asymptotic Gaussian efficiency of the MAD relative to the SD
 
 
 # ---------------------------------------------------------------- robust statistics
@@ -151,59 +156,106 @@ def _find_phase(sci, var, bad, ratio, axis):
     return float(res.x % 1.0), float(res.fun), grid, scan
 
 
-def _shell_cov(z, sky, r):
-    """2 x sum of the robust covariances over the half-plane lags with max(|ly|, |lx|) == r."""
+def _lag_cov(z, sky, ly, lx):
+    """Robust covariance of z at lag (ly, lx) over sky pairs, and the number of pairs."""
     ny, nx = z.shape
-    total = 0.0
-    for ly in range(0, r + 1):
-        for lx in range(-r, r + 1):
-            if max(ly, abs(lx)) != r or (ly == 0 and lx <= 0):
-                continue
-            y0, y1 = 0, ny - ly
-            x0, x1 = max(0, -lx), nx - max(0, lx)
-            a, sa = z[y0:y1, x0:x1], sky[y0:y1, x0:x1]
-            b, sb = z[y0 + ly:y1 + ly, x0 + lx:x1 + lx], sky[y0 + ly:y1 + ly, x0 + lx:x1 + lx]
-            pair = sa & sb
-            total += 2.0 * _gk_cov(a[pair], b[pair])
-    return total
+    y1, x0, x1 = ny - ly, max(0, -lx), nx - max(0, lx)
+    a, sa = z[:y1, x0:x1], sky[:y1, x0:x1]
+    b, sb = z[ly:y1 + ly, x0 + lx:x1 + lx], sky[ly:y1 + ly, x0 + lx:x1 + lx]
+    pair = sa & sb
+    return _gk_cov(a[pair], b[pair]), int(pair.sum())
 
 
-def _noise_factor(z, sky, c=SOKAL_C):
-    """f = sum of all lag covariances, with Sokal's automatic window.
+class _Shells:
+    """Robust lag covariances by square shell r = max(|ly|, |lx|) (half plane; C(-l) = C(l))."""
 
-    Returns f, v and the window R, plus the correlation area A(r) = f(r) / v for r = 0..R."""
-    v = _robust_var(z[sky])
-    f, r, curve = v, 0, [1.0]
+    def __init__(self, z, sky):
+        self.z, self.sky = z, sky
+        self.v = _robust_var(z[sky])
+        self._lags = {0: [(self.v, int(sky.sum()))]}
+
+    def lags(self, r):
+        if r not in self._lags:
+            if 2 * r >= min(self.z.shape):
+                raise ValueError(f"lag {r} does not fit the native map {self.z.shape}")
+            self._lags[r] = [_lag_cov(self.z, self.sky, ly, lx)
+                             for ly in range(0, r + 1) for lx in range(-r, r + 1)
+                             if max(ly, abs(lx)) == r and not (ly == 0 and lx <= 0)]
+        return self._lags[r]
+
+    def mean(self, r):
+        """Mean covariance per lag over shell r (r = 0: the variance)."""
+        return float(np.mean([c for c, _ in self.lags(r)]))
+
+    def se(self, r, q):
+        """Standard error of mean(r): Gaussian GK/MAD variance (v^2 q + C^2) / (eff N) per lag,
+        q = sum of rho^2 over the lags (Bartlett), lags of the shell treated as independent."""
+        lags = self.lags(r)
+        return float(np.sqrt(sum((self.v ** 2 * q + c ** 2) / (_MAD_EFFICIENCY * max(n, 1))
+                                 for c, n in lags)) / len(lags))
+
+    def rho2(self, r_max):
+        return 1.0 + 2.0 * sum((c / self.v) ** 2 for r in range(1, r_max + 1) for c, _ in self.lags(r))
+
+
+def _n_lags(r):
+    return 1 if r == 0 else 8 * r
+
+
+def _short_range_f(sh, R):
+    """f of the short-range correlation inside the window R: sum over |l| <= R of C(l) minus the
+    smooth tail, a straight line through the mean covariances of shells R + 1 and R + 2
+    extrapolated inwards (to every lag down to 0, so the tail's variance leaves v as well)."""
+    c1, c2 = sh.mean(R + 1), sh.mean(R + 2)
+    tail = lambda r: c1 + (R + 1 - r) * (c1 - c2)
+    f = sum(_n_lags(r) * (sh.mean(r) - tail(r)) for r in range(R + 1))
+    return f, tail(0)
+
+
+def _noise_factor(z, sky, zcrit=SHORT_RANGE_Z):
+    """Short-range noise factor f with an automatic window.
+
+    Shell r (from 1 outwards) belongs to the short range while its mean covariance exceeds the
+    straight-line extrapolation of the next two shells, 2 c(r+1) - c(r+2), by more than zcrit
+    standard errors. A smooth tail (background structure, faint extended light) is locally linear
+    and fails the test; R = the last shell that passes (0 if none). Returns f, v, R, the tail
+    variance at lag 0 and the mean shell covariances c(0..R+2)."""
+    sh = _Shells(z, sky)
+    r = 1
     while True:
-        r += 1
-        if 2 * r >= min(z.shape):
-            show = sorted({1, 2, 3, 5, 10, 20, 40, 80, r - 1} & set(range(1, r)))
+        try:
+            c0, c1, c2 = sh.mean(r), sh.mean(r + 1), sh.mean(r + 2)
+        except ValueError:
             raise ValueError(
-                f"noise window reached the image size (R = {r}, native map {z.shape}, "
-                f"{int(sky.sum())} sky px): the correlation area keeps growing, "
-                + ", ".join(f"A({q}) = {curve[q]:.2f}" for q in show)
-                + f"; Sokal's rule needs R >= {c:g} sqrt(A). Steady growth = large-scale structure in "
-                "the standardized sky (background residuals, unmasked extended light, a trend in the "
-                "unc map); erratic jumps = too few sky pixels.")
-        f += _shell_cov(z, sky, r)
-        curve.append(f / v)
-        if r >= c * np.sqrt(max(f / v, 0.0)):
-            return f, v, r, np.array(curve)
-
-
-def _f_fixed_window(z, sky, r):
-    return _robust_var(z[sky]) + sum(_shell_cov(z, sky, q) for q in range(1, r + 1))
+                f"short-range window reached the image size (shell {r}, native map {z.shape}, "
+                f"{int(sky.sum())} sky px); mean covariance per shell: "
+                + ", ".join(f"c({q}) = {sh.mean(q) / sh.v:.3f} v" for q in sorted(sh._lags))
+                + ". The excess never stops: pass a larger thumbnail or check the sky.") from None
+        q = sh.rho2(r)
+        se = np.sqrt(sh.se(r, q) ** 2 + 4 * sh.se(r + 1, q) ** 2 + sh.se(r + 2, q) ** 2)
+        if c0 - (2 * c1 - c2) <= zcrit * se:
+            break
+        r += 1
+    R = r - 1
+    f, tail0 = _short_range_f(sh, R)
+    return f, sh.v, R, tail0, np.array([sh.mean(q) for q in range(R + 3)]), sh
 
 
 def estimate_native_noise(sci, unc, bad, pxscale, native_scale, segmask=None,
-                          clip_sigma=CLIP_SIGMA, sokal_c=SOKAL_C):
-    """Native-grid phase (y, x) and noise factor f of one resampled band, measured on its noise.
+                          clip_sigma=CLIP_SIGMA, short_range_z=SHORT_RANGE_Z):
+    """Native-grid phase (y, x) and short-range noise factor f of one resampled band.
 
     sci, unc : fine-grid flux and 1-sigma maps (any consistent unit; no error floor in unc)
     bad      : True = bad pixel (user convention)
     segmask  : detected sources (True or a nonzero segmentation id = source); excluded from the
                sky together with the bad pixels, before the clipping
     The phase refers to the lower edge of fine pixel 0 of this image.
+
+    Returns a dict: phase, lag1_corr (phase criterion at the optimum), f, sigma_factor = sqrt(f),
+    v (variance of the standardized native sky), v_short = v - tail, area = f / v_short (short-range
+    correlation area), window (R), tail (smooth component's variance at lag 0, in sigma_map^2 units;
+    sqrt = its rms per native pixel), shell_cov (mean covariance per shell, r = 0..R+2), n_sky,
+    f_quadrants (same window on the four quadrants), ratio, n_segmask.
     """
     sci, unc = np.asarray(sci, float), np.asarray(unc, float)
     bad = (np.asarray(bad, bool) if bad is not None else np.zeros(sci.shape, bool))
@@ -223,14 +275,21 @@ def estimate_native_noise(sci, unc, bad, pxscale, native_scale, segmask=None,
     d, v, t, _, _ = _native_maps(s0, v0, src, ratio, phase)
     z, out = _standardize(d, v, t)
     sky = _clip(z, out, clip_sigma)
-    f, var1, r, curve = _noise_factor(z, sky, sokal_c)
+    f, var1, R, tail0, shells, _ = _noise_factor(z, sky, short_range_z)
     hy, hx = z.shape[0] // 2, z.shape[1] // 2
-    quads = [_f_fixed_window(z[a:b, c_:d_], sky[a:b, c_:d_], r)
-             for a, b in ((0, hy), (hy, None)) for c_, d_ in ((0, hx), (hx, None))]
+    quads = []
+    for a, b in ((0, hy), (hy, None)):
+        for c_, d_ in ((0, hx), (hx, None)):
+            try:
+                quads.append(_short_range_f(_Shells(z[a:b, c_:d_], sky[a:b, c_:d_]), R)[0])
+            except ValueError:
+                quads.append(np.nan)
+    if not f > 0:
+        raise ValueError(f"short-range noise factor f = {f:.3g} is not positive (window R = {R})")
     return dict(phase=tuple(phase), lag1_corr=tuple(corr), f=float(f), sigma_factor=float(np.sqrt(f)),
-                v=float(var1), area=float(f / var1), window=int(r), n_sky=int(sky.sum()),
-                f_quadrants=tuple(float(q) for q in quads), area_curve=curve, ratio=ratio,
-                n_segmask=int(seg.sum()))
+                v=float(var1), v_short=float(var1 - tail0), area=float(f / (var1 - tail0)),
+                window=int(R), tail=float(tail0), shell_cov=shells, n_sky=int(sky.sum()),
+                f_quadrants=tuple(float(q) for q in quads), ratio=ratio, n_segmask=int(seg.sum()))
 
 
 # ---------------------------------------------------------------- old phase convention
@@ -347,6 +406,7 @@ def native_cutouts(obsdict, cut, native_scale=NATIVE_SCALE, segmask=None, verbos
             print(f"{filt:12s} {ny}x{nx} at {s_n}\"  phase(y,x) = ({phase[0]:.3f}, {phase[1]:.3f}) native px "
                   f"(lag-1 corr {est['lag1_corr'][0]:+.3f}, {est['lag1_corr'][1]:+.3f}); "
                   f"f = {est['f']:.3f} -> sigma x {est['sigma_factor']:.3f} "
-                  f"(v {est['v']:.3f}, A {est['area']:.2f}, window R = {est['window']}, "
-                  f"{est['n_sky']} sky px; quadrants {', '.join(f'{q:.3f}' for q in est['f_quadrants'])})")
+                  f"(short range R = {est['window']}, A {est['area']:.2f}; smooth tail rms "
+                  f"{np.sqrt(max(est['tail'], 0.0)):.2f} sigma; {est['n_sky']} sky px; "
+                  f"quadrants {', '.join(f'{q:.3f}' for q in est['f_quadrants'])})")
     return (new, diag) if return_diagnostics else new

@@ -141,3 +141,79 @@ for row in geo_rows:
               f"{r_.get('photometry_locality_residual', float('nan')):.2g}, shear "
               f"{r_.get('shear_locality_residual', float('nan')):.2g}; response mismatch "
               f"{r_.get('response_mismatch_noise_units', float('nan')):.2g} (noise units)")
+
+# %% [G4] diagnosis (CPU + a few builds, ~1-2 min): is kappa >> the contrast spread the contrasts' regression on the
+# collective coordinates? In the orthonormal basis [S | C] of span D_c^T and its complement, each metric has the same
+# collective marginal (C_a, exact) and a conditional contrast covariance; they differ in the regression R = Cov(b, a)
+# Cov(a)^{-1} of the contrasts b on the collective coordinates a. Per population and kind:
+# - reg_mismatch = ||L^{-1} (R_cand - R_dense) C_a^{1/2}||_2, L L^T the dense conditional contrast covariance: the
+#   regression error in conditional standard deviations per collective standard deviation (kappa grows ~ its 4th
+#   power when large);
+# - kappa_fixed_regression: kappa of a counterfactual metric with the candidate's conditional contrast covariance
+#   but the dense regression (what an exact collective-contrast decoupling would leave);
+# - M2's penalty where the likelihood dominates: the condition number of K^{-1/2} W^T W K^{-1/2} (R = I, one slot,
+#   this grid), K the diagonal of W^T W.
+
+
+def _basis(Dc):
+    k = Dc.shape[0]
+    Qf, _ = np.linalg.qr(Dc.T, mode="complete")
+    return Qf[:, :k], Qf[:, k:]
+
+
+def _blocks(Sigma, S, C):
+    U = np.concatenate([S, C], axis=1)
+    Sg = U.T @ Sigma @ U
+    k = S.shape[1]
+    Saa, Sba, Sbb = Sg[:k, :k], Sg[k:, :k], Sg[k:, k:]
+    R = Sba @ np.linalg.inv(Saa)
+    return Saa, R, Sbb - R @ Saa @ R.T
+
+
+def _gen_kappa(Sig, Sig_ref):
+    L = np.linalg.cholesky(0.5 * (Sig_ref + Sig_ref.T))
+    lam = np.linalg.svd(scipy.linalg.solve_triangular(L, np.linalg.cholesky(0.5 * (Sig + Sig.T)), lower=True),
+                        compute_uv=False) ** 2
+    return float(lam.max() / lam.min())
+
+
+diag_rows = []
+for lab, beta, th, w in pops:
+    (Ad, _, _), _ = pk.build_affine_metric(space_g, th, w, beta)
+    Ad = np.asarray(Ad, np.float64)
+    Sig_d = Ad @ Ad.T
+    out = {"population": lab, "beta": beta}
+    for kind in KINDS_G:
+        try:
+            (M, _, _), info, parts = smet.build_structured_metric(space_g, th, w, beta, kind=kind, return_parts=True)
+        except SMCStop as e:
+            out[kind] = {"stop": str(e)}
+            continue
+        A = smet.materialize(smet.make_structured_ops(st_g, kind)(M)["apply"], d_g)
+        Sig_c = A @ A.T
+        S, C = _basis(parts["Dc"])
+        Caa, R_d, Cb_d = _blocks(Sig_d, S, C)
+        _, R_c, Cb_c = _blocks(Sig_c, S, C)
+        Lb = np.linalg.cholesky(0.5 * (Cb_d + Cb_d.T))
+        mis = np.linalg.norm(scipy.linalg.solve_triangular(Lb, (R_c - R_d) @ np.linalg.cholesky(Caa), lower=True), 2)
+        U = np.concatenate([S, C], axis=1)
+        k = S.shape[1]
+        Sg_fix = np.block([[Caa, Caa @ R_d.T], [R_d @ Caa, Cb_c + R_d @ Caa @ R_d.T]])
+        out[kind] = {"kappa": _gen_kappa(Sig_c, Sig_d), "reg_mismatch": float(mis),
+                     "kappa_fixed_regression": _gen_kappa(U @ Sg_fix @ U.T, Sig_d)}
+    diag_rows.append(out)
+    print(f"{lab:22s} beta {beta:9.4g} | " + " | ".join(
+        f"{kd}: kappa {out[kd]['kappa']:.3g}, reg mismatch {out[kd]['reg_mismatch']:.3g}, "
+        f"kappa w/ dense regression {out[kd]['kappa_fixed_regression']:.3g}" if "kappa" in out.get(kd, {}) else
+        f"{kd}: STOP" for kd in KINDS_G))
+
+_strides = smet.lifting_strides(st_g["n_y"], st_g["n_x"])
+_n = st_g["n_pix"]
+_W = smet.materialize(lambda v: smet.lift_synthesis(v.reshape(st_g["n_y"], st_g["n_x"], 1), _strides).reshape(-1), _n)
+_G = _W.T @ _W
+_s = 1.0 / np.sqrt(np.diag(_G))
+_ev = np.linalg.eigvalsh(_s[:, None] * _G * _s[None, :])
+print(f"\nM2 at R = I ({st_g['n_y']} x {st_g['n_x']}, {len(_strides)} levels): condition of the diagonally scaled "
+      f"W^T W {(_ev.max() / _ev.min()):.3g} (eigenvalues {_ev.min():.3g} .. {_ev.max():.3g})")
+with open(os.path.join(WORKDIR, "scalable_geometry_toy_diagnosis.json"), "w") as f:
+    json.dump(diag_rows, f, indent=1, default=float)
