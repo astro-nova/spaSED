@@ -22,13 +22,11 @@ Each call returns a :class:`~spased.fitting.results.Result` with a
   change is reported. Changed discovery rules re-run only the discovery
   analysis of stage 5 on the stored exploration runs; changed probability
   rules re-run stage 6. Changed plotting selections only re-render.
-- ``rerun=True`` recomputes a stage with unchanged inputs: its outputs and
-  those of every later stage go to ``revisions/`` as above. Stages 1-4
-  start from scratch (stage 4 with a new engine); stage 5 restarts from the
-  frozen end of warmup; stage 6 recomputes the probabilities with fresh
-  restricted runs (one candidate set: only the combination) while the
-  exploration ladder continues from where it is (``explore(..., rerun=True)``
-  resets the ladder too).
+- ``rerun=True`` redoes a stage with unchanged inputs from the previous
+  stage's saved output; its outputs and those of every later stage go to
+  ``revisions/`` as above. Stage 4 starts a new engine; stage 5 restarts from
+  the frozen end of warmup; stage 6 from the engine state and exploration
+  ladder recorded at the end of stage 5.
 
 ``config=None`` inherits the configuration saved with the previous stage.
 The numerical method underneath is the global replica-exchange sampler
@@ -928,6 +926,8 @@ def explore(warmup_result, *, config=None, rerun=False):
     est = eng.run(until="exploration")
     files = [_stage_path(workdir, k) for k in (4, 5)]
     finished = est["status"] == "finished"
+    if finished:
+        _save_exploration_end(eng, workdir)
     cand, readiness, part = {"labels": [], "pool_refs": {"run": np.zeros(0, str),
                                                          "prod_index": np.zeros(0, int),
                                                          "slot": np.zeros(0, int)},
@@ -973,9 +973,77 @@ def _reset_to_warmup_end(eng):
         eng.ST.pop(k, None)
     eng.ST["log"] = []
     eng.ST["stage"] = "explore"
-    for f in ("pipeline_result.pkl",):
+    for f in ("pipeline_result.pkl",) + _EXPLORATION_END:
         if os.path.exists(eng.path(f)):
             os.remove(eng.path(f))
+
+
+# the engine state and exploration-ladder checkpoint stage 5 hands to stage 6
+_EXPLORATION_END = ("exploration_end_state.pkl", "exploration_end_ladder.pkl")
+
+
+def _ladder_in_stage6(workdir):
+    """True when the stage-6 file holds exploration-ladder sweeps."""
+    p = _stage_path(workdir, 6)
+    if not os.path.exists(p):
+        return False
+    from .storage import _h5py
+    with _h5py().File(p, "r") as f:
+        return "runs/explore" in f
+
+
+def _save_exploration_end(eng, workdir, only_if_missing=False):
+    """Record the state stage 5 leaves (sample(rerun=True) restarts from it).
+    Only while stage 6 has not changed the engine (no parts, no combined
+    result); a discovery-rules rerun of stage 5 after stage 6 records again."""
+    import copy
+    st_path, ladder_path = (eng.path(f) for f in _EXPLORATION_END)
+    if only_if_missing and os.path.exists(st_path):
+        return
+    if "parts" in eng.ST or os.path.exists(eng.path("pipeline_result.pkl")) \
+            or eng.ST["stage"] not in ("estimate", "combine", "done"):
+        return
+    from .engine import _save
+    shutil.copy2(eng.path("explore.pkl"), ladder_path)
+    _save(st_path, {"state": copy.deepcopy(eng.ST),
+                    "ladder_in_stage6": _ladder_in_stage6(workdir)})
+
+
+def _reset_to_exploration_end(eng):
+    """Stage 6 restarts from the state stage 5 left: the engine state and the
+    exploration ladder as they were then (accounting kept: GPU seconds, the
+    run registry and the restart log)."""
+    from .engine import _load, _save
+    st_path, ladder_path = (eng.path(f) for f in _EXPLORATION_END)
+    if not os.path.exists(st_path):
+        raise RuntimeError("sample(rerun=True): this run has no stored end of exploration (it "
+                           "predates the record); explore(..., rerun=True) reruns stage 5, "
+                           "after which stage 6 can be rerun")
+    snap = _load(st_path)
+    if snap["ladder_in_stage6"]:
+        raise RuntimeError("sample(rerun=True): stage 5's result uses exploration-ladder sweeps "
+                           "stored in the stage-6 file (stage 5 was rerun with changed "
+                           "discovery rules after stage 6 had started); explore(..., rerun=True) "
+                           "reruns stage 5 from the end of warmup")
+    cur = eng.ST
+    st = snap["state"]
+    st["seconds"] = cur.get("seconds", st.get("seconds", 0.0))
+    st["runs"] = {**st.get("runs", {}), **cur.get("runs", {})}
+    st["restarts"] = list(cur.get("restarts", [])) + [{"stage": "exploration end",
+                                                        "settings": {}, "time": time.time()}]
+    eng.ST = st
+    eng.S = st["settings"]
+    shutil.copy2(ladder_path, eng.path("explore.pkl"))
+    # ladder sweeps written after stage 5 (a one-set extend_prod continues the ladder in the
+    # stage-5 file) go, as when the driver resumes from this checkpoint
+    from .storage import _truncate
+    n_done = int(_load(ladder_path)["state"]["sweep"])
+    for p in eng.run_files():
+        if os.path.exists(p):
+            _truncate(p, "explore", n_done)
+    if os.path.exists(eng.path("pipeline_result.pkl")):
+        os.remove(eng.path("pipeline_result.pkl"))
+    _save(eng.state_path, eng.ST)
 
 
 def _candidates(eng):
@@ -1037,12 +1105,9 @@ def sample(exploration_result, *, config=None, extend_prod=None, rerun=False):
     fresh production sweeps per settled part (the previous result is kept
     under ``revisions/``).
 
-    ``rerun=True``: recompute the probabilities even when the inputs match,
-    with fresh restricted runs where the partition has them (one candidate
-    set: only the combination of the stored ladder is redone). The previous
-    result is kept under ``revisions/``. The exploration ladder is shared
-    with stage 5 and continues from where it is; ``explore(..., rerun=True)``
-    resets it.
+    ``rerun=True``: redo stage 6 even when the inputs match, from the state
+    stage 5 left (its engine state and exploration-ladder checkpoint); every
+    stage-6 output goes to ``revisions/``.
     """
     _check_previous(exploration_result, ExplorationResult, "sample")
     if rerun and extend_prod:
@@ -1065,20 +1130,15 @@ def sample(exploration_result, *, config=None, extend_prod=None, rerun=False):
         print("[6/6] the saved stage-6 result matches these inputs: loaded")
         budget.close()
         return old
+    _save_exploration_end(eng, workdir, only_if_missing=True)    # runs from before the record
     if rerun:
-        _archive(workdir, [6], copy=True, note="Rerun of stage 6 requested.")
-        settings = {k: new[k] for k in changed6}
-        if "parts" in eng.ST:                     # restricted calculations: start them afresh
-            eng.restart("estimate", settings)
-        else:
-            # no stage-6 runs to discard: not started yet, or a partition stage 6 only
-            # combines (one set: the ladder's beta = 1 stream) or cannot weight (incomplete)
-            eng.S.update(settings)
-            if eng.ST["stage"] == "done" and eng.ST.get("partition", {}).get("single"):
-                eng.ST["stage"] = "combine"
-                if os.path.exists(eng.path("pipeline_result.pkl")):
-                    os.remove(eng.path("pipeline_result.pkl"))
-            eng.save()
+        _archive(workdir, [6], note="Rerun of stage 6 requested: it restarts from the end of "
+                                    "exploration.")
+        _reset_to_exploration_end(eng)
+        # stage-6 settings from the configuration (also undoes extend_prod increments)
+        changed, new = _engine_settings_change(eng, cfg)
+        eng.S.update({k: new[k] for k in changed - _SPLIT_KEYS - _RUN5_KEYS})
+        eng.save()
     elif changed6 - _UNCERTAINTY_KEYS and "parts" in eng.ST:
         _archive(workdir, [6], copy=True, note=f"Probability rules changed "
                                                f"({sorted(changed6)}): stage 6 reruns.")

@@ -384,6 +384,7 @@ def test_pipeline_single_region_with_resume(toy, tmp_path, monkeypatch):
         os.path.join(wd, "revisions")) else 0
     fit2 = sample(disc, rerun=True)
     assert fit2.created != fit.created and fit2.complete
+    np.testing.assert_array_equal(fit2.samples(), th)    # one set: the same stored ladder
     disc2 = explore(adapted, rerun=True)
     assert disc2.created != disc.created and disc2.status == "finished"
     assert not os.path.exists(os.path.join(wd, "06_sampling.h5"))    # archived with stage 5
@@ -451,6 +452,19 @@ def test_pipeline_two_regions_end_to_end(toy, tmp_path, monkeypatch, reuse):
     assert st["confirm"] is not None and st["partition"]["confirm_labels"].shape[1] == len(
         st["confirm"]["lane_cand"])                     # min_candidate_lanes 6 > 4 discovery lanes
     if reuse == "runs":
+        # rerun=True redoes stage 6 from the end of exploration: the stage-6 file is archived,
+        # the restricted runs start afresh from the same frozen regions
+        rows5 = en._n_rec(en._load(str(tmp_path / "pipe2" / "restart" / "engine" /
+                                       "exploration_end_ladder.pkl")))
+        fit_r = sample(disc, rerun=True)
+        st_r = en._load(str(tmp_path / "pipe2" / "restart" / "engine" / "pipeline_state.pkl"))
+        assert st_r["restarts"][-1]["stage"] == "exploration end"
+        assert st_r["partition"]["leaves"] == leaves
+        assert sorted(fit_r.combined.get("sources", {})) == sorted(res.get("sources", {}))
+        if fit_r.combined["complete"]:
+            assert abs(sum(fit_r.combined["weights"].values()) - 1) < 1e-9
+        assert rows5 <= en._n_rec(en._load(str(tmp_path / "pipe2" / "restart" / "engine" /
+                                               "explore.pkl")))
         # changed freezing rule (impossible accuracy) on the stored lanes: the root collapses ->
         # one coarse region, gated in stage 6 on the exploration ladder's mixing between its
         # candidates (no earlier GPU stage repeated)

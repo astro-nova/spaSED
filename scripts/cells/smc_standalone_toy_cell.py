@@ -55,13 +55,19 @@ VARIANT = "affine_dense_shear"
 # Run 2026-11-17: 26 stages to beta 0.033 (17 min to beta 0.012); then P 1280 -> 2560 (tau 377, mean tau): stopped.
 # VARIANT "affine_dense_shear": "affine_dense_step" + amplitude_shear (shared kernel spased.dev.physical_kernel:
 # u = logmass + g(phi), the log10 noise-weighted flux response; design todo/physical_kernel.md). Clean run.
+# VARIANT "affine_scalable_shear" (2026-11-18; design todo/physical_kernel.md § Scalable metric): "affine_dense_shear"
+# with the dense metric replaced by the scalable M1 (per-pixel blocks + exact 2 x 2-cell coarse level + collective
+# correction + collective decoupling; spased.dev.scalable_metric); every other setting identical, so the comparison
+# isolates the metric. max_collisions "ndim" kept from the dense run for comparability (still provisional). Replay
+# records (tests / development only) in WORKDIR/replay_affine_scalable_shear. Clean run.
 _NAME = {"baseline": "smc_standalone_toy", "slices": "smc_standalone_toy_slices",
          "collective": "smc_standalone_toy_collective", "collective_indep": "smc_standalone_toy_collective_indep",
          "collective_cslices": "smc_standalone_toy_collective_cslices", "cslices": "smc_standalone_toy_cslices",
          "physical": "smc_standalone_toy_physical", "affine_dense": "smc_standalone_toy_affine_dense",
          "affine_dense_cap": "smc_standalone_toy_affine_dense_cap",
          "affine_dense_step": "smc_standalone_toy_affine_dense_step",
-         "affine_dense_shear": "smc_standalone_toy_affine_dense_shear"}
+         "affine_dense_shear": "smc_standalone_toy_affine_dense_shear",
+         "affine_scalable_shear": "smc_standalone_toy_affine_scalable_shear"}
 _VARIANT_SETTINGS = {"baseline": {}, "slices": {"slices": True, "variance": "tukey_hanning"},
                      "collective": {"metric": "collective", "chain_length_monitor": "V+collective+regions"},
                      "collective_indep": {"metric": "collective", "chain_length_monitor": "V+collective+regions",
@@ -79,7 +85,12 @@ _VARIANT_SETTINGS = {"baseline": {}, "slices": {"slices": True, "variance": "tuk
                                            "step_limit": "pilot_divergence"},
                      "affine_dense_shear": {"coordinates": "physical_reflective", "metric": "affine_dense",
                                             "chain_length_monitor": "V+collective+regions", "max_collisions": "ndim",
-                                            "step_limit": "pilot_divergence", "amplitude_shear": True}}
+                                            "step_limit": "pilot_divergence", "amplitude_shear": True},
+                     "affine_scalable_shear": {"coordinates": "physical_reflective", "metric": "affine_scalable",
+                                               "scalable_kind": "m1", "chain_length_monitor": "V+collective+regions",
+                                               "max_collisions": "ndim", "step_limit": "pilot_divergence",
+                                               "amplitude_shear": True,
+                                               "replay_dir": os.path.join(WORKDIR, "replay_affine_scalable_shear")}}
 SMC_S_CKPT = os.path.join(WORKDIR, _NAME[VARIANT] + ".pkl")
 SMC_S_WALL = os.path.join(WORKDIR, _NAME[VARIANT] + "_wall.json")
 S = sm.SMCSettings(seed=int(config.basic.seed), **_VARIANT_SETTINGS[VARIANT])   # documented defaults otherwise
@@ -120,8 +131,11 @@ def stage_table(st):
         pr, mi = r["pretuning"], r["metric"]
         lim = r.get("taus_detail", [{}])[-1].get("limit", "V") if r.get("taus_detail") else "V"
         ev = mi.get("eigenvalues")
+        dec = mi.get("decoupling")
         met = (f"{mi['kind']}" + (f" ev {min(ev):.2g}..{max(ev):.2g}" if ev else "")
-               + (" FALLBACK" if mi.get("fallback") else ""))
+               + (" FALLBACK" if mi.get("fallback") else "")
+               + ("" if not dec else f" kappa_ritz {dec['kappa_ritz']:.3g}, CG {dec['iterations']}, "
+                                     f"build {mi['build_seconds']['total']:.2f} s"))
         coll = r.get("collisions_per_transition")
         capr = r.get("cap_rejections")
         slim = pr.get("step_limit")
