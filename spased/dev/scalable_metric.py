@@ -456,11 +456,18 @@ def _response_diag(st):
 # the population, the stage's Jacobians
 # ---------------------------------------------------------------------------
 
-def _population_moments(space, st, theta, W, batch=_MAP_BATCH):
+def _population_moments(space, st, theta, W, batch=_MAP_BATCH, strength=None):
     """Weighted mean c of w and the unbiased weighted covariance C_a of the collective coordinates, streamed in
-    padded batches of ``batch`` states (one compiled shape; the population is never held in w at once)."""
+    padded batches of ``batch`` states (one compiled shape; the population is never held in w at once).
+    ``strength``: the shear strength s (None: the full shear)."""
     dtype = _float_dtype()
-    fn = pk._cached(space, "to_w_batch", lambda: jax.jit(jax.vmap(lambda th: pk.to_w(space, th))))
+    if strength is None:
+        fn = pk._cached(space, "to_w_batch", lambda: jax.jit(jax.vmap(lambda th: pk.to_w(space, th))))
+    else:
+        fs = pk._cached(space, "to_w_batch_s", lambda: jax.jit(jax.vmap(lambda th, s_: pk.to_w(space, th, s_),
+                                                                        in_axes=(0, None))))
+        s_j = jnp.asarray(strength, dtype)
+        fn = lambda x: fs(x, s_j)
     TH = np.asarray(theta)
     d, n_s = st["ndim"], st["n_s"]
     k = n_s + st["n_b"]
@@ -485,10 +492,11 @@ def _population_moments(space, st, theta, W, batch=_MAP_BATCH):
     return c, 0.5 * (Ca + Ca.T)
 
 
-def _local_jacobians(space, st, theta_c, w_c, rng):
+def _local_jacobians(space, st, theta_c, w_c, rng, strength=None):
     """The per-pixel photometry derivatives g (n_pix, n_f, n_b) and h (n_pix, n_f, n_s) at theta_c, the shear's
     Jacobian d theta / d w at w_c as T (n_pix, n_b, n_b) and Tps (n_pix, n_b, n_s), and the locality residuals
-    (relative difference between a random full jvp and its reconstruction from these blocks; reported)."""
+    (relative difference between a random full jvp and its reconstruction from these blocks; reported).
+    ``strength``: the shear strength s (None: the full shear)."""
     dtype = _float_dtype()
     d, n_pix, n_b, n_s = st["ndim"], st["n_pix"], st["n_b"], st["n_s"]
     pix, sh = st["pix_idx"], st["shared_idx"]
@@ -511,12 +519,13 @@ def _local_jacobians(space, st, theta_c, w_c, rng):
         rep["photometry_locality_residual"] = float(np.linalg.norm(full - rec) / max(np.linalg.norm(full), 1e-300))
         out.update(g=g, h=h)
     if space["shear"] is not None:
-        jvp_s = pk._cached(space, "to_theta_jvp", lambda: jax.jit(
-            lambda w, t: jax.jvp(lambda x: pk.to_theta(space, x), (w,), (t,))[1]))
-        cols = [np.asarray(jvp_s(w_c, jnp.asarray(t, dtype)), np.float64) for t in tangents]
+        jvp_s = pk._cached(space, "to_theta_jvp_s", lambda: jax.jit(
+            lambda w, t, s_: jax.jvp(lambda x: pk.to_theta(space, x, s_), (w,), (t,))[1]))
+        s_j = None if strength is None else jnp.asarray(strength, dtype)
+        cols = [np.asarray(jvp_s(w_c, jnp.asarray(t, dtype), s_j), np.float64) for t in tangents]
         T = np.stack([c_[pix] for c_ in cols[:n_b]], axis=2)
         Tps = np.stack([c_[pix] for c_ in cols[n_b:]], axis=2) if n_s else np.zeros((n_pix, n_b, 0))
-        full = np.asarray(jvp_s(w_c, jnp.asarray(v, dtype)), np.float64)[pix]
+        full = np.asarray(jvp_s(w_c, jnp.asarray(v, dtype), s_j), np.float64)[pix]
         rec = np.einsum("pij,pj->pi", T, v[pix]) + np.einsum("pis,s->pi", Tps, v[sh])
         rep["shear_locality_residual"] = float(np.linalg.norm(full - rec) / max(np.linalg.norm(full), 1e-300))
     else:
@@ -1046,7 +1055,8 @@ def _base_ops(st, kind, M, patch=2):
 
 
 def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts=False, seed=0, patch=2,
-                            decouple=True, decouple_max_error=None, moments=None, map_batch=_MAP_BATCH):
+                            decouple=True, decouple_max_error=None, moments=None, map_batch=_MAP_BATCH,
+                            strength=None):
     """The scalable metric of a stage from weighted samples ``theta`` ``(n, ndim)`` (physical) with ``weights``
     ``(n,)`` at temperature ``beta``, for a space whose ``metric_parts["structure"]`` is a :func:`make_structure`.
     Returns ``((M, c, zeros(1)), info)`` like :func:`spased.dev.physical_kernel.build_affine_metric` (M a pytree of
@@ -1057,7 +1067,9 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     None = the float32 floor, the default confirmed by the user 2026-11-18). ``moments``: ``(c, C_a)`` in place of the population
     (``theta`` and ``weights`` are then ignored): everything else depends only on them, so a stage's metric can be
     rebuilt from its replay record. ``map_batch``: states per call when mapping the population into w (memory
-    only). No jitter: a block that is not numerically positive definite raises :class:`SMCStop`."""
+    only). ``strength``: the shear strength s (None: the full shear; with ``moments`` the stage's stored s): the
+    third element of the returned tuple is then s (float32), the kernel's strength argument. No jitter: a block that
+    is not numerically positive definite raises :class:`SMCStop`."""
     if kind not in KINDS:
         raise ValueError(f"scalable metric: kind must be one of {KINDS}")
     st = (space.get("metric_parts") or {}).get("structure")
@@ -1070,7 +1082,7 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     if moments is None:
         W = np.asarray(weights, np.float64).reshape(-1)
         W = W / W.sum()
-        c, Ca = _population_moments(space, st, theta, W, map_batch)
+        c, Ca = _population_moments(space, st, theta, W, map_batch, strength)
     else:
         c, Ca = np.asarray(moments[0], np.float64).reshape(-1), np.asarray(moments[1], np.float64)
     ev = np.linalg.eigvalsh(Ca)
@@ -1085,9 +1097,10 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     times["population"] = time.perf_counter() - t0
     t0 = time.perf_counter()
     c_j = jnp.asarray(c, dtype)
+    s_j = None if strength is None else jnp.asarray(strength, dtype)
     theta_c = (c_j if space["shear"] is None else
-               pk._cached(space, "to_theta", lambda: jax.jit(lambda w: pk.to_theta(space, w)))(c_j))
-    jac, loc = _local_jacobians(space, st, theta_c, c_j, np.random.default_rng(seed))
+               pk._cached(space, "to_theta_s", lambda: jax.jit(lambda w, s_: pk.to_theta(space, w, s_)))(c_j, s_j))
+    jac, loc = _local_jacobians(space, st, theta_c, c_j, np.random.default_rng(seed), strength)
     times["jacobians"] = time.perf_counter() - t0
     P = dict(jac, beta=float(beta), Cinv=Cinv)
     # per-pixel blocks of H_bar in w
@@ -1160,7 +1173,8 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
             a = np.asarray(wp(theta_c), np.float64)
             b = np.asarray(st["apply_L"](_grid(st, st["pixel_phot"](theta_c))), np.float64)
             info["response_mismatch_noise_units"] = float(np.max(np.abs(a - b))) if a.shape == b.shape else None
-    out = ((Mout, jnp.asarray(c, jnp.float32), jnp.zeros(1, jnp.float32)), info)
+    third = jnp.zeros(1, jnp.float32) if strength is None else jnp.asarray(strength, jnp.float32)
+    out = ((Mout, jnp.asarray(c, jnp.float32), third), info)
     if return_parts:
         h0 = _st_cached(st, ("h_full", False), lambda: jax.jit(lambda x, P_: _h_full(st, x, P_, completion=False)))
         return out + ({"P": Pj, "Ca": Ca, "Dc": Dc, "theta_c": theta_c, "Hpp": Hpp,

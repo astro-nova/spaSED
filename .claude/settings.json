@@ -69,7 +69,15 @@
       "Bash(python3 -m py_compile tests/conftest.py tests/dev/test_scalable_metric.py)",
       "Bash(python3 -m py_compile spased/dev/scalable_metric.py tests/dev/test_scalable_metric.py)",
       "Bash(python3 -m py_compile spased/dev/scalable_metric.py spased/dev/smc_mutation.py)",
-      "Bash(python -m py_compile scripts/cells/smc_standalone_toy_cell.py scripts/cells/shear_implementation_audit_cell.py)"
+      "Bash(python -m py_compile scripts/cells/smc_standalone_toy_cell.py scripts/cells/shear_implementation_audit_cell.py)",
+      "Bash(awk -F: '$1>250')",
+      "Bash(grep -n '\"scene_shear\", \"energy_divergent\", \"KERNEL_VERSION\"\\\\|sh = {\"idx\": idx, \"x_d\": x_d\\\\|^def to_w\\\\|^def _map_to_w\\\\|^def build_affine_metric\\\\|return \\(A.astype\\\\|^def make_affine_kernel\\\\|def recover\\\\|def one\\(key\\\\|w0 = to_w\\\\|th_L, _ = recover\\\\|KERNEL_VERSION = ' spased/dev/physical_kernel.py)",
+      "Bash(python /tmp/claude-1000/-home-liza-projects-prospector2D/b6066931-2549-4705-b2c1-d09565fa3da4/scratchpad/edit_pk.py)",
+      "Bash(python -m py_compile spased/dev/physical_kernel.py)",
+      "Bash(python /tmp/claude-1000/-home-liza-projects-prospector2D/b6066931-2549-4705-b2c1-d09565fa3da4/scratchpad/edit_sm.py)",
+      "Bash(python -m py_compile spased/dev/scalable_metric.py)",
+      "Bash(python /tmp/claude-1000/-home-liza-projects-prospector2D/b6066931-2549-4705-b2c1-d09565fa3da4/scratchpad/edit_smc.py)",
+      "Bash(python -m py_compile spased/dev/physical_kernel.py spased/dev/scalable_metric.py spased/dev/smc_mutation.py)"
     ]
   }
 }

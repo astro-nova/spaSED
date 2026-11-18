@@ -452,7 +452,7 @@ def test_scene_structure_on_the_toy_scene(tmp_path, monkeypatch):
 # the SMC wiring (metric="affine_scalable") and the replay records
 # ---------------------------------------------------------------------------
 
-def _linear_grid_target(tag="lin"):
+def _linear_grid_target(tag="lin", shear=False):
     """A 3 x 4 grid field x plus one shared offset s, uniform box prior; V = continuity (in V) + Gaussian data in
     two bands through a 3 x 3 PSF: band 0 sees x_p + s, band 1 sees s (without it, a uniform shift of x against s
     would leave every prediction and the continuity term unchanged: an improper direction). The tempered target at
@@ -502,10 +502,15 @@ def _linear_grid_target(tag="lin"):
     D_ = np.zeros((2, d))
     D_[0, 0] = 1.0
     D_[1, 1:] = 1.0
+    # shear=True: the x field as the sheared amplitude, g = 0.3 s + 0.1 s^2 (any g of the non-amplitude entries is
+    # exact; the known answer is unchanged)
+    sh = (None if not shear else
+          {"idx": pix[:, 0], "x_d": np.zeros(npx), "names": ["x"],
+           "g": lambda th: jnp.broadcast_to(0.3 * th[0] + 0.1 * th[0] ** 2, (npx,))})
     t = make_target([band], V, lambda rng, n: rng.uniform(lo, hi, size=(n, d)), d, fingerprint=tag, slice_cfg=cfg,
                     collective={"names": ["s", "x"], "directions": D_},
                     metric_parts=dict(cont, weighted_predictions=lambda th: L(phot(th).reshape(ny, nx, 2)),
-                                      structure=st))
+                                      structure=st), shear=sh)
     t["truth"] = {"log_Z": log_Z, "mean": mean, "sd": sd}
     return t
 
@@ -543,3 +548,54 @@ def test_smc_with_the_scalable_metric_known_answer_and_exact_replay(tmp_path):
         SMCSettings(metric="affine_scalable")                        # needs physical coordinates
     with pytest.raises(ValueError):
         SMCSettings(coordinates="physical_reflective", metric="affine_scalable", scalable_kind="x")
+
+
+def test_structured_build_with_unit_strength_is_the_full_shear():
+    space = _space()
+    th, w = _population()
+    (M0, c0, u0), _ = sm.build_structured_metric(space, th, w, 0.3, kind="m1")
+    (M1, c1, u1), _ = sm.build_structured_metric(space, th, w, 0.3, kind="m1", strength=np.ones(NPIX))
+    np.testing.assert_allclose(np.asarray(c1), np.asarray(c0), rtol=1e-5, atol=1e-6)
+    for k in M0:
+        np.testing.assert_allclose(np.asarray(M1[k]), np.asarray(M0[k]), rtol=1e-4, atol=1e-5, err_msg=k)
+    assert u0.shape == (1,) and np.asarray(u1).shape == (NPIX,)
+    (_, ch, uh), _ = sm.build_structured_metric(space, th, w, 0.3, kind="m1", strength=np.full(NPIX, 0.4))
+    np.testing.assert_allclose(np.asarray(uh), 0.4, rtol=1e-6)
+    W = w / w.sum()
+    X = pk._map_to_w(space, th, np.full(NPIX, 0.4))
+    np.testing.assert_allclose(np.asarray(ch), W @ X, rtol=1e-5, atol=1e-6)
+
+
+def test_adaptive_strength_stage_replays_exactly_from_its_stored_strength(tmp_path):
+    """One committed stage of the linear grid target with a sheared amplitude field and the strength estimated per
+    pixel: the replay record stores s (not rebuildable from the build moments) and replays the stage exactly."""
+    import pickle
+    from spased.dev.smc_mutation import SMCSettings, run_smc, replay_stage
+    t = _linear_grid_target(tag="lin_shear", shear=True)
+    s = SMCSettings(n_seeds=32, batch_size=32, coordinates="physical_reflective", metric="affine_scalable",
+                    scalable_kind="m1", amplitude_shear=True, shear_strength="per_pixel",
+                    chain_length_monitor="V+collective", max_collisions="ndim", max_chain_length=640, seed=41,
+                    replay_dir=str(tmp_path / "replay"))
+    ck = str(tmp_path / "ck.pkl")
+    st = None
+    for _ in range(200):                                    # until stage 1 is committed (bounded test loop)
+        st = run_smc(t, s, checkpoint_path=ck, progress=False, verbose=0, stop_after=4)
+        if st["records"] or st["status"] == "done":
+            break
+    assert st["records"], st["status"]
+    rec1 = st["records"][0]
+    info = rec1["metric"]["shear_strength"]
+    assert info["kind"] == "per_pixel" and info["fields"][0]["neighbour_abs_diff_50_95_max"] is not None
+    path = tmp_path / "replay" / "stage_001.pkl"
+    with open(path, "rb") as f:
+        rr = pickle.load(f)
+    assert rr["strength"].shape == (3 * 4,)
+    P = rec1["P"]
+    th_r, _ = replay_stage(t, s, str(path))
+    if len(st["records"]) == 1:                             # the population is stage 1's (chain-major)
+        np.testing.assert_allclose(th_r, np.asarray(st["theta"]).reshape(s.n_seeds, P, -1), atol=1e-5)
+    rr.pop("strength")
+    with open(path, "wb") as f:
+        pickle.dump(rr, f)
+    with pytest.raises(ValueError):                         # without the stored strength the stage cannot be rebuilt
+        replay_stage(t, s, str(path))

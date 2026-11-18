@@ -142,7 +142,12 @@ def stage_table(st):
         lim = r.get("taus_detail", [{}])[-1].get("limit", "V") if r.get("taus_detail") else "V"
         ev = mi.get("eigenvalues")
         dec = mi.get("decoupling")
+        ssi = mi.get("shear_strength")
         met = (f"{mi['kind']}" + (f" ev {min(ev):.2g}..{max(ev):.2g}" if ev else "")
+               + ("" if not ssi else " strength " + ", ".join(
+                   f"{f_['name']} median {f_['quantiles_0_5_25_50_75_95_100'][3]:.2f} "
+                   f"[{f_['quantiles_0_5_25_50_75_95_100'][1]:.2f}, {f_['quantiles_0_5_25_50_75_95_100'][5]:.2f}]"
+                   for f_ in ssi["fields"] if f_["quantiles_0_5_25_50_75_95_100"]))
                + (" FALLBACK" if mi.get("fallback") else "")
                + ("" if not dec else f" kappa_ritz {dec['kappa_ritz']:.3g}, CG {dec['iterations']}, "
                                      f"build {mi['build_seconds']['total']:.2f} s"))
@@ -563,6 +568,10 @@ for n in A7["tau"]:
 #   "M1 no shear" = the same without amplitude_shear (axis-aligned reflective walls for logmass): isolates the shear;
 #   "B0 no shear" = the DCT benchmark (exact at the prior: kappa 1 vs M1's 12): isolates M1's remaining mismatch.
 #   "M1 zero shear" (review 2026-11-18) = g = 0 with the amplitude-rejection rule: wall handling alone.
+#   "M1 adaptive shear" / "M1 pooled shear" (design 2026-11-18, reviewed; physical_kernel.md § Stage-adaptive shear
+#   strength) = the shear with a strength s from this stage's weighted population, per pixel / one per field;
+#   the rejection rule kept. Expect s ~ 0 at the prior and tau near the zero-shear arm; the strength diagnostics
+#   (quantiles, neighbour differences, split halves) are printed per arm.
 # Run 2026-11-18 (first three arms): shear tau 30-44 on the levels, no shear 0.6-0.8 (history). Then set
 # S8_RUN = ["M1 zero shear"] to add the fourth arm in the same session.
 # Reading: tau per monitored function (resolvable up to ~S8_SWEEPS / 5), ESS/s, ms per transition, rejections by kind.
@@ -587,7 +596,9 @@ S8_ARMS = {"M1 shear": sm.SMCSettings(seed=int(config.basic.seed), **_base8),
            # review 2026-11-18: g = 0 with the amplitude-rejection rule kept (identity coordinates, so its metric
            # equals the no-shear one); vs "M1 no shear" it isolates the wall handling (rejection vs reflection),
            # vs "M1 shear" the coupling through g. Its own target copy (same amplitude indices) and compiled caches.
-           "M1 zero shear": sm.SMCSettings(seed=int(config.basic.seed), **_base8)}
+           "M1 zero shear": sm.SMCSettings(seed=int(config.basic.seed), **_base8),
+           "M1 adaptive shear": sm.SMCSettings(seed=int(config.basic.seed), **dict(_base8, shear_strength="per_pixel")),
+           "M1 pooled shear": sm.SMCSettings(seed=int(config.basic.seed), **dict(_base8, shear_strength="pooled"))}
 _n_amp8 = len(target["shear"]["idx"])
 TARGET8 = {lab: target for lab in S8_ARMS}
 TARGET8["M1 zero shear"] = dict(target, _compiled={},
@@ -615,6 +626,13 @@ def run8(label, s_):
     if eps_s is not None:
         dist = sm.limit_step_distribution(dist, eps_s)
     dec = info.get("decoupling") or {}
+    if info.get("shear_strength"):
+        ss_ = info["shear_strength"]
+        print(f"[S8] {label}: strength {ss_['kind']}, unresolved {ss_['unresolved']}, {ss_['seconds']:.1f} s; "
+              + "; ".join(f"{f_['name']}: quantiles 0/5/25/50/75/95/100 "
+                          f"{np.round(f_['quantiles_0_5_25_50_75_95_100'], 3).tolist()}, outside [0, 1] "
+                          f"{f_['outside_0_1']}, neighbour |diff| 50/95/max {f_.get('neighbour_abs_diff_50_95_max')}"
+                          for f_ in ss_["fields"]) + f"; split halves {ss_.get('split_half')}")
     print(f"[S8] {label}: kappa_ritz {dec.get('kappa_ritz')}; pilot energy div {int(ed.sum())}, boundary "
           f"{int(np.sum(out[11]))}; step limit {eps_s}; selected mean eps {float(dist['p'] @ dist['eps']):.3g}, "
           f"mean L {float(dist['p'] @ dist['L']):.1f}; setup {time.time() - t0:.0f} s")

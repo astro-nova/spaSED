@@ -13,6 +13,10 @@ does its own tuning (step sizes, trajectory lengths); nothing here is tuned.
   block: the map is unit triangular, its Jacobian determinant is exactly 1, and ``theta = w - g`` is explicit. The
   potential in w equals the physical potential at corresponding states (no Jacobian term). ``g`` only decides how
   well the coordinate preconditions (it compensates one noise-weighted flux normalization, not colours).
+  **Strength** (design 2026-11-18, § Stage-adaptive shear strength): optionally ``w[idx] = theta[idx] + s g(phi)``
+  with a fixed per-entry strength s (:func:`shear_strength` estimates it from weighted samples, per pixel or pooled
+  per amplitude field); any fixed finite s keeps the map unit triangular. s is an explicit argument everywhere
+  (never a value inside a compiled closure); s = None means the full shear (s = 1).
 - **Walls:** the non-amplitude entries keep their axis-aligned walls in w (exact reflections, Neal 2011 sec. 5.1;
   Pakman & Paninski 2014). The amplitude entries have no walls in w; their prior bounds become curved surfaces
   ``w[idx] - g(phi) in [lo, hi]``. A proposal is rejected when any leapfrog position (after a drift) recovers an
@@ -44,9 +48,9 @@ from .jax_smc2 import SMCStop
 
 __all__ = ["make_space", "shear_offset", "to_w", "to_theta", "reflect_drift", "affine_reflect_drift", "dense_ops",
            "continuity_dense", "affine_dense_covariance", "build_affine_metric", "make_affine_kernel",
-           "scene_shear", "energy_divergent", "KERNEL_VERSION"]
+           "scene_shear", "energy_divergent", "shear_strength", "KERNEL_VERSION"]
 
-KERNEL_VERSION = "2026-11-17a"
+KERNEL_VERSION = "2026-11-18a"     # + the optional shear strength argument (the full shear unchanged)
 
 _RANK_TOL = 1e-12          # numerical criterion: eigenvalue <= _RANK_TOL x the largest counts as rank deficient
 _S_FLOOR = 1e-30           # the amplitude map's floor of the summed response (pixels without data)
@@ -80,7 +84,14 @@ def make_space(log_q, V, lo, hi, ndim, metric_parts=None, collective=None, shear
                 or np.any((idx < 0) | (idx >= d)):
             raise ValueError("make_space: shear idx must be distinct theta indices with one x_d each")
         lo_w[idx], hi_w[idx] = -np.inf, np.inf
-        sh = {"idx": idx, "x_d": x_d, "g": shear["g"], "names": list(shear.get("names") or []),
+        names = list(shear.get("names") or [])
+        sizes = shear.get("sizes")
+        if sizes is None:                                   # one block per name, equal sizes (scene_shear's layout)
+            sizes = [idx.size // len(names)] * len(names) if names and idx.size % len(names) == 0 else [idx.size]
+        sizes = [int(n_) for n_ in sizes]
+        if sum(sizes) != idx.size:
+            raise ValueError("make_space: shear sizes must add up to the number of amplitude entries")
+        sh = {"idx": idx, "x_d": x_d, "g": shear["g"], "names": names, "sizes": sizes,
               "idx_j": jnp.asarray(idx, jnp.int32), "x_d_j": jnp.asarray(x_d, dtype),
               "lo_a": jnp.asarray(lo[idx], dtype), "hi_a": jnp.asarray(hi[idx], dtype)}
     if collective is not None:
@@ -101,18 +112,24 @@ def shear_offset(space, x):
     return sh["g"](x.at[sh["idx_j"]].set(sh["x_d_j"].astype(x.dtype))).astype(x.dtype)
 
 
-def to_w(space, theta):
-    """Physical theta -> the kernel's coordinates w (identity without a shear)."""
+def _scaled_offset(space, x, s):
+    g = shear_offset(space, x)
+    return g if s is None else g * jnp.asarray(s, g.dtype)
+
+
+def to_w(space, theta, s=None):
+    """Physical theta -> the kernel's coordinates w (identity without a shear); ``s``: the per-entry strength
+    (None: the full shear)."""
     if space["shear"] is None:
         return theta
-    return theta.at[space["shear"]["idx_j"]].add(shear_offset(space, theta))
+    return theta.at[space["shear"]["idx_j"]].add(_scaled_offset(space, theta, s))
 
 
-def to_theta(space, w):
-    """w -> physical theta (the exact inverse of :func:`to_w`)."""
+def to_theta(space, w, s=None):
+    """w -> physical theta (the exact inverse of :func:`to_w` with the same ``s``)."""
     if space["shear"] is None:
         return w
-    return w.at[space["shear"]["idx_j"]].add(-shear_offset(space, w))
+    return w.at[space["shear"]["idx_j"]].add(-_scaled_offset(space, w, s))
 
 
 def _cached(space, key, make):
@@ -122,13 +139,19 @@ def _cached(space, key, make):
     return c[key]
 
 
-def _map_to_w(space, theta):
-    """``(n, ndim)`` theta -> w on the device in batches (float64 on return)."""
+def _map_to_w(space, theta, s=None):
+    """``(n, ndim)`` theta -> w on the device in batches (float64 on return); ``s`` the shear strength."""
     TH = np.asarray(theta, np.float64)
     if space["shear"] is None:
         return TH
-    fn = _cached(space, "to_w_batch", lambda: jax.jit(jax.vmap(lambda th: to_w(space, th))))
     dtype = _float_dtype()
+    if s is None:
+        fn = _cached(space, "to_w_batch", lambda: jax.jit(jax.vmap(lambda th: to_w(space, th))))
+    else:
+        fs = _cached(space, "to_w_batch_s", lambda: jax.jit(jax.vmap(lambda th, s_: to_w(space, th, s_),
+                                                                     in_axes=(0, None))))
+        s_j = jnp.asarray(s, dtype)
+        fn = lambda x: fs(x, s_j)
     out = [np.asarray(fn(jnp.asarray(TH[i:i + _BATCH], dtype)), np.float64) for i in range(0, len(TH), _BATCH)]
     return np.concatenate(out) if out else TH
 
@@ -317,25 +340,28 @@ def affine_dense_covariance(H0, S, C, Ca):
     return U @ Sab @ U.T, rep
 
 
-def build_affine_metric(space, theta, weights, beta, max_ndim=None, kind="affine dense (validation)"):
+def build_affine_metric(space, theta, weights, beta, max_ndim=None, kind="affine dense (validation)",
+                        strength=None):
     """The dense metric in the kernel's coordinates w from weighted samples ``theta`` ``(n, ndim)`` (physical) with
     ``weights`` ``(n,)`` (normalized here) at temperature ``beta``: centre c = the weighted mean of w; curvature
     H0 = T^T (Q + beta J^T J) T with J the Jacobian of the weighted predictions at theta(c) and T = d theta / d w
     at c (identity without a shear); the collective block replaced by the samples' covariance of the collective
     coordinates of w (unbiased weighted estimate). No jitter: a failed factorization raises :class:`SMCStop`.
-    Returns ``((A, c, zeros(1)) float32, info)``."""
+    ``strength``: the shear strength s (None: the full shear). Returns ``((A, c, zeros(1)) float32, info)``, with s
+    (float32) in place of zeros(1) when a strength is given (the kernel's strength argument)."""
     d = int(space["ndim"])
     if max_ndim is not None and d > int(max_ndim):
         raise SMCStop(f"the dense affine metric is a validation tool: ndim {d} > max_ndim {max_ndim}")
     dtype = _float_dtype()
     W = np.asarray(weights, np.float64).reshape(-1)
     W = W / W.sum()
-    X = _map_to_w(space, theta)
+    X = _map_to_w(space, theta, strength)
     c = W @ X
     sh = space["shear"]
+    s_j = None if strength is None else jnp.asarray(strength, dtype)
     theta_c = (c if sh is None else
-               np.asarray(_cached(space, "to_theta", lambda: jax.jit(lambda w: to_theta(space, w)))(
-                   jnp.asarray(c, dtype)), np.float64))
+               np.asarray(_cached(space, "to_theta_s", lambda: jax.jit(lambda w, s_: to_theta(space, w, s_)))(
+                   jnp.asarray(c, dtype), s_j), np.float64))
     H0 = continuity_dense(space["metric_parts"], d)
     wp = space["metric_parts"].get("weighted_predictions")
     if wp is not None:
@@ -344,8 +370,8 @@ def build_affine_metric(space, theta, weights, beta, max_ndim=None, kind="affine
         H0 = H0 + float(beta) * (J.T @ J)
     info_shear = None
     if sh is not None:
-        T = np.asarray(_cached(space, "to_theta_jac", lambda: jax.jit(jax.jacfwd(lambda w: to_theta(space, w))))(
-            jnp.asarray(c, dtype)), np.float64)
+        T = np.asarray(_cached(space, "to_theta_jac_s", lambda: jax.jit(jax.jacfwd(
+            lambda w, s_: to_theta(space, w, s_))))(jnp.asarray(c, dtype), s_j), np.float64)
         H0 = T.T @ H0 @ T
         off = T[sh["idx"]] - np.eye(d)[sh["idx"]]
         info_shear = {"names": sh["names"], "n_entries": int(len(sh["idx"])),
@@ -369,7 +395,120 @@ def build_affine_metric(space, theta, weights, beta, max_ndim=None, kind="affine
     sd = np.sqrt(np.diag(Sigma))
     info = {"kind": kind, "fallback": None, "sd_min": float(sd.min()), "sd_max": float(sd.max()),
             "shear": info_shear, **rep}
-    return (A.astype(np.float32), c.astype(np.float32), np.zeros(1, np.float32)), info
+    third = np.zeros(1, np.float32) if strength is None else np.asarray(strength, np.float32)
+    return (A.astype(np.float32), c.astype(np.float32), third), info
+
+
+# ---------------------------------------------------------------------------
+# the shear strength
+# ---------------------------------------------------------------------------
+
+def shear_strength(space, theta, weights, kind="per_pixel", groups=None, grid_shape=None, batch=_BATCH):
+    """The stage's shear strength s from weighted physical samples ``theta`` ``(n, ndim)`` (design 2026-11-18,
+    reviewed): per amplitude entry e (pixel p of an amplitude field), with m_e the amplitude and g_e its offset,
+
+    - ``kind="per_pixel"``: s_e = -Cov_W(m_e, g_e) / Var_W(g_e) (minimises the marginal Var_W(w_e));
+    - ``kind="pooled"``: one s per amplitude field, -sum_e Cov_W(m_e, g_e) / sum_e Var_W(g_e) over its resolved
+      entries (lower variance, no neighbour differences).
+
+    An entry whose Var_W(g_e) is zero or not resolved in float32 (<= (eps32 max|g_e|)^2, the float32-floor rule)
+    gets s_e = 0 (and is left out of the pooled sums). No clipping: any finite s is exact. ``groups`` ``(n,)``
+    (0 / 1, e.g. root-family halves) adds the same estimate from each group (stability, reported). ``grid_shape``
+    ``(n_y, n_x)``: neighbour differences of s per field (reported; each field's entries in C order). Moments are
+    streamed in padded batches of ``batch`` states, shifted by the first state's values (float64 accuracy).
+    Returns ``(s (n_entries,) float64, info)``."""
+    sh = space["shear"]
+    if sh is None:
+        raise ValueError("shear_strength: the space has no shear")
+    if kind not in ("per_pixel", "pooled"):
+        raise ValueError("shear_strength: kind 'per_pixel' or 'pooled'")
+    dtype = _float_dtype()
+    idx = sh["idx"]
+    TH = np.asarray(theta)
+    W = np.asarray(weights, np.float64).reshape(-1)
+    W = W / W.sum()
+    G = None if groups is None else np.asarray(groups, int).reshape(-1)
+    n_g = 1 if G is None else 3                              # all, group 0, group 1
+    fn = _cached(space, "g_batch", lambda: jax.jit(jax.vmap(lambda th: shear_offset(space, th))))
+    batch = int(batch)
+    acc, K_m, K_g = None, None, None
+    gmax = np.zeros(len(idx))
+    for i in range(0, len(TH), batch):
+        blk = TH[i:i + batch]
+        nb = len(blk)
+        if nb < batch:
+            blk = np.concatenate([blk, np.repeat(blk[-1:], batch - nb, axis=0)])
+        g = np.asarray(fn(jnp.asarray(blk, dtype)), np.float64)[:nb]
+        m = np.asarray(blk[:nb][:, idx], np.float64)
+        if acc is None:
+            K_m, K_g = m[0].copy(), g[0].copy()
+            acc = np.zeros((n_g, 5, len(idx)))                # sums of w, w m, w g, w m g, w g g
+        gmax = np.maximum(gmax, np.max(np.abs(g), axis=0))
+        mc, gc = m - K_m, g - K_g
+        for j in range(n_g):
+            w = W[i:i + nb] * (1.0 if j == 0 else (G[i:i + nb] == j - 1))
+            acc[j, 0] += w.sum()
+            acc[j, 1] += w @ mc
+            acc[j, 2] += w @ gc
+            acc[j, 3] += w @ (mc * gc)
+            acc[j, 4] += w @ (gc * gc)
+    floor = (np.finfo(np.float32).eps * gmax) ** 2
+    sizes = sh.get("sizes")                                  # absent on a space built before 2026-11-18
+    if sizes is None:
+        nm = sh["names"]
+        sizes = [len(idx) // len(nm)] * len(nm) if nm and len(idx) % len(nm) == 0 else [len(idx)]
+    bounds = np.cumsum([0] + list(sizes))
+
+    def estimate(a):
+        sw = float(a[0, 0])
+        if not sw > 0:
+            return None
+        em, eg = a[1] / sw, a[2] / sw
+        cov = a[3] / sw - em * eg
+        var = a[4] / sw - eg * eg
+        ok = var > floor
+        out = np.zeros(len(idx))
+        if kind == "per_pixel":
+            out[ok] = -cov[ok] / var[ok]
+        else:
+            for f in range(len(bounds) - 1):
+                sl = slice(bounds[f], bounds[f + 1])
+                okf = ok[sl]
+                if okf.any():
+                    out[sl] = np.where(okf, -cov[sl][okf].sum() / var[sl][okf].sum(), 0.0)
+        return out, ok
+
+    est = estimate(acc[0])
+    if est is None:
+        raise SMCStop("shear_strength: zero total weight")
+    s, ok = est
+    info = {"kind": kind, "n_entries": int(len(idx)), "unresolved": int(np.sum(~ok)), "fields": []}
+    for f, name in enumerate(sh["names"] or ["amplitude"] * (len(bounds) - 1)):
+        sl = slice(bounds[f], bounds[f + 1])
+        sf = s[sl][ok[sl]]
+        rec = {"name": name,
+               "quantiles_0_5_25_50_75_95_100": (np.percentile(sf, [0, 5, 25, 50, 75, 95, 100]).tolist()
+                                                 if sf.size else None),
+               "outside_0_1": int(np.sum((sf < 0) | (sf > 1)))}
+        if grid_shape is not None and bounds[f + 1] - bounds[f] == int(np.prod(grid_shape)):
+            sg = s[sl].reshape(grid_shape)
+            nd = np.abs(np.concatenate([(sg[1:, :] - sg[:-1, :]).ravel(), (sg[:, 1:] - sg[:, :-1]).ravel()]))
+            rec["neighbour_abs_diff_50_95_max"] = ([float(np.median(nd)), float(np.percentile(nd, 95)),
+                                                    float(nd.max())] if nd.size else None)
+        info["fields"].append(rec)
+    if G is not None:
+        halves = [estimate(acc[1]), estimate(acc[2])]
+        if all(h is not None for h in halves):
+            both = halves[0][1] & halves[1][1]
+            d_ = halves[0][0][both] - halves[1][0][both]
+            info["split_half"] = {"rms_difference": float(np.sqrt(np.mean(d_ ** 2))) if d_.size else None,
+                                  "sd_of_s": float(np.std(s[ok])) if ok.any() else None,
+                                  "weight_fractions": [float(acc[1, 0, 0]), float(acc[2, 0, 0])]}
+        else:
+            info["split_half"] = {"rms_difference": None, "note": "a group carries no weight"}
+    return s, info
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -387,7 +526,7 @@ def energy_divergent(out):
 
 
 def make_affine_kernel(space, div_thr=1000.0, max_collisions=None, per_chain_metric=False, per_chain_beta=False,
-                       ops_fn=None):
+                       ops_fn=None, strength_arg=False):
     """Vmapped, jitted HMC transition in w = c + A z (A lower triangular): per-chain (eps, L) (``L_cap`` the
     batch's largest L), reflections at the walled coordinates by :func:`affine_reflect_drift`, density
     ``log q(theta(w)) + beta V(theta(w))`` with no Jacobian term (A constant, the shear unit triangular), the
@@ -395,30 +534,33 @@ def make_affine_kernel(space, div_thr=1000.0, max_collisions=None, per_chain_met
     unused)``; ``beta``, ``A`` and ``c`` carry a leading chain axis when ``per_chain_beta`` / ``per_chain_metric``.
     Chains past their own L, or whose proposal is already rejected (cap, boundary), drift for zero time.
     ``ops_fn``: ``A -> {"apply", "row", "solve"}`` for a structured metric (``A`` then any pytree, e.g. the
-    scalable metric's, :func:`spased.dev.scalable_metric.make_structured_ops`); default :func:`dense_ops`."""
+    scalable metric's, :func:`spased.dev.scalable_metric.make_structured_ops`); default :func:`dense_ops`.
+    ``strength_arg``: the last argument is the shear strength s ``(n_entries,)`` (shared by all chains), entering
+    the forward map, its inverse and the boundary rule; otherwise it is unused and the full shear applies."""
     ops_fn = dense_ops if ops_fn is None else ops_fn
     V, log_q = space["V"], space["log_q"]
     lo, hi, lo_w, hi_w = space["lo"], space["hi"], space["lo_w"], space["hi_w"]
     sh = space["shear"]
 
-    def recover(w):
+    def recover(w, s_):
         """theta at w (walled coordinates guard-clipped) and whether an amplitude left its box."""
-        th = to_theta(space, jnp.clip(w, lo_w, hi_w))
+        th = to_theta(space, jnp.clip(w, lo_w, hi_w), s_)
         if sh is None:
             return th, jnp.zeros((), bool)
         a = th[sh["idx_j"]]
         return th, jnp.any(a < sh["lo_a"]) | jnp.any(a > sh["hi_a"])
 
-    def one(key, theta, eps, L, L_cap, b, A, c, _unused):
+    def one(key, theta, eps, L, L_cap, b, A, c, third):
         ops = ops_fn(A)
+        s_ = third if (strength_arg and sh is not None) else None
 
         def f(z):
-            th, out = recover(c + ops["apply"](z))
+            th, out = recover(c + ops["apply"](z), s_)
             th = jnp.clip(th, lo, hi)                         # float rounding guard (and rejected states)
             return log_q(th) + b * V(th), out
 
         vg = jax.value_and_grad(f, has_aux=True)
-        w0 = to_w(space, theta)
+        w0 = to_w(space, theta, s_)
         z0 = ops["solve"](w0 - c)
         (lp0, _), g0 = vg(z0)
         k_p, k_u = jax.random.split(key)
@@ -451,7 +593,7 @@ def make_affine_kernel(space, div_thr=1000.0, max_collisions=None, per_chain_met
         acc_prob = jnp.exp(jnp.minimum(0.0, -dH))
         take = jnp.log(jax.random.uniform(k_u, dtype=z0.dtype)) < -dH
         jump2 = jnp.where(rej, 0.0, jnp.sum((zL - z0) ** 2))
-        th_L, _ = recover(c + ops["apply"](zL))
+        th_L, _ = recover(c + ops["apply"](zL), s_)
         theta_new = jnp.where(take, jnp.clip(th_L, lo, hi), theta)
         return (theta_new, V(theta_new), dH, acc_prob, jump2, take, (err > div_thr) | rej, ncoll, nzero, nmax, cap,
                 bnd)

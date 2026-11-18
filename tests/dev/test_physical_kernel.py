@@ -155,3 +155,226 @@ def test_shear_setting_needs_the_affine_metric_and_a_declared_amplitude():
                     amplitude_shear=True, chain_length_monitor="V+collective")
     with pytest.raises(ValueError):
         run_smc(t, s, progress=False, verbose=0)
+
+
+# ---------------------------------------------------------------------------
+# stage-adaptive shear strength (design todo/physical_kernel.md § Stage-adaptive shear strength, reviewed)
+# ---------------------------------------------------------------------------
+
+def test_fixed_strength_map_is_exact_for_any_s_and_none_is_the_full_shear():
+    sp = _shear_space()
+    rng = np.random.default_rng(4)
+    for s_val in (0.37, -0.4, 1.3, 0.0):
+        s_ = jnp.asarray([s_val], jnp.float32)
+        for _ in range(3):
+            th = jnp.asarray(rng.uniform([0, 0, 0], [3, 1, 1]), jnp.float32)
+            w = pk.to_w(sp, th, s_)
+            np.testing.assert_allclose(np.asarray(pk.to_theta(sp, w, s_)), np.asarray(th), atol=1e-6)
+            Jw = np.asarray(jax.jacfwd(lambda x: pk.to_w(sp, x, s_))(th), np.float64)
+            assert abs(np.linalg.det(Jw) - 1.0) < 1e-6
+            np.testing.assert_allclose(float(w[0] - th[0]), s_val * float(pk.shear_offset(sp, th)[0]), atol=1e-6)
+            if s_val == 0.0:
+                np.testing.assert_array_equal(np.asarray(w), np.asarray(th))
+    th = jnp.asarray([1.0, 0.4, 0.6], jnp.float32)
+    np.testing.assert_array_equal(np.asarray(pk.to_w(sp, th)), np.asarray(pk.to_w(sp, th, jnp.ones(1))))
+
+
+def _field_space(n_pix=4, const_entry=3):
+    """theta = (m_1..m_n, phi_1..phi_n): one amplitude field on a 2 x 2 grid, g_e = 0.5 phi_e + 0.3 phi_e^2 per
+    entry, except entry ``const_entry`` whose g is constant (an unresolved variance)."""
+    d = 2 * n_pix
+    idx = np.arange(n_pix)
+
+    def g(th):
+        phi = th[n_pix:]
+        out = 0.5 * phi + 0.3 * phi ** 2
+        return out.at[const_entry].set(0.7) if const_entry is not None else out
+    return pk.make_space(lambda th: jnp.zeros((), th.dtype), lambda th: jnp.zeros((), th.dtype), np.full(d, -5.0),
+                         np.full(d, 5.0), d, shear={"idx": idx, "x_d": np.zeros(n_pix), "g": g, "names": ["m"]})
+
+
+def test_strength_estimator_recovers_known_slopes_pooled_and_unresolved_entries():
+    n_pix = 4
+    sp = _field_space(n_pix)
+    rng = np.random.default_rng(8)
+    n = 20000
+    phi = rng.uniform(-1.0, 1.0, (n, n_pix))
+    g = 0.5 * phi + 0.3 * phi ** 2
+    g[:, 3] = 0.7
+    b = np.array([0.0, 0.5, 1.0, 0.8])                     # m_e = c_e - b_e g_e + independent noise
+    m = 1.0 - b * g + rng.normal(0, 0.05, (n, n_pix))
+    TH = np.concatenate([m, phi], axis=1).astype(np.float32)
+    W = rng.uniform(0.2, 1.0, n)
+    groups = rng.integers(0, 2, n)
+    s_pp, info = pk.shear_strength(sp, TH, W, kind="per_pixel", groups=groups, grid_shape=(2, 2), batch=4096)
+    np.testing.assert_allclose(s_pp[:3], b[:3], atol=0.02)
+    assert s_pp[3] == 0.0 and info["unresolved"] == 1                  # constant g: no shear for that entry
+    assert info["split_half"]["rms_difference"] is not None and info["split_half"]["rms_difference"] < 0.05
+    assert info["fields"][0]["neighbour_abs_diff_50_95_max"] is not None
+    # pooled: -sum cov / sum var over the resolved entries, from the same weighted moments (NumPy reference)
+    Wn = W / W.sum()
+    mm, gm = Wn @ m, Wn @ g
+    cov = Wn @ ((m - mm) * (g - gm))
+    var = Wn @ ((g - gm) ** 2)
+    ref = -cov[:3].sum() / var[:3].sum()
+    s_po, info_po = pk.shear_strength(sp, TH, W, kind="pooled")
+    np.testing.assert_allclose(s_po[:3], ref, rtol=1e-4)
+    assert s_po[3] == 0.0 and info_po["kind"] == "pooled"
+    with pytest.raises(ValueError):
+        pk.shear_strength(sp, TH, W, kind="x")
+
+
+def test_zero_strength_kernel_equals_the_no_shear_kernel_away_from_the_walls():
+    """s = 0 makes w = theta; with no wall met, the shear kernel (amplitude walls by rejection) and the no-shear
+    kernel (reflections) take identical trajectories."""
+    d = 3
+    P = jnp.asarray(np.diag([30.0, 40.0, 50.0]), jnp.float32)
+    mu = jnp.asarray([1.5, 0.5, 0.5], jnp.float32)
+    log_q = lambda th: jnp.zeros((), th.dtype)
+    V = lambda th: -0.5 * (th - mu) @ P @ (th - mu)
+    lo, hi = np.array([-50.0, -50.0, -50.0]), np.array([50.0, 50.0, 50.0])
+    g = lambda th: jnp.array([2.0 * th[1] ** 2 + jnp.sin(th[2])])
+    sp_sh = pk.make_space(log_q, V, lo, hi, d, shear={"idx": [0], "x_d": [0.0], "g": g, "names": ["m"]})
+    sp_no = pk.make_space(log_q, V, lo, hi, d)
+    n = 8
+    rng = np.random.default_rng(9)
+    th = jnp.asarray(np.asarray(mu) + rng.normal(0, 0.15, (n, d)), jnp.float32)
+    keys = jax.vmap(lambda i: jax.random.fold_in(jax.random.PRNGKey(5), i))(jnp.arange(n))
+    eps, L = jnp.full(n, 0.2, jnp.float32), jnp.full(n, 6, jnp.int32)
+    A = jnp.asarray(np.diag([0.18, 0.16, 0.14]), jnp.float32)
+    c = mu
+    out_s = pk.make_affine_kernel(sp_sh, strength_arg=True)(keys, th, eps, L, jnp.int32(6), jnp.float32(1.0), A, c,
+                                                          jnp.zeros(1, jnp.float32))
+    out_n = pk.make_affine_kernel(sp_no)(keys, th, eps, L, jnp.int32(6), jnp.float32(1.0), A, c, jnp.zeros(1))
+    for j in (0, 1, 2, 3, 5):
+        np.testing.assert_allclose(np.asarray(out_s[j]), np.asarray(out_n[j]), rtol=1e-5, atol=1e-5)
+    assert not np.any(np.asarray(out_s[11]))
+    out_h = pk.make_affine_kernel(sp_sh, strength_arg=True)(keys, th, eps, L, jnp.int32(6), jnp.float32(1.0), A, c,
+                                                          jnp.full(1, 0.5, jnp.float32))
+    assert not np.allclose(np.asarray(out_h[2]), np.asarray(out_n[2]))   # a non-zero strength changes the dynamics
+
+
+def test_metric_with_strength_carries_it_and_unit_strength_is_the_full_shear():
+    g = lambda th: jnp.array([2.0 * th[1] ** 2])
+    sp = pk.make_space(lambda th: jnp.zeros((), th.dtype), lambda th: jnp.zeros((), th.dtype), [0, 0], [3, 1], 2,
+                       metric_parts={"continuity": [], "weighted_predictions": lambda th: th * 3.0},
+                       collective={"names": ["m", "phi"], "directions": np.eye(2)},
+                       shear={"idx": [0], "x_d": [1.5], "g": g})
+    rng = np.random.default_rng(2)
+    phi = rng.uniform(0.1, 0.9, 2000)
+    TH = np.stack([rng.normal(1.6, 0.1, 2000) - 2 * phi ** 2, phi], 1)
+    (A0, c0, u0), _ = pk.build_affine_metric(sp, TH, np.ones(len(TH)), 1.0)
+    (A1, c1, u1), _ = pk.build_affine_metric(sp, TH, np.ones(len(TH)), 1.0, strength=np.ones(1))
+    np.testing.assert_allclose(A1, A0, rtol=1e-5, atol=1e-7)
+    np.testing.assert_allclose(c1, c0, rtol=1e-5, atol=1e-7)
+    assert u0.shape == (1,) and u0[0] == 0.0 and u1[0] == 1.0
+    (_, ch, uh), _ = pk.build_affine_metric(sp, TH, np.ones(len(TH)), 1.0, strength=np.full(1, 0.25))
+    assert uh[0] == np.float32(0.25)
+    np.testing.assert_allclose(ch[0], np.mean(TH[:, 0] + 0.25 * 2 * TH[:, 1] ** 2), atol=1e-4)
+
+
+def test_shear_strength_setting_validation():
+    with pytest.raises(ValueError):
+        SMCSettings(coordinates="physical_reflective", metric="affine_dense", shear_strength="per_pixel")
+    with pytest.raises(ValueError):
+        SMCSettings(coordinates="physical_reflective", metric="affine_dense", amplitude_shear=True,
+                    shear_strength="median")
+    SMCSettings(coordinates="physical_reflective", metric="affine_dense", amplitude_shear=True,
+                shear_strength="pooled")
+
+
+def test_adaptive_strength_known_answer_with_an_active_curved_wall():
+    """The coupled target (nonlinear coupling, active curved wall) with the strength estimated per stage: exact
+    (log Z, means, variances against quadrature), and s recorded per stage, ~0 at the first stage (prior) and
+    approaching 1 where the data fix the flux m + h(phi)."""
+    t = coupled_target(tag="coupled_adaptive")
+    s = SMCSettings(n_seeds=128, batch_size=128, coordinates="physical_reflective", metric="affine_dense",
+                    amplitude_shear=True, shear_strength="per_pixel", chain_length_monitor="V+collective",
+                    max_collisions="ndim", seed=29)
+    st = run_smc(t, s, progress=False, verbose=0)
+    assert st["status"] == "done"
+    tr = t["truth"]
+    pop = final_population(st)
+    assert abs(st["log_Z"] - tr["log_Z"]) < 0.2, (st["log_Z"], tr["log_Z"])
+    m, v = pop["theta"].mean(0), pop["theta"].var(0)
+    assert np.all(np.abs(m - tr["mean"]) < 0.03), (m, tr["mean"])
+    assert np.all((v / tr["var"] > 0.75) & (v / tr["var"] < 1.33)), (v, tr["var"])
+    assert np.all(pop["theta"][:, 0] >= 0.0) and np.all(pop["theta"][:, 1] >= 0.0)
+    ss = [r["metric"]["shear_strength"]["fields"][0]["quantiles_0_5_25_50_75_95_100"][3] for r in st["records"]]
+    assert abs(ss[0]) < 0.2, ss                            # the prior: m and phi independent
+    assert ss[-1] > 0.5, ss                                # beta = 1: m + h(phi) tight (sig 0.15 vs a 3-wide box)
+
+
+def _spatial_nuisance_target(tag="spatial_nuisance"):
+    """A 3 x 3 grid with an amplitude field m and a spatial nuisance field phi (each with a continuity prior, in V),
+    the flux m_p + a_p phi_p observed in every pixel with weights from bright (centre) to faint (corners), and phi_p
+    observed weakly (a colour). Linear in theta, so the shear g_p = a_p phi_p is linear and the tempered target at
+    beta = 1 is a proper Gaussian; the box is +-5 sd around it, so log Z, means and variances are exact. Unlike the
+    toy scene, the field that enters g is spatial."""
+    ny = nx = 3
+    npx = ny * nx
+    d = 2 * npx
+    yy, xx = np.divmod(np.arange(npx), nx)
+    r2 = (yy - 1) ** 2 + (xx - 1) ** 2
+    wf = 400.0 * np.exp(-1.5 * r2)                          # flux precision: bright centre, faint corners
+    a = 0.6 + 0.1 * np.arange(npx) / npx
+    Q = pk.continuity_dense({"continuity": [
+        {"idx": np.arange(npx).reshape(ny, nx, 1), "prec": [4.0]},
+        {"idx": (npx + np.arange(npx)).reshape(ny, nx, 1), "prec": [10.0]}]}, d)
+    J = np.zeros((2 * npx, d))
+    J[np.arange(npx), np.arange(npx)] = np.sqrt(wf)
+    J[np.arange(npx), npx + np.arange(npx)] = np.sqrt(wf) * a
+    J[npx + np.arange(npx), npx + np.arange(npx)] = 1.0     # colour: phi_p at unit precision
+    th_true = np.concatenate([1.0 + 0.1 * np.arange(npx), 0.3 * np.cos(np.arange(npx))])
+    data = J @ th_true + np.random.default_rng(12).standard_normal(J.shape[0])
+    Pm = Q + J.T @ J
+    mean = np.linalg.solve(Pm, J.T @ data)
+    cov = np.linalg.inv(Pm)
+    sd = np.sqrt(np.diag(cov))
+    lo, hi = mean - 5 * sd, mean + 5 * sd
+    v_star = -0.5 * np.sum((J @ mean - data) ** 2) - 0.5 * mean @ Q @ mean
+    log_Z = v_star + 0.5 * d * np.log(2 * np.pi) - 0.5 * np.linalg.slogdet(Pm)[1] - float(np.sum(np.log(hi - lo)))
+    Jj, dj, Qj = jnp.asarray(J, jnp.float32), jnp.asarray(data, jnp.float32), jnp.asarray(Q, jnp.float32)
+    aj = jnp.asarray(a, jnp.float32)
+
+    def V(th):
+        r = Jj @ th - dj
+        return -0.5 * jnp.sum(r ** 2) - 0.5 * th @ Qj @ th
+
+    band = {"to_u": lambda th: th, "to_theta": lambda u: u, "parts": lambda u: (jnp.zeros((), u.dtype), V(u))}
+    cfg = {"patterns": jnp.eye(d, dtype=jnp.float32), "n_per": 1, "width": jnp.asarray(0.5, jnp.float32),
+           "max_steps": 8, "lo": jnp.asarray(lo, jnp.float32), "hi": jnp.asarray(hi, jnp.float32),
+           "phys_log_ref": lambda th: jnp.zeros((), th.dtype) - float(np.sum(np.log(hi - lo)))}
+    D_ = np.zeros((2, d))
+    D_[0, :npx] = 1.0
+    D_[1, npx:] = 1.0
+    t = make_target([band], V, lambda rng, n: rng.uniform(lo, hi, size=(n, d)), d, fingerprint=tag, slice_cfg=cfg,
+                    collective={"names": ["m", "phi"], "directions": D_},
+                    metric_parts={"continuity": [{"idx": np.arange(npx).reshape(ny, nx, 1), "prec": [4.0]},
+                                                 {"idx": (npx + np.arange(npx)).reshape(ny, nx, 1), "prec": [10.0]}],
+                                  "weighted_predictions": lambda th: Jj @ th},
+                    shear={"idx": np.arange(npx), "x_d": np.zeros(npx),
+                           "g": lambda th: aj * th[npx:], "names": ["m"]})
+    t["truth"] = {"log_Z": log_Z, "mean": mean, "sd": sd, "bright": r2 == 0, "faint": r2 == 2}
+    return t
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("kind", ["per_pixel", "pooled"])
+def test_adaptive_strength_known_answer_with_a_spatial_nuisance_field(kind):
+    t = _spatial_nuisance_target(tag=f"spatial_nuisance_{kind}")
+    s = SMCSettings(n_seeds=64, batch_size=64, coordinates="physical_reflective", metric="affine_dense",
+                    amplitude_shear=True, shear_strength=kind, chain_length_monitor="V+collective",
+                    max_collisions="ndim", max_chain_length=640, seed=37)
+    st = run_smc(t, s, progress=False, verbose=0)
+    hist = [(r["stage"], round(r["beta_new"], 6), r["P"], round(r["acceptance"], 2),
+             r["metric"]["shear_strength"]["fields"][0]["quantiles_0_5_25_50_75_95_100"]) for r in st["records"]]
+    assert st["status"] == "done", (st["status"], hist)
+    tr = t["truth"]
+    pop = final_population(st)
+    assert abs(st["log_Z"] - tr["log_Z"]) < 0.4, (st["log_Z"], tr["log_Z"])
+    m, sdv = pop["theta"].mean(0), pop["theta"].std(0)
+    assert np.all(np.abs(m - tr["mean"]) < 0.25 * tr["sd"]), (m - tr["mean"]) / tr["sd"]
+    assert np.all((sdv / tr["sd"] > 0.8) & (sdv / tr["sd"] < 1.25)), sdv / tr["sd"]
+    info = st["records"][-1]["metric"]["shear_strength"]
+    assert info["kind"] == kind and info["unresolved"] == 0 and info.get("split_half") is not None

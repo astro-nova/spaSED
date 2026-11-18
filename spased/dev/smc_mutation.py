@@ -76,7 +76,8 @@ _SWITCHES = {"metric": ("diagonal", "structured", "collective", "affine_dense", 
              "chain_length_monitor": ("V", "V+collective", "V+collective+regions"),
              "independence": ("off", "always", "until_zero"),
              "coordinates": ("sampler", "physical_reflective"),
-             "step_limit": ("off", "pilot_divergence")}
+             "step_limit": ("off", "pilot_divergence"),
+             "shear_strength": ("full", "per_pixel", "pooled")}
 
 # purposes of the counter-based random streams (seed, stage, purpose, index)
 _R_INIT, _R_SELECT, _R_PILOT, _R_PILOT_KEY, _R_SWEEP, _R_SWEEP_KEY, _R_INDEP, _R_ORDER, _R_SLICE_KEY = range(9)
@@ -170,6 +171,14 @@ class SMCSettings:
     # walls, enforced by rejecting the whole proposal (reversal-invariant). Shared kernel: spased.dev.physical_kernel
     # (design todo/physical_kernel.md).
     amplitude_shear: bool = False
+    # shear_strength (extension, 2026-11-18; design todo/physical_kernel.md § Stage-adaptive shear strength, reviewed):
+    # "full" (the shear above, s = 1), or a strength s fixed per stage from the weighted pre-selection population,
+    # u = m + s g(phi): "per_pixel" s_e = -Cov(m_e, g_e) / Var(g_e) per amplitude entry, "pooled" one s per amplitude
+    # field (summed moments). Var(g_e) unresolved in float32 -> s_e = 0; no clipping (any fixed s is exact). After TNG
+    # stage 1: the full shear's coupling slowed the prior-dominated levels 20-50x (history). The amplitude walls
+    # keep the rejection rule (review). s is the kernel's strength argument, stored with the metric and in replay
+    # records; its diagnostics (quantiles, neighbour differences, root-family split halves) go to the stage record.
+    shear_strength: str = "full"
     dense_max_ndim: int = 2000
     # metric="affine_scalable" (extension, 2026-11-18; design todo/physical_kernel.md § Scalable metric): the
     # structured, exactly invertible form of the affine metric for large grids (spased.dev.scalable_metric):
@@ -207,6 +216,8 @@ class SMCSettings:
             raise ValueError("max_collisions: None, 'ndim' or an int >= 0")
         if self.step_limit != "off" and self.pretuning != "buchholz_pr":
             raise ValueError("step_limit needs pretuning='buchholz_pr' (it limits the pilot-derived distribution)")
+        if self.shear_strength != "full" and not self.amplitude_shear:
+            raise ValueError("shear_strength other than 'full' needs amplitude_shear=True")
         if self.amplitude_shear and self.metric not in ("affine_dense", "affine_scalable"):
             raise ValueError("amplitude_shear needs metric='affine_dense' or 'affine_scalable' "
                              "(coordinates='physical_reflective')")
@@ -641,10 +652,30 @@ def _continuity_dense(target, d):
     return pk.continuity_dense(target.get("metric_parts"), d)
 
 
-def _make_affine_reflective_hmc(target, div_thr, max_collisions, shear=False):
+def _make_affine_reflective_hmc(target, div_thr, max_collisions, shear=False, strength_arg=False):
     """The shared affine reflective kernel (:func:`spased.dev.physical_kernel.make_affine_kernel`) on the target's
-    space, one metric and beta for all chains (an SMC stage). VALIDATION ONLY (dense)."""
-    return pk.make_affine_kernel(_space(target, shear), div_thr, max_collisions)
+    space, one metric and beta for all chains (an SMC stage). VALIDATION ONLY (dense). ``strength_arg``: the
+    metric tuple's third element is the stage's shear strength."""
+    return pk.make_affine_kernel(_space(target, shear), div_thr, max_collisions, strength_arg=strength_arg)
+
+
+def _stage_strength(target, s, st, pend):
+    """The stage's shear strength (None for the full shear) from the weighted pre-selection population, with its
+    diagnostics (:func:`spased.dev.physical_kernel.shear_strength`; split halves by root-family parity)."""
+    if not s.amplitude_shear or s.shear_strength == "full":
+        return None, None
+    import time as _t
+    t0 = _t.perf_counter()
+    logW = np.asarray(pend["logW"], np.float64)
+    W = np.exp(logW - logW.max())
+    stc = (target.get("metric_parts") or {}).get("structure")
+    grid = None if stc is None else (int(stc["n_y"]), int(stc["n_x"]))
+    roots = st.get("roots")
+    groups = None if roots is None else np.asarray(roots) % 2
+    sv, info = pk.shear_strength(_space(target, True), st["theta"], W, kind=s.shear_strength, groups=groups,
+                                 grid_shape=grid, batch=s.batch_size)
+    info["seconds"] = _t.perf_counter() - t0
+    return sv, info
 
 
 def _affine_dense_metric(target, s, st, pend):
@@ -652,8 +683,12 @@ def _affine_dense_metric(target, s, st, pend):
     (:func:`spased.dev.physical_kernel.build_affine_metric`; design §9 + review), in the kernel's coordinates
     (with ``amplitude_shear``: the luminosity shear)."""
     logW = np.asarray(pend["logW"], np.float64)
-    return pk.build_affine_metric(_space(target, s.amplitude_shear), st["theta"], np.exp(logW - logW.max()),
-                                  pend["beta_new"], max_ndim=s.dense_max_ndim)
+    sv, sinfo = _stage_strength(target, s, st, pend)
+    met, info = pk.build_affine_metric(_space(target, s.amplitude_shear), st["theta"], np.exp(logW - logW.max()),
+                                       pend["beta_new"], max_ndim=s.dense_max_ndim, strength=sv)
+    if sinfo is not None:
+        info["shear_strength"] = sinfo
+    return met, info
 
 
 def _write_replay(s, stage, pend, P):
@@ -669,6 +704,8 @@ def _write_replay(s, stage, pend, P):
     if s.metric == "affine_scalable":                        # the build moments (the metric is rebuilt from them)
         rec["c"] = np.asarray(pend["metric"][1], np.float64)
         rec["Ca"] = np.asarray(pend["metric_info"]["Ca"], np.float64)
+        if s.amplitude_shear and s.shear_strength != "full":    # the stage's shear strength (not rebuildable)
+            rec["strength"] = np.asarray(pend["metric"][2], np.float32)
     else:
         rec["metric"] = pend["metric"]
     with open(os.path.join(s.replay_dir, f"stage_{int(stage):03d}.pkl"), "wb") as f:
@@ -689,7 +726,7 @@ def replay_stage(target, s, path):
     stage, M = rec["stage"], len(rec["seed_theta"])
     if "Ca" in rec:
         metric = _affine_scalable_metric(target, s, None, {"beta_new": rec["beta"]},
-                                         moments=(rec["c"], rec["Ca"]))[0]
+                                         moments=(rec["c"], rec["Ca"]), strength=rec.get("strength"))[0]
     else:
         metric = rec["metric"]
     kern = _kernel(target, s, rec["band"], s.slices)
@@ -706,7 +743,7 @@ def replay_stage(target, s, path):
     return np.stack(out_th, axis=1), np.stack(out_V, axis=1)
 
 
-def _make_scalable_reflective_hmc(target, div_thr, max_collisions, kind, patch, shear):
+def _make_scalable_reflective_hmc(target, div_thr, max_collisions, kind, patch, shear, strength_arg=False):
     """The shared affine reflective kernel with the scalable metric's operations
     (:func:`spased.dev.scalable_metric.make_structured_ops`), one metric and beta for all chains."""
     from .scalable_metric import make_structured_ops
@@ -715,21 +752,30 @@ def _make_scalable_reflective_hmc(target, div_thr, max_collisions, kind, patch, 
     if st_ is None:
         raise ValueError("metric='affine_scalable': the target has no metric_parts['structure'] (scene targets "
                          "build it; test targets: spased.dev.scalable_metric.make_structure)")
-    return pk.make_affine_kernel(space, div_thr, max_collisions, ops_fn=make_structured_ops(st_, kind, patch))
+    return pk.make_affine_kernel(space, div_thr, max_collisions, ops_fn=make_structured_ops(st_, kind, patch),
+                                 strength_arg=strength_arg)
 
 
-def _affine_scalable_metric(target, s, st, pend, moments=None):
-    """The stage's scalable metric from the weighted pre-selection population (or from stored build moments):
-    :func:`spased.dev.scalable_metric.build_structured_metric`, arrays kept as float32 NumPy (checkpointed)."""
+def _affine_scalable_metric(target, s, st, pend, moments=None, strength=None):
+    """The stage's scalable metric from the weighted pre-selection population (or from stored build moments and,
+    with an adaptive shear, the stored strength): :func:`spased.dev.scalable_metric.build_structured_metric`,
+    arrays kept as float32 NumPy (checkpointed). With an adaptive shear the strength is estimated first
+    (:func:`_stage_strength`) and is the tuple's third element."""
     from .scalable_metric import build_structured_metric
+    sinfo = None
     if moments is None:
         logW = np.asarray(pend["logW"], np.float64)
         theta, W = st["theta"], np.exp(logW - logW.max())
+        strength, sinfo = _stage_strength(target, s, st, pend)
     else:
         theta = W = None
+        if s.amplitude_shear and s.shear_strength != "full" and strength is None:
+            raise ValueError("_affine_scalable_metric: an adaptive shear needs the stage's stored strength")
     (M, c, u), info = build_structured_metric(_space(target, s.amplitude_shear), theta, W, pend["beta_new"],
                                               kind=s.scalable_kind, patch=int(s.scalable_patch), moments=moments,
-                                              map_batch=s.batch_size)
+                                              map_batch=s.batch_size, strength=strength)
+    if sinfo is not None:
+        info["shear_strength"] = sinfo
     M = {k_: np.asarray(v, np.float32) for k_, v in M.items()}
     return (M, np.asarray(c, np.float32), np.asarray(u, np.float32)), info
 
@@ -847,12 +893,13 @@ def _compiled(target, name, k=None, slices=False, div_thr=1000.0):
         fn = jax.jit(jax.vmap(target["V_theta"]))
     elif name == "rhmc":
         fn = _make_reflective_hmc(target, div_thr)
-    elif name in ("arhmc", "arhmc_shear"):
-        fn = _make_affine_reflective_hmc(target, div_thr, None if k is None else int(k), shear=name == "arhmc_shear")
-    elif name.startswith("srhmc:"):                            # "srhmc:<kind>:<patch>:<shear 0/1>"
+    elif name in ("arhmc", "arhmc_shear", "arhmc_shear_s"):
+        fn = _make_affine_reflective_hmc(target, div_thr, None if k is None else int(k),
+                                         shear=name != "arhmc", strength_arg=name == "arhmc_shear_s")
+    elif name.startswith("srhmc:"):                            # "srhmc:<kind>:<patch>:<shear 0 / 1 / s (adaptive)>"
         _, kind, patch, shear = name.split(":")
         fn = _make_scalable_reflective_hmc(target, div_thr, None if k is None else int(k), kind, int(patch),
-                                           shear == "1")
+                                           shear != "0", strength_arg=shear == "s")
     elif name == "cslice":
         fn = _make_collective_slice(target, int(k))
     elif name == "jvp":
@@ -878,8 +925,9 @@ def _kernel(target, s, k, slices):
     if s.coordinates == "physical_reflective":
         if s.metric in ("affine_dense", "affine_scalable"):
             cap = int(target["ndim"]) if s.max_collisions == "ndim" else s.max_collisions
-            name = ("arhmc_shear" if s.amplitude_shear else "arhmc") if s.metric == "affine_dense" else \
-                f"srhmc:{s.scalable_kind}:{int(s.scalable_patch)}:{int(bool(s.amplitude_shear))}"
+            sh_ = ("0" if not s.amplitude_shear else "1" if s.shear_strength == "full" else "s")
+            name = ({"0": "arhmc", "1": "arhmc_shear", "s": "arhmc_shear_s"}[sh_] if s.metric == "affine_dense"
+                    else f"srhmc:{s.scalable_kind}:{int(s.scalable_patch)}:{sh_}")
             return _compiled(target, name, cap, False, s.divergence_threshold)
         return _compiled(target, "rhmc", None, False, s.divergence_threshold)
     return _compiled(target, "hmc", k, slices, s.divergence_threshold)

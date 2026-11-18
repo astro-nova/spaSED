@@ -1,5 +1,5 @@
 # Read-only implementation audit after smc_standalone_toy_cell.py [S8] setup.
-# Needs target, st8, pd8, th8, S8_ARMS. Uses the SAME pending stage and seeds.
+# Needs target, st8, pd8, th8, S8_ARMS (and model for [SA3]). Uses the SAME pending stage and seeds.
 # No sampling, retuning, checkpoint writes, or changes to the target.
 # Run on the machine holding the TNG checkpoint; JAX is required.
 # Finite-difference steps below are diagnostic probes, not sampler settings.
@@ -145,6 +145,62 @@ sa_report["zero_length_transition"] = {
     "accepted": int(np.sum(sa_zero[5])),
 }
 print(json.dumps(sa_report, indent=2))
+
+# %% [SA3] direct check of the coupling (review 2026-11-18): the logmass continuity energy along galaxy-wide moves.
+# For each non-amplitude field with a galaxy-wide direction (uniform shift of the field) and each seed: move the field
+# by +/- delta (the weighted pre-selection population's sd of that field's grid mean: the size of move the collective
+# metric proposes), clipped to the box (the same phi' for both coordinates). Without the shear logmass is unchanged
+# (Delta E = 0 by construction). In the shear coordinates at fixed w, m'' = m - (g(phi') - g(phi)): report the
+# logmass continuity energy change Delta E (nats; the prior's own neighbour terms, 4-neighbour as in ContinuityPrior),
+# the logmass pixels pushed out of their box, and the sd of neighbour differences of Delta g against sigma_logmass.
+# A uniform shift leaves the moved field's own continuity energy unchanged, so the coordinates differ only by this.
+_sp = getattr(model.spatial_priors, "priors", model.spatial_priors)
+_cp = next(p_ for p_ in _sp if type(p_).__name__ == "ContinuityPrior")
+sa_ny, sa_nx = int(sa_structure["n_y"]), int(sa_structure["n_x"])
+sa_q_m = np.broadcast_to(np.asarray(_cp.precision("logmass", model.layout), float).reshape(-1)[0]
+                         if np.size(_cp.precision("logmass", model.layout)) == 1
+                         else np.asarray(_cp.precision("logmass", model.layout), float).reshape(sa_ny, sa_nx),
+                         (sa_ny, sa_nx))
+sa_m_idx = np.arange(model.layout.ndim)[model.layout.theta_index["logmass"]]
+assert np.array_equal(np.sort(sa_m_idx), np.sort(sa_idx)), "SA3 assumes logmass is the only sheared amplitude"
+
+
+def sa_cont_energy(m):
+    f = m.reshape(sa_ny, sa_nx)
+    return 0.5 * (np.sum(sa_q_m[1:, :] * (f[1:, :] - f[:-1, :]) ** 2)
+                  + np.sum(sa_q_m[:, 1:] * (f[:, 1:] - f[:, :-1]) ** 2))
+
+
+sa_D = np.asarray(target["collective"]["directions"], float)
+sa_names = list(target["collective"]["names"])
+sa_Wp = np.exp(np.asarray(pd8["logW"], float) - np.max(pd8["logW"]))
+sa_Wp /= sa_Wp.sum()
+sa_Cpop = np.asarray(st8["theta"], np.float64) @ (sa_D / sa_D.sum(axis=1, keepdims=True)).T
+sa_sd = np.sqrt(np.maximum(sa_Wp @ (sa_Cpop - sa_Wp @ sa_Cpop) ** 2, 0.0))
+sa_gb = jax.jit(jax.vmap(lambda th: pk.shear_offset(sa_space, th)))
+sa_g0 = np.asarray(sa_gb(jnp.asarray(th8)), float)
+sa_E0 = np.array([sa_cont_energy(sa_original[i, sa_m_idx]) for i in range(len(th8))])
+sa_report["collective_coupling"] = {}
+for k, name in enumerate(sa_names):
+    d_k = sa_D[k] > 0
+    if np.any(d_k[sa_idx]) or d_k.sum() < 2:
+        continue                                         # the amplitude's own level, or a shared value
+    for sign in (1.0, -1.0):
+        th_p = np.clip(sa_original + sign * sa_sd[k] * d_k[None, :], sa_lo, sa_hi).astype(np.float32)
+        dg = np.asarray(sa_gb(jnp.asarray(th_p)), float) - sa_g0
+        m_pp = sa_original[:, sa_m_idx] - dg
+        dE = np.array([sa_cont_energy(m_pp[i]) for i in range(len(th8))]) - sa_E0
+        out = np.sum((m_pp < sa_lo[sa_m_idx]) | (m_pp > sa_hi[sa_m_idx]), axis=1)
+        dgf = dg.reshape(-1, sa_ny, sa_nx)
+        nd = np.concatenate([(dgf[:, 1:, :] - dgf[:, :-1, :]).reshape(len(th8), -1),
+                             (dgf[:, :, 1:] - dgf[:, :, :-1]).reshape(len(th8), -1)], axis=1)
+        sa_report["collective_coupling"][f"{name} {'+' if sign > 0 else '-'}{sa_sd[k]:.3g}"] = {
+            "delta_E_logmass_quantiles_5_50_95": np.percentile(dE, [5, 50, 95]).tolist(),
+            "logmass_pixels_out_of_box_mean": float(out.mean()), "seeds_with_any_out": int(np.sum(out > 0)),
+            "mean_abs_delta_g": float(np.mean(np.abs(dg))),
+            "neighbour_sd_delta_g_over_sigma_m": float(np.mean(np.std(nd, axis=1)) * np.sqrt(np.mean(sa_q_m))),
+        }
+print(json.dumps(sa_report["collective_coupling"], indent=2))
 
 # Diagnostic interpretation:
 # - Amplitude derivative must vanish; otherwise the declared triangular map is wrong.
