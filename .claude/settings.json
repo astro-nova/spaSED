@@ -62,7 +62,8 @@
       "Bash(python -m py_compile spased/models/initialization.py)",
       "Bash(python3 -m py_compile spased/dev/smc_mutation.py)",
       "Bash(sed -i 's/^  3\\\\. Optional: an independent-seed repeat of the toy SMC run \\(reproducibility, ~1.1 h GPU\\)\\\\.$/  3. Optional: an independent-seed toy SMC repeat \\(~1.1 h GPU\\). Parked \\(table\\): ridge-window test; 2-D ridge map./' todo/new_plan.md)",
-      "Bash(sed -i '/^  Parked \\(table\\): the ridge-window fixed-β test; the 2-D ridge map\\\\.$/d' todo/new_plan.md)"
+      "Bash(sed -i '/^  Parked \\(table\\): the ridge-window fixed-β test; the 2-D ridge map\\\\.$/d' todo/new_plan.md)",
+      "Bash(python -m py_compile spased/fitting/stages.py tests/test_pipeline.py)"
     ]
   }
 }

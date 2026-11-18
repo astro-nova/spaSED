@@ -1,7 +1,7 @@
 # === QR1: QSOGenAGN resolution check on the fit grid (agent, 2026-11-18; not run) ===
 # V1 "resolution" of todo/qsogen_integration.md. Same-grid parity is done (tests/test_qsogen_agn.py passed); this
 # asks whether the chosen SPS wavelength grid samples QSOGen's spectrum finely enough for the band fluxes.
-#   Grid: the scene's own trimmed fit grid (model._trimmed_spectral_model on the notebook's sm and obs_list), with
+#   Grid: the scene's own trimmed fit grid (model._trimmed_spectral_model on the notebook's sm and observations), with
 #         QSOGenAGN set up on the full sm grid first and copied as restrict_wave does (full-grid window anchors).
 #   Reference: the same model on a fine grid = union of the template nodes, the filter nodes / (1+z) and the fit grid
 #         inside the bands' rest range, each interval subdivided K times. QSOGen's own definition of the spectrum
@@ -17,7 +17,8 @@
 #         be much smaller than the fit-grid error, else increase K.
 #   D1 note: QSOGen shape parameters are fixed here as in the setup; if D1 frees some (bbnorm, line scale, windows),
 #         rerun with those added to PRIORS_EXTRA (the windows' edges move with the grid; QSOGen's index windows).
-# Needs: the notebook setup with TAG == 'agn' and AGN_MODEL == 'qsogen' (sm, params, obs_list, model). CPU, minutes.
+# Needs: the notebook setup with TAG == 'agn' and AGN_MODEL == 'qsogen' (sm, params, model, and an ObservationSet
+# `obs` + `grid`, or an obs_list of model-grid ImageObservations). CPU, minutes.
 # Output: qsogen_resolution_agn.pkl.
 import copy
 import pickle
@@ -40,15 +41,23 @@ zred = float(np.ravel(params["zred"]["init"])[0])
 qso = next(c for c in sm.components if type(c).__name__ == "QSOGenAGN")
 dust = next(c for c in sm.components if type(c).__name__ == "DustAttenuation")
 igm = next((c for c in sm.components if type(c).__name__ == "IGMAbsorption"), None)
-band_names = [getattr(o, "name", None) or o._filter.name for o in obs_list]
-floors = np.array([float(o.error_floor or 0.0) for o in obs_list])
+# model-grid observations: from the notebook's ObservationSet `obs` (pipeline set-up), else an obs_list of
+# ImageObservations (older set-up)
+if "obs" in globals() and hasattr(obs, "prepare"):
+    qr_obs = obs.prepare(grid)
+else:
+    qr_obs = list(obs_list)
+if not all(hasattr(o, "_filter") for o in qr_obs):
+    raise TypeError("need model-grid ImageObservations: an ObservationSet `obs` (+ `grid`) or such an obs_list")
+band_names = [getattr(o, "name", None) or o._filter.name for o in qr_obs]
+floors = np.array([float(o.error_floor or 0.0) for o in qr_obs])
 
 # --- [1] grids -----------------------------------------------------------------------------------------------
-fit = model._trimmed_spectral_model(sm, obs_list, zred, False)
+fit = model._trimmed_spectral_model(sm, qr_obs, zred, False)
 fit_wave = np.asarray(sm.wave if fit is None else fit.wave, dtype=float)
 print(f"fit grid: {fit_wave.size} points, {fit_wave.min():.0f}-{fit_wave.max():.0f} AA rest (z = {zred:g})")
 
-filt = [(np.asarray(o._filter.wavelength, float), np.asarray(o._filter.transmission, float)) for o in obs_list]
+filt = [(np.asarray(o._filter.wavelength, float), np.asarray(o._filter.transmission, float)) for o in qr_obs]
 rest_lo = min(w[t > 0].min() for w, t in filt) / (1 + zred)
 rest_hi = max(w[t > 0].max() for w, t in filt) / (1 + zred)
 
@@ -112,7 +121,7 @@ fixed = {n: float(np.ravel(s["init"])[0]) for n, s in params.items()
 fixed["log_lagn_5500"] = 10.0          # linear in the amplitude; any value
 print("drawn:", {n: (round(float(v.min()), 3), round(float(v.max()), 3)) for n, v in draws.items()})
 
-flux = {k: np.zeros((N_DRAWS, len(obs_list))) for k in models}
+flux = {k: np.zeros((N_DRAWS, len(qr_obs))) for k in models}
 for i0 in tqdm(range(0, N_DRAWS, CHUNK), desc="QR1 band fluxes"):
     sl = slice(i0, min(i0 + CHUNK, N_DRAWS))
     n = sl.stop - sl.start

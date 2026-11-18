@@ -379,6 +379,15 @@ def test_pipeline_single_region_with_resume(toy, tmp_path, monkeypatch):
     again = load_result(wd, 6)
     np.testing.assert_array_equal(again.samples(), th)
     assert sample(disc).created == fit.created           # read back, not recomputed
+    # rerun=True recomputes with unchanged inputs and keeps the earlier outputs as a revision
+    n_rev = len(os.listdir(os.path.join(wd, "revisions"))) if os.path.isdir(
+        os.path.join(wd, "revisions")) else 0
+    fit2 = sample(disc, rerun=True)
+    assert fit2.created != fit.created and fit2.complete
+    disc2 = explore(adapted, rerun=True)
+    assert disc2.created != disc.created and disc2.status == "finished"
+    assert not os.path.exists(os.path.join(wd, "06_sampling.h5"))    # archived with stage 5
+    assert len(os.listdir(os.path.join(wd, "revisions"))) == n_rev + 2
 
 
 def _fake_sets(trajs, n_sets):

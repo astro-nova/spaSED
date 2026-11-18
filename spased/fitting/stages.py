@@ -22,6 +22,12 @@ Each call returns a :class:`~spased.fitting.results.Result` with a
   change is reported. Changed discovery rules re-run only the discovery
   analysis of stage 5 on the stored exploration runs; changed probability
   rules re-run stage 6. Changed plotting selections only re-render.
+- ``rerun=True`` recomputes a stage with unchanged inputs: its outputs and
+  those of every later stage go to ``revisions/`` as above. Stages 1-4
+  start from scratch (stage 4 with a new engine); stage 5 restarts from the
+  frozen end of warmup; stage 6 recomputes the probabilities with fresh
+  restricted runs while the exploration ladder continues from where it is
+  (``explore(..., rerun=True)`` resets the ladder too).
 
 ``config=None`` inherits the configuration saved with the previous stage.
 The numerical method underneath is the global replica-exchange sampler
@@ -140,6 +146,12 @@ def _archive(workdir, stages, copy=False, note=""):
     return dest
 
 
+def _rerun(workdir, stage):
+    """``rerun=True`` of stages 1-4: archive ``stage`` and every later stage
+    (stage 4 also moves the engine, so warmup starts over)."""
+    _archive(workdir, range(stage, 7), note=f"Rerun of stage {stage} requested.")
+
+
 def _saved(workdir, stage):
     try:
         return load_result(workdir, stage)
@@ -218,7 +230,7 @@ def _validate_model_values(model):
                 raise ValueError(f"fixed parameter {name!r} has non-finite values")
 
 
-def prepare_model(observations, *, model, workdir, emulator, config=None):
+def prepare_model(observations, *, model, workdir, emulator, config=None, rerun=False):
     """Stage 1: validate and save the data, the model and the emulator.
 
     Parameters
@@ -236,6 +248,9 @@ def prepare_model(observations, *, model, workdir, emulator, config=None):
         model's components, fixed values, bounds and filters; ``"none"``:
         fit the full spectral model.
     config : PipelineConfig, optional
+    rerun : bool
+        Recompute even when the inputs match the saved result; every
+        stage's earlier outputs go to ``revisions/``.
 
     Returns
     -------
@@ -261,6 +276,8 @@ def prepare_model(observations, *, model, workdir, emulator, config=None):
                                          _section(cfg, "emulator"),
                                          cfg.basic.integrated_error_floor),
               "emulator_choice": choice}
+    if rerun:
+        _rerun(workdir, 1)
     old = _reuse(workdir, 1, inputs, "data, model or emulator choice")
     if old is not None and old.execution_finished:
         model.emulator = old._model.emulator
@@ -356,7 +373,7 @@ def prepare_model(observations, *, model, workdir, emulator, config=None):
 # stage 2
 # ---------------------------------------------------------------------------
 
-def fit_integrated(model_result, *, source="fit", config=None):
+def fit_integrated(model_result, *, source="fit", config=None, rerun=False):
     """Stage 2: the integrated (one-zone) fit, a compatible saved one, or an
     explicit skip.
 
@@ -368,6 +385,9 @@ def fit_integrated(model_result, *, source="fit", config=None):
         saved ``02_integrated`` result (``.h5`` or its restart pickle) of
         the same data, aperture, model and priors; ``None``: skip (stage 3
         then needs ``method="custom"`` or ``"configured"``).
+    rerun : bool
+        Recompute even when the inputs match the saved result (stages 2-6
+        go to ``revisions/``).
     """
     _check_previous(model_result, ModelResult, "fit_integrated")
     if not model_result.checks_passed:
@@ -383,6 +403,8 @@ def fit_integrated(model_result, *, source="fit", config=None):
                                          cfg.basic.integrated_error_floor, cfg.basic.seed,
                                          src),
               "model": model_result.inputs["fingerprint"]}
+    if rerun:
+        _rerun(workdir, 2)
     old = _reuse(workdir, 2, inputs, "integrated settings, priors or source")
     if old is not None and old.execution_finished:
         old.config = cfg
@@ -533,7 +555,7 @@ def _custom_theta(model, values):
 
 
 def initialize_model(model_result, integrated_result=None, *, method="dynesty_best_fit",
-                     init_values=None, config=None):
+                     init_values=None, config=None, rerun=False):
     """Stage 3: the starting state(s) of the sampler.
 
     Methods
@@ -556,6 +578,9 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
     Every start is validated (shapes, finite values, prior support) before
     refinement; ``BasicConfig.refine_amplitudes=False`` keeps supplied
     values exactly. The original and adjusted states are both saved.
+
+    ``rerun=True`` recomputes even when the inputs match the saved result
+    (stages 3-6 go to ``revisions/``).
     """
     from .integrated import lift, select_best_fit, select_representatives, fit_amplitudes
     _check_previous(model_result, ModelResult, "initialize_model")
@@ -581,6 +606,8 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
         model_result.inputs["fingerprint"],
         None if integrated_result is None else integrated_result.inputs["fingerprint"],
         method, vals, refine, _section(cfg, "initialization"), cfg.basic.seed)}
+    if rerun:
+        _rerun(workdir, 3)
     old = _reuse(workdir, 3, inputs, "method, initial values or refinement")
     if old is not None and old.execution_finished:
         old.config, old._model_result = cfg, model_result
@@ -714,7 +741,7 @@ def _engine(result, cfg, budget, init=None):
     return eng
 
 
-def warmup(initialization_result, *, config=None):
+def warmup(initialization_result, *, config=None, rerun=False):
     """Stage 4: adapt the sampler (preconditioner bands, ladder, step sizes,
     metric, integration times) from the initialization's starts, freeze it,
     and project the cost of exploration.
@@ -722,6 +749,9 @@ def warmup(initialization_result, *, config=None):
     One temperature ladder from the start(s) (used cyclically by the colder
     replicas; hotter ones start from exact prior draws). Every completed
     sweep of every temperature is saved in ``04_warmup.h5``.
+
+    ``rerun=True`` starts a new warmup with a new engine even when the
+    inputs match (stages 4-6 and the engine go to ``revisions/``).
     """
     from .jax_pt import project_pt_cost
     from .engine import _load
@@ -734,6 +764,8 @@ def warmup(initialization_result, *, config=None):
     inputs = {"fingerprint": fingerprint(initialization_result.inputs["fingerprint"],
                                          _section(cfg, "kernel", "preconditioners", "warmup",
                                                   "storage.checkpoint_every"), cfg.basic.seed)}
+    if rerun:
+        _rerun(workdir, 4)
     old = _reuse(workdir, 4, inputs, "starts, kernel, ladder or warmup settings")
     if old is not None and old.execution_finished:
         old.config, old._model_result = cfg, initialization_result.model_result
@@ -846,11 +878,15 @@ _RUN5_KEYS = {"n_explore", "disc_fractions", "n_disc_lanes", "n_disc", "disc_bur
 _UNCERTAINTY_KEYS = {"block", "n_boot"}
 
 
-def explore(warmup_result, *, config=None):
+def explore(warmup_result, *, config=None, rerun=False):
     """Stage 5: exploration ladder production, fixed-temperature discovery
     lanes, candidate solutions (kinetic sets), heating and confirmation
     lanes, the merge tree and frozen region definitions with held-out
-    validation. Relative probabilities are not determined here."""
+    validation. Relative probabilities are not determined here.
+
+    ``rerun=True`` restarts exploration from the frozen end of warmup even
+    when the inputs match (stages 5-6 go to ``revisions/``, which also keeps
+    a copy of the engine state)."""
     from .engine import _load, _n_rec
     _check_previous(warmup_result, WarmupResult, "explore")
     cfg = _config(config, warmup_result)
@@ -863,15 +899,15 @@ def explore(warmup_result, *, config=None):
     changed, new = _engine_settings_change(eng, cfg)
     changed5 = changed & (_SPLIT_KEYS | _RUN5_KEYS)
     if old is not None and old.inputs.get("fingerprint") == inputs["fingerprint"] \
-            and old.execution_finished and not changed5:
+            and old.execution_finished and not changed5 and not rerun:
         old.config, old._model_result = cfg, warmup_result.model_result
         print("[5/6] the saved stage-5 result matches these inputs: loaded")
         budget.close()
         return old
-    if changed5 & _RUN5_KEYS:
-        _archive(workdir, [5, 6], note=f"Exploration run settings changed "
-                                       f"({sorted(changed5 & _RUN5_KEYS)}): exploration restarts "
-                                       "from the end of warmup.")
+    if rerun or changed5 & _RUN5_KEYS:
+        why = ("Rerun of stage 5 requested" if rerun else
+               f"Exploration run settings changed ({sorted(changed5 & _RUN5_KEYS)})")
+        _archive(workdir, [5, 6], note=f"{why}: exploration restarts from the end of warmup.")
         _reset_to_warmup_end(eng)
         eng.S.update(new)
         eng.save()
@@ -990,7 +1026,7 @@ def _candidates(eng):
     return cand, readiness, eng.partition_summary()
 
 
-def sample(exploration_result, *, config=None, extend_prod=None):
+def sample(exploration_result, *, config=None, extend_prod=None, rerun=False):
     """Stage 6: region probabilities (restricted calculations where the
     exploration ladder falls short), the combined weighted posterior or an
     explicit conditional result, stability across sampling windows,
@@ -999,8 +1035,15 @@ def sample(exploration_result, *, config=None, extend_prod=None):
     ``extend_prod``: explicitly extend a finished calculation by this many
     fresh production sweeps per settled part (the previous result is kept
     under ``revisions/``).
+
+    ``rerun=True``: recompute the probabilities even when the inputs match,
+    with fresh restricted runs (the previous result is kept under
+    ``revisions/``). The exploration ladder is shared with stage 5 and
+    continues from where it is; ``explore(..., rerun=True)`` resets it.
     """
     _check_previous(exploration_result, ExplorationResult, "sample")
+    if rerun and extend_prod:
+        raise ValueError("sample: give either rerun=True or extend_prod, not both")
     if exploration_result.assessment and \
             exploration_result.assessment["decision"] == "cannot continue":
         raise RuntimeError("stage 5 cannot continue: " + exploration_result.assessment["reason"])
@@ -1014,12 +1057,21 @@ def sample(exploration_result, *, config=None, extend_prod=None):
     changed, new = _engine_settings_change(eng, cfg)
     changed6 = changed - _SPLIT_KEYS - _RUN5_KEYS
     if old is not None and old.inputs.get("fingerprint") == inputs["fingerprint"] \
-            and old.execution_finished and not extend_prod and not changed6:
+            and old.execution_finished and not extend_prod and not changed6 and not rerun:
         old.config, old._model_result = cfg, exploration_result.model_result
         print("[6/6] the saved stage-6 result matches these inputs: loaded")
         budget.close()
         return old
-    if changed6 - _UNCERTAINTY_KEYS and "parts" in eng.ST:
+    from .engine import _STAGES
+    if rerun:
+        _archive(workdir, [6], copy=True, note="Rerun of stage 6 requested: the probabilities "
+                                               "are recomputed with fresh restricted runs.")
+        if _STAGES.index(eng.ST["stage"]) >= _STAGES.index("estimate"):
+            eng.restart("estimate", {k: new[k] for k in changed6})
+        else:                                     # stage 6 has not started: nothing to discard
+            eng.S.update({k: new[k] for k in changed6})
+            eng.save()
+    elif changed6 - _UNCERTAINTY_KEYS and "parts" in eng.ST:
         _archive(workdir, [6], copy=True, note=f"Probability rules changed "
                                                f"({sorted(changed6)}): stage 6 reruns.")
         eng.restart("estimate", {k: new[k] for k in changed6})
