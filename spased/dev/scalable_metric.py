@@ -946,7 +946,7 @@ def _base_ops(st, kind, M, patch=2):
 
 
 def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts=False, seed=0, patch=2,
-                            decouple=True, decouple_max_error=None):
+                            decouple=True, decouple_max_error=None, moments=None):
     """The scalable metric of a stage from weighted samples ``theta`` ``(n, ndim)`` (physical) with ``weights``
     ``(n,)`` at temperature ``beta``, for a space whose ``metric_parts["structure"]`` is a :func:`make_structure`.
     Returns ``((M, c, zeros(1)), info)`` like :func:`spased.dev.physical_kernel.build_affine_metric` (M a pytree of
@@ -954,8 +954,10 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     diagnostics: H0 / H_bar applies at this stage). ``patch`` (M1 only): the cell size, 2 = the finest
     aggregation; larger only when the dense coarse factor (2 n_c^2 floats) does not fit (a cost setting).
     ``decouple``: the collective decoupling (:func:`collective_decoupling`; ``decouple_max_error`` its stopping rule,
-    None = the float32 floor, pending the user's choice). No jitter: a block that is not numerically positive
-    definite raises :class:`SMCStop`."""
+    None = the float32 floor, pending the user's choice). ``moments``: ``(c, C_a)`` in place of the population
+    (``theta`` and ``weights`` are then ignored): everything else depends only on them, so a stage's metric can be
+    rebuilt from its replay record. No jitter: a block that is not numerically positive definite raises
+    :class:`SMCStop`."""
     if kind not in KINDS:
         raise ValueError(f"scalable metric: kind must be one of {KINDS}")
     st = (space.get("metric_parts") or {}).get("structure")
@@ -964,10 +966,13 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     dtype = _float_dtype()
     t_all = time.perf_counter()
     times = {}
-    W = np.asarray(weights, np.float64).reshape(-1)
-    W = W / W.sum()
     t0 = time.perf_counter()
-    c, Ca = _population_moments(space, st, theta, W)
+    if moments is None:
+        W = np.asarray(weights, np.float64).reshape(-1)
+        W = W / W.sum()
+        c, Ca = _population_moments(space, st, theta, W)
+    else:
+        c, Ca = np.asarray(moments[0], np.float64).reshape(-1), np.asarray(moments[1], np.float64)
     ev = np.linalg.eigvalsh(Ca)
     if not (np.all(np.isfinite(ev)) and ev.min() > _RANK_TOL * ev.max()):
         raise SMCStop(f"scalable metric: population covariance of the collective coordinates is not numerically "
@@ -1046,7 +1051,7 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     times["total"] = time.perf_counter() - t_all
     info = {"kind": f"structured {kind}", "fallback": None, "version": SCALABLE_VERSION, "beta": float(beta),
             "collective_eigenvalues": ev.tolist(), "collective_condition": float(ev.max() / ev.min()),
-            "build_seconds": times, "decoupling": rep_dec, **loc, **rep_k}
+            "build_seconds": times, "decoupling": rep_dec, "Ca": Ca.tolist(), "patch": int(patch), **loc, **rep_k}
     if st["pixel_phot"] is not None:
         wp = (space.get("metric_parts") or {}).get("weighted_predictions")
         if wp is not None:

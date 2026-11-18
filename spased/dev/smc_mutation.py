@@ -65,11 +65,11 @@ __all__ = ["SMCSettings", "make_target", "scene_target", "run_smc", "final_popul
            "affine_reflect_drift", "affine_dense_covariance", "physical_kernel",
            "load_checkpoint", "mchain_autocovariance", "tau_geyer_ims", "tau_tukey_hanning",
            "median_regression_slope", "pretune_update", "pilot_step_limit", "limit_step_distribution",
-           "ALGORITHM_VERSION"]
+           "replay_stage", "ALGORITHM_VERSION"]
 
 ALGORITHM_VERSION = "2026-11-17c"
 
-_SWITCHES = {"metric": ("diagonal", "structured", "collective", "affine_dense"),
+_SWITCHES = {"metric": ("diagonal", "structured", "collective", "affine_dense", "affine_scalable"),
              "variance": ("geyer_ims", "tukey_hanning"),
              "pretuning": ("buchholz_pr", "fixed"),
              "seed_selection": ("multinomial", "systematic"),
@@ -171,6 +171,19 @@ class SMCSettings:
     # (design todo/physical_kernel.md).
     amplitude_shear: bool = False
     dense_max_ndim: int = 2000
+    # metric="affine_scalable" (extension, 2026-11-18; design todo/physical_kernel.md § Scalable metric): the
+    # structured, exactly invertible form of the affine metric for large grids (spased.dev.scalable_metric):
+    # scalable_kind "m1" (per-pixel blocks + the exact coarse level of scalable_patch x scalable_patch cells; leading
+    # after the toy geometry, review 2026-11-18), "b0" (DCT benchmark) or "m2" (CDF 5/3 lifting; parked); the
+    # completion, collective correction and collective decoupling always on (the regression was the toy's dominant
+    # error). scalable_patch 2: the finest aggregation (larger only for memory: a cost setting). The decoupling's CG
+    # stopping rule is provisional (the float32 floor; the user's choice pending).
+    scalable_kind: str = "m1"
+    scalable_patch: int = 2
+    # replay_dir (tests and development runs only, user 2026-11-18; never in the pipeline): a directory receiving one
+    # stage_NNN.npz per committed stage with what replays its chains exactly (seed states, the metric or, for
+    # affine_scalable, its build moments, the step distribution, beta, P): replay_stage(). Off when None.
+    replay_dir: Optional[str] = None
     metric_rank: int = 16
     metric_cutoff: float = 2.0
     metric_max_stretch: float = 30.0
@@ -184,19 +197,23 @@ class SMCSettings:
         for k, allowed in _SWITCHES.items():
             if getattr(self, k) not in allowed:
                 raise ValueError(f"{k}={getattr(self, k)!r}: one of {allowed}")
-        if self.coordinates == "physical_reflective" and (self.metric not in ("diagonal", "affine_dense")
-                                                          or self.slices):
-            raise ValueError("coordinates='physical_reflective' supports metric='diagonal' or 'affine_dense' and no "
-                             "radial slices; collective slices and independence proposals are allowed")
+        if self.coordinates == "physical_reflective" and (
+                self.metric not in ("diagonal", "affine_dense", "affine_scalable") or self.slices):
+            raise ValueError("coordinates='physical_reflective' supports metric='diagonal', 'affine_dense' or "
+                             "'affine_scalable' and no radial slices; collective slices and independence proposals "
+                             "are allowed")
         if self.max_collisions is not None and not (self.max_collisions == "ndim" or (
                 not isinstance(self.max_collisions, str) and int(self.max_collisions) >= 0)):
             raise ValueError("max_collisions: None, 'ndim' or an int >= 0")
         if self.step_limit != "off" and self.pretuning != "buchholz_pr":
             raise ValueError("step_limit needs pretuning='buchholz_pr' (it limits the pilot-derived distribution)")
-        if self.amplitude_shear and self.metric != "affine_dense":
-            raise ValueError("amplitude_shear needs metric='affine_dense' (coordinates='physical_reflective')")
-        if self.metric == "affine_dense" and self.coordinates != "physical_reflective":
-            raise ValueError("metric='affine_dense' needs coordinates='physical_reflective'")
+        if self.amplitude_shear and self.metric not in ("affine_dense", "affine_scalable"):
+            raise ValueError("amplitude_shear needs metric='affine_dense' or 'affine_scalable' "
+                             "(coordinates='physical_reflective')")
+        if self.metric in ("affine_dense", "affine_scalable") and self.coordinates != "physical_reflective":
+            raise ValueError(f"metric={self.metric!r} needs coordinates='physical_reflective'")
+        if self.scalable_kind not in ("m1", "m2", "b0") or int(self.scalable_patch) < 1:
+            raise ValueError("scalable_kind: 'm1', 'm2' or 'b0'; scalable_patch >= 1")
         if self.slices and self.variance != "tukey_hanning":
             raise ValueError("slices=True makes the mutation kernel nonreversible: Geyer's estimator does not apply; "
                              "set variance='tukey_hanning' (design §4)")
@@ -482,11 +499,11 @@ def scene_target(observations, model, sps, spatial_priors=None, preconditioners=
                        reference=extras["reference"],
                        extras={"preconditioners": extras["preconditioners"], "theta_ref": extras["theta_ref"]},
                        collective=collective_directions(model),
-                       metric_parts=_scene_metric_parts(observations, model, sps, sp),
+                       metric_parts=_scene_metric_parts(observations, model, sps, sp, with_structure=True),
                        shear=pk.scene_shear(observations, model, sps))
 
 
-def _scene_metric_parts(observations, model, sps, sp):
+def _scene_metric_parts(observations, model, sps, sp, with_structure=False):
     """The continuity structure (indices and precisions per smoothed parameter) and the weighted predictions as a
     function of physical theta (through the bijection and back, so it is the forward model at theta), for the
     affine metric. Other spatial priors' curvature (e.g. RadialDecayPrior) is not included."""
@@ -506,7 +523,11 @@ def _scene_metric_parts(observations, model, sps, sp):
 
     def wp(th):
         return jnp.concatenate([jnp.ravel(x) for x in lp.weighted_predictions(uncon(th))])
-    return {"continuity": cont, "weighted_predictions": wp}
+    parts = {"continuity": cont, "weighted_predictions": wp}
+    if with_structure:
+        from .scalable_metric import scene_structure
+        parts["structure"] = scene_structure(observations, model, sps, parts)
+    return parts
 
 
 def _band_index(target, beta):
@@ -635,6 +656,83 @@ def _affine_dense_metric(target, s, st, pend):
                                   pend["beta_new"], max_ndim=s.dense_max_ndim)
 
 
+def _write_replay(s, stage, pend, P):
+    """The stage's replay record (development / tests only): everything that replays its chains exactly."""
+    import os
+    os.makedirs(s.replay_dir, exist_ok=True)
+    d = pend["dist"]
+    rec = {"stage": int(stage), "beta": float(pend["beta_new"]), "P": int(P), "band": int(pend["band"]),
+           "seed_theta": np.asarray(pend["chain_theta"][0], np.float32),
+           "seed_V": np.asarray(pend["chain_V"][0], float),
+           "dist": {k_: np.asarray(v) for k_, v in d.items()}, "settings": s.to_dict(),
+           "independence": bool(pend.get("independence", False))}
+    if s.metric == "affine_scalable":                        # the build moments (the metric is rebuilt from them)
+        rec["c"] = np.asarray(pend["metric"][1], np.float64)
+        rec["Ca"] = np.asarray(pend["metric_info"]["Ca"], np.float64)
+    else:
+        rec["metric"] = pend["metric"]
+    with open(os.path.join(s.replay_dir, f"stage_{int(stage):03d}.pkl"), "wb") as f:
+        pickle.dump(rec, f, protocol=4)
+
+
+def replay_stage(target, s, path):
+    """Replay a committed stage's chains from its replay record (``SMCSettings.replay_dir``; development / tests):
+    the same seeds, metric (for affine_scalable rebuilt from the stored moments), step distribution, beta and keys.
+    Returns ``(theta (M, P, ndim), V (M, P))`` (chain-major; position 0 the seeds). HMC-only stages (no collective
+    slices, no independence proposals); ``s`` must equal the run's settings."""
+    with open(path, "rb") as f:
+        rec = pickle.load(f)
+    if rec["settings"] != s.to_dict():
+        raise ValueError("replay_stage: the settings differ from the run's")
+    if s.collective_slices or rec["independence"]:
+        raise NotImplementedError("replay_stage: HMC-only stages")
+    stage, M = rec["stage"], len(rec["seed_theta"])
+    if "Ca" in rec:
+        metric = _affine_scalable_metric(target, s, None, {"beta_new": rec["beta"]},
+                                         moments=(rec["c"], rec["Ca"]))[0]
+    else:
+        metric = rec["metric"]
+    kern = _kernel(target, s, rec["band"], s.slices)
+    d = rec["dist"]
+    th, V = rec["seed_theta"], rec["seed_V"]
+    out_th, out_V = [th], [V]
+    for j in range(1, rec["P"]):
+        idx = _rng(s, stage, _R_SWEEP, j).choice(len(d["p"]), size=M, p=d["p"])
+        out_h = _hmc_call(kern, _chain_keys(s, stage, _R_SWEEP_KEY, j, M), th, d["eps"][idx], d["L"][idx],
+                          rec["beta"], metric, s.batch_size)
+        th, V = np.asarray(out_h[0], np.float32), np.asarray(out_h[1], float)
+        out_th.append(th)
+        out_V.append(V)
+    return np.stack(out_th, axis=1), np.stack(out_V, axis=1)
+
+
+def _make_scalable_reflective_hmc(target, div_thr, max_collisions, kind, patch, shear):
+    """The shared affine reflective kernel with the scalable metric's operations
+    (:func:`spased.dev.scalable_metric.make_structured_ops`), one metric and beta for all chains."""
+    from .scalable_metric import make_structured_ops
+    space = _space(target, shear)
+    st_ = (space.get("metric_parts") or {}).get("structure")
+    if st_ is None:
+        raise ValueError("metric='affine_scalable': the target has no metric_parts['structure'] (scene targets "
+                         "build it; test targets: spased.dev.scalable_metric.make_structure)")
+    return pk.make_affine_kernel(space, div_thr, max_collisions, ops_fn=make_structured_ops(st_, kind, patch))
+
+
+def _affine_scalable_metric(target, s, st, pend, moments=None):
+    """The stage's scalable metric from the weighted pre-selection population (or from stored build moments):
+    :func:`spased.dev.scalable_metric.build_structured_metric`, arrays kept as float32 NumPy (checkpointed)."""
+    from .scalable_metric import build_structured_metric
+    if moments is None:
+        logW = np.asarray(pend["logW"], np.float64)
+        theta, W = st["theta"], np.exp(logW - logW.max())
+    else:
+        theta = W = None
+    (M, c, u), info = build_structured_metric(_space(target, s.amplitude_shear), theta, W, pend["beta_new"],
+                                              kind=s.scalable_kind, patch=int(s.scalable_patch), moments=moments)
+    M = {k_: np.asarray(v, np.float32) for k_, v in M.items()}
+    return (M, np.asarray(c, np.float32), np.asarray(u, np.float32)), info
+
+
 def _make_collective_slice(target, max_steps):
     """Vmapped slice sweep along given physical directions (an argument: they change per stage): all directions
     once, in a random order, Neal's stepping-out (``max_steps`` widths) and shrinkage, the tempered physical
@@ -750,6 +848,10 @@ def _compiled(target, name, k=None, slices=False, div_thr=1000.0):
         fn = _make_reflective_hmc(target, div_thr)
     elif name in ("arhmc", "arhmc_shear"):
         fn = _make_affine_reflective_hmc(target, div_thr, None if k is None else int(k), shear=name == "arhmc_shear")
+    elif name.startswith("srhmc:"):                            # "srhmc:<kind>:<patch>:<shear 0/1>"
+        _, kind, patch, shear = name.split(":")
+        fn = _make_scalable_reflective_hmc(target, div_thr, None if k is None else int(k), kind, int(patch),
+                                           shear == "1")
     elif name == "cslice":
         fn = _make_collective_slice(target, int(k))
     elif name == "jvp":
@@ -773,10 +875,11 @@ def _compiled(target, name, k=None, slices=False, div_thr=1000.0):
 def _kernel(target, s, k, slices):
     """The stage's HMC kernel for the coordinates and metric in use."""
     if s.coordinates == "physical_reflective":
-        if s.metric == "affine_dense":
+        if s.metric in ("affine_dense", "affine_scalable"):
             cap = int(target["ndim"]) if s.max_collisions == "ndim" else s.max_collisions
-            return _compiled(target, "arhmc_shear" if s.amplitude_shear else "arhmc", cap, False,
-                             s.divergence_threshold)
+            name = ("arhmc_shear" if s.amplitude_shear else "arhmc") if s.metric == "affine_dense" else \
+                f"srhmc:{s.scalable_kind}:{int(s.scalable_patch)}:{int(bool(s.amplitude_shear))}"
+            return _compiled(target, name, cap, False, s.divergence_threshold)
         return _compiled(target, "rhmc", None, False, s.divergence_threshold)
     return _compiled(target, "hmc", k, slices, s.divergence_threshold)
 
@@ -865,6 +968,8 @@ def _stage_metric(target, s, st, pend):
     k = pend["band"]
     if s.coordinates == "physical_reflective" and s.metric == "affine_dense":
         return _affine_dense_metric(target, s, st, pend)
+    if s.coordinates == "physical_reflective" and s.metric == "affine_scalable":
+        return _affine_scalable_metric(target, s, st, pend)
     if s.coordinates == "physical_reflective":
         # Buchholz's diagonal in physical theta: per-coordinate weighted variance of the pre-selection population,
         # centred at its weighted mean; the kernel's metric tuple is (sig, centre, unused)
@@ -1292,6 +1397,8 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
             if (s.independence == "until_zero" and pend.get("independence")
                     and int(np.sum(pend.get("ind_accepted", []))) == 0):
                 st["independence_active"] = False                # no proposal accepted in this stage: off
+            if s.replay_dir:
+                _write_replay(s, stage, pend, P)
             st["records"].append(rec)
             st["pending"] = None
             st["seconds"] += rec["seconds"]

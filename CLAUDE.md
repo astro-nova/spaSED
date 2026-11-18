@@ -244,7 +244,8 @@ spased/
                             # summary_matrix (regional-mean summaries used by the driver)
   dev/                      # experimental code, not in the production path (importable for the cells;
                             # smc_mutation.py: standalone waste-free SMC + adaptive HMC, no NRPT driver
-                            # (design todo/smc_standalone_design.md; baseline default, extensions behind switches);
+                            # (design todo/smc_standalone_design.md; baseline default, extensions behind switches, e.g.
+                            # metric="affine_scalable"; replay_dir + replay_stage for tests / dev only);
                             # spased.dev re-exports it; tests in tests/dev/; physical_kernel.py: the reflective
                             # HMC in physical coordinates shared by the samplers (affine metric from weighted samples,
                             # luminosity shear of the amplitudes, per-chain or shared metric; todo/physical_kernel.md);

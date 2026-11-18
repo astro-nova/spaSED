@@ -446,3 +446,88 @@ def test_scene_structure_on_the_toy_scene(tmp_path, monkeypatch):
     ops = sm.make_structured_ops(st, "m2")(M)
     z = jnp.asarray(rng.normal(size=model.ndim), jnp.float32)
     assert float(jnp.linalg.norm(ops["solve"](ops["apply"](z)) - z) / jnp.linalg.norm(z)) < 1e-3
+
+
+# ---------------------------------------------------------------------------
+# the SMC wiring (metric="affine_scalable") and the replay records
+# ---------------------------------------------------------------------------
+
+def _linear_grid_target(tag="lin"):
+    """A 3 x 4 grid field x plus one shared offset s, uniform box prior; V = continuity (in V) + Gaussian data
+    through a 3 x 3 PSF of x_p + s. The tempered target at beta = 1 is a Gaussian (the box is ~10 sd wide around
+    it), so log Z, means and variances are exact."""
+    from spased.dev.smc_mutation import make_target
+    ny, nx = 3, 4
+    npx = ny * nx
+    d = 1 + npx
+    pix = (1 + np.arange(npx)).reshape(npx, 1)
+    q = 4.0
+    ker = jnp.asarray(KER, jnp.float32)
+    wts = jnp.asarray(np.random.default_rng(5).uniform(0.5, 2.0, (ny, nx)), jnp.float32)
+
+    def phot(th):
+        return (th[1:] + th[0])[:, None]
+
+    def L(img):
+        return (jnp.sqrt(wts) * jax.scipy.signal.convolve2d(img[..., 0], ker, mode="same") * 3.0).ravel()
+
+    cont = {"continuity": [{"name": "x", "idx": pix.reshape(ny, nx, 1), "prec": [q]}]}
+    Qd = pk.continuity_dense(cont, d)
+    J = np.asarray(jax.jacfwd(lambda th: L(phot(th).reshape(ny, nx, 1)))(jnp.zeros(d, jnp.float32)), np.float64)
+    th_true = np.concatenate([[0.3], 0.2 * np.sin(np.arange(npx))])
+    data = J @ th_true + 0.1 * np.random.default_rng(6).standard_normal(J.shape[0])
+    Qj, dj = jnp.asarray(Qd, jnp.float32), jnp.asarray(data, jnp.float32)
+
+    def V(th):
+        r = L(phot(th).reshape(ny, nx, 1)) - dj
+        return -0.5 * jnp.sum(r ** 2) - 0.5 * th @ Qj @ th
+
+    Pm = Qd + J.T @ J
+    mean = np.linalg.solve(Pm, J.T @ data)
+    cov = np.linalg.inv(Pm)
+    sd = np.sqrt(np.diag(cov))
+    lo, hi = mean - 10 * sd, mean + 10 * sd
+    v_star = -0.5 * np.sum((J @ mean - data) ** 2) - 0.5 * mean @ Qd @ mean
+    log_Z = (v_star + 0.5 * d * np.log(2 * np.pi) - 0.5 * np.linalg.slogdet(Pm)[1]
+             - float(np.sum(np.log(hi - lo))))
+    st = sm.make_structure((ny, nx), pix, [0], [q], d, pixel_phot=phot, apply_L=L, n_f=1, reach=(2, 2))
+    band = {"to_u": lambda th: th, "to_theta": lambda u: u, "parts": lambda u: (jnp.zeros((), u.dtype), V(u))}
+    cfg = {"patterns": jnp.eye(d, dtype=jnp.float32), "n_per": 1, "width": jnp.asarray(0.5, jnp.float32),
+           "max_steps": 8, "lo": jnp.asarray(lo, jnp.float32), "hi": jnp.asarray(hi, jnp.float32),
+           "phys_log_ref": lambda th: jnp.zeros((), th.dtype) - float(np.sum(np.log(hi - lo)))}
+    D_ = np.zeros((2, d))
+    D_[0, 0] = 1.0
+    D_[1, 1:] = 1.0
+    t = make_target([band], V, lambda rng, n: rng.uniform(lo, hi, size=(n, d)), d, fingerprint=tag, slice_cfg=cfg,
+                    collective={"names": ["s", "x"], "directions": D_},
+                    metric_parts=dict(cont, weighted_predictions=lambda th: L(phot(th).reshape(ny, nx, 1)),
+                                      structure=st))
+    t["truth"] = {"log_Z": log_Z, "mean": mean, "sd": sd}
+    return t
+
+
+def test_smc_with_the_scalable_metric_known_answer_and_exact_replay(tmp_path):
+    from spased.dev.smc_mutation import SMCSettings, run_smc, final_population, replay_stage
+    t = _linear_grid_target()
+    s = SMCSettings(n_seeds=128, batch_size=128, coordinates="physical_reflective", metric="affine_scalable",
+                    scalable_kind="m1", chain_length_monitor="V+collective", seed=31,
+                    replay_dir=str(tmp_path / "replay"))
+    st = run_smc(t, s, progress=False, verbose=0)
+    assert st["status"] == "done"
+    tr = t["truth"]
+    pop = final_population(st)
+    assert abs(st["log_Z"] - tr["log_Z"]) < 0.3, (st["log_Z"], tr["log_Z"])
+    m, sdv = pop["theta"].mean(0), pop["theta"].std(0)
+    assert np.all(np.abs(m - tr["mean"]) < 0.25 * tr["sd"]), (m - tr["mean"]) / tr["sd"]
+    assert np.all((sdv / tr["sd"] > 0.8) & (sdv / tr["sd"] < 1.25)), sdv / tr["sd"]
+    assert all(r["metric"]["kind"] == "structured m1" and r["metric"]["decoupling"] is not None
+               for r in st["records"])
+    # the last stage replays exactly from its record
+    last = st["records"][-1]
+    th_r, V_r = replay_stage(t, s, str(tmp_path / "replay" / f"stage_{last['stage']:03d}.pkl"))
+    M, P = s.n_seeds, last["P"]
+    np.testing.assert_allclose(th_r, np.asarray(pop["theta"]).reshape(M, P, -1), atol=1e-5)
+    with pytest.raises(ValueError):
+        SMCSettings(metric="affine_scalable")                        # needs physical coordinates
+    with pytest.raises(ValueError):
+        SMCSettings(coordinates="physical_reflective", metric="affine_scalable", scalable_kind="x")
