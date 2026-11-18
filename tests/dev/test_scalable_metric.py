@@ -328,12 +328,21 @@ def test_kernel_with_structured_ops_equals_the_dense_application():
 
 
 def test_scene_structure_on_the_toy_scene(tmp_path, monkeypatch):
+    """The scene adapter. The toy scene has 3 bands and 5 free parameters per pixel, so without a continuity prior
+    the contrasts are singular (rank <= 3 per pixel): the build must stop there, as the dense construction would
+    (the known gap of an unsmoothed spatial parameter); with a continuity prior on every parameter it builds."""
     from test_replica_exchange import _make_scene
     from spased.dev.smc_mutation import _scene_metric_parts
-    model, obs, sps = _make_scene(tmp_path, monkeypatch, ["logmass", "tage", "tau", "logzsol", "dust2"])
-    parts = _scene_metric_parts(obs, model, sps, None)
+    from spased.priors import ContinuityPrior
+    from spased.fitting.prior_draws import _as_prior_set
+    names = ["logmass", "tage", "tau", "logzsol", "dust2"]
+    model, obs, sps = _make_scene(tmp_path, monkeypatch, names)
+    sp = _as_prior_set([ContinuityPrior(pixel_sigma={n: 0.5 for n in names})])    # test widths
+    parts_free = _scene_metric_parts(obs, model, sps, None)
+    parts = _scene_metric_parts(obs, model, sps, sp)
     st = sm.scene_structure(obs, model, sps, parts)
     assert st["n_b"] == 5 and st["reach"] == (2, 2)                    # 3 x 3 PSF arrays, no resampling
+    np.testing.assert_allclose(st["q"], 1.0 / 0.5 ** 2)
     th = jnp.asarray(model.theta, jnp.float32)
     a = np.asarray(parts["weighted_predictions"](th))
     b = np.asarray(st["apply_L"](sm._grid(st, st["pixel_phot"](th))))
@@ -348,6 +357,13 @@ def test_scene_structure_on_the_toy_scene(tmp_path, monkeypatch):
                   np.asarray(lo) + 1e-3 * span, np.asarray(hi) - 1e-3 * span).astype(np.float32)
     (M, c, _), info = sm.build_structured_metric(space, pop, np.ones(64), 1.0, kind="m2")
     assert info["photometry_locality_residual"] < 1e-4 and info["shear_locality_residual"] < 1e-4
+    st_free = sm.scene_structure(obs, model, sps, parts_free)
+    assert np.all(st_free["q"] == 0)
+    space_free = pk.make_space(lambda t: jnp.zeros((), t.dtype), lambda t: jnp.zeros((), t.dtype), lo, hi,
+                               model.ndim, metric_parts=dict(parts_free, structure=st_free),
+                               shear=pk.scene_shear(obs, model, sps))
+    with pytest.raises(SMCStop):
+        sm.build_structured_metric(space_free, pop, np.ones(64), 1.0, kind="m2")
     ops = sm.make_structured_ops(st, "m2")(M)
     z = jnp.asarray(rng.normal(size=model.ndim), jnp.float32)
     assert float(jnp.linalg.norm(ops["solve"](ops["apply"](z)) - z) / jnp.linalg.norm(z)) < 1e-3

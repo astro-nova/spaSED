@@ -15,6 +15,16 @@ request to rerun it; scripts stay in place for reproducibility. K1 uses `c3*` fi
 
 **Notebook setup for the pipeline:** [notebook_setup_pipeline_cell.py](notebook_setup_pipeline_cell.py) (**written 2026-10-22; not run**) is the same scene for the six stages: an `ObservationSet` `obs` (AGN: re-entered from the pickled model-grid observations, model-scale PSFs, pre-floor uncertainties, grid scale checked against them; TNG: built from the data file with `flux_unit="counts"` + zeropoint), `obs_list = obs.prepare(grid)` for the older cells, `EMULATOR_PATH` for `prepare_model`; `np.argmin` now takes a list. 2026-11-18: reads the notebook's `AGN_MODEL` (default `'modular'`; `'qsogen'` as in the reference cell, `EMULATOR_PATH = "emu_agn_qsogen.pkl"`); a missing emulator file leaves `emulator = None` instead of failing.
 
+## AGN model: QSOGen ([design](../../todo/qsogen_integration.md))
+
+**To do (user, 2026-11-18):** commit the built table `spased/sources/agn_data/agn_qsogen_t21.npz` (built on the server with `python scripts/build_spased_data.py qsogen --dir <QSOGen checkout>`). Deferred: the user decides later which data tables ship with the package. Until then, other machines need the build command.
+
+| Cell | Status | Inputs → outputs |
+|---|---|---|
+| [qsogen_resolution_cell.py](qsogen_resolution_cell.py) — QR1 (V1 resolution) | **Written 2026-11-18, not run.** V1 parity and V2 JAX passed earlier (`tests/test_qsogen_agn.py`, reported 2026-11-18). Band fluxes of the AGN channel on the scene's trimmed fit grid against a fine reference grid (template nodes + filter nodes/(1+z) + fit grid, subdivided K and 4K for a convergence check), with the scene's photometry convention; 512 draws of dust2, dust_index, dust_bump, dust4 over the setup's priors, QSOGen shapes at T21. Reading (user): max error well below each band's `error_floor` (prints err/floor). CPU, minutes. Needs the notebook setup with `TAG = 'agn'`, `AGN_MODEL = 'qsogen'`. | → `qsogen_resolution_agn.pkl` |
+
+Next after QR1: V3, building and validating `emu_agn_qsogen.pkl` with `prepare_model(..., emulator='build')` (GPU; queued behind the sampler work), then V4.
+
 ## Pipeline (active; six stages, [rework](../../todo/pipeline_rework.md))
 
 | Cell | Status / how to run | Inputs → output |
@@ -111,7 +121,7 @@ populate this directory.
 
 | Cell | Runs on | Use |
 |---|---|---|
-| [setup_native_obs.py](setup_native_obs.py) | CPU | Adopted R0b native-scale AGN observation setup and uncertainty factors. |
+| [setup_native_obs.py](setup_native_obs.py) | CPU | Native-scale AGN observation setup. Since 2026-11-18 the grid phase and σ factor are measured from the noise (on the full image via `build_obs_list(..., full=...)`, or on the cutout); R0b's hand-entered values are printed for comparison only. |
 | [pilot_report_cell.py](pilot_report_cell.py) | CPU | Saved NRPT pilot: tours, ideal-swap comparison, origin memory and cold ESS. |
 | [u_lane_cost_cell.py](u_lane_cost_cell.py) | CPU | Locate slow lanes, leapfrog counts and step sizes in a restrained run. |
 | [u_chain_trace_cell.py](u_chain_trace_cell.py) | CPU | Inspect drifting/mismatched summary traces, acceptance and trends. |

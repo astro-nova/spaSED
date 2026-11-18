@@ -51,7 +51,8 @@
       "Bash(python3 -m py_compile spased/dev/scalable_metric.py)",
       "Bash(python -m py_compile spased/spectral/agn.py)",
       "Bash(echo \"remaining: $?\")",
-      "Bash(python3 -m py_compile tests/dev/test_scalable_metric.py)"
+      "Bash(python3 -m py_compile tests/dev/test_scalable_metric.py)",
+      "Bash(python -m py_compile scripts/cells/qsogen_resolution_cell.py)"
     ]
   }
 }

@@ -232,10 +232,33 @@ def locate_cutout(cutout, full):
     return hits[0]
 
 
+# ---------------------------------------------------------------- comparison with R0b
+
+# The hand-entered R0b values (grid phase in R0b's convention, sigma factor from M3); printed next to
+# the new estimates for comparison only, never used as inputs.
+R0B = {
+    "DECAM_g": ((0.25, 0.00), 1.21), "DECAM_r": ((0.25, 0.75), 1.23),
+    "DECAM_i": ((0.25, 0.75), 1.12), "DECAM_z": ((0.50, 0.75), 1.05),
+    "EUCLID_Y": ((0.50, 0.75), 0.91), "EUCLID_J": ((0.25, 0.50), 0.74),
+    "EUCLID_H": ((0.75, 0.25), 0.91),
+}
+
+
+def r0b_phase(phi_old, shape, pxscale, native_scale):
+    """R0b's phase (native-grid centre shift on a covering_size + 1 grid) in this file's convention
+    (native edges at (psi + k) * s_native from the cutout's lower edge)."""
+    from spased.models.image_geometry import covering_size
+    out = []
+    for a in (0, 1):
+        n_out = covering_size(shape[a], pxscale, native_scale) + 1
+        out.append((phi_old[a] + 0.5 * shape[a] * pxscale / native_scale - 0.5 * n_out) % 1.0)
+    return tuple(out)
+
+
 # ---------------------------------------------------------------- native observation
 
-def to_native(band, filter_name, pxscale, native_scale, phase, sigma_factor, error_floor,
-              spatial_offset=(0.0, 0.0)):
+def to_native(band, filter_name, pxscale, model_pixel_scale, native_scale, phase, sigma_factor,
+              error_floor, spatial_offset=(0.0, 0.0)):
     """Area-sum one cutout band onto its native grid (phase in the cutout's frame)."""
     sci, unc = np.asarray(band['sci'], float), np.asarray(band['unc'], float)
     bad = np.asarray(band['mask'], bool) | ~np.isfinite(sci) | ~np.isfinite(unc) | (unc <= 0)
@@ -250,7 +273,7 @@ def to_native(band, filter_name, pxscale, native_scale, phase, sigma_factor, err
     return ImageObservation(
         flux=np.where(out, 0.0, d), uncertainty=np.where(out, 1.0, s), mask=out,   # mask: True = bad
         filter_name=filter_name, psf=band['psf'], pixel_scale=native_scale,
-        model_pixel_scale=pxscale, psf_supersampling=native_scale / band['psf_pxscale'],
+        model_pixel_scale=model_pixel_scale, psf_supersampling=native_scale / band['psf_pxscale'],
         zeropoint=band['zp'], error_floor=error_floor, spatial_offset=centre,
         allow_partial_overlap=True)
 
@@ -293,6 +316,11 @@ def build_obs_list(filts, dset, pxscale, TAG, full=None, return_diagnostics=Fals
               f"f = {est['f']:.3f} -> sigma x {est['sigma_factor']:.3f} "
               f"(v {est['v']:.3f}, A {est['area']:.2f}, window R = {est['window']}, "
               f"{est['n_sky']} sky px; quadrants {', '.join(f'{q:.3f}' for q in est['f_quadrants'])})")
-        obs_list.append(to_native(b, filter_name, b['pxscale'], s_n, phase, est['sigma_factor'],
-                                  error_floor=0.02))
+        old = R0B.get(key)
+        if old is not None:
+            old_phase = r0b_phase(old[0], b['sci'].shape, b['pxscale'], s_n)
+            print(f"{'':12s} R0b (comparison only): phase ({old_phase[0]:.3f}, {old_phase[1]:.3f}), "
+                  f"sigma x {old[1]:.3f}")
+        obs_list.append(to_native(b, filter_name, b['pxscale'], pxscale, s_n, phase,
+                                  est['sigma_factor'], error_floor=0.02))
     return (obs_list, diag) if return_diagnostics else obs_list
