@@ -172,7 +172,8 @@ def test_fixed_strength_map_is_exact_for_any_s_and_none_is_the_full_shear():
             np.testing.assert_allclose(np.asarray(pk.to_theta(sp, w, s_)), np.asarray(th), atol=1e-6)
             Jw = np.asarray(jax.jacfwd(lambda x: pk.to_w(sp, x, s_))(th), np.float64)
             assert abs(np.linalg.det(Jw) - 1.0) < 1e-6
-            np.testing.assert_allclose(float(w[0] - th[0]), s_val * float(pk.shear_offset(sp, th)[0]), atol=1e-6)
+            # float32: w[0] reaches ~7, one ulp ~5e-7, so the difference w[0] - th[0] carries ~1e-6
+            np.testing.assert_allclose(float(w[0] - th[0]), s_val * float(pk.shear_offset(sp, th)[0]), atol=3e-6)
             if s_val == 0.0:
                 np.testing.assert_array_equal(np.asarray(w), np.asarray(th))
     th = jnp.asarray([1.0, 0.4, 0.6], jnp.float32)
@@ -246,8 +247,9 @@ def test_zero_strength_kernel_equals_the_no_shear_kernel_away_from_the_walls():
     out_s = pk.make_affine_kernel(sp_sh, strength_arg=True)(keys, th, eps, L, jnp.int32(6), jnp.float32(1.0), A, c,
                                                           jnp.zeros(1, jnp.float32))
     out_n = pk.make_affine_kernel(sp_no)(keys, th, eps, L, jnp.int32(6), jnp.float32(1.0), A, c, jnp.zeros(1))
-    for j in (0, 1, 2, 3, 5):
+    for j in (0, 1, 2, 3):
         np.testing.assert_allclose(np.asarray(out_s[j]), np.asarray(out_n[j]), rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(np.asarray(out_s[5]), np.asarray(out_n[5]))          # accepted (bool)
     assert not np.any(np.asarray(out_s[11]))
     out_h = pk.make_affine_kernel(sp_sh, strength_arg=True)(keys, th, eps, L, jnp.int32(6), jnp.float32(1.0), A, c,
                                                           jnp.full(1, 0.5, jnp.float32))
