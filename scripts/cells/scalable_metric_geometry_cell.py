@@ -62,7 +62,7 @@ for j, s_ in enumerate(_slots):
 for lab, b_, th_, _w in pops:
     print(f"{lab:22s} beta {b_:9.4g}  n {len(th_)}")
 
-# %% [G2] comparison (GPU or CPU, a few minutes)
+# %% [G2] comparison (GPU or CPU, a few minutes); the candidates before the collective decoupling ([G5] after)
 
 
 def _summary(lam):
@@ -87,7 +87,8 @@ for lab, beta, th, w in pops:
     for kind in KINDS_G:
         t0 = time.time()
         try:
-            (M, _, _), info, parts = smet.build_structured_metric(space_g, th, w, beta, kind=kind, return_parts=True)
+            (M, _, _), info, parts = smet.build_structured_metric(space_g, th, w, beta, kind=kind, return_parts=True,
+                                                                  decouple=False)   # before the decoupling
         except SMCStop as e:
             row[kind] = {"stop": str(e)}
             continue
@@ -185,7 +186,8 @@ for lab, beta, th, w in pops:
     out = {"population": lab, "beta": beta}
     for kind in KINDS_G:
         try:
-            (M, _, _), info, parts = smet.build_structured_metric(space_g, th, w, beta, kind=kind, return_parts=True)
+            (M, _, _), info, parts = smet.build_structured_metric(space_g, th, w, beta, kind=kind, return_parts=True,
+                                                                  decouple=False)   # before the decoupling
         except SMCStop as e:
             out[kind] = {"stop": str(e)}
             continue

@@ -56,7 +56,10 @@
       "Bash(python3 -m py_compile scripts/cells/scalable_metric_geometry_cell.py)",
       "Bash(awk '{print length\\($0\\)\": \"$0}')",
       "Bash(python -m py_compile spased/dev/utils/native_resampling.py)",
-      "Bash(awk 'length\\($0\\)>120{print NR\": \"length\\($0\\)}' todo/new_plan.md)"
+      "Bash(awk 'length\\($0\\)>120{print NR\": \"length\\($0\\)}' todo/new_plan.md)",
+      "Bash(grep -v \"^\\\\-\\\\-$\")",
+      "Bash(python3 -m py_compile scripts/cells/scalable_metric_tng_probe_cell.py)",
+      "Bash(python -m py_compile spased/models/initialization.py)"
     ]
   }
 }

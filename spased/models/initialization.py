@@ -232,8 +232,40 @@ def _flux_to_luminosity(flux_density_maggies, zred, pixel_scale_arcsec):
     return L_nu / L_sun_erg_s_hz
 
 
+def _reference_image(observation, image_band=None):
+    """Flux (maggies per pixel), good-pixel mask (``True`` = good), pixel
+    scale and ``(dy, dx)`` offset of the reference image.
+
+    Accepts an :class:`~spased.observation.ObservationSet` with
+    ``image_band``, one band record of it (``ObservationSet.band(name)``,
+    a dict) or a model-grid :class:`~spased.observation.ImageObservation`.
+    """
+    if hasattr(observation, "bands") and hasattr(observation, "band"):
+        if image_band is None:
+            raise ValueError("an ObservationSet needs image_band= (one of "
+                             f"{observation.names})")
+        rec = observation.band(image_band)
+        good = ~observation.mask(image_band)
+    elif isinstance(observation, dict):
+        if image_band is not None and observation.get("name") != image_band:
+            raise ValueError(f"image_band {image_band!r} differs from the band record "
+                             f"{observation.get('name')!r}")
+        rec = observation
+        good = ~(rec["mask_user"] | rec["mask_nonfinite"] | rec["mask_uncertainty"])
+    else:
+        # ImageObservation: .mask is already True = good
+        return (np.asarray(observation.flux, dtype=float),
+                np.asarray(observation.mask, dtype=bool),
+                float(observation.pixel_scale),
+                tuple(getattr(observation, "spatial_offset", (0.0, 0.0))))
+    flux = np.asarray(rec["flux"], dtype=float)
+    return (flux, good & np.isfinite(flux), float(rec["pixel_scale"]),
+            tuple(rec["spatial_offset"]))
+
+
 def initialize_logmass_from_image(observation, pixel_grid, band, zred,
-                                  ml_ratio=None, logmass_floor=5.0, verbose=1):
+                                  ml_ratio=None, logmass_floor=5.0, verbose=1,
+                                  image_band=None):
     """Initialize a per-pixel ``logmass`` map from a reference-band image.
 
     Fits a 2D Sersic profile to the observation image to determine its
@@ -243,16 +275,13 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
 
     Parameters
     ----------
-    observation : ImageObservation
-        The reference-band observation.  Should be a band that traces
-        stellar mass in the rest frame (e.g., rest-frame r, i, H).
-
-        **IMPORTANT**: The observation's ``flux`` array must be in maggies.
-        If your raw data is in counts, pass a ``zeropoint`` to the
-        ``ImageObservation`` constructor so that it converts counts ->
-        maggies automatically. If your data is already in maggies (or
-        another flux unit), the conversion to luminosity and mass will
-        be incorrect.
+    observation : ObservationSet, band record or ImageObservation
+        The observations: an ``ObservationSet`` (name the reference band with
+        ``image_band``), one band record ``ObservationSet.band(name)``, or a
+        model-grid ``ImageObservation`` (``ObservationSet.prepare(grid)``).
+        The reference band should trace stellar mass in the rest frame
+        (e.g. rest-frame r, i, H). Fluxes are maggies per pixel
+        (``ObservationSet.add_band`` converts them once).
 
     pixel_grid : PixelGrid
         The model pixel grid onto which masses will be distributed.
@@ -280,6 +309,10 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
         magnitude, total mass and the per-pixel ``logmass`` range; 2 or
         ``"debug"``: also the luminosity conversion and profile statistics.
 
+    image_band : str, optional
+        Name of the reference band in an ``ObservationSet`` (the observed
+        band; ``band`` is the rest-frame band of the M/L ratio).
+
     Returns
     -------
     logmass_map : ndarray of shape ``(n_y_model, n_x_model)``
@@ -301,10 +334,9 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
                 f"Supply ml_ratio explicitly for other bands.")
         ml_ratio = DEFAULT_ML_RATIOS[band]
 
-    # Fit Sersic on the observation grid to get morphology
-    # observation.mask uses internal convention (True=good)
-    sersic_params, sersic_obs = fit_sersic_2d(
-        observation.flux, mask=observation.mask)
+    # Fit Sersic on the observation grid to get morphology (good = True)
+    flux, good, obs_scale, (offset_y, offset_x) = _reference_image(observation, image_band)
+    sersic_params, sersic_obs = fit_sersic_2d(flux, mask=good)
 
     from ..utils.verbosity import verbosity
     lvl = verbosity(verbose)
@@ -329,10 +361,9 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
     n_x = pixel_grid.n_x
 
     # Scale Sersic parameters from observation to model pixels
-    scale = observation.pixel_scale / pixel_grid.pixel_scale
+    scale = obs_scale / pixel_grid.pixel_scale
     model_params = sersic_params.copy()
-    obs_ny, obs_nx = observation.flux.shape
-    offset_y, offset_x = getattr(observation, "spatial_offset", (0.0, 0.0))
+    obs_ny, obs_nx = flux.shape
     model_params['x0'] = ((sersic_params['x0'] - (obs_nx - 1) / 2) * scale
                           + (n_x - 1) / 2 + offset_x / pixel_grid.pixel_scale)
     model_params['y0'] = ((sersic_params['y0'] - (obs_ny - 1) / 2) * scale
@@ -348,11 +379,11 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
         model_params['ellip'], model_params['theta'])
 
     # Flux conservation when scaling from observation to model grid
-    area_ratio = (pixel_grid.pixel_scale / observation.pixel_scale) ** 2
+    area_ratio = (pixel_grid.pixel_scale / obs_scale) ** 2
     sersic_profile = np.maximum(sersic_profile * area_ratio, 0.0)
 
     # Compute total magnitude of the observed image (apparent magnitude)
-    total_flux = np.sum(observation.flux[observation.mask])
+    total_flux = np.sum(flux[good])
     total_mag_app = -2.5 * np.log10(np.maximum(total_flux, 1e-30))
 
     # Convert apparent magnitude to absolute magnitude using luminosity distance
