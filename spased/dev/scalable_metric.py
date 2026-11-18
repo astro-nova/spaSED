@@ -73,7 +73,8 @@ KINDS = ("m2", "m1", "b0")
 _RANK_TOL = pk._RANK_TOL       # the existing numerical criterion (eigenvalue <= tol x largest: not positive)
 _HP = jax.lax.Precision.HIGHEST
 _PROBE_BATCH = 32              # probes per vmapped call (memory only)
-_MAP_BATCH = 1024              # states per call when mapping the population (memory only)
+_MAP_BATCH = 16                # default states per call when mapping the population into w (memory only: with
+                               # the shear each state needs the full photometry; the SMC passes its batch_size)
 
 
 # ---------------------------------------------------------------------------
@@ -455,18 +456,23 @@ def _response_diag(st):
 # the population, the stage's Jacobians
 # ---------------------------------------------------------------------------
 
-def _population_moments(space, st, theta, W):
+def _population_moments(space, st, theta, W, batch=_MAP_BATCH):
     """Weighted mean c of w and the unbiased weighted covariance C_a of the collective coordinates, streamed in
-    batches (the population is never held in w at once)."""
+    padded batches of ``batch`` states (one compiled shape; the population is never held in w at once)."""
     dtype = _float_dtype()
     fn = pk._cached(space, "to_w_batch", lambda: jax.jit(jax.vmap(lambda th: pk.to_w(space, th))))
     TH = np.asarray(theta)
     d, n_s = st["ndim"], st["n_s"]
     k = n_s + st["n_b"]
     c, s1, s2 = np.zeros(d), np.zeros(k), np.zeros((k, k))
-    for i in range(0, len(TH), _MAP_BATCH):
-        X = np.asarray(fn(jnp.asarray(TH[i:i + _MAP_BATCH], dtype)), np.float64)
-        Wb = W[i:i + _MAP_BATCH]
+    batch = int(batch)
+    for i in range(0, len(TH), batch):
+        blk = TH[i:i + batch]
+        n_b_ = len(blk)
+        if n_b_ < batch:
+            blk = np.concatenate([blk, np.repeat(blk[-1:], batch - n_b_, axis=0)])
+        X = np.asarray(fn(jnp.asarray(blk, dtype)), np.float64)[:n_b_]
+        Wb = W[i:i + batch]
         a = np.concatenate([X[:, st["shared_idx"]], X[:, st["pix_idx"]].mean(axis=1)], axis=1)
         c += Wb @ X
         s1 += Wb @ a
@@ -946,7 +952,7 @@ def _base_ops(st, kind, M, patch=2):
 
 
 def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts=False, seed=0, patch=2,
-                            decouple=True, decouple_max_error=None, moments=None):
+                            decouple=True, decouple_max_error=None, moments=None, map_batch=_MAP_BATCH):
     """The scalable metric of a stage from weighted samples ``theta`` ``(n, ndim)`` (physical) with ``weights``
     ``(n,)`` at temperature ``beta``, for a space whose ``metric_parts["structure"]`` is a :func:`make_structure`.
     Returns ``((M, c, zeros(1)), info)`` like :func:`spased.dev.physical_kernel.build_affine_metric` (M a pytree of
@@ -956,8 +962,8 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     ``decouple``: the collective decoupling (:func:`collective_decoupling`; ``decouple_max_error`` its stopping rule,
     None = the float32 floor, pending the user's choice). ``moments``: ``(c, C_a)`` in place of the population
     (``theta`` and ``weights`` are then ignored): everything else depends only on them, so a stage's metric can be
-    rebuilt from its replay record. No jitter: a block that is not numerically positive definite raises
-    :class:`SMCStop`."""
+    rebuilt from its replay record. ``map_batch``: states per call when mapping the population into w (memory
+    only). No jitter: a block that is not numerically positive definite raises :class:`SMCStop`."""
     if kind not in KINDS:
         raise ValueError(f"scalable metric: kind must be one of {KINDS}")
     st = (space.get("metric_parts") or {}).get("structure")
@@ -970,7 +976,7 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     if moments is None:
         W = np.asarray(weights, np.float64).reshape(-1)
         W = W / W.sum()
-        c, Ca = _population_moments(space, st, theta, W)
+        c, Ca = _population_moments(space, st, theta, W, map_batch)
     else:
         c, Ca = np.asarray(moments[0], np.float64).reshape(-1), np.asarray(moments[1], np.float64)
     ev = np.linalg.eigvalsh(Ca)

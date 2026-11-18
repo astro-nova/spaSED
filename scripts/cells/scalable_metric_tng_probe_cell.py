@@ -88,7 +88,8 @@ for lab, b_, th in pops_t:
         try:
             jax.block_until_ready(jnp.zeros(1))
             t0 = time.time()
-            (M, c, u), info = smet.build_structured_metric(space_t, th, np.ones(len(th)), b_, kind=kind)
+            (M, c, u), info = smet.build_structured_metric(space_t, th, np.ones(len(th)), b_, kind=kind,
+                                                           map_batch=BATCH_T)
             jax.block_until_ready(M["dU"])
             wall = time.time() - t0
         except SMCStop as e:
@@ -97,7 +98,7 @@ for lab, b_, th in pops_t:
             continue
         ops = smet.make_structured_ops(st_t, kind)(M)
         coll = smet.collective_check(ops, smet._collective_rows(st_t))
-        _, Ca = smet._population_moments(space_t, st_t, th, np.full(len(th), 1.0 / len(th)))   # in w, as the build
+        _, Ca = smet._population_moments(space_t, st_t, th, np.full(len(th), 1.0 / len(th)), BATCH_T)   # in w
         dec = info["decoupling"] or {}
         try:
             peak = jax.devices()[0].memory_stats().get("peak_bytes_in_use", None)

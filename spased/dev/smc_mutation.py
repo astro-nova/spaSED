@@ -728,7 +728,8 @@ def _affine_scalable_metric(target, s, st, pend, moments=None):
     else:
         theta = W = None
     (M, c, u), info = build_structured_metric(_space(target, s.amplitude_shear), theta, W, pend["beta_new"],
-                                              kind=s.scalable_kind, patch=int(s.scalable_patch), moments=moments)
+                                              kind=s.scalable_kind, patch=int(s.scalable_patch), moments=moments,
+                                              map_batch=s.batch_size)
     M = {k_: np.asarray(v, np.float32) for k_, v in M.items()}
     return (M, np.asarray(c, np.float32), np.asarray(u, np.float32)), info
 
