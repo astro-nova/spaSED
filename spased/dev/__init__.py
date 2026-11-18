@@ -20,6 +20,9 @@ package (:mod:`spased.fitting`) never imports from here.
 - :mod:`.physical_kernel`: reflective HMC in physical coordinates shared by the samplers
   (box reflections, affine metric from weighted samples, luminosity shear of the
   amplitudes; per-chain or shared metric and beta; design ``todo/physical_kernel.md``).
+- :mod:`.scalable_metric`: the kernel's exactly invertible structured metric for large grids
+  (collective completion, per-pixel blocks, CDF 5/3 lifting or the DCT benchmark, collective
+  correction; design ``todo/physical_kernel.md`` § Scalable metric).
 - :mod:`.jax_smc`: adaptive tempered SMC, prior-only NUTS draws
   (``sample_joint_prior``), summary-distance region classifier.
 - :mod:`.jax_batched`: lockstep batched NUTS at fixed temperatures.

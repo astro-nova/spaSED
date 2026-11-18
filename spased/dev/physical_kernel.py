@@ -386,13 +386,17 @@ def energy_divergent(out):
     return rej
 
 
-def make_affine_kernel(space, div_thr=1000.0, max_collisions=None, per_chain_metric=False, per_chain_beta=False):
+def make_affine_kernel(space, div_thr=1000.0, max_collisions=None, per_chain_metric=False, per_chain_beta=False,
+                       ops_fn=None):
     """Vmapped, jitted HMC transition in w = c + A z (A lower triangular): per-chain (eps, L) (``L_cap`` the
     batch's largest L), reflections at the walled coordinates by :func:`affine_reflect_drift`, density
     ``log q(theta(w)) + beta V(theta(w))`` with no Jacobian term (A constant, the shear unit triangular), the
     collision cap and the boundary rule (module docstring). Call as ``kern(keys, theta, eps, L, L_cap, beta, A, c,
     unused)``; ``beta``, ``A`` and ``c`` carry a leading chain axis when ``per_chain_beta`` / ``per_chain_metric``.
-    Chains past their own L, or whose proposal is already rejected (cap, boundary), drift for zero time."""
+    Chains past their own L, or whose proposal is already rejected (cap, boundary), drift for zero time.
+    ``ops_fn``: ``A -> {"apply", "row", "solve"}`` for a structured metric (``A`` then any pytree, e.g. the
+    scalable metric's, :func:`spased.dev.scalable_metric.make_structured_ops`); default :func:`dense_ops`."""
+    ops_fn = dense_ops if ops_fn is None else ops_fn
     V, log_q = space["V"], space["log_q"]
     lo, hi, lo_w, hi_w = space["lo"], space["hi"], space["lo_w"], space["hi_w"]
     sh = space["shear"]
@@ -406,7 +410,7 @@ def make_affine_kernel(space, div_thr=1000.0, max_collisions=None, per_chain_met
         return th, jnp.any(a < sh["lo_a"]) | jnp.any(a > sh["hi_a"])
 
     def one(key, theta, eps, L, L_cap, b, A, c, _unused):
-        ops = dense_ops(A)
+        ops = ops_fn(A)
 
         def f(z):
             th, out = recover(c + ops["apply"](z))

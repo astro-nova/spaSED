@@ -894,6 +894,8 @@ class Model:
         self._obs_data_cache = None
         self._combined_filter_matrix = None
         self._obs_cache_key = None
+        # bands that see a component outside its valid_wave (set by prepare_obs)
+        self.wave_support = []
 
     # ------------------------------------------------------------------
     # Parameter state
@@ -1047,6 +1049,9 @@ class Model:
             return
 
         ref_wave = jnp.asarray(rest_wave, dtype=_float_dtype()) * (1 + zred_init)
+        if spectral:
+            self.wave_support = self._check_wave_support(sps, observations, zred_init,
+                                                         free_zred)
         fit_sps = None
         if spectral and getattr(self, "trim_wavelengths", False):
             fit_sps = self._trimmed_spectral_model(sps, observations, zred_init,
@@ -2019,6 +2024,58 @@ class Model:
                              f"{'a free zred' if free_zred else f'z = {zred_init:g}'}")
         emu.check_model(self.layout, self.theta_index)
         return emu
+
+    def _check_wave_support(self, sm, observations, zred_init, free_zred):
+        """Warn for every band that sees a component outside its ``valid_wave``.
+
+        A component may declare ``valid_wave = (lo, hi)`` (rest frame, AA): it
+        emits nothing outside. Convention: a band is affected when any of its
+        nonzero transmission falls outside ``[lo, hi]`` after dividing by
+        ``1 + z``, for ``z`` at the ends of the redshift range (the fixed ``zred``
+        or the prior bounds of a free one). The reported fraction is the band's
+        photon-weighted response (transmission x wavelength) outside, the larger
+        of the two ends. Returns one record per affected (component, band).
+        """
+        comps = [c for c in getattr(sm, "components", ())
+                 if getattr(c, "valid_wave", None) is not None]
+        if not comps:
+            return []
+        zs = [float(zred_init)]
+        if free_zred:
+            ends = [float(np.ravel(b)[0]) for b in self.layout.field_bounds("zred")]
+            if all(np.isfinite(ends)):
+                zs = sorted({max(z, 0.0) for z in ends})
+        trapz = getattr(np, "trapezoid", None) or np.trapz
+        records = []
+        for c in comps:
+            lo, hi = (float(v) for v in c.valid_wave)
+            for k, obs in enumerate(observations):
+                w = np.asarray(obs._filter.wavelength, dtype=float)
+                t = np.asarray(obs._filter.transmission, dtype=float)
+                resp = t * w
+                total = float(trapz(resp, w))
+                name = getattr(obs, "filter_name", f"band{k}")
+                on = t > 0
+                worst, rest = 0.0, None
+                for z in zs:
+                    r = w / (1.0 + z)
+                    out = (r < lo) | (r > hi)
+                    if np.any(on & out):
+                        frac = float(trapz(resp * out, w)) / total if total > 0 else 1.0
+                        if rest is None or frac >= worst:
+                            worst, rest = frac, (float(r[on].min()), float(r[on].max()), z)
+                if rest is None:
+                    continue
+                rec = {"component": c.name, "band": name, "valid_wave": (lo, hi),
+                       "band_rest_wave": rest[:2], "zred": rest[2],
+                       "response_outside": worst}
+                records.append(rec)
+                warnings.warn(
+                    f"{c.name}: band '{name}' responds at rest {rest[0]:.0f}-{rest[1]:.0f} AA "
+                    f"(z = {rest[2]:g}); the component contributes 0 outside "
+                    f"{lo:.1f}-{hi:.0f} AA ({100 * worst:.3g}% of the band's "
+                    f"photon-weighted response outside)")
+        return records
 
     def _trimmed_spectral_model(self, sm, observations, zred_init, free_zred,
                                 margin=1.1):

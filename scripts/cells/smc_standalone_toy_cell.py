@@ -25,7 +25,7 @@ from spased.fitting.jax_pt import build_tempered_preconditioners
 # galaxy-wide coordinate (shared values, grid means) and every regional summary (core / mid / outer means), and
 # (2) a low-rank mass-matrix correction on the galaxy-wide subspace with shape and scale from the population.
 # Separate checkpoints: each variant is a clean run from beta = 0.
-VARIANT = "affine_dense_step"
+VARIANT = "affine_dense_shear"
 # VARIANT "collective_indep": "collective" plus independence proposals from the exact prior (one change on top of
 # "collective"; written 2026-11-17 for the near-prior stages, which needed P 320-640). The switch-off rule
 # ("until_zero" here, or "always") is the user's choice.

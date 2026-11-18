@@ -577,6 +577,7 @@ class ModelResult(Result):
         t["spatial_priors"] = repr([vars(p) for p in (m.spatial_priors.priors
                                                       if m.spatial_priors else [])])
         t["components"] = repr(m.components)
+        t["wave_support"] = repr(getattr(m, "wave_support", []))
         t["evaluated_parameter_settings"] = repr(getattr(m, "param_settings", None))
         ip = self.integrated
         t["integrated_photometry"] = {
@@ -646,6 +647,12 @@ class ModelResult(Result):
               f"{len(self._observations)} bands; fitted: {len(free_sh)} shared "
               f"({', '.join(free_sh)}), {len(free_sp)} spatial fields ({', '.join(free_sp)}); "
               f"{m.ndim} free values")
+        for rec in getattr(m, "wave_support", None) or []:
+            lo, hi = rec["valid_wave"]
+            print(f"[1/6] {rec['component']} emits nothing outside rest {lo:.1f}-{hi:.0f} AA; "
+                  f"band {rec['band']} sees rest {rec['band_rest_wave'][0]:.0f}-"
+                  f"{rec['band_rest_wave'][1]:.0f} AA at z = {rec['zred']:g} "
+                  f"({100 * rec['response_outside']:.3g}% of its response outside)")
         figs = [plot_band_mosaic(self._obs_set if self._obs_set is not None else
                                  self._observations, footprint=dict(ip["aperture"]))]
         figs.append(plot_observed_sed(

@@ -473,6 +473,34 @@ SCHEMAS = {
         },
     },
 
+    "qsogen_t21": {
+        "doc": ("QSOGen (Temple, Hewett & Banerji 2021) emission-line templates, quasar "
+               "extinction curve and M_i(z) table, as read from an unmodified checkout "
+               "(builders.agn.build_qsogen_table); parameters and constants in meta."),
+        "required": ["wave", "median", "continuum", "peaky", "windy", "narrow",
+                    "ext_wave", "ext_e", "zlum", "lumval"],
+        "units": {
+            "wave": "AA, rest frame",
+            "median": "F_lambda, median line template",
+            "continuum": "F_lambda, reference continuum of the line templates",
+            "peaky": "F_lambda, high-EW line template",
+            "windy": "F_lambda, high-blueshift line template",
+            "narrow": "F_lambda, narrow optical lines",
+            "ext_wave": "AA, rest frame",
+            "ext_e": "E(lambda - V) / E(B - V)",
+            "zlum": "redshift",
+            "lumval": "M_i (SDSS absolute i, z = 2 convention)",
+        },
+        "shapes": {
+            "wave": ("n_t",), "median": ("n_t",), "continuum": ("n_t",),
+            "peaky": ("n_t",), "windy": ("n_t",), "narrow": ("n_t",),
+            "ext_wave": ("n_ext",), "ext_e": ("n_ext",),
+            "zlum": ("n_z",), "lumval": ("n_z",),
+        },
+        "axes": {"n_t": "wave", "n_ext": "ext_wave", "n_z": "zlum"},
+        "meta_required": ["params", "constants", "source", "licence"],
+    },
+
     "line_list": {
         "doc": "A fixed set of emission lines with ratios relative to a reference line.",
         "required": ["names", "wave", "ratio"],

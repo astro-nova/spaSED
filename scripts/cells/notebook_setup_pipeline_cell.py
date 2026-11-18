@@ -10,6 +10,10 @@
 # Renames: SpectralModel -> ModelComponents, GMRFPrior(smoothing=lambda) -> ContinuityPrior(pixel_sigma=physical
 # widths, sigma = s / sqrt(lambda), values from notebook_setup_cell.py), RadialAGNPrior -> RadialDecayPrior.
 # Uses the notebook's TAG. Stage 1: prepare_model(obs, model=model, workdir=..., emulator=EMULATOR_PATH) (P3 cell).
+# AGN_MODEL (agent, 2026-11-18; the notebook's variable, default 'modular'): 'qsogen' replaces AGNDisk + the modular
+# AGN lines by QSOGenAGN with QSOGen's quasar curve on the AGN screen (todo/qsogen_integration.md; D1/D4 open, QSOGen
+# shape parameters fixed at T21). Its emulator path is emu_agn_qsogen.pkl: build it with
+# prepare_model(..., emulator='build') and validate it (V3) before fitting.
 
 # Import scipy's compiled modules before JAX (otherwise the kernel dies in this environment)
 import scipy.optimize, scipy.sparse.csgraph, scipy.cluster.vq, scipy.special
@@ -24,7 +28,9 @@ from spased.observation import ObservationSet
 from spased.priors import ContinuityPrior, RadialDecayPrior
 from spased.spectral import (ModelComponents, SSPStars, DelayedTauSFH, NebularLines, NebularContinuum,
                              DustAttenuation, Screen, AGNDisk, AGNLines, AGNBroadLines, AGNFeII,
-                             AGNBalmerContinuum, IGMAbsorption, age_of_universe_yr)
+                             AGNBalmerContinuum, QSOGenAGN, IGMAbsorption, age_of_universe_yr)
+
+AGN_MODEL = globals().get("AGN_MODEL", "modular")
 
 
 def Tophat(lo, hi):
@@ -72,20 +78,28 @@ if TAG == 'agn':
                          f"{grid.pixel_scale}")
     obs = observation_set_from_image_observations(native_obs)
 
-    sm = ModelComponents(
-        [
-            SSPStars(basis="ssp", sfh=DelayedTauSFH(), max_resolution=250),
-            NebularLines(),
-            NebularContinuum(),
+    if AGN_MODEL == 'modular':
+        agn_components = [
             DustAttenuation('salim18', birth='dust1',
                             screens={"agn": Screen("dust4", "g03_smc")}),   # SMC curve for the AGN screen
             AGNDisk(normalization="absolute"),
             AGNLines(normalization="disk"),
             AGNBroadLines(normalization="disk"),
             AGNFeII("feii_uv_vw01"),
-            AGNBalmerContinuum(),
-            IGMAbsorption()
-        ],
+            AGNBalmerContinuum()]
+    elif AGN_MODEL == 'qsogen':
+        agn_components = [
+            DustAttenuation('salim18', birth='dust1',
+                            screens={"agn": Screen("dust4", "temple21_qso")}),   # QSOGen's quasar curve
+            QSOGenAGN()]          # line type from QSOGen's M_i(z) table at zred
+    else:
+        raise ValueError(f"AGN_MODEL must be 'modular' or 'qsogen', got {AGN_MODEL!r}")
+    sm = ModelComponents(
+        [SSPStars(basis="ssp", sfh=DelayedTauSFH(), max_resolution=250),
+         NebularLines(),
+         NebularContinuum(),
+         *agn_components,
+         IGMAbsorption()],
         param_ties={"gas_logz": "logzsol"},
     )
 
@@ -114,23 +128,26 @@ if TAG == 'agn':
         # AGN dust
         "dust4": {"spatial": False, "free": True, "init": 0.5, "prior": Tophat(0, 8)},
 
-        # AGN disk
+        # AGN disk (QSOGen: the pre-line continuum, same meaning)
         "log_lagn_5500": {"spatial": True, "free": True, "init": 7.5, "prior": Tophat(2, 14)},
-        # AGN narrow lines
-        "log_hbeta_to_l5500": {"spatial": False, "free": True, "init": -2.5, "prior": Tophat(-4, 1)},
-        # AGN broad lines
-        "log_lhbeta_broad_to_l5500": {"spatial": False, "free": True, "init": 0, "prior": Tophat(-4, 1)},
-        "agn_blr_fwhm": {"spatial": False, "free": True, "init": 4000, "prior": Tophat(1000, 10_000)},
-        # AGN balmer continuum
-        "log_balmer_to_l5500": {"spatial": False, "free": True, "init": -0.5, "prior": Tophat(-3, 0.5)},
-        # AGN iron lines
-        "log_lfeii_to_l5500": {"spatial": False, "free": True, "init": -1.3, "prior": Tophat(-4.0, 0.0)},
 
         # Gas / nebular emission
         "gas_logu": {"spatial": False, "free": False, "init": -2},
         # IGM absorption
         "igm_factor": {"spatial": False, "free": False, "init": 1},
     }
+    if AGN_MODEL == 'modular':
+        params.update({
+            # AGN narrow lines
+            "log_hbeta_to_l5500": {"spatial": False, "free": True, "init": -2.5, "prior": Tophat(-4, 1)},
+            # AGN broad lines
+            "log_lhbeta_broad_to_l5500": {"spatial": False, "free": True, "init": 0, "prior": Tophat(-4, 1)},
+            "agn_blr_fwhm": {"spatial": False, "free": True, "init": 4000, "prior": Tophat(1000, 10_000)},
+            # AGN balmer continuum
+            "log_balmer_to_l5500": {"spatial": False, "free": True, "init": -0.5, "prior": Tophat(-3, 0.5)},
+            # AGN iron lines
+            "log_lfeii_to_l5500": {"spatial": False, "free": True, "init": -1.3, "prior": Tophat(-4.0, 0.0)},
+        })
 
     # Former lambda_from_pixel_sigma(0.1) = lambda 100, as physical neighbour widths
     pixel_sigma = {
@@ -142,7 +159,7 @@ if TAG == 'agn':
                                     center=(agn_yc_init, agn_xc_init),
                                     off_values={"log_lagn_5500": 2.1})
     spatial_priors = [ContinuityPrior(pixel_sigma=pixel_sigma), radial_prior]
-    EMULATOR_PATH = "emu_agn.pkl"
+    EMULATOR_PATH = "emu_agn.pkl" if AGN_MODEL == 'modular' else "emu_agn_qsogen.pkl"
 
 elif TAG == 'tng':
 
@@ -202,7 +219,12 @@ elif TAG == 'tng':
     EMULATOR_PATH = "emu.pkl"
 
 obs_list = obs.prepare(grid)            # model-grid observations (the older cells use these)
-with open(EMULATOR_PATH, "rb") as f:
-    emulator = pickle.load(f)
+import os
+emulator = None
+if os.path.exists(EMULATOR_PATH):
+    with open(EMULATOR_PATH, "rb") as f:
+        emulator = pickle.load(f)
+else:
+    print(f"no {EMULATOR_PATH} yet: the model has no emulator (prepare_model(..., emulator='build') makes one)")
 model = Model(sm, params, grid, spatial_priors=spatial_priors, emulator=emulator)
 print(obs)

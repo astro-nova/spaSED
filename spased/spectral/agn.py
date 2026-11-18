@@ -3,7 +3,9 @@
 ``AGNDisk``
     Temple et al. (2021) 3-piece power law, as used for the Prospector AGN
     continuum of Wang et al. (2024) (``spased.sources.agnssp_basis``), or a
-    single power law.  Two normalisations:
+    single power law. ``template="temple21"`` is the continuum only (no
+    emission lines, no hot dust); the full QSOGen SED is :class:`QSOGenAGN`.
+    Two normalisations:
 
     * ``"absolute"`` (default, fully separable): ``log_lagn_5500`` =
       log10(lambda L_lambda at 5500 AA / Lsun).
@@ -24,6 +26,12 @@
       tied to ``AGNDisk`` through the ``agn_log_l5500`` quantity.
 
     Channel ``agn_lines`` is left unattenuated by default, like Prospector.
+
+``QSOGenAGN``
+    The full empirical quasar SED of QSOGen (Temple, Hewett & Banerji 2021):
+    power-law continuum, hot-dust blackbody and the emission-line templates
+    (broad + narrow lines, Fe II, Balmer continuum) in one channel ``agn``.
+    Replaces ``AGNDisk`` + the modular AGN line components.
 """
 
 import os
@@ -37,7 +45,7 @@ from ..sources.constants import lightspeed
 __all__ = ["AGNDisk", "AGNLines", "AGNTorus", "RICHARDSON14_LINES",
            "temple21_template", "DEFAULT_TORUS_TABLE", "VANDENBERK01_BROAD_LINES",
            "AGNBroadLines", "bl_nl_param", "AGNBalmerContinuum", "AGNFeII",
-           "AGNTorusTable"]
+           "AGNTorusTable", "QSOGenAGN", "qsogen_table", "DEFAULT_QSOGEN_TABLE"]
 
 DEFAULT_TORUS_TABLE = os.path.join(os.path.dirname(__file__), "data",
                                    "agn_torus_nenkova08.npz")
@@ -86,6 +94,9 @@ class AGNDisk(Emitter):
     ----------
     normalization : {"absolute", "galaxy_5500"}
     template : {"temple21", "powerlaw", "broken_powerlaw"}
+        ``temple21``: the continuum adapted from Temple+21 (a 3-piece power
+        law, 91 AA - 1e8 AA, no line features); for the full QSOGen SED with
+        lines and hot dust use :class:`QSOGenAGN`.
         ``powerlaw``: L_nu ~ nu^agn_alpha_nu (parameter, default -0.44).
         ``broken_powerlaw``: L_lambda ~ lambda^agn_alpha_lam_blue below
         ``break_wave`` and ~ lambda^agn_alpha_lam_red above it (continuous).
@@ -581,3 +592,404 @@ class AGNTorusTable(Emitter):
         shape = nd_multilinear(self.const("_flat", xp), self._axes,
                                [p[pn] for pn in self._pnames], xp)
         return Output(continuum_lin={self.channel: shape * _torus_lbol(self, p, q)[:, None]})
+
+
+# ---------------------------------------------------------------------------
+# QSOGen (Temple, Hewett & Banerji 2021): the full empirical quasar SED
+# ---------------------------------------------------------------------------
+
+DEFAULT_QSOGEN_TABLE = os.path.join(os.path.dirname(__file__), "data",
+                                    "agn_qsogen_t21.npz")
+_QSOGEN_TABLES = {}
+
+
+def qsogen_table(path=None):
+    """``(arrays, meta)`` of a QSOGen table (default: the shipped one), cached.
+
+    Built from a QSOGen checkout by
+    :func:`spased.spectral.builders.agn.build_qsogen_table`.
+    """
+    path = os.path.abspath(path or DEFAULT_QSOGEN_TABLE)
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"{path} not found; build it from a QSOGen checkout: "
+            "python scripts/build_spased_data.py qsogen --dir /path/to/qsogen")
+    key = (path, os.path.getmtime(path))
+    if key not in _QSOGEN_TABLES:
+        from . import data
+        _QSOGEN_TABLES[key] = data.load_table(path, schema="qsogen_t21")
+    return _QSOGEN_TABLES[key]
+
+
+def _ln_expm1(x, xp):
+    """``ln(e^x - 1)`` for ``x > 0`` without overflow: ``x + ln(1 - e^-x)``."""
+    return x + xp.log(-xp.expm1(-x))
+
+
+def _add_columns(x, idx, v, xp):
+    """``x[:, idx] + v`` (``idx`` unique), numpy or JAX."""
+    if xp is np:
+        x = np.array(x, dtype=float)
+        x[:, idx] += v
+        return x
+    return x.at[:, idx].add(v)
+
+
+# components that duplicate what QSOGenAGN contains: (class name, needs lines=True)
+_QSOGEN_DUPLICATES = {
+    "AGNDisk": (False, "a second accretion-disk continuum"),
+    "AGNBroadLines": (True, "the broad lines are in the QSOGen line templates"),
+    "AGNFeII": (True, "the Fe II emission is in the QSOGen line templates"),
+    "AGNBalmerContinuum": (True, "the Balmer continuum is in the QSOGen line templates"),
+}
+
+
+class QSOGenAGN(Emitter):
+    """The QSOGen quasar SED (Temple, Hewett & Banerji 2021), ported as an emitter.
+
+    Per pixel, in the rest frame, before dust (one channel, ``agn``, which gets
+    the diffuse and AGN screens like :class:`AGNDisk`)::
+
+        C(lambda)  = PL(lambda; agn_alpha_nu_blue, agn_alpha_nu_red)
+                     + max(agn_bbnorm, 0) * BB(lambda; agn_tbb) / BB(2 um; agn_tbb)
+        L_nu       = A * C(lambda) * max(1 + s(lambda) * lines(lambda) / ref(lambda), 0)
+                     inside the template range 979.3-30000 AA, 0 outside
+
+    with QSOGen's three-piece F_nu power law (breaks ``plbrk3`` = 1200 AA and
+    ``plbrk1`` = 3880 AA, extra slope ``plstep`` below ``plbrk3``, unit at 5500 AA),
+    its hot-dust blackbody (``bbnorm`` in units of the power law's F_nu(5500), at
+    2 um), and ``A`` set so that the pre-line continuum has
+    ``lambda L_lambda(5500 AA) = 10**log_lagn_5500`` Lsun (the meaning of
+    :class:`AGNDisk`'s amplitude). ``lines`` is QSOGen's mixture of its line
+    templates (median, peaky, windy, narrow; negative dips at [O III] and
+    Ly-alpha clipped on the template grid before interpolation, exactly as
+    upstream), ``ref`` the templates' reference continuum, both interpolated
+    linearly onto the model grid once in ``setup``, and ``s`` =
+    ``agn_line_scale`` times the H-alpha (6000-7000 AA) and Ly-alpha (< 1350 AA)
+    window scalings, whose edges are the model-grid points nearest those
+    wavelengths, as upstream.
+
+    Line type: ``t = beslope (M_i - benorm)`` (QSOGen's Baldwin-effect rule), with
+    ``M_i`` from QSOGen's ``M_i(z)`` table at the shared ``zred`` (default) or a
+    fixed ``M_i`` given here; one ``t`` for the whole scene, independent of the
+    fitted AGN amplitude and of the host. ``t > 0`` mixes towards the peaky
+    template (capped at 3), ``t < 0`` towards the windy one (capped at 2).
+
+    Differences from upstream ``Quasar_sed`` (todo/qsogen_integration.md, Q1-Q14):
+    no host galaxy (the scene's stars are the host), no IGM (``IGMAbsorption``
+    applies to all channels), no ``bcnorm`` Balmer continuum (it is in the
+    templates), L_nu in Lsun/Hz instead of normalised F_lambda, reddening by
+    :class:`DustAttenuation` (QSOGen's own curve is ``"temple21_qso"``:
+    ``Screen("dust4", "temple21_qso")`` with ``dust4 = 0.4 ln(10) 3.1 E(B-V)``
+    reproduces ``redden_spectrum``), zero outside the template range (a warning
+    names the affected bands), and the line-scaling mode is the constructor's
+    ``line_scaling`` instead of the sign of ``scal_emline``.
+
+    Parameters
+    ----------
+    lines : bool
+        Add the emission-line templates (default). ``False``: continuum (+ hot
+        dust) only, then the modular line components may be combined with it.
+    hot_dust : bool
+        Add the hot-dust blackbody (``agn_tbb``, ``agn_bbnorm``).
+    narrow_lines : bool
+        Keep the narrow-line template (``agn_scal_nlr``). ``False`` removes it
+        (QSOGen ``scal_nlr = 0``) so :class:`AGNLines` can model the narrow lines.
+    line_scaling : {"ew", "intensity"}
+        ``"ew"`` (QSOGen's default, ``scal_emline < 0``): lines scale with the
+        local continuum. ``"intensity"`` (``scal_emline >= 0``): with the
+        continuum at the grid point nearest 5500 AA.
+    M_i : float, optional
+        Fixed SDSS absolute i magnitude (QSOGen's z = 2 convention) for the line
+        type instead of the ``M_i(z)`` table; then ``zred`` is not read.
+    emline_type : float, optional
+        Fixed line type ``t`` (low-level comparisons with upstream only).
+    table : str, optional
+        QSOGen table; default the shipped ``agn_qsogen_t21.npz``.
+
+    Provides ``agn_log_l5500`` and, when consumed, ``agn_lbol_disk`` [Lsun]: the
+    power law alone integrated over the template range (analytic, so the same
+    on any grid), without blackbody and lines.
+    """
+
+    def __init__(self, lines=True, hot_dust=True, narrow_lines=True, line_scaling="ew",
+                 M_i=None, emline_type=None, table=None, channel="agn", name="qsogen"):
+        super().__init__(name=name)
+        if line_scaling not in ("ew", "intensity"):
+            raise ValueError("line_scaling must be 'ew' or 'intensity'")
+        if M_i is not None and emline_type is not None:
+            raise ValueError("give M_i or emline_type, not both")
+        arrays, meta = qsogen_table(table)
+        self.table = os.path.abspath(table or DEFAULT_QSOGEN_TABLE)
+        self.table_hash = meta.get("content_hash")
+        self.lines, self.hot_dust = bool(lines), bool(hot_dust)
+        self.narrow_lines = bool(narrow_lines)
+        self.line_scaling = line_scaling
+        self.M_i = None if M_i is None else float(M_i)
+        self.emline_type = None if emline_type is None else float(emline_type)
+        par, con = meta["params"], meta["constants"]
+        self.plbrk1, self.plbrk3 = float(par["plbrk1"]), float(par["plbrk3"])
+        self.plstep = float(par["plstep"])
+        if not self.plbrk3 < self.plbrk1:
+            raise ValueError("QSOGen table: plbrk3 must be below plbrk1")
+        self.beslope, self.benorm = float(par["beslope"]), float(par["benorm"])
+        self.hc_over_k, self.z_min = float(con["hc_over_k"]), float(con["z_min"])
+        self.bb_wnorm = float(con["bb_wnorm"])
+        self.wavnrm = float(con["wavnrm_continuum"])
+        self.wavnrm_lines = float(con["wavnrm_lines"])
+        self.halpha_window = tuple(float(w) for w in con["halpha_window"])
+        self.lya_edge = float(con["lya_edge"])
+        self.dip_windows = [tuple(float(w) for w in win) for win in con["dip_windows"]]
+        self.type_caps = tuple(float(c) for c in con["type_caps"])
+        f = lambda k: np.asarray(arrays[k], dtype=float)
+        self._tw = f("wave")
+        self._t_med, self._t_con, self._t_nlr = f("median"), f("continuum"), f("narrow")
+        self._t_dp, self._t_dw = f("peaky") - self._t_med, f("windy") - self._t_med
+        self._zlum, self._lumval = f("zlum"), f("lumval")
+        #: rest-frame range [AA] outside which this component emits nothing
+        self.valid_wave = (float(self._tw[0]), float(self._tw[-1]))
+
+        lo, hi = self.valid_wave
+        b1, b3 = self.plbrk1, self.plbrk3
+        self._pl_pieces = [(a, b, k) for a, b, k in ((lo, min(b3, hi), 3),
+                                                      (max(b3, lo), min(b1, hi), 1),
+                                                      (max(b1, lo), hi, 2)) if b > a]
+        self._pt_5500 = self._point(5500.0)
+
+        self.channel = channel
+        self.channels = {channel: ChannelInfo("continuum", False)}
+        self.parameters = [
+            Parameter("log_lagn_5500", -10.0, "log10 Lsun",
+                      "lambda L_lambda(5500 AA) of the pre-line continuum (power law + "
+                      "hot dust)", amplitude="log10"),
+            Parameter("agn_alpha_nu_blue", float(par["plslp1"]), "",
+                      "F_nu ~ nu^alpha blueward of plbrk1 (QSOGen plslp1)"),
+            Parameter("agn_alpha_nu_red", float(par["plslp2"]), "",
+                      "F_nu ~ nu^alpha redward of plbrk1 (QSOGen plslp2)")]
+        if self.hot_dust:
+            self.parameters += [
+                Parameter("agn_tbb", float(par["tbb"]), "K", "hot-dust temperature"),
+                Parameter("agn_bbnorm", float(par["bbnorm"]), "",
+                          "hot-dust F_nu(2 um) / power-law F_nu(5500 AA)")]
+        if self.lines:
+            self.parameters += [
+                Parameter("agn_line_scale", abs(float(par["scal_emline"])), "",
+                          "line-template scaling (QSOGen |scal_emline|)"),
+                Parameter("agn_scal_halpha", float(par["scal_halpha"]), "",
+                          "extra line scaling over 6000-7000 AA"),
+                Parameter("agn_scal_lya", float(par["scal_lya"]), "",
+                          "extra line scaling below 1350 AA")]
+            if self.narrow_lines:
+                self.parameters.append(Parameter("agn_scal_nlr", float(par["scal_nlr"]), "",
+                                                 "narrow-line template scaling"))
+            if self.M_i is None and self.emline_type is None:
+                self.parameters.append(Parameter(
+                    "zred", 0.0, "", "redshift (selects M_i from QSOGen's M_i(z) table)",
+                    shared=True))
+        self.provides = ["agn_log_l5500", "agn_lbol_disk"]
+
+    # --- helpers -------------------------------------------------------------
+    def _ruv(self, w):
+        """Log-wavelength pieces of the power law: ln P = s2 r + s1 u + s3 v."""
+        w = np.asarray(w, dtype=float)
+        b1, b3 = self.plbrk1, self.plbrk3
+        return (np.log(np.maximum(w, b1) / self.wavnrm), np.log(np.clip(w, b3, b1) / b1),
+                np.log(np.minimum(w, b3) / b3))
+
+    def _point(self, w):
+        """Static terms of the continuum at one wavelength."""
+        r, u, v = (float(x) for x in self._ruv(w))
+        return (r, u, v, self.hc_over_k / w, -3.0 * np.log(w / self.bb_wnorm))
+
+    @staticmethod
+    def _continuum_at(pt, s1, s2, s3, bb, xp):
+        r, u, v, hck, m3 = pt
+        out = xp.exp(s2 * r + s1 * u + s3 * v)
+        if bb is not None:
+            T, bbn, ln_bb0 = bb
+            out = out + bbn * xp.exp(m3 - _ln_expm1(hck / T, xp) + ln_bb0)
+        return out
+
+    def _grid_anchors(self, wave):
+        """Grid points nearest QSOGen's window edges and 5500 AA, on the full grid.
+
+        A trimmed copy of the model (``ModelComponents.restrict_wave``, a subset of
+        the full grid) keeps the full grid's anchors, so window membership and the
+        intensity-mode anchor do not change on trimming.
+        """
+        prev = getattr(self, "_anchors", None)
+        if (prev is not None and len(wave) <= len(prev["grid"])
+                and np.all(np.isin(wave, prev["grid"]))):
+            return prev
+        near = lambda x: float(wave[int(np.argmin(np.abs(wave - x)))])
+        self._anchors = {"grid": wave.copy(), "ha_lo": near(self.halpha_window[0]),
+                         "ha_hi": near(self.halpha_window[1]), "lya": near(self.lya_edge),
+                         "w5500": near(self.wavnrm_lines)}
+        return self._anchors
+
+    def _check_companions(self, model):
+        present = {}
+        for c in model.components:
+            if c is not self:
+                present.setdefault(type(c).__name__, []).append(c.name)
+        for cls, (needs_lines, why) in _QSOGEN_DUPLICATES.items():
+            if cls in present and (self.lines or not needs_lines):
+                raise ValueError(f"{self.name}: {present[cls]} ({cls}) duplicates part of "
+                                 f"the QSOGen SED ({why}); remove it")
+        if "AGNLines" in present and self.lines and self.narrow_lines:
+            raise ValueError(
+                f"{self.name}: the QSOGen templates contain the narrow lines; use "
+                f"QSOGenAGN(narrow_lines=False) (QSOGen scal_nlr = 0) to model them with "
+                f"{present['AGNLines']} (AGNLines) instead")
+        torus = present.get("AGNTorus", []) + present.get("AGNTorusTable", [])
+        if torus and self.hot_dust:
+            import warnings
+            warnings.warn(f"{self.name}: the QSOGen hot-dust blackbody models the inner "
+                          f"torus; {torus} add torus emission too (hot_dust=False avoids "
+                          f"counting the hot dust twice)")
+
+    def line_type(self, zred=None):
+        """QSOGen's line type ``t`` (before the caps) at ``zred`` (numpy)."""
+        if self.emline_type is not None:
+            return self.emline_type
+        if self.M_i is not None:
+            m_i = self.M_i
+        else:
+            if zred is None:
+                raise ValueError("zred is needed for the M_i(z) rule")
+            m_i = float(np.interp(max(float(zred), self.z_min), self._zlum, self._lumval))
+        return (m_i - self.benorm) * self.beslope
+
+    def describe(self):
+        mode = (f"t = {self.emline_type:g}" if self.emline_type is not None else
+                f"M_i = {self.M_i:g}" if self.M_i is not None else "M_i(z) table")
+        return (f"QSOGen quasar SED (lines={self.lines}, hot_dust={self.hot_dust}, "
+                f"narrow_lines={self.narrow_lines}, {self.line_scaling} scaling, {mode}); "
+                f"zero outside {self.valid_wave[0]:.1f}-{self.valid_wave[1]:.0f} AA; "
+                f"table {str(self.table_hash)[:12]}")
+
+    # --- lifecycle -----------------------------------------------------------
+    def setup(self, model):
+        wave = np.asarray(model.wave, dtype=float)
+        self._check_companions(model)
+        anchors = self._grid_anchors(wave)
+        lo, hi = self.valid_wave
+        self._support = ((wave >= lo) & (wave <= hi)).astype(float)
+        self._r, self._u, self._v = self._ruv(wave)
+        self._hck_wave = self.hc_over_k / wave
+        self._m3_ln_wave = -3.0 * np.log(wave / self.bb_wnorm)
+        if not self.lines:
+            return
+        tw = self._tw
+        interp = lambda fp: np.interp(wave, tw, fp)          # QSOGen's convention
+        self._i_med, self._i_dp, self._i_dw = (interp(self._t_med), interp(self._t_dp),
+                                               interp(self._t_dw))
+        self._i_nlr, self._i_con = interp(self._t_nlr), interp(self._t_con)
+
+        # negative-dip clipping on the template grid, then the same linear map:
+        # I(clip_W(B)) = I(B) + I(c), c = max(-B, 0) on the window samples W
+        in_w = np.zeros(len(tw), dtype=bool)
+        for a, b in self.dip_windows:
+            in_w |= (tw > a) & (tw < b)
+        idx = np.flatnonzero(in_w)
+        n_w = len(idx)
+        self._w_med, self._w_dp, self._w_dw, self._w_nlr = (
+            self._t_med[idx], self._t_dp[idx], self._t_dw[idx], self._t_nlr[idx])
+        k = np.clip(np.searchsorted(tw, wave, side="right") - 1, 0, len(tw) - 2)
+        frac = np.clip((wave - tw[k]) / (tw[k + 1] - tw[k]), 0.0, 1.0)
+        pos = np.full(len(tw), n_w)
+        pos[idx] = np.arange(n_w)
+        aff = (pos[k] < n_w) | (pos[k + 1] < n_w)
+        self._dip_j = np.flatnonzero(aff)
+        self._dip_left, self._dip_right = pos[k][aff], pos[k + 1][aff]
+        self._dip_frac = frac[aff]
+
+        # window scalings on the model grid (QSOGen: half-open index slices)
+        self._m_ha = ((wave >= anchors["ha_lo"]) & (wave < anchors["ha_hi"])).astype(float)
+        self._m_lya = (wave < anchors["lya"]).astype(float)
+        if self.line_scaling == "intensity":
+            w5 = anchors["w5500"]
+            self._pt_anchor = self._point(w5)
+            self._con_anchor = float(np.interp(w5, tw, self._t_con))
+            self._g = (wave / w5)**2                     # F_lambda anchor -> L_nu
+
+    def _line_type_xp(self, p, xp):
+        if self.emline_type is not None:
+            return self.emline_type
+        if self.M_i is not None:
+            m_i = self.M_i
+        else:
+            z = xp.maximum(p["zred"], self.z_min)
+            m_i = xp.interp(z, self.const("_zlum", xp), self.const("_lumval", xp))
+        return (m_i - self.benorm) * self.beslope
+
+    def _lines(self, p, xp):
+        """QSOGen's line-template mixture on the model grid, (1 or n_pix, n_wave)."""
+        c = lambda k: self.const(k, xp)
+        t = self._line_type_xp(p, xp)
+        a = xp.clip(t, 0.0, self.type_caps[0])
+        b = xp.clip(-t, 0.0, self.type_caps[1])
+        nl = (p["agn_scal_nlr"] - 1.0)[:, None] if self.narrow_lines else -1.0
+        lin = (c("_i_med") + a * c("_i_dp") + b * c("_i_dw"))[None, :] + nl * c("_i_nlr")[None, :]
+        if len(self._dip_j):
+            bw = (c("_w_med") + a * c("_w_dp") + b * c("_w_dw"))[None, :] + nl * c("_w_nlr")[None, :]
+            cw = xp.maximum(-bw, 0.0)
+            cpad = xp.concatenate([cw, xp.zeros((cw.shape[0], 1), dtype=cw.dtype)], axis=1)
+            f = c("_dip_frac")[None, :]
+            corr = (1.0 - f) * cpad[:, self._dip_left] + f * cpad[:, self._dip_right]
+            lin = _add_columns(lin, self._dip_j, corr, xp)
+        return lin
+
+    def _pl_integral(self, s1, s2, s3, xp):
+        """int P(lambda) dnu over the template range [Hz] (analytic, per pixel)."""
+        slope = {1: s1, 2: s2, 3: s3}
+        total = 0.0
+        for a, b, k in self._pl_pieces:
+            r, u, v = (float(x) for x in self._ruv(a))
+            ln_pa = s2 * r + s1 * u + s3 * v
+            ln_ba = float(np.log(b / a))
+            x = (slope[k] - 1.0) * ln_ba
+            small = xp.abs(x) < 1e-4                 # series of expm1(x)/x, error < x^3/24
+            xs = xp.where(small, 1.0, x)
+            e = xp.where(small, 1.0 + x / 2.0 + x * x / 6.0, xp.expm1(xs) / xs)
+            total = total + xp.exp(ln_pa) / a * ln_ba * e
+        return lightspeed * total
+
+    def __call__(self, p, q, ctx, xp):
+        c = lambda k: self.const(k, xp)
+        log_l = p["log_lagn_5500"]
+        s1, s2 = -p["agn_alpha_nu_blue"], -p["agn_alpha_nu_red"]
+        s3 = s1 - self.plstep
+        cont = xp.exp(s2[:, None] * c("_r")[None, :] + s1[:, None] * c("_u")[None, :]
+                      + s3[:, None] * c("_v")[None, :])
+        bb = None
+        if self.hot_dust:
+            T = p["agn_tbb"]
+            bbn = xp.maximum(p["agn_bbnorm"], 0.0)          # QSOGen adds it only if > 0
+            ln_bb0 = _ln_expm1(self.hc_over_k / self.bb_wnorm / T, xp)
+            bb = (T, bbn, ln_bb0)
+            x = c("_hck_wave")[None, :] / T[:, None]
+            cont = cont + bbn[:, None] * xp.exp(c("_m3_ln_wave")[None, :] - _ln_expm1(x, xp)
+                                                + ln_bb0[:, None])
+        c5500 = self._continuum_at(self._pt_5500, s1, s2, s3, bb, xp)
+        amp = xp.exp(log_l * LN10 + _LN_5500_OVER_C) / c5500    # L_nu per unit shape
+
+        if self.lines:
+            lin = self._lines(p, xp)
+            scale = (xp.abs(p["agn_line_scale"])[:, None]
+                     * (1.0 + (xp.abs(p["agn_scal_halpha"]) - 1.0)[:, None] * c("_m_ha")[None, :])
+                     * (1.0 + (xp.abs(p["agn_scal_lya"]) - 1.0)[:, None] * c("_m_lya")[None, :]))
+            if self.line_scaling == "ew":
+                lnu = cont * xp.maximum(1.0 + scale * lin / c("_i_con")[None, :], 0.0)
+            else:
+                ca = self._continuum_at(self._pt_anchor, s1, s2, s3, bb, xp)
+                lnu = xp.maximum(cont + scale * lin * c("_g")[None, :]
+                                 * (ca / self._con_anchor)[:, None], 0.0)
+        else:
+            lnu = cont
+        lnu = amp[:, None] * lnu * c("_support")[None, :]
+
+        quantities = {"agn_log_l5500": log_l}
+        if "agn_lbol_disk" in getattr(self, "consumed", ()):
+            quantities["agn_lbol_disk"] = amp * self._pl_integral(s1, s2, s3, xp)
+        return Output(continuum_lin={self.channel: lnu}, quantities=quantities)

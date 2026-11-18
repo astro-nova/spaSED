@@ -43,10 +43,14 @@ separate component, so you add only the pieces your data can see.
    * - :doc:`feii`
      - ``AGNFeII(table)``
      - ``log_lfeii_to_l5500``
+   * - :doc:`qsogen` (continuum, hot dust and all lines in one)
+     - ``QSOGenAGN()``
+     - ``log_lagn_5500`` (+ optional shape parameters)
 
 .. toctree::
    :hidden:
 
+   qsogen
    disk_temple21
    disk_powerlaw
    disk_broken_powerlaw

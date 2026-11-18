@@ -15,6 +15,8 @@ FSPS tables need python-fsps and $SPS_HOME.  Examples::
     # AGN templates from downloaded files
     python scripts/build_spased_data.py feii --file fe_uv.txt --name feii_vw01
     python scripts/build_spased_data.py skirtor --dir /path/to/skirtor --column 4
+    # QSOGen templates + extinction curve (shipped in spased/spectral/data; MIT)
+    python scripts/build_spased_data.py qsogen --dir /path/to/qsogen [--file out.npz]
 
 Add --imf-type to change the IMF (default Chabrier, 1) and --overwrite to
 rebuild existing tables.
@@ -28,7 +30,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("what", choices=["prospector-alpha", "ssp", "bins", "nebular", "verify",
-                                     "feii", "skirtor", "list", "reindex"])
+                                     "feii", "skirtor", "qsogen", "list", "reindex"])
     ap.add_argument("--zred", type=float)
     ap.add_argument("--nbins", type=int, default=7)
     ap.add_argument("--name")
@@ -78,6 +80,10 @@ if __name__ == "__main__":
             print(ba.build_feii_template(args.file, args.name,
                                          intrinsic_fwhm=args.intrinsic_fwhm,
                                          overwrite=args.overwrite))
+        elif args.what == "qsogen":
+            if not args.dir:
+                ap.error("--dir (the QSOGen checkout) is required")
+            print(ba.build_qsogen_table(args.dir, out=args.file, overwrite=args.overwrite))
         else:
             if not args.dir:
                 ap.error("--dir is required")

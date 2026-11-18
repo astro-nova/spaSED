@@ -41,7 +41,7 @@ import numpy as np
 from .base import Stage, Parameter, Output, Derived, matmul
 
 __all__ = ["CURVES", "Screen", "DustAttenuation", "DEFAULT_CHANNEL_SCREENS",
-           "calzetti00_static", "curve_tau", "cf00_dust_derived",
+           "calzetti00_static", "temple21_qso_static", "curve_tau", "cf00_dust_derived",
            "bagpipes_dust_derived"]
 
 _LAMV = 5500.0
@@ -394,6 +394,31 @@ def _g03_lmc(wave, shape, xp):
     return raw / piv
 
 
+def temple21_qso_static(wave, table=None):
+    """QSOGen's quasar extinction curve as k(lambda)/k(V) = 1 + e(lambda)/R_V.
+
+    ``e = E(lambda - V)/E(B - V)`` from QSOGen's ``pl_ext_comp_03.sph`` (Temple,
+    Hewett & Banerji 2021; 500-60000 AA, zero at 5500 AA), linearly
+    interpolated with endpoint clamping and ``R_V = 3.1`` as in its
+    ``redden_spectrum``, read from the QSOGen table
+    (:func:`spased.spectral.agn.qsogen_table`). With
+    ``tau_V = 0.4 ln(10) R_V E(B-V)`` the transmission ``exp(-tau_V k)`` equals
+    QSOGen's ``10**(-0.4 E(B-V) (e + R_V))``.
+    """
+    from .agn import qsogen_table
+    arrays, meta = qsogen_table(table)
+    r_v = float(meta["constants"]["R_V"])
+    e = np.interp(np.asarray(wave, dtype=float), np.asarray(arrays["ext_wave"], dtype=float),
+                  np.asarray(arrays["ext_e"], dtype=float))
+    return 1.0 + e / r_v
+
+
+def _temple21_qso(wave, shape, xp):
+    """QSOGen quasar extinction curve (:func:`temple21_qso_static`); no shape
+    parameters. Equal to 1 at 5500 AA by construction (``e(5500) = 0``)."""
+    return xp.asarray(temple21_qso_static(wave))
+
+
 #: name -> (k(wave, shape, xp), {shape_name: default, ...})
 CURVES = {
     "power_law": (_powerlaw, {"index": 0.0}),     # FSPS dust_type 0
@@ -406,6 +431,7 @@ CURVES = {
     "f99": (_f99, {"R_V": 3.1}),
     "g03_smc": (_g03_smc, {}),
     "g03_lmc": (_g03_lmc, {}),
+    "temple21_qso": (_temple21_qso, {}),          # QSOGen's quasar curve (AGN screen)
 }
 
 

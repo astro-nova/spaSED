@@ -169,15 +169,18 @@ spased/
     young.py                # YoungStars (<10 Myr stars per unit SFR, FSPS table)
     nebular.py              # NebularLines / NebularContinuum (tied to sfr_young, logzsol)
     dust_emission.py        # DustEmission (DL07), ModifiedBlackbody, Casey12, TwoComponentDust (MAGPHYS-like), NDTemplateDust; energy balance
-    agn.py                  # AGNDisk (Temple+21, Wang+24, broken power law), AGNLines (Richardson+14), AGNBroadLines (VdB01),
-                            # AGNBalmerContinuum, AGNFeII, AGNTorus (Nenkova+08; fagn/absolute/disk), AGNTorusTable (SKIRTOR)
+    agn.py                  # AGNDisk (Temple+21 continuum only, Wang+24, broken power law), AGNLines (Richardson+14),
+                            # AGNBroadLines (VdB01), AGNBalmerContinuum, AGNFeII, AGNTorus (Nenkova+08; fagn/absolute/disk),
+                            # AGNTorusTable (SKIRTOR), QSOGenAGN (full QSOGen SED: continuum + hot dust + line templates,
+                            # line type from QSOGen's M_i(z); zero outside 979-30000 AA, `valid_wave` -> Model warns per band;
+                            # todo/qsogen_integration.md); attenuation.py curve "temple21_qso" = QSOGen's quasar curve
     attenuation.py          # DustAttenuation (kc13, calzetti, salim18, noll09, ccm89, f99, g03_*; f_unobscured screens),
                             # provides L_absorbed (+ _birth/_diffuse/_agn split), tau_diffuse
     sfh.py                  # continuity helpers; SFH families for SSPStars: ContinuityBins, DirichletBins,
                             # Exponential/DelayedTau/Constant/Burst/DoublePowerLaw/LogNormal SFH
     igm.py, cosmology.py
     build_tables.py         # builds all data tables from $SPS_HOME (needs python-fsps)
-    data/                   # shipped .npz tables (nebular, young stars, DL07, torus)
+    data/                   # shipped .npz tables (nebular, young stars, DL07, torus, QSOGen: builders/agn.build_qsogen_table)
   sources/
     jax_speculator_basis.py # JaxSpeculatorBasis (legacy emulator-only source, JAX)
     fsps_components.py      # FSPS age-bin / legacy component spectra for component_sed
@@ -244,7 +247,9 @@ spased/
                             # spased.dev re-exports it; tests in tests/dev/; physical_kernel.py: the reflective
                             # HMC in physical coordinates shared by the samplers (affine metric from weighted samples,
                             # luminosity shear of the amplitudes, per-chain or shared metric; todo/physical_kernel.md);
-                            # every experiment cell
+                            # scalable_metric.py: its exactly invertible structured metric for large grids (completion,
+                            # per-pixel blocks, CDF 5/3 lifting "m2" / DCT benchmark "b0", collective correction;
+                            # make_affine_kernel(ops_fn=make_structured_ops(...))); every experiment cell
                             # imports the driver as `import spased.dev.jax_pt_dev as jpt`)
     jax_pt_dev.py           # frozen copy of the driver at revision 2026-10-16a WITH the hooks:
                             # transport=, bias= (umbrella windows), extra_move=, MAMS, hmc_length=
@@ -327,7 +332,7 @@ Converting the former dimensionless `lambda` (2026-09-26 to 2026-10-21; measured
 python -m pytest tests/
 ```
 
-The suite covers only the sampler code still under development: `test_pipeline.py` (msm/hierarchy known answers; config and sample-store checks; the six stages end to end on the toy scene with resume), `test_replica_exchange.py` (NRPT driver, production configuration: HMC + low-rank metric + slice moves; toy targets with known answers, exact stop/resume, scene smoke tests, `run_production_ladder` + manifest) and `test_slice_moves.py`; `tests/dev/` tests the development modules against `spased.dev.jax_pt_dev`: `test_pt_dev.py` (shared slices, pooled metric, extra moves, block regularization), `test_simulated_tempering.py` (NRST), `test_umbrella.py` (bias hook, MBAR, umbrella analysis), `test_smc_standalone.py` (standalone waste-free SMC + adaptive HMC: estimators, pretuning, kernel, known-answer runs, fresh-target resume; no NRPT). `test_physical_kernel.py` (the shared physical-coordinate kernel: shear exactness, per-chain metrics, the metric in shear coordinates, a curved-wall known answer). Tests of finished or abandoned functionality (spectral modules, FSPS parity, emulator, amplitude map, scene contracts, upstream 1D Prospector, transport, SMC, compensated moves, shared coupling) were removed on 2026-10-09 and live in git history (commit `c7e99de`); restore one with `git show c7e99de:tests/<file>` when that code changes again. Built tables live in `$SPASED_DATA` (default `~/.spased`): `python scripts/build_spased_data.py prospector-alpha --zred <z>`. `sedpy` on PyPI is a different package; install `astro-sedpy`.
+The suite covers only the sampler code still under development: `test_pipeline.py` (msm/hierarchy known answers; config and sample-store checks; the six stages end to end on the toy scene with resume), `test_replica_exchange.py` (NRPT driver, production configuration: HMC + low-rank metric + slice moves; toy targets with known answers, exact stop/resume, scene smoke tests, `run_production_ladder` + manifest) and `test_slice_moves.py`; `tests/dev/` tests the development modules against `spased.dev.jax_pt_dev`: `test_pt_dev.py` (shared slices, pooled metric, extra moves, block regularization), `test_simulated_tempering.py` (NRST), `test_umbrella.py` (bias hook, MBAR, umbrella analysis), `test_smc_standalone.py` (standalone waste-free SMC + adaptive HMC: estimators, pretuning, kernel, known-answer runs, fresh-target resume; no NRPT). `test_physical_kernel.py` (the shared physical-coordinate kernel: shear exactness, per-chain metrics, the metric in shear coordinates, a curved-wall known answer). `test_scalable_metric.py` (the scalable metric against dense references: lifting, matrix-free H0, coloured probing, exact operations, the collective correction vs the dense block replacement, β = 0, the contrast check, the kernel with structured ops, the scene adapter). `test_qsogen_agn.py` (QSOGenAGN against unmodified QSOGen, V1/V2 of todo/qsogen_integration.md; skipped unless `QSOGEN_DIR` points at a QSOGen checkout). Tests of finished or abandoned functionality (spectral modules, FSPS parity, emulator, amplitude map, scene contracts, upstream 1D Prospector, transport, SMC, compensated moves, shared coupling) were removed on 2026-10-09 and live in git history (commit `c7e99de`); restore one with `git show c7e99de:tests/<file>` when that code changes again. Built tables live in `$SPASED_DATA` (default `~/.spased`): `python scripts/build_spased_data.py prospector-alpha --zred <z>`. `sedpy` on PyPI is a different package; install `astro-sedpy`.
 
 ## Dependencies
 

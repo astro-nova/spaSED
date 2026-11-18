@@ -322,7 +322,9 @@ Dust
 
    :param curve: The diffuse curve, a key of ``CURVES``: ``"kc13"``,
       ``"calzetti"``, ``"power_law"``, ``"reddy"``, ``"salim18"``,
-      ``"noll09"``, ``"ccm89"``, ``"f99"``, ``"g03_smc"`` or ``"g03_lmc"``.
+      ``"noll09"``, ``"ccm89"``, ``"f99"``, ``"g03_smc"``, ``"g03_lmc"`` or
+      ``"temple21_qso"`` (QSOGen's quasar extinction curve, for the AGN
+      screen: ``Screen("dust4", "temple21_qso")``).
       Its shape parameters become ``dust_index`` or ``dust_<name>``.
    :param dict screen_buckets: Screen → ``L_absorbed_*`` part, for custom
       screens.
@@ -476,6 +478,25 @@ AGN
    An Fe II template (built by ``builders.agn.build_feii_template``)
    broadened by ``agn_blr_fwhm``, parameter ``log_lfeii_to_l5500``.
 
+.. py:class:: QSOGenAGN(lines=True, hot_dust=True, narrow_lines=True, line_scaling="ew", M_i=None, emline_type=None, table=None, channel="agn", name="qsogen")
+
+   The QSOGen quasar SED (Temple et al. 2021) in one channel (emitter):
+   power law (``agn_alpha_nu_blue``, ``agn_alpha_nu_red``), hot-dust
+   blackbody (``agn_tbb``, ``agn_bbnorm``) and the line templates
+   (``agn_line_scale``, ``agn_scal_halpha``, ``agn_scal_lya``,
+   ``agn_scal_nlr``), amplitude ``log_lagn_5500`` of the pre-line continuum.
+   Line type from QSOGen's :math:`M_i(z)` table at the shared ``zred``, or a
+   fixed ``M_i``. Zero outside 979.3–30 000 Å (``valid_wave``). Provides
+   ``agn_log_l5500`` and ``agn_lbol_disk`` (power law only, analytic). Refuses
+   ``AGNDisk`` and, with ``lines=True``, ``AGNBroadLines``, ``AGNFeII``,
+   ``AGNBalmerContinuum`` and (unless ``narrow_lines=False``) ``AGNLines``.
+   Guide: :doc:`/guide/spectral/agn/qsogen`.
+
+.. py:function:: qsogen_table(path=None)
+
+   ``(arrays, meta)`` of the QSOGen table (default: the shipped
+   ``agn_qsogen_t21.npz``, built by ``builders.agn.build_qsogen_table``).
+
 IGM
 ---
 
@@ -628,14 +649,15 @@ builds the shipped tables: ``build_nebular_table``, ``build_young_star_table``,
 ``spased.spectral.builders`` builds the larger tables into ``$SPASED_DATA``;
 ``scripts/build_spased_data.py`` is its command line
 (``prospector-alpha``, ``ssp``, ``bins``, ``nebular``, ``verify``, ``feii``,
-``skirtor``, ``list``, ``reindex``).
+``skirtor``, ``qsogen``, ``list``, ``reindex``).
 
 ``builders.fsps``: ``build_fsps_ssp_grid``, ``build_fsps_bin_basis``,
 ``build_prospector_alpha_basis``, ``build_fsps_nebular_tables``,
 ``build_all_prospector_alpha``; ``resolve_ssp_grid``, ``resolve_bin_basis``,
 ``resolve_nebular`` (find by build parameters, build on a miss); and the
 server checks ``verify_bin_basis`` and ``check_node_equivalence``.
-``builders.agn``: ``build_feii_template``, ``build_skirtor_table``.
+``builders.agn``: ``build_feii_template``, ``build_skirtor_table``,
+``build_qsogen_table`` (the shipped QSOGen table, from a QSOGen checkout).
 ``builders.ssp_grid``: ``save_ssp_grid``, an SSP table from another library.
 
 .. py:currentmodule:: spased.spectral.builders.ssp_grid

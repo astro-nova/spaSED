@@ -2,7 +2,9 @@ Accretion disk: Temple et al. (2021) template
 =============================================
 
 The empirical quasar continuum used by Prospector's AGN model, with a fixed
-shape.
+shape. It is the continuum only (a three-piece power law adapted from Temple
+et al. 2021, no line features or hot dust); the full QSOGen SED is
+:doc:`qsogen`.
 
 Create
 ------

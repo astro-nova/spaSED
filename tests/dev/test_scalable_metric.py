@@ -1,0 +1,342 @@
+"""Scalable metric for the shared physical kernel (spased.dev.scalable_metric; design todo/physical_kernel.md
+§ Scalable metric).
+
+CPU checks against dense references on a small grid target (4 x 6 pixels, two slots, one shared parameter, three
+bands: two with a 3 x 3 PSF, one also 2 x 2 block-resampled; a luminosity shear on the amplitude slot):
+- CDF 5/3 lifting: exact inverse on odd / even / degenerate grids, the transpose is the adjoint, the support boxes
+  contain the true supports;
+- the matrix-free H0 and H_bar equal T^T (Q + beta J^T J) T (+ D_c^T C_a^{-1} D_c), and the per-pixel blocks are
+  H_bar's diagonal blocks;
+- coloured probing recovers the dense Galerkin blocks with the composed reach, and is contaminated with an
+  understated one;
+- the operations: solve(apply) = identity, apply_T the adjoint, row = A^T e_i, the collective covariance = C_a;
+- the collective correction with an exact base factor reproduces affine_dense_covariance, also at beta = 0
+  (singular H0) with the completion;
+- the factor builds at beta = 0 with the completion and stops without it (2 x 2 continuity grid);
+- the contrast check is 1 for an exact metric (and the review's 2-D example: [1, 100] under A^T H0 A);
+- the kernel with the structured operations equals the kernel with the same matrix applied densely;
+- the scene adapter on the toy scene of test_replica_exchange (response, locality, reach).
+Tolerances are test parameters, not method settings.
+"""
+import numpy as np
+import pytest
+import jax
+import jax.numpy as jnp
+
+from spased.dev import physical_kernel as pk
+from spased.dev import scalable_metric as sm
+from spased.dev.jax_smc2 import SMCStop
+
+NY, NX, NF = 4, 6, 3
+NPIX = NY * NX
+NB, NS = 2, 1
+D = NS + NB * NPIX
+SH = np.array([0])
+PIX = np.stack([1 + np.arange(NPIX), 1 + NPIX + np.arange(NPIX)], axis=1)
+QPREC = np.array([2.0, 5.0])
+KER = np.array([[0.05, 0.1, 0.05], [0.1, 0.4, 0.1], [0.05, 0.1, 0.05]])
+REACH = (3, 3)        # 3 x 3 kernel forward + adjoint (2) plus the 2 x 2 block span (1)
+
+
+def _weights():
+    rng = np.random.default_rng(11)
+    w = rng.uniform(0.5, 2.0, (2, NY, NX))
+    w[0, 1, 2] = 0.0                                       # a masked pixel
+    return w, rng.uniform(0.5, 2.0, (NY // 2, NX // 2))
+
+
+W_FULL, W_BLOCK = _weights()
+
+
+def _pixel_phot(th):
+    m, phi, s = th[PIX[:, 0]], th[PIX[:, 1]], th[0]
+    f = jnp.arange(NF, dtype=th.dtype)
+    return (10 ** (0.4 * m))[:, None] * (1 + 0.3 * f * phi[:, None] + 0.2 * phi[:, None] ** 2 + 0.1 * (f + 1) * s)
+
+
+def _conv(img):
+    return jax.scipy.signal.convolve2d(img, jnp.asarray(KER, img.dtype), mode="same")
+
+
+def _apply_L(img):
+    a = jnp.sqrt(jnp.asarray(W_FULL[0], img.dtype)) * _conv(img[..., 0])
+    b = jnp.sqrt(jnp.asarray(W_FULL[1], img.dtype)) * _conv(img[..., 1])
+    c = _conv(img[..., 2]).reshape(NY // 2, 2, NX // 2, 2).sum(axis=(1, 3)) * jnp.sqrt(jnp.asarray(W_BLOCK,
+                                                                                                   img.dtype))
+    return jnp.concatenate([a.ravel(), b.ravel(), c.ravel()])
+
+
+def _wp(th):
+    return _apply_L(_pixel_phot(th).reshape(NY, NX, NF))
+
+
+def _shear_g(th):
+    phi, s = th[PIX[:, 1]], th[0]
+    return 0.3 * phi + 0.1 * phi ** 2 + 0.05 * s
+
+
+def _space(reach=REACH, with_data=True):
+    st = sm.make_structure((NY, NX), PIX, SH, QPREC, D, pixel_phot=_pixel_phot if with_data else None,
+                           apply_L=_apply_L if with_data else None, n_f=NF, reach=reach, slot_names=["m", "phi"])
+    lo = np.zeros(D)
+    hi = np.zeros(D)
+    lo[SH], hi[SH] = -1.0, 1.0
+    lo[PIX[:, 0]], hi[PIX[:, 0]] = -2.0, 4.0
+    lo[PIX[:, 1]], hi[PIX[:, 1]] = -1.0, 1.0
+    cont = [{"name": "m", "idx": PIX[:, 0].reshape(NY, NX, 1), "prec": [QPREC[0]]},
+            {"name": "phi", "idx": PIX[:, 1].reshape(NY, NX, 1), "prec": [QPREC[1]]}]
+    parts = {"continuity": cont, "weighted_predictions": _wp if with_data else None, "structure": st}
+    Qd = jnp.asarray(pk.continuity_dense(parts, D), jnp.float32)
+    data = _wp(jnp.asarray(_theta0(), jnp.float32)) + 0.1
+    log_q = lambda th: -0.5 * th @ Qd @ th
+    V = (lambda th: -0.5 * jnp.sum((_wp(th) - data) ** 2)) if with_data else (lambda th: jnp.zeros((), th.dtype))
+    return pk.make_space(log_q, V, lo, hi, D, metric_parts=parts,
+                         shear={"idx": PIX[:, 0], "x_d": np.full(NPIX, 1.0), "g": _shear_g, "names": ["m"]})
+
+
+def _theta0():
+    th = np.zeros(D)
+    th[SH] = 0.1
+    yy, xx = np.divmod(np.arange(NPIX), NX)
+    th[PIX[:, 0]] = 1.0 + 0.1 * yy - 0.05 * xx
+    th[PIX[:, 1]] = 0.2 + 0.05 * xx
+    return th
+
+
+def _population(n=300, seed=3):
+    rng = np.random.default_rng(seed)
+    th = _theta0()[None] + rng.normal(0, 1, (n, D)) * np.where(np.isin(np.arange(D), SH), 0.05, 0.1)[None]
+    return th.astype(np.float32), rng.uniform(0.2, 1.0, n)
+
+
+def _dense_reference(space, theta, w, beta):
+    """Dense H0 in w at the weighted mean (as build_affine_metric), D_c and C_a (float64)."""
+    W = w / w.sum()
+    X = pk._map_to_w(space, theta)
+    c = W @ X
+    th_c = np.asarray(pk.to_theta(space, jnp.asarray(c, jnp.float32)), np.float64)
+    H = pk.continuity_dense(space["metric_parts"], D)
+    wp = space["metric_parts"]["weighted_predictions"]
+    if wp is not None:
+        J = np.asarray(jax.jacfwd(wp)(jnp.asarray(th_c, jnp.float32)), np.float64)
+        H = H + beta * J.T @ J
+    T = np.asarray(jax.jacfwd(lambda x: pk.to_theta(space, x))(jnp.asarray(c, jnp.float32)), np.float64)
+    H0 = T.T @ H @ T
+    st = space["metric_parts"]["structure"]
+    Dc = sm._collective_rows(st)
+    A = (X - c) @ Dc.T
+    Ca = (A * W[:, None]).T @ A / (1 - np.sum(W ** 2))
+    return H0, Dc, Ca
+
+
+def _rel(a, b):
+    return float(np.max(np.abs(np.asarray(a) - np.asarray(b))) / max(np.max(np.abs(np.asarray(b))), 1e-300))
+
+
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("shape", [(1, 5), (2, 3), (5, 7), (8, 8), (3, 1), (4, 6)])
+def test_lifting_inverse_adjoint_and_supports(shape):
+    n_y, n_x = shape
+    strides = sm.lifting_strides(n_y, n_x)
+    assert len(strides) == int(np.ceil(np.log2(max(n_y, n_x))))
+    rng = np.random.default_rng(0)
+    F = jnp.asarray(rng.normal(size=(n_y, n_x, 2)), jnp.float32)
+    back = sm.lift_synthesis(sm.lift_analysis(F, strides), strides)
+    np.testing.assert_allclose(np.asarray(back), np.asarray(F), atol=1e-5)
+    WT = jax.linear_transpose(lambda C: sm.lift_synthesis(C, strides), F)
+    a = jnp.asarray(rng.normal(size=F.shape), jnp.float32)
+    lhs = float(jnp.sum(sm.lift_synthesis(a, strides) * F))
+    rhs = float(jnp.sum(a * WT(F)[0]))
+    assert abs(lhs - rhs) < 1e-4 * max(1.0, abs(lhs))
+    boxes = sm.coefficient_boxes(n_y, n_x, strides)
+    for p in range(n_y * n_x):
+        e = jnp.zeros((n_y, n_x, 1), jnp.float32).at[p // n_x, p % n_x, 0].set(1.0)
+        nz = np.argwhere(np.abs(np.asarray(sm.lift_synthesis(e, strides))[..., 0]) > 0)
+        y0, y1, x0, x1 = boxes[p]
+        assert np.all((nz[:, 0] >= y0) & (nz[:, 0] <= y1) & (nz[:, 1] >= x0) & (nz[:, 1] <= x1))
+
+
+def test_h0_hbar_and_pixel_blocks_equal_the_dense_curvature():
+    space = _space()
+    theta, w = _population()
+    beta = 0.3
+    (M, c, _), info, parts = sm.build_structured_metric(space, theta, w, beta, kind="m2", return_parts=True)
+    H0, Dc, Ca = _dense_reference(space, theta, w, beta)
+    assert _rel(sm.materialize(parts["h0"], D), H0) < 1e-4
+    Hbar = H0 + Dc.T @ np.linalg.inv(Ca) @ Dc
+    assert _rel(sm.materialize(parts["hbar"], D), Hbar) < 1e-4
+    blocks = np.stack([Hbar[np.ix_(PIX[p], PIX[p])] for p in range(NPIX)])
+    assert _rel(parts["Hpp"], blocks) < 1e-4
+    assert info["photometry_locality_residual"] < 1e-5 and info["shear_locality_residual"] < 1e-5
+    assert info["response_mismatch_noise_units"] < 1e-4
+
+
+def _dense_K(space, M, parts):
+    """The dense Galerkin diagonal blocks of W^T B^{-1} H_bar_ss B^{-T} W with the metric's own B."""
+    st = space["metric_parts"]["structure"]
+    strides = sm.lifting_strides(NY, NX)
+    Hb = sm.materialize(parts["hbar"], D)
+    flat = PIX.ravel()                                                  # (p, b) order
+    Hss = Hb[np.ix_(flat, flat)]
+    Binv_T = np.asarray(M["Binv_T"], np.float64)
+    BT = np.zeros((NPIX * NB, NPIX * NB))
+    for p in range(NPIX):
+        BT[p * NB:(p + 1) * NB, p * NB:(p + 1) * NB] = Binv_T[p]
+    Wd = sm.materialize(lambda v: sm.lift_synthesis(v.reshape(NY, NX, NB), strides).reshape(-1), NPIX * NB)
+    F = BT @ Wd
+    Kf = F.T @ Hss @ F
+    return np.stack([Kf[p * NB:(p + 1) * NB, p * NB:(p + 1) * NB] for p in range(NPIX)])
+
+
+def test_coloured_probing_recovers_the_dense_blocks_and_needs_the_composed_reach():
+    theta, w = _population()
+    space = _space()
+    (M, _, _), info, parts = sm.build_structured_metric(space, theta, w, 0.3, kind="m2", return_parts=True)
+    Kt = np.asarray(M["Kt"], np.float64)
+    K = np.einsum("pji,pjk->pik", Kt, Kt)                              # C C^T from C^T
+    assert _rel(K, _dense_K(space, M, parts)) < 1e-3
+    assert info["probe_reach"] == list(REACH)
+    bad = _space(reach=(0, 0))
+    (Mb, _, _), info_b, parts_b = sm.build_structured_metric(bad, theta, w, 0.3, kind="m2", return_parts=True)
+    Ktb = np.asarray(Mb["Kt"], np.float64)
+    assert _rel(np.einsum("pji,pjk->pik", Ktb, Ktb), _dense_K(bad, Mb, parts_b)) > 1e-2
+
+
+@pytest.mark.parametrize("kind", sm.KINDS)
+def test_operations_inverse_adjoint_row_and_collective_covariance(kind):
+    space = _space()
+    theta, w = _population()
+    (M, c, _), info, parts = sm.build_structured_metric(space, theta, w, 0.3, kind=kind, return_parts=True)
+    ops = sm.make_structured_ops(space["metric_parts"]["structure"], kind)(M)
+    rng = np.random.default_rng(5)
+    z = jnp.asarray(rng.normal(size=D), jnp.float32)
+    y = jnp.asarray(rng.normal(size=D), jnp.float32)
+    x = ops["apply"](z)
+    assert float(jnp.linalg.norm(ops["solve"](x) - z) / jnp.linalg.norm(z)) < 1e-4
+    lhs, rhs = float(x @ y), float(z @ ops["apply_T"](y))
+    assert abs(lhs - rhs) < 1e-4 * (float(jnp.linalg.norm(x)) * float(jnp.linalg.norm(y)))
+    A = sm.materialize(ops["apply"], D)
+    for i in (0, 5, D - 1):
+        np.testing.assert_allclose(np.asarray(ops["row"](i)), A[i], rtol=1e-4, atol=1e-6 * np.abs(A).max())
+    assert _rel(sm.collective_check(ops, parts["Dc"]), parts["Ca"]) < 1e-3
+
+
+def _complete_qr(Dc):
+    k = Dc.shape[0]
+    Qf, Rf = np.linalg.qr(Dc.T, mode="complete")
+    return Qf[:, :k], Qf[:, k:], Rf[:k]
+
+
+@pytest.mark.parametrize("beta", [0.3, 0.0])
+def test_collective_correction_with_an_exact_base_factor_is_the_dense_block_replacement(beta):
+    space = _space()
+    theta, w = _population()
+    H0, Dc, Ca = _dense_reference(space, theta, w, beta)
+    Hbar = H0 + Dc.T @ np.linalg.inv(Ca) @ Dc                          # positive definite also at beta = 0
+    Lh = np.linalg.cholesky(Hbar)
+    Af = np.linalg.inv(Lh).T                                           # Af Af^T = Hbar^{-1}
+    Vc, G, _ = sm.collective_correction(lambda y: Af.T @ y, Dc, Ca)
+    U = np.eye(D) + Vc @ (G - np.eye(len(G))) @ Vc.T
+    Sigma = Af @ U @ U.T @ Af.T
+    S, C, Rd = _complete_qr(Dc)
+    Ca_S = np.linalg.solve(Rd.T, np.linalg.solve(Rd.T, Ca).T).T        # Rd^{-T} Ca Rd^{-1}
+    ref, _ = pk.affine_dense_covariance(H0, S, C, Ca_S)
+    assert _rel(Sigma, ref) < 1e-8
+    if beta == 0.0:
+        assert np.linalg.eigvalsh(H0).min() < 1e-8 * np.linalg.eigvalsh(H0).max()     # singular without it
+
+
+def test_builds_at_beta_zero_with_the_completion_and_stops_without_it():
+    st = sm.make_structure((2, 2), np.arange(4).reshape(4, 1), [], [3.0], 4)
+    Qd = jnp.asarray(pk.continuity_dense({"continuity": [{"idx": np.arange(4).reshape(2, 2, 1), "prec": [3.0]}]},
+                                         4), jnp.float32)
+    space = pk.make_space(lambda th: -0.5 * th @ Qd @ th, lambda th: jnp.zeros((), th.dtype), np.full(4, -1.0),
+                          np.full(4, 1.0), 4, metric_parts={"continuity": [], "structure": st})
+    rng = np.random.default_rng(2)
+    theta = rng.uniform(-0.5, 0.5, (200, 4)).astype(np.float32)
+    (M, _, _), info = sm.build_structured_metric(space, theta, np.ones(200), 0.0, kind="m2")
+    assert np.all(np.isfinite(np.asarray(M["Kt"])))
+    ops = sm.make_structured_ops(st, "m2")(M)
+    z = jnp.asarray(rng.normal(size=4), jnp.float32)
+    assert float(jnp.linalg.norm(ops["solve"](ops["apply"](z)) - z)) < 1e-4
+    P = {"T": jnp.eye(1)[None].repeat(4, 0), "Tps": jnp.zeros((4, 1, 0)), "beta": jnp.asarray(0.0),
+         "Cinv": jnp.eye(1)}
+    Binv_T = np.full((4, 1, 1), 1.0 / np.sqrt(3.0 * 2))                # Q's diagonal (degree 2) without completion
+    with pytest.raises(SMCStop):
+        sm._m2_blocks(st, P, Binv_T, np.zeros((1, 1)))
+
+
+def test_contrast_check_is_one_for_an_exact_metric():
+    # the review's 2-D example: exact match, A^T H0 A has eigenvalues [1, 100]
+    H0 = np.diag([100.0, 1.0])
+    Dc = np.array([[1.0, 0.0]])
+    A = np.eye(2)                                                      # C_a = 1 on the collective coordinate
+    assert np.allclose(np.sort(np.linalg.eigvalsh(A.T @ H0 @ A)), [1.0, 100.0])
+    np.testing.assert_allclose(sm.contrast_spectrum_dense(A, H0, Dc), [1.0], atol=1e-12)
+    # the fixture at beta 0.3 and 0 (singular H0)
+    space = _space()
+    theta, w = _population()
+    for beta in (0.3, 0.0):
+        H0, Dc, Ca = _dense_reference(space, theta, w, beta)
+        S, C, Rd = _complete_qr(Dc)
+        Ca_S = np.linalg.solve(Rd.T, np.linalg.solve(Rd.T, Ca).T).T
+        Sigma, _ = pk.affine_dense_covariance(H0, S, C, Ca_S)
+        ev = sm.contrast_spectrum_dense(np.linalg.cholesky(Sigma), H0, Dc)
+        np.testing.assert_allclose(ev, np.ones_like(ev), rtol=1e-6)
+
+
+def test_kernel_with_structured_ops_equals_the_dense_application():
+    space = _space()
+    theta, w = _population()
+    (M, c, u), _ = sm.build_structured_metric(space, theta, w, 0.3, kind="m2")
+    st = space["metric_parts"]["structure"]
+    ops = sm.make_structured_ops(st, "m2")
+    A = jnp.asarray(sm.materialize(ops(M)["apply"], D), jnp.float32)
+    Ainv = jnp.asarray(np.linalg.inv(np.asarray(A, np.float64)), jnp.float32)
+    hp = jax.lax.Precision.HIGHEST
+    dense_general = lambda A_: {"apply": lambda v: jnp.matmul(A_, v, precision=hp), "row": lambda i: A_[i],
+                                "solve": lambda r: jnp.matmul(Ainv, r, precision=hp)}
+    n = 6
+    th = jnp.asarray(theta[:n])
+    keys = jax.vmap(lambda i: jax.random.fold_in(jax.random.PRNGKey(7), i))(jnp.arange(n))
+    eps, L = jnp.full(n, 0.2, jnp.float32), jnp.full(n, 4, jnp.int32)
+    out_s = pk.make_affine_kernel(space, ops_fn=ops)(keys, th, eps, L, jnp.int32(4), jnp.asarray(0.3), M, c, u)
+    out_d = pk.make_affine_kernel(space, ops_fn=dense_general)(keys, th, eps, L, jnp.int32(4), jnp.asarray(0.3),
+                                                                A, c, u)
+    dh_s, dh_d = np.asarray(out_s[2]), np.asarray(out_d[2])
+    fin = np.isfinite(dh_s) & np.isfinite(dh_d)
+    assert fin.sum() >= n - 1
+    np.testing.assert_allclose(dh_s[fin], dh_d[fin], rtol=1e-2, atol=1e-2)
+    same = np.asarray(out_s[5]) == np.asarray(out_d[5])
+    assert same.sum() >= n - 1
+    both = same & np.asarray(out_s[5])
+    np.testing.assert_allclose(np.asarray(out_s[0])[both], np.asarray(out_d[0])[both], atol=1e-3)
+    assert np.all(np.asarray(out_s[0]) >= np.asarray(space["lo"]) - 1e-6)
+    assert np.all(np.asarray(out_s[0]) <= np.asarray(space["hi"]) + 1e-6)
+
+
+def test_scene_structure_on_the_toy_scene(tmp_path, monkeypatch):
+    from test_replica_exchange import _make_scene
+    from spased.dev.smc_mutation import _scene_metric_parts
+    model, obs, sps = _make_scene(tmp_path, monkeypatch, ["logmass", "tage", "tau", "logzsol", "dust2"])
+    parts = _scene_metric_parts(obs, model, sps, None)
+    st = sm.scene_structure(obs, model, sps, parts)
+    assert st["n_b"] == 5 and st["reach"] == (2, 2)                    # 3 x 3 PSF arrays, no resampling
+    th = jnp.asarray(model.theta, jnp.float32)
+    a = np.asarray(parts["weighted_predictions"](th))
+    b = np.asarray(st["apply_L"](sm._grid(st, st["pixel_phot"](th))))
+    assert _rel(b, a) < 1e-5
+    lo, hi = model.layout.bounds()
+    parts = dict(parts, structure=st)
+    space = pk.make_space(lambda t: jnp.zeros((), t.dtype), lambda t: jnp.zeros((), t.dtype), lo, hi, model.ndim,
+                          metric_parts=parts, shear=pk.scene_shear(obs, model, sps))
+    rng = np.random.default_rng(4)
+    span = np.asarray(hi) - np.asarray(lo)
+    pop = np.clip(np.asarray(model.theta)[None] + 0.02 * span[None] * rng.normal(size=(64, model.ndim)),
+                  np.asarray(lo) + 1e-3 * span, np.asarray(hi) - 1e-3 * span).astype(np.float32)
+    (M, c, _), info = sm.build_structured_metric(space, pop, np.ones(64), 1.0, kind="m2")
+    assert info["photometry_locality_residual"] < 1e-4 and info["shear_locality_residual"] < 1e-4
+    ops = sm.make_structured_ops(st, "m2")(M)
+    z = jnp.asarray(rng.normal(size=model.ndim), jnp.float32)
+    assert float(jnp.linalg.norm(ops["solve"](ops["apply"](z)) - z) / jnp.linalg.norm(z)) < 1e-3
