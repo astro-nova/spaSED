@@ -905,7 +905,7 @@ def _hmc_call(kern, keys, theta, eps, L, b, metric, batch_size):
     n = len(theta)
     dtype = _float_dtype()
     order = np.argsort(L, kind="stable")
-    sig, U, s = (jnp.asarray(a, dtype) for a in metric)
+    sig, U, s = (jax.tree_util.tree_map(lambda x: jnp.asarray(x, dtype), a) for a in metric)   # arrays or pytrees
     th = jnp.asarray(theta, dtype)
     res = None
     for i in range(0, n, batch_size):
