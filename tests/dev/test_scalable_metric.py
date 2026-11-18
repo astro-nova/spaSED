@@ -214,6 +214,32 @@ def test_coloured_probing_recovers_the_dense_blocks_and_needs_the_composed_reach
     assert err_bad > 1e-4 and err_bad > 10 * err_good
 
 
+def test_m1_coarse_matrix_is_the_dense_galerkin_matrix():
+    theta, w = _population()
+    space = _space()
+    (M, _, _), info, parts = sm.build_structured_metric(space, theta, w, 0.3, kind="m1", return_parts=True)
+    LS_T = np.asarray(M["LS_T"], np.float64)
+    S = LS_T.T @ LS_T
+    Hb = sm.materialize(parts["hbar"], D)
+    flat = PIX.ravel()                                                  # (p, b) order
+    Hss = Hb[np.ix_(flat, flat)]
+    Binv_T = np.asarray(M["Binv_T"], np.float64)
+    BT = np.zeros((NPIX * NB, NPIX * NB))
+    for p in range(NPIX):
+        BT[p * NB:(p + 1) * NB, p * NB:(p + 1) * NB] = Binv_T[p]
+    R = BT.T @ Hss @ BT
+    cells = sm._m1_cells(space["metric_parts"]["structure"], 2)
+    n_cells = cells["n_cells"]
+    V = np.zeros((NPIX * NB, n_cells * NB))
+    for p in range(NPIX):
+        j = cells["cell"][p]
+        for b in range(NB):
+            V[p * NB + b, j * NB + b] = 1.0 / cells["sqrt_count"][j]
+    np.testing.assert_allclose(V.T @ V, np.eye(n_cells * NB), atol=1e-12)
+    assert _rel(S, V.T @ R @ V) < 1e-4
+    assert info["n_coarse"] == n_cells * NB and info["patch"] == 2
+
+
 @pytest.mark.parametrize("kind", sm.KINDS)
 def test_operations_inverse_adjoint_row_and_collective_covariance(kind):
     space = _space()
@@ -271,6 +297,9 @@ def test_builds_at_beta_zero_with_the_completion_and_stops_without_it():
     ops = sm.make_structured_ops(st, "m2")(M)
     z = jnp.asarray(rng.normal(size=4), jnp.float32)
     assert float(jnp.linalg.norm(ops["solve"](ops["apply"](z)) - z)) < 1e-4
+    (M1, _, _), _ = sm.build_structured_metric(space, theta, np.ones(200), 0.0, kind="m1")
+    ops1 = sm.make_structured_ops(st, "m1")(M1)
+    assert float(jnp.linalg.norm(ops1["solve"](ops1["apply"](z)) - z)) < 1e-4
     P = {"T": jnp.eye(1)[None].repeat(4, 0), "Tps": jnp.zeros((4, 1, 0)), "beta": jnp.asarray(0.0),
          "Cinv": jnp.eye(1)}
     Binv_T = np.full((4, 1, 1), 1.0 / np.sqrt(3.0 * 2))                # Q's diagonal (degree 2) without completion

@@ -23,6 +23,10 @@ The factor chain (z -> x), A = A_f U_c, A_f = [[A_pix, M_s], [0, I]]:
      H_bar, shear included), then a CDF 5/3 lifting synthesis W per slot field with block-diagonal scaling,
      y = W C^{-T} s, K = C C^T the n_b x n_b Galerkin diagonal blocks of W^T B^{-1} H_bar B^{-T} W (the local part
      by coloured probing, the completion analytically);
+   - ``"m1"`` (comparison on manageable grids): per-pixel blocks, then a two-level correction
+     y = T_c y~, T_c = I + V (L_S^{-T} - I) V^T, V the orthonormal piecewise-constant ``patch x patch`` cell basis
+     per slot and S_c = V^T B^{-1} H_bar B^{-T} V = L_S L_S^T the exact Galerkin coarse matrix (dense; its two
+     factors cost 2 n_c^2 floats);
    - ``"b0"`` (benchmark): the shear's local Jacobian inverse after an orthonormal 2-D DCT with one n_b x n_b block
      per mode, diag(q) mu_j + beta G_bar (+ the completion in the constant mode): exact for the continuity prior,
      spatially homogeneous otherwise.
@@ -41,8 +45,7 @@ The kernel (:func:`spased.dev.physical_kernel.make_affine_kernel`) uses the metr
 ``ops = make_structured_ops(structure, kind)``: ``ops(M)`` gives ``apply``, ``apply_T``, ``solve`` and ``row``
 (the wall normal A^T e_i; n.n is taken from it, no covariance diagonal is needed).
 
-Not implemented yet: M1 (two-level, dense coarse; the comparison on manageable grids), the SMC wiring, Lanczos
-drivers for the geometry pre-checks (the operators are here: :func:`contrast_operator`, :func:`collective_check`).
+Not implemented yet: the SMC wiring, Lanczos drivers for the geometry pre-checks (the operators are here: :func:`contrast_operator`, :func:`collective_check`).
 """
 
 import time
@@ -62,7 +65,7 @@ __all__ = ["KINDS", "make_structure", "scene_structure", "lifting_strides", "lif
            "contrast_spectrum_dense", "materialize", "SCALABLE_VERSION"]
 
 SCALABLE_VERSION = "2026-11-18a"
-KINDS = ("m2", "b0")
+KINDS = ("m2", "m1", "b0")
 
 _RANK_TOL = pk._RANK_TOL       # the existing numerical criterion (eigenvalue <= tol x largest: not positive)
 _HP = jax.lax.Precision.HIGHEST
@@ -543,8 +546,32 @@ def _bmulT(A, X):
     return jnp.einsum("pji,pj->pi", A, X, precision=_HP)
 
 
-def _pix_ops(st, kind):
+def _pix_ops(st, kind, patch=2):
     """``(apply, apply_T, solve)`` of A_pix on ``(n_pix, n_b)`` arrays, given the metric pytree M."""
+    if kind == "m1":
+        cells = _m1_cells(st, patch)
+        cell, sqrtc, n_cells = cells["cell"], cells["sqrt_count"], cells["n_cells"]
+
+        def Vt(y):
+            return (jax.ops.segment_sum(y, cell, num_segments=n_cells) / sqrtc[:, None]).reshape(-1)
+
+        def V(u):
+            return (u.reshape(n_cells, -1) / sqrtc[:, None])[cell]
+
+        def Tc(y, Lm, transpose=False):
+            u = Vt(y)
+            Lu = jnp.matmul(Lm.T if transpose else Lm, u, precision=_HP)
+            return y + V(Lu - u)
+
+        def apply(M, S):
+            return _bmul(M["Binv_T"], Tc(S, M["LSinv_T"]))
+
+        def apply_T(M, Y):
+            return Tc(_bmulT(M["Binv_T"], Y), M["LSinv_T"], transpose=True)
+
+        def solve(M, X):
+            return Tc(_bmul(M["Bt"], X), M["LS_T"])
+        return apply, apply_T, solve
     if kind == "m2":
         strides = lifting_strides(st["n_y"], st["n_x"])
         WT = _wt(st)
@@ -643,6 +670,95 @@ def _b0_blocks(st, P, Gpp, Cinv_ss):
     return {"Kt": Kt, "Kinv_T": Kinv_T, "Tw": T, "Tinv": np.linalg.inv(T)}, {"K_max_block_condition": cond}
 
 
+def _m1_cells(st, patch):
+    """M1's coarse cells (``patch x patch``, edge cells smaller): cell of every pixel, sqrt of the cell counts,
+    which cells couple through R's local reach, and a colouring of the cells such that no cell couples to two cells
+    of one colour (so one probe per colour and slot recovers whole Galerkin columns). Once per structure and patch."""
+    def make():
+        p = int(patch)
+        if p < 1:
+            raise ValueError("M1: patch must be a positive integer")
+        n_y, n_x = st["n_y"], st["n_x"]
+        iy, ix = np.divmod(np.arange(st["n_pix"]), n_x)
+        n_cy, n_cx = -(-n_y // p), -(-n_x // p)
+        n_cells = n_cy * n_cx
+        cell = (iy // p) * n_cx + ix // p
+        count = np.bincount(cell, minlength=n_cells).astype(float)
+        cy, cx = np.divmod(np.arange(n_cells), n_cx)
+        y0, y1 = cy * p, np.minimum(cy * p + p - 1, n_y - 1)
+        x0, x1 = cx * p, np.minimum(cx * p + p - 1, n_x - 1)
+        ry, rx = max(1, st["reach"][0]), max(1, st["reach"][1])
+        # couple[i, j]: cell j's box dilated by the reach meets cell i's box
+        couple = (((y0[:, None] <= y1[None, :] + ry) & (y1[:, None] >= y0[None, :] - ry))
+                  & ((x0[:, None] <= x1[None, :] + rx) & (x1[:, None] >= x0[None, :] - rx)))
+        cf = couple.astype(np.float32)
+        conflict = (cf.T @ cf) > 0                                  # j, j' both coupled to some cell
+        colour = np.full(n_cells, -1)
+        for j in range(n_cells):
+            used = set(colour[conflict[j] & (colour >= 0)].tolist())
+            c = 0
+            while c in used:
+                c += 1
+            colour[j] = c
+        I, J = np.nonzero(couple)
+        return {"cell": cell, "sqrt_count": np.sqrt(count), "n_cells": int(n_cells), "colour": colour,
+                "n_colours": int(colour.max() + 1), "pairs": (I, J), "patch": p, "reach": (ry, rx)}
+    return _st_cached(st, ("m1_cells", int(patch)), make)
+
+
+def _m1_blocks(st, P, Binv_T, comp_Cinv_ss, patch):
+    """M1's coarse matrix S_c = V^T R V (R = B^{-1} H_bar_ss B^{-T}): the local part by one coloured probe per
+    colour and slot, the completion's rank-n_b part analytically; its Cholesky factor (dense, no jitter)."""
+    dtype = _float_dtype()
+    n_pix, n_b = st["n_pix"], st["n_b"]
+    cells = _m1_cells(st, patch)
+    cell, sqrtc, n_cells, colour = cells["cell"], cells["sqrt_count"], cells["n_cells"], cells["colour"]
+    nc = cells["n_colours"]
+    Bj = jnp.asarray(Binv_T, dtype)
+
+    def Vt(y):
+        return jax.ops.segment_sum(y, cell, num_segments=n_cells) / sqrtc[:, None]
+
+    def make_probe():
+        colour_j = jnp.asarray(colour)
+
+        def probe(cb, Bj, Pj):
+            c, b = cb // n_b, cb % n_b
+            u = jnp.where((colour_j == c)[:, None] & (jnp.arange(n_b) == b)[None, :], 1.0, 0.0).astype(dtype)
+            y = (u / sqrtc[:, None])[cell]
+            return Vt(_bmulT(Bj, _h_local(st, _bmul(Bj, y), Pj)))
+        return jax.jit(jax.vmap(probe, in_axes=(0, None, None)))
+
+    f = _st_cached(st, ("m1_probe", int(patch)), make_probe)
+    S4 = np.zeros((n_cells, n_b, n_cells, n_b))
+    I, J = cells["pairs"]
+    n_probes = nc * n_b
+    for i in range(0, n_probes, _PROBE_BATCH):
+        cbs = np.arange(i, min(n_probes, i + _PROBE_BATCH))
+        cbs_pad = np.concatenate([cbs, np.full(_PROBE_BATCH - len(cbs), cbs[-1])])
+        out = np.asarray(f(jnp.asarray(cbs_pad), Bj, P), np.float64)
+        for j, cb in enumerate(cbs):
+            sel = colour[J] == cb // n_b
+            S4[I[sel], :, J[sel], cb % n_b] = out[j][I[sel]]
+    # the completion: mean over pixels of slot a of B^{-T} V e_(cell, b)
+    Mm = np.stack([np.asarray(Vt(_bmulT(Bj, jnp.zeros((n_pix, n_b), dtype).at[:, a].set(1.0))), np.float64)
+                   for a in range(n_b)]) / n_pix                     # (n_b, n_cells, n_b)
+    S4 = S4 + np.einsum("aib,ac,cjd->ibjd", Mm, np.asarray(comp_Cinv_ss, np.float64), Mm)
+    n_c = n_cells * n_b
+    S = S4.reshape(n_c, n_c)
+    S = 0.5 * (S + S.T)
+    ev = np.linalg.eigvalsh(S)
+    if not (np.all(np.isfinite(ev)) and ev[0] > _RANK_TOL * ev[-1] and ev[-1] > 0):
+        raise SMCStop(f"scalable metric: M1 coarse matrix is not numerically positive definite (eigenvalues "
+                      f"{ev[0]:.3g} .. {ev[-1]:.3g}): investigate, no repair")
+    LS = np.linalg.cholesky(S)
+    LS_T = LS.T
+    return ({"LS_T": LS_T, "LSinv_T": np.linalg.inv(LS_T)},
+            {"n_probes": int(n_probes), "n_colours": int(nc), "probe_reach": list(cells["reach"]),
+             "patch": cells["patch"], "n_cells": n_cells, "n_coarse": int(n_c),
+             "coarse_condition": float(ev[-1] / ev[0]), "coarse_MB_float32": float(2 * n_c * n_c * 4 / 2 ** 20)})
+
+
 # ---------------------------------------------------------------------------
 # the collective correction and the full operator
 # ---------------------------------------------------------------------------
@@ -660,10 +776,11 @@ def collective_correction(apply_fT, Dc, Ca):
     return Vc, G, np.linalg.inv(G)
 
 
-def make_structured_ops(st, kind):
+def make_structured_ops(st, kind, patch=2):
     """``ops(M)`` -> ``{"apply", "apply_T", "solve", "row"}`` on d-vectors for the metric pytree ``M`` of
-    :func:`build_structured_metric` (pass as ``ops_fn`` to :func:`spased.dev.physical_kernel.make_affine_kernel`)."""
-    pix_apply, pix_T, pix_solve = _pix_ops(st, kind)
+    :func:`build_structured_metric` (pass as ``ops_fn`` to :func:`spased.dev.physical_kernel.make_affine_kernel`;
+    ``patch``: M1's cell size, as at the build)."""
+    pix_apply, pix_T, pix_solve = _pix_ops(st, kind, patch)
     d = st["ndim"]
 
     def ops(M):
@@ -693,22 +810,23 @@ def make_structured_ops(st, kind):
     return ops
 
 
-def _base_ops(st, kind, M):
+def _base_ops(st, kind, M, patch=2):
     """A_f's three operations (U_c not applied) on d-vectors, for the build."""
-    full = make_structured_ops(st, kind)
+    full = make_structured_ops(st, kind, patch)
     k = len(st["shared_idx"]) + st["n_b"]
     Mb = dict(M, Vc=jnp.zeros((st["ndim"], k), M["Ms"].dtype), Gc=jnp.eye(k, dtype=M["Ms"].dtype),
               Gc_inv=jnp.eye(k, dtype=M["Ms"].dtype))
     return full(Mb)
 
 
-def build_structured_metric(space, theta, weights, beta, kind="m2", return_parts=False, seed=0):
+def build_structured_metric(space, theta, weights, beta, kind="m2", return_parts=False, seed=0, patch=2):
     """The scalable metric of a stage from weighted samples ``theta`` ``(n, ndim)`` (physical) with ``weights``
     ``(n,)`` at temperature ``beta``, for a space whose ``metric_parts["structure"]`` is a :func:`make_structure`.
     Returns ``((M, c, zeros(1)), info)`` like :func:`spased.dev.physical_kernel.build_affine_metric` (M a pytree of
     float32 arrays for :func:`make_structured_ops`), plus the stage's operator parts with ``return_parts`` (for the
-    diagnostics: H0 / H_bar applies at this stage). No jitter: a block that is not numerically positive definite
-    raises :class:`SMCStop`."""
+    diagnostics: H0 / H_bar applies at this stage). ``patch`` (M1 only): the cell size, 2 = the finest
+    aggregation; larger only when the dense coarse factor (2 n_c^2 floats) does not fit (a cost setting). No jitter:
+    a block that is not numerically positive definite raises :class:`SMCStop`."""
     if kind not in KINDS:
         raise ValueError(f"scalable metric: kind must be one of {KINDS}")
     st = (space.get("metric_parts") or {}).get("structure")
@@ -752,10 +870,11 @@ def build_structured_metric(space, theta, weights, beta, kind="m2", return_parts
     M = {}
     rep_k = {}
     t0 = time.perf_counter()
-    if kind == "m2":
+    if kind in ("m1", "m2"):
         Bt, Binv_T, cond_b = _factor_blocks(Hpp, "per-pixel")
         M.update(Bt=Bt, Binv_T=Binv_T)
-        Mk, rep_k = _m2_blocks(st, Pj, Binv_T, Cinv_ss)
+        Mk, rep_k = (_m2_blocks(st, Pj, Binv_T, Cinv_ss) if kind == "m2" else
+                     _m1_blocks(st, Pj, Binv_T, Cinv_ss, patch))
         rep_k["B_max_block_condition"] = cond_b
     else:
         Mk, rep_k = _b0_blocks(st, P, None if Gpp is None else Gpp, Cinv_ss)
@@ -764,7 +883,7 @@ def build_structured_metric(space, theta, weights, beta, kind="m2", return_parts
     # the shared coupling M_s = -A_pix A_pix^T E^T
     t0 = time.perf_counter()
     Mj = {k: jnp.asarray(v, dtype) for k, v in M.items()}
-    pix_apply, pix_T, _ = _pix_ops(st, kind)
+    pix_apply, pix_T, _ = _pix_ops(st, kind, patch)
     hfull = _st_cached(st, ("h_full", True), lambda: jax.jit(lambda x, P_: _h_full(st, x, P_, completion=True)))
     Ms = np.zeros((st["n_pix"], st["n_b"], n_s))
     for s in range(n_s):
@@ -776,7 +895,8 @@ def build_structured_metric(space, theta, weights, beta, kind="m2", return_parts
     times["shared_coupling"] = time.perf_counter() - t0
     # the collective correction
     t0 = time.perf_counter()
-    AfT = _st_cached(st, ("base_T", kind), lambda: jax.jit(lambda y, M_: _base_ops(st, kind, M_)["apply_T"](y)))
+    AfT = _st_cached(st, ("base_T", kind, int(patch)),
+                     lambda: jax.jit(lambda y, M_: _base_ops(st, kind, M_, patch)["apply_T"](y)))
     Dc = _collective_rows(st)
     Vc, G, Gi = collective_correction(lambda y: AfT(jnp.asarray(y, dtype), Mj), Dc, Ca)
     M.update(Vc=Vc, Gc=G, Gc_inv=Gi)
