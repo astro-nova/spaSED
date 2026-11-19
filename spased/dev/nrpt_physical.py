@@ -94,6 +94,20 @@ def _pilot_settings():
     return SMCSettings(coordinates="physical_reflective", metric="affine_scalable", step_limit="pilot_divergence")
 
 
+def _V_batched(V_fn, X, batch, dtype):
+    """V of states ``X`` (n, d) in padded batches of ``batch`` (one compiled shape; device memory bounded as in
+    SMC-S's ``_batched``: one vectorized call over all states needs the whole population's forward model at once)."""
+    X = np.asarray(X, np.float32)
+    out = np.empty(len(X))
+    for i in range(0, len(X), batch):
+        blk = X[i:i + batch]
+        nb = len(blk)
+        if nb < batch:
+            blk = np.concatenate([blk, np.repeat(blk[-1:], batch - nb, axis=0)])
+        out[i:i + nb] = np.asarray(V_fn(jnp.asarray(blk, dtype)), np.float64)[:nb]
+    return out
+
+
 def _rng(s, *tag):
     return np.random.default_rng([int(s.seed)] + [int(t) for t in tag])
 
@@ -329,7 +343,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     if st is None:                                                  # ---- first ladder and states
         rng = _rng(s, _R_REF, 0)
         Xr = np.asarray(target["sample_reference"](rng, int(s.n_reference)), np.float32)
-        Vr = np.asarray(V_fn(jnp.asarray(Xr, dtype)), np.float64)
+        Vr = _V_batched(V_fn, Xr, B, dtype)
         fl = _first_ladder(Vr, int(s.n_chains_initial), 0.5, k_col + 2)   # D3: pair rejection 1/2 (N ~ 2 Lambda)
         if fl is None:
             betas = np.concatenate([[0.0], np.geomspace(min(0.1, 1.0 / max(np.std(Vr), 1e-300)), 1.0,
@@ -354,7 +368,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                     raise ValueError("run_nrpt: init_theta is needed for the rungs the reference draws do not support")
                 theta[k] = np.asarray(init_theta, np.float32)
                 sources[k] = ("start", np.asarray(init_theta, np.float32))
-        V = np.asarray(V_fn(jnp.asarray(theta, dtype)), np.float64)
+        V = _V_batched(V_fn, theta, B, dtype)
         st = {"version": VERSION, "settings": s.to_dict(), "status": "running", "betas": betas, "theta": theta,
               "V": V, "rep": np.arange(N), "sources": sources, "round": 1, "sweep": 0, "phase": "pilot",
               "eps_max": np.full(N, float(ps.epsilon_initial)), "L_max": np.full(N, int(ps.L_max_initial), int),
@@ -432,7 +446,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         # rung 0: an exact draw of q
         x0 = np.asarray(target["sample_reference"](rng, 1), np.float32)
         theta[0] = x0[0]
-        V[0] = float(np.asarray(V_fn(jnp.asarray(x0, dtype)))[0])
+        V[0] = float(_V_batched(V_fn, x0, B, dtype)[0])           # the same compiled batch shape
         # rungs 1..N-1 in batches
         keys = _keys(s, tag, N)
         out_all = None
