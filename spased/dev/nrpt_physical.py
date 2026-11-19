@@ -595,6 +595,7 @@ def nrpt_report(st, target=None, verbose=True):
     N = len(st["betas"])
     n = len(P["V"])
     hrs = st["seconds"] / 3600
+    hrs_p = max(st["seconds"] - P["t0"], 1e-9) / 3600                 # production only (warmup excluded)
     trips, _ = round_trips(np.stack(P["rep"]), N)
     A = np.stack(P["swap"])
     with np.errstate(invalid="ignore"):
@@ -606,19 +607,23 @@ def nrpt_report(st, target=None, verbose=True):
     for q, nm in enumerate(names):
         x = Vc if q == 0 else S[:, -1, q - 1]
         t = tau_geyer_ims(x[None, :].astype(np.float64))
-        taus[nm] = (t, n / (2 * t) / hrs if np.isfinite(t) and t > 0 else np.nan)
-    out.update(production_sweeps=n, total_hours=hrs, round_trips=trips, Lambda=float(np.sum(rej)),
+        ess = n / (2 * t) if np.isfinite(t) and t > 0 else np.nan
+        taus[nm] = (t, ess / hrs, ess / hrs_p)
+    out.update(production_sweeps=n, total_hours=hrs, production_hours=hrs_p, round_trips=trips,
+               cap_per_rung=np.mean(np.stack(P["cap"]), axis=0), Lambda=float(np.sum(rej)),
                rejection=rej, cold=taus, local_acceptance=np.mean(np.stack(P["acc"]), axis=0),
                energy_div=float(np.mean(np.stack(P["ediv"]))), cap=float(np.mean(np.stack(P["cap"]))),
                max_collisions_per_drift=int(np.max(np.stack(P["maxd"]))),
                transfer_hours=(st["transfer_seconds"] - P["transfer0"]) / 3600)
     if verbose:
-        print(f"production {n} sweeps, N {N}, {hrs:.2f} h in all; round trips {trips}; Lambda {out['Lambda']:.2f}; "
-              f"pair rejection {np.round(rej, 2).tolist()}")
+        print(f"production {n} sweeps, N {N}, {hrs:.2f} h in all ({hrs_p:.2f} h production); round trips {trips} "
+              f"(replica labels reset at production start: ~N (2 + 4 Lambda) sweeps per replica trip); Lambda "
+              f"{out['Lambda']:.2f}; pair rejection {np.round(rej, 2).tolist()}")
         print(f"local acceptance {np.round(out['local_acceptance'], 2).tolist()}; energy div {out['energy_div']:.2%},"
               f" cap {out['cap']:.2%}, max collisions per drift {out['max_collisions_per_drift']}; metric transfers "
               f"{out['transfer_hours']:.2f} h of production")
-        print(f"{'cold rung':22s} {'tau':>8s} {'ESS/h':>8s}")
-        for nm, (t, e) in taus.items():
-            print(f"{nm:22s} {t:8.1f} {e:8.2f}")
+        print(f"cap rejections per rung {np.round(out['cap_per_rung'], 3).tolist()}")
+        print(f"{'cold rung':22s} {'tau':>8s} {'ESS/h all':>10s} {'ESS/h prod':>11s}")
+        for nm, (t, e, ep) in taus.items():
+            print(f"{nm:22s} {t:8.1f} {e:10.2f} {ep:11.2f}")
     return out

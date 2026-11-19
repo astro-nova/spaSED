@@ -40,3 +40,25 @@ for r_ in stn["rounds"]:
 
 # %% [N2] reading (CPU): rounds, production (round trips, pair rejection, cold-rung tau and ESS per total hour)
 rep_n = nr.nrpt_report(nr.load_checkpoint(N_PATH), target)
+
+# %% [N3] TOY ONLY: the cold rung against the truth and the SMC-S reference (criteria: posterior equal to the toy
+# references; truth |z|). Summaries (galaxy-wide means and regional means) per production sweep of the cold rung
+# vs the final population of SMC-S affine_scalable_shear (passed the toy 2026-11-18). Needs the toy cell's _NAME,
+# WORKDIR and the toy notebook's TRUTH_SHARED.
+from spased.dev import smc_mutation as sm
+stn = nr.load_checkpoint(N_PATH)
+S_nr = np.stack(stn["prod"]["S"])[:, -1, :].astype(np.float64)            # (sweeps, n_summ), cold rung
+pop_ref = sm.final_population(sm.load_checkpoint(os.path.join(WORKDIR, _NAME["affine_scalable_shear"] + ".pkl")))
+S_ref = nr._summaries(target, np.asarray(pop_ref["theta"], np.float64))
+names_n = nr.summary_names(target)
+q_nr = np.percentile(S_nr, [16, 50, 84], axis=0)
+q_ref = np.percentile(S_ref, [16, 50, 84], axis=0)
+print(f"{'summary':22s} {'NRPT median [16, 84]':>28s} {'SMC-S median [16, 84]':>28s} {'d / half-width':>14s} {'truth z':>8s}")
+for i, nm in enumerate(names_n):
+    hw = 0.5 * (q_ref[2, i] - q_ref[0, i])
+    tru = next((v for k, v in TRUTH_SHARED.items() if nm in (k, f"mean {k}")), None)
+    hw_n = 0.5 * (q_nr[2, i] - q_nr[0, i])
+    z = "" if tru is None else f"{(tru - q_nr[1, i]) / hw_n:+8.2f}"
+    print(f"{nm:22s} {q_nr[1, i]:9.3f} [{q_nr[0, i]:7.3f}, {q_nr[2, i]:7.3f}] {q_ref[1, i]:9.3f} [{q_ref[0, i]:7.3f}, "
+          f"{q_ref[2, i]:7.3f}] {(q_nr[1, i] - q_ref[1, i]) / hw:+14.2f} {z}")
+print(f"interval width ratio NRPT / SMC-S: {np.round((q_nr[2] - q_nr[0]) / (q_ref[2] - q_ref[0]), 2).tolist()}")
