@@ -77,7 +77,16 @@
       "Bash(python /tmp/claude-1000/-home-liza-projects-prospector2D/b6066931-2549-4705-b2c1-d09565fa3da4/scratchpad/edit_sm.py)",
       "Bash(python -m py_compile spased/dev/scalable_metric.py)",
       "Bash(python /tmp/claude-1000/-home-liza-projects-prospector2D/b6066931-2549-4705-b2c1-d09565fa3da4/scratchpad/edit_smc.py)",
-      "Bash(python -m py_compile spased/dev/physical_kernel.py spased/dev/scalable_metric.py spased/dev/smc_mutation.py)"
+      "Bash(python -m py_compile spased/dev/physical_kernel.py spased/dev/scalable_metric.py spased/dev/smc_mutation.py)",
+      "Bash(awk -F: '$1>3000')",
+      "Bash(python /tmp/claude-1000/-home-liza-projects-prospector2D/b6066931-2549-4705-b2c1-d09565fa3da4/scratchpad/edit_nrpt_doc.py)",
+      "Bash(python -m py_compile scripts/cells/cold_chains_cell.py)",
+      "Bash(python /tmp/claude-1000/-home-liza-projects-prospector2D/b6066931-2549-4705-b2c1-d09565fa3da4/scratchpad/edit_nrpt.py)",
+      "Bash(python -m py_compile spased/dev/nrpt_physical.py)",
+      "Bash(python /tmp/claude-1000/-home-liza-projects-prospector2D/b6066931-2549-4705-b2c1-d09565fa3da4/scratchpad/edit_nrpt2.py)",
+      "Bash(python /tmp/claude-1000/-home-liza-projects-prospector2D/b6066931-2549-4705-b2c1-d09565fa3da4/scratchpad/edit_nrpt3.py)",
+      "Bash(python -m py_compile scripts/cells/nrpt_physical_cell.py)",
+      "Bash(python -m py_compile spased/dev/nrpt_physical.py tests/dev/test_nrpt_physical.py scripts/cells/nrpt_physical_cell.py)"
     ]
   }
 }

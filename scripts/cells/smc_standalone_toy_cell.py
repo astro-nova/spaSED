@@ -661,8 +661,12 @@ def run8(label, s_):
             "coll": np.mean(coll), "steps": np.mean(steps)}
 
 
-res8 = globals().get("res8", {})                 # keeps arms already run in this session
-res8.update({lab: run8(lab, S8_ARMS[lab]) for lab in S8_RUN})
+_unknown8 = [lab for lab in S8_RUN if lab not in S8_ARMS]
+assert not _unknown8, f"[S8] unknown arms {_unknown8}; defined: {list(S8_ARMS)}"
+res8 = globals().get("res8", {}) if globals().get("res8_key") == (S8_CKPT, b8) else {}  # same stage only
+res8_key = (S8_CKPT, b8)                          # results from another checkpoint / stage are dropped
+for lab in S8_RUN:                                # one arm at a time: a finished arm is kept if a later one fails
+    res8[lab] = run8(lab, S8_ARMS[lab])
 print(f"\n[S8] beta {b8:.4g}, {S8_CHAINS} chains, {S8_SWEEPS} states each")
 for lab, r in res8.items():
     print(f"{lab:12s}: {r['sec'] / 60:5.1f} min ({r['ms']:.1f} ms / transition), mean L {r['steps']:5.1f}, acceptance "
