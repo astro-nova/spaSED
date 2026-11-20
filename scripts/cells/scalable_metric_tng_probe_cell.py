@@ -16,6 +16,9 @@
 # apply, solve, apply_T(e_i) (a wall normal) and apply after it (= one collision), so a transition costs about
 # L (gradient + apply) + collisions (apply_T + apply); projections to 80 x 80 (M1's coarse part scales as n_c^2).
 # Results -> scalable_tng_probe.json. Tens of minutes at most (compilation dominates).
+# Rerun 2026-11-20 for NRPT's memory (history): M1 at patch 2 / 3 / 4 (coarse cells of 2 x 2 / 3 x 3 / 4 x 4 pixels;
+# ~0.30 / 0.06 / 0.02 GB per metric) and B0, WITHOUT the shear (parked on TNG; NRPT runs without it): kappa_ritz and
+# costs per arm; [T3] times each arm's operations.
 
 # %% [T0] setup
 import json, os, pickle, time
@@ -29,8 +32,9 @@ from spased.dev.jax_smc2 import SMCStop
 from spased.fitting.prior_draws import draw_exact_prior, _as_prior_set
 
 assert TAG == "tng", "this probe is for the TNG galaxy (TAG = 'tng')"
-OUT_T = "scalable_tng_probe.json"
-KINDS_T = ("m1", "b0")
+OUT_T = "scalable_tng_probe_patch.json"
+ARMS_T = [("m1", 2), ("m1", 3), ("m1", 4), ("b0", 2)]       # (kind, patch); patch matters for M1 only
+PROBE_SHEAR = False                                         # the shear is parked on TNG (history 2026-11-19)
 BATCH_T = smc.SMCSettings().batch_size                 # chains per call, as the SMC runs (a hardware setting)
 with open("pt_pilot_tng.pkl", "rb") as f:
     theta_ref_t = np.asarray(pickle.load(f)["theta_ref"], float)
@@ -45,7 +49,7 @@ st_t = smet.scene_structure(obs_list, model, sm, parts_t)
 lo_t, hi_t = model.layout.bounds()
 space_t = pk.make_space(_phys.log_prior, _phys.log_likelihood, lo_t, hi_t, model.ndim,
                         metric_parts=dict(parts_t, structure=st_t), collective=smc.collective_directions(model),
-                        shear=pk.scene_shear(obs_list, model, sm))
+                        shear=pk.scene_shear(obs_list, model, sm) if PROBE_SHEAR else None)
 _cells = smet._m1_cells(st_t, 2, reach=(1, 1))              # the continuity probes' colouring
 n_c_t = _cells["n_cells"] * st_t["n_b"]
 print(f"TNG: {st_t['n_y']} x {st_t['n_x']} x {st_t['n_b']} slots {st_t['slot_names']} (q {np.round(st_t['q'], 3).tolist()}), "
@@ -84,19 +88,20 @@ probe_rows = []
 _metrics = {}
 for lab, b_, th in pops_t:
     row = {"population": lab, "beta": b_}
-    for kind in KINDS_T:
+    for kind, patch in ARMS_T:
+        arm = f"{kind}/p{patch}" if kind == "m1" else kind
         try:
             jax.block_until_ready(jnp.zeros(1))
             t0 = time.time()
             (M, c, u), info = smet.build_structured_metric(space_t, th, np.ones(len(th)), b_, kind=kind,
-                                                           map_batch=BATCH_T)
+                                                           patch=patch, map_batch=BATCH_T)
             jax.block_until_ready(M["dU"])
             wall = time.time() - t0
         except SMCStop as e:
-            row[kind] = {"stop": str(e)}
-            print(f"{lab} beta {b_}: {kind} STOP: {e}")
+            row[arm] = {"stop": str(e)}
+            print(f"{lab} beta {b_}: {arm} STOP: {e}")
             continue
-        ops = smet.make_structured_ops(st_t, kind)(M)
+        ops = smet.make_structured_ops(st_t, kind, patch)(M)
         coll = smet.collective_check(ops, smet._collective_rows(st_t))
         _, Ca = smet._population_moments(space_t, st_t, th, np.full(len(th), 1.0 / len(th)), BATCH_T)   # in w
         dec = info["decoupling"] or {}
@@ -104,7 +109,7 @@ for lab, b_, th in pops_t:
             peak = jax.devices()[0].memory_stats().get("peak_bytes_in_use", None)
         except Exception:
             peak = None
-        row[kind] = {"wall_s": wall, "build_seconds": info["build_seconds"], "n_probes": info.get("n_probes"),
+        row[arm] = {"metric_GB": sum(np.asarray(v).nbytes for v in M.values()) / 1e9, "wall_s": wall, "build_seconds": info["build_seconds"], "n_probes": info.get("n_probes"),
                      "coarse_seconds": info.get("coarse_seconds"),
                      "coarse_condition": info.get("coarse_condition"), "coarse_MB": info.get("coarse_MB_float32"),
                      "B_max_block_condition": info.get("B_max_block_condition"),
@@ -116,9 +121,9 @@ for lab, b_, th in pops_t:
                      "response_mismatch": info.get("response_mismatch_noise_units"),
                      "device_peak_GB": None if peak is None else peak / 2 ** 30}
         if b_ == 1.0:
-            _metrics[kind] = (M, c, u)
-        r_ = row[kind]
-        print(f"{lab} beta {b_:5.3g} | {kind}: build {wall:6.1f} s (probes {r_['n_probes']}, coarse cond "
+            _metrics[arm] = (kind, patch, M, c, u)
+        r_ = row[arm]
+        print(f"{lab} beta {b_:5.3g} | {arm}: {r_['metric_GB']:.3f} GB, build {wall:6.1f} s (probes {r_['n_probes']}, coarse cond "
               f"{r_['coarse_condition']}, {r_['coarse_MB']} MB); decoupling CG {r_['cg_iterations']} it, kappa_ritz "
               f"{r_['kappa_ritz']:.3g}, mu est {r_['mu_before_est']:.3g} -> {r_['mu_after_est']:.2g}; collective "
               f"{r_['collective_rel_err']:.2g}; peak {r_['device_peak_GB']}")
@@ -149,8 +154,8 @@ _TH = jnp.asarray(pops_t[-1][2][:BATCH_T])
 t_grad = _time(_grad, _TH)
 cost_rows = {"batch": BATCH_T, "gradient_s": t_grad}
 print(f"one gradient of log q + V, {BATCH_T} chains: {t_grad * 1e3:.1f} ms")
-for kind, (M, c, u) in _metrics.items():
-    ofn = smet.make_structured_ops(st_t, kind)
+for arm, (kind, patch, M, c, u) in _metrics.items():
+    ofn = smet.make_structured_ops(st_t, kind, patch)
     Z = jnp.asarray(np.random.default_rng(1).standard_normal((BATCH_T, model.ndim)), jnp.float32)
     idx = jnp.asarray(np.random.default_rng(2).integers(0, model.ndim, BATCH_T), jnp.int32)
     f_apply = jax.jit(jax.vmap(lambda z, M_: ofn(M_)["apply"](z), in_axes=(0, None)))
@@ -158,11 +163,11 @@ for kind, (M, c, u) in _metrics.items():
     f_coll = jax.jit(jax.vmap(lambda i, M_: ofn(M_)["apply"](ofn(M_)["row"](i)), in_axes=(0, None)))
     r_ = {"apply_s": _time(f_apply, Z, M), "solve_s": _time(f_solve, Z, M), "collision_s": _time(f_coll, idx, M)}
     r_.update({k.replace("_s", "_per_gradient"): v / t_grad for k, v in list(r_.items())})
-    cost_rows[kind] = r_
-    print(f"{kind}: apply {r_['apply_s'] * 1e3:.2f} ms ({r_['apply_per_gradient']:.3f} gradients), solve "
+    cost_rows[arm] = r_
+    print(f"{arm}: apply {r_['apply_s'] * 1e3:.2f} ms ({r_['apply_per_gradient']:.3f} gradients), solve "
           f"{r_['solve_s'] * 1e3:.2f} ms, one collision (apply_T(e_i) + apply) {r_['collision_s'] * 1e3:.2f} ms "
           f"({r_['collision_per_gradient']:.3f} gradients)")
-    if kind == "m1":
+    if arm == "m1/p2":
         print(f"   80 x 80 projection of M1's coarse part: x{(_nc80 / n_c_t) ** 2:.2f} (the rest scales ~ with d, "
               f"x{_n80 / st_t['n_pix']:.2f}, as does the gradient)")
 with open(OUT_T, "w") as f:

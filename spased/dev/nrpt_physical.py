@@ -10,9 +10,10 @@ pilot step limit) and NRPT's ladder helpers (``jax_pt._first_ladder``, ``_respac
 al.'s algorithm).
 
 - **Rung 0 (beta = 0):** a fresh exact draw of q every sweep (an exact transition for pi_0 = q).
-- **Rungs k >= 1:** one transition per sweep of the reflective HMC in physical coordinates with the rung's own M1
-  metric (D1: one metric per rung, host-resident, moved to the device per batch unless ``resident_batches`` keeps it
-  there) and randomized (eps, L) from the rung's distribution (D2).
+- **Rungs k >= 1:** one transition per sweep of the reflective HMC in physical coordinates with the rung's metric
+  slot (D1: one M1 per rung; or, with ``metric_bands``, one per band of adjacent rungs built at its middle rung) and
+  randomized (eps, L) from the rung's own distribution (D2). Slots are resident on the device (or copied from the host
+  per batch); each sweep's batches are the rungs sorted by L (exact: every rung keeps its own key, eps, L and metric).
 - **Swaps:** deterministic even-odd (DEO; even pairs on even sweeps), acceptance min(1, exp((b_{k+1} - b_k)(V_k -
   V_{k+1}))); the pair rejection is estimated by 1 - mean acceptance probability.
 - **Warmup:** rounds r = 1..n_rounds of 2^r sweeps (Syed et al.'s doubling). First half: pilot transitions (eps ~
@@ -45,7 +46,7 @@ from .jax_smc2 import SMCStop
 
 __all__ = ["NRPTSettings", "run_nrpt", "load_checkpoint", "nrpt_report", "round_trips", "VERSION"]
 
-VERSION = "2026-11-19a"
+VERSION = "2026-11-20a"     # metric slots (per rung or bands), resident, L-sorted batches
 
 _R_REF, _R_INIT, _R_PILOT, _R_TUNED, _R_SWAP, _R_PROD = range(6)
 
@@ -59,8 +60,13 @@ class NRPTSettings:
     one more round). ``n_reference``: exact prior draws for the first ladder (its hot rungs and their first metrics;
     initial schedule only). ``max_collisions``: the per-drift cap (D4; 7 proposed, about one gradient of reflections on
     TNG). ``kind`` / ``patch``: the scalable metric (M1; patch 2 the finest, larger only for memory). The pilot rule's
-    defaults are Buchholz et al.'s (``smc_mutation.SMCSettings``). ``batch_size`` / ``resident_batches``: memory and
-    speed only."""
+    defaults are Buchholz et al.'s (``smc_mutation.SMCSettings``). ``batch_size``: rungs per kernel call (memory /
+    speed). ``resident``: every metric slot stacked on the device once per round and each sweep's batches formed by
+    sorting the rungs by L (less lockstep waste); False: metrics stay on the host and are copied per batch.
+    ``metric_bands``: None = one metric per rung (D1); an int K = K metrics, each shared by a band of adjacent rungs
+    (equal-size groups; the rungs are equally spaced in swap rejection, so each band covers the same part of Lambda)
+    and built at the band's middle rung from that rung's own states (user, 2026-11-20: an option against memory;
+    each rung keeps its own eps / L). Memory / speed settings, not statistical ones."""
     n_rounds: int = 10
     n_chains_initial: int = 10
     n_production: Optional[int] = None
@@ -69,7 +75,8 @@ class NRPTSettings:
     kind: str = "m1"
     patch: int = 2
     batch_size: int = 16
-    resident_batches: int = 0
+    resident: bool = True
+    metric_bands: Optional[int] = None
     keep_every: int = 10
     checkpoint_every: int = 50
     divergence_threshold: float = 1000.0
@@ -80,6 +87,8 @@ class NRPTSettings:
             raise ValueError("n_rounds >= 1, n_chains_initial >= 3, batch_size >= 1")
         if self.kind not in ("m1", "b0", "m2"):
             raise ValueError("kind: 'm1', 'b0' or 'm2'")
+        if self.metric_bands is not None and int(self.metric_bands) < 1:
+            raise ValueError("metric_bands: None or an int >= 1")
 
     def to_dict(self):
         return dataclasses.asdict(self)
@@ -142,32 +151,49 @@ def _save(path, st):
 # metrics per rung
 # ---------------------------------------------------------------------------
 
-class _Metrics:
-    """The rungs' metrics, built from their sources and stacked per batch of rungs 1..N-1 (host; the first
-    ``resident`` batches kept on the device). A source is ("reference", (states, V)) (exact prior draws, weighted
-    at the rung's beta), ("moments", (c, C_a)) (the build moments: mean and collective covariance, from which the
-    build is exact, as SMC-S's replay), ("states", states) or ("start", theta). With ``fallback`` (sources per rung):
-    a rung whose source gives no numerically positive-definite collective covariance (SMCStop) is built from its
-    fallback. ``self.sources`` holds every built rung's source as its moments (small; what the checkpoint keeps) and
-    ``self.n_fallback`` the number of fallbacks."""
+def _assign_slots(N, bands):
+    """Metric slot of every rung (rung 0: -1) and the rung each slot is built at (its middle rung): one slot per rung
+    when ``bands`` is None or >= N - 1, else ``bands`` equal-size groups of adjacent rungs."""
+    rungs = np.arange(1, N)
+    slot_of = np.full(N, -1, int)
+    if bands is None or int(bands) >= N - 1:
+        slot_of[1:] = np.arange(N - 1)
+        return slot_of, rungs.copy()
+    groups = np.array_split(rungs, int(bands))
+    slot_rung = np.array([g[len(g) // 2] for g in groups], int)
+    for j, g in enumerate(groups):
+        slot_of[g] = j
+    return slot_of, slot_rung
 
-    def __init__(self, space, s, betas, sources, verbose=True, fallback=None):
+
+class _Metrics:
+    """The metric slots (one per rung, or per band of adjacent rungs), each built at ``betas[slot_rung[j]]`` from its
+    source: ("reference", (states, V)) (exact prior draws, weighted at that beta), ("moments", (c, C_a)) (the build
+    moments, from which the build is exact, as SMC-S's replay), ("states", states) or ("start", theta). With
+    ``fallback`` (per slot): a slot whose source gives no numerically positive-definite collective covariance
+    (SMCStop) is built from its fallback. ``self.sources``: every slot's source as its exact float64 moments (small;
+    what the checkpoint keeps); ``self.n_fallback`` the number of fallbacks. Resident (``s.resident``): all slots
+    stacked on the device (refused with a message when they do not fit); otherwise kept on the host and copied per
+    batch (timed in ``transfer_seconds``)."""
+
+    def __init__(self, space, s, betas, slot_rung, sources, verbose=True, fallback=None):
         from tqdm.auto import tqdm
         from .scalable_metric import build_structured_metric
         self.space, self.s = space, s
         st = space["metric_parts"]["structure"]
         self.k = len(st["shared_idx"]) + st["n_b"]
         per, cs, info = [], [], []
-        self.sources, self.n_fallback = [sources[0]], 0
+        self.sources, self.n_fallback = [], 0
         t0 = time.perf_counter()
-        it = range(1, len(betas))
-        for k in (tqdm(it, desc="[nrpt] metrics", leave=False) if verbose else it):
+        it = range(len(slot_rung))
+        for j in (tqdm(it, desc="[nrpt] metrics", leave=False) if verbose else it):
+            beta = betas[int(slot_rung[j])]
             try:
-                (M, c, _), inf, mom = self._build(build_structured_metric, betas[k], sources[k])
+                (M, c, _), inf, mom = self._build(build_structured_metric, beta, sources[j])
             except SMCStop:
-                if fallback is None or fallback[k] is None:
+                if fallback is None or fallback[j] is None:
                     raise
-                (M, c, _), inf, mom = self._build(build_structured_metric, betas[k], fallback[k])
+                (M, c, _), inf, mom = self._build(build_structured_metric, beta, fallback[j])
                 self.n_fallback += 1
             self.sources.append(("moments", mom))     # the exact float64 moments the metric was built from
             per.append({kk: np.asarray(v, np.float32) for kk, v in M.items()})
@@ -175,19 +201,34 @@ class _Metrics:
             info.append(inf)
         self.build_seconds = time.perf_counter() - t0
         self.info = info
-        B = int(s.batch_size)
-        self.batches = []
-        for b0 in range(0, len(per), B):
-            idx = list(range(b0, min(b0 + B, len(per))))
-            pad = idx + [idx[-1]] * (B - len(idx))
-            Mb = {kk: np.stack([per[i][kk] for i in pad]) for kk in per[0]}
-            cb = np.stack([cs[i] for i in pad])
-            self.batches.append([Mb, cb, len(idx)])
-        for b in self.batches[:int(s.resident_batches)]:
-            b[0] = {kk: jnp.asarray(v) for kk, v in b[0].items()}
-            b[1] = jnp.asarray(b[1])
-        self.nbytes_per_rung = sum(v.nbytes for v in per[0].values()) if per else 0
+        self.n_slots = len(per)
+        self.nbytes_per_metric = sum(v.nbytes for v in per[0].values()) if per else 0
         self.transfer_seconds = 0.0
+        self.resident = bool(s.resident)
+        if self.resident:
+            need = self.n_slots * self.nbytes_per_metric / 1e9
+            used, lim = _gpu_gb()
+            if lim is not None and need > lim - used:
+                raise SMCStop(f"nrpt: {self.n_slots} resident metrics need {need:.2f} GB, the device has "
+                              f"{lim - used:.2f} GB free: use a coarser patch, metric_bands, or resident=False")
+            self.Mst = {kk: jnp.asarray(np.stack([m[kk] for m in per])) for kk in per[0]}
+            self.cst = jnp.asarray(np.stack(cs))
+            del per
+        else:
+            self.per, self.cs = per, cs
+
+    def get(self, slots):
+        """The stacked metric of ``slots`` (an int array, one per chain of a batch) on the device."""
+        idx = np.asarray(slots, int)
+        if self.resident:
+            ij = jnp.asarray(idx)
+            return {kk: jnp.take(v, ij, axis=0) for kk, v in self.Mst.items()}, jnp.take(self.cst, ij, axis=0)
+        t0 = time.perf_counter()
+        Md = {kk: jnp.asarray(np.stack([self.per[i][kk] for i in idx])) for kk in self.per[0]}
+        cd = jnp.asarray(np.stack([self.cs[i] for i in idx]))
+        jax.block_until_ready((Md, cd))                            # every array (the copies are asynchronous)
+        self.transfer_seconds += time.perf_counter() - t0
+        return Md, cd
 
     def _moments(self, X, w):
         """(c, C_a) of weighted states as the build computes them (no shear here: w = theta)."""
@@ -236,18 +277,6 @@ class _Metrics:
         met, info = build(self.space, None, None, float(beta), kind=s.kind, patch=int(s.patch), moments=mom,
                           map_batch=s.batch_size)
         return met, info, mom
-
-    def device(self, b):
-        """Batch ``b``'s stacked metric on the device (moved from the host unless resident; the time is counted)."""
-        Mb, cb, n = self.batches[b]
-        if isinstance(cb, np.ndarray):
-            t0 = time.perf_counter()
-            Md = {kk: jnp.asarray(v) for kk, v in Mb.items()}
-            cd = jnp.asarray(cb)
-            jax.block_until_ready((Md, cd))                        # every array (the copies are asynchronous)
-            self.transfer_seconds += time.perf_counter() - t0
-            return Md, cd, n
-        return Mb, cb, n
 
 
 # ---------------------------------------------------------------------------
@@ -375,19 +404,19 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 theta[k] = np.asarray(init_theta, np.float32)
                 sources[k] = ("start", np.asarray(init_theta, np.float32))
         V = _V_batched(V_fn, theta, B, dtype)
+        slot_of, slot_rung = _assign_slots(N, s.metric_bands)
         st = {"version": VERSION, "settings": s.to_dict(), "status": "running", "betas": betas, "theta": theta,
-              "V": V, "rep": np.arange(N), "sources": sources, "round": 1, "sweep": 0, "phase": "pilot",
+              "V": V, "rep": np.arange(N), "sources": [sources[int(r_)] for r_ in slot_rung],
+              "slot_of": slot_of, "slot_rung": slot_rung, "round": 1, "sweep": 0, "phase": "pilot",
               "eps_max": np.full(N, float(ps.epsilon_initial)), "L_max": np.full(N, int(ps.L_max_initial), int),
               "dist": [None] * N, "buf": None, "rounds": [], "prod": None, "seconds": 0.0, "n_hot_initial": n_hot,
               "transfer_seconds": 0.0}
-    metrics = _Metrics(space, s, st["betas"], st["sources"], verbose=bool(verbose))
+    metrics = _Metrics(space, s, st["betas"], st["slot_rung"], st["sources"], verbose=bool(verbose))
     st["sources"] = metrics.sources                                # exact moments (small; resumes rebuild from them)
     if verbose:
-        big = max((v.nbytes for v in metrics.batches[0][0].values()), default=0) / 1e9 if metrics.batches else 0.0
-        print(f"[nrpt] N {len(st['betas'])}, metrics {metrics.nbytes_per_rung / 1e9:.2f} GB per rung, built in "
-              f"{metrics.build_seconds:.0f} s; one batch of {B} rungs on the device: "
-              f"{metrics.nbytes_per_rung * B / 1e9:.2f} GB, largest single array {big:.2f} GB; device in use / limit "
-              f"(GB) {_gpu_gb()} (lower batch_size if the free contiguous memory is smaller)")
+        print(f"[nrpt] N {len(st['betas'])}, {metrics.n_slots} metric slots of {metrics.nbytes_per_metric / 1e9:.3f} GB "
+              f"({'resident on the device' if metrics.resident else 'on the host'}), built in "
+              f"{metrics.build_seconds:.0f} s; batch {B}; device in use / limit (GB) {_gpu_gb()}")
     st["seconds"] += time.time() - t_unit
     t_unit = time.time()
     n_sweeps_call = 0
@@ -403,7 +432,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             print(f"[nrpt] this call: {n_} sweeps at N {len(st['betas'])}: {prof['sweep'] / n_:.2f} s per sweep in the "
                   f"rungs' transitions, of which metric transfers {prof['transfer'] / n_:.2f} s; lockstep efficiency "
                   f"(sum L / (batch x largest L)) {np.mean(prof['lockstep']):.2f}; batch {B}, "
-                  f"{len(metrics.batches)} calls per sweep; device in use / limit (GB) {_gpu_gb()}")
+                  f"{-(-(len(st['betas']) - 1) // B)} calls per sweep ({'L-sorted' if metrics.resident else 'host'}); "
+                  f"device in use / limit (GB) {_gpu_gb()}")
 
     bar = None
     while True:
@@ -434,7 +464,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 st["status"] = "done"
                 _save(checkpoint_path, st)
                 return st
-            st, metrics = _end_round(target, space, s, st, metrics, _respace_ladder, _nearest_slots, verbose)
+            metrics = None                                         # release the old slots before the new build
+            st, metrics = _end_round(target, space, s, st, None, _respace_ladder, _nearest_slots, verbose)
             st["seconds"] += time.time() - t_unit
             t_unit = time.time()
             _save(checkpoint_path, st)
@@ -468,11 +499,13 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         keys = _keys(s, tag, N)
         out_all = None
         t_sweep = time.perf_counter()
-        for b in range(len(metrics.batches)):
-            Md, cd, nb = metrics.device(b)
-            ks = list(range(1 + b * B, 1 + b * B + nb))
-            pad = ks + [ks[-1]] * (B - nb)
-            out = kern(keys[np.asarray(pad)], jnp.asarray(theta[pad], dtype), jnp.asarray(eps[pad], dtype),
+        order = 1 + np.argsort(L[1:], kind="stable")                # rungs by L: less lockstep waste per call
+        for b0 in range(0, N - 1, B):
+            ks = order[b0:b0 + B]
+            nb = len(ks)
+            pad = np.concatenate([ks, np.repeat(ks[-1:], B - nb)])
+            Md, cd = metrics.get(st["slot_of"][pad])
+            out = kern(keys[pad], jnp.asarray(theta[pad], dtype), jnp.asarray(eps[pad], dtype),
                        jnp.asarray(L[pad], jnp.int32), jnp.int32(int(L[pad].max())),
                        jnp.asarray(betas[pad], dtype), Md, cd, jnp.zeros(1, dtype))
             out = [np.asarray(o)[:nb] for o in out]                   # synchronizes: kernel time ends here
@@ -593,12 +626,14 @@ def _end_round(target, space, s, st, metrics, respace, nearest, verbose):
         ma = mo["sa"][m] / n
         Ca = (mo["saa"][m] / n - np.outer(ma, ma)) / (1.0 - 1.0 / n)   # unbiased (uniform weights)
         return ("moments", (c, 0.5 * (Ca + Ca.T)))
-    src = [None] + [moments(m) for m in mp[1:]]
-    fb = [None] + [st["sources"][m] for m in mp[1:]]
+    slot_of, slot_rung = _assign_slots(len(new), s.metric_bands)
+    src = [moments(mp[int(r_)]) for r_ in slot_rung]               # each slot from its rung's source rung's states
+    fb = [st["sources"][int(st["slot_of"][mp[int(r_)]])] for r_ in slot_rung]
     st["betas"] = new
     metrics = None                                                  # free the old metrics first (memory)
-    metrics = _Metrics(space, s, new, src, verbose=bool(verbose), fallback=fb)
+    metrics = _Metrics(space, s, new, slot_rung, src, verbose=bool(verbose), fallback=fb)
     st["sources"], n_fb = metrics.sources, metrics.n_fallback
+    st["slot_of"], st["slot_rung"] = slot_of, slot_rung
     rec.update(N_next=len(new), metric_fallbacks=n_fb, build_seconds=metrics.build_seconds)
     st["rounds"].append(rec)
     st["buf"] = None

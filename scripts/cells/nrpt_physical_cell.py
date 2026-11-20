@@ -11,21 +11,24 @@ import numpy as np
 from spased.dev import nrpt_physical as nr
 
 # %% [N0] settings (cost / memory settings marked; the method's numbers are the design's)
-N_PATH = os.path.join(WORKDIR, "nrpt_physical.pkl")
+N_PATH = os.path.join(WORKDIR, "nrpt_physical.pkl")      # a clean run: delete the patch-2 run's file first (settings differ)
+N_PATCH = None              # from the probe (scalable_metric_tng_probe_cell, 2026-11-20): kappa_ritz and GB per patch
+assert N_PATCH is not None, "set N_PATCH from the patch probe (M1 at 2 / 3 / 4: ~0.30 / 0.06 / 0.02 GB per metric)"
 NS = nr.NRPTSettings(
     n_rounds=10,            # Pigeons.jl default (to confirm); warmup 2 + 4 + ... + 1024 = 2046 sweeps
     n_chains_initial=10,    # Pigeons.jl default; the ladder adapts to N = ceil(2 Lambda) + 1 from round 1 (D3)
     n_production=None,      # None: 2^n_rounds = 1024 frozen sweeps
     max_collisions=7,       # D4 proposal (to confirm): ~one gradient of reflections per drift on TNG
-    kind="m1", patch=2,     # M1, finest cells (~0.3 GB per rung on TNG; patch 3 ~5x less memory, kappa unmeasured)
-    batch_size=4,           # rungs per kernel call (memory: one M1 array per batch is ~0.15 GB x batch_size on
-                            # TNG and must fit contiguously; 16 ran out on 2026-11-20, groups of 4 ran in the cold cell)
-    resident_batches=0,     # batches kept on the device (memory vs transfer time; set from round 1's report)
+    kind="m1", patch=N_PATCH,
+    batch_size=16,          # rungs per kernel call (resident slots are gathered per call: memory B x one metric)
+    resident=True,          # all metric slots on the device, batches sorted by L (refused with a message if they
+                            # do not fit: then a coarser patch, metric_bands, or resident=False)
+    metric_bands=None,      # None: one metric per rung (D1); K: K bands of adjacent rungs (user 2026-11-20 option)
     seed=int(config.basic.seed))
 init_theta = np.asarray(initial.starts[-1], np.float32)          # stage 3's reference: the cold rungs' start
 print(f"[N0] settings {NS.to_dict()}; ndim {target['ndim']}")
-print("[N0] memory: host ~0.3 GB per rung for the stacked M1 metrics (N ~ 100 on TNG if Lambda ~ 50: ~30 GB); "
-      "device: one batch (~5 GB at 16 rungs) unless resident_batches > 0")
+print("[N0] memory: N ~ 100 metric slots on TNG if Lambda ~ 50 (resident: N x the probe's GB per metric must fit "
+      "the device's free memory; the driver checks and refuses otherwise)")
 
 # %% [N1] run (GPU; resumable; N1_CAP_H the wall cap of this call; the round lines report N, Lambda, build and
 # transfer time: bring round 1-3's lines before a long call)
