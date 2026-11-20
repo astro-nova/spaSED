@@ -18,7 +18,8 @@ NS = nr.NRPTSettings(
     n_production=None,      # None: 2^n_rounds = 1024 frozen sweeps
     max_collisions=7,       # D4 proposal (to confirm): ~one gradient of reflections per drift on TNG
     kind="m1", patch=2,     # M1, finest cells (~0.3 GB per rung on TNG; patch 3 ~5x less memory, kappa unmeasured)
-    batch_size=16,          # rungs per kernel call (memory)
+    batch_size=4,           # rungs per kernel call (memory: one M1 array per batch is ~0.15 GB x batch_size on
+                            # TNG and must fit contiguously; 16 ran out on 2026-11-20, groups of 4 ran in the cold cell)
     resident_batches=0,     # batches kept on the device (memory vs transfer time; set from round 1's report)
     seed=int(config.basic.seed))
 init_theta = np.asarray(initial.starts[-1], np.float32)          # stage 3's reference: the cold rungs' start

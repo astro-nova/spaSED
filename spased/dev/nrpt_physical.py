@@ -94,6 +94,12 @@ def _pilot_settings():
     return SMCSettings(coordinates="physical_reflective", metric="affine_scalable", step_limit="pilot_divergence")
 
 
+def _gpu_gb():
+    """(in use, limit) of the first device in GB, or (None, None) when the backend reports no statistics."""
+    ms = jax.devices()[0].memory_stats() or {}
+    return (round(ms.get("bytes_in_use", 0) / 1e9, 2), round(ms.get("bytes_limit", 0) / 1e9, 2)) if ms else (None, None)
+
+
 def _V_batched(V_fn, X, batch, dtype):
     """V of states ``X`` (n, d) in padded batches of ``batch`` (one compiled shape; device memory bounded as in
     SMC-S's ``_batched``: one vectorized call over all states needs the whole population's forward model at once)."""
@@ -238,7 +244,7 @@ class _Metrics:
             t0 = time.perf_counter()
             Md = {kk: jnp.asarray(v) for kk, v in Mb.items()}
             cd = jnp.asarray(cb)
-            jax.block_until_ready(cd)
+            jax.block_until_ready((Md, cd))                        # every array (the copies are asynchronous)
             self.transfer_seconds += time.perf_counter() - t0
             return Md, cd, n
         return Mb, cb, n
@@ -377,16 +383,27 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     metrics = _Metrics(space, s, st["betas"], st["sources"], verbose=bool(verbose))
     st["sources"] = metrics.sources                                # exact moments (small; resumes rebuild from them)
     if verbose:
+        big = max((v.nbytes for v in metrics.batches[0][0].values()), default=0) / 1e9 if metrics.batches else 0.0
         print(f"[nrpt] N {len(st['betas'])}, metrics {metrics.nbytes_per_rung / 1e9:.2f} GB per rung, built in "
-              f"{metrics.build_seconds:.0f} s")
+              f"{metrics.build_seconds:.0f} s; one batch of {B} rungs on the device: "
+              f"{metrics.nbytes_per_rung * B / 1e9:.2f} GB, largest single array {big:.2f} GB; device in use / limit "
+              f"(GB) {_gpu_gb()} (lower batch_size if the free contiguous memory is smaller)")
     st["seconds"] += time.time() - t_unit
     t_unit = time.time()
     n_sweeps_call = 0
+
+    prof = {"sweep": 0.0, "transfer": 0.0, "n": 0, "lockstep": []}   # this call's cost breakdown (printed on stop)
 
     def stop(status="stopped"):
         st["status"] = status
         st["seconds"] += time.time() - t_unit
         _save(checkpoint_path, st)
+        if verbose and prof["n"]:
+            n_ = prof["n"]
+            print(f"[nrpt] this call: {n_} sweeps at N {len(st['betas'])}: {prof['sweep'] / n_:.2f} s per sweep in the "
+                  f"rungs' transitions, of which metric transfers {prof['transfer'] / n_:.2f} s; lockstep efficiency "
+                  f"(sum L / (batch x largest L)) {np.mean(prof['lockstep']):.2f}; batch {B}, "
+                  f"{len(metrics.batches)} calls per sweep; device in use / limit (GB) {_gpu_gb()}")
 
     bar = None
     while True:
@@ -450,6 +467,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         # rungs 1..N-1 in batches
         keys = _keys(s, tag, N)
         out_all = None
+        t_sweep = time.perf_counter()
         for b in range(len(metrics.batches)):
             Md, cd, nb = metrics.device(b)
             ks = list(range(1 + b * B, 1 + b * B + nb))
@@ -457,7 +475,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             out = kern(keys[np.asarray(pad)], jnp.asarray(theta[pad], dtype), jnp.asarray(eps[pad], dtype),
                        jnp.asarray(L[pad], jnp.int32), jnp.int32(int(L[pad].max())),
                        jnp.asarray(betas[pad], dtype), Md, cd, jnp.zeros(1, dtype))
-            out = [np.asarray(o)[:nb] for o in out]
+            out = [np.asarray(o)[:nb] for o in out]                   # synchronizes: kernel time ends here
+            prof["lockstep"].append(float(np.sum(L[ks])) / (B * float(L[pad].max())))
             if out_all is None:
                 out_all = [np.zeros((N,) + o.shape[1:], o.dtype) for o in out]
             for q, o in enumerate(out):
@@ -467,6 +486,9 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         out_all[5][0] = True                                        # rung 0: an exact draw (always "accepted")
         ediv = pk.energy_divergent(out_all)
         ediv[0] = False
+        prof["sweep"] += time.perf_counter() - t_sweep
+        prof["transfer"] += metrics.transfer_seconds
+        prof["n"] += 1
         st["transfer_seconds"] += metrics.transfer_seconds
         metrics.transfer_seconds = 0.0
         a = _swap(theta, V, rep, betas, j % 2, _rng(s, _R_SWAP, *tag))
