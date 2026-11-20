@@ -830,7 +830,7 @@ def _m1_blocks(st, P, Binv_T, comp_Cinv_ss, patch):
                 return jnp.matmul(Y.T, Y, precision=_HP)
             return jax.jit(g)
 
-        gram = _st_cached(st, "m1_gram", gram_fn)
+        gram = _st_cached(st, ("m1_gram", int(patch)), gram_fn)   # the closure holds this patch's cells
         SG = jnp.zeros((n_c, n_c), dtype)
         for fb in range(n_f):
             rows = resp["rows"][fb]
