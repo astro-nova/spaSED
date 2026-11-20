@@ -66,7 +66,9 @@ class NRPTSettings:
     ``metric_bands``: None = one metric per rung (D1); an int K = K metrics, each shared by a band of adjacent rungs
     (equal-size groups; the rungs are equally spaced in swap rejection, so each band covers the same part of Lambda)
     and built at the band's middle rung from that rung's own states (user, 2026-11-20: an option against memory;
-    each rung keeps its own eps / L). Memory / speed settings, not statistical ones."""
+    each rung keeps its own eps / L). ``rungs_per_band``: the same with the band size fixed instead of the number
+    of bands (K = ceil((N - 1) / rungs_per_band) as N adapts; user 2026-11-20: "every 3 rungs share a metric"). At
+    most one of the two. Memory / build-time settings, not statistical ones."""
     n_rounds: int = 10
     n_chains_initial: int = 10
     n_production: Optional[int] = None
@@ -77,6 +79,7 @@ class NRPTSettings:
     batch_size: int = 16
     resident: bool = True
     metric_bands: Optional[int] = None
+    rungs_per_band: Optional[int] = None
     keep_every: int = 10
     checkpoint_every: int = 50
     divergence_threshold: float = 1000.0
@@ -89,6 +92,16 @@ class NRPTSettings:
             raise ValueError("kind: 'm1', 'b0' or 'm2'")
         if self.metric_bands is not None and int(self.metric_bands) < 1:
             raise ValueError("metric_bands: None or an int >= 1")
+        if self.rungs_per_band is not None and int(self.rungs_per_band) < 1:
+            raise ValueError("rungs_per_band: None or an int >= 1")
+        if self.metric_bands is not None and self.rungs_per_band is not None:
+            raise ValueError("set metric_bands or rungs_per_band, not both")
+
+    def bands(self, N):
+        """The number of metric slots for N rungs (None: one per rung)."""
+        if self.rungs_per_band is not None:
+            return int(-(-(N - 1) // int(self.rungs_per_band)))
+        return None if self.metric_bands is None else int(self.metric_bands)
 
     def to_dict(self):
         return dataclasses.asdict(self)
@@ -404,7 +417,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 theta[k] = np.asarray(init_theta, np.float32)
                 sources[k] = ("start", np.asarray(init_theta, np.float32))
         V = _V_batched(V_fn, theta, B, dtype)
-        slot_of, slot_rung = _assign_slots(N, s.metric_bands)
+        slot_of, slot_rung = _assign_slots(N, s.bands(N))
         st = {"version": VERSION, "settings": s.to_dict(), "status": "running", "betas": betas, "theta": theta,
               "V": V, "rep": np.arange(N), "sources": [sources[int(r_)] for r_ in slot_rung],
               "slot_of": slot_of, "slot_rung": slot_rung, "round": 1, "sweep": 0, "phase": "pilot",
@@ -626,7 +639,7 @@ def _end_round(target, space, s, st, metrics, respace, nearest, verbose):
         ma = mo["sa"][m] / n
         Ca = (mo["saa"][m] / n - np.outer(ma, ma)) / (1.0 - 1.0 / n)   # unbiased (uniform weights)
         return ("moments", (c, 0.5 * (Ca + Ca.T)))
-    slot_of, slot_rung = _assign_slots(len(new), s.metric_bands)
+    slot_of, slot_rung = _assign_slots(len(new), s.bands(len(new)))
     src = [moments(mp[int(r_)]) for r_ in slot_rung]               # each slot from its rung's source rung's states
     fb = [st["sources"][int(st["slot_of"][mp[int(r_)]])] for r_ in slot_rung]
     st["betas"] = new
@@ -680,6 +693,14 @@ def nrpt_report(st, target=None, verbose=True):
         t = tau_geyer_ims(x[None, :].astype(np.float64))
         ess = n / (2 * t) if np.isfinite(t) and t > 0 else np.nan
         taus[nm] = (t, ess / hrs, ess / hrs_p)
+    acc_r = np.mean(np.stack(P["acc"]), axis=0)
+    so, sr = np.asarray(st["slot_of"]), np.asarray(st["slot_rung"])
+    shared = [k for k in range(1, N) if np.sum(so == so[k]) > 1]
+    if shared:                                                      # metric mismatch check: band edges vs middles
+        mid = [k for k in shared if sr[so[k]] == k]
+        edge = [k for k in shared if sr[so[k]] != k]
+        out["band_acceptance"] = {"middle": float(np.mean(acc_r[mid])), "edge": float(np.mean(acc_r[edge])),
+                                  "n_slots": int(len(sr))}
     out.update(production_sweeps=n, total_hours=hrs, production_hours=hrs_p, round_trips=trips,
                cap_per_rung=np.mean(np.stack(P["cap"]), axis=0), Lambda=float(np.sum(rej)),
                rejection=rej, cold=taus, local_acceptance=np.mean(np.stack(P["acc"]), axis=0),
@@ -694,6 +715,10 @@ def nrpt_report(st, target=None, verbose=True):
               f" cap {out['cap']:.2%}, max collisions per drift {out['max_collisions_per_drift']}; metric transfers "
               f"{out['transfer_hours']:.2f} h of production")
         print(f"cap rejections per rung {np.round(out['cap_per_rung'], 3).tolist()}")
+        if out.get("band_acceptance"):
+            ba = out["band_acceptance"]
+            print(f"metric bands: {ba['n_slots']} slots; local acceptance at band middles {ba['middle']:.3f}, at "
+                  f"band edges {ba['edge']:.3f} (a clear gap: the shared metric fits the edges worse)")
         print(f"{'cold rung':22s} {'tau':>8s} {'ESS/h all':>10s} {'ESS/h prod':>11s}")
         for nm, (t, e, ep) in taus.items():
             print(f"{nm:22s} {t:8.1f} {e:10.2f} {ep:11.2f}")

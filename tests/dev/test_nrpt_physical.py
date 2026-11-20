@@ -109,3 +109,11 @@ def test_banded_metrics_run_and_resume_consistently(tmp_path):
         if st["status"] == "done":
             break
     np.testing.assert_allclose(st["theta"], ref["theta"], atol=1e-6)
+
+
+def test_rungs_per_band_settings():
+    s = nr.NRPTSettings(rungs_per_band=3)
+    assert s.bands(11) == 4 and s.bands(4) == 1                     # ceil(10 / 3), ceil(3 / 3)
+    assert nr.NRPTSettings().bands(11) is None
+    with pytest.raises(ValueError):
+        nr.NRPTSettings(rungs_per_band=3, metric_bands=4)
