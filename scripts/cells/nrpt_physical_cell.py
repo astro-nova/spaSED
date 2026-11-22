@@ -46,6 +46,27 @@ for r_ in stn["rounds"]:
 # %% [N2] reading (CPU): rounds, production (round trips, pair rejection, cold-rung tau and ESS per total hour)
 rep_n = nr.nrpt_report(nr.load_checkpoint(N_PATH), target)
 
+# %% [N2b] warmup reading (CPU): the last finished round per rung (where Lambda sits along beta; whether the step
+# distributions are small: local acceptance near 1 with short mean eps x L means the rungs barely move)
+st_ = nr.load_checkpoint(N_PATH)
+r_ = st_["rounds"][-1]
+b_, rej_ = np.asarray(r_["betas"]), np.asarray(r_["rejection"])
+cum_ = np.concatenate([[0.0], np.cumsum(rej_)])
+print(f"round {r_['round']}: N {r_['N']}, Lambda {r_['Lambda']:.2f}; rejection min / median / max "
+      f"{rej_.min():.2f} / {np.median(rej_):.2f} / {rej_.max():.2f}")
+for f in (0.25, 0.5, 0.75):
+    k_ = int(np.searchsorted(cum_, f * cum_[-1]))
+    print(f"  {f:.0%} of Lambda by beta {b_[min(k_, len(b_) - 1)]:.3g}")
+print(f"{'rung':>4s} {'beta':>9s} {'rej':>5s} {'acc':>5s} {'ediv':>6s} {'cap':>6s} {'mean eps':>9s} {'mean L':>7s} "
+      f"{'eps x L':>8s}")
+for k in list(range(1, r_["N"], max(1, r_["N"] // 20))) + [r_["N"] - 1]:
+    e_, l_ = r_["mean_eps"][k], r_["mean_L"][k]
+    ed_ = np.nan if r_["energy_div"] is None else r_["energy_div"][k]
+    cp_ = np.nan if r_["cap"] is None else r_["cap"][k]
+    print(f"{k:4d} {b_[k]:9.3g} {rej_[k - 1]:5.2f} {r_['local_acceptance'][k]:5.2f} {ed_:6.3f} {cp_:6.3f} "
+          f"{np.nan if e_ is None else e_:9.4f} {np.nan if l_ is None else l_:7.1f} "
+          f"{np.nan if e_ is None else e_ * l_:8.3f}")
+
 # %% [N3] TOY ONLY: the cold rung against the truth and the SMC-S reference (criteria: posterior equal to the toy
 # references; truth |z|). Summaries (galaxy-wide means and regional means) per production sweep of the cold rung
 # vs the final population of SMC-S affine_scalable_shear (passed the toy 2026-11-18). Needs the toy cell's _NAME,

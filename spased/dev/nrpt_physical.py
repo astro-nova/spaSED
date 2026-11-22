@@ -434,7 +434,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     t_unit = time.time()
     n_sweeps_call = 0
 
-    prof = {"sweep": 0.0, "transfer": 0.0, "n": 0, "lockstep": []}   # this call's cost breakdown (printed on stop)
+    prof = {"sweep": 0.0, "transfer": 0.0, "n": 0, "lockstep": [], "byN": {}}   # this call's costs (printed on stop)
 
     def stop(status="stopped"):
         st["status"] = status
@@ -442,11 +442,14 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         _save(checkpoint_path, st)
         if verbose and prof["n"]:
             n_ = prof["n"]
-            print(f"[nrpt] this call: {n_} sweeps at N {len(st['betas'])}: {prof['sweep'] / n_:.2f} s per sweep in the "
-                  f"rungs' transitions, of which metric transfers {prof['transfer'] / n_:.2f} s; lockstep efficiency "
-                  f"(sum L / (batch x largest L)) {np.mean(prof['lockstep']):.2f}; batch {B}, "
-                  f"{-(-(len(st['betas']) - 1) // B)} calls per sweep ({'L-sorted' if metrics.resident else 'host'}); "
+            print(f"[nrpt] this call: {n_} sweeps, {prof['sweep'] / n_:.2f} s per sweep on average over N "
+                  f"{min(prof['byN'])}-{max(prof['byN'])} in the rungs' transitions, of which metric transfers "
+                  f"{prof['transfer'] / n_:.2f} s; lockstep efficiency (sum L / (batch x largest L)) "
+                  f"{np.mean(prof['lockstep']):.2f}; batch {B} ({'L-sorted' if metrics.resident else 'host'}); "
                   f"device in use / limit (GB) {_gpu_gb()}")
+            print("[nrpt] per N in this call: " + "; ".join(
+                f"N {k}: {v[1]} sweeps, {v[0] / v[1]:.2f} s per sweep ({-(-(k - 1) // B)} calls)"
+                for k, v in sorted(prof["byN"].items())))
 
     bar = None
     while True:
@@ -477,6 +480,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 st["status"] = "done"
                 _save(checkpoint_path, st)
                 return st
+            st["seconds"] += time.time() - t_unit                  # this round's sweeps, before its record
+            t_unit = time.time()
             metrics = None                                         # release the old slots before the new build
             st, metrics = _end_round(target, space, s, st, None, _respace_ladder, _nearest_slots, verbose)
             st["seconds"] += time.time() - t_unit
@@ -532,9 +537,13 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         out_all[5][0] = True                                        # rung 0: an exact draw (always "accepted")
         ediv = pk.energy_divergent(out_all)
         ediv[0] = False
-        prof["sweep"] += time.perf_counter() - t_sweep
+        dt_sweep = time.perf_counter() - t_sweep
+        prof["sweep"] += dt_sweep
         prof["transfer"] += metrics.transfer_seconds
         prof["n"] += 1
+        bn = prof["byN"].setdefault(N, [0.0, 0])
+        bn[0] += dt_sweep
+        bn[1] += 1
         st["transfer_seconds"] += metrics.transfer_seconds
         metrics.transfer_seconds = 0.0
         a = _swap(theta, V, rep, betas, j % 2, _rng(s, _R_SWAP, *tag))
