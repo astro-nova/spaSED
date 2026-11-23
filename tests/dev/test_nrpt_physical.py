@@ -372,8 +372,10 @@ def test_lineage_origins_warmup_records_and_snapshots():
     P = st["prod"]
     O = np.stack(P["origin"]).astype(int)
     assert O.shape == (12, len(st["betas"])) and set(np.unique(O)) <= {0, 1, 2}
-    assert np.all(O[:, 0] == 2)                                         # rung 0: a fresh draw every sweep
-    for i in range(1, len(O)):                                          # one sweep = rung 0 reset, then a permutation
+    # records are taken AFTER the sweep's swaps: rung 0's fresh draw (origin 2) may have been swapped up to rung 1,
+    # so rung 0 itself can show any origin; the check is that one sweep = rung 0 reset to 2, then a permutation
+    assert np.all(np.any(O == 2, axis=1))                               # the sweep's fresh draw is somewhere
+    for i in range(1, len(O)):
         prev = O[i - 1].copy()
         prev[0] = 2
         assert sorted(prev) == sorted(O[i])

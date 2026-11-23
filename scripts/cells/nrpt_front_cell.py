@@ -165,17 +165,25 @@ n_fx = len(S_fx)
 qs = [0, n_fx // 4, n_fx // 2, 3 * n_fx // 4, n_fx - 1]
 print(f"[F4] {n_fx} sweeps per chain. D = RMS z over the {S_prod.shape[2]} summaries vs the rung's production "
       f"distribution; envelope = max D of the production samples there")
+# (fixed 2026-11-23 after the TNG run: the reference is the RESIDENT lineage's production samples only; a rung inside
+# the band also holds a few states of the other / unseen lineage, which inflated the envelope at rung 26)
+resident = {i: (1 if nm.startswith("hot") else -1) for i, (nm, _, _) in enumerate(arms_f)}
 for i, (nm, k, _) in enumerate(arms_f):
-    mu, sd = S_prod[:, k].mean(0), S_prod[:, k].std(0, ddof=1)
+    rs = lin_f[:, k] == resident[i]
+    Sk = S_prod[rs, k]
+    mu, sd = Sk.mean(0), Sk.std(0, ddof=1)
     sd = np.where(sd > 0, sd, np.nan)
-    D_prod = np.sqrt(np.nanmean(((S_prod[:, k] - mu) / sd) ** 2, axis=1))
+    D_prod = np.sqrt(np.nanmean(((Sk - mu) / sd) ** 2, axis=1))
     env = float(D_prod.max())
-    vmu, vsd = V_f[:, k].mean(), V_f[:, k].std(ddof=1)
+    vmu, vsd = V_f[rs, k].mean(), V_f[rs, k].std(ddof=1)
+    print(f"[F4] reference at rung {k}: {int(rs.sum())} production samples of the resident lineage "
+          f"({'cold' if resident[i] == 1 else 'hot'})")
     cs = np.where(arm_of == i)[0]
     acc_k = (np.nanmean(np.stack(P_f["accp"])[:, k]) if P_f.get("accp")      # older runs: realised acceptance
              else np.mean(np.stack(P_f["acc"])[:, k]))
     print(f"[F4] {nm} (rung {k}, beta {b_f[k]:.3g}): envelope {env:.2f} (production median {np.median(D_prod):.2f}); "
-          f"acceptance probability {A_fx[:, cs].mean():.2f} (production at this rung {acc_k:.2f})")
+          f"acceptance probability {A_fx[:, cs].mean():.2f} (production at this rung {acc_k:.2f}; far below = the "
+          f"frozen kernel does not fit the foreign state: then the arm says nothing about the posterior)")
     for c in cs:
         D = np.sqrt(np.nanmean(((S_fx[:, c] - mu) / sd) ** 2, axis=1))
         inside = D <= env
