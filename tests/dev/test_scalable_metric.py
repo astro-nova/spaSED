@@ -357,6 +357,40 @@ def test_builds_at_beta_zero_with_the_completion_and_stops_without_it():
         sm._m2_blocks(st, P, Binv_T, np.zeros((1, 1)))
 
 
+def test_diagonal_prior_precision_enters_h0_and_lets_a_slot_without_continuity_build():
+    """2026-11-23 (AGN host): a slot with no continuity prior (q = 0) and a RadialDecayPrior's diagonal precision
+    r^2 / r_scale^2 (0 at the centre). The prior part of H0 equals Q (slot 0) + diag(qd) (slot 1) densely, and the
+    M1 / B0 factors build at beta = 0 with the completion and invert exactly."""
+    n = 3
+    pix = np.stack([np.arange(n * n), n * n + np.arange(n * n)], axis=1)
+    yy, xx = np.meshgrid(np.arange(n, dtype=float), np.arange(n, dtype=float), indexing="ij")
+    w = ((yy - 1.0) ** 2 + (xx - 1.0) ** 2).reshape(-1)                 # r^2 / r_scale^2, centre (1, 1), r_scale 1
+    qd = np.stack([np.zeros(n * n), w], axis=1)
+    st = sm.make_structure((n, n), pix, [], [3.0, 0.0], 2 * n * n, diag_prec=qd)
+    Q0 = pk.continuity_dense({"continuity": [{"idx": np.arange(n * n).reshape(n, n, 1), "prec": [3.0]}]}, 2 * n * n)
+    Hd = np.asarray(Q0, float) + np.diag(np.concatenate([np.zeros(n * n), w]))
+    rng = np.random.default_rng(4)
+    V = rng.normal(size=(n * n, 2))
+    P = {"T": jnp.eye(2)[None].repeat(n * n, 0), "Tps": jnp.zeros((n * n, 2, 0)), "beta": jnp.asarray(0.0),
+         "Cinv": jnp.eye(2)}
+    got = np.asarray(sm._h_q(st, jnp.asarray(V, jnp.float32), P), float)
+    x = np.concatenate([V[:, 0], V[:, 1]])
+    ref = (Hd @ x).reshape(2, n * n).T
+    np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-5)
+    Hj = jnp.asarray(Hd, jnp.float32)
+    space = pk.make_space(lambda th: -0.5 * th @ Hj @ th, lambda th: jnp.zeros((), th.dtype),
+                          np.full(2 * n * n, -1.0), np.full(2 * n * n, 1.0), 2 * n * n,
+                          metric_parts={"continuity": [], "structure": st})
+    theta = rng.uniform(-0.5, 0.5, (300, 2 * n * n)).astype(np.float32)
+    z = jnp.asarray(rng.normal(size=2 * n * n), jnp.float32)
+    for kind in ("m1", "b0"):
+        (M, _, _), _ = sm.build_structured_metric(space, theta, np.ones(300), 0.0, kind=kind)
+        ops = sm.make_structured_ops(st, kind)(M)
+        assert float(jnp.linalg.norm(ops["solve"](ops["apply"](z)) - z)) < 1e-4, kind
+    with pytest.raises(ValueError):
+        sm.make_structure((n, n), pix, [], [3.0, 0.0], 2 * n * n, diag_prec=-qd - 1.0)
+
+
 def test_contrast_check_is_one_for_an_exact_metric():
     # the review's 2-D example: exact match, A^T H0 A has eigenvalues [1, 100]
     H0 = np.diag([100.0, 1.0])

@@ -54,10 +54,32 @@ __all__ = ["prepare_model", "fit_integrated", "initialize_model", "warmup", "exp
 # bookkeeping: budgets, revisions, compatibility
 # ---------------------------------------------------------------------------
 
+def _time_record(workdir):
+    """``restart/time_used.json`` as ``{"by_stage": {stage: seconds}}`` (2026-11-23). An older file with only a
+    total keeps it as ``"before per-stage records"`` until stage 1 is archived."""
+    path = os.path.join(workdir, "restart", "time_used.json")
+    try:
+        with open(path) as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        rec = {}
+    by = {str(k): float(v) for k, v in (rec.get("by_stage") or {}).items()}
+    if not by and float(rec.get("seconds", 0.0)) > 0:
+        by["before per-stage records"] = float(rec["seconds"])
+    return path, by
+
+
+def _write_time_record(path, by):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump({"seconds": float(sum(by.values())), "by_stage": by}, f)
+
+
 class _Budget:
     """The wall-time allowance of a stage call: ``max_call_minutes`` per call
-    and what remains of ``max_total_hours`` over the run (recorded in
-    ``restart/time_used.json``)."""
+    and what remains of ``max_total_hours`` over the run (recorded per stage in
+    ``restart/time_used.json``; the time of stages archived by a revision is
+    removed from the total, so it counts the work behind the current results)."""
 
     def __init__(self, workdir, basic, stage):
         self.path = os.path.join(workdir, "restart", "time_used.json")
@@ -79,21 +101,17 @@ class _Budget:
                                       f" · allowance for this call {self.limit / 60:.0f} min"))
 
     def used(self):
-        try:
-            with open(self.path) as f:
-                return float(json.load(f).get("seconds", 0.0))
-        except (OSError, ValueError):
-            return 0.0
+        return float(sum(_time_record(os.path.dirname(os.path.dirname(self.path)))[1].values()))
 
     def remaining(self):
         return None if self.limit is None else max(self.limit - (time.time() - self.t0), 1.0)
 
     def close(self):
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
         dt = time.time() - self.t0
-        total = self.used() + dt
-        with open(self.path, "w") as f:
-            json.dump({"seconds": total}, f)
+        path, by = _time_record(os.path.dirname(os.path.dirname(self.path)))
+        by[str(self.stage)] = by.get(str(self.stage), 0.0) + dt
+        _write_time_record(path, by)
+        total = float(sum(by.values()))
         print(f"{self.stage}/6 {STAGE_TITLES[self.stage]}: elapsed this call {dt / 60:.1f} min · "
               f"total {total / 3600:.2f} h")
         return dt
@@ -140,6 +158,16 @@ def _archive(workdir, stages, copy=False, note=""):
     if moved:
         with open(os.path.join(dest, "REVISION.txt"), "a") as f:
             f.write(f"{time.ctime()}: {'copied' if copy else 'moved'} {moved}. {note}\n")
+    if not copy:                                  # the archived stages' time leaves the run's total
+        path, by = _time_record(workdir)
+        gone = {k: by.pop(k) for k in list(by)
+                if k in {str(st) for st in stages} or (k == "before per-stage records" and 1 in stages)}
+        if gone:
+            _write_time_record(path, by)
+            os.makedirs(dest, exist_ok=True)
+            with open(os.path.join(dest, "REVISION.txt"), "a") as f:
+                f.write(f"{time.ctime()}: time of the archived stages removed from the run's total: "
+                        + ", ".join(f"{k} {v / 60:.1f} min" for k, v in gone.items()) + "\n")
         print(f"[revision] {note} Earlier outputs {'copied' if copy else 'moved'} to "
               f"{os.path.relpath(dest, workdir)}: {', '.join(moved)}")
     return dest

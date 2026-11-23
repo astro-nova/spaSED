@@ -82,7 +82,7 @@ _MAP_BATCH = 16                # default states per call when mapping the popula
 # ---------------------------------------------------------------------------
 
 def make_structure(grid_shape, pix_idx, shared_idx, cont_prec, ndim, pixel_phot=None, apply_L=None, n_f=0,
-                   reach=(0, 0), slot_names=None):
+                   reach=(0, 0), slot_names=None, diag_prec=None):
     """The grid structure the scalable metric needs.
 
     ``pix_idx`` ``(n_pix, n_b)``: theta index of every spatial slot per pixel (pixels in C order); ``shared_idx``
@@ -92,7 +92,11 @@ def make_structure(grid_shape, pix_idx, shared_idx, cont_prec, ndim, pixel_phot=
     linear image response in noise units (PSF, resampling, sqrt of the noise weights), so that the target's weighted
     predictions are ``apply_L(pixel_phot(theta).reshape(n_y, n_x, n_f))``. Both None: no likelihood term.
     ``reach`` ``(r_y, r_x)``: the half-width of the support of ``L^T L`` in model pixels (the composed forward and
-    adjoint support: kernel size - 1 plus resampling span - 1 per axis), which the probe colouring uses."""
+    adjoint support: kernel size - 1 plus resampling span - 1 per axis), which the probe colouring uses.
+    ``diag_prec`` ``(n_pix, n_b)`` (default 0): a per-pixel diagonal prior precision added to the continuity part,
+    e.g. a RadialDecayPrior with a fixed centre, r_i^2 / r_scale^2 on the slots it acts on (2026-11-23: without it a
+    slot with no continuity prior and no data curvature, the AGN map away from the nucleus, makes the metric
+    singular)."""
     n_y, n_x = int(grid_shape[0]), int(grid_shape[1])
     n_pix = n_y * n_x
     pix_idx = np.asarray(pix_idx, int)
@@ -108,13 +112,17 @@ def make_structure(grid_shape, pix_idx, shared_idx, cont_prec, ndim, pixel_phot=
         raise ValueError("make_structure: continuity precisions must be >= 0")
     if (pixel_phot is None) != (apply_L is None):
         raise ValueError("make_structure: pixel_phot and apply_L go together")
+    qd = (np.zeros((n_pix, n_b)) if diag_prec is None
+          else np.broadcast_to(np.asarray(diag_prec, float).reshape(n_pix, -1), (n_pix, n_b)).copy())
+    if np.any(qd < 0) or not np.all(np.isfinite(qd)):
+        raise ValueError("make_structure: diagonal prior precisions must be finite and >= 0")
     deg = np.zeros((n_y, n_x))
     deg[1:] += 1
     deg[:-1] += 1
     deg[:, 1:] += 1
     deg[:, :-1] += 1
     st = {"n_y": n_y, "n_x": n_x, "n_pix": n_pix, "n_b": n_b, "n_s": int(shared_idx.size), "ndim": int(ndim),
-          "pix_idx": pix_idx, "shared_idx": shared_idx, "q": q, "degree": deg.reshape(-1),
+          "pix_idx": pix_idx, "shared_idx": shared_idx, "q": q, "qd": qd, "degree": deg.reshape(-1),
           "pixel_phot": pixel_phot, "apply_L": apply_L, "n_f": int(n_f) if pixel_phot is not None else 0,
           "reach": (int(reach[0]), int(reach[1])),
           "slot_names": list(slot_names) if slot_names is not None else [f"slot{b}" for b in range(n_b)],
@@ -179,13 +187,17 @@ def scene_structure(observations, model, sps, metric_parts=None):
     all_idx = np.arange(model.ndim)
     cont = {blk["name"]: np.asarray(blk["prec"], float).reshape(-1)
             for blk in (metric_parts or {}).get("continuity", []) if "name" in blk}
-    cols, q, names = [], [], []
+    diag = {}
+    for blk in (metric_parts or {}).get("diag_prior", []):
+        diag[blk["name"]] = diag.get(blk["name"], 0.0) + np.asarray(blk["prec"], float).reshape(n_pix, -1)
+    cols, q, names, qd = [], [], [], []
     for name in lay.spatial_names:
         if name not in model.theta_index:
             continue
         idx = all_idx[model.theta_index[name]].reshape(n_pix, -1)
         nc = idx.shape[1]
         cols.append(idx)
+        qd.append(np.broadcast_to(diag.get(name, 0.0), (n_pix, nc)))
         pr = cont.get(name)
         q += list(np.broadcast_to(pr, (nc,))) if pr is not None else [0.0] * nc
         names += [name] if nc == 1 else [f"{name}[{c}]" for c in range(nc)]
@@ -216,7 +228,8 @@ def scene_structure(observations, model, sps, metric_parts=None):
             sy, sx = _row_span(od["rebin_wy"]), _row_span(od["rebin_wx"])
         ry, rx = max(ry, (ky - 1) + (sy - 1)), max(rx, (kx - 1) + (sx - 1))
     return make_structure((n_y, n_x), np.concatenate(cols, axis=1), shared_idx, q, model.ndim,
-                          pixel_phot=pixel_phot, apply_L=apply_L, n_f=n_f, reach=(ry, rx), slot_names=names)
+                          pixel_phot=pixel_phot, apply_L=apply_L, n_f=n_f, reach=(ry, rx), slot_names=names,
+                          diag_prec=np.concatenate(qd, axis=1))
 
 
 def _row_span(Wm):
@@ -397,7 +410,7 @@ def _h_local(st, V, P):
     completion), for the probes."""
     q = jnp.asarray(st["q"], V.dtype)
     t = jnp.einsum("pij,pj->pi", P["T"], V, precision=_HP)
-    out = q * _flat(st, _laplacian(_grid(st, t)))
+    out = q * _flat(st, _laplacian(_grid(st, t))) + jnp.asarray(st["qd"], V.dtype) * t
     if st["pixel_phot"] is not None:
         out = out + P["beta"] * _gn_local(st, t, P["g"])
     return jnp.einsum("pji,pj->pi", P["T"], out, precision=_HP)
@@ -408,7 +421,7 @@ def _h_full(st, x, P, completion=True):
     V, vs = _split(st, x)
     q = jnp.asarray(st["q"], x.dtype)
     t = jnp.einsum("pij,pj->pi", P["T"], V, precision=_HP) + jnp.einsum("pis,s->pi", P["Tps"], vs, precision=_HP)
-    c_pix = q * _flat(st, _laplacian(_grid(st, t)))
+    c_pix = q * _flat(st, _laplacian(_grid(st, t))) + jnp.asarray(st["qd"], x.dtype) * t
     c_s = jnp.zeros_like(vs)
     if st["pixel_phot"] is not None:
         ph = (jnp.einsum("pfb,pb->pf", P["g"], t, precision=_HP)
@@ -686,6 +699,7 @@ def _b0_blocks(st, P, Gpp, Cinv_ss):
     mu = np.asarray(gmrf_dct_eigenvalues(st["n_y"], st["n_x"]), np.float64).reshape(-1)
     Gbar = float(P["beta"]) * Gpp.mean(axis=0) if Gpp is not None else np.zeros((n_b, n_b))
     K = mu[:, None, None] * np.diag(st["q"])[None] + Gbar[None]
+    K = K + np.diag(np.asarray(st.get("qd", np.zeros((1, n_b))), np.float64).mean(axis=0))[None]   # approx.
     K[0] = K[0] + np.asarray(Cinv_ss) / n_pix                           # mode 0: sqrt(n_pix) x the grid mean
     Kt, Kinv_T, cond = _factor_blocks(K, "DCT-mode (B0)")
     T = np.asarray(P["T"], np.float64)
@@ -759,10 +773,11 @@ def _pixel_response(st):
 
 
 def _h_q(st, V, P):
-    """The continuity part of H0 in w on the slots: T^T Q T (reach 1 pixel)."""
+    """The prior part of H0 in w on the slots: T^T (Q + diag qd) T (reach 1 pixel)."""
     q = jnp.asarray(st["q"], V.dtype)
     t = jnp.einsum("pij,pj->pi", P["T"], V, precision=_HP)
-    return jnp.einsum("pji,pj->pi", P["T"], q * _flat(st, _laplacian(_grid(st, t))), precision=_HP)
+    return jnp.einsum("pji,pj->pi", P["T"], q * _flat(st, _laplacian(_grid(st, t)))
+                      + jnp.asarray(st["qd"], V.dtype) * t, precision=_HP)
 
 
 def _m1_blocks(st, P, Binv_T, comp_Cinv_ss, patch):
@@ -1106,7 +1121,8 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     # per-pixel blocks of H_bar in w
     t0 = time.perf_counter()
     Ht = np.zeros((st["n_pix"], st["n_b"], st["n_b"]))
-    Ht[:, np.arange(st["n_b"]), np.arange(st["n_b"])] = st["degree"][:, None] * st["q"][None, :]
+    Ht[:, np.arange(st["n_b"]), np.arange(st["n_b"])] = (st["degree"][:, None] * st["q"][None, :]
+                                                         + np.asarray(st["qd"], np.float64))
     Gpp = None
     if st["pixel_phot"] is not None:
         wr = _response_diag(st)

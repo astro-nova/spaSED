@@ -352,6 +352,27 @@ def toy(tmp_path, monkeypatch):
     return _make_scene(tmp_path, monkeypatch, ["logmass", "tage", "tau", "logzsol", "dust2"])
 
 
+def test_run_time_total_drops_archived_stages(tmp_path):
+    """2026-11-23: the run's time is kept per stage; a revision removes the archived stages' time from the
+    total (it counts the work behind the current results); an older total-only file is kept until stage 1 is
+    archived."""
+    import json
+    from spased.fitting import stages as stg
+    wd = str(tmp_path)
+    path = os.path.join(wd, "restart", "time_used.json")
+    os.makedirs(os.path.dirname(path))
+    json.dump({"seconds": 100.0, "by_stage": {"1": 60.0, "2": 30.0, "3": 10.0}}, open(path, "w"))
+    stg._archive(wd, range(2, 7), note="test")
+    rec = json.load(open(path))
+    assert rec["by_stage"] == {"1": 60.0} and rec["seconds"] == 60.0
+    json.dump({"seconds": 500.0}, open(path, "w"))                      # an older, total-only record
+    assert stg._time_record(wd)[1] == {"before per-stage records": 500.0}
+    stg._archive(wd, range(3, 7), note="test")
+    assert json.load(open(path))["seconds"] == 500.0                   # kept: stage 1 not archived
+    stg._archive(wd, range(1, 7), note="test")
+    assert json.load(open(path))["seconds"] == 0.0
+
+
 def test_custom_init_map_overrides_the_start(toy, tmp_path):
     """Stage 3's custom_init_map (2026-11-23): its entries replace those parameters in the start (a map, or one
     value for a whole spatial field), are validated against the prior, and are refused with method='custom'."""

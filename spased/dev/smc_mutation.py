@@ -519,7 +519,9 @@ def scene_target(observations, model, sps, spatial_priors=None, preconditioners=
 def _scene_metric_parts(observations, model, sps, sp, with_structure=False):
     """The continuity structure (indices and precisions per smoothed parameter) and the weighted predictions as a
     function of physical theta (through the bijection and back, so it is the forward model at theta), for the
-    affine metric. Other spatial priors' curvature (e.g. RadialDecayPrior) is not included."""
+    affine metric. ``"diag_prior"`` (2026-11-23): the exact curvature of a RadialDecayPrior with a fixed centre,
+    r_i^2 / r_scale^2 per pixel on every component of each map it acts on (used by the scalable metric; the dense
+    metric ignores it). A free centre makes it state-dependent and is not included (a warning)."""
     lay = model.layout
     n_y, n_x = lay.grid_shape
     all_idx = np.arange(model.ndim)
@@ -532,11 +534,27 @@ def _scene_metric_parts(observations, model, sps, sp, with_structure=False):
                 continue
             cont.append({"name": name, "idx": all_idx[model.theta_index[name]].reshape(n_y, n_x, -1),
                          "prec": np.asarray(pr.precision(name, lay), float)})
+    diag = []
+    for pr in (sp.priors if sp is not None else []):
+        if type(pr).__name__ != "RadialDecayPrior":
+            continue
+        if pr.center is not None and any(isinstance(c, str) for c in pr.center):
+            import warnings
+            warnings.warn("RadialDecayPrior with a free centre: its curvature is not in the metric")
+            continue
+        cy, cx = ((n_y - 1) / 2.0, (n_x - 1) / 2.0) if pr.center is None else (float(pr.center[0]),
+                                                                                 float(pr.center[1]))
+        yy, xx = np.meshgrid(np.arange(n_y, dtype=float), np.arange(n_x, dtype=float), indexing="ij")
+        w = ((yy - cy) ** 2 + (xx - cx) ** 2) / float(pr.r_scale) ** 2
+        for name in pr.param_names:
+            if name in model.theta_index and name in lay.spatial_names:
+                nc = int(lay.spec(name).n)
+                diag.append({"name": name, "prec": np.repeat(w.reshape(-1, 1), nc, axis=1)})
     lp, _, uncon = model.build_log_posterior_fn(observations, sps, spatial_priors=sp, u_ref="init")
 
     def wp(th):
         return jnp.concatenate([jnp.ravel(x) for x in lp.weighted_predictions(uncon(th))])
-    parts = {"continuity": cont, "weighted_predictions": wp}
+    parts = {"continuity": cont, "weighted_predictions": wp, "diag_prior": diag}
     if with_structure:
         from .scalable_metric import scene_structure
         parts["structure"] = scene_structure(observations, model, sps, parts)
