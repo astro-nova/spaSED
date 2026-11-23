@@ -86,6 +86,10 @@ def run_nrpt_one(t, init, seed):
             # for the matched-cost comparison (review): the cold history per sweep and the work before / per sweep
             "cold_history": cold.tolist(), "warmup_steps": float(steps - P["time"]["steps"]),
             "prod_steps_per_sweep": float(P["time"]["steps"]) / len(cold),
+            # measured elapsed time (the driver's own accounting): warmup incl. adaptation and metric builds (and
+            # compilation in a process's first run), production per sweep
+            "warmup_s": float(P["t0"]), "production_s": float(st["seconds"] - P["t0"]),
+            "prod_s_per_sweep": float(st["seconds"] - P["t0"]) / len(cold),
             "occupancy_at_approx": [float(tr["occupancy_at"](b)) if b > 0 else None for b in betas],
             **_moments(np.stack(P["cold"]), tr)}
 
@@ -136,25 +140,36 @@ def _path(out, method, seed):
 
 
 def probe_timing(args):
-    t, init = _target()
-    for M in SMC_M[:1]:
-        t0 = time.time()
-        r1 = run_smc_one(t, SEEDS[0], M)
-        first = time.time() - t0
-        print(f"[probe] SMC M {M}: first run {first:.0f} s incl. compilation ({r1.get('stages')} stages); a run at "
-              f"M 512 costs roughly twice the sampling part")
-    t0 = time.time()
+    """Timing only (review 2026-11-23): NRPT's warmup and production measured separately (a second run gives them
+    without compilation) and production extrapolated from production timings; SMC at each M under a time budget
+    (the driver's own), with no extrapolation when it does not finish (its adaptive schedule need not scale with M)."""
     from spased.dev import nrpt_physical as nr
-    s = nr.NRPTSettings(n_rounds=R_NRPT, n_production=64, keep_every=1, checkpoint_every=10 ** 9, seed=SEEDS[0])
-    st = nr.run_nrpt(t, s, init_theta=init, verbose=0, progress=False)
-    w = time.time() - t0
-    n_sw = sum(r_["sweeps"] for r_ in st["rounds"]) + 64
-    per = w / n_sw
-    nrpt_tot = len(SEEDS) * per * (n_sw - 64 + PROD_NRPT)
-    smc_tot = len(SEEDS) * first * (1 + 2)                          # M 256 + M 512 (~2x), compilation included
-    print(f"[probe] NRPT: {per * 1e3:.1f} ms per sweep incl. compilation share; 5 runs x {n_sw - 64 + PROD_NRPT} "
-          f"sweeps ~{nrpt_tot / 60:.1f} min. SMC: ~{smc_tot / 60:.1f} min for 5 x (M 256 + M 512) (upper side). "
-          f"Total ~{(nrpt_tot + smc_tot) / 60:.0f} min. No statistics shown.")
+    from spased.dev import smc_mutation as sm
+    t, init = _target()
+    n_short = 64
+    for k, seed in enumerate(SEEDS[:2]):
+        s = nr.NRPTSettings(n_rounds=R_NRPT, n_production=n_short, keep_every=1, checkpoint_every=10 ** 9, seed=seed)
+        st = nr.run_nrpt(t, s, init_theta=init, verbose=0, progress=False)
+        warm, prod = float(st["prod"]["t0"]), float(st["seconds"] - st["prod"]["t0"])
+        print(f"[probe] NRPT run {k + 1}: warmup {warm:.0f} s{' (incl. compilation)' if k == 0 else ''}, production "
+              f"{prod / n_short * 1e3:.1f} ms per sweep")
+    proj = len(SEEDS) * (warm + PROD_NRPT * prod / n_short)
+    print(f"[probe] NRPT projection: {len(SEEDS)} x ({warm:.0f} s + {PROD_NRPT} x {prod / n_short * 1e3:.1f} ms) "
+          f"~{proj / 60:.1f} min (+ one compilation)")
+    for M in SMC_M:
+        s = sm.SMCSettings(seed=SEEDS[0], n_seeds=M, batch_size=256, coordinates="physical_reflective",
+                           metric="affine_scalable", scalable_kind="m1", chain_length_monitor="V+collective",
+                           max_collisions="ndim", step_limit="pilot_divergence")
+        t0 = time.time()
+        st = sm.run_smc(t, s, verbose=0, progress=False, time_budget=args.probe_budget_s)
+        w = time.time() - t0
+        if st["status"] == "done":
+            print(f"[probe] SMC M {M}: one run {w:.0f} s ({len(st['records'])} stages; the first also compiles) "
+                  f"-> {len(SEEDS)} runs ~{len(SEEDS) * w / 60:.1f} min")
+        else:
+            print(f"[probe] SMC M {M}: not finished within {args.probe_budget_s:.0f} s (beta {st['beta']:.3g}, "
+                  f"{len(st['records'])} stages): no projection")
+    print("[probe] No statistics shown.")
 
 
 def run(args):
@@ -249,12 +264,29 @@ def matched_cost(rows):
         occ_s = [r["occupancy"] for r in sm_]
         print(f"  SMC M {M}: mean steps ~{S_M:.3g}; occupancy {np.round(occ_s, 3).tolist()}, RMS error "
               f"{rmse(occ_s):.3f}")
-        print(f"  NRPT at that cost: production sweeps {ks}; occupancy "
+        print(f"  NRPT at that leapfrog count (supplementary): production sweeps {ks}; occupancy "
               f"{[None if np.isnan(x) else round(x, 3) for x in occ_n]}, RMS error "
               f"{rmse([x for x in occ_n if np.isfinite(x)]) if np.any(np.isfinite(occ_n)) else float('nan'):.3f}"
               + (" (SMC cost below NRPT's warmup for some seeds)" if np.any(np.asarray(ks) == 0) else "")
               + (" (SMC cost above NRPT's whole run for some seeds: NRPT's full length used)"
                  if any(k == len(r["cold_history"]) for k, r in zip(ks, nrpt)) else ""))
+        # the practical comparison (review): measured elapsed time incl. adaptation; medians over runs (a process's
+        # first run of each method also pays compilation)
+        if not all("warmup_s" in r for r in nrpt):
+            print("  elapsed-time match: NRPT results lack measured warmup / production times (written before "
+                  "2026-11-23's update): delete nrpt_*.json and rerun `run --what nrpt` (~10 min)")
+            continue
+        T_M = float(np.median([r["wall_s"] for r in sm_]))
+        w_med = float(np.median([r["warmup_s"] for r in nrpt]))
+        p_med = float(np.median([r["prod_s_per_sweep"] for r in nrpt]))
+        K = int(np.clip(np.floor((T_M - w_med) / p_med), 0, len(nrpt[0]["cold_history"])))
+        occ_t = [float(np.mean(r["cold_history"][:K])) if K > 0 else np.nan for r in nrpt]
+        print(f"  ELAPSED-TIME MATCH: SMC M {M} median wall {T_M:.0f} s; NRPT median warmup {w_med:.0f} s + "
+              f"{p_med * 1e3:.1f} ms per production sweep -> {K} sweeps; NRPT occupancy "
+              f"{[None if np.isnan(x) else round(x, 3) for x in occ_t]}, RMS error "
+              + (f"{rmse(occ_t):.3f}" if K > 0 else "n/a (SMC took less than NRPT's warmup)")
+              + (" (NRPT's full length: SMC took longer than the whole NRPT run)"
+                 if K == len(nrpt[0]["cold_history"]) else ""))
 
 
 def main():
@@ -262,6 +294,7 @@ def main():
     ap.add_argument("step", choices=("probe", "run", "report"))
     ap.add_argument("--what", nargs="+", default=["nrpt", "smc"], choices=["nrpt", "smc"])
     ap.add_argument("--out", default=os.path.join(os.getcwd(), "transition_weighting_screen"))
+    ap.add_argument("--probe-budget-s", type=float, default=300.0, help="probe: wall cap per SMC run (cost only)")
     args = ap.parse_args()
     {"probe": probe_timing, "run": run, "report": report}[args.step](args)
 
