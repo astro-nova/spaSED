@@ -638,7 +638,8 @@ def _apply_init_map(model, theta, custom_init_map):
 
 
 def initialize_model(model_result, integrated_result=None, *, method="dynesty_best_fit",
-                     init_values=None, custom_init_map=None, config=None, rerun=False):
+                     init_values=None, custom_init_map=None, refine_fields=None, config=None,
+                     rerun=False):
     """Stage 3: the starting state(s) of the sampler.
 
     Methods
@@ -666,6 +667,10 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
     are not lifted from the integrated sample (so its value for them can lie
     outside the per-pixel prior). Amplitude entries are still refined with
     ``refine_amplitudes``.
+
+    ``refine_fields``: the amplitude maps the refinement adjusts (default: all
+    free spatial amplitude maps), e.g. ``["logmass"]`` to keep a supplied AGN
+    map fixed while the stellar mass map is fitted.
 
     Every start is validated (shapes, finite values, prior support) before
     refinement; ``BasicConfig.refine_amplitudes=False`` keeps supplied
@@ -708,7 +713,8 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
         None if integrated_result is None else integrated_result.inputs["fingerprint"],
         method, vals, refine, _section(cfg, "initialization"), cfg.basic.seed,
         None if custom_init_map is None else {k: np.asarray(v, float) for k, v in
-                                              sorted(custom_init_map.items())})}
+                                              sorted(custom_init_map.items())},
+        None if refine_fields is None else sorted(refine_fields))}
     if rerun:
         _rerun(workdir, 3)
     old = _reuse(workdir, 3, inputs, "method, initial values or refinement")
@@ -751,7 +757,7 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
             model, model_result.observations, model.components, originals,
             spatial_priors=model.spatial_priors, maxiter=int(ic["lift_maxiter"]),
             tol=float(ic["lift_tol"]), margin=float(ic["bound_margin"]),
-            progress=bool(model.verbose))
+            progress=bool(model.verbose), fields=refine_fields)
         lnp0 = np.array([o["lnp_before"] for o in outcomes])
     else:
         from .integrated import nudge_inside

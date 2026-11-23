@@ -401,6 +401,19 @@ def test_custom_init_map_overrides_the_start(toy, tmp_path):
     with pytest.raises(ValueError):
         initialize_model(prepared, integ, method="custom", init_values={}, custom_init_map={"dust2": dmap},
                          config=cfg, rerun=True)
+    # refine_fields: only the named amplitude maps are refined; unknown names refused
+    from spased.fitting.integrated import fit_amplitudes, amplitude_names
+    amps = sorted(amplitude_names(model, model.components))
+    th0 = init.original[-1]
+    th1, _, out = fit_amplitudes(model, prepared.observations, model.components, th0[None],
+                                 spatial_priors=model.spatial_priors, maxiter=3, progress=False, fields=amps[:1])
+    assert out[0]["fields"] == amps[:1]
+    others = [n for n in lay.free_names if n not in amps[:1]]
+    for n in others:
+        np.testing.assert_array_equal(lay.unpack(th1[0], xp=np)[n], lay.unpack(th0, xp=np)[n])
+    with pytest.raises(ValueError):
+        fit_amplitudes(model, prepared.observations, model.components, th0[None], fields=["not_a_map"],
+                       progress=False)
 
 
 def test_pipeline_single_region_with_resume(toy, tmp_path, monkeypatch):

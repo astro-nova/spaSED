@@ -448,7 +448,8 @@ def lift(model, model1, draw, sps=None, skip=()):
 
 
 def fit_amplitudes(model, observations, sps, thetas, spatial_priors=None, maxiter=300,
-                   tol=1e-6, margin=1e-4, progress=True, desc="stage 3: amplitude refinement"):
+                   tol=1e-6, margin=1e-4, progress=True, desc="stage 3: amplitude refinement",
+                   fields=None):
     """Fit the free spatial amplitude fields of each state in ``thetas``
     alone (everything else held) through the resolved posterior with all
     configured priors, by bounded L-BFGS in prior-scaled coordinates. The
@@ -463,7 +464,9 @@ def fit_amplitudes(model, observations, sps, thetas, spatial_priors=None, maxite
     ``success``, ``message``, ``nit``, ``nfev``, ``lnp_before``, ``lnp_after``,
     ``capped`` (iteration limit reached), ``fields`` (refined names),
     ``moved_inside`` (indices nudged off a bound) and ``seconds``. Leaves
-    ``model`` at the last state.
+    ``model`` at the last state. ``fields``: refine only these amplitude maps
+    (default: every free spatial amplitude map), e.g. ``["logmass"]`` to keep
+    a supplied AGN map fixed.
     """
     import jax
     import jax.numpy as jnp
@@ -473,6 +476,11 @@ def fit_amplitudes(model, observations, sps, thetas, spatial_priors=None, maxite
     dtype = float_dtype()
     thetas = np.atleast_2d(np.asarray(thetas, float))
     amp = amplitude_names(model, sps)
+    if fields is not None:
+        unknown = [n for n in fields if n not in amp]
+        if unknown:
+            raise ValueError(f"fit_amplitudes: {unknown} are not free spatial amplitude maps {sorted(amp)}")
+        amp = {n: amp[n] for n in fields}
     idx = (np.concatenate([np.arange(model.ndim)[model.theta_index[n]] for n in amp])
            if amp else np.zeros(0, int))
     lp, _, _ = model.build_log_posterior_fn(observations, sps, spatial_priors=spatial_priors)
