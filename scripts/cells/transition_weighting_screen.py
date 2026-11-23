@@ -62,12 +62,12 @@ def _moments(theta, tr):
             "checks_pass": bool(np.all(np.abs(z) < 0.5) and np.all((sdr > 0.6) & (sdr < 1.5)))}
 
 
-def run_nrpt_one(t, init, seed):
+def run_nrpt_one(t, init, seed, progress=True):
     from spased.dev import nrpt_physical as nr
     tr = t["truth"]
     s = nr.NRPTSettings(n_rounds=R_NRPT, n_production=PROD_NRPT, keep_every=1, checkpoint_every=10 ** 9, seed=seed)
     t0 = time.time()
-    st = nr.run_nrpt(t, s, init_theta=init, verbose=0, progress=False)
+    st = nr.run_nrpt(t, s, init_theta=init, verbose=0, progress=progress)
     wall = time.time() - t0
     P = st["prod"]
     S = np.stack(P["S"])                                            # (sweeps, N, n_summ); column 0 = s
@@ -94,7 +94,7 @@ def run_nrpt_one(t, init, seed):
             **_moments(np.stack(P["cold"]), tr)}
 
 
-def run_smc_one(t, seed, M):
+def run_smc_one(t, seed, M, progress=True):
     from spased.dev import smc_mutation as sm
     tr = t["truth"]
 
@@ -111,7 +111,7 @@ def run_smc_one(t, seed, M):
                        metric="affine_scalable", scalable_kind="m1", chain_length_monitor="V+collective",
                        max_collisions="ndim", step_limit="pilot_divergence")
     t0 = time.time()
-    st = sm.run_smc(t, s, verbose=0, progress=False, probe=probe)
+    st = sm.run_smc(t, s, verbose=0, progress=progress, probe=probe)
     wall = time.time() - t0
     if st["status"] != "done":
         return {"method": f"smc{M}", "seed": seed, "M": M, "status": st["status"], "wall_s": wall}
@@ -149,7 +149,8 @@ def probe_timing(args):
     n_short = 64
     for k, seed in enumerate(SEEDS[:2]):
         s = nr.NRPTSettings(n_rounds=R_NRPT, n_production=n_short, keep_every=1, checkpoint_every=10 ** 9, seed=seed)
-        st = nr.run_nrpt(t, s, init_theta=init, verbose=0, progress=False)
+        print(f"[probe] NRPT run {k + 1} (short production) ...", flush=True)
+        st = nr.run_nrpt(t, s, init_theta=init, verbose=0, progress=True)
         warm, prod = float(st["prod"]["t0"]), float(st["seconds"] - st["prod"]["t0"])
         print(f"[probe] NRPT run {k + 1}: warmup {warm:.0f} s{' (incl. compilation)' if k == 0 else ''}, production "
               f"{prod / n_short * 1e3:.1f} ms per sweep")
@@ -161,7 +162,8 @@ def probe_timing(args):
                            metric="affine_scalable", scalable_kind="m1", chain_length_monitor="V+collective",
                            max_collisions="ndim", step_limit="pilot_divergence")
         t0 = time.time()
-        st = sm.run_smc(t, s, verbose=0, progress=False, time_budget=args.probe_budget_s)
+        print(f"[probe] SMC M {M} (cap {args.probe_budget_s:.0f} s) ...", flush=True)
+        st = sm.run_smc(t, s, verbose=0, progress=True, time_budget=args.probe_budget_s)
         w = time.time() - t0
         if st["status"] == "done":
             print(f"[probe] SMC M {M}: one run {w:.0f} s ({len(st['records'])} stages; the first also compiles) "
@@ -185,6 +187,8 @@ def run(args):
         p = _path(args.out, method, seed)
         if os.path.exists(p):
             continue
+        print(f"[run] {method} seed {seed}: started ({len([1 for f in os.listdir(args.out) if f.endswith('.json')])}"
+              f" of {len(jobs)} runs done; elapsed {(time.time() - t_all) / 60:.1f} min)", flush=True)
         res = run_nrpt_one(t, init, seed) if method == "nrpt" else run_smc_one(t, seed, M)
         with open(p, "w") as f:
             json.dump(res, f, default=float)
