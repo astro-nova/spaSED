@@ -1411,6 +1411,8 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                              f"max_chain_length {s.max_chain_length} (incomplete stage)")
                         break
                     pend["P_target"] = 2 * P_now
+                    _say(f"[smc] stage {stage}: beta {pend['beta_new']:.4g}, P {P_now} -> {2 * P_now} (tau "
+                         f"{tau:.3g}, {limit})", verbose, bar)
                 else:
                     pend["phase"] = "commit"
         elif pend["phase"] == "commit":                      # ---- the new population, exactly once

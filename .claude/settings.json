@@ -95,7 +95,8 @@
       "Bash(python -m py_compile scripts/cells/nrpt_physical_cell.py spased/dev/nrpt_physical.py tests/dev/test_nrpt_physical.py)",
       "Bash(grep -n \"n_production\\\\`\\\\`: frozen\\\\|None: 2^n_rounds\\\\|Production:\\\\*\\\\*\" spased/dev/nrpt_physical.py)",
       "Bash(python -m py_compile scripts/cells/nrpt_step_rules_screen.py)",
-      "Bash(python -m py_compile scripts/cells/transition_weighting_screen.py)"
+      "Bash(python -m py_compile scripts/cells/transition_weighting_screen.py)",
+      "Bash(python -m py_compile spased/dev/smc_mutation.py scripts/cells/transition_weighting_screen.py)"
     ]
   }
 }

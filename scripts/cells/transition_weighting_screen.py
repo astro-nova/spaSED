@@ -111,7 +111,8 @@ def run_smc_one(t, seed, M, progress=True):
                        metric="affine_scalable", scalable_kind="m1", chain_length_monitor="V+collective",
                        max_collisions="ndim", step_limit="pilot_divergence")
     t0 = time.time()
-    st = sm.run_smc(t, s, verbose=0, progress=progress, probe=probe)
+    # plain lines, no redrawn bar: one per committed stage and one per chain-length doubling
+    st = sm.run_smc(t, s, verbose=1 if progress else 0, progress=False, probe=probe)
     wall = time.time() - t0
     if st["status"] != "done":
         return {"method": f"smc{M}", "seed": seed, "M": M, "status": st["status"], "wall_s": wall}
@@ -163,7 +164,7 @@ def probe_timing(args):
                            max_collisions="ndim", step_limit="pilot_divergence")
         t0 = time.time()
         print(f"[probe] SMC M {M} (cap {args.probe_budget_s:.0f} s) ...", flush=True)
-        st = sm.run_smc(t, s, verbose=0, progress=True, time_budget=args.probe_budget_s)
+        st = sm.run_smc(t, s, verbose=1, progress=False, time_budget=args.probe_budget_s)
         w = time.time() - t0
         if st["status"] == "done":
             print(f"[probe] SMC M {M}: one run {w:.0f} s ({len(st['records'])} stages; the first also compiles) "
