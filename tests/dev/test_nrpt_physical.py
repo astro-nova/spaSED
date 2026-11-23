@@ -192,3 +192,84 @@ def test_rungs_per_band_settings():
     assert nr.NRPTSettings().bands(11) is None
     with pytest.raises(ValueError):
         nr.NRPTSettings(rungs_per_band=3, metric_bands=4)
+
+
+def test_dual_averaging_settings():
+    with pytest.raises(ValueError):
+        nr.NRPTSettings(step_rule="dual_averaging")                 # no default target: the user's choice
+    with pytest.raises(ValueError):
+        nr.NRPTSettings(target_accept=0.9)                          # a target only with dual averaging
+    with pytest.raises(ValueError):
+        nr.NRPTSettings(step_rule="x")
+    assert nr.NRPTSettings(step_rule="dual_averaging", target_accept=0.9).dual_averaging
+
+
+def test_dual_averaging_keeps_the_pilot_L_distribution_and_freezes_eps(tmp_path):
+    """Stage 2 (review 2026-11-23): DA calibrates eps only; L keeps the last pilot's distribution (values and
+    probabilities); the full last round runs, then ladder / metrics / steps freeze; production eps per rung is the
+    averaged iterate; production acceptance probability near the target on a Gaussian (test tolerance 0.1)."""
+    t = _linear_grid_target(tag="lin_nrpt_da")
+    s = _small_settings(n_rounds=7, n_production=200, step_rule="dual_averaging", target_accept=0.9)
+    ck = str(tmp_path / "da.pkl")
+    n_pilot_end = sum(2 ** r for r in range(1, 7)) + 2 ** 7 // 2   # rounds 1-6 in full + round 7's pilot half
+    mid = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
+                      stop_after_sweeps=n_pilot_end)
+    assert mid["round"] == 7 and mid["sweep"] == 2 ** 7 // 2 and mid["da"] is not None and mid["da"]["m"] == 0
+    pilot_dist = [None if d_ is None else {kk: np.array(v, copy=True) for kk, v in d_.items()}
+                  for d_ in nr.load_checkpoint(ck)["dist"]]
+    st = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False)
+    assert st["status"] == "done" and len(st["prod"]["V"]) == 200
+    last = st["rounds"][-1]
+    assert last["frozen"] and not last["pilot_only"] and last["sweeps"] == 2 ** 7 and last["da_steps"] == 2 ** 6
+    for k in range(1, len(st["betas"])):
+        d1, d0 = st["dist"][k], pilot_dist[k]
+        np.testing.assert_array_equal(d1["L"], d0["L"])
+        np.testing.assert_array_equal(d1["p"], d0["p"])
+        np.testing.assert_allclose(d1["eps"], last["da_eps"][k], rtol=1e-12)
+    rep = nr.nrpt_report(st, t, verbose=False)
+    assert abs(np.nanmedian(rep["acc_prob"][1:]) - 0.9) < 0.1, rep["acc_prob"]
+    cold = np.stack(st["prod"]["cold"]).astype(np.float64)
+    z = (cold.mean(0) - t["truth"]["mean"]) / t["truth"]["sd"]
+    assert np.all(np.abs(z) < 0.5), z
+
+
+def test_dual_averaging_exact_stop_and_resume(tmp_path):
+    t = _linear_grid_target(tag="lin_nrpt_da_resume")
+    s = _small_settings(n_rounds=4, n_production=20, step_rule="dual_averaging", target_accept=0.85)
+    ref = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    ck = str(tmp_path / "da_resume.pkl")
+    st = None
+    for _ in range(100):
+        st = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
+                         stop_after_sweeps=5)
+        if st["status"] == "done":
+            break
+    assert st["status"] == "done"
+    np.testing.assert_allclose(st["theta"], ref["theta"], atol=1e-6)
+    np.testing.assert_allclose(np.stack(st["prod"]["V"]), np.stack(ref["prod"]["V"]), rtol=1e-6, atol=1e-6)
+
+
+def test_transition_target_is_the_analytic_mixture():
+    """The stage-2 transition target: V(theta) minus the analytic beta = 1 mixture log density is one constant at
+    points from both components (float32 V: tolerance relative to |V|); the s classifier labels them correctly;
+    occupancy_at(1) = p2 and the transition lies near the cold end."""
+    from scipy.stats import multivariate_normal
+    import jax
+    import jax.numpy as jnp
+    from nrpt_targets import transition_target, component_two
+    t = transition_target(p2=0.3)
+    tr = t["truth"]
+    rng = np.random.default_rng(0)
+    X = np.concatenate([rng.multivariate_normal(m, C, size=20)
+                        for m, C in zip(tr["component_means"], tr["component_covs"])])
+    lab = np.repeat([0, 1], 20)
+    Vx = np.asarray(jax.vmap(t["V_theta"])(jnp.asarray(X, jnp.float32)), np.float64)
+    logp = np.array([np.logaddexp(*[np.log(w) + multivariate_normal(m, C).logpdf(x) for w, m, C in
+                                    zip([1 - tr["p2"], tr["p2"]], tr["component_means"], tr["component_covs"])])
+                     for x in X])
+    diff = Vx - logp
+    assert np.ptp(diff) < 1e-5 * np.abs(Vx).max() + 1e-2, (np.ptp(diff), np.abs(Vx).max())
+    assert np.array_equal(component_two(X, tr), lab == 1)
+    assert abs(tr["occupancy_at"](1.0) - 0.3) < 1e-9
+    occ = [tr["occupancy_at"](b) for b in (0.25, 0.5, 0.75, 1.0)]
+    assert np.all(np.diff(occ) > 0) and occ[1] < 0.5 * occ[-1], occ   # rises steeply toward the cold end

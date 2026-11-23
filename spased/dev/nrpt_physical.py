@@ -59,7 +59,7 @@ _TIME_KEYS = ("ref", "kernel", "swap", "record", "tune", "ckpt")
 
 def _time_bucket():
     """Per-phase cost record: seconds by component, sweeps, kernel calls, padded slots, summed lockstep."""
-    return {**{k: 0.0 for k in _TIME_KEYS}, "n": 0, "calls": 0, "padded": 0, "lockstep": 0.0}
+    return {**{k: 0.0 for k in _TIME_KEYS}, "n": 0, "calls": 0, "padded": 0, "lockstep": 0.0, "steps": 0}
 
 
 def tau_batch_means(x):
@@ -86,8 +86,10 @@ class NRPTSettings:
 
     ``n_rounds`` 10 and ``n_chains_initial`` 10: the Pigeons.jl defaults (to be confirmed by the user); the ladder size
     adapts from the second round (D3). ``n_production``: frozen sweeps from the freeze after the last round's pilot
-    half (None: 2^n_rounds; warmup is then rounds 1..n_rounds-1 in full plus the last round's pilot half). ``n_reference``: exact prior draws for the first ladder (its hot rungs and their first metrics;
-    initial schedule only). ``max_collisions``: the per-drift cap (D4; 7 proposed, about one gradient of reflections on
+    half (None: 2^n_rounds; warmup is then rounds 1..n_rounds-1 in full plus the last round's pilot half; with
+    ``step_rule="dual_averaging"`` the last round runs in full, its second half being the step calibration).
+    ``n_reference``: exact prior draws for the first ladder (its hot rungs and their first metrics; initial schedule
+    only). ``max_collisions``: the per-drift cap (D4; 7 proposed, about one gradient of reflections on
     TNG). ``kind`` / ``patch``: the scalable metric (M1; patch 2 the finest, larger only for memory). The pilot rule's
     defaults are Buchholz et al.'s (``smc_mutation.SMCSettings``). ``batch_size``: rungs per kernel call (memory /
     speed). ``resident``: every metric slot stacked on the device once per round and each sweep's batches formed by
@@ -97,7 +99,16 @@ class NRPTSettings:
     and built at the band's middle rung from that rung's own states (user, 2026-11-20: an option against memory;
     each rung keeps its own eps / L). ``rungs_per_band``: the same with the band size fixed instead of the number
     of bands (K = ceil((N - 1) / rungs_per_band) as N adapts; user 2026-11-20: "every 3 rungs share a metric"). At
-    most one of the two. Memory / build-time settings, not statistical ones."""
+    most one of the two. Memory / build-time settings, not statistical ones.
+
+    ``step_rule`` (stage-2 experiment, review 2026-11-23): "buchholz" (default, D2: the tuned half draws (eps, L) from
+    the pilot's categorical distribution) or "dual_averaging": the pilot half as before; the tuned half keeps the
+    pilot distribution's L (drawn from it, so L's distribution is the pilot-learned one, unchanged) and sets eps per rung
+    by Hoffman & Gelman's (2014, Sec. 3.2) dual averaging of the Metropolis acceptance probability toward
+    ``target_accept`` (the user's 0.90 / 0.85 for the comparison; no default), started at the pilot distribution's
+    mean selected step (mu = log(10 eps0)); ``da_gamma`` 0.05, ``da_t0`` 10, ``da_kappa`` 0.75 are the published
+    values (also Stan's). At the end of the last round eps is frozen at the averaged iterate, with L's distribution,
+    the ladder and the metrics of that round (no rebuild), and production starts."""
     n_rounds: int = 10
     n_chains_initial: int = 10
     n_production: Optional[int] = None
@@ -113,6 +124,11 @@ class NRPTSettings:
     checkpoint_every: int = 50
     divergence_threshold: float = 1000.0
     seed: int = 0
+    step_rule: str = "buchholz"
+    target_accept: Optional[float] = None
+    da_gamma: float = 0.05
+    da_t0: float = 10.0
+    da_kappa: float = 0.75
 
     def __post_init__(self):
         if self.n_rounds < 1 or self.n_chains_initial < 3 or self.batch_size < 1:
@@ -125,6 +141,17 @@ class NRPTSettings:
             raise ValueError("rungs_per_band: None or an int >= 1")
         if self.metric_bands is not None and self.rungs_per_band is not None:
             raise ValueError("set metric_bands or rungs_per_band, not both")
+        if self.step_rule not in ("buchholz", "dual_averaging"):
+            raise ValueError("step_rule: 'buchholz' or 'dual_averaging'")
+        if self.step_rule == "dual_averaging":
+            if self.target_accept is None or not 0.0 < float(self.target_accept) < 1.0:
+                raise ValueError("dual_averaging needs target_accept in (0, 1) (no default: the user's choice)")
+        elif self.target_accept is not None:
+            raise ValueError("target_accept applies to step_rule='dual_averaging' only")
+
+    @property
+    def dual_averaging(self):
+        return self.step_rule == "dual_averaging"
 
     def bands(self, N):
         """The number of metric slots for N rungs (None: one per rung)."""
@@ -143,6 +170,29 @@ class NRPTSettings:
 def _pilot_settings():
     from .smc_mutation import SMCSettings
     return SMCSettings(coordinates="physical_reflective", metric="affine_scalable", step_limit="pilot_divergence")
+
+
+def _da_init(dist, s):
+    """Dual-averaging state per rung (Hoffman & Gelman 2014, Algorithm 5), started at each rung's pilot distribution's
+    mean selected step eps0: mu = log(10 eps0), H_bar = 0, log eps = log eps0, log eps_bar = 0, m = 0."""
+    N = len(dist)
+    eps0 = np.array([np.nan if d_ is None else float(d_["p"] @ d_["eps"]) for d_ in dist])
+    ok = np.isfinite(eps0) & (eps0 > 0)
+    le = np.where(ok, np.log(np.where(ok, eps0, 1.0)), np.nan)
+    return {"mu": le + np.log(10.0), "Hbar": np.zeros(N), "logeps": le, "logeps_bar": np.zeros(N), "m": 0,
+            "eps0": eps0}
+
+
+def _da_update(da, accp, s):
+    """One dual-averaging step for every rung from this sweep's acceptance probabilities ``accp`` (N,)."""
+    da["m"] += 1
+    m = da["m"]
+    a = np.clip(np.nan_to_num(np.asarray(accp, np.float64), nan=0.0), 0.0, 1.0)
+    eta = 1.0 / (m + float(s.da_t0))
+    da["Hbar"] = (1.0 - eta) * da["Hbar"] + eta * (float(s.target_accept) - a)
+    da["logeps"] = da["mu"] - np.sqrt(m) / float(s.da_gamma) * da["Hbar"]
+    w = m ** (-float(s.da_kappa))
+    da["logeps_bar"] = w * da["logeps"] + (1.0 - w) * da["logeps_bar"]
 
 
 def _gpu_gb():
@@ -394,9 +444,16 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     if st_ is None:
         raise ValueError("run_nrpt: the target has no metric_parts['structure'] (the scalable metric)")
     cap = None if s.max_collisions is None else int(s.max_collisions)
-    kern = pk.make_affine_kernel(space, s.divergence_threshold, cap, per_chain_metric=True, per_chain_beta=True,
-                                 ops_fn=make_structured_ops(st_, s.kind, int(s.patch)))
-    V_fn = jax.jit(jax.vmap(target["V_theta"]))
+    # compiled kernel and V, cached on the target dict (scope = this target object; key = what they depend on), so
+    # repeated runs on one target (seeds, variants) compile once
+    cache_ = target.setdefault("_nrpt_compiled", {})
+    key_ = (float(s.divergence_threshold), cap, str(s.kind), int(s.patch))
+    if key_ not in cache_:
+        cache_[key_] = (pk.make_affine_kernel(space, s.divergence_threshold, cap, per_chain_metric=True,
+                                              per_chain_beta=True, ops_fn=make_structured_ops(st_, s.kind,
+                                                                                              int(s.patch))),
+                        jax.jit(jax.vmap(target["V_theta"])))
+    kern, V_fn = cache_[key_]
     d = int(target["ndim"])
     B = int(s.batch_size)
     n_summ = len(summary_names(target))
@@ -513,6 +570,10 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 return st
             st["seconds"] += time.time() - t_unit                  # this round's sweeps, before its record
             t_unit = time.time()
+            if s.dual_averaging and r >= int(s.n_rounds):          # DA: the last round's second half calibrated eps
+                _freeze_for_production(st, n_r, verbose, s)
+                _save(checkpoint_path, st)
+                continue
             metrics = None                                         # release the old slots before the new build
             st, metrics = _end_round(target, space, s, st, None, _respace_ladder, _nearest_slots, verbose)
             st["seconds"] += time.time() - t_unit
@@ -528,6 +589,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         j = st["sweep"]
         pilot = (not prod) and j < n_pil
         tag = (_R_PROD, j) if prod else ((_R_PILOT if pilot else _R_TUNED), r, j)
+        da_on = s.dual_averaging and not prod and not pilot and st.get("da") is not None
         tb = st["prod"]["time"] if prod else st["buf"]["time"]["pilot" if pilot else "tuned"]
         t_c = time.perf_counter()
         rng = _rng(s, *tag)
@@ -542,6 +604,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 dk = st["dist"][k]
                 i = rng.choice(len(dk["p"]), p=dk["p"])
                 eps[k], L[k] = dk["eps"][i], dk["L"][i]
+                if da_on and np.isfinite(st["da"]["logeps"][k]):     # DA: L from the pilot's distribution, eps from DA
+                    eps[k] = float(np.exp(st["da"]["logeps"][k]))
         # rung 0: an exact draw of q
         x0 = np.asarray(target["sample_reference"](rng, 1), np.float32)
         theta[0] = x0[0]
@@ -578,6 +642,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         prof["lockstep"].extend(ls_sweep)
         tb["kernel"] += dt_sweep
         tb["lockstep"] += float(np.mean(ls_sweep))
+        tb["steps"] += int(np.sum(L[1:]))                           # leapfrog steps (gradients) of the real rungs
         tb["n"] += 1
         prof["sweep"] += dt_sweep
         prof["transfer"] += metrics.transfer_seconds
@@ -639,6 +704,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 bu["T"].append(TL)
                 bu["ediv"].append(ediv)
                 bu["cap"].append(out_all[10].astype(bool))
+                if da_on:
+                    _da_update(st["da"], accp, s)
             tb["record"] += time.perf_counter() - t_c
             t_c = time.perf_counter()
             if pilot and j == n_pil - 1:                            # end of the pilot half: per-rung distributions
@@ -660,13 +727,15 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                     st["dist"][k] = dk
                     st["eps_max"][k] = float(info["eps_next"])
                     st["L_max"][k] = int(info["L_max_next"])
+                if s.dual_averaging:
+                    st["da"] = _da_init(st["dist"], s)              # DA starts at each rung's pilot-selected step
                 tb["tune"] += time.perf_counter() - t_c
         st["sweep"] = j + 1
         n_sweeps_call += 1
-        if pilot and j == n_pil - 1 and r >= int(s.n_rounds):      # ---- the last pilot: freeze, production starts
+        if pilot and j == n_pil - 1 and r >= int(s.n_rounds) and not s.dual_averaging:   # the last pilot: freeze
             st["seconds"] += time.time() - t_unit
             t_unit = time.time()
-            _freeze_for_production(st, n_pil, verbose)
+            _freeze_for_production(st, n_pil, verbose, s)
             _save(checkpoint_path, st)
             if bar is not None:
                 bar.close()
@@ -698,68 +767,87 @@ def _movement(rows_accp, rows_j2, N):
     return _mean_rows([a * b for a, b in zip(rows_accp, rows_j2)], N)
 
 
-def _freeze_for_production(st, n_pil, verbose):
-    """End of the LAST round's pilot half (review 2026-11-23): the step distributions were just set from the pilot
-    under this round's ladder and metric slots; all three are frozen here together and production starts with the
-    next sweep (the old tuned half adapted nothing more, so it was production in all but name). The chain continues:
-    no relabelling of replicas, and the DEO parity keeps alternating (``parity0``). ``n_production`` counts sweeps from
-    here. Any further discard is a settling question, to be justified separately (not done here)."""
+def _round_record(st, sweeps):
+    """The finished (or frozen) round's record from its buffer: swap rejection and Lambda from the tuned half (None /
+    NaN when it has none), per-rung acceptance, acceptance probability, movement, eps x L, numerical rejections, the
+    step distributions' E[eps], E[L], E[eps L], the pilot's mean acceptance probability, timing by half, and the
+    dual-averaging result when that rule ran (eps per rung: the averaged iterate)."""
     bu = st["buf"]
     N = len(st["betas"])
+    if bu["swap"]:
+        with np.errstate(invalid="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            rej = 1.0 - np.nanmean(np.stack(bu["swap"]), axis=0)
+        rej = np.where(np.isfinite(rej), rej, 1.0)                 # never attempted in the half: counted as rejected
+        Lam = float(np.sum(rej))
+    else:
+        rej, Lam = None, np.nan
     pil = {kk: np.stack(v) for kk, v in bu["pilot"].items()} if bu["pilot"]["eps"] else None
-    rec = {"round": st["round"], "N": N, "betas": st["betas"].copy(), "rejection": None, "Lambda": np.nan,
-           "local_acceptance": np.full(N, np.nan), "acc_prob": np.full(N, np.nan), "movement": np.full(N, np.nan),
-           "realised_T": np.full(N, np.nan), "energy_div": None, "cap": None,
-           "pilot_acc_prob": None if pil is None else np.mean(np.clip(pil["acc"], 0, 1), axis=0),
-           "mean_eps": [None if d_ is None else float(d_["p"] @ d_["eps"]) for d_ in st["dist"]],
-           "mean_L": [None if d_ is None else float(d_["p"] @ d_["L"]) for d_ in st["dist"]],
-           "mean_T": [None if d_ is None else float(d_["p"] @ (np.asarray(d_["eps"]) * np.asarray(d_["L"])))
-                      for d_ in st["dist"]],
-           "time": bu.get("time"), "sweeps": int(n_pil),
-           "transfer_seconds": st["transfer_seconds"] - bu["transfer0"], "seconds": st["seconds"] - bu["t0"],
-           "N_next": N, "N_proposed": None, "metric_fallbacks": 0, "build_seconds": 0.0, "frozen": True,
-           "pilot_only": True}
+    da = st.get("da")
+    return {"round": st["round"], "N": N, "betas": st["betas"].copy(), "rejection": rej, "Lambda": Lam,
+            "local_acceptance": np.mean(np.stack(bu["acc"]), axis=0) if bu["acc"] else np.full(N, np.nan),
+            "acc_prob": _mean_rows(bu.get("accp", []), N),
+            "movement": _movement(bu.get("accp", []), bu.get("j2", []), N),
+            "realised_T": _mean_rows(bu.get("T", []), N),
+            "energy_div": np.mean(np.stack(bu["ediv"]), axis=0) if bu["ediv"] else None,
+            "cap": np.mean(np.stack(bu["cap"]), axis=0) if bu["cap"] else None,
+            "pilot_acc_prob": None if pil is None else np.mean(np.clip(pil["acc"], 0, 1), axis=0),
+            "mean_eps": [None if d_ is None else float(d_["p"] @ d_["eps"]) for d_ in st["dist"]],
+            "mean_L": [None if d_ is None else float(d_["p"] @ d_["L"]) for d_ in st["dist"]],
+            # E[eps L] under the categorical distribution (not E[eps] E[L]; review 2026-11-23)
+            "mean_T": [None if d_ is None else float(d_["p"] @ (np.asarray(d_["eps"]) * np.asarray(d_["L"])))
+                       for d_ in st["dist"]],
+            "da_eps": None if da is None else np.exp(da["logeps_bar"]),
+            "da_eps0": None if da is None else da["eps0"],
+            "da_steps": None if da is None else int(da["m"]),
+            "time": bu.get("time"), "sweeps": int(sweeps),
+            "transfer_seconds": st["transfer_seconds"] - bu["transfer0"], "seconds": st["seconds"] - bu["t0"]}
+
+
+def _freeze_for_production(st, sweeps, verbose, s):
+    """The end of the last round's calibration (review 2026-11-23). Buchholz: after its pilot half, whose step
+    distributions were just set under this round's ladder and metric slots (the old tuned half adapted nothing more,
+    so it was production in all but name). Dual averaging: after the full round, eps per rung frozen at the averaged
+    iterate, L keeping the pilot's distribution. Ladder, metrics and steps are frozen together; production starts
+    with the next sweep. The chain continues: no relabelling of replicas, the DEO parity keeps alternating
+    (``parity0``). ``n_production`` counts sweeps from here. Any further discard is a settling question, to be
+    justified separately (not done here)."""
+    N = len(st["betas"])
+    if s.dual_averaging and st.get("da") is not None:
+        eps_f = np.exp(st["da"]["logeps_bar"])
+        for k in range(1, N):
+            d_ = st["dist"][k]
+            if d_ is not None and np.isfinite(eps_f[k]):
+                st["dist"][k] = {"eps": np.full(len(d_["L"]), float(eps_f[k])), "L": np.asarray(d_["L"]),
+                                 "p": np.asarray(d_["p"])}
+    rec = _round_record(st, sweeps)
+    rec.update(N_next=N, N_proposed=None, metric_fallbacks=0, build_seconds=0.0, frozen=True,
+               pilot_only=not s.dual_averaging)
     st["rounds"].append(rec)
     st["buf"] = None
     st["sweep"] = 0
-    st["parity0"] = int(n_pil % 2)
+    st["parity0"] = int(sweeps % 2)
     st["phase"] = "production"
     if verbose:
-        print(f"[nrpt] round {rec['round']}: pilot half ({n_pil} sweeps, {rec['seconds']:.0f} s) done; ladder (N {N}), "
+        what = ("pilot half" if not s.dual_averaging else "round incl. dual-averaging calibration")
+        print(f"[nrpt] round {rec['round']}: {what} ({sweeps} sweeps, {rec['seconds']:.0f} s) done; ladder (N {N}), "
               f"metrics and step distributions frozen; production starts")
 
 
 def _end_round(target, space, s, st, metrics, respace, nearest, verbose):
-    """Ladder, metrics and tuning for the next round from this round's tuned half (every round but the last; the
-    last ends after its pilot half in :func:`_freeze_for_production`)."""
+    """Ladder, metrics and tuning for the next round from this round's tuned half (every round but the last, which
+    ends in :func:`_freeze_for_production`)."""
+    rec = _round_record(st, 2 ** int(st["round"]))
     bu = st["buf"]
     betas = st["betas"]
     N = len(betas)
-    A = np.stack(bu["swap"]) if bu["swap"] else np.full((1, N - 1), np.nan)
-    with np.errstate(invalid="ignore"):
-        rej = 1.0 - np.nanmean(A, axis=0)
-    rej = np.where(np.isfinite(rej), rej, 1.0)                     # never attempted in the half: counted as rejected
-    Lam = float(np.sum(rej))
-    acc = np.mean(np.stack(bu["acc"]), axis=0) if bu["acc"] else np.full(N, np.nan)
-    rec = {"round": st["round"], "N": N, "betas": betas.copy(), "rejection": rej, "Lambda": Lam,
-           "local_acceptance": acc,
-           "acc_prob": _mean_rows(bu.get("accp", []), N),
-           "movement": _movement(bu.get("accp", []), bu.get("j2", []), N),
-           "realised_T": _mean_rows(bu.get("T", []), N),
-           "energy_div": np.mean(np.stack(bu["ediv"]), axis=0) if bu["ediv"] else None,
-           "cap": np.mean(np.stack(bu["cap"]), axis=0) if bu["cap"] else None,
-           "mean_eps": [None if d_ is None else float(d_["p"] @ d_["eps"]) for d_ in st["dist"]],
-           "mean_L": [None if d_ is None else float(d_["p"] @ d_["L"]) for d_ in st["dist"]],
-           # E[eps L] under the categorical distribution (not E[eps] E[L]; review 2026-11-23)
-           "mean_T": [None if d_ is None else float(d_["p"] @ (np.asarray(d_["eps"]) * np.asarray(d_["L"])))
-                      for d_ in st["dist"]],
-           "time": bu.get("time"), "sweeps": 2 ** int(st["round"]),
-           "transfer_seconds": st["transfer_seconds"] - bu["transfer0"],
-           "seconds": st["seconds"] - bu["t0"]}
+    rej, Lam, acc = rec["rejection"], rec["Lambda"], rec["local_acceptance"]
+    if rej is None:
+        raise RuntimeError("nrpt: a round without tuned-half swaps cannot respace the ladder")
     last = st["round"] >= int(s.n_rounds)
     N_new = max(3, int(np.ceil(2.0 * Lam)) + 1)                   # D3
     if last:
-        raise RuntimeError("nrpt: the last round ends at its pilot half (_freeze_for_production)")
+        raise RuntimeError("nrpt: the last round ends in _freeze_for_production")
     new = respace(betas, rej, N_new)
     mp = nearest(new, betas)
     mo = bu["mom"]
@@ -788,6 +876,7 @@ def _end_round(target, space, s, st, metrics, respace, nearest, verbose):
     rec.update(N_next=len(new), metric_fallbacks=n_fb, build_seconds=metrics.build_seconds)
     st["rounds"].append(rec)
     st["buf"] = None
+    st["da"] = None                                                 # DA restarts after the next pilot
     st["sweep"] = 0
     st["round"] += 1
     if verbose:
@@ -846,6 +935,13 @@ def nrpt_report(st, target=None, verbose=True):
                 acc_s = sum(tr_[ph][k] for ph in ("pilot", "tuned") for k in _TIME_KEYS)
                 print(f"  {'unattributed':16s} {(r_['seconds'] - acc_s) / 60:.1f} min of the round's "
                       f"{r_['seconds'] / 60:.1f} (Python overhead, progress bar)")
+        lr_ = st["rounds"][-1] if st["rounds"] else {}
+        if lr_.get("da_eps") is not None:
+            ratio = np.asarray(lr_["da_eps"])[1:] / np.asarray(lr_["da_eps0"])[1:]
+            print(f"dual averaging (target {st['settings'].get('target_accept')}, {lr_['da_steps']} steps in the last "
+                  f"round): frozen eps / pilot-selected eps per rung median {np.nanmedian(ratio):.2f}, range "
+                  f"{np.nanmin(ratio):.2f}-{np.nanmax(ratio):.2f}; calibration-window acceptance probability median "
+                  f"{np.nanmedian(np.asarray(lr_['acc_prob'])[1:]):.2f}")
         n_w = sum(r_.get("sweeps") or 2 ** int(r_["round"]) for r_ in st["rounds"])
         print(f"warmup: {n_w} sweeps, {out['warmup_hours']:.2f} h incl. builds (rounds' share: "
               + ", ".join(f"{r_['round']}: {(r_['seconds'] + r_['build_seconds']) / max(warm_s, 1e-9):.0%}"
@@ -902,7 +998,8 @@ def nrpt_report(st, target=None, verbose=True):
             print(f"  {'unattributed':16s} {(hrs_p * 3600 - acc_s) / 60:.1f} min of production's {hrs_p * 60:.1f}")
         print(f"local acceptance (realised) {np.round(acc_r, 2).tolist()}")
         if P.get("accp"):
-            print(f"acceptance probability {np.round(out['acc_prob'], 2).tolist()}")
+            print(f"acceptance probability {np.round(out['acc_prob'], 2).tolist()} (median over rungs "
+                  f"{np.nanmedian(out['acc_prob'][1:]):.2f}; target {st['settings'].get('target_accept') or 'none'})")
             print(f"expected squared jump in z (acc_prob x jump2) {np.round(out['movement'], 3).tolist()}")
         print(f"E[eps L] of the frozen step distributions {np.round(out['mean_T'], 3).tolist()}")
         print(f"energy div {out['energy_div']:.2%}, cap {out['cap']:.2%}, max collisions per drift "
