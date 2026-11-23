@@ -1,4 +1,7 @@
 # === SMC-S: standalone waste-free SMC with adaptive HMC on the toy of nbs/09 "Pipeline example" ===
+# PARKED for scenes (2026-11-23: plan, history). Kept as the record of the SMC-S runs: [S3] / [S7] and other cells
+# read its variants' checkpoints and settings (_NAME / _VARIANT_SETTINGS), so the variants stay. For the scene target
+# alone use scene_target_cell.py.
 # Design: todo/smc_standalone_design.md (revision 3); code: spased/dev/smc_mutation.py (tests passed 2026-11-17).
 # The published baseline (Dau & Chopin waste-free SMC with adaptive P; Buchholz et al. HMC pretuning and diagonal
 # mass; ESS-rule temperatures), settings at their documented defaults (SMCSettings). No replica exchange: it needs

@@ -18,7 +18,7 @@
 # Mechanics: S[t, k] is the summary of the state at rung k after sweep t's swaps, rep[t, k] the replica holding it.
 # Summaries are standardized per rung (removes the beta trend), then followed along each replica's path. Rung 0 is a
 # fresh exact draw of q every sweep, so a replica visiting rung 0 loses its memory by construction (real mixing).
-# Needs: N_PATH (nrpt_physical_cell.py [N0]); `target` (smc_standalone_toy_cell.py [S0]) for the summary names.
+# Needs: N_PATH (nrpt_physical_cell.py [N0]); `target` (scene_target_cell.py [S0]) for the summary names.
 import numpy as np
 from spased.dev import nrpt_physical as nr
 

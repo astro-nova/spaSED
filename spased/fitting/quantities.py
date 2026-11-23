@@ -127,21 +127,50 @@ def _delayed_tau_integrals(t, tau):
     return I, J
 
 
+def _p2(x):
+    """P(2, x) = 1 - (1 + x) e^{-x} (the regularized lower incomplete gamma function, a = 2) without
+    cancellation: its series below x = 1e-2 (error ~x^7 / 840), the expm1 form above."""
+    x = np.asarray(x, dtype=float)
+    small = x < 1e-2
+    xs = np.where(small, x, 0.0)
+    series = xs ** 2 / 2 - xs ** 3 / 3 + xs ** 4 / 8 - xs ** 5 / 30 + xs ** 6 / 144
+    xl = np.where(small, 1.0, x)
+    return np.where(small, series, -np.expm1(-xl) - xl * np.exp(-xl))
+
+
+def _ln_recent_fraction(tage, tau, T):
+    """ln of the fraction of a delayed-tau SFH's mass formed in the last ``T`` (same units as tage, tau).
+
+    With x = tage / tau, d = T / tau, x_o = x - d: mass(t) ~ tau^2 P(2, t / tau), so the fraction is
+    [Q(2, x_o) - Q(2, x)] / P(2, x) with Q(2, y) = (1 + y) e^{-y}, i.e.
+    exp(-x_o) [x_o (1 - e^{-d}) + P(2, d)] / P(2, x): every term non-negative, no cancellation, finite in
+    log form however far in the past the burst is (2026-11-23: the difference of the two integrals used before
+    rounded to 0 for tau << tage - T and gave the 1e-300 floor, log10 SFR = -300)."""
+    tage, tau = np.asarray(tage, dtype=float), np.asarray(tau, dtype=float)
+    x, d = tage / tau, T / tau
+    x_o = np.maximum(x - d, 0.0)
+    with np.errstate(divide="ignore"):
+        ln_num = -x_o + np.log(x_o * -np.expm1(-d) + _p2(d))
+        ln_frac = ln_num - np.log(_p2(x))
+    return np.where(x <= d, 0.0, ln_frac)                             # started within the window: all of it
+
+
 def delayed_tau_sfr(average_myr=100.0):
     """log10 SFR averaged over the last ``average_myr`` Myr for the
     delayed-tau SFH ``SFR ~ t exp(-t/tau)`` started ``tage`` ago, summed over
-    the model pixels."""
+    the model pixels (exact in log form; very negative when the SFH is long past its peak)."""
     T = float(average_myr) * 1e-3                                      # Gyr
 
     def f(fields, model):
         M = _mass_formed(fields)
         tage = np.broadcast_to(_pixels(fields["tage"]), M.shape)
         tau = np.broadcast_to(_pixels(fields["tau"]), M.shape)
-        I_all, _ = _delayed_tau_integrals(tage, tau)
-        I_old, _ = _delayed_tau_integrals(np.maximum(tage - T, 0.0), tau)
-        frac = (I_all - I_old) / np.maximum(I_all, 1e-300)
-        sfr = np.sum(M * frac, axis=1) / (T * 1e9)                     # Msun / yr
-        return np.log10(np.maximum(sfr, 1e-300))
+        with np.errstate(divide="ignore"):
+            a = np.log(M) + _ln_recent_fraction(tage, tau, T)          # ln (mass formed in the window) per pixel
+        m = np.max(a, axis=1, keepdims=True)
+        m_safe = np.where(np.isfinite(m), m, 0.0)
+        ln_sum = (m_safe + np.log(np.sum(np.exp(a - m_safe), axis=1, keepdims=True)))[:, 0]
+        return ln_sum / np.log(10.0) - np.log10(T * 1e9)               # log10 Msun / yr
     return Quantity(f"log_sfr_{int(average_myr)}myr",
                     rf"$\log_{{10}}\,{{\rm SFR}}_{{{int(average_myr)}\,\rm Myr}}\ "
                     r"[M_\odot\,{\rm yr}^{-1}]$", "dex Msun/yr",

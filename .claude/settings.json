@@ -106,7 +106,10 @@
       "Bash(python -m py_compile spased/spectral/agn.py spased/spectral/attenuation.py)",
       "Bash(python -m py_compile spased/spectral/agn.py spased/spectral/attenuation.py tests/test_qsogen_agn.py docs/reference_links.py)",
       "Bash(python -m py_compile spased/spectral/agn.py tests/test_qsogen_agn.py)",
-      "Bash(python -m py_compile spased/dev/nrpt_physical.py tests/dev/test_nrpt_physical.py)"
+      "Bash(python -m py_compile spased/dev/nrpt_physical.py tests/dev/test_nrpt_physical.py)",
+      "Bash(awk 'NR>=60 && NR<=200' scripts/cells/smc_standalone_toy_cell.py)",
+      "Bash(awk -F: '$1>122')",
+      "Bash(python -m py_compile spased/fitting/quantities.py)"
     ]
   }
 }

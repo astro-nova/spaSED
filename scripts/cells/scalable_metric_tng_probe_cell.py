@@ -1,6 +1,6 @@
 # === GT: scalable-metric probe at size (cost and geometry; no sampling) ===
 # Design: todo/physical_kernel.md § Scalable metric; code: spased/dev/scalable_metric.py (M1 + collective decoupling).
-# Rewritten 2026-11-20 for the pipeline notebook: needs only stages 1-3 (`initial`) and smc_standalone_toy_cell.py
+# Rewritten 2026-11-20 for the pipeline notebook: needs only stages 1-3 (`initial`) and scene_target_cell.py (formerly smc_standalone_toy_cell.py)
 # [S0] (`target`, any VARIANT; it builds the notebook's image). No TAG setup, no pt_pilot file. One GPU job.
 #
 # Question (2026-11-20, NRPT's memory; history): how much does M1 lose with coarser coarse cells? Arms: M1 at patch
@@ -13,10 +13,10 @@
 # coarse condition, the decoupling's CG (iterations, kappa_ritz = the remaining kappa against the dense metric's
 # conditional contrast geometry), the collective check, device peak memory; [T3] operation costs at beta 1 against
 # one gradient, batched as the samplers run: apply, solve, one collision (apply_T(e_i) + apply).
-# Results -> scalable_probe_patch.json in the working directory. Tens of minutes (compilation dominates).
+# Results -> WORKDIR/scalable_probe_patch.json (per image). Tens of minutes (compilation dominates).
 
 # %% [T0] setup (from the pipeline notebook's `target` and `initial`)
-import json, time
+import json, os, time
 import numpy as np
 import jax
 import jax.numpy as jnp
@@ -25,7 +25,7 @@ from spased.dev import scalable_metric as smet
 from spased.dev import smc_mutation as smc
 from spased.dev.jax_smc2 import SMCStop
 
-OUT_T = "scalable_probe_patch.json"
+OUT_T = os.path.join(WORKDIR, "scalable_probe_patch.json")   # per image (was the shared cwd until 2026-11-23)
 ARMS_T = [("m1", 2), ("m1", 3), ("m1", 4), ("b0", 2)]       # (kind, patch); patch matters for M1 only
 BATCH_T = smc.SMCSettings().batch_size                      # chains per call, as the samplers run (hardware setting)
 space_t = smc._space(target, False)                         # no shear

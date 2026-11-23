@@ -1,7 +1,7 @@
 # NRPT with the shared physical kernel on a scene (design todo/nrpt_shared_kernel.md, D1-D5 by the user 2026-11-19;
 # driver spased.dev.nrpt_physical; CPU tests tests/dev/test_nrpt_physical.py). Its own tuning only: nothing from the
 # production replica exchange (no pt_pilot_*.pkl ladders or steps) and nothing from the SMC runs.
-# Needs: the notebook setup + stages 1-3 (`initial`, `config`, WORKDIR) and smc_standalone_toy_cell.py [S0] (`target`,
+# Needs: the notebook setup + stages 1-3 (`initial`, `config`, WORKDIR) and scene_target_cell.py [S0] (`target`; formerly smc_standalone_toy_cell.py [S0],
 # any VARIANT; despite the file name it builds the notebook's image). GPU. One GPU job at a time.
 # Read against (criteria, nrpt_shared_kernel.md): SMC-S affine_scalable on TNG (beta 1.4e-3 in 1.3 h, P 40-80 from beta
 # ~1e-3; history 2026-11-18/19), the untempered control (did not equilibrate in 3 h from stage 3's start), the old TNG

@@ -1,0 +1,22 @@
+# The scene target for the development samplers (NRPT `nrpt_physical`, the probes, the after-run cells), split out of
+# smc_standalone_toy_cell.py [S0] on 2026-11-23 (SMC parked for scenes; that cell keeps its own copy for its records).
+# Builds exactly what [S0] built for any VARIANT except "slices": the tempered target q exp(beta V) with q the exact
+# joint prior, the preconditioner bands at stage 3's reference, the regional summaries and the galaxy-wide directions.
+# Needs: the notebook setup + stages 1-3 (`prepared`, `initial`, `model`, `config`). GPU, a few minutes.
+# Defines: `target`, `theta_ref` (stage 3's reference; also the NRPT cold rungs' start, `init_theta`).
+import time
+import numpy as np
+from spased.dev import smc_mutation as sm
+from spased.fitting.jax_pt import build_tempered_preconditioners
+
+# %% [S0] scene target
+theta_ref = np.asarray(initial.starts[-1], float)         # stage 3's reference (highest posterior start)
+model.set_parameters(theta_ref)
+t0 = time.time()
+pcs = build_tempered_preconditioners(prepared.observations, model, model.components, model.spatial_priors,
+                                     **config.sampling.preconditioner_settings())
+target = sm.scene_target(prepared.observations, model, model.components, model.spatial_priors,
+                         preconditioners=pcs, slices=False)
+print(f"galaxy-wide directions: {target['collective']['names']}; regional summaries: {target['summary_names']}")
+print(f"reference: {target['reference']}; bands at beta {target['band_betas']}; ndim {target['ndim']}; "
+      f"setup {(time.time() - t0) / 60:.1f} min")

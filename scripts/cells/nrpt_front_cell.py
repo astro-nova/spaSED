@@ -24,7 +24,7 @@
 # Option 2's reading is limited (review): staying separate can be poor movement under the resident lineage's frozen
 #   metric (high acceptance does not guarantee useful movement); entering the envelope is evidence of relaxation, not
 #   proof that the full distributions agree. TNG only: the AGN host needs the same test on its own model.
-# Needs: N_PATH (nrpt_physical_cell.py [N0]); `target` (smc_standalone_toy_cell.py [S0], the same image); WORKDIR.
+# Needs: N_PATH (nrpt_physical_cell.py [N0]); `target` (scene_target_cell.py [S0], the same image); WORKDIR.
 # Option 2 is one GPU job: run when nothing else uses the GPU.
 import os
 import time
