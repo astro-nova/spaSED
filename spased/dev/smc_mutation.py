@@ -1157,7 +1157,7 @@ def _say(msg, verbose, bar):
 
 
 def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbose=1, progress=True,
-            stop_after=None):
+            stop_after=None, probe=None):
     """Waste-free SMC with adaptive HMC from beta = 0 (exact draws of q) to ``settings.beta_end``.
 
     Parameters
@@ -1173,6 +1173,11 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
     stop_after : int, optional
         Testing: stop after this many work units (initialization, a stage's selection, its calibration, one
         sweep, a commit).
+    probe : callable, optional
+        Evaluation only (never an input to the algorithm): called at each stage's selection as
+        ``probe(beta=, beta_new=, theta=, V=, logW=, seeds=, roots=)`` with the population before resampling, its
+        normalized log weights at beta_new and the selected seed indices; its return value (small, picklable) is
+        stored in the stage's record under "probe". It must not consume the run's random streams.
 
     Returns
     -------
@@ -1257,6 +1262,9 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
             st["pending"] = pend = {"phase": "metric", "beta_new": float(b_new), "delta": float(b_new - st["beta"]),
                                     "ess_fraction": float(ess_frac), "logR": float(logR), "logW": logW,
                                     "seeds": seeds, "band": _band_index(target, b_new), "seconds": 0.0}
+            if probe is not None:
+                pend["probe"] = probe(beta=float(st["beta"]), beta_new=float(b_new), theta=st["theta"], V=st["V"],
+                                      logW=np.asarray(logW), seeds=np.asarray(seeds), roots=st["roots"])
             pend["seconds"] += time.time() - t_unit
             _save(checkpoint_path, st)
             units += 1
@@ -1441,6 +1449,7 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
                                             "chains_repeated": int(np.sum(pend["boundary_by_chain"] >= 2)),
                                             "max_per_chain": int(pend["boundary_by_chain"].max())}),
                    "V_quantiles": np.percentile(np.concatenate(pend["chain_V"]), [5, 50, 95]),
+                   "probe": pend.get("probe"),
                    "seconds": pend["seconds"] + (time.time() - t_unit)}
             st["theta"] = th.reshape(M * P, -1)
             st["V"] = np.stack(pend["chain_V"], axis=1).reshape(M * P)

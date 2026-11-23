@@ -883,3 +883,26 @@ def test_resume_refuses_changed_settings_or_target(tmp_path):
                 checkpoint_path=path, progress=False, verbose=0)
     with pytest.raises(SMCStop):
         run_smc(gaussian_target(d=2, tag="b"), s, checkpoint_path=path, progress=False, verbose=0)
+
+
+def test_probe_records_each_stage_and_changes_nothing():
+    """run_smc(probe=): evaluation only. The same run with and without a probe gives identical populations and
+    log Z; every stage record carries the probe's return value computed from the pre-resampling weights."""
+    t = gaussian_target(d=4)
+    s = SMCSettings(n_seeds=64, batch_size=64, seed=7)
+    calls = []
+
+    def probe(beta, beta_new, theta, V, logW, seeds, roots):
+        calls.append(beta_new)
+        w = np.exp(logW - np.max(logW))
+        return {"beta_new": beta_new, "w_pos": float((w / w.sum())[np.asarray(theta)[:, 0] > 0].sum()),
+                "n_seeds": int(len(seeds))}
+
+    a = run_smc(t, s, progress=False, verbose=0, probe=probe)
+    b = run_smc(t, s, progress=False, verbose=0)
+    assert a["status"] == b["status"] == "done"
+    np.testing.assert_array_equal(a["theta"], b["theta"])
+    assert a["log_Z"] == b["log_Z"]
+    assert [r["probe"]["beta_new"] for r in a["records"]] == [r["beta_new"] for r in a["records"]] == calls
+    assert all(r["probe"]["n_seeds"] == 64 and 0.0 <= r["probe"]["w_pos"] <= 1.0 for r in a["records"])
+    assert all(r["probe"] is None for r in b["records"])
