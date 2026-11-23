@@ -74,24 +74,29 @@ def test_known_answer_on_the_linear_grid_target():
     assert np.all(np.isfinite(rep["mean_T"][1:]))
     tp = rep["production_time"]
     assert tp["n"] == 300 and tp["calls"] == 300 * -(-(len(st["betas"]) - 1) // 8) and tp["kernel"] > 0
-    assert all(r_["time"]["tuned"]["n"] == 2 ** r_["round"] // 2 for r_ in st["rounds"])
+    full, last = st["rounds"][:-1], st["rounds"][-1]
+    assert all(r_["time"]["tuned"]["n"] == 2 ** r_["round"] // 2 for r_ in full)
+    assert last["pilot_only"] and last["time"]["pilot"]["n"] == 2 ** 5 // 2 and last["time"]["tuned"]["n"] == 0
     assert 0 < rep["warmup_hours"] < rep["total_hours"]
 
 
-def test_production_freezes_the_last_rounds_ladder_metrics_and_steps(tmp_path):
-    """Review 2026-11-23: production must run the (eps, L) distributions with the metrics and temperatures they
-    were calibrated under. Stop inside the last round's tuned half (its step distributions set), snapshot, finish."""
+def test_production_starts_at_the_last_pilot_with_everything_frozen(tmp_path):
+    """Review 2026-11-23: production runs the (eps, L) distributions with the ladder and metrics they were calibrated
+    under, from the end of the last round's pilot half (n_production counted from there). Stop exactly at the freeze,
+    snapshot, finish: nothing is rebuilt, respaced or retuned, and the result equals an uninterrupted run."""
     t = _linear_grid_target(tag="lin_nrpt_freeze")
-    s = _small_settings(n_rounds=3, n_production=12)                # rounds of 2, 4, 8 sweeps; round 3's pilot ends at 10
+    s = _small_settings(n_rounds=3, n_production=12)                # rounds 1-2: 2 + 4 sweeps; round 3: pilot 4
+    ref = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], verbose=0, progress=False)
     ck = str(tmp_path / "freeze.pkl")
     mid = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
-                      stop_after_sweeps=11)
-    assert mid["phase"] == "pilot" and mid["round"] == 3 and mid["sweep"] == 5      # tuned half of the last round
-    snap = nr.load_checkpoint(ck)                                   # an independent copy of the state
+                      stop_after_sweeps=10)
+    assert mid["phase"] == "production" and mid["sweep"] == 0 and mid["rounds"][-1]["pilot_only"]
+    snap = nr.load_checkpoint(ck)                                   # an independent copy of the frozen state
     end = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False)
-    assert end["status"] == "done"
+    assert end["status"] == "done" and len(end["prod"]["V"]) == 12
+    assert [r_["sweeps"] for r_ in end["rounds"]] == [2, 4, 4]
     last = end["rounds"][-1]
-    assert last["round"] == 3 and last.get("frozen") and last["N_next"] == last["N"] == len(end["betas"])
+    assert last["round"] == 3 and last["frozen"] and last["N_next"] == last["N"] == len(end["betas"])
     np.testing.assert_array_equal(end["betas"], snap["betas"])
     np.testing.assert_array_equal(end["betas"], last["betas"])
     np.testing.assert_array_equal(np.asarray(end["slot_of"]), np.asarray(snap["slot_of"]))
@@ -104,6 +109,20 @@ def test_production_freezes_the_last_rounds_ladder_metrics_and_steps(tmp_path):
         if d1 is not None:
             for kk in d2:
                 np.testing.assert_array_equal(d1[kk], d2[kk])
+    # exact across the boundary: stopping at the freeze changes nothing
+    np.testing.assert_allclose(end["theta"], ref["theta"], atol=1e-6)
+    np.testing.assert_allclose(np.stack(end["prod"]["V"]), np.stack(ref["prod"]["V"]), rtol=1e-6, atol=1e-6)
+
+
+def test_swap_parity_continues_across_the_freeze():
+    """n_rounds 1: one pilot sweep (parity 0), then production must start with parity 1 (DEO alternation kept)."""
+    t = _linear_grid_target(tag="lin_nrpt_parity")
+    st = nr.run_nrpt(t, _small_settings(n_rounds=1, n_production=4), init_theta=t["truth"]["mean"], verbose=0,
+                     progress=False)
+    assert st["parity0"] == 1 and len(st["betas"]) >= 3
+    a0, a1 = st["prod"]["swap"][0], st["prod"]["swap"][1]
+    assert np.isnan(a0[0]) and np.isfinite(a0[1])                    # odd pairs first
+    assert np.isfinite(a1[0]) and np.isnan(a1[1])
 
 
 def test_tau_estimators_on_ar1_known_answers():

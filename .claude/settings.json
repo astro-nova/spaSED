@@ -92,7 +92,8 @@
       "Bash(python -m py_compile scripts/cells/scalable_metric_tng_probe_cell.py)",
       "Bash(python /tmp/claude-1000/-home-liza-projects-prospector2D/b6066931-2549-4705-b2c1-d09565fa3da4/scratchpad/edit_nrpt4.py)",
       "Bash(awk -F: '$1>5000')",
-      "Bash(python -m py_compile scripts/cells/nrpt_physical_cell.py spased/dev/nrpt_physical.py tests/dev/test_nrpt_physical.py)"
+      "Bash(python -m py_compile scripts/cells/nrpt_physical_cell.py spased/dev/nrpt_physical.py tests/dev/test_nrpt_physical.py)",
+      "Bash(grep -n \"n_production\\\\`\\\\`: frozen\\\\|None: 2^n_rounds\\\\|Production:\\\\*\\\\*\" spased/dev/nrpt_physical.py)"
     ]
   }
 }

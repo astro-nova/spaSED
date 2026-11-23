@@ -49,7 +49,7 @@ rep_n = nr.nrpt_report(nr.load_checkpoint(N_PATH), target)
 # %% [N2b] warmup reading (CPU): the last finished round per rung (where Lambda sits along beta; whether the step
 # distributions are small: local acceptance near 1 with short mean eps x L means the rungs barely move)
 st_ = nr.load_checkpoint(N_PATH)
-r_ = st_["rounds"][-1]
+r_ = [q for q in st_["rounds"] if not q.get("pilot_only")][-1]   # from 2026-11-23b the last round is a pilot half only
 b_, rej_ = np.asarray(r_["betas"]), np.asarray(r_["rejection"])
 cum_ = np.concatenate([[0.0], np.cumsum(rej_)])
 print(f"round {r_['round']}: N {r_['N']}, Lambda {r_['Lambda']:.2f}; rejection min / median / max "
