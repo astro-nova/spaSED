@@ -708,13 +708,15 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
     ic = cfg.sampling["initialization"]
     refine = bool(cfg.basic.refine_amplitudes)
     vals = init_values if init_values is None or isinstance(init_values, list) else [init_values]
+    extra = []                                    # only when used: older stage-3 results keep their fingerprint
+    if custom_init_map is not None:
+        extra.append({k: np.asarray(v, float) for k, v in sorted(custom_init_map.items())})
+    if refine_fields is not None:
+        extra.append(("refine_fields", sorted(refine_fields)))
     inputs = {"fingerprint": fingerprint(
         model_result.inputs["fingerprint"],
         None if integrated_result is None else integrated_result.inputs["fingerprint"],
-        method, vals, refine, _section(cfg, "initialization"), cfg.basic.seed,
-        None if custom_init_map is None else {k: np.asarray(v, float) for k, v in
-                                              sorted(custom_init_map.items())},
-        None if refine_fields is None else sorted(refine_fields))}
+        method, vals, refine, _section(cfg, "initialization"), cfg.basic.seed, *extra)}
     if rerun:
         _rerun(workdir, 3)
     old = _reuse(workdir, 3, inputs, "method, initial values or refinement")
