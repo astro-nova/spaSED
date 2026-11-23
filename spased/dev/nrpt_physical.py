@@ -576,7 +576,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                          "transfer0": st["transfer_seconds"], "t0": st["seconds"]}
             if s.record_warmup:
                 st["warm"].append({"round": int(r), "betas": np.asarray(betas).copy(), "V": [], "rep": [], "S": [],
-                                   "origin": [], "birth": []})
+                                   "origin": [], "birth": [], "coll": [], "maxd": [], "cap": [], "L": []})
         if prod and st["prod"] is None:
             st["prod"] = {"V": [], "swap": [], "acc": [], "ediv": [], "cap": [], "coll": [], "maxd": [], "rep": [],
                           "S": [], "cold": [], "accp": [], "j2": [], "T": [], "time": _time_bucket(),
@@ -724,6 +724,10 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 wr["S"].append(_summaries(target, theta).astype(np.float32))
                 wr["origin"].append(st["origin"].copy())
                 wr["birth"].append(st["birth"].copy())
+                wr["coll"].append(out_all[7].astype(np.int32))           # reflections per transition, per rung
+                wr["maxd"].append(out_all[9].astype(np.int32))           # largest per drift
+                wr["cap"].append(out_all[10].astype(bool))
+                wr["L"].append(np.asarray(L, np.int32))
             if pilot:
                 for kk, v in (("eps", eps), ("L", L), ("dH", out_all[2]), ("acc", out_all[3]), ("j2", out_all[4]),
                               ("ediv", ediv)):
