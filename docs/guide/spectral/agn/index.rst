@@ -46,6 +46,9 @@ separate component, so you add only the pieces your data can see.
    * - :doc:`qsogen` (continuum, hot dust and all lines in one)
      - ``QSOGenAGN()``
      - ``log_lagn_5500`` (+ optional shape parameters)
+   * - :ref:`scattered light <qsogen-scattered>` (unreddened copy of the AGN)
+     - ``AGNScatteredLight()``
+     - ``agn_f_scat``
 
 .. toctree::
    :hidden:

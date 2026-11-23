@@ -132,4 +132,44 @@ commit, file hashes, citation and licence)::
 
    python scripts/build_spased_data.py qsogen --dir /path/to/qsogen
 
-References: `Temple et al. (2021)`_.
+.. _qsogen-scattered:
+
+Scattered light
+---------------
+
+A heavily reddened quasar can still show a blue, unreddened copy of its
+spectrum, with the disk shape and the broad lines: disk light scattered
+towards us around the obscurer. `Stepney et al. (2024)`_ model it as
+
+.. math::
+
+   F(\lambda) = F_\text{int}(\lambda)\,10^{-0.4\,k(\lambda)\,E(B-V)}
+              + f_\text{UV}\,F_\text{int}(\lambda),
+
+with one grey fraction :math:`f_\text{UV}` and no dust on the scattered part.
+``AGNScatteredLight`` adds this term per model pixel:
+``agn_f_scat`` times that pixel's intrinsic QSOGen SED (all of it: power law,
+hot dust and lines), in a channel ``agn_scattered``. It sits where the AGN is,
+never elsewhere. Put it after ``QSOGenAGN`` and before every stage:
+
+.. code-block:: python
+
+   sm = ModelComponents(
+       [SSPStars(basis="ssp", sfh=DelayedTauSFH()),
+        NebularLines(), NebularContinuum(),
+        QSOGenAGN(),
+        AGNScatteredLight(),              # agn_f_scat, channel "agn_scattered"
+        DustAttenuation("salim18", birth="dust1",
+                        screens={"agn": Screen("dust4", "temple21_qso")}),
+        IGMAbsorption()],
+       param_ties={"gas_logz": "logzsol"})
+
+The scattered light is not counted in ``L_absorbed`` (scattering is not
+absorption). IGM absorption applies to it. To pass it through the host's
+diffuse screen as well (the paper does not), add
+``channel_screens={"agn_scattered": ("diffuse",)}`` to ``DustAttenuation``.
+With the modular AGN components, scatter their continuum channels, e.g.
+``AGNScatteredLight(source_channels=("agn", "agn_feii", "agn_balmer"))``;
+line channels are not supported.
+
+References: `Temple et al. (2021)`_, `Stepney et al. (2024)`_.

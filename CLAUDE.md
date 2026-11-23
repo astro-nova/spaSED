@@ -173,7 +173,9 @@ spased/
                             # AGNBroadLines (VdB01), AGNBalmerContinuum, AGNFeII, AGNTorus (Nenkova+08; fagn/absolute/disk),
                             # AGNTorusTable (SKIRTOR), QSOGenAGN (full QSOGen SED: continuum + hot dust + line templates,
                             # line type from QSOGen's M_i(z); zero outside 979-30000 AA, `valid_wave` -> Model warns per band;
-                            # todo/qsogen_integration.md); attenuation.py curve "temple21_qso" = QSOGen's quasar curve
+                            # todo/qsogen_integration.md); attenuation.py curve "temple21_qso" = QSOGen's quasar curve;
+                            # AGNScatteredLight (stage, Stepney+24): agn_f_scat x the pixel's intrinsic AGN
+                            # continuum, channel agn_scattered, unattenuated by default; before every other stage
     attenuation.py          # DustAttenuation (kc13, calzetti, salim18, noll09, ccm89, f99, g03_*; f_unobscured screens),
                             # provides L_absorbed (+ _birth/_diffuse/_agn split), tau_diffuse
     sfh.py                  # continuity helpers; SFH families for SSPStars: ContinuityBins, DirichletBins,

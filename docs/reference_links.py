@@ -53,6 +53,7 @@ REFERENCES = {
     "Shakura & Sunyaev (1973)": "https://ui.adsabs.harvard.edu/abs/1973A%26A....24..337S",
     "Stalevski et al. (2012)": "https://doi.org/10.1111/j.1365-2966.2011.19775.x",
     "Stalevski et al. (2016)": "https://doi.org/10.1093/mnras/stw444",
+    "Stepney et al. (2024)": "https://arxiv.org/abs/2408.10403",
     "Temple et al. (2021)": "https://doi.org/10.1093/mnras/stab2586",
     "Vanden Berk et al. (2001)": "https://doi.org/10.1086/321167",
     "Wang et al. (2025)": "https://doi.org/10.3847/1538-4357/adc1ca",
