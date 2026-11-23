@@ -34,7 +34,7 @@
     Replaces ``AGNDisk`` + the modular AGN line components.
 
 ``AGNScatteredLight``
-    Scattered quasar light (Stepney et al. 2024): ``agn_f_scat`` times the pixel's
+    Scattered quasar light (Stepney et al. 2024): ``10**log_agn_f_scat`` times the pixel's
     intrinsic AGN spectrum, in channel ``agn_scattered``, unattenuated by default.
 """
 
@@ -1006,9 +1006,9 @@ class AGNScatteredLight(Stage):
     fits a reddened quasar as ``F = F_int 10^(-0.4 k(lambda) E(B-V)) + f_UV F_int``.
     Here, per pixel and in the rest frame::
 
-        L_nu,scat(lambda) = agn_f_scat * sum_c L_nu,c(lambda),   c in source_channels
+        L_nu,scat(lambda) = f_scat * sum_c L_nu,c(lambda),   c in source_channels
 
-    with ``L_nu,c`` the pixel's AGN channels as their emitters produced them (before
+    with ``f_scat = 10**log_agn_f_scat`` (default) or ``agn_f_scat``, ``L_nu,c`` the pixel's AGN channels as their emitters produced them (before
     any dust), in a new channel ``agn_scattered``. Strictly co-spatial: pixel j's
     scattered light is a fraction of pixel j's AGN and lives nowhere else. Grey (the
     same fraction at every wavelength, as in the paper, which keeps the disk shape).
@@ -1041,13 +1041,19 @@ class AGNScatteredLight(Stage):
         Output channel (default ``"agn_scattered"``). Another name needs its own
         ``DustAttenuation(channel_screens=...)`` entry, else the diffuse screen
         applies (with a warning).
-
-    Parameter ``agn_f_scat``: the scattered fraction (the paper's ``f_UV``; 4.5e-4
-    for ULASJ2315+0143). Default 0 (no scattered light); its prior is the user's.
+    fraction : {"log", "linear"}
+        ``"log"`` (default): parameter ``log_agn_f_scat`` = log10 of the scattered
+        fraction (the paper's ``f_UV``; 4.5e-4 for ULASJ2315+0143), default -10
+        (negligible). A TopHat prior on it is log-uniform in the fraction, keeps
+        exact prior draws available (they need Uniform/TopHat priors), gives the
+        sampler a coordinate in decades and a ContinuityPrior a width in dex;
+        ``LogUniform`` on the linear fraction would lose all three.
+        ``"linear"``: parameter ``agn_f_scat``, the fraction itself, default 0 (no
+        scattered light). Either prior is the user's.
     """
 
     def __init__(self, source_channels=("agn",), channel="agn_scattered",
-                 name="agn_scattered"):
+                 fraction="log", name="agn_scattered"):
         super().__init__(name=name)
         if isinstance(source_channels, str):
             source_channels = (source_channels,)
@@ -1056,12 +1062,15 @@ class AGNScatteredLight(Stage):
             raise ValueError("source_channels must name at least one channel")
         if channel in self.source_channels:
             raise ValueError(f"output channel '{channel}' is also a source channel")
+        if fraction not in ("linear", "log"):
+            raise ValueError("fraction must be 'linear' or 'log'")
+        self.fraction = fraction
         self.channel = channel
         self.channels = {channel: ChannelInfo("continuum", False)}
-        self.parameters = [Parameter(
-            "agn_f_scat", 0.0, "",
-            "scattered fraction of the intrinsic AGN spectrum (grey, unattenuated; "
-            "Stepney+24 f_UV)")]
+        doc = ("scattered fraction of the intrinsic AGN spectrum (grey, unattenuated; "
+               "Stepney+24 f_UV)")
+        self.parameters = [Parameter("agn_f_scat", 0.0, "", doc) if fraction == "linear"
+                           else Parameter("log_agn_f_scat", -10.0, "log10", "log10 " + doc)]
 
     def setup(self, model):
         names = [c.name for c in model.components]
@@ -1094,8 +1103,11 @@ class AGNScatteredLight(Stage):
         for ch in self.source_channels:
             v = ctx.lin(ch)
             total = v if total is None else total + v
-        return Output(continuum_lin={self.channel: p["agn_f_scat"][:, None] * total})
+        f = (p["agn_f_scat"] if self.fraction == "linear"
+             else xp.exp(p["log_agn_f_scat"] * LN10))
+        return Output(continuum_lin={self.channel: f[:, None] * total})
 
     def describe(self):
-        return (f"agn_f_scat x intrinsic {' + '.join(self.source_channels)} -> "
+        par = "agn_f_scat" if self.fraction == "linear" else "10**log_agn_f_scat"
+        return (f"{par} x intrinsic {' + '.join(self.source_channels)} -> "
                 f"'{self.channel}' (grey; Stepney+24)")

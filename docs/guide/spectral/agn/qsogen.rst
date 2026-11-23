@@ -148,7 +148,8 @@ towards us around the obscurer. `Stepney et al. (2024)`_ model it as
 
 with one grey fraction :math:`f_\text{UV}` and no dust on the scattered part.
 ``AGNScatteredLight`` adds this term per model pixel:
-``agn_f_scat`` times that pixel's intrinsic QSOGen SED (all of it: power law,
+the scattered fraction (parameter ``log_agn_f_scat``, its log10) times that
+pixel's intrinsic QSOGen SED (all of it: power law,
 hot dust and lines), in a channel ``agn_scattered``. It sits where the AGN is,
 never elsewhere. Put it after ``QSOGenAGN`` and before every stage:
 
@@ -158,11 +159,18 @@ never elsewhere. Put it after ``QSOGenAGN`` and before every stage:
        [SSPStars(basis="ssp", sfh=DelayedTauSFH()),
         NebularLines(), NebularContinuum(),
         QSOGenAGN(),
-        AGNScatteredLight(),              # agn_f_scat, channel "agn_scattered"
+        AGNScatteredLight(),              # log_agn_f_scat, channel "agn_scattered"
         DustAttenuation("salim18", birth="dust1",
                         screens={"agn": Screen("dust4", "temple21_qso")}),
         IGMAbsorption()],
        param_ties={"gas_logz": "logzsol"})
+
+``log_agn_f_scat`` defaults to −10 (negligible). A TopHat prior on it is
+log-uniform in the fraction and keeps exact prior draws available; a
+continuity prior on it has its width in dex. ``fraction="linear"`` fits the
+fraction itself instead (``agn_f_scat``, default 0); a ``LogUniform`` prior on
+that is the same density but disables exact prior draws and leaves the sampler
+a coordinate spanning decades.
 
 The scattered light is not counted in ``L_absorbed`` (scattering is not
 absorption). IGM absorption applies to it. To pass it through the host's

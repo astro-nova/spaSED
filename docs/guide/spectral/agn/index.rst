@@ -48,7 +48,7 @@ separate component, so you add only the pieces your data can see.
      - ``log_lagn_5500`` (+ optional shape parameters)
    * - :ref:`scattered light <qsogen-scattered>` (unreddened copy of the AGN)
      - ``AGNScatteredLight()``
-     - ``agn_f_scat``
+     - ``log_agn_f_scat`` (``agn_f_scat``)
 
 .. toctree::
    :hidden:

@@ -273,3 +273,86 @@ def test_transition_target_is_the_analytic_mixture():
     assert abs(tr["occupancy_at"](1.0) - 0.3) < 1e-9
     occ = [tr["occupancy_at"](b) for b in (0.25, 0.5, 0.75, 1.0)]
     assert np.all(np.diff(occ) > 0) and occ[1] < 0.5 * occ[-1], occ   # rises steeply toward the cold end
+
+
+def _typed_ladder(T=2000, N=12, p=0.8, seed=5):
+    """A ladder with a known front: replicas 0-5 (type H) may sit only at rungs <= 7, replicas 6-11 (type C) only at
+    rungs >= 4; a DEO swap is accepted with probability p if both replicas stay allowed, else 0. No replica can cross
+    the band [3, 8] (H never reaches 8, C never reaches 3), while the pairs inside it still swap often."""
+    rng = np.random.default_rng(seed)
+    typ = np.array([0] * 6 + [1] * 6)
+    lo, hi = np.array([0, 4]), np.array([7, N - 1])
+    rep = np.arange(N)
+    reps, swaps = [], []
+    for t in range(T):
+        a = np.full(N - 1, np.nan)
+        for k in range(t % 2, N - 1, 2):
+            i, j = rep[k], rep[k + 1]                                   # i moves up to k + 1, j down to k
+            ok = lo[typ[i]] <= k + 1 <= hi[typ[i]] and lo[typ[j]] <= k <= hi[typ[j]]
+            a[k] = p if ok else 0.0
+            if rng.uniform() < a[k]:
+                rep[k], rep[k + 1] = j, i
+        reps.append(rep.copy())
+        swaps.append(a)
+    return np.stack(reps), np.stack(swaps), typ
+
+
+def test_ladder_split_finds_a_known_front_and_its_lineages():
+    rep, swap, typ = _typed_ladder()
+    out = nr.ladder_split(rep, swap, n_null=4, seed=1)
+    top = out["bands"][0]
+    assert (top["a"], top["b"]) == (3, 8), out["bands"][:3]
+    assert top["p0"] < 1e-6 and out["null"][3, 8] > 10
+    assert out["obs"][4, 8] > 0 and out["obs"][3, 7] > 0                # the immediate sub-bands are traversed
+    by_rung, by_rep = nr.lineage_sides(rep, 3, 8)
+    seen = by_rep[-1] != 0
+    assert seen.sum() >= 10
+    np.testing.assert_array_equal(by_rep[-1][seen], np.where(typ[seen] == 0, -1, 1))
+    assert by_rung.shape == rep.shape
+
+
+def test_ladder_split_null_traverses_an_unblocked_ladder():
+    rng = np.random.default_rng(2)
+    T, N = 1500, 8
+    rep, reps, swaps = np.arange(N), [], []
+    for t in range(T):
+        a = np.full(N - 1, np.nan)
+        for k in range(t % 2, N - 1, 2):
+            a[k] = 0.7
+            if rng.uniform() < 0.7:
+                rep[[k, k + 1]] = rep[[k + 1, k]]
+        reps.append(rep.copy())
+        swaps.append(a)
+    out = nr.ladder_split(np.stack(reps), np.stack(swaps), n_null=4, seed=1)
+    assert out["obs"][0, N - 1] > 0                                    # the whole ladder is traversed
+    assert all(b["p0"] > 1e-3 for b in out["bands"])                    # no front
+
+
+def test_fixed_beta_chains_use_the_frozen_kernel_and_resume_exactly(tmp_path):
+    t = _linear_grid_target(tag="lin_nrpt_fixed")
+    tr = t["truth"]
+    st = nr.run_nrpt(t, _small_settings(n_production=50), init_theta=tr["mean"], verbose=0, progress=False)
+    N = len(st["betas"])
+    rungs = np.full(8, N - 1)
+    th0 = np.repeat(st["theta"][-1:], 8, axis=0)
+    ref = nr.run_fixed_beta(t, st, rungs, th0, 300, seed=4, verbose=0, progress=False)
+    assert ref["status"] == "done" and np.stack(ref["rec"]["V"]).shape == (300, 8)
+    X = np.stack(ref["rec"]["S"])                                       # summaries of the chains
+    assert X.shape[:2] == (300, 8)
+    assert np.mean(np.stack(ref["rec"]["accp"])) > 0.3                 # the frozen cold kernel moves
+    # the recorded V is the target's V of the recorded states
+    import jax
+    import jax.numpy as jnp
+    Vf = jax.jit(jax.vmap(t["V_theta"]))
+    np.testing.assert_allclose(np.asarray(Vf(jnp.asarray(ref["theta"]))), ref["V"], rtol=1e-5, atol=1e-4)
+    ck = str(tmp_path / "fixed.pkl")
+    for _ in range(100):                                                # stop / resume every 37 sweeps
+        part = nr.run_fixed_beta(t, st, rungs, th0, 300, seed=4, checkpoint_path=ck, verbose=0, progress=False,
+                                 stop_after_sweeps=37)
+        if part["status"] == "done":
+            break
+    assert part["status"] == "done" and part["sweep"] == 300
+    end = nr.run_fixed_beta(t, st, rungs, th0, 300, seed=4, checkpoint_path=ck, verbose=0, progress=False)
+    np.testing.assert_allclose(end["theta"], ref["theta"], atol=1e-6)
+    with pytest.raises(Exception):
+        nr.run_fixed_beta(t, st, rungs, th0, 301, seed=4, checkpoint_path=ck, verbose=0, progress=False)

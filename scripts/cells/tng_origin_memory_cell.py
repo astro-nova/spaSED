@@ -119,3 +119,93 @@ for q, n in enumerate(names_o):
 print(f"[O2] reference: with no memory the half-split rho scatters ~ +-{1 / np.sqrt(max(len(m1) - 1, 1)):.2f} (1 sd) "
       f"around 0; ACF ~ 0 at lags beyond the memory. tau in sweeps (batch means; underestimates when tau is "
       f"comparable to {T_o} / {int(np.sqrt(T_o))})")
+
+# %% [O3] (added after [O1] / [O2], 2026-11-23) the transition rungs: per-rung state fractions, and conversions between
+# the states along replica paths. A swap moves a state between betas without changing it, so a label change along a
+# replica's path is the LOCAL KERNEL's work (rung 0's fresh draw excluded). Label: "mean tage" below / above a
+# boundary at the largest gap of rung W_o[0]'s sample within its 5-95% range (run-derived; evaluation only).
+# Reading: conversions in both directions at the same betas -> the kernel mixes the states there (equilibrium-like);
+# young -> old only, or the two directions at clearly different betas (hysteresis) -> metastable states.
+q_t = idx_o["mean tage"]
+x_b = np.sort(S_o[:, W_o[0], q_t])
+lo_b, hi_b = np.percentile(x_b, [5, 95])
+xc = x_b[(x_b >= lo_b) & (x_b <= hi_b)]
+g_i = int(np.argmax(np.diff(xc)))
+bnd = 0.5 * (xc[g_i] + xc[g_i + 1])
+print(f"[O3] boundary mean tage {bnd:.3g} (largest gap {xc[g_i + 1] - xc[g_i]:.3g} at rung {W_o[0]}; sample range "
+      f"{x_b[0]:.3g}-{x_b[-1]:.3g})")
+for k in (W_o[0] - 2, W_o[0], W_o[0] + 2):
+    h, e = np.histogram(S_o[:, k, q_t], bins=20)
+    print(f"   rung {k} beta {b_o[k]:.3g}, mean tage histogram: "
+          + " ".join(f"{e0:.1f}:{hh}" for hh, e0 in zip(h, e[:-1]) if hh))
+young = S_o[:, :, q_t] < bnd                                              # (T, N) by rung
+fr = young.mean(axis=0)
+mixed = np.where((fr > 0) & (fr < 1))[0]
+show = sorted(set(range(max(1, mixed.min() - 1), min(N_o, mixed.max() + 2)))) if len(mixed) else []
+print(f"[O3] fraction young per rung (rungs with both states, +-1): " if len(mixed) else "[O3] no rung with both states")
+for k in show:
+    print(f"   rung {k:3d} beta {b_o[k]:8.3g}: young {fr[k]:.3f}")
+Sp = np.take_along_axis(S_o[:, :, q_t], pos_o, axis=1)                    # (T, n_rep) raw, along replica paths
+lab = Sp < bnd
+k_prev = pos_o[:-1]                                                       # the rung where sweep t's kernel acted
+chg = (lab[1:] != lab[:-1]) & (k_prev != 0)
+y2o = chg & lab[:-1]
+o2y = chg & ~lab[:-1]
+b_y2o, b_o2y = b_o[k_prev[y2o]], b_o[k_prev[o2y]]
+print(f"[O3] kernel conversions along replica paths: young -> old {y2o.sum()}, old -> young {o2y.sum()}; "
+      f"replicas with at least one of each: {int(np.sum(y2o.any(axis=0) & o2y.any(axis=0)))} of {N_o}")
+for nm, bb in (("young -> old", b_y2o), ("old -> young", b_o2y)):
+    if len(bb):
+        print(f"   {nm}: beta 5 / 50 / 95% {' / '.join(f'{v:.3g}' for v in np.percentile(bb, [5, 50, 95]))}")
+# dwell: consecutive sweeps a replica stays young while at rungs where the rung's young fraction is below 5%
+# (states carried colder than where they have weight; long dwells = metastability)
+cold_side = fr < 0.05
+runs, cur = [], np.zeros(N_o, int)
+for t in range(T_o):
+    on = lab[t] & cold_side[pos_o[t]]
+    ended = (~on) & (cur > 0)
+    runs.extend(cur[ended].tolist())
+    cur = np.where(on, cur + 1, 0)
+runs.extend(cur[cur > 0].tolist())
+if runs:
+    print(f"[O3] young states at rungs where young < 5%: {len(runs)} stays, length 50 / 90 / max "
+          f"{np.percentile(runs, 50):.0f} / {np.percentile(runs, 90):.0f} / {max(runs)} sweeps")
+else:
+    print("[O3] no young state seen at rungs where young < 5%")
+
+# %% [O3b] (added after [O3], 2026-11-23) conversions AT THE TRANSITION ONLY. [O3]'s counts were all at beta <= 1.1e-3,
+# where the prior spread of mean tage straddles the boundary (the label means nothing there). Transition rungs: colder
+# than the last all-young rung and with young > 0 (the per-rung histograms there are two clusters with a gap).
+# Episodes: a replica's consecutive stay inside the transition rungs; side of entry / exit (hot = from or to a hotter
+# rung) and label at entry / exit. Reading: label changes inside episodes (both directions) -> the kernel converts at
+# the transition; none, with young entering from the hot side and old from the cold side -> the states are carried in
+# by lineage (origin memory) and the transition rungs' proportions are set by swap traffic, not by local mixing.
+last_plateau = int(np.max(np.where(fr >= 1.0)[0]))
+trans_k = np.array([k for k in range(last_plateau + 1, N_o) if fr[k] > 0])
+print(f"[O3b] transition rungs {trans_k.min()}-{trans_k.max()} (beta {b_o[trans_k.min()]:.3g}-{b_o[trans_k.max()]:.3g})")
+in_t = np.isin(k_prev, trans_k)
+for k in trans_k:
+    m = k_prev == k
+    print(f"   rung {k:3d} beta {b_o[k]:8.3g}: young {fr[k]:.3f}; kernel conversions young -> old {int((y2o & m).sum())}, "
+          f"old -> young {int((o2y & m).sum())}")
+print(f"[O3b] in all transition rungs: young -> old {int((y2o & in_t).sum())}, old -> young {int((o2y & in_t).sum())} "
+      f"(distinct replicas {int(np.sum((chg & in_t).any(axis=0)))})")
+from collections import Counter
+ep = Counter()
+lo_t, hi_t = trans_k.min(), trans_k.max()
+for i in range(N_o):
+    p_, l_ = pos_o[:, i], lab[:, i]
+    t = 0
+    while t < T_o:
+        if lo_t <= p_[t] <= hi_t:
+            t0 = t
+            while t < T_o and lo_t <= p_[t] <= hi_t:
+                t += 1
+            ent = "start" if t0 == 0 else ("hot" if p_[t0 - 1] < lo_t else "cold")
+            ext = "end" if t == T_o else ("hot" if p_[t] < lo_t else "cold")
+            ep[(ent, "young" if l_[t0] else "old", "young" if l_[t - 1] else "old", ext)] += 1
+        else:
+            t += 1
+print("[O3b] episodes in the transition rungs: (entered from, label at entry, label at exit, left to): count")
+for key, c in sorted(ep.items(), key=lambda kv: -kv[1]):
+    print(f"   {key}: {c}")

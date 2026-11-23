@@ -492,9 +492,10 @@ AGN
    ``AGNBalmerContinuum`` and (unless ``narrow_lines=False``) ``AGNLines``.
    Guide: :doc:`/guide/spectral/agn/qsogen`.
 
-.. py:class:: AGNScatteredLight(source_channels=("agn",), channel="agn_scattered", name="agn_scattered")
+.. py:class:: AGNScatteredLight(source_channels=("agn",), channel="agn_scattered", fraction="log", name="agn_scattered")
 
-   Scattered quasar light (Stepney et al. 2024) (stage): ``agn_f_scat`` times
+   Scattered quasar light (Stepney et al. 2024) (stage): ``10**log_agn_f_scat``
+   (or ``agn_f_scat`` with ``fraction="linear"``) times
    the pixel's intrinsic (pre-dust) AGN continuum channels, grey, in channel
    ``agn_scattered``, which no dust screen attenuates by default. Strictly
    co-spatial with the AGN. Must precede every other stage; continuum source

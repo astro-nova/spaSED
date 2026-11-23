@@ -50,7 +50,8 @@ from ..utils.jax_dtype import float_dtype as _float_dtype
 from . import physical_kernel as pk
 from .jax_smc2 import SMCStop
 
-__all__ = ["NRPTSettings", "run_nrpt", "load_checkpoint", "nrpt_report", "round_trips", "tau_batch_means", "VERSION"]
+__all__ = ["NRPTSettings", "run_nrpt", "load_checkpoint", "nrpt_report", "round_trips", "tau_batch_means",
+           "ladder_split", "lineage_sides", "run_fixed_beta", "VERSION"]
 
 VERSION = "2026-11-23b"     # production from the last pilot (frozen ladder / metrics / steps); timing records
 
@@ -77,7 +78,7 @@ def tau_batch_means(x):
     m = x[:a * b].reshape(a, b).mean(axis=1)
     return float(b * np.var(m, ddof=1) / (2.0 * v))
 
-_R_REF, _R_INIT, _R_PILOT, _R_TUNED, _R_SWAP, _R_PROD = range(6)
+_R_REF, _R_INIT, _R_PILOT, _R_TUNED, _R_SWAP, _R_PROD, _R_FIXED, _R_NULL = range(8)
 
 
 @dataclasses.dataclass
@@ -422,6 +423,22 @@ def _swap(theta, V, rep, betas, parity, rng):
     return a
 
 
+def _compiled(target, s, space):
+    """The compiled kernel and V, cached on the target dict (scope = this target object; key = what they depend on),
+    so repeated runs on one target (seeds, variants, fixed-beta chains) compile once."""
+    from .scalable_metric import make_structured_ops
+    st_ = space["metric_parts"]["structure"]
+    cap = None if s.max_collisions is None else int(s.max_collisions)
+    cache_ = target.setdefault("_nrpt_compiled", {})
+    key_ = (float(s.divergence_threshold), cap, str(s.kind), int(s.patch))
+    if key_ not in cache_:
+        cache_[key_] = (pk.make_affine_kernel(space, s.divergence_threshold, cap, per_chain_metric=True,
+                                              per_chain_beta=True, ops_fn=make_structured_ops(st_, s.kind,
+                                                                                              int(s.patch))),
+                        jax.jit(jax.vmap(target["V_theta"])))
+    return cache_[key_]
+
+
 def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_budget=None, verbose=1,
              progress=True, stop_after_sweeps=None):
     """NRPT with the shared physical kernel on ``target`` (``smc_mutation.make_target`` / ``scene_target``: needs
@@ -433,7 +450,6 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     from tqdm.auto import tqdm
     from .smc_mutation import _space, pretune_update, pilot_step_limit, limit_step_distribution
     from ..fitting.jax_pt import _first_ladder, _respace_ladder, _nearest_slots
-    from .scalable_metric import make_structured_ops
     s = settings or NRPTSettings()
     ps = _pilot_settings()
     t_call = time.time()
@@ -443,17 +459,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     st_ = (space.get("metric_parts") or {}).get("structure")
     if st_ is None:
         raise ValueError("run_nrpt: the target has no metric_parts['structure'] (the scalable metric)")
-    cap = None if s.max_collisions is None else int(s.max_collisions)
-    # compiled kernel and V, cached on the target dict (scope = this target object; key = what they depend on), so
-    # repeated runs on one target (seeds, variants) compile once
-    cache_ = target.setdefault("_nrpt_compiled", {})
-    key_ = (float(s.divergence_threshold), cap, str(s.kind), int(s.patch))
-    if key_ not in cache_:
-        cache_[key_] = (pk.make_affine_kernel(space, s.divergence_threshold, cap, per_chain_metric=True,
-                                              per_chain_beta=True, ops_fn=make_structured_ops(st_, s.kind,
-                                                                                              int(s.patch))),
-                        jax.jit(jax.vmap(target["V_theta"])))
-    kern, V_fn = cache_[key_]
+    kern, V_fn = _compiled(target, s, space)
     d = int(target["ndim"])
     B = int(s.batch_size)
     n_summ = len(summary_names(target))
@@ -1015,3 +1021,190 @@ def nrpt_report(st, target=None, verbose=True):
             print(f"{nm:22s} {t['geyer']:9.1f} {t['tukey_hanning']:7.1f} {t['batch_means']:7.1f} {t['ess']:7.0f} "
                   f"{t['ess_per_hour']:10.2f} {t['ess_per_production_hour']:11.2f}")
     return out
+
+
+# ---------------------------------------------------------------------------
+# after a run: split detection (lineages) and fixed-beta chains with the frozen production kernel
+# (user 2026-11-23, options 1 and 2 of the TNG origin-memory finding; history)
+# ---------------------------------------------------------------------------
+
+def _band_sides(pos, a, b):
+    """Per replica and sweep, the side of band [a, b] it was last on: -1 (rung <= a, the hot side), +1 (rung >= b),
+    0 (not yet at either). ``pos`` (T, R): the rung of each replica. Returns (last side (T, R) int8, the number of
+    traversals: changes of the last side between -1 and +1, all replicas)."""
+    s = np.where(pos <= a, -1, np.where(pos >= b, 1, 0)).astype(np.int8)
+    T = len(s)
+    idx = np.maximum.accumulate(np.where(s != 0, np.arange(T)[:, None], -1), axis=0)
+    last = np.where(idx >= 0, np.take_along_axis(s, np.maximum(idx, 0), axis=0), 0).astype(np.int8)
+    return last, int(np.sum((last[1:] != last[:-1]) & (last[:-1] != 0)))
+
+
+def _positions(rep):
+    """(T, N) rung -> replica records to (T, R) replica -> rung."""
+    return np.argsort(np.asarray(rep, np.int64), axis=1)
+
+
+def _null_index_process(rep0, attempted, acc, rng):
+    """The replica index process with state-INDEPENDENT swaps: the run's DEO pattern (``attempted`` (T, N-1)) and
+    each pair accepted with its mean acceptance probability ``acc`` (N-1,). Returns rung -> replica records (T, N)."""
+    T, N = attempted.shape[0], len(rep0)
+    out = np.empty((T, N), np.int64)
+    rep = np.asarray(rep0, np.int64).copy()
+    out[0] = rep
+    for t in range(1, T):
+        ks = np.where(attempted[t] & (rng.uniform(size=N - 1) < acc))[0]       # one parity: disjoint pairs
+        r = rep.copy()
+        r[ks], r[ks + 1] = rep[ks + 1], rep[ks]
+        rep = r
+        out[t] = rep
+    return out
+
+
+def ladder_split(rep, swap, n_null=8, seed=0):
+    """Fronts in a ladder from the run's own records, without labels: a band of rungs [a, b] that no replica
+    traverses (from rung <= a to rung >= b or back) although state-independent swaps with the same pair acceptance
+    would traverse it often. ``rep`` (T, N): rung -> replica after each sweep; ``swap`` (T, N-1): swap acceptance
+    probabilities (NaN where not attempted), e.g. ``st["prod"]["rep"]`` / ``st["prod"]["swap"]``.
+
+    The null is the independent-swap index process (history §3.5's null; Syed et al.'s round-trip model): same DEO
+    pattern and initial arrangement, pair k accepted with its mean acceptance probability; ``n_null`` Monte Carlo
+    replicates (a precision setting) give the expected number of traversals of every band. A traversal of [a, b]
+    implies traversals of every sub-band, so the counts are monotone and a *minimal* zero band is one whose two
+    immediate sub-bands are traversed. Returns ``{"obs", "null", "p0"}`` ((N, N), entry [a, b] for a < b; p0 =
+    exp(-null), the Poisson chance of no traversal under the null) and ``"bands"``: the minimal zero bands sorted by
+    p0. Reading is the user's (no threshold here); a band with a tiny p0 is a front: the replicas on its two sides
+    are separate lineages (:func:`lineage_sides`)."""
+    rep = np.asarray(rep, np.int64)
+    swap = np.asarray(swap, np.float64)
+    T, N = rep.shape
+    attempted = np.isfinite(swap)
+    acc = np.nan_to_num(np.nanmean(np.where(attempted, swap, np.nan), axis=0), nan=0.0)
+
+    def counts(rp):
+        pos = _positions(rp)
+        c = np.full((N, N), -1, np.int64)
+        for a in range(N - 1):
+            for b in range(a + 1, N):
+                c[a, b] = _band_sides(pos, a, b)[1]
+        return c
+
+    obs = counts(rep)
+    rng = np.random.default_rng([int(seed), _R_NULL])
+    null = np.mean([counts(_null_index_process(rep[0], attempted, acc, rng)) for _ in range(int(n_null))], axis=0)
+    p0 = np.where(obs >= 0, np.exp(-np.maximum(null, 0.0)), np.nan)
+    bands = []
+    for a in range(N - 1):
+        for b in range(a + 1, N):
+            if obs[a, b] != 0:
+                continue
+            sub_hot = (b - 1 == a) or obs[a, b - 1] > 0
+            sub_cold = (a + 1 == b) or obs[a + 1, b] > 0
+            if sub_hot and sub_cold:
+                bands.append({"a": a, "b": b, "null": float(null[a, b]), "p0": float(p0[a, b])})
+    bands.sort(key=lambda d: d["p0"])
+    return {"obs": obs, "null": null, "p0": p0, "bands": bands, "pair_acceptance": acc, "sweeps": T}
+
+
+def lineage_sides(rep, a, b):
+    """The lineage of every rung's state for the band [a, b]: -1 if the replica holding it was last on the hot side
+    (rung <= a), +1 on the cold side (rung >= b), 0 not yet seen at either. Returns (T, N) by rung (and (T, R) by
+    replica)."""
+    rep = np.asarray(rep, np.int64)
+    last, _ = _band_sides(_positions(rep), a, b)
+    return np.take_along_axis(last, rep, axis=1), last
+
+
+def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=None, time_budget=None, verbose=1,
+                   progress=True, stop_after_sweeps=None):
+    """Chains at fixed rungs of a FINISHED NRPT run ``st``, each with exactly that rung's production kernel (its frozen
+    metric slot, rebuilt from the stored moments as on resume, and its frozen (eps, L) distribution), without swaps.
+    A diagnostic of the run's own kernel (e.g. does a state from one lineage persist or decay at a rung the other
+    lineage holds), not a sampler. ``rungs`` (C,) rung indices >= 1, ``theta0`` (C, d) starts. Counter-based random
+    streams (seed, sweep): a stopped call resumes exactly from ``checkpoint_path``. Per sweep: V, summaries,
+    acceptance probability, energy divergences. ``stop_after_sweeps`` (testing) stops this call after that many sweeps.
+    Returns the record dict (``status`` "done" / "stopped")."""
+    from tqdm.auto import tqdm
+    from .smc_mutation import _space
+    fields = {f.name for f in dataclasses.fields(NRPTSettings)}
+    s = NRPTSettings(**{k: v for k, v in st["settings"].items() if k in fields})
+    if st.get("status") != "done":
+        raise ValueError("run_fixed_beta: needs a finished run (frozen production kernel)")
+    rungs = np.asarray(rungs, int)
+    theta0 = np.asarray(theta0, np.float32)
+    if rungs.ndim != 1 or len(rungs) != len(theta0) or rungs.min() < 1 or rungs.max() >= len(st["betas"]):
+        raise ValueError("run_fixed_beta: rungs (C,) in 1..N-1 and theta0 (C, d)")
+    space = _space(target, False)
+    kern, V_fn = _compiled(target, s, space)
+    dtype = _float_dtype()
+    B = int(s.batch_size)
+    C = len(rungs)
+    betas = np.asarray(st["betas"], np.float64)
+    sig = (rungs.tolist(), int(seed), int(n_sweeps), float(np.sum(theta0, dtype=np.float64)))
+    fx = None
+    if checkpoint_path is not None and os.path.exists(checkpoint_path):
+        fx = load_checkpoint(checkpoint_path)
+        if fx.get("signature") != sig:
+            raise SMCStop("run_fixed_beta checkpoint: rungs, seed, sweeps or starts differ")
+        if fx["status"] == "done":
+            return fx
+    if fx is None:
+        fx = {"version": VERSION, "signature": sig, "rungs": rungs, "betas": betas[rungs], "theta0": theta0.copy(),
+              "theta": theta0.copy(), "V": _V_batched(V_fn, theta0, B, dtype), "sweep": 0, "status": "running",
+              "seconds": 0.0, "rec": {"V": [], "S": [], "accp": [], "ediv": []}}
+    for k in np.unique(rungs):
+        if st["dist"][k] is None:
+            raise ValueError(f"run_fixed_beta: rung {k} has no frozen step distribution")
+    metrics = _Metrics(space, s, st["betas"], st["slot_rung"], st["sources"], verbose=bool(verbose))
+    slots = np.asarray(st["slot_of"])[rungs]
+    t0 = time.time()
+    deadline = None if time_budget is None else t0 + float(time_budget)
+    bar = tqdm(total=int(n_sweeps), initial=fx["sweep"], desc="[nrpt fixed-beta]") if progress else None
+    n_call = 0
+    while fx["sweep"] < int(n_sweeps):
+        if (deadline is not None and time.time() > deadline) or (
+                stop_after_sweeps is not None and n_call >= int(stop_after_sweeps)):
+            break
+        n_call += 1
+        j = fx["sweep"]
+        rng = np.random.default_rng([int(s.seed), _R_FIXED, int(seed), j])
+        eps, L = np.zeros(C), np.ones(C, int)
+        for c, k in enumerate(rungs):
+            dk = st["dist"][k]
+            i = rng.choice(len(dk["p"]), p=dk["p"])
+            eps[c], L[c] = dk["eps"][i], dk["L"][i]
+        keys = _keys(s, (_R_FIXED, int(seed), j), C)
+        order = np.argsort(L, kind="stable")
+        out_all = None
+        th = fx["theta"]
+        for b0 in range(0, C, B):
+            ks = order[b0:b0 + B]
+            nb = len(ks)
+            pad = np.concatenate([ks, np.repeat(ks[-1:], B - nb)])
+            Md, cd = metrics.get(slots[pad])
+            out = kern(keys[pad], jnp.asarray(th[pad], dtype), jnp.asarray(eps[pad], dtype),
+                       jnp.asarray(L[pad], jnp.int32), jnp.int32(int(L[pad].max())),
+                       jnp.asarray(betas[rungs[pad]], dtype), Md, cd, jnp.zeros(1, dtype))
+            out = [np.asarray(o)[:nb] for o in out]
+            if out_all is None:
+                out_all = [np.zeros((C,) + o.shape[1:], o.dtype) for o in out]
+            for q, o in enumerate(out):
+                out_all[q][ks] = o
+        fx["theta"] = out_all[0].astype(np.float32)
+        fx["V"] = out_all[1].astype(np.float64)
+        fx["rec"]["V"].append(fx["V"].copy())
+        fx["rec"]["S"].append(_summaries(target, fx["theta"]).astype(np.float32))
+        fx["rec"]["accp"].append(np.clip(out_all[3].astype(np.float32), 0.0, 1.0))
+        fx["rec"]["ediv"].append(pk.energy_divergent(out_all))
+        fx["sweep"] = j + 1
+        if bar is not None:
+            bar.update(1)
+        if checkpoint_path is not None and fx["sweep"] % int(s.checkpoint_every) == 0:
+            fx["seconds"] += time.time() - t0
+            t0 = time.time()
+            _save(checkpoint_path, fx)
+    if bar is not None:
+        bar.close()
+    fx["seconds"] += time.time() - t0
+    fx["status"] = "done" if fx["sweep"] >= int(n_sweeps) else "stopped"
+    _save(checkpoint_path, fx)
+    return fx

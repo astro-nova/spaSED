@@ -395,13 +395,28 @@ def test_scattered_light_known_answer():
                                                                           xp=np)
     direct = run([QSOGenAGN(M_i=-26.0), _qso_dust(), labs], p)
     intrinsic = run([QSOGenAGN(M_i=-26.0)], p).lnu
-    out = run([QSOGenAGN(M_i=-26.0), AGNScatteredLight(), _qso_dust(), labs],
+    out = run([QSOGenAGN(M_i=-26.0), AGNScatteredLight(fraction="linear"), _qso_dust(), labs],
               {**p, "agn_f_scat": f})
     np.testing.assert_allclose(out.lnu, direct.lnu + f[:, None] * intrinsic,
                                rtol=RTOL64, atol=0)
     np.testing.assert_array_equal(out.lnu[0], direct.lnu[0])     # f = 0: no change
     np.testing.assert_allclose(out.quantities["labs.labs"], direct.quantities["labs.labs"],
                                rtol=RTOL64, atol=0)
+
+
+def test_scattered_light_log_fraction():
+    """fraction="log" (the default): log_agn_f_scat = log10 agn_f_scat gives the same
+    spectrum."""
+    from spased.spectral import AGNScatteredLight
+    f = np.array([4.5e-4, 0.1])
+    p = {"log_lagn_5500": np.array([10.0, 11.0]), "dust2": 0.3, "dust4": 2.0}
+    run = lambda frac, extra: ModelComponents(
+        [QSOGenAGN(M_i=-26.0), AGNScatteredLight(**frac), _qso_dust()],
+        wave=COARSE_GRID).evaluate({**p, **extra}, n_pix=2, xp=np).lnu
+    assert AGNScatteredLight().parameters[0].name == "log_agn_f_scat"
+    np.testing.assert_allclose(run({}, {"log_agn_f_scat": np.log10(f)}),
+                               run({"fraction": "linear"}, {"agn_f_scat": f}),
+                               rtol=1e-12, atol=0)
 
 
 def test_scattered_light_refusals():
