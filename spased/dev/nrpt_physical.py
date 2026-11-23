@@ -19,12 +19,16 @@ al.'s algorithm).
 - **Warmup:** rounds r = 1..n_rounds of 2^r sweeps (Syed et al.'s doubling). First half: pilot transitions (eps ~
   U(0, eps_max), L ~ U{1..L_max}, per rung; round 1 the published epsilon_initial / L_max_initial); second half:
   tuned transitions from the rung's categorical distribution (Buchholz et al.'s scores, the pilot-divergence step
-  limit). At the round's end, from its tuned half: Lambda = sum of pair rejections, N = ceil(2 Lambda) + 1 (D3,
-  Syed et al. via the Pigeons.jl docs), the ladder respaced to equal rejection, each rung's metric rebuilt from the
-  states its source rung held (kept when they give no positive-definite collective covariance), states and tuning
-  carried to the new rungs by nearest beta.
-- **Production:** everything frozen; per sweep V, swap acceptance, local acceptance, numerical rejections, collisions,
-  replica indices (round trips), every rung's summaries; the cold state every ``keep_every`` sweeps.
+  limit). At the end of every round but the last, from its tuned half: Lambda = sum of pair rejections, N =
+  ceil(2 Lambda) + 1 (D3, Syed et al. via the Pigeons.jl docs), the ladder respaced to equal rejection, each rung's
+  metric rebuilt from the states its source rung held (kept when they give no positive-definite collective
+  covariance), states and tuning carried to the new rungs by nearest beta.
+- **Production:** the last round's ladder, metric slots and step distributions, frozen TOGETHER (review 2026-11-23:
+  the steps were calibrated under exactly these metrics and temperatures; the last round's Lambda and the N it would
+  give are recorded, not applied). Per sweep: V, swap acceptance, local acceptance and acceptance probability,
+  squared jump, eps x L, numerical rejections, collisions, replica indices (round trips), every rung's summaries; the
+  cold state every ``keep_every`` sweeps. Time per phase is recorded by component (kernel, reference draw, swaps,
+  records, tuning, checkpoints) with kernel calls and padded slots per sweep.
 - **Stop / resume:** a wall budget per call, checked before every sweep; checkpoints at round ends, every
   ``checkpoint_every`` production sweeps and on stop. Random streams are counter-based (seed, round, sweep, purpose),
   so a resumed run continues exactly. Metrics are rebuilt from their sources on resume (not pickled: ~0.3 GB each).
@@ -34,6 +38,7 @@ import dataclasses
 import os
 import pickle
 import time
+import warnings
 from typing import Optional
 
 import numpy as np
@@ -44,9 +49,32 @@ from ..utils.jax_dtype import float_dtype as _float_dtype
 from . import physical_kernel as pk
 from .jax_smc2 import SMCStop
 
-__all__ = ["NRPTSettings", "run_nrpt", "load_checkpoint", "nrpt_report", "round_trips", "VERSION"]
+__all__ = ["NRPTSettings", "run_nrpt", "load_checkpoint", "nrpt_report", "round_trips", "tau_batch_means", "VERSION"]
 
-VERSION = "2026-11-20a"     # metric slots (per rung or bands), resident, L-sorted batches
+VERSION = "2026-11-23a"     # production freezes the last round's ladder / metrics / steps together; timing records
+
+_TIME_KEYS = ("ref", "kernel", "swap", "record", "tune", "ckpt")
+
+
+def _time_bucket():
+    """Per-phase cost record: seconds by component, sweeps, kernel calls, padded slots, summed lockstep."""
+    return {**{k: 0.0 for k in _TIME_KEYS}, "n": 0, "calls": 0, "padded": 0, "lockstep": 0.0}
+
+
+def tau_batch_means(x):
+    """Autocorrelation time of one chain ``x`` (P,) by non-overlapping batch means, in the convention of
+    ``smc_mutation.tau_geyer_ims`` (tau = v_inf / (2 Var); an uncorrelated chain has 1/2). Batch size
+    b = floor(sqrt(P)) (Flegal & Jones 2010, the n^(1/2) rule); valid for nonreversible kernels (no reversibility
+    assumption, unlike Geyer's initial sequences). NaN when undefined (fewer than 2 batches, constant chain)."""
+    x = np.asarray(x, np.float64).reshape(-1)
+    P = len(x)
+    b = int(np.floor(np.sqrt(P)))
+    a = P // b if b >= 1 else 0
+    v = float(np.var(x, ddof=1)) if P > 1 else np.nan
+    if a < 2 or not np.isfinite(v) or v <= 0:
+        return np.nan
+    m = x[:a * b].reshape(a, b).mean(axis=1)
+    return float(b * np.var(m, ddof=1) / (2.0 * v))
 
 _R_REF, _R_INIT, _R_PILOT, _R_TUNED, _R_SWAP, _R_PROD = range(6)
 
@@ -463,11 +491,13 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             st["buf"] = {"pilot": {k: [] for k in ("eps", "L", "dH", "acc", "j2", "ediv")},
                          "mom": {"n": np.zeros(N), "sx": np.zeros((N, d)), "sa": np.zeros((N, k_col)),
                                  "saa": np.zeros((N, k_col, k_col))},
-                         "swap": [], "acc": [], "ediv": [], "cap": [],
+                         "swap": [], "acc": [], "ediv": [], "cap": [], "accp": [], "j2": [], "T": [],
+                         "time": {"pilot": _time_bucket(), "tuned": _time_bucket()},
                          "transfer0": st["transfer_seconds"], "t0": st["seconds"]}
         if prod and st["prod"] is None:
             st["prod"] = {"V": [], "swap": [], "acc": [], "ediv": [], "cap": [], "coll": [], "maxd": [], "rep": [],
-                          "S": [], "cold": [], "transfer0": st["transfer_seconds"], "t0": st["seconds"]}
+                          "S": [], "cold": [], "accp": [], "j2": [], "T": [], "time": _time_bucket(),
+                          "transfer0": st["transfer_seconds"], "t0": st["seconds"]}
         if bar is None and progress:
             bar = tqdm(total=n_r, initial=st["sweep"], desc=f"[nrpt] {'production' if prod else f'round {r}'} (N {N})")
         if st["sweep"] >= n_r:                                     # ---- end of a round / of production
@@ -482,8 +512,9 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 return st
             st["seconds"] += time.time() - t_unit                  # this round's sweeps, before its record
             t_unit = time.time()
-            metrics = None                                         # release the old slots before the new build
-            st, metrics = _end_round(target, space, s, st, None, _respace_ladder, _nearest_slots, verbose)
+            if st["round"] < int(s.n_rounds):
+                metrics = None                                     # release the old slots before the new build
+            st, metrics = _end_round(target, space, s, st, metrics, _respace_ladder, _nearest_slots, verbose)
             st["seconds"] += time.time() - t_unit
             t_unit = time.time()
             _save(checkpoint_path, st)
@@ -497,6 +528,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         j = st["sweep"]
         pilot = (not prod) and j < n_pil
         tag = (_R_PROD, j) if prod else ((_R_PILOT if pilot else _R_TUNED), r, j)
+        tb = st["prod"]["time"] if prod else st["buf"]["time"]["pilot" if pilot else "tuned"]
+        t_c = time.perf_counter()
         rng = _rng(s, *tag)
         # (eps, L) per rung
         eps = np.zeros(N)
@@ -517,7 +550,9 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         keys = _keys(s, tag, N)
         out_all = None
         t_sweep = time.perf_counter()
+        tb["ref"] += t_sweep - t_c                                  # (eps, L) draws + rung 0's exact draw and V
         order = 1 + np.argsort(L[1:], kind="stable")                # rungs by L: less lockstep waste per call
+        ls_sweep = []
         for b0 in range(0, N - 1, B):
             ks = order[b0:b0 + B]
             nb = len(ks)
@@ -527,7 +562,9 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                        jnp.asarray(L[pad], jnp.int32), jnp.int32(int(L[pad].max())),
                        jnp.asarray(betas[pad], dtype), Md, cd, jnp.zeros(1, dtype))
             out = [np.asarray(o)[:nb] for o in out]                   # synchronizes: kernel time ends here
-            prof["lockstep"].append(float(np.sum(L[ks])) / (B * float(L[pad].max())))
+            ls_sweep.append(float(np.sum(L[ks])) / (B * float(L[pad].max())))
+            tb["calls"] += 1
+            tb["padded"] += B - nb
             if out_all is None:
                 out_all = [np.zeros((N,) + o.shape[1:], o.dtype) for o in out]
             for q, o in enumerate(out):
@@ -538,6 +575,10 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         ediv = pk.energy_divergent(out_all)
         ediv[0] = False
         dt_sweep = time.perf_counter() - t_sweep
+        prof["lockstep"].extend(ls_sweep)
+        tb["kernel"] += dt_sweep
+        tb["lockstep"] += float(np.mean(ls_sweep))
+        tb["n"] += 1
         prof["sweep"] += dt_sweep
         prof["transfer"] += metrics.transfer_seconds
         prof["n"] += 1
@@ -546,15 +587,27 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         bn[1] += 1
         st["transfer_seconds"] += metrics.transfer_seconds
         metrics.transfer_seconds = 0.0
+        t_c = time.perf_counter()
         a = _swap(theta, V, rep, betas, j % 2, _rng(s, _R_SWAP, *tag))
+        tb["swap"] += time.perf_counter() - t_c
         if not np.all(np.isfinite(V)):
             stop("stopped: non-finite V")
             return st
+        t_c = time.perf_counter()
+        # per transition: acceptance probability, the PROPOSAL's squared jump in z (0 for cap / boundary rejections;
+        # acc_prob x jump2 is the expected squared jump, the pilot score's numerator), integration time eps x L
+        accp = np.clip(out_all[3].astype(np.float32), 0.0, 1.0)
+        j2 = out_all[4].astype(np.float32)
+        TL = (eps * L).astype(np.float32)
+        accp[0], j2[0], TL[0] = 1.0, np.nan, np.nan                  # rung 0: an exact draw, no trajectory
         if prod:
             P = st["prod"]
             P["V"].append(V.copy())
             P["swap"].append(a)
             P["acc"].append(out_all[5].astype(bool))
+            P["accp"].append(accp)
+            P["j2"].append(j2)
+            P["T"].append(TL)
             P["ediv"].append(ediv)
             P["cap"].append(out_all[10].astype(bool))
             P["coll"].append(out_all[7].astype(np.int32))
@@ -563,6 +616,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             P["S"].append(_summaries(target, theta).astype(np.float32))
             if j % int(s.keep_every) == 0:
                 P["cold"].append(theta[-1].copy())
+            tb["record"] += time.perf_counter() - t_c
         else:
             bu = st["buf"]
             if pilot:
@@ -579,8 +633,13 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 mo["saa"][1:] += ac[:, :, None] * ac[:, None, :]
                 bu["swap"].append(a)
                 bu["acc"].append(out_all[5].astype(bool))
+                bu["accp"].append(accp)
+                bu["j2"].append(j2)
+                bu["T"].append(TL)
                 bu["ediv"].append(ediv)
                 bu["cap"].append(out_all[10].astype(bool))
+            tb["record"] += time.perf_counter() - t_c
+            t_c = time.perf_counter()
             if pilot and j == n_pil - 1:                            # end of the pilot half: per-rung distributions
                 pil = {kk: np.stack(v) for kk, v in bu["pilot"].items()}     # (n_pil, N)
                 for k in range(1, N):
@@ -600,6 +659,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                     st["dist"][k] = dk
                     st["eps_max"][k] = float(info["eps_next"])
                     st["L_max"][k] = int(info["L_max_next"])
+                tb["tune"] += time.perf_counter() - t_c
         st["sweep"] = j + 1
         n_sweeps_call += 1
         if bar is not None:
@@ -607,11 +667,31 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         if prod and st["sweep"] % int(s.checkpoint_every) == 0:
             st["seconds"] += time.time() - t_unit
             t_unit = time.time()
+            t_c = time.perf_counter()
             _save(checkpoint_path, st)
+            tb["ckpt"] += time.perf_counter() - t_c
+
+
+def _mean_rows(rows, N):
+    """Per-rung mean over the recorded transitions (NaN-aware), or NaNs when none were recorded."""
+    if not rows:
+        return np.full(N, np.nan)
+    with np.errstate(invalid="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)             # all-NaN columns (rung 0) -> NaN
+        return np.nanmean(np.stack(rows).astype(np.float64), axis=0)
+
+
+def _movement(rows_accp, rows_j2, N):
+    """Per-rung mean expected squared jump acc_prob x jump2 (in z; the pilot score's numerator)."""
+    if not rows_accp:
+        return np.full(N, np.nan)
+    return _mean_rows([a * b for a, b in zip(rows_accp, rows_j2)], N)
 
 
 def _end_round(target, space, s, st, metrics, respace, nearest, verbose):
-    """Ladder, metrics and tuning for the next round from this round's tuned half."""
+    """Ladder, metrics and tuning for the next round from this round's tuned half. After the LAST round nothing is
+    rebuilt or respaced: production keeps the ladder, metric slots and step distributions that were calibrated
+    together in that round (review 2026-11-23); ``metrics`` is returned unchanged."""
     bu = st["buf"]
     betas = st["betas"]
     N = len(betas)
@@ -623,14 +703,33 @@ def _end_round(target, space, s, st, metrics, respace, nearest, verbose):
     acc = np.mean(np.stack(bu["acc"]), axis=0) if bu["acc"] else np.full(N, np.nan)
     rec = {"round": st["round"], "N": N, "betas": betas.copy(), "rejection": rej, "Lambda": Lam,
            "local_acceptance": acc,
+           "acc_prob": _mean_rows(bu.get("accp", []), N),
+           "movement": _movement(bu.get("accp", []), bu.get("j2", []), N),
+           "realised_T": _mean_rows(bu.get("T", []), N),
            "energy_div": np.mean(np.stack(bu["ediv"]), axis=0) if bu["ediv"] else None,
            "cap": np.mean(np.stack(bu["cap"]), axis=0) if bu["cap"] else None,
            "mean_eps": [None if d_ is None else float(d_["p"] @ d_["eps"]) for d_ in st["dist"]],
            "mean_L": [None if d_ is None else float(d_["p"] @ d_["L"]) for d_ in st["dist"]],
+           # E[eps L] under the categorical distribution (not E[eps] E[L]; review 2026-11-23)
+           "mean_T": [None if d_ is None else float(d_["p"] @ (np.asarray(d_["eps"]) * np.asarray(d_["L"])))
+                      for d_ in st["dist"]],
+           "time": bu.get("time"),
            "transfer_seconds": st["transfer_seconds"] - bu["transfer0"],
            "seconds": st["seconds"] - bu["t0"]}
     last = st["round"] >= int(s.n_rounds)
     N_new = max(3, int(np.ceil(2.0 * Lam)) + 1)                   # D3
+    if last:                                                        # ---- freeze for production (no rebuild)
+        rec.update(N_next=N, N_proposed=N_new, metric_fallbacks=0, build_seconds=0.0, frozen=True)
+        st["rep"] = np.arange(N)                                    # replica labels reset at production start
+        st["rounds"].append(rec)
+        st["buf"] = None
+        st["sweep"] = 0
+        st["phase"] = "production"
+        if verbose:
+            print(f"[nrpt] round {rec['round']} (last): N {N}, Lambda {Lam:.2f} (would give N {N_new}; not applied: "
+                  f"production keeps this round's ladder, metrics and steps), mean pair rejection {np.mean(rej):.2f}, "
+                  f"local acceptance {np.nanmean(acc):.2f}, {rec['seconds']:.0f} s")
+        return st, metrics
     new = respace(betas, rej, N_new)
     mp = nearest(new, betas)
     mo = bu["mom"]
@@ -660,10 +759,7 @@ def _end_round(target, space, s, st, metrics, respace, nearest, verbose):
     st["rounds"].append(rec)
     st["buf"] = None
     st["sweep"] = 0
-    if last:
-        st["phase"] = "production"
-    else:
-        st["round"] += 1
+    st["round"] += 1
     if verbose:
         print(f"[nrpt] round {rec['round']}: N {N} -> {len(new)}, Lambda {Lam:.2f}, mean pair rejection "
               f"{np.mean(rej):.2f}, local acceptance {np.nanmean(acc):.2f}, metric fallbacks {n_fb}, builds "
@@ -671,18 +767,54 @@ def _end_round(target, space, s, st, metrics, respace, nearest, verbose):
     return st, metrics
 
 
+def _time_lines(tb, label, N, B):
+    """One line of a phase's cost per sweep by component (None when the phase has no timing record)."""
+    if not tb or not tb.get("n"):
+        return None
+    n = tb["n"]
+    parts = ", ".join(f"{k} {tb[k] / n:.2f}" for k in _TIME_KEYS)
+    tot = sum(tb[k] for k in _TIME_KEYS) / n
+    return (f"  {label:16s} {n:5d} sweeps, {tot:6.2f} s per sweep ({parts}); kernel calls {tb['calls'] / n:.1f} per "
+            f"sweep, padded slots {tb['padded'] / max(tb['calls'] * B, 1):.1%}, lockstep {tb['lockstep'] / n:.2f}")
+
+
 def nrpt_report(st, target=None, verbose=True):
-    """Rounds table; production: round trips, swap rejection, cold-rung tau / ESS per total hour of V and the
-    summaries, numerical reliability, transfer share. Returns a dict."""
-    from .smc_mutation import tau_geyer_ims
-    out = {"rounds": [{k: r_[k] for k in ("round", "N", "Lambda", "N_next", "metric_fallbacks", "build_seconds",
-                                          "transfer_seconds", "seconds")} for r_ in st["rounds"]]}
+    """Rounds table with each round's cost by phase (pilot / tuned half: kernel, reference draw, swaps, records,
+    tuning, checkpoints; kernel calls, padding, lockstep) and the warmup / production split; production: round trips,
+    swap rejection, per-rung acceptance probability, E[eps L] and expected squared jump, numerical reliability,
+    cold-rung tau by three estimators (Geyer's initial monotone sequence, reversible kernels only; Tukey-Hanning
+    spectral; batch means, both valid for nonreversible kernels) and ESS per total / production hour from the largest
+    of the three. Older checkpoints without the timing / movement records report what they have. Returns a dict."""
+    from .smc_mutation import tau_geyer_ims, tau_tukey_hanning
+    B = int(st["settings"].get("batch_size", 16))
+    out = {"rounds": [{k: r_.get(k) for k in ("round", "N", "Lambda", "N_next", "N_proposed", "metric_fallbacks",
+                                              "build_seconds", "transfer_seconds", "seconds", "time", "frozen")}
+                      for r_ in st["rounds"]]}
+    P = st.get("prod")
+    warm_s = sum(float(r_["seconds"]) + float(r_["build_seconds"]) for r_ in st["rounds"])
+    if P:                                       # exact: the total time when production started (all of warmup)
+        warm_s = float(P["t0"])
+    out["warmup_hours"] = warm_s / 3600
     if verbose:
         for r_ in out["rounds"]:
-            print(f"round {r_['round']:2d}: N {r_['N']:4d} -> {r_['N_next']:4d}, Lambda {r_['Lambda']:7.2f}, "
-                  f"{r_['seconds'] / 60:6.1f} min (builds {r_['build_seconds'] / 60:.1f}, transfers "
-                  f"{r_['transfer_seconds'] / 60:.1f}), metric fallbacks {r_['metric_fallbacks']}")
-    P = st.get("prod")
+            fr = f" (frozen for production; Lambda would give N {r_['N_proposed']})" if r_.get("frozen") else ""
+            print(f"round {r_['round']:2d}: N {r_['N']:4d} -> {r_['N_next']:4d}{fr}, Lambda {r_['Lambda']:7.2f}, "
+                  f"{2 ** int(r_['round'])} sweeps, {r_['seconds'] / 60:6.1f} min (builds {r_['build_seconds'] / 60:.1f}, "
+                  f"transfers {r_['transfer_seconds'] / 60:.1f}), metric fallbacks {r_['metric_fallbacks']}")
+            tr_ = r_.get("time") or {}
+            for ph in ("pilot", "tuned"):
+                ln = _time_lines(tr_.get(ph), f"{ph} half", r_["N"], B)
+                if ln:
+                    print(ln)
+            if tr_:
+                acc_s = sum(tr_[ph][k] for ph in ("pilot", "tuned") for k in _TIME_KEYS)
+                print(f"  {'unattributed':16s} {(r_['seconds'] - acc_s) / 60:.1f} min of the round's "
+                      f"{r_['seconds'] / 60:.1f} (Python overhead, progress bar)")
+        n_w = sum(2 ** int(r_["round"]) for r_ in st["rounds"])
+        print(f"warmup: {n_w} sweeps, {out['warmup_hours']:.2f} h incl. builds (rounds' share: "
+              + ", ".join(f"{r_['round']}: {(r_['seconds'] + r_['build_seconds']) / max(warm_s, 1e-9):.0%}"
+                          for r_ in out["rounds"]) + "; per-round minutes before 2026-11-22 recorded 0 for rounds "
+              "finished within one call)")
     if not P or not P["V"]:
         return out
     N = len(st["betas"])
@@ -698,37 +830,55 @@ def nrpt_report(st, target=None, verbose=True):
     names = ["V"] + (summary_names(target) if target is not None else [f"s{i}" for i in range(S.shape[2])])
     taus = {}
     for q, nm in enumerate(names):
-        x = Vc if q == 0 else S[:, -1, q - 1]
-        t = tau_geyer_ims(x[None, :].astype(np.float64))
-        ess = n / (2 * t) if np.isfinite(t) and t > 0 else np.nan
-        taus[nm] = (t, ess / hrs, ess / hrs_p)
+        x = (Vc if q == 0 else S[:, -1, q - 1]).astype(np.float64)
+        tg, tth, tbm = tau_geyer_ims(x[None, :]), tau_tukey_hanning(x[None, :]), tau_batch_means(x)
+        fin = [t for t in (tg, tth, tbm) if np.isfinite(t) and t > 0]
+        tmax = max(fin) if fin else np.nan
+        ess = n / (2 * tmax) if np.isfinite(tmax) else np.nan
+        taus[nm] = {"geyer": tg, "tukey_hanning": tth, "batch_means": tbm, "ess": ess, "ess_per_hour": ess / hrs,
+                    "ess_per_production_hour": ess / hrs_p}
     acc_r = np.mean(np.stack(P["acc"]), axis=0)
     so, sr = np.asarray(st["slot_of"]), np.asarray(st["slot_rung"])
     shared = [k for k in range(1, N) if np.sum(so == so[k]) > 1]
-    if shared:                                                      # metric mismatch check: band edges vs middles
+    if shared:                                                      # band edges vs middles (acceptance only)
         mid = [k for k in shared if sr[so[k]] == k]
         edge = [k for k in shared if sr[so[k]] != k]
         out["band_acceptance"] = {"middle": float(np.mean(acc_r[mid])), "edge": float(np.mean(acc_r[edge])),
                                   "n_slots": int(len(sr))}
+    mean_T = [np.nan if d_ is None else float(d_["p"] @ (np.asarray(d_["eps"]) * np.asarray(d_["L"])))
+              for d_ in st["dist"]]
     out.update(production_sweeps=n, total_hours=hrs, production_hours=hrs_p, round_trips=trips,
                cap_per_rung=np.mean(np.stack(P["cap"]), axis=0), Lambda=float(np.sum(rej)),
-               rejection=rej, cold=taus, local_acceptance=np.mean(np.stack(P["acc"]), axis=0),
+               rejection=rej, cold=taus, local_acceptance=acc_r,
+               acc_prob=_mean_rows(P.get("accp", []), N), mean_T=np.asarray(mean_T),
+               movement=_movement(P.get("accp", []), P.get("j2", []), N),
                energy_div=float(np.mean(np.stack(P["ediv"]))), cap=float(np.mean(np.stack(P["cap"]))),
                max_collisions_per_drift=int(np.max(np.stack(P["maxd"]))),
-               transfer_hours=(st["transfer_seconds"] - P["transfer0"]) / 3600)
+               transfer_hours=(st["transfer_seconds"] - P["transfer0"]) / 3600, production_time=P.get("time"))
     if verbose:
-        print(f"production {n} sweeps, N {N}, {hrs:.2f} h in all ({hrs_p:.2f} h production); round trips {trips} "
-              f"(replica labels reset at production start: ~N (2 + 4 Lambda) sweeps per replica trip); Lambda "
+        print(f"production {n} sweeps, N {N}, {hrs:.2f} h in all ({out['warmup_hours']:.2f} h warmup incl. builds, "
+              f"{hrs_p:.2f} h production); round trips {trips} (replica labels reset at production start); Lambda "
               f"{out['Lambda']:.2f}; pair rejection {np.round(rej, 2).tolist()}")
-        print(f"local acceptance {np.round(out['local_acceptance'], 2).tolist()}; energy div {out['energy_div']:.2%},"
-              f" cap {out['cap']:.2%}, max collisions per drift {out['max_collisions_per_drift']}; metric transfers "
-              f"{out['transfer_hours']:.2f} h of production")
+        ln = _time_lines(P.get("time"), "production", N, B)
+        if ln:
+            print(ln)
+            acc_s = sum(P["time"][k] for k in _TIME_KEYS)
+            print(f"  {'unattributed':16s} {(hrs_p * 3600 - acc_s) / 60:.1f} min of production's {hrs_p * 60:.1f}")
+        print(f"local acceptance (realised) {np.round(acc_r, 2).tolist()}")
+        if P.get("accp"):
+            print(f"acceptance probability {np.round(out['acc_prob'], 2).tolist()}")
+            print(f"expected squared jump in z (acc_prob x jump2) {np.round(out['movement'], 3).tolist()}")
+        print(f"E[eps L] of the frozen step distributions {np.round(out['mean_T'], 3).tolist()}")
+        print(f"energy div {out['energy_div']:.2%}, cap {out['cap']:.2%}, max collisions per drift "
+              f"{out['max_collisions_per_drift']}; metric transfers {out['transfer_hours']:.2f} h of production")
         print(f"cap rejections per rung {np.round(out['cap_per_rung'], 3).tolist()}")
         if out.get("band_acceptance"):
             ba = out["band_acceptance"]
             print(f"metric bands: {ba['n_slots']} slots; local acceptance at band middles {ba['middle']:.3f}, at "
-                  f"band edges {ba['edge']:.3f} (a clear gap: the shared metric fits the edges worse)")
-        print(f"{'cold rung':22s} {'tau':>8s} {'ESS/h all':>10s} {'ESS/h prod':>11s}")
-        for nm, (t, e, ep) in taus.items():
-            print(f"{nm:22s} {t:8.1f} {e:10.2f} {ep:11.2f}")
+                  f"band edges {ba['edge']:.3f} (lower at the edges would mean the shared metric fits them worse)")
+        print(f"{'cold rung':22s} {'tau Geyer':>9s} {'tau TH':>7s} {'tau BM':>7s} {'ESS':>7s} {'ESS/h all':>10s} "
+              f"{'ESS/h prod':>11s}   (ESS from the largest tau; Geyer assumes reversibility)")
+        for nm, t in taus.items():
+            print(f"{nm:22s} {t['geyer']:9.1f} {t['tukey_hanning']:7.1f} {t['batch_means']:7.1f} {t['ess']:7.0f} "
+                  f"{t['ess_per_hour']:10.2f} {t['ess_per_production_hour']:11.2f}")
     return out

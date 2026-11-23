@@ -67,6 +67,62 @@ def test_known_answer_on_the_linear_grid_target():
     assert rep["production_sweeps"] == 300 and np.isfinite(rep["Lambda"])
     assert len(st["rounds"]) == 5 and st["rounds"][-1]["N_next"] == len(st["betas"])
     assert st["betas"][0] == 0.0 and st["betas"][-1] == 1.0 and np.all(np.diff(st["betas"]) > 0)
+    # the report's new records: three tau estimators, movement / E[eps L] per rung, timing by phase
+    c = rep["cold"]["V"]
+    assert all(k in c for k in ("geyer", "tukey_hanning", "batch_means", "ess"))
+    assert np.all(np.isfinite(rep["acc_prob"][1:])) and np.all(rep["movement"][1:] >= 0)
+    assert np.all(np.isfinite(rep["mean_T"][1:]))
+    tp = rep["production_time"]
+    assert tp["n"] == 300 and tp["calls"] == 300 * -(-(len(st["betas"]) - 1) // 8) and tp["kernel"] > 0
+    assert all(r_["time"]["tuned"]["n"] == 2 ** r_["round"] // 2 for r_ in st["rounds"])
+    assert 0 < rep["warmup_hours"] < rep["total_hours"]
+
+
+def test_production_freezes_the_last_rounds_ladder_metrics_and_steps(tmp_path):
+    """Review 2026-11-23: production must run the (eps, L) distributions with the metrics and temperatures they
+    were calibrated under. Stop inside the last round's tuned half (its step distributions set), snapshot, finish."""
+    t = _linear_grid_target(tag="lin_nrpt_freeze")
+    s = _small_settings(n_rounds=3, n_production=12)                # rounds of 2, 4, 8 sweeps; round 3's pilot ends at 10
+    ck = str(tmp_path / "freeze.pkl")
+    mid = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
+                      stop_after_sweeps=11)
+    assert mid["phase"] == "pilot" and mid["round"] == 3 and mid["sweep"] == 5      # tuned half of the last round
+    snap = nr.load_checkpoint(ck)                                   # an independent copy of the state
+    end = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False)
+    assert end["status"] == "done"
+    last = end["rounds"][-1]
+    assert last["round"] == 3 and last.get("frozen") and last["N_next"] == last["N"] == len(end["betas"])
+    np.testing.assert_array_equal(end["betas"], snap["betas"])
+    np.testing.assert_array_equal(end["betas"], last["betas"])
+    np.testing.assert_array_equal(np.asarray(end["slot_of"]), np.asarray(snap["slot_of"]))
+    for (k1, x1), (k2, x2) in zip(end["sources"], snap["sources"]):
+        assert k1 == k2
+        for a, b in zip(x1, x2):
+            np.testing.assert_array_equal(a, b)
+    for d1, d2 in zip(end["dist"], snap["dist"]):
+        assert (d1 is None) == (d2 is None)
+        if d1 is not None:
+            for kk in d2:
+                np.testing.assert_array_equal(d1[kk], d2[kk])
+
+
+def test_tau_estimators_on_ar1_known_answers():
+    """AR(1) x_t = phi x_{t-1} + sqrt(1 - phi^2) e_t: integrated time (1 + phi) / (1 - phi), i.e. tau = that / 2 in
+    this convention (an uncorrelated chain has 1/2). Batch means and Tukey-Hanning (nonreversible-valid) and Geyer."""
+    from spased.dev.smc_mutation import tau_geyer_ims, tau_tukey_hanning
+    rng = np.random.default_rng(11)
+    n = 200_000
+    for phi in (0.0, 0.8):
+        e = rng.standard_normal(n)
+        x = np.empty(n)
+        x[0] = e[0]
+        c = np.sqrt(1.0 - phi ** 2)
+        for i in range(1, n):
+            x[i] = phi * x[i - 1] + c * e[i]
+        tau = 0.5 * (1.0 + phi) / (1.0 - phi)
+        for est in (nr.tau_batch_means(x), tau_tukey_hanning(x[None, :]), tau_geyer_ims(x[None, :])):
+            assert abs(est / tau - 1.0) < 0.25, (phi, est, tau)
+    assert np.isnan(nr.tau_batch_means(np.ones(100))) and np.isnan(nr.tau_batch_means(np.zeros(1)))
 
 
 def test_exact_stop_and_resume(tmp_path):
