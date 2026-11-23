@@ -524,6 +524,7 @@ DEFAULT_CHANNEL_SCREENS = {
     "agn_broad": ("diffuse", "agn"),     # broad-line region: seen like the disk
     "agn_feii": ("diffuse", "agn"),
     "agn_balmer": ("diffuse", "agn"),
+    "agn_scattered": (),      # AGNScatteredLight: unattenuated, as Stepney+24
 }
 
 #: screen name -> the L_absorbed_* bucket it feeds (task 3.1 split); screens

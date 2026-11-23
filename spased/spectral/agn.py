@@ -32,20 +32,25 @@
     power-law continuum, hot-dust blackbody and the emission-line templates
     (broad + narrow lines, Fe II, Balmer continuum) in one channel ``agn``.
     Replaces ``AGNDisk`` + the modular AGN line components.
+
+``AGNScatteredLight``
+    Scattered quasar light (Stepney et al. 2024): ``agn_f_scat`` times the pixel's
+    intrinsic AGN spectrum, in channel ``agn_scattered``, unattenuated by default.
 """
 
 import os
 
 import numpy as np
 
-from .base import (Emitter, Parameter, ChannelInfo, Output, Derived, LN10, LN_FLOOR, matmul,
-                   safe_log)
+from .base import (Emitter, Stage, Parameter, ChannelInfo, Output, Derived, LN10, LN_FLOOR,
+                   matmul, safe_log)
 from ..sources.constants import lightspeed
 
 __all__ = ["AGNDisk", "AGNLines", "AGNTorus", "RICHARDSON14_LINES",
            "temple21_template", "DEFAULT_TORUS_TABLE", "VANDENBERK01_BROAD_LINES",
            "AGNBroadLines", "bl_nl_param", "AGNBalmerContinuum", "AGNFeII",
-           "AGNTorusTable", "QSOGenAGN", "qsogen_table", "DEFAULT_QSOGEN_TABLE"]
+           "AGNTorusTable", "QSOGenAGN", "qsogen_table", "DEFAULT_QSOGEN_TABLE",
+           "AGNScatteredLight"]
 
 DEFAULT_TORUS_TABLE = os.path.join(os.path.dirname(__file__), "data",
                                    "agn_torus_nenkova08.npz")
@@ -992,3 +997,105 @@ class QSOGenAGN(Emitter):
         if "agn_lbol_disk" in getattr(self, "consumed", ()):
             quantities["agn_lbol_disk"] = amp * self._pl_integral(s1, s2, s3, xp)
         return Output(continuum_lin={self.channel: lnu}, quantities=quantities)
+
+
+class AGNScatteredLight(Stage):
+    """Scattered quasar light: an unattenuated grey copy of the pixel's intrinsic AGN.
+
+    The blue component of Stepney et al. (2024, arXiv:2408.10403, model 3.2.1), which
+    fits a reddened quasar as ``F = F_int 10^(-0.4 k(lambda) E(B-V)) + f_UV F_int``.
+    Here, per pixel and in the rest frame::
+
+        L_nu,scat(lambda) = agn_f_scat * sum_c L_nu,c(lambda),   c in source_channels
+
+    with ``L_nu,c`` the pixel's AGN channels as their emitters produced them (before
+    any dust), in a new channel ``agn_scattered``. Strictly co-spatial: pixel j's
+    scattered light is a fraction of pixel j's AGN and lives nowhere else. Grey (the
+    same fraction at every wavelength, as in the paper, which keeps the disk shape).
+
+    * No dust screen applies to ``agn_scattered`` by default
+      (``DEFAULT_CHANNEL_SCREENS``), as in the paper; it is therefore not part of
+      ``L_absorbed`` (scattering is not absorption). Host dust on the scattered
+      light is a choice the paper does not make:
+      ``DustAttenuation(channel_screens={"agn_scattered": ("diffuse",)})``; it then
+      counts in ``L_absorbed`` like every attenuated channel.
+    * IGM absorption (a stage after this one) applies to it like to every channel.
+    * With :class:`QSOGenAGN` the default source ``agn`` is the whole QSOGen SED
+      (power law, hot dust, broad and narrow lines, Fe II, Balmer continuum), i.e.
+      the paper's copy of the intrinsic SED. With the modular AGN components, list
+      the continuum channels to scatter, e.g. ``("agn", "agn_feii", "agn_balmer")``;
+      line channels (:class:`AGNBroadLines`) are not supported.
+    * ``Screen.f_unobscured`` gives ``f + (1-f) e^-tau`` per screen. For an AGN
+      behind a single screen that is this model up to a renaming (amplitude x
+      ``1 + f``, ``f -> f / (1 + f)``); behind the default two screens (``diffuse``
+      and ``agn``) the two forms differ. This component is the paper's form.
+
+    Must come before every other stage in the component list: it copies the
+    channels before dust and IGM.
+
+    Parameters
+    ----------
+    source_channels : str or tuple of str
+        Continuum channels of the intrinsic AGN (default ``("agn",)``).
+    channel : str
+        Output channel (default ``"agn_scattered"``). Another name needs its own
+        ``DustAttenuation(channel_screens=...)`` entry, else the diffuse screen
+        applies (with a warning).
+
+    Parameter ``agn_f_scat``: the scattered fraction (the paper's ``f_UV``; 4.5e-4
+    for ULASJ2315+0143). Default 0 (no scattered light); its prior is the user's.
+    """
+
+    def __init__(self, source_channels=("agn",), channel="agn_scattered",
+                 name="agn_scattered"):
+        super().__init__(name=name)
+        if isinstance(source_channels, str):
+            source_channels = (source_channels,)
+        self.source_channels = tuple(source_channels)
+        if not self.source_channels:
+            raise ValueError("source_channels must name at least one channel")
+        if channel in self.source_channels:
+            raise ValueError(f"output channel '{channel}' is also a source channel")
+        self.channel = channel
+        self.channels = {channel: ChannelInfo("continuum", False)}
+        self.parameters = [Parameter(
+            "agn_f_scat", 0.0, "",
+            "scattered fraction of the intrinsic AGN spectrum (grey, unattenuated; "
+            "Stepney+24 f_UV)")]
+
+    def setup(self, model):
+        names = [c.name for c in model.components]
+        for ch in self.source_channels:
+            if ch not in model.channels:
+                raise ValueError(f"{self.name}: source channel '{ch}' is not produced by any "
+                                 f"component; channels: {list(model.channels)}")
+            owner, info = model.channels[ch]
+            if owner == self.name:
+                raise ValueError(f"{self.name}: cannot scatter its own channel '{ch}'")
+            if info.kind != "continuum":
+                raise NotImplementedError(
+                    f"{self.name}: '{ch}' is a line channel; only continuum channels "
+                    "can be scattered")
+            if info.attenuated:
+                raise ValueError(f"{self.name}: '{ch}' is attenuated by its emitter; the "
+                                 "scattered copy needs the intrinsic spectrum")
+        me = names.index(self.name)
+        early = [c.name for c in model.components[:me] if c.kind == "stage"]
+        if early:
+            raise ValueError(f"{self.name}: stages {early} come before it; put it before "
+                             "every other stage (it copies the intrinsic AGN channels)")
+
+    def __call__(self, p, q, ctx, xp):
+        missing = [ch for ch in self.source_channels if ch not in ctx.continuum]
+        if missing:
+            raise RuntimeError(f"{self.name}: channels {missing} not evaluated before it "
+                               "(their emitter runs after a stage)")
+        total = None
+        for ch in self.source_channels:
+            v = ctx.lin(ch)
+            total = v if total is None else total + v
+        return Output(continuum_lin={self.channel: p["agn_f_scat"][:, None] * total})
+
+    def describe(self):
+        return (f"agn_f_scat x intrinsic {' + '.join(self.source_channels)} -> "
+                f"'{self.channel}' (grey; Stepney+24)")

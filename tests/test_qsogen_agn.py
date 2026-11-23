@@ -372,3 +372,45 @@ def test_jax_matches_numpy_and_gradients_finite(mode, case):
     grads = jax.grad(loss)(vals)
     for n, g in zip(names, grads):
         assert np.all(np.isfinite(np.asarray(g))), n
+
+
+# ---------------------------------------------------------------------------
+# AGNScatteredLight (Stepney et al. 2024): F = F_int e^-tau + f F_int, per pixel
+# ---------------------------------------------------------------------------
+
+def _qso_dust():
+    return DustAttenuation("calzetti", screens={"agn": Screen("dust4", "temple21_qso")})
+
+
+def test_scattered_light_known_answer():
+    """Total = the attenuated QSOGen SED + agn_f_scat x the intrinsic one, pixel by pixel;
+    the scattered channel sees no dust and does not change L_absorbed."""
+    from spased.spectral import AGNScatteredLight, Derived
+    wave = COARSE_GRID
+    f = np.array([0.0, 4.5e-4, 0.1])
+    p = {"log_lagn_5500": np.array([10.0, 11.0, 9.5]), "dust2": 0.3, "dust4": 2.0}
+    labs = Derived(lambda p, q, xp: {"labs": q["L_absorbed"]}, requires=["L_absorbed"],
+                   outputs_quantities=["labs"], name="labs")
+    run = lambda comps, params: ModelComponents(comps, wave=wave).evaluate(params, n_pix=3,
+                                                                          xp=np)
+    direct = run([QSOGenAGN(M_i=-26.0), _qso_dust(), labs], p)
+    intrinsic = run([QSOGenAGN(M_i=-26.0)], p).lnu
+    out = run([QSOGenAGN(M_i=-26.0), AGNScatteredLight(), _qso_dust(), labs],
+              {**p, "agn_f_scat": f})
+    np.testing.assert_allclose(out.lnu, direct.lnu + f[:, None] * intrinsic,
+                               rtol=RTOL64, atol=0)
+    np.testing.assert_array_equal(out.lnu[0], direct.lnu[0])     # f = 0: no change
+    np.testing.assert_allclose(out.quantities["labs.labs"], direct.quantities["labs.labs"],
+                               rtol=RTOL64, atol=0)
+
+
+def test_scattered_light_refusals():
+    from spased.spectral import AGNScatteredLight, AGNLines
+    with pytest.raises(ValueError, match="before every other stage"):
+        ModelComponents([QSOGenAGN(), _qso_dust(), AGNScatteredLight()], wave=COARSE_GRID)
+    with pytest.raises(ValueError, match="not produced"):
+        ModelComponents([QSOGenAGN(channel="qso"), AGNScatteredLight()], wave=COARSE_GRID)
+    with pytest.raises(NotImplementedError, match="line channel"):
+        ModelComponents([QSOGenAGN(narrow_lines=False), AGNLines(normalization="disk"),
+                         AGNScatteredLight(source_channels=("agn", "agn_lines"))],
+                        wave=COARSE_GRID)
