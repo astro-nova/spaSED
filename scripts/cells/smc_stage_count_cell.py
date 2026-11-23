@@ -50,6 +50,29 @@ for lo_, hi_ in zip(edges[:-1], edges[1:]):
     se = np.interp(hi_, b_a1, cum_e) - np.interp(lo_, b_a1, cum_e)
     sg = np.interp(hi_, b_a1, cum_g) - np.interp(lo_, b_a1, cum_g)
     print(f"  beta {lo_:g}-{hi_:g}: empirical {se:6.1f} stages, Gaussian {sg:6.1f}")
+# variation across time blocks of the production run (review 2026-11-23): the same calculation per quarter of the
+# sweeps; the answer is CONDITIONAL on the configurations the checkpoint represents (its global coverage is unverified)
+blk = np.array_split(np.arange(n_sw), 4)
+tot_b = []
+for ib in blk:
+    lw_ = np.full(len(ib), -np.log(len(ib)))
+    def se_(v, lw=lw_):
+        if cess_fraction(lw, v, 1.0) >= ESS_TARGET:
+            return 1.0
+        lo, hi = 0.0, 1.0
+        for _ in range(200):
+            mid = 0.5 * (lo + hi)
+            if mid <= lo or mid >= hi:
+                break
+            lo, hi = (mid, hi) if cess_fraction(lw, v, mid) >= ESS_TARGET else (lo, mid)
+        return lo
+    de_ = 1.0 / np.array([se_(Vp[ib, k]) for k in range(N_a1)])
+    dg_ = Vp[ib].std(axis=0, ddof=1) / np.sqrt(-np.log(ESS_TARGET))
+    tot_b.append((float(np.sum(0.5 * (de_[1:] + de_[:-1]) * np.diff(b_a1))),
+                  float(np.sum(0.5 * (dg_[1:] + dg_[:-1]) * np.diff(b_a1)))))
+print("[A1] per quarter of the production sweeps (empirical / Gaussian): "
+      + "; ".join(f"{e:.0f} / {g:.0f}" for e, g in tot_b)
+      + "  -- conditional on the configurations the NRPT checkpoint represents")
 print(f"{'rung':>4s} {'beta':>9s} {'sd(V)':>9s} {'step emp':>10s} {'step Gauss':>10s} {'emp/Gauss':>9s}")
 for k in list(range(0, N_a1, max(1, N_a1 // 16))) + [N_a1 - 1]:
     print(f"{k:4d} {b_a1[k]:9.3g} {sdV[k]:9.3g} {d_emp[k]:10.3g} {d_gau[k]:10.3g} {d_emp[k] / d_gau[k]:9.2f}")
