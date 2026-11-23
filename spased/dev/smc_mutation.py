@@ -67,7 +67,7 @@ __all__ = ["SMCSettings", "make_target", "scene_target", "run_smc", "final_popul
            "median_regression_slope", "pretune_update", "pilot_step_limit", "limit_step_distribution",
            "replay_stage", "ALGORITHM_VERSION"]
 
-ALGORITHM_VERSION = "2026-11-17c"
+ALGORITHM_VERSION = "2026-11-23a"   # pooled autocovariance divided by M P (Dau & Chopin §4.3); was M (P - k)
 
 _SWITCHES = {"metric": ("diagonal", "structured", "collective", "affine_dense", "affine_scalable"),
              "variance": ("geyer_ims", "tukey_hanning"),
@@ -291,14 +291,16 @@ class SMCSettings:
 
 def mchain_autocovariance(X):
     """Autocovariances ``gamma_k``, k = 0..P-1, pooled over M chains ``X`` ``(M, P)`` around the overall mean
-    (Dau & Chopin 2022, §4.3): ``gamma_k = sum_m sum_t xc[m, t] xc[m, t + k] / (M (P - k))``."""
+    (Dau & Chopin 2022, §4.3, as displayed there): ``gamma_k = sum_m sum_t xc[m, t] xc[m, t + k] / (M P)``.
+    (Before ALGORITHM_VERSION 2026-11-23a this divided by M (P - k), a deviation from the paper; corrected
+    2026-11-23 after checking the paper's formula.)"""
     X = np.asarray(X, dtype=np.float64)
     M, P = X.shape
     xc = X - X.mean()
     n = 1 << int(np.ceil(np.log2(2 * P)))
     f = np.fft.rfft(xc, n=n, axis=1)
     acf = np.fft.irfft(f * np.conj(f), n=n, axis=1)[:, :P].sum(axis=0)
-    return acf / (M * (P - np.arange(P)))
+    return acf / (M * P)
 
 
 def _tau(v, gamma0):

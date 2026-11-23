@@ -906,3 +906,14 @@ def test_probe_records_each_stage_and_changes_nothing():
     assert [r["probe"]["beta_new"] for r in a["records"]] == [r["beta_new"] for r in a["records"]] == calls
     assert all(r["probe"]["n_seeds"] == 64 and 0.0 <= r["probe"]["w_pos"] <= 1.0 for r in a["records"])
     assert all(r["probe"] is None for r in b["records"])
+
+
+def test_pooled_autocovariance_is_the_papers_formula():
+    """Dau & Chopin (2022) §4.3: gamma_q = (1 / (M P)) sum_m sum_{p <= P - q} (x_mp - mu)(x_m,p+q - mu), mu the mean
+    of all M P states (corrected 2026-11-23; before, the lag sums were divided by M (P - q))."""
+    from spased.dev.smc_mutation import mchain_autocovariance
+    X = np.random.default_rng(3).standard_normal((7, 11)) + np.arange(7)[:, None] * 0.3
+    M, P = X.shape
+    xc = X - X.mean()
+    brute = np.array([np.sum(xc[:, :P - q] * xc[:, q:]) / (M * P) for q in range(P)])
+    np.testing.assert_allclose(mchain_autocovariance(X), brute, rtol=1e-12, atol=1e-14)

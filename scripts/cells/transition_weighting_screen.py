@@ -5,9 +5,10 @@ experiment). CPU. Component labels are evaluation tools only: nothing here feeds
   step-rule screen, 4096 production sweeps. Records: the cold rung's component history (crossings both ways,
   occupancy by time block), every rung's component history (occupancy per rung against the APPROXIMATE
   ``occupancy_at(beta)``), round trips, moments.
-- ``smc``: standalone waste-free SMC (the toy's affine_scalable settings without the toy's region monitor: physical
-  reflective coordinates, M1 metric, pilot-divergence step limit, collision cap ndim; chain-length monitor V +
-  collective), 5 independent runs at M = 256 and at M = 512 (review: the baseline and a doubling; experimental sizes,
+- ``smc``: standalone waste-free SMC (the toy's affine_scalable kernel settings: physical reflective coordinates, M1
+  metric, pilot-divergence step limit, collision cap ndim; chain-length monitor "V", Dau & Chopin's published rule,
+  after the "V+collective" extension's tau grew with P on this target; a wall cap per run, --smc-budget-min, as a
+  budget), 5 independent runs at M = 256 and at M = 512 (review: the baseline and a doubling; experimental sizes,
   not a sufficiency claim). Records per stage (``run_smc(probe=)``): the narrow component's weight before resampling,
   particles and selected seeds in it, (1 - p)^M, distinct roots in it; losses (no seed while represented) and
   rediscoveries (represented again after a stage without seeds); the final occupancy, moments, log Z vs exact.
@@ -94,7 +95,7 @@ def run_nrpt_one(t, init, seed, progress=True):
             **_moments(np.stack(P["cold"]), tr)}
 
 
-def run_smc_one(t, seed, M, progress=True):
+def run_smc_one(t, seed, M, progress=True, budget_s=None):
     from spased.dev import smc_mutation as sm
     tr = t["truth"]
 
@@ -107,15 +108,22 @@ def run_smc_one(t, seed, M, progress=True):
                 "seeds_c2": int(c2[np.asarray(seeds)].sum()), "p_no_seed": float((1.0 - p) ** M),
                 "roots_c2": int(len(np.unique(np.asarray(roots)[c2])))}
 
+    # chain-length monitor "V": Dau & Chopin's published rule (phi = log G_t, i.e. V; §4.4); the screen's first
+    # attempt used this project's "V+collective" extension, whose "mean s" tau grew ~P/3 per doubling (history
+    # 2026-11-23). Estimator: ALGORITHM_VERSION 2026-11-23a (the paper's M P normalization).
     s = sm.SMCSettings(seed=seed, n_seeds=M, batch_size=256, coordinates="physical_reflective",
-                       metric="affine_scalable", scalable_kind="m1", chain_length_monitor="V+collective",
+                       metric="affine_scalable", scalable_kind="m1", chain_length_monitor="V",
                        max_collisions="ndim", step_limit="pilot_divergence")
     t0 = time.time()
     # plain lines, no redrawn bar: one per committed stage and one per chain-length doubling
-    st = sm.run_smc(t, s, verbose=1 if progress else 0, progress=False, probe=probe)
+    st = sm.run_smc(t, s, verbose=1 if progress else 0, progress=False, probe=probe, time_budget=budget_s)
     wall = time.time() - t0
     if st["status"] != "done":
-        return {"method": f"smc{M}", "seed": seed, "M": M, "status": st["status"], "wall_s": wall}
+        pend = st.get("pending") or {}
+        return {"method": f"smc{M}", "seed": seed, "M": M, "status": st["status"], "wall_s": wall,
+                "monitor": "V", "beta_reached": float(st["beta"]), "stages": len(st["records"]),
+                "pending_P_target": pend.get("P_target"), "pending_taus": pend.get("taus"),
+                "stage_probe": [r_["probe"] for r_ in st["records"]]}
     pop = sm.final_population(st)
     th = np.asarray(pop["theta"], np.float64)
     occ = float(_c2_from_s(th[:, 0], tr).mean())
@@ -128,7 +136,8 @@ def run_smc_one(t, seed, M, progress=True):
         pt = r_["pretuning"] or {}
         mL = (pt.get("step_limit") or {}).get("selected_mean_L", pt.get("selected_mean_L", np.nan))
         steps += M * ((pt.get("L_max", 0) + 1) / 2.0 + (r_["P"] - 1) * mL)
-    return {"method": f"smc{M}", "seed": seed, "M": M, "status": "done", "wall_s": wall, "steps_approx": steps,
+    return {"method": f"smc{M}", "seed": seed, "M": M, "status": "done", "monitor": "V", "wall_s": wall,
+            "steps_approx": steps,
             "stages": len(st["records"]), "occupancy": occ, "occupancy_true": tr["p2"],
             "log_Z": float(st["log_Z"]), "log_Z_true": float(tr["log_Z"]),
             "log_Z_error": float(st["log_Z"] - tr["log_Z"]), "n_losses": len(lost),
@@ -160,7 +169,7 @@ def probe_timing(args):
           f"~{proj / 60:.1f} min (+ one compilation)")
     for M in SMC_M:
         s = sm.SMCSettings(seed=SEEDS[0], n_seeds=M, batch_size=256, coordinates="physical_reflective",
-                           metric="affine_scalable", scalable_kind="m1", chain_length_monitor="V+collective",
+                           metric="affine_scalable", scalable_kind="m1", chain_length_monitor="V",
                            max_collisions="ndim", step_limit="pilot_divergence")
         t0 = time.time()
         print(f"[probe] SMC M {M} (cap {args.probe_budget_s:.0f} s) ...", flush=True)
@@ -190,7 +199,8 @@ def run(args):
             continue
         print(f"[run] {method} seed {seed}: started ({len([1 for f in os.listdir(args.out) if f.endswith('.json')])}"
               f" of {len(jobs)} runs done; elapsed {(time.time() - t_all) / 60:.1f} min)", flush=True)
-        res = run_nrpt_one(t, init, seed) if method == "nrpt" else run_smc_one(t, seed, M)
+        res = (run_nrpt_one(t, init, seed) if method == "nrpt"
+               else run_smc_one(t, seed, M, budget_s=60.0 * args.smc_budget_min))
         with open(p, "w") as f:
             json.dump(res, f, default=float)
         print(f"[run] {method} seed {seed}: {res['wall_s']:.0f} s (elapsed {(time.time() - t_all) / 60:.1f} min)",
@@ -216,7 +226,9 @@ def report(args):
               f"{sum(bool(r.get('checks_pass')) for r in sel)} of {len(sel)}")
         for r in sel:
             if r.get("status", "done") != "done":
-                print(f"  seed {r['seed']}: {r['status']}")
+                print(f"  seed {r['seed']}: {r['status']} after {r['wall_s']:.0f} s at beta {r.get('beta_reached', 0):.3g} "
+                      f"({r.get('stages')} stages; pending P target {r.get('pending_P_target')}, taus "
+                      f"{r.get('pending_taus')})")
                 continue
             base = (f"  seed {r['seed']}: occupancy {r['occupancy']:.3f}, max|z| {r['max_abs_z']:.2f}, sd ratio "
                     f"{r['sd_ratio_min']:.2f}-{r['sd_ratio_max']:.2f}, wall {r['wall_s']:.0f} s, ")
@@ -300,6 +312,9 @@ def main():
     ap.add_argument("--what", nargs="+", default=["nrpt", "smc"], choices=["nrpt", "smc"])
     ap.add_argument("--out", default=os.path.join(os.getcwd(), "transition_weighting_screen"))
     ap.add_argument("--probe-budget-s", type=float, default=300.0, help="probe: wall cap per SMC run (cost only)")
+    ap.add_argument("--smc-budget-min", type=float, default=10.0,
+                    help="wall cap per SMC run in minutes (a budget, not a statistical setting; a run hitting it is "
+                         "reported as stopped with the beta reached)")
     args = ap.parse_args()
     {"probe": probe_timing, "run": run, "report": report}[args.step](args)
 
