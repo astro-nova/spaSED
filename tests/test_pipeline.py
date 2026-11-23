@@ -352,6 +352,36 @@ def toy(tmp_path, monkeypatch):
     return _make_scene(tmp_path, monkeypatch, ["logmass", "tage", "tau", "logzsol", "dust2"])
 
 
+def test_custom_init_map_overrides_the_start(toy, tmp_path):
+    """Stage 3's custom_init_map (2026-11-23): its entries replace those parameters in the start (a map, or one
+    value for a whole spatial field), are validated against the prior, and are refused with method='custom'."""
+    from spased.fitting import (BasicConfig, PipelineConfig, SamplingConfig, prepare_model, fit_integrated,
+                                initialize_model)
+    model, obs, sm = toy
+    wd = str(tmp_path / "pipe_map")
+    cfg = PipelineConfig(BasicConfig(workdir=wd, refine_amplitudes=False), SamplingConfig.from_dict(SMOKE))
+    prepared = prepare_model(obs, model=model, workdir=wd, emulator="none", config=cfg)
+    integ = fit_integrated(prepared, source=None)
+    lay = model.layout
+    shp = tuple(lay.spec("dust2").shape)
+    lo, hi = (np.asarray(x, float).reshape(shp) for x in lay.field_bounds("dust2"))
+    frac = np.linspace(0.0, 1.0, int(np.prod(shp))).reshape(shp)
+    dmap = lo + (0.25 + 0.5 * frac) * (hi - lo)                       # a varying map inside the prior
+    tval = float(np.mean(lay.field_bounds("tage")))
+    init = initialize_model(prepared, integ, method="configured",
+                            custom_init_map={"dust2": dmap, "tage": tval}, config=cfg)
+    got = lay.unpack(init.original[-1], xp=np)
+    np.testing.assert_allclose(got["dust2"], dmap)
+    np.testing.assert_allclose(np.ravel(got["tage"]), tval)
+    assert init.selection["custom_init_map"] == ["dust2", "tage"]
+    with pytest.raises(ValueError):
+        initialize_model(prepared, integ, method="configured", custom_init_map={"dust2": hi.max() + 1.0},
+                         config=cfg, rerun=True)
+    with pytest.raises(ValueError):
+        initialize_model(prepared, integ, method="custom", init_values={}, custom_init_map={"dust2": dmap},
+                         config=cfg, rerun=True)
+
+
 def test_pipeline_single_region_with_resume(toy, tmp_path, monkeypatch):
     """Six stages; exploration stops (simulated) and resumes; one region,
     weight 1, every exploration sweep stored and referenced; saved results

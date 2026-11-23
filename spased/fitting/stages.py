@@ -553,8 +553,37 @@ def _custom_theta(model, values):
     return np.asarray(lay.pack(params), float)
 
 
+def _apply_init_map(model, theta, custom_init_map):
+    """``theta`` with the entries of ``custom_init_map`` replaced (spatial ones as ``(n_y, n_x[, N])``
+    arrays or one value for the whole map; shared ones as values), validated like ``init_values``."""
+    lay = model.layout
+    params = {k: np.array(v, float, copy=True) for k, v in lay.unpack(np.asarray(theta, float),
+                                                                       xp=np).items()}
+    for name, val in custom_init_map.items():
+        spec = lay.spec(name)
+        v = np.asarray(val, float)
+        if spec.spatial and v.size == 1:
+            v = np.full(spec.shape, float(v.ravel()[0]))
+        elif spec.spatial and v.shape != tuple(spec.shape):
+            raise ValueError(f"custom_init_map[{name!r}]: shape {v.shape}; the model grid needs "
+                             f"{tuple(spec.shape)} or one value (no resampling is done)")
+        elif not spec.spatial:
+            if v.size != spec.size:
+                raise ValueError(f"custom_init_map[{name!r}]: {v.size} values; {name!r} has "
+                                 f"{spec.size}")
+            v = v.reshape(spec.shape)
+        if not np.all(np.isfinite(v)):
+            raise ValueError(f"custom_init_map[{name!r}]: non-finite values")
+        lo, hi = (np.asarray(b, float).reshape(spec.shape) for b in lay.field_bounds(name))
+        if np.any((v < lo) | (v > hi)):
+            raise ValueError(f"custom_init_map[{name!r}]: values outside the prior "
+                             f"[{lo.min():.4g}, {hi.max():.4g}] (in {spec.units or 'its units'})")
+        params[name] = v
+    return np.asarray(lay.pack(params), float)
+
+
 def initialize_model(model_result, integrated_result=None, *, method="dynesty_best_fit",
-                     init_values=None, config=None, rerun=False):
+                     init_values=None, custom_init_map=None, config=None, rerun=False):
     """Stage 3: the starting state(s) of the sampler.
 
     Methods
@@ -573,6 +602,15 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
         ``(n_y, n_x[, N])`` arrays), or a list of such dicts.
     ``"configured"``
         The model's ``init`` values.
+
+    ``custom_init_map`` (with ``"dynesty_*"`` or ``"configured"``): a dict of
+    free parameters whose values replace those of every start before
+    refinement (spatial ones as ``(n_y, n_x[, N])`` arrays or one value for the
+    whole map; shared ones as values), e.g. ``{"log_lagn_5500": agn_map}`` to
+    place the AGN light instead of the lifted total / n_pix. These parameters
+    are not lifted from the integrated sample (so its value for them can lie
+    outside the per-pixel prior). Amplitude entries are still refined with
+    ``refine_amplitudes``.
 
     Every start is validated (shapes, finite values, prior support) before
     refinement; ``BasicConfig.refine_amplitudes=False`` keeps supplied
@@ -595,6 +633,15 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
         _check_previous(integrated_result, IntegratedResult, "initialize_model")
     if method == "custom" and init_values is None:
         raise ValueError("method='custom' needs init_values")
+    if custom_init_map is not None:
+        if method == "custom":
+            raise ValueError("custom_init_map: with method='custom', put the values in init_values")
+        if not isinstance(custom_init_map, dict) or not custom_init_map:
+            raise TypeError("custom_init_map: a non-empty dict {free parameter: value or map}")
+        lay_ = model_result.model.layout
+        bad = [k for k in custom_init_map if k not in lay_ or not lay_.is_free(k)]
+        if bad:
+            raise ValueError(f"custom_init_map: {bad} are not free model parameters")
     workdir = model_result.workdir
     budget = _Budget(workdir, cfg.basic, 3)
     model = model_result.model
@@ -604,7 +651,9 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
     inputs = {"fingerprint": fingerprint(
         model_result.inputs["fingerprint"],
         None if integrated_result is None else integrated_result.inputs["fingerprint"],
-        method, vals, refine, _section(cfg, "initialization"), cfg.basic.seed)}
+        method, vals, refine, _section(cfg, "initialization"), cfg.basic.seed,
+        None if custom_init_map is None else {k: np.asarray(v, float) for k, v in
+                                              sorted(custom_init_map.items())})}
     if rerun:
         _rerun(workdir, 3)
     old = _reuse(workdir, 3, inputs, "method, initial values or refinement")
@@ -629,7 +678,7 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
         integrated_result._cache["selected_seed_rows"] = ids
     if method.startswith("dynesty"):
         originals = [lift(model, integrated_result.model1, integrated_result.nested["samples"][k],
-                          model.components) for k in ids]
+                          model.components, skip=tuple(custom_init_map or ())) for k in ids]
     elif method == "custom":
         originals = [_custom_theta(model, v) for v in vals]
         selection.update(n_supplied=len(vals))
@@ -637,6 +686,9 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
         th = np.asarray(model.initial_theta, float)
         _validate_model_values(model)
         originals = [th]
+    if custom_init_map is not None:
+        originals = [_apply_init_map(model, th, custom_init_map) for th in originals]
+        selection.update(custom_init_map=sorted(custom_init_map))
     originals = np.asarray(originals)
     t0 = time.time()
     if refine:

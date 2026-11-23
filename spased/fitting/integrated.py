@@ -400,12 +400,16 @@ def nudge_inside(theta, lo, hi, margin=1e-4):
     return theta, moved
 
 
-def lift(model, model1, draw, sps=None):
+def lift(model, model1, draw, sps=None, skip=()):
     """The resolved starting state of a one-zone sample (``model1``'s theta)
     before amplitude refinement: shared parameters and non-amplitude fields
     take the sample's values (uniform fields); spatial amplitude fields start
     at total / n_pix (``log10``: minus ``log10 n_pix``; e.g. total
     ``logmass = 10`` on 100 pixels gives 8 per pixel).
+
+    ``skip``: free parameters not lifted (they keep the model's current values
+    and are expected to be set by the caller, e.g. ``initialize_model``'s
+    ``custom_init_map``).
 
     Raises ``ValueError`` explaining the conflict when a value lies outside
     the per-pixel prior (e.g. a divided total below the per-pixel lower
@@ -416,7 +420,10 @@ def lift(model, model1, draw, sps=None):
     amp = amplitude_names(model, sps)
     n_pix = lay.n_pix
     params = {k: np.array(v, float, copy=True) for k, v in model.params.items()}
+    skip = set(skip)
     for name in lay.free_names:
+        if name in skip:
+            continue
         v = vals[name]
         spec = lay.spec(name)
         if spec.spatial:
