@@ -25,6 +25,8 @@ NS = nr.NRPTSettings(
                             # do not fit: then a coarser patch, metric_bands, or resident=False)
     metric_bands=None,      # None: one metric per rung (D1); K: at most K slots (bands of adjacent rungs)
     rungs_per_band=None,    # or: every n adjacent rungs share one metric (user 2026-11-20); at most one of the two
+    record_warmup=True,     # per-sweep V / replica indices / summaries / lineage origins in warmup (version 23c)
+    snapshot_every=None,    # all-rung state snapshots every n production sweeps (storage; plan: 128 on the AGN run)
     seed=int(config.basic.seed))
 init_theta = np.asarray(initial.starts[-1], np.float32)          # stage 3's reference: the cold rungs' start
 print(f"[N0] settings {NS.to_dict()}; ndim {target['ndim']}")

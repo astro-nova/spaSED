@@ -158,6 +158,9 @@ def test_exact_stop_and_resume(tmp_path):
     assert st["status"] == "done"
     np.testing.assert_allclose(st["theta"], ref["theta"], atol=1e-6)
     np.testing.assert_allclose(np.stack(st["prod"]["V"]), np.stack(ref["prod"]["V"]), rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(np.stack(st["prod"]["origin"]), np.stack(ref["prod"]["origin"]))
+    np.testing.assert_array_equal(np.stack(st["prod"]["birth"]), np.stack(ref["prod"]["birth"]))
+    assert [w["round"] for w in st["warm"]] == [w["round"] for w in ref["warm"]]
     with pytest.raises(ValueError):
         nr.NRPTSettings(kind="x")
 
@@ -357,3 +360,44 @@ def test_fixed_beta_chains_use_the_frozen_kernel_and_resume_exactly(tmp_path):
     np.testing.assert_allclose(end["theta"], ref["theta"], atol=1e-6)
     with pytest.raises(Exception):
         nr.run_fixed_beta(t, st, rungs, th0, 301, seed=4, checkpoint_path=ck, verbose=0, progress=False)
+
+
+def test_lineage_origins_warmup_records_and_snapshots():
+    """2026-11-23 recording: every state carries its origin (0 start copy, 1 initial reference draw, 2 rung-0 draw
+    during the run) through kernel steps, swaps (a permutation) and respacing; per-sweep warmup records; snapshots at
+    round ends, the freeze, every snapshot_every production sweeps and the end."""
+    t = _linear_grid_target(tag="lin_nrpt_origin")
+    s = _small_settings(n_rounds=3, n_production=12, snapshot_every=4)
+    st = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    P = st["prod"]
+    O = np.stack(P["origin"]).astype(int)
+    assert O.shape == (12, len(st["betas"])) and set(np.unique(O)) <= {0, 1, 2}
+    assert np.all(O[:, 0] == 2)                                         # rung 0: a fresh draw every sweep
+    for i in range(1, len(O)):                                          # one sweep = rung 0 reset, then a permutation
+        prev = O[i - 1].copy()
+        prev[0] = 2
+        assert sorted(prev) == sorted(O[i])
+    Bt = np.stack(P["birth"])
+    assert np.all(Bt[O == 2] >= 0) and np.all(Bt[O != 2] == -1)
+    # warmup records: rounds 1-2 in full (2 + 4 sweeps), round 3's pilot half (4 sweeps)
+    assert [len(w["V"]) for w in st["warm"]] == [2, 4, 4]
+    assert np.stack(st["warm"][0]["S"]).shape[0] == 2
+    first = np.asarray(st["warm"][0]["origin"][0], int)
+    if st["n_hot_initial"] < len(st["warm"][0]["betas"]) - 1:
+        assert np.any(first == 0)                                       # copies of the start at the cold end
+    labels = [sn["label"] for sn in st["snaps"]]
+    assert labels == ["round 1 end", "round 2 end", "freeze (round 3)", "production sweep 4", "production sweep 8",
+                      "production sweep 12"], labels
+    assert st["snaps"][-1]["theta"].shape == st["theta"].shape
+    prof = nr.origin_profile(st)
+    np.testing.assert_allclose(prof.sum(axis=1), 1.0)
+
+
+def test_swap_carries_per_state_records():
+    betas = np.array([0.0, 0.5, 1.0])
+    theta = np.arange(6, dtype=np.float32).reshape(3, 2)
+    V = np.array([0.0, 10.0, -10.0])                                    # pair (1, 2) at parity 1 always swaps
+    rep, org = np.arange(3), np.array([2, 0, 1], np.int8)
+    nr._swap(theta, V, rep, betas, 1, np.random.default_rng(0), carry=(org,))
+    np.testing.assert_array_equal(rep, [0, 2, 1])
+    np.testing.assert_array_equal(org, [2, 1, 0])

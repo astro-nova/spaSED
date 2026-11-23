@@ -16,8 +16,14 @@
 #   -> it persists (a separate configuration; at beta = 1 it needs a weight: step 3); still trending -> undecided at
 #   this duration. Kernel health is printed with it (low acceptance = the frozen metric fits the foreign state badly:
 #   then "persists" may be the kernel, not the posterior).
-# Step-3 feasibility (multicanonical in V, history 2026-11-23): at the band's rungs, V of the two lineages: a
-#   standardized separation d >> 1 (little overlap) means V distinguishes them; d <~ 1 means biasing V cannot help.
+# V of the two lineages at the band's rungs (history 2026-11-23; corrected on review): the standardized separation d
+#   and overlap say how well V CLASSIFIES the configurations. They describe states inside the two configurations, not
+#   the connecting states (scarcely visited), so they neither establish nor rule out that a V-bias (multicanonical)
+#   would improve crossings. p0 / p_rel assume Poisson counts (correlated traversals, many overlapping bands): a
+#   diagnostic score, not a calibrated significance.
+# Option 2's reading is limited (review): staying separate can be poor movement under the resident lineage's frozen
+#   metric (high acceptance does not guarantee useful movement); entering the envelope is evidence of relaxation, not
+#   proof that the full distributions agree. TNG only: the AGN host needs the same test on its own model.
 # Needs: N_PATH (nrpt_physical_cell.py [N0]); `target` (smc_standalone_toy_cell.py [S0], the same image); WORKDIR.
 # Option 2 is one GPU job: run when nothing else uses the GPU.
 import os

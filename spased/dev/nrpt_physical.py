@@ -51,9 +51,9 @@ from . import physical_kernel as pk
 from .jax_smc2 import SMCStop
 
 __all__ = ["NRPTSettings", "run_nrpt", "load_checkpoint", "nrpt_report", "round_trips", "tau_batch_means",
-           "ladder_split", "lineage_sides", "run_fixed_beta", "VERSION"]
+           "ladder_split", "lineage_sides", "run_fixed_beta", "origin_profile", "VERSION"]
 
-VERSION = "2026-11-23b"     # production from the last pilot (frozen ladder / metrics / steps); timing records
+VERSION = "2026-11-23c"     # + lineage origins, warmup per-sweep records, all-rung snapshots (recording only)
 
 _TIME_KEYS = ("ref", "kernel", "swap", "record", "tune", "ckpt")
 
@@ -102,6 +102,13 @@ class NRPTSettings:
     of bands (K = ceil((N - 1) / rungs_per_band) as N adapts; user 2026-11-20: "every 3 rungs share a metric"). At
     most one of the two. Memory / build-time settings, not statistical ones.
 
+    Recording (2026-11-23, after the TNG front; storage only, sampling unchanged): every state carries its lineage
+    origin (0 = a copy of ``init_theta``, 1 = an initial reweighted reference draw, 2 = a rung-0 exact draw made
+    during the run) and the global sweep of that founding event, through kernel steps, swaps and respacing.
+    ``record_warmup``: per-sweep V, replica indices, summaries and origins in every warmup round (``st["warm"]``).
+    ``snapshot_every``: all rungs' states every that many production sweeps (``st["snaps"]``; None: only at round
+    ends, the freeze and the end; ~N x ndim x 4 bytes each).
+
     ``step_rule`` (stage-2 experiment, review 2026-11-23): "buchholz" (default, D2: the tuned half draws (eps, L) from
     the pilot's categorical distribution) or "dual_averaging": the pilot half as before; the tuned half keeps the
     pilot distribution's L (drawn from it, so L's distribution is the pilot-learned one, unchanged) and sets eps per rung
@@ -123,6 +130,8 @@ class NRPTSettings:
     rungs_per_band: Optional[int] = None
     keep_every: int = 10
     checkpoint_every: int = 50
+    snapshot_every: Optional[int] = None
+    record_warmup: bool = True
     divergence_threshold: float = 1000.0
     seed: int = 0
     step_rule: str = "buchholz"
@@ -405,9 +414,10 @@ def round_trips(index_history, n_rungs):
     return int(trips.sum()), trips
 
 
-def _swap(theta, V, rep, betas, parity, rng):
+def _swap(theta, V, rep, betas, parity, rng, carry=()):
     """DEO swaps of the pairs (k, k+1), k = parity, parity + 2, ...; returns acceptance probabilities (N-1, NaN when
-    not attempted) and applies accepted swaps in place."""
+    not attempted) and applies accepted swaps in place (also to every array in ``carry``: per-state records that
+    travel with the state, e.g. lineage origins)."""
     N = len(betas)
     a = np.full(N - 1, np.nan)
     u = rng.uniform(size=N - 1)
@@ -420,6 +430,8 @@ def _swap(theta, V, rep, betas, parity, rng):
             theta[[k, k + 1]] = theta[[k + 1, k]]
             V[[k, k + 1]] = V[[k + 1, k]]
             rep[[k, k + 1]] = rep[[k + 1, k]]
+            for c_ in carry:
+                c_[[k, k + 1]] = c_[[k + 1, k]]
     return a
 
 
@@ -494,6 +506,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         N = len(betas)
         theta = np.zeros((N, d), np.float32)
         sources = [None] * N
+        origin = np.zeros(N, np.int8)                               # 0: a copy of init_theta (set below otherwise)
+        origin[0] = 1
         rng = _rng(s, _R_INIT, 0)
         theta[0] = Xr[0]
         for k in range(1, N):
@@ -503,6 +517,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             if k <= n_hot:
                 theta[k] = Xr[rng.choice(len(Xr), p=w)]
                 sources[k] = ("reference", (Xr, Vr))
+                origin[k] = 1
             else:
                 if init_theta is None:
                     raise ValueError("run_nrpt: init_theta is needed for the rungs the reference draws do not support")
@@ -515,7 +530,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
               "slot_of": slot_of, "slot_rung": slot_rung, "round": 1, "sweep": 0, "phase": "pilot",
               "eps_max": np.full(N, float(ps.epsilon_initial)), "L_max": np.full(N, int(ps.L_max_initial), int),
               "dist": [None] * N, "buf": None, "rounds": [], "prod": None, "seconds": 0.0, "n_hot_initial": n_hot,
-              "transfer_seconds": 0.0}
+              "transfer_seconds": 0.0, "origin": origin, "birth": np.full(N, -1, np.int32), "gsweep": 0,
+              "warm": [], "snaps": []}
     metrics = _Metrics(space, s, st["betas"], st["slot_rung"], st["sources"], verbose=bool(verbose))
     st["sources"] = metrics.sources                                # exact moments (small; resumes rebuild from them)
     if verbose:
@@ -558,10 +574,13 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                          "swap": [], "acc": [], "ediv": [], "cap": [], "accp": [], "j2": [], "T": [],
                          "time": {"pilot": _time_bucket(), "tuned": _time_bucket()},
                          "transfer0": st["transfer_seconds"], "t0": st["seconds"]}
+            if s.record_warmup:
+                st["warm"].append({"round": int(r), "betas": np.asarray(betas).copy(), "V": [], "rep": [], "S": [],
+                                   "origin": [], "birth": []})
         if prod and st["prod"] is None:
             st["prod"] = {"V": [], "swap": [], "acc": [], "ediv": [], "cap": [], "coll": [], "maxd": [], "rep": [],
                           "S": [], "cold": [], "accp": [], "j2": [], "T": [], "time": _time_bucket(),
-                          "transfer0": st["transfer_seconds"], "t0": st["seconds"]}
+                          "origin": [], "birth": [], "transfer0": st["transfer_seconds"], "t0": st["seconds"]}
         if bar is None and progress:
             bar = tqdm(total=n_r, initial=st["sweep"], desc=f"[nrpt] {'production' if prod else f'round {r}'} (N {N})")
         if st["sweep"] >= n_r:                                     # ---- end of a round / of production
@@ -572,6 +591,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 st["seconds"] += time.time() - t_unit
                 t_unit = time.time()
                 st["status"] = "done"
+                if not st["snaps"] or st["snaps"][-1]["label"] != f"production sweep {st['sweep']}":
+                    _snapshot(st, "end")
                 _save(checkpoint_path, st)
                 return st
             st["seconds"] += time.time() - t_unit                  # this round's sweeps, before its record
@@ -616,6 +637,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         x0 = np.asarray(target["sample_reference"](rng, 1), np.float32)
         theta[0] = x0[0]
         V[0] = float(_V_batched(V_fn, x0, B, dtype)[0])           # the same compiled batch shape
+        st["origin"][0], st["birth"][0] = 2, int(st["gsweep"])   # a fresh lineage founded by this exact draw
         # rungs 1..N-1 in batches
         keys = _keys(s, tag, N)
         out_all = None
@@ -660,7 +682,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         metrics.transfer_seconds = 0.0
         t_c = time.perf_counter()
         parity = (j + int(st.get("parity0", 0))) % 2 if prod else j % 2   # DEO alternation continues across the freeze
-        a = _swap(theta, V, rep, betas, parity, _rng(s, _R_SWAP, *tag))
+        a = _swap(theta, V, rep, betas, parity, _rng(s, _R_SWAP, *tag), carry=(st["origin"], st["birth"]))
         tb["swap"] += time.perf_counter() - t_c
         if not np.all(np.isfinite(V)):
             stop("stopped: non-finite V")
@@ -686,11 +708,22 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             P["maxd"].append(out_all[9].astype(np.int32))
             P["rep"].append(rep.astype(np.int16))
             P["S"].append(_summaries(target, theta).astype(np.float32))
+            P["origin"].append(st["origin"].copy())
+            P["birth"].append(st["birth"].copy())
             if j % int(s.keep_every) == 0:
                 P["cold"].append(theta[-1].copy())
+            if s.snapshot_every is not None and (j + 1) % int(s.snapshot_every) == 0:
+                _snapshot(st, f"production sweep {j + 1}")
             tb["record"] += time.perf_counter() - t_c
         else:
             bu = st["buf"]
+            if s.record_warmup:
+                wr = st["warm"][-1]
+                wr["V"].append(V.astype(np.float64).copy())
+                wr["rep"].append(rep.astype(np.int16))
+                wr["S"].append(_summaries(target, theta).astype(np.float32))
+                wr["origin"].append(st["origin"].copy())
+                wr["birth"].append(st["birth"].copy())
             if pilot:
                 for kk, v in (("eps", eps), ("L", L), ("dH", out_all[2]), ("acc", out_all[3]), ("j2", out_all[4]),
                               ("ediv", ediv)):
@@ -737,6 +770,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                     st["da"] = _da_init(st["dist"], s)              # DA starts at each rung's pilot-selected step
                 tb["tune"] += time.perf_counter() - t_c
         st["sweep"] = j + 1
+        st["gsweep"] = int(st["gsweep"]) + 1
         n_sweeps_call += 1
         if pilot and j == n_pil - 1 and r >= int(s.n_rounds) and not s.dual_averaging:   # the last pilot: freeze
             st["seconds"] += time.time() - t_unit
@@ -755,6 +789,23 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             t_c = time.perf_counter()
             _save(checkpoint_path, st)
             tb["ckpt"] += time.perf_counter() - t_c
+
+
+def _snapshot(st, label):
+    """All rungs' states (float32) with their betas, V and lineage origins, labelled (storage only)."""
+    st.setdefault("snaps", []).append({"label": label, "gsweep": int(st.get("gsweep", 0)),
+                                       "betas": np.asarray(st["betas"]).copy(),
+                                       "theta": np.asarray(st["theta"], np.float32).copy(),
+                                       "V": np.asarray(st["V"]).copy(), "origin": np.asarray(st["origin"]).copy(),
+                                       "birth": np.asarray(st["birth"]).copy()})
+
+
+def origin_profile(st):
+    """Per rung, the fraction of production sweeps whose state descends from each origin: (N, 3) for 0 = a copy of
+    ``init_theta`` (the start), 1 = an initial reference draw, 2 = a rung-0 exact draw made during the run. A rung
+    held mostly by origin 0 at the end of a run is still answered by its start (cf. the TNG front, 2026-11-23)."""
+    O = np.stack(st["prod"]["origin"]).astype(int)
+    return np.stack([(O == c).mean(axis=0) for c in range(3)], axis=1)
 
 
 def _mean_rows(rows, N):
@@ -829,6 +880,7 @@ def _freeze_for_production(st, sweeps, verbose, s):
     rec = _round_record(st, sweeps)
     rec.update(N_next=N, N_proposed=None, metric_fallbacks=0, build_seconds=0.0, frozen=True,
                pilot_only=not s.dual_averaging)
+    _snapshot(st, f"freeze (round {rec['round']})")
     st["rounds"].append(rec)
     st["buf"] = None
     st["sweep"] = 0
@@ -854,9 +906,12 @@ def _end_round(target, space, s, st, metrics, respace, nearest, verbose):
     N_new = max(3, int(np.ceil(2.0 * Lam)) + 1)                   # D3
     if last:
         raise RuntimeError("nrpt: the last round ends in _freeze_for_production")
+    _snapshot(st, f"round {st['round']} end")
     new = respace(betas, rej, N_new)
     mp = nearest(new, betas)
     mo = bu["mom"]
+    st["origin"] = st["origin"][mp].copy()                          # copies keep their lineage
+    st["birth"] = st["birth"][mp].copy()
     st["theta"] = st["theta"][mp].copy()
     st["V"] = st["V"][mp].copy()
     st["rep"] = np.arange(len(new))
@@ -993,10 +1048,21 @@ def nrpt_report(st, target=None, verbose=True):
                energy_div=float(np.mean(np.stack(P["ediv"]))), cap=float(np.mean(np.stack(P["cap"]))),
                max_collisions_per_drift=int(np.max(np.stack(P["maxd"]))),
                transfer_hours=(st["transfer_seconds"] - P["transfer0"]) / 3600, production_time=P.get("time"))
+    if P.get("origin"):
+        out["origin_profile"] = origin_profile(st)
     if verbose:
         print(f"production {n} sweeps, N {N}, {hrs:.2f} h in all ({out['warmup_hours']:.2f} h warmup incl. builds, "
               f"{hrs_p:.2f} h production); round trips {trips} (counted within production); Lambda "
               f"{out['Lambda']:.2f}; pair rejection {np.round(rej, 2).tolist()}")
+        if P.get("origin"):
+            fin = np.asarray(P["origin"][-1], int)
+            held = np.where(fin == 0)[0]
+            where = (f" (rungs {held.min()}-{held.max()}, beta {st['betas'][held.min()]:.3g}-{st['betas'][held.max()]:.3g})"
+                     if len(held) else "")
+            print(f"lineage origins at the end of production: {int(np.sum(fin == 0))} rungs descend from the start "
+                  f"(init_theta){where}, {int(np.sum(fin == 1))} from the initial reference draws, "
+                  f"{int(np.sum(fin == 2))} from rung-0 draws made during the run (the start still answers the rungs "
+                  f"it holds)")
         ln = _time_lines(P.get("time"), "production", N, B)
         if ln:
             print(ln)

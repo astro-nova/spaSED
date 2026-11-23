@@ -25,7 +25,7 @@ pipeline still runs NRPT and becomes SMC-only before the AGN-host rerun. Experim
 status, the current hypothesis and the queue live only in the plan.
 
 Plan maintenance (user rule, 2026-10-15): keep `todo/new_plan.md` a concise current
-work order of 100–150 lines (goal, essential rules, current findings and uncertainties,
+work order of 100–250 lines (user, 2026-11-23: +100 for recorded lessons; goal, essential rules, current findings and uncertainties,
 one active decision, the next 1–3 tests with success/stop criteria), labelling observed
 results, hypotheses, proposed tests and authorized runs. Replace outdated content rather
 than appending; move details and reasoning to `todo/history.md`, cell names/dependencies/
