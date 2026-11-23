@@ -166,9 +166,35 @@ def _reuse(workdir, stage, inputs, label):
         return None
     if old.inputs.get("fingerprint") == inputs["fingerprint"]:
         return old
+    a, b = old.inputs.get("parts"), inputs.get("parts")
+    if a and b:                                   # name what changed (results saved since 2026-11-23)
+        diff = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+        label = f"{label}: changed {', '.join(diff[:12])}{' ...' if len(diff) > 12 else ''}"
     _archive(workdir, range(stage, 7),
              note=f"Stage {stage} inputs changed ({label}); a new revision starts here.")
     return None
+
+
+def _stage1_parts(model, observations, choice, cfg):
+    """Per-part hashes of stage 1's inputs, so a changed input can be named (not part of the reuse decision,
+    which stays the combined fingerprint): each parameter's layout entry (prior, free / fixed, fixed value),
+    grid, components, spatial priors, wavelength trimming, each band's data, the emulator choice and settings,
+    the integrated error floor."""
+    from ..utils.fingerprint import _layout_contents
+    g = model.pixel_grid
+    parts = {f"parameter {n}": fingerprint(v) for n, v in _layout_contents(model.layout).items()
+             if n != "grid"}
+    parts.update({"grid": fingerprint(tuple(model.layout.grid_shape), g.n_y, g.n_x, float(g.pixel_scale),
+                                      tuple(getattr(g, "center", (0.0, 0.0)))),
+                  "components": fingerprint(repr(getattr(model, "components", None))),
+                  "spatial priors": fingerprint(getattr(model, "spatial_priors", None)),
+                  "wavelength trimming": fingerprint(bool(getattr(model, "trim_wavelengths", True))),
+                  "emulator choice": fingerprint(choice),
+                  "emulator settings": fingerprint(_section(cfg, "emulator")),
+                  "integrated error floor": fingerprint(cfg.basic.integrated_error_floor)})
+    for o in observations:
+        parts[f"band {o.filter_name}"] = observations_fingerprint([o])
+    return parts
 
 
 def _model_inputs_fingerprint(model, observations):
@@ -274,7 +300,8 @@ def prepare_model(observations, *, model, workdir, emulator, config=None, rerun=
     inputs = {"fingerprint": fingerprint(_model_inputs_fingerprint(model, prepared), choice,
                                          _section(cfg, "emulator"),
                                          cfg.basic.integrated_error_floor),
-              "emulator_choice": choice}
+              "emulator_choice": choice,
+              "parts": _stage1_parts(model, prepared, choice, cfg)}
     if rerun:
         _rerun(workdir, 1)
     old = _reuse(workdir, 1, inputs, "data, model or emulator choice")
