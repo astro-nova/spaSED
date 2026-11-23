@@ -29,6 +29,7 @@ import json
 import os
 import sys
 import time
+import warnings
 
 import numpy as np
 
@@ -167,7 +168,8 @@ def report(args):
     if not rows:
         print(f"no results in {args.out}")
         return
-    cols = [("wall_s", "wall s", "{:.0f}"), ("steps", "steps", "{:.0f}"), ("max_abs_z", "max|z|", "{:.2f}"),
+    cols = [("wall_s", "wall s", "{:.0f}"), ("steps", "steps", "{:.0f}"), ("N", "N", "{:.0f}"),
+            ("Lambda_production", "Lambda", "{:.1f}"), ("round_trips", "trips", "{:.0f}"), ("max_abs_z", "max|z|", "{:.2f}"),
             ("sd_ratio_min", "sd lo", "{:.2f}"), ("sd_ratio_max", "sd hi", "{:.2f}"), ("ess_min", "ESSmin", "{:.0f}"),
             ("ess_min_per_s", "ESS/s", "{:.2f}"), ("ess_min_per_kstep", "ESS/kstp", "{:.2f}"),
             ("acc_prob_median", "acc p", "{:.2f}"), ("mean_T_median", "E[eL]", "{:.3f}"),
@@ -191,6 +193,7 @@ def report(args):
             for r in sel:
                 print(line(str(r["seed"]), [f.format(r[c]) for c, _, f in cc]))
             arr = {c: np.array([r[c] for r in sel], float) for c, _, _ in cc}
+            warnings.simplefilter("ignore", RuntimeWarning)         # all-NaN columns (occupancy ESS at occ 0)
             print(line("mean", [f.format(np.nanmean(arr[c])) for c, _, f in cc]))
             if len(sel) > 1:
                 print(line("sd", [f.format(np.nanstd(arr[c], ddof=1)) for c, _, f in cc]))
