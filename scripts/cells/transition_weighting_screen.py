@@ -95,7 +95,7 @@ def run_nrpt_one(t, init, seed, progress=True):
             **_moments(np.stack(P["cold"]), tr)}
 
 
-def run_smc_one(t, seed, M, progress=True, budget_s=None):
+def run_smc_one(t, seed, M, progress=True, budget_s=None, chain_length=None):
     from spased.dev import smc_mutation as sm
     tr = t["truth"]
 
@@ -111,19 +111,24 @@ def run_smc_one(t, seed, M, progress=True, budget_s=None):
     # chain-length monitor "V": Dau & Chopin's published rule (phi = log G_t, i.e. V; §4.4); the screen's first
     # attempt used this project's "V+collective" extension, whose "mean s" tau grew ~P/3 per doubling (history
     # 2026-11-23). Estimator: ALGORITHM_VERSION 2026-11-23a (the paper's M P normalization).
+    # chain_length: a FIXED P (controlled experiment agreed 2026-11-23: "with a specified amount of local movement, can
+    # this SMC population recover the correct weights?"; no automatic chain-length rule follows from it)
     s = sm.SMCSettings(seed=seed, n_seeds=M, batch_size=256, coordinates="physical_reflective",
                        metric="affine_scalable", scalable_kind="m1", chain_length_monitor="V",
-                       max_collisions="ndim", step_limit="pilot_divergence")
+                       max_collisions="ndim", step_limit="pilot_divergence",
+                       **({} if chain_length is None else {"chain_length": int(chain_length)}))
+    meth = smc_method(M, chain_length)
     t0 = time.time()
     # plain lines, no redrawn bar: one per committed stage and one per chain-length doubling
     st = sm.run_smc(t, s, verbose=1 if progress else 0, progress=False, probe=probe, time_budget=budget_s)
     wall = time.time() - t0
     if st["status"] != "done":
         pend = st.get("pending") or {}
-        return {"method": f"smc{M}", "seed": seed, "M": M, "status": st["status"], "wall_s": wall,
-                "monitor": "V", "beta_reached": float(st["beta"]), "stages": len(st["records"]),
-                "pending_P_target": pend.get("P_target"), "pending_taus": pend.get("taus"),
-                "stage_probe": [r_["probe"] for r_ in st["records"]]}
+        return {"method": meth, "seed": seed, "M": M, "chain_length": chain_length, "status": st["status"],
+                "wall_s": wall, "monitor": "V", "beta_reached": float(st["beta"]), "stages": len(st["records"]),
+                "pending_beta_new": pend.get("beta_new"), "pending_P_target": pend.get("P_target"),
+                "pending_taus": pend.get("taus"), "stage_probe": [r_["probe"] for r_ in st["records"]],
+                "pending_probe": pend.get("probe")}           # the unfinished stage's selection record
     pop = sm.final_population(st)
     th = np.asarray(pop["theta"], np.float64)
     occ = float(_c2_from_s(th[:, 0], tr).mean())
@@ -136,13 +141,19 @@ def run_smc_one(t, seed, M, progress=True, budget_s=None):
         pt = r_["pretuning"] or {}
         mL = (pt.get("step_limit") or {}).get("selected_mean_L", pt.get("selected_mean_L", np.nan))
         steps += M * ((pt.get("L_max", 0) + 1) / 2.0 + (r_["P"] - 1) * mL)
-    return {"method": f"smc{M}", "seed": seed, "M": M, "status": "done", "monitor": "V", "wall_s": wall,
+    return {"method": meth, "seed": seed, "M": M, "chain_length": chain_length, "status": "done", "monitor": "V",
+            "wall_s": wall,
             "steps_approx": steps,
             "stages": len(st["records"]), "occupancy": occ, "occupancy_true": tr["p2"],
             "log_Z": float(st["log_Z"]), "log_Z_true": float(tr["log_Z"]),
             "log_Z_error": float(st["log_Z"] - tr["log_Z"]), "n_losses": len(lost),
             "last_loss_beta": None if not lost else pr[lost[-1]]["beta_new"], "n_rediscoveries": len(redisc),
             "stage_probe": pr, **_moments(th, tr)}
+
+
+def smc_method(M, chain_length=None):
+    """Result label: adaptive chain length ("smc256") or a fixed one ("smc256_P20", a controlled experiment)."""
+    return f"smc{M}" if chain_length is None else f"smc{M}_P{int(chain_length)}"
 
 
 def _path(out, method, seed):
@@ -190,9 +201,9 @@ def run(args):
     t_all = time.time()
     jobs = []
     if "nrpt" in args.what:
-        jobs += [("nrpt", s_, None) for s_ in SEEDS]
+        jobs += [("nrpt", s_, None) for s_ in args.seeds]
     if "smc" in args.what:
-        jobs += [(f"smc{M}", s_, M) for M in SMC_M for s_ in SEEDS]
+        jobs += [(smc_method(M, args.chain_length), s_, M) for M in args.M for s_ in args.seeds]
     for method, seed, M in jobs:
         p = _path(args.out, method, seed)
         if os.path.exists(p):
@@ -200,7 +211,7 @@ def run(args):
         print(f"[run] {method} seed {seed}: started ({len([1 for f in os.listdir(args.out) if f.endswith('.json')])}"
               f" of {len(jobs)} runs done; elapsed {(time.time() - t_all) / 60:.1f} min)", flush=True)
         res = (run_nrpt_one(t, init, seed) if method == "nrpt"
-               else run_smc_one(t, seed, M, budget_s=60.0 * args.smc_budget_min))
+               else run_smc_one(t, seed, M, budget_s=60.0 * args.smc_budget_min, chain_length=args.chain_length))
         with open(p, "w") as f:
             json.dump(res, f, default=float)
         print(f"[run] {method} seed {seed}: {res['wall_s']:.0f} s (elapsed {(time.time() - t_all) / 60:.1f} min)",
@@ -218,7 +229,8 @@ def report(args):
     if not rows:
         print(f"no results in {args.out}")
         return
-    for method in ["nrpt"] + [f"smc{M}" for M in SMC_M]:
+    methods = ["nrpt"] + sorted({r["method"] for r in rows if r["method"] != "nrpt"})
+    for method in methods:
         sel = sorted([r for r in rows if r["method"] == method], key=lambda r: r["seed"])
         if not sel:
             continue
@@ -227,8 +239,16 @@ def report(args):
         for r in sel:
             if r.get("status", "done") != "done":
                 print(f"  seed {r['seed']}: {r['status']} after {r['wall_s']:.0f} s at beta {r.get('beta_reached', 0):.3g} "
-                      f"({r.get('stages')} stages; pending P target {r.get('pending_P_target')}, taus "
-                      f"{r.get('pending_taus')})")
+                      f"({r.get('stages')} stages; pending stage to beta {r.get('pending_beta_new')}, P target "
+                      f"{r.get('pending_P_target')}, (P, tau) {r.get('pending_taus')})")
+                q_ = r.get("pending_probe")
+                if q_:
+                    print(f"    pending stage selection: weight {q_['w_c2']:.3f} / particles {q_['n_c2']} / seeds "
+                          f"{q_['seeds_c2']} / P(no seed) {q_['p_no_seed']:.2g} / roots {q_['roots_c2']}")
+                if r.get("stage_probe"):
+                    print("    per stage (beta_new: weight / particles / seeds / P(no seed) / roots): " + "; ".join(
+                        f"{q['beta_new']:.3g}: {q['w_c2']:.3f}/{q['n_c2']}/{q['seeds_c2']}/{q['p_no_seed']:.2g}/"
+                        f"{q['roots_c2']}" for q in r["stage_probe"]))
                 continue
             base = (f"  seed {r['seed']}: occupancy {r['occupancy']:.3f}, max|z| {r['max_abs_z']:.2f}, sd ratio "
                     f"{r['sd_ratio_min']:.2f}-{r['sd_ratio_max']:.2f}, wall {r['wall_s']:.0f} s, ")
@@ -267,8 +287,8 @@ def matched_cost(rows):
     full = [r["occupancy"] for r in nrpt]
     print(f"\n== matched cost (exact occupancy {true}); NRPT full run ({len(nrpt[0]['cold_history'])} production "
           f"sweeps, mean steps {np.mean([r['steps'] for r in nrpt]):.3g}): RMS error {rmse(full):.3f}")
-    for M in SMC_M:
-        sm_ = [r for r in rows if r["method"] == f"smc{M}" and r.get("status") == "done"]
+    for meth in sorted({r["method"] for r in rows if r["method"] != "nrpt"}):
+        sm_ = [r for r in rows if r["method"] == meth and r.get("status") == "done"]
         if not sm_:
             continue
         S_M = float(np.mean([r["steps_approx"] for r in sm_]))
@@ -279,7 +299,7 @@ def matched_cost(rows):
             ks.append(K)
             occ_n.append(float(np.mean(r["cold_history"][:K])) if K > 0 else np.nan)
         occ_s = [r["occupancy"] for r in sm_]
-        print(f"  SMC M {M}: mean steps ~{S_M:.3g}; occupancy {np.round(occ_s, 3).tolist()}, RMS error "
+        print(f"  {meth}: mean steps ~{S_M:.3g}; occupancy {np.round(occ_s, 3).tolist()}, RMS error "
               f"{rmse(occ_s):.3f}")
         print(f"  NRPT at that leapfrog count (supplementary): production sweeps {ks}; occupancy "
               f"{[None if np.isnan(x) else round(x, 3) for x in occ_n]}, RMS error "
@@ -298,7 +318,7 @@ def matched_cost(rows):
         p_med = float(np.median([r["prod_s_per_sweep"] for r in nrpt]))
         K = int(np.clip(np.floor((T_M - w_med) / p_med), 0, len(nrpt[0]["cold_history"])))
         occ_t = [float(np.mean(r["cold_history"][:K])) if K > 0 else np.nan for r in nrpt]
-        print(f"  ELAPSED-TIME MATCH: SMC M {M} median wall {T_M:.0f} s; NRPT median warmup {w_med:.0f} s + "
+        print(f"  ELAPSED-TIME MATCH: {meth} median wall {T_M:.0f} s; NRPT median warmup {w_med:.0f} s + "
               f"{p_med * 1e3:.1f} ms per production sweep -> {K} sweeps; NRPT occupancy "
               f"{[None if np.isnan(x) else round(x, 3) for x in occ_t]}, RMS error "
               + (f"{rmse(occ_t):.3f}" if K > 0 else "n/a (SMC took less than NRPT's warmup)")
@@ -312,6 +332,10 @@ def main():
     ap.add_argument("--what", nargs="+", default=["nrpt", "smc"], choices=["nrpt", "smc"])
     ap.add_argument("--out", default=os.path.join(os.getcwd(), "transition_weighting_screen"))
     ap.add_argument("--probe-budget-s", type=float, default=300.0, help="probe: wall cap per SMC run (cost only)")
+    ap.add_argument("--chain-length", type=int, default=None,
+                    help="SMC: a fixed chain length P (controlled experiment); default: the adaptive rule")
+    ap.add_argument("--M", type=int, nargs="+", default=list(SMC_M), help="SMC population sizes (seeds M)")
+    ap.add_argument("--seeds", type=int, nargs="+", default=list(SEEDS), help="run seeds (default all five)")
     ap.add_argument("--smc-budget-min", type=float, default=10.0,
                     help="wall cap per SMC run in minutes (a budget, not a statistical setting; a run hitting it is "
                          "reported as stopped with the beta reached)")
