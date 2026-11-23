@@ -63,10 +63,16 @@ def _moments(theta, tr):
             "checks_pass": bool(np.all(np.abs(z) < 0.5) and np.all((sdr > 0.6) & (sdr < 1.5)))}
 
 
-def run_nrpt_one(t, init, seed, progress=True):
+def nrpt_method(production):
+    """Result label: "nrpt" for the original 4096 production sweeps, "nrpt<P>" for another length."""
+    return "nrpt" if int(production) == PROD_NRPT else f"nrpt{int(production)}"
+
+
+def run_nrpt_one(t, init, seed, progress=True, production=PROD_NRPT):
     from spased.dev import nrpt_physical as nr
     tr = t["truth"]
-    s = nr.NRPTSettings(n_rounds=R_NRPT, n_production=PROD_NRPT, keep_every=1, checkpoint_every=10 ** 9, seed=seed)
+    s = nr.NRPTSettings(n_rounds=R_NRPT, n_production=int(production), keep_every=1, checkpoint_every=10 ** 9,
+                        seed=seed)
     t0 = time.time()
     st = nr.run_nrpt(t, s, init_theta=init, verbose=0, progress=progress)
     wall = time.time() - t0
@@ -79,7 +85,8 @@ def run_nrpt_one(t, init, seed, progress=True):
     betas = np.asarray(st["betas"])
     steps = sum(r_["time"]["pilot"]["steps"] + r_["time"]["tuned"]["steps"] for r_ in st["rounds"]) + P["time"]["steps"]
     rep = nr.nrpt_report(st, t, verbose=False)
-    return {"method": "nrpt", "seed": seed, "wall_s": wall, "steps": steps, "N": len(betas),
+    return {"method": nrpt_method(production), "production": int(production), "seed": seed, "wall_s": wall,
+            "steps": steps, "N": len(betas),
             "round_trips": rep["round_trips"], "occupancy": float(cold.mean()), "occupancy_true": tr["p2"],
             "occupancy_blocks": [float(b.mean()) for b in blocks], "cold_into_c2": int(np.sum(d == 1)),
             "cold_out_of_c2": int(np.sum(d == -1)), "betas": betas.tolist(),
@@ -201,16 +208,17 @@ def run(args):
     t_all = time.time()
     jobs = []
     if "nrpt" in args.what:
-        jobs += [("nrpt", s_, None) for s_ in args.seeds]
+        jobs += [(nrpt_method(args.production), s_, None) for s_ in args.seeds]
     if "smc" in args.what:
         jobs += [(smc_method(M, args.chain_length), s_, M) for M in args.M for s_ in args.seeds]
     for method, seed, M in jobs:
         p = _path(args.out, method, seed)
         if os.path.exists(p):
             continue
-        print(f"[run] {method} seed {seed}: started ({len([1 for f in os.listdir(args.out) if f.endswith('.json')])}"
-              f" of {len(jobs)} runs done; elapsed {(time.time() - t_all) / 60:.1f} min)", flush=True)
-        res = (run_nrpt_one(t, init, seed) if method == "nrpt"
+        n_done = sum(os.path.exists(_path(args.out, m_, s_)) for m_, s_, _ in jobs)
+        print(f"[run] {method} seed {seed}: started ({n_done} of {len(jobs)} runs of this call done; elapsed "
+              f"{(time.time() - t_all) / 60:.1f} min)", flush=True)
+        res = (run_nrpt_one(t, init, seed, production=args.production) if method.startswith("nrpt")
                else run_smc_one(t, seed, M, budget_s=60.0 * args.smc_budget_min, chain_length=args.chain_length))
         with open(p, "w") as f:
             json.dump(res, f, default=float)
@@ -229,7 +237,8 @@ def report(args):
     if not rows:
         print(f"no results in {args.out}")
         return
-    methods = ["nrpt"] + sorted({r["method"] for r in rows if r["method"] != "nrpt"})
+    methods = (sorted({r["method"] for r in rows if r["method"].startswith("nrpt")})
+               + sorted({r["method"] for r in rows if not r["method"].startswith("nrpt")}))
     for method in methods:
         sel = sorted([r for r in rows if r["method"] == method], key=lambda r: r["seed"])
         if not sel:
@@ -252,7 +261,7 @@ def report(args):
                 continue
             base = (f"  seed {r['seed']}: occupancy {r['occupancy']:.3f}, max|z| {r['max_abs_z']:.2f}, sd ratio "
                     f"{r['sd_ratio_min']:.2f}-{r['sd_ratio_max']:.2f}, wall {r['wall_s']:.0f} s, ")
-            if method == "nrpt":
+            if method.startswith("nrpt"):
                 print(base + f"steps {r['steps']:.3g}, round trips {r['round_trips']}, cold crossings into / out of "
                       f"the narrow component {r['cold_into_c2']} / {r['cold_out_of_c2']}")
                 print("    occupancy by block: " + " ".join(f"{x:.2f}" for x in r["occupancy_blocks"]))
@@ -269,8 +278,17 @@ def report(args):
                     f"{q['roots_c2']}" for q in r["stage_probe"]))
         occ = np.array([r["occupancy"] for r in sel if "occupancy" in r])
         if len(occ) > 1:
+            true = sel[0].get("occupancy_true", 0.3)
             print(f"  occupancy over independent runs: mean {occ.mean():.3f}, sd {occ.std(ddof=1):.3f} "
                   f"(sd of the mean {occ.std(ddof=1) / np.sqrt(len(occ)):.3f}); values {np.round(occ, 3).tolist()}")
+            n_ext = int(np.sum(occ == 0.0))
+            line = (f"  RMS error {np.sqrt(np.mean((occ - true) ** 2)):.3f}; extinctions (final occupancy 0) {n_ext} of "
+                    f"{len(occ)}")
+            if args.tolerance is not None:
+                line += (f"; within {true} ± {args.tolerance}: {int(np.sum(np.abs(occ - true) <= args.tolerance))} of "
+                         f"{len(occ)}")
+            stopped = sum(1 for r in sel if r.get("status", "done") != "done")
+            print(line + (f"; {stopped} run(s) stopped at the cap (not in these numbers)" if stopped else ""))
     matched_cost(rows)
 
 
@@ -279,16 +297,24 @@ def matched_cost(rows):
     occupancy from the first K production sweeps, K such that NRPT's warmup + K sweeps use about SMC's mean leapfrog
     steps (SMC's count is approximate: M x (pilot mean L + (P - 1) x selected mean L) per stage). Error measure: the
     root-mean-square occupancy error over the independent runs, every run listed."""
-    nrpt = sorted([r for r in rows if r["method"] == "nrpt" and "cold_history" in r], key=lambda r: r["seed"])
-    if not nrpt:
+    nrpt_all = [r for r in rows if r["method"].startswith("nrpt") and "cold_history" in r]
+    if not nrpt_all:
         return
+    longest = max({r["method"] for r in nrpt_all}, key=lambda m_: max(len(r["cold_history"]) for r in nrpt_all
+                                                                       if r["method"] == m_))
+    nrpt = sorted([r for r in nrpt_all if r["method"] == longest], key=lambda r: r["seed"])     # truncated per match
     true = nrpt[0]["occupancy_true"]
     rmse = lambda x: float(np.sqrt(np.mean((np.asarray(x) - true) ** 2)))
     full = [r["occupancy"] for r in nrpt]
     print(f"\n== matched cost (exact occupancy {true}); NRPT full run ({len(nrpt[0]['cold_history'])} production "
           f"sweeps, mean steps {np.mean([r['steps'] for r in nrpt]):.3g}): RMS error {rmse(full):.3f}")
-    for meth in sorted({r["method"] for r in rows if r["method"] != "nrpt"}):
+    for meth in sorted({r["method"] for r in rows if not r["method"].startswith("nrpt")}):
         sm_ = [r for r in rows if r["method"] == meth and r.get("status") == "done"]
+        n_stop = sum(1 for r in rows if r["method"] == meth and r.get("status", "done") != "done")
+        if n_stop:
+            print(f"  {meth}: {n_stop} run(s) stopped at the budget cap: no cost comparison (a median over the finished "
+                  f"runs alone would be biased toward the cheap ones)")
+            continue
         if not sm_:
             continue
         S_M = float(np.mean([r["steps_approx"] for r in sm_]))
@@ -332,6 +358,9 @@ def main():
     ap.add_argument("--what", nargs="+", default=["nrpt", "smc"], choices=["nrpt", "smc"])
     ap.add_argument("--out", default=os.path.join(os.getcwd(), "transition_weighting_screen"))
     ap.add_argument("--probe-budget-s", type=float, default=300.0, help="probe: wall cap per SMC run (cost only)")
+    ap.add_argument("--production", type=int, default=PROD_NRPT, help="NRPT production sweeps (label nrpt<P>)")
+    ap.add_argument("--tolerance", type=float, default=None,
+                    help="report: occupancy tolerance for the 'within' count (the user's; none agreed yet)")
     ap.add_argument("--chain-length", type=int, default=None,
                     help="SMC: a fixed chain length P (controlled experiment); default: the adaptive rule")
     ap.add_argument("--M", type=int, nargs="+", default=list(SMC_M), help="SMC population sizes (seeds M)")
