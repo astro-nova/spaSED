@@ -98,7 +98,11 @@
       "Bash(python -m py_compile scripts/cells/transition_weighting_screen.py)",
       "Bash(python -m py_compile spased/dev/smc_mutation.py scripts/cells/transition_weighting_screen.py)",
       "Bash(python -m py_compile scripts/cells/smc_stage_count_cell.py)",
-      "Bash(python -m py_compile scripts/cells/smc_throughput_cell.py)"
+      "Bash(python -m py_compile scripts/cells/smc_throughput_cell.py)",
+      "Bash(grep -n -E \"^#{1,3} \" todo/history.md)",
+      "Bash(awk -F: '$1>4900')",
+      "Bash(awk -F: '$1>4500')",
+      "Bash(python -m py_compile scripts/cells/tng_origin_memory_cell.py)"
     ]
   }
 }
