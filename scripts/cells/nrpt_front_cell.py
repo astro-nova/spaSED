@@ -36,20 +36,35 @@ T_f, N_f = rep_f.shape
 t0 = time.perf_counter()
 sp_f = nr.ladder_split(rep_f, swap_f, n_null=F_NULL, seed=0)
 print(f"[F0] {T_f} production sweeps, {N_f} rungs; {len(sp_f['bands'])} minimal untraversed bands "
-      f"({time.perf_counter() - t0:.0f} s). Smallest p0 first (p0 = chance of no traversal under independent swaps):")
+      f"({time.perf_counter() - t0:.0f} s). Smallest p_rel first (p_rel = chance of no traversal at the run's own "
+      f"typical transport, baseline x null; p0 = under the raw independent-swap null):")
 for d in sp_f["bands"][:6]:
     a, b = d["a"], d["b"]
     print(f"   rungs {a:3d}-{b:3d} (beta {b_f[a]:.3g}-{b_f[b]:.3g}): 0 traversals, null expects {d['null']:.1f}, "
-          f"p0 {d['p0']:.2g}")
+          f"baseline ratio {d['baseline']:.2f} -> expected {d['expected_rel']:.1f}, p_rel {d['p_rel']:.2g} "
+          f"(p0 {d['p0']:.2g})")
 FRONT = sp_f["bands"][0] if sp_f["bands"] else None
 if FRONT is None:
     print("[F0] no untraversed band: no front in this run")
 else:
     a_f, b_f_ = FRONT["a"], FRONT["b"]
-    print(f"[F0] FRONT = rungs {a_f}-{b_f_} (beta {b_f[a_f]:.3g}-{b_f[b_f_]:.3g}); is p0 {FRONT['p0']:.2g} a front? "
+    print(f"[F0] FRONT = rungs {a_f}-{b_f_} (beta {b_f[a_f]:.3g}-{b_f[b_f_]:.3g}); is p_rel {FRONT['p_rel']:.2g} a front? "
           f"(the user's reading). Neighbouring bands observed / null: "
           f"[{a_f + 1}, {b_f_}] {sp_f['obs'][a_f + 1, b_f_]} / {sp_f['null'][a_f + 1, b_f_]:.1f}; "
           f"[{a_f}, {b_f_ - 1}] {sp_f['obs'][a_f, b_f_ - 1]} / {sp_f['null'][a_f, b_f_ - 1]:.1f}")
+
+# %% [F0b] (added 2026-11-23 after [F0]) a front or generally slow transport? Observed / null traversals for bands
+# of fixed width at every position: a front is a narrow dip in the ratio; slow transport everywhere (the null is
+# optimistic: history §3.5) is a uniformly low ratio. Widths: the front's own and the wider bands' (from [F0]).
+w_list = sorted({d["b"] - d["a"] for d in sp_f["bands"][:5]})
+for w in w_list:
+    rr = []
+    for a in range(0, N_f - w):
+        nl = sp_f["null"][a, a + w]
+        rr.append((a, sp_f["obs"][a, a + w], nl))
+    print(f"[F0b] width {w}: band start / beta: observed / null (ratio)")
+    print("   " + "; ".join(f"{a} ({b_f[a]:.2g}): {o}/{nl:.0f} ({o / nl:.2f})" if nl > 0 else f"{a}: {o}/0"
+                          for a, o, nl in rr[::max(1, len(rr) // 24)]))
 
 # %% [F1] lineages at the front; check against the benchmark label of tng_origin_memory_cell [O3] if it ran
 # (evaluation only); V separation of the lineages at the band's rungs (step-3 feasibility)
@@ -114,8 +129,12 @@ src_f = np.concatenate([s_ for _, _, s_ in arms_f])
 arm_of = np.concatenate([[i] * len(s_) for i, (_, _, s_) in enumerate(arms_f)])
 th0_f = np.asarray(st_f["theta"], np.float32)[src_f]
 tp_ = P_f.get("time") or {}
-s_call = tp_.get("kernel", np.nan) / max(tp_.get("calls", 0), 1)
-n_calls = -(-len(rungs_f) // int(st_f["settings"]["batch_size"]))
+B_f = int(st_f["settings"]["batch_size"])
+if tp_.get("calls"):
+    s_call = tp_["kernel"] / tp_["calls"]
+else:                                   # older checkpoints without timing records: production seconds / calls made
+    s_call = (st_f["seconds"] - P_f["t0"]) / (T_f * -(-(N_f - 1) // B_f))
+n_calls = -(-len(rungs_f) // B_f)
 for (nm, k, s_) in arms_f:
     print(f"[F2] {nm:36s}: rung {k:3d} (beta {b_f[k]:.3g}); starts from rungs {sorted(set(s_))} "
           f"({len(set(s_))} distinct)")

@@ -303,6 +303,7 @@ def test_ladder_split_finds_a_known_front_and_its_lineages():
     top = out["bands"][0]
     assert (top["a"], top["b"]) == (3, 8), out["bands"][:3]
     assert top["p0"] < 1e-6 and out["null"][3, 8] > 10
+    assert top["p_rel"] < 1e-6 and 0.1 < out["baseline"][5] < 3.0        # elsewhere transport ~ the null
     assert out["obs"][4, 8] > 0 and out["obs"][3, 7] > 0                # the immediate sub-bands are traversed
     by_rung, by_rep = nr.lineage_sides(rep, 3, 8)
     seen = by_rep[-1] != 0
@@ -325,7 +326,7 @@ def test_ladder_split_null_traverses_an_unblocked_ladder():
         swaps.append(a)
     out = nr.ladder_split(np.stack(reps), np.stack(swaps), n_null=4, seed=1)
     assert out["obs"][0, N - 1] > 0                                    # the whole ladder is traversed
-    assert all(b["p0"] > 1e-3 for b in out["bands"])                    # no front
+    assert all(b["p0"] > 1e-3 and b["p_rel"] > 1e-3 for b in out["bands"])   # no front
 
 
 def test_fixed_beta_chains_use_the_frozen_kernel_and_resume_exactly(tmp_path):

@@ -1070,10 +1070,13 @@ def ladder_split(rep, swap, n_null=8, seed=0):
     pattern and initial arrangement, pair k accepted with its mean acceptance probability; ``n_null`` Monte Carlo
     replicates (a precision setting) give the expected number of traversals of every band. A traversal of [a, b]
     implies traversals of every sub-band, so the counts are monotone and a *minimal* zero band is one whose two
-    immediate sub-bands are traversed. Returns ``{"obs", "null", "p0"}`` ((N, N), entry [a, b] for a < b; p0 =
-    exp(-null), the Poisson chance of no traversal under the null) and ``"bands"``: the minimal zero bands sorted by
-    p0. Reading is the user's (no threshold here); a band with a tiny p0 is a front: the replicas on its two sides
-    are separate lineages (:func:`lineage_sides`)."""
+    immediate sub-bands are traversed. The null is optimistic (real transport is slower everywhere, TNG 2026-11-23:
+    ~0.2-0.4 of it at width 14), so each band is also judged against the run's own baseline: the median observed /
+    null ratio over all bands of its width. Returns ``{"obs", "null", "p0", "ratio"}`` ((N, N), entry [a, b] for
+    a < b; p0 = exp(-null)), ``"baseline"`` (N,) by width, and ``"bands"``: the minimal zero bands with
+    ``expected_rel`` = baseline x null and ``p_rel`` = exp(-expected_rel) (the Poisson chance of no traversal at the
+    run's typical transport), sorted by p_rel. Reading is the user's (no threshold here); a band with a tiny p_rel is
+    a front: the replicas on its two sides are separate lineages (:func:`lineage_sides`)."""
     rep = np.asarray(rep, np.int64)
     swap = np.asarray(swap, np.float64)
     T, N = rep.shape
@@ -1092,6 +1095,14 @@ def ladder_split(rep, swap, n_null=8, seed=0):
     rng = np.random.default_rng([int(seed), _R_NULL])
     null = np.mean([counts(_null_index_process(rep[0], attempted, acc, rng)) for _ in range(int(n_null))], axis=0)
     p0 = np.where(obs >= 0, np.exp(-np.maximum(null, 0.0)), np.nan)
+    # the run's own baseline (2026-11-23, TNG [F0b]): real transport is slower than the independent-swap null
+    # everywhere, so each band is judged against the median observed / null ratio of all bands of its width
+    ratio = np.where((obs >= 0) & (null > 0), obs / np.where(null > 0, null, 1.0), np.nan)
+    baseline = np.full(N, np.nan)
+    for w in range(1, N):
+        r_w = np.array([ratio[a, a + w] for a in range(N - w)])
+        if np.isfinite(r_w).any():
+            baseline[w] = float(np.nanmedian(r_w))
     bands = []
     for a in range(N - 1):
         for b in range(a + 1, N):
@@ -1100,9 +1111,12 @@ def ladder_split(rep, swap, n_null=8, seed=0):
             sub_hot = (b - 1 == a) or obs[a, b - 1] > 0
             sub_cold = (a + 1 == b) or obs[a + 1, b] > 0
             if sub_hot and sub_cold:
-                bands.append({"a": a, "b": b, "null": float(null[a, b]), "p0": float(p0[a, b])})
-    bands.sort(key=lambda d: d["p0"])
-    return {"obs": obs, "null": null, "p0": p0, "bands": bands, "pair_acceptance": acc, "sweeps": T}
+                m_rel = float(null[a, b] * baseline[b - a]) if np.isfinite(baseline[b - a]) else 0.0
+                bands.append({"a": a, "b": b, "null": float(null[a, b]), "p0": float(p0[a, b]),
+                              "baseline": float(baseline[b - a]), "expected_rel": m_rel, "p_rel": float(np.exp(-m_rel))})
+    bands.sort(key=lambda d: d["p_rel"])
+    return {"obs": obs, "null": null, "p0": p0, "ratio": ratio, "baseline": baseline, "bands": bands,
+            "pair_acceptance": acc, "sweeps": T}
 
 
 def lineage_sides(rep, a, b):
