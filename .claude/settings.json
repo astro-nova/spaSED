@@ -117,7 +117,10 @@
       "Bash(python -m py_compile spased/models/photometry_emulator.py)",
       "Bash(python -m py_compile spased/models/__init__.py tests/test_source_profiles.py)",
       "Bash(python -m py_compile spased/priors/base.py)",
-      "Bash(python -m py_compile spased/models/source_profiles.py spased/models/parameter_layout.py spased/models/jax_scene_model.py spased/models/photometry_emulator.py spased/fitting/integrated.py spased/fitting/quantities.py spased/fitting/results.py spased/fitting/stages.py spased/utils/fingerprint.py spased/priors/base.py spased/models/__init__.py tests/test_source_profiles.py)"
+      "Bash(python -m py_compile spased/models/source_profiles.py spased/models/parameter_layout.py spased/models/jax_scene_model.py spased/models/photometry_emulator.py spased/fitting/integrated.py spased/fitting/quantities.py spased/fitting/results.py spased/fitting/stages.py spased/utils/fingerprint.py spased/priors/base.py spased/models/__init__.py tests/test_source_profiles.py)",
+      "Bash(python -m py_compile spased/models/jax_scene_model.py spased/models/source_profiles.py)",
+      "Bash(python -m py_compile scripts/cells/psf_bspline_check_cell.py)",
+      "Bash(python -m py_compile spased/models/*.py spased/fitting/*.py spased/priors/base.py spased/utils/fingerprint.py tests/test_source_profiles.py scripts/cells/psf_bspline_check_cell.py)"
     ]
   }
 }

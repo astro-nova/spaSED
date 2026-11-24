@@ -1,21 +1,22 @@
 """Parametric sources rendered as derived per-pixel maps (spased.models.source_profiles; design
 todo/parametric_agn.md): quadratic B-spline deposition, the layout's derived fields, gradients in the centre, the
-forward model against the same map given per pixel, and the one-zone model / lift of a source's total."""
+params' "parametric" section, the forward model against the same map given per pixel, and the one-zone model / lift
+of a source's total."""
 import numpy as np
 import pytest
 
 from spased.models.parameter_layout import ParameterLayout
-from spased.models.source_profiles import PointSource, bspline2_weights, W_FLOOR
+from spased.models.source_profiles import PointSource, bspline2_weights, W_FLOOR, parametric_configs
 from spased.priors import TopHat
 
 
 def _shared(log_l=10.0, yc=3.3, xc=4.6, half=1.5):
     return {"log_lagn_5500_total": {"N": 1, "isfree": True, "init": np.array([log_l]),
                                     "prior": TopHat(mini=3.0, maxi=14.0)},
-            "agn_yc": {"N": 1, "isfree": True, "init": np.array([yc]),
-                       "prior": TopHat(mini=yc - half, maxi=yc + half)},
-            "agn_xc": {"N": 1, "isfree": True, "init": np.array([xc]),
-                       "prior": TopHat(mini=xc - half, maxi=xc + half)}}
+            "log_lagn_5500_yc": {"N": 1, "isfree": True, "init": np.array([yc]),
+                                 "prior": TopHat(mini=yc - half, maxi=yc + half)},
+            "log_lagn_5500_xc": {"N": 1, "isfree": True, "init": np.array([xc]),
+                                 "prior": TopHat(mini=xc - half, maxi=xc + half)}}
 
 
 def _spatial(field_free=False):
@@ -95,7 +96,8 @@ def test_point_source_centroid_gradient_is_exact():
     jax = pytest.importorskip("jax")
     jnp = jax.numpy
     lay = _layout()
-    i_l, i_y, i_x = (lay.theta_index[n].start for n in ("log_lagn_5500_total", "agn_yc", "agn_xc"))
+    i_l, i_y, i_x = (lay.theta_index[n].start for n in ("log_lagn_5500_total", "log_lagn_5500_yc",
+                                                         "log_lagn_5500_xc"))
 
     def moments(theta):
         f = lay.unpack(theta)["log_lagn_5500"]
@@ -116,15 +118,41 @@ def test_point_source_validation():
     with pytest.raises(ValueError, match="configure it fixed"):
         ParameterLayout(_shared(), _spatial(field_free=True), (8, 9), derived=[PointSource()])
     sh = _shared()
-    del sh["agn_xc"]
+    del sh["log_lagn_5500_xc"]
     with pytest.raises(ValueError, match="not in the model"):
         ParameterLayout(sh, _spatial(), (8, 9), derived=[PointSource()])
     with pytest.raises(ValueError, match="more than one source"):
         ParameterLayout(_shared(), _spatial(), (8, 9), derived=[PointSource(), PointSource()])
-    # a numeric (fixed) centre needs no centre parameters
-    sh = {"log_lagn_5500_total": _shared()["log_lagn_5500_total"]}
-    lay = ParameterLayout(sh, _spatial(), (8, 9), derived=[PointSource(center=(3.0, 4.0))])
+    # a fixed centre: the centre parameters stay in the layout, outside theta
+    sh = _shared()
+    for n in ("log_lagn_5500_yc", "log_lagn_5500_xc"):
+        sh[n] = {"N": 1, "isfree": False, "init": sh[n]["init"]}
+    lay = ParameterLayout(sh, _spatial(), (8, 9), derived=[PointSource()])
     assert lay.ndim == 1 + 72
+
+
+def test_parametric_section_configs():
+    """params["parametric"]: names <field>_<parameter>; free when a prior is given; a free parameter without init
+    starts at its prior's midpoint; every profile parameter required, unknown ones refused; a model by name,
+    class or instance."""
+    mp = {"total": {"init": 11.0, "prior": TopHat(mini=3.0, maxi=14.0)},
+          "yc": {"prior": TopHat(mini=10.0, maxi=40.0)},
+          "xc": {"free": False, "init": 25.5}}
+    for model in ("point", "PointSource", PointSource, PointSource()):
+        srcs, ent = parametric_configs({"log_lagn_5500": {"model": model, "model_params": mp}})
+        assert len(srcs) == 1 and isinstance(srcs[0], PointSource) and srcs[0].field == "log_lagn_5500"
+        assert sorted(ent) == ["log_lagn_5500_total", "log_lagn_5500_xc", "log_lagn_5500_yc"]
+    assert ent["log_lagn_5500_total"]["isfree"] and ent["log_lagn_5500_total"]["init"][0] == 11.0
+    assert ent["log_lagn_5500_yc"]["isfree"] and ent["log_lagn_5500_yc"]["init"][0] == 25.0
+    assert not ent["log_lagn_5500_xc"]["isfree"] and "prior" not in ent["log_lagn_5500_xc"]
+    with pytest.raises(KeyError, match="missing"):
+        parametric_configs({"log_lagn_5500": {"model": "point", "model_params": {"total": mp["total"]}}})
+    with pytest.raises(KeyError, match="unknown"):
+        parametric_configs({"log_lagn_5500": {"model": "point", "model_params": {**mp, "sigma": mp["yc"]}}})
+    with pytest.raises(KeyError, match="unknown parametric model"):
+        parametric_configs({"log_lagn_5500": {"model": "sersic9", "model_params": mp}})
+    with pytest.raises(ValueError, match="needs an init"):
+        parametric_configs({"log_lagn_5500": {"model": "point", "model_params": {**mp, "xc": {"free": False}}}})
 
 
 # ---------------------------------------------------------------------------
@@ -155,20 +183,28 @@ def _agn_models(tmp_path, monkeypatch):
     sm = ModelComponents([SSPStars("smooth", basis="ssp", sfh=DelayedTauSFH()), AGNDisk(template="powerlaw"),
                           DustAttenuation("calzetti")])
     grid = PixelGrid(3, 3, 0.1)
-    init = {"logmass": np.linspace(8.5, 9.5, 9), "tage": 3.0, "tau": 1.0, "logzsol": -0.5, "dust2": 0.3,
-            "zred": 0.3, "log_lagn_5500": 0.0}
-    sh_a, sp_a = sm.scene_configs(spatial=["logmass", "dust2", "log_lagn_5500"],
-                                  free={"logmass": TopHat(mini=6, maxi=12), "dust2": TopHat(mini=0.0, maxi=2.0)},
-                                  init=init)
-    sh_a = dict(sh_a)
-    sh_a.update(_shared(log_l=9.5, yc=1.0, xc=1.0, half=0.4))
-    model_a = Model.from_configs(sh_a, sp_a, grid, components=sm, verbose=False, derived_fields=[PointSource()])
+    T = TopHat
+    params_a = {
+        "shared": {"tage": {"init": 3.0}, "tau": {"init": 1.0}, "logzsol": {"init": -0.5}, "zred": {"init": 0.3}},
+        "spatial": {"logmass": {"free": True, "init": np.linspace(8.5, 9.5, 9).reshape(3, 3),
+                                "prior": T(mini=6, maxi=12)},
+                    "dust2": {"free": True, "init": 0.3, "prior": T(mini=0.0, maxi=2.0)}},
+        "parametric": {"log_lagn_5500": {"model": "point", "model_params": {
+            "total": {"free": True, "init": 9.5, "prior": T(mini=3.0, maxi=14.0)},
+            "yc": {"free": True, "init": 1.0, "prior": T(mini=0.6, maxi=1.4)},
+            "xc": {"free": True, "init": 1.0, "prior": T(mini=0.6, maxi=1.4)}}}}}
+    model_a = Model(sm, params_a, grid, verbose=False)
     agn_map = model_a.layout.unpack(model_a.theta, xp=np)["log_lagn_5500"]
-    init_b = dict(init, log_lagn_5500=agn_map)
-    sh_b, sp_b = sm.scene_configs(spatial=["logmass", "dust2", "log_lagn_5500"],
-                                  free={"logmass": TopHat(mini=6, maxi=12), "dust2": TopHat(mini=0.0, maxi=2.0),
-                                        "log_lagn_5500": TopHat(mini=-50.0, maxi=20.0)}, init=init_b)
-    model_b = Model.from_configs(sh_b, sp_b, grid, components=sm, verbose=False)
+    params_b = {"shared": params_a["shared"],
+                "spatial": {**params_a["spatial"],
+                            "log_lagn_5500": {"free": True, "init": agn_map, "prior": T(mini=-50.0, maxi=20.0)}}}
+    model_b = Model(sm, params_b, grid, verbose=False)
+    # the sectioned form refuses contradictions
+    with pytest.raises(ValueError, match="contradicts its section"):
+        Model(sm, {"shared": {"dust2": {"spatial": True, "init": 0.3}}}, grid, verbose=False)
+    with pytest.raises(ValueError, match="generated by a parametric source"):
+        Model(sm, {**params_a, "spatial": {**params_a["spatial"], "log_lagn_5500": {"init": 0.0}}}, grid,
+              verbose=False)
     psf = np.zeros((3, 3))
     psf[1, 1] = 1.0
     obs = [ImageObservation(np.full((3, 3), 1e-9), np.full((3, 3), 1e-10), np.zeros((3, 3), bool), f, psf,
@@ -198,13 +234,13 @@ def test_one_zone_model_and_lift_map_the_source_total(tmp_path, monkeypatch):
     model_a, _, _, sm = _agn_models(tmp_path, monkeypatch)
     model1, approx = one_zone_model(model_a, sm)
     lay1 = model1.layout
-    assert lay1.is_free("log_lagn_5500") and "agn_yc" not in lay1 and "log_lagn_5500_total" not in lay1
+    assert lay1.is_free("log_lagn_5500") and "log_lagn_5500_yc" not in lay1 and "log_lagn_5500_total" not in lay1
     assert lay1.field_bounds("log_lagn_5500")[1].max() == 14.0 and "log_lagn_5500" in approx
     d = model1.theta.copy()
     d[model1.theta_index["log_lagn_5500"]] = 10.5
     th = lift(model_a, model1, d, sps=sm)
     got = model_a.layout.unpack(th, xp=np)
     np.testing.assert_allclose(got["log_lagn_5500_total"], 10.5)
-    np.testing.assert_allclose(got["agn_yc"], 1.0)
-    np.testing.assert_allclose(got["agn_xc"], 1.0)
+    np.testing.assert_allclose(got["log_lagn_5500_yc"], 1.0)
+    np.testing.assert_allclose(got["log_lagn_5500_xc"], 1.0)
     np.testing.assert_allclose(np.log10(np.sum(10.0 ** got["log_lagn_5500"])), 10.5, atol=1e-9)

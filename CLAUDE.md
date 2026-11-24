@@ -135,8 +135,9 @@ spased/
     initialization.py       # Sersic fitting and logmass initialization from images
     source_profiles.py      # parametric sources as derived per-pixel maps (todo/parametric_agn.md):
                             # PointSource (AGN: log_lagn_5500 = log L_total + log10 w, w = quadratic
-                            # B-spline weights of a free sub-pixel centre); Model(derived_fields=[...]),
-                            # generated in ParameterLayout.unpack, never sampled; the field is configured fixed
+                            # B-spline weights of a free sub-pixel centre); given in Model's
+                            # params["parametric"] (params = {"shared", "spatial", "parametric"}), its parameters
+                            # shared <field>_<parameter>; generated in ParameterLayout.unpack, never sampled
     amplitude_map.py        # flux-level sampling coordinate for amplitude parameters (declared by
                             # components via Parameter.amplitude): y = v + a, a = flux in noise units
                             # (log-like below the noise, linear above); triangular, exact Jacobian;
