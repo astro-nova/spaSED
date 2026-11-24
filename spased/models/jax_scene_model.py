@@ -820,7 +820,15 @@ class Model:
 
     extra_shared : dict, optional
         Additional shared-config entries outside the spectral model (e.g.
-        :func:`~spased.priors.radial_center_config`).
+        :func:`~spased.priors.radial_center_config`, or the luminosity and
+        centre of a parametric source).
+
+    derived_fields : list, optional
+        Parametric sources generating per-pixel fields from shared parameters
+        (:mod:`spased.models.source_profiles`, e.g. ``[PointSource()]`` for a
+        point-source AGN generating ``log_lagn_5500``). The generated field is
+        configured fixed (its ``init`` unused) and is never sampled; see
+        :class:`~spased.models.parameter_layout.ParameterLayout`.
 
     verbose : int or bool, optional
         Default output level of the fitting functions this model is passed
@@ -843,7 +851,8 @@ class Model:
     """
 
     def __init__(self, components, params, pixel_grid, spatial_priors=None,
-                 emulator=None, extra_shared=None, verbose=True, trim_wavelengths=True):
+                 emulator=None, extra_shared=None, verbose=True, trim_wavelengths=True,
+                 derived_fields=None):
         if not hasattr(components, "scene_configs"):
             raise TypeError("Model: components must be a ModelComponents (spectral "
                             "components and their ties); for prepared shared/spatial "
@@ -852,13 +861,13 @@ class Model:
             raise TypeError("Model: params must be a dict {name: settings}")
         shared, spatial = components.scene_configs(params, extra_shared=extra_shared)
         self._setup(shared, spatial, pixel_grid, components, spatial_priors, emulator,
-                    verbose, trim_wavelengths)
+                    verbose, trim_wavelengths, derived_fields)
         self.param_settings = {k: dict(v) for k, v in params.items()}
 
     @classmethod
     def from_configs(cls, shared_config, spatial_config, pixel_grid, components=None,
                      spatial_priors=None, emulator=None, verbose=True,
-                     trim_wavelengths=True):
+                     trim_wavelengths=True, derived_fields=None):
         """A model from prepared ``(shared_config, spatial_config)``
         (Prospector-style specs, e.g. from
         :meth:`ModelComponents.scene_configs`). ``components`` may be omitted
@@ -866,12 +875,12 @@ class Model:
         bases)."""
         self = cls.__new__(cls)
         self._setup(shared_config, spatial_config, pixel_grid, components, spatial_priors,
-                    emulator, verbose, trim_wavelengths)
+                    emulator, verbose, trim_wavelengths, derived_fields)
         self.param_settings = None
         return self
 
     def _setup(self, shared, spatial, pixel_grid, components, spatial_priors, emulator,
-               verbose, trim_wavelengths):
+               verbose, trim_wavelengths, derived_fields=None):
         from ..priors.base import SpatialPriorSet
         self.pixel_grid = pixel_grid
         self.verbose = verbose
@@ -881,7 +890,8 @@ class Model:
         # the spectral model in the forward model; None = full model.
         self.emulator = emulator
         self.layout = ParameterLayout(shared, spatial,
-                                      (pixel_grid.n_y, pixel_grid.n_x))
+                                      (pixel_grid.n_y, pixel_grid.n_x),
+                                      derived=derived_fields)
         self.params = self.layout.initial_params()
         self.initial_theta = self.theta.copy()
         if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
@@ -917,14 +927,15 @@ class Model:
         return self.layout.pack(self.params)
 
     def set_parameters(self, theta):
-        """Write the free parameters in ``theta`` into :attr:`params`.
+        """Write the free parameters in ``theta`` into :attr:`params` (and the
+        derived fields generated from them).
 
         Parameters
         ----------
         theta : array of shape ``(ndim,)``
         """
         fields = self.layout.unpack(np.asarray(theta, dtype=float), xp=np)
-        for name in self.layout.free_names:
+        for name in self.layout.free_names + self.layout.derived_names:
             self.params[name] = fields[name]
 
     @property

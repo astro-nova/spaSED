@@ -114,6 +114,8 @@ def _layout_contents(layout):
         out[name] = {"scope": spec.scope, "n": spec.n, "free": spec.free,
                      "init": None if spec.free else np.asarray(spec.init),
                      "prior": spec.prior, "units": spec.units}
+    if getattr(layout, "derived", ()):
+        out["derived"] = list(layout.derived)
     return out
 
 

@@ -12,6 +12,7 @@ from .jax_scene_model import Model
 from .photometry_emulator import (PhotometryEmulator, build_photometry_emulator,
                                   validate_photometry_emulator, emulator_log_weights)
 from .amplitude_map import build_amplitude_map
+from .source_profiles import PointSource
 
 
 __all__ = ["PixelGrid",
@@ -21,6 +22,7 @@ __all__ = ["PixelGrid",
            "build_photometry_emulator",
            "validate_photometry_emulator", "emulator_log_weights",
            "build_amplitude_map",
+           "PointSource",
            "initialize_logmass_from_image",
            "fit_sersic_2d",
            "DEFAULT_ML_RATIOS",

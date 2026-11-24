@@ -33,6 +33,29 @@ print(f"[N0] settings {NS.to_dict()}; ndim {target['ndim']}")
 print("[N0] memory: N ~ 100 metric slots on TNG if Lambda ~ 50 (resident: N x the probe's GB per metric must fit "
       "the device's free memory; the driver checks and refuses otherwise)")
 
+# %% [N0s] (instead of [N0], 2026-11-23; plan step 3) a SECOND START for the start-dependence test: the same method
+# settings as a finished run (FIRST_PATH), started from the coldest final state of its hot lineage across its front
+# (on TNG: young / dusty). A start-dependence diagnostic under the benchmark rule, not a method input. Run [N1] after
+# this cell, NOT [N0] (its init_theta line would overwrite the start).
+FIRST_PATH = os.path.join(WORKDIR, "nrpt_physical.pkl")
+st1 = nr.load_checkpoint(FIRST_PATH)
+rep1, swap1 = np.stack(st1["prod"]["rep"]), np.stack(st1["prod"]["swap"])
+sp1 = nr.ladder_split(rep1, swap1, n_null=4)                      # ~1 min CPU
+a1, b1 = sp1["bands"][0]["a"], sp1["bands"][0]["b"]
+lin1, _ = nr.lineage_sides(rep1, a1, b1)
+k_hot = max(k for k in range(1, len(st1["betas"])) if lin1[-1, k] == -1)   # coldest hot-lineage final state
+init_theta = np.asarray(st1["theta"][k_hot], np.float32)
+import dataclasses as _dc
+_fields = {f.name for f in _dc.fields(nr.NRPTSettings)}
+_s1 = {k: v for k, v in st1["settings"].items() if k in _fields}
+_s1.update(snapshot_every=128, record_warmup=True)
+NS = nr.NRPTSettings(**_s1)
+N_PATH = os.path.join(WORKDIR, "nrpt_physical_start2.pkl")       # a new file: the first run stays untouched
+print(f"[N0s] front rungs {a1}-{b1} (beta {st1['betas'][a1]:.3g}-{st1['betas'][b1]:.3g}, p_rel "
+      f"{sp1['bands'][0]['p_rel']:.2g}); start = final state of rung {k_hot} (beta {st1['betas'][k_hot]:.3g}), "
+      f"hot lineage; N_PATH {N_PATH} (exists: {os.path.exists(N_PATH)})")
+print(f"[N0s] settings {NS.to_dict()}")
+
 # %% [N1] run (GPU; resumable; N1_CAP_H the wall cap of this call; the round lines report N, Lambda, build and
 # transfer time: bring round 1-3's lines before a long call)
 N1_CAP_H = None
@@ -91,6 +114,52 @@ for k in np.argsort(np.where(np.isfinite(T_), T_, np.inf)[1:])[:6] + 1:
     m_ = int(np.argmin(np.abs(np.log(nb_[1:]) - np.log(b_[k])))) + 1
     print(f"  rung {k:3d}  beta {b_[k]:.3g}  eps x L {T_[k]:.3f}  mean eps {r_['mean_eps'][k]:.4f}  acc "
           f"{r_['local_acceptance'][k]:.2f}; next round's eps_max there {st_['eps_max'][m_]:.4f}")
+
+# %% [N2s] second-start reading (CPU; after [N0s] + [N1] on TNG; plan step 3). The run's question: is beta = 1 old /
+# clear again from a young / dusty start? TAGE_CUT is [O3]'s gap boundary on run 1 (a benchmark label: evaluation
+# only, no method input). (1) cold rung of both runs; (2) per rung: beta, origin shares, young fraction, mean tage /
+# dust2, acceptance by production half (a drop in the second half = the state changed under the frozen kernel);
+# (3) warmup: when the start's copies at cold beta left young / dusty (record_warmup).
+TAGE_CUT = 3.69
+st1_ = nr.load_checkpoint(os.path.join(WORKDIR, "nrpt_physical.pkl"))
+st2_ = nr.load_checkpoint(os.path.join(WORKDIR, "nrpt_physical_start2.pkl"))
+nm_ = nr.summary_names(target)
+it_, id_ = nm_.index("mean tage"), nm_.index("mean dust2")
+S1_, S2_ = np.stack(st1_["prod"]["S"]), np.stack(st2_["prod"]["S"])       # (sweeps, N, n_summ)
+b2_ = np.asarray(st2_["betas"])
+q1_, q2_ = (np.percentile(S_[:, -1], [16, 50, 84], axis=0) for S_ in (S1_, S2_))
+print("(1) cold rung: run 1 (stage-3 start) | run 2 (young / dusty start): median [16, 84]; d = shift / run-1 half-width")
+for i, n in enumerate(nm_):
+    hw_ = 0.5 * (q1_[2, i] - q1_[0, i])
+    print(f"  {n:18s} {q1_[1, i]:8.3f} [{q1_[0, i]:8.3f}, {q1_[2, i]:8.3f}] | {q2_[1, i]:8.3f} [{q2_[0, i]:8.3f}, "
+          f"{q2_[2, i]:8.3f}]  d {(q2_[1, i] - q1_[1, i]) / hw_:+6.2f}")
+print(f"  young fraction at beta = 1: run 1 {np.mean(S1_[:, -1, it_] < TAGE_CUT):.3f}, run 2 "
+      f"{np.mean(S2_[:, -1, it_] < TAGE_CUT):.3f}")
+O_ = nr.origin_profile(st2_)
+A_ = np.stack(st2_["prod"]["acc"]).astype(float)
+V_ = np.stack(st2_["prod"]["V"]).astype(np.float64)
+h_ = len(A_) // 2
+print("(2) run 2 per rung: origin shares (start / initial draws / rung-0 draws), young fraction, mean tage and dust2 "
+      "median [5, 95], acceptance 1st / 2nd half, V median 1st / 2nd half")
+for k in sorted(set(range(0, len(b2_), 4)) | set(range(54, 66)) | {len(b2_) - 1}):
+    t5, t50, t95 = np.percentile(S2_[:, k, it_], [5, 50, 95])
+    d5, d50, d95 = np.percentile(S2_[:, k, id_], [5, 50, 95])
+    print(f"  {k:3d} beta {b2_[k]:9.3g}  origin {O_[k, 0]:.2f}/{O_[k, 1]:.2f}/{O_[k, 2]:.2f}  young "
+          f"{np.mean(S2_[:, k, it_] < TAGE_CUT):.2f}  tage {t50:5.2f} [{t5:5.2f}, {t95:5.2f}]  dust2 {d50:5.2f} "
+          f"[{d5:5.2f}, {d95:5.2f}]  acc {A_[:h_, k].mean():.2f}/{A_[h_:, k].mean():.2f}  V "
+          f"{np.median(V_[:h_, k]):10.1f}/{np.median(V_[h_:, k]):10.1f}")
+print("(3) warmup, per round: rungs held by start copies, young fraction among them, and the coldest young rung "
+      "(last sweep of the round)")
+for w_ in st2_.get("warm", []):
+    if not w_["S"]:
+        continue
+    o_, s_, bw_ = np.asarray(w_["origin"][-1]), np.asarray(w_["S"][-1]), np.asarray(w_["betas"])
+    held_ = np.where(o_ == 0)[0]
+    yng_ = np.where(s_[:, it_] < TAGE_CUT)[0]
+    cold_y = f"rung {yng_.max()} (beta {bw_[yng_.max()]:.3g})" if len(yng_) else "none"
+    yf_ = np.mean(s_[held_, it_] < TAGE_CUT) if len(held_) else np.nan
+    print(f"  round {w_['round']:2d}: N {len(bw_):3d}, start copies {len(held_):3d} rungs, young among them {yf_:.2f}; "
+          f"coldest young {cold_y}; beta = 1 tage {s_[-1, it_]:.2f}")
 
 # %% [N2d] freeze check (CPU, after production; runs BEFORE VERSION 2026-11-23a only, which kept each rung's (eps, L)
 # distribution from the last round but ran it with metrics REBUILT at that round's end; from 2026-11-23a production

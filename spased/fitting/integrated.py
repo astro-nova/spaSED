@@ -19,8 +19,9 @@ integrated.py -- the integrated (one-zone) fit and the spatial initialization.
 4. :func:`select_best_fit` (the saved sample with the highest finite
    likelihood) and :func:`select_representatives` (dispersed starts).
 5. :func:`lift`: a resolved state from a one-zone sample (shared values and
-   uniform non-amplitude fields; amplitudes total / n_pix), validated
-   against the per-pixel priors instead of clipped.
+   uniform non-amplitude fields; amplitudes total / n_pix; a parametric
+   source's total from its one-zone field, its centre and shape kept),
+   validated against the per-pixel priors instead of clipped.
 6. :func:`fit_amplitudes`: the free spatial amplitude maps alone fitted
    through the resolved posterior (priors included), with the optimizer
    outcome of every start.
@@ -119,6 +120,12 @@ def one_zone_model(model, sps=None, prior_mapping=None):
     the total (a one-zone prior on a total is not the prior induced by the
     per-pixel amplitudes). Raises ``NotImplementedError`` for priors that
     vary between pixels (no one-zone form).
+
+    A derived field of a parametric source (``model.layout.derived``, e.g. a
+    point-source AGN's ``log_lagn_5500``) becomes the one-zone field itself,
+    with the source's total-luminosity prior (exact: the one pixel holds the
+    whole source); the source's own parameters (luminosity, centre, shape)
+    have no one-zone counterpart and are left out.
     """
     from ..models.jax_scene_model import Model
     from ..models.pixel_grid import PixelGrid
@@ -133,8 +140,20 @@ def one_zone_model(model, sps=None, prior_mapping=None):
     grid1 = PixelGrid(n_x=1, n_y=1, pixel_scale=float(np.sqrt(g.n_x * g.n_y)) * g.pixel_scale,
                       center=getattr(g, "center", (0.0, 0.0)))
     shared, spatial, approx = {}, {}, {}
+    derived = {src.field: src for src in getattr(lay, "derived", ())}
+    sm_params = getattr(sps, "parameters", {}) or {}
+    src_inputs = {n for src in derived.values() for n in src.input_names() if n not in sm_params}
     for name in lay.names:
         spec = lay.spec(name)
+        if name in src_inputs:
+            continue
+        if name in derived:
+            ls = lay.spec(derived[name].luminosity)
+            approx[name] = {"source": f"the total {ls.name} of {type(derived[name]).__name__} (exact)",
+                            "prior": f"{type(ls.prior).__name__}({getattr(ls.prior, 'params', {})})"}
+            spatial[name] = {"N": 1, "isfree": ls.free, "init": float(np.asarray(ls.init).ravel()[0]),
+                             "prior": ls.prior, "units": spec.units}
+            continue
         init = np.asarray(spec.init, float)
         if spec.spatial:
             init = init.reshape(-1, spec.n).mean(0)
@@ -421,10 +440,16 @@ def lift(model, model1, draw, sps=None, skip=()):
     n_pix = lay.n_pix
     params = {k: np.array(v, float, copy=True) for k, v in model.params.items()}
     skip = set(skip)
+    totals = {src.luminosity: src.field for src in getattr(lay, "derived", ())}
     for name in lay.free_names:
         if name in skip:
             continue
-        v = vals[name]
+        if name in totals:
+            v = vals[totals[name]]              # a parametric source's total: its one-zone field
+        elif name not in vals:
+            continue                            # a source's centre / shape: no one-zone value, kept
+        else:
+            v = vals[name]
         spec = lay.spec(name)
         if spec.spatial:
             v = v.reshape(spec.n)

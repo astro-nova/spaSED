@@ -110,7 +110,14 @@
       "Bash(awk 'NR>=60 && NR<=200' scripts/cells/smc_standalone_toy_cell.py)",
       "Bash(awk -F: '$1>122')",
       "Bash(python -m py_compile spased/fitting/quantities.py)",
-      "Bash(python -m py_compile spased/fitting/stages.py spased/fitting/integrated.py)"
+      "Bash(python -m py_compile spased/fitting/stages.py spased/fitting/integrated.py)",
+      "Bash(python -m py_compile spased/models/parameter_layout.py spased/models/source_profiles.py)",
+      "Bash(python -m py_compile spased/models/jax_scene_model.py)",
+      "Bash(python -m py_compile spased/utils/fingerprint.py spased/fitting/stages.py)",
+      "Bash(python -m py_compile spased/models/photometry_emulator.py)",
+      "Bash(python -m py_compile spased/models/__init__.py tests/test_source_profiles.py)",
+      "Bash(python -m py_compile spased/priors/base.py)",
+      "Bash(python -m py_compile spased/models/source_profiles.py spased/models/parameter_layout.py spased/models/jax_scene_model.py spased/models/photometry_emulator.py spased/fitting/integrated.py spased/fitting/quantities.py spased/fitting/results.py spased/fitting/stages.py spased/utils/fingerprint.py spased/priors/base.py spased/models/__init__.py tests/test_source_profiles.py)"
     ]
   }
 }

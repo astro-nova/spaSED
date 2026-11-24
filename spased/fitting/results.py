@@ -380,7 +380,11 @@ class Result:
             units = f" [{spec.units}]" if spec.units else ""
             for c in range(spec.n):
                 tag = name if spec.n == 1 else f"{name}[{c}]"
-                if idx is None:
+                if idx is None and name in getattr(lay, "derived_names", ()):
+                    from .quantities import batch_fields       # generated per state (a parametric source)
+                    vals = batch_fields(model, np.atleast_2d(np.asarray(th, float)))[name].reshape(
+                        -1, n_y, n_x, spec.n)[..., c]
+                elif idx is None:
                     vals = np.asarray(spec.init, float).reshape(n_y, n_x, spec.n)[..., c][None]
                 else:
                     vals = np.asarray(th, float)[:, idx].reshape(-1, n_y, n_x, spec.n)[..., c]

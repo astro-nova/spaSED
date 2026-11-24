@@ -703,6 +703,9 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
     # and at faint amplitudes components can hit the spectral model's
     # log-luminosity floor, where they stop scaling (e.g. an AGN map initialized
     # at the radial prior's "off" value).
+    # A derived amplitude field (a parametric source, e.g. a point-source AGN) takes the box of its source's
+    # log10 total: its pixel values are at most the total.
+    derived = set(getattr(layout, "derived_names", ()))
     refs, offs = {}, {}
     lo_all, hi_all = layout.bounds()
     for n in amps:
@@ -711,6 +714,10 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
         if n in model.theta_index:
             idx = np.arange(model.ndim)[model.theta_index[n]]
             a, b = float(lo_all[idx].min()), float(hi_all[idx].max())
+        elif n in derived:
+            if AMPLITUDE_PARAMS[n] != "log10":
+                raise NotImplementedError(f"photometry emulator: derived amplitude {n!r} must be log10")
+            a, b = layout.derived_bounds(n)
         if AMPLITUDE_PARAMS[n] == "log10":
             refs[n] = (b - 0.1 * (b - a) if np.isfinite(a) and np.isfinite(b)
                        else float(np.max(v)))
@@ -737,6 +744,8 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
         hi_n = np.nan
         if n in model.theta_index:
             hi_n = float(hi_all[np.arange(model.ndim)[model.theta_index[n]]].max())
+        elif n in derived:
+            hi_n = layout.derived_bounds(n)[1]
         amp_hi[n] = hi_n
 
     def amp_max(spec):

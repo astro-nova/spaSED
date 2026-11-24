@@ -58,7 +58,8 @@ class Quantity:
 
 def batch_fields(model, thetas):
     """``{name: (n,) + field shape}`` for physical ``thetas`` ``(n, ndim)``
-    (fixed parameters broadcast from their configured values)."""
+    (fixed parameters broadcast from their configured values; derived fields
+    generated per state from their sources' inputs)."""
     thetas = np.atleast_2d(np.asarray(thetas, dtype=float))
     n = len(thetas)
     lay = model.layout
@@ -70,6 +71,10 @@ def batch_fields(model, thetas):
         else:
             out[name] = np.broadcast_to(np.asarray(spec.init, float),
                                         (n,) + tuple(spec.shape))
+    for src in getattr(lay, "derived", ()):
+        out[src.field] = np.stack([
+            np.asarray(src.field_values({k: v[i] for k, v in out.items()}, lay.grid_shape, np), float)
+            for i in range(n)])
     return out
 
 
@@ -224,7 +229,8 @@ def default_quantities(model, verbose=True):
     if "logzsol" in lay and lay.is_free("logzsol"):
         cand.append(mass_weighted_mean("logzsol", r"$\log Z_\star/Z_\odot$ (mass-weighted)",
                                        "dex", "stellar metallicity log10(Z/Zsun)"))
-    if "log_lagn_5500" in lay and lay.is_free("log_lagn_5500"):
+    if "log_lagn_5500" in lay and (lay.is_free("log_lagn_5500")
+                                   or "log_lagn_5500" in getattr(lay, "derived_names", ())):
         cand.append(log_luminosity_sum("log_lagn_5500",
                                        r"$\log_{10} L_{\rm AGN}(5500\,{\rm \AA})$", "dex",
                                        "log10 of the AGN disk luminosity at 5500 A "

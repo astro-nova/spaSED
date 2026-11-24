@@ -1,0 +1,210 @@
+"""Parametric sources rendered as derived per-pixel maps (spased.models.source_profiles; design
+todo/parametric_agn.md): quadratic B-spline deposition, the layout's derived fields, gradients in the centre, the
+forward model against the same map given per pixel, and the one-zone model / lift of a source's total."""
+import numpy as np
+import pytest
+
+from spased.models.parameter_layout import ParameterLayout
+from spased.models.source_profiles import PointSource, bspline2_weights, W_FLOOR
+from spased.priors import TopHat
+
+
+def _shared(log_l=10.0, yc=3.3, xc=4.6, half=1.5):
+    return {"log_lagn_5500_total": {"N": 1, "isfree": True, "init": np.array([log_l]),
+                                    "prior": TopHat(mini=3.0, maxi=14.0)},
+            "agn_yc": {"N": 1, "isfree": True, "init": np.array([yc]),
+                       "prior": TopHat(mini=yc - half, maxi=yc + half)},
+            "agn_xc": {"N": 1, "isfree": True, "init": np.array([xc]),
+                       "prior": TopHat(mini=xc - half, maxi=xc + half)}}
+
+
+def _spatial(field_free=False):
+    out = {"logmass": {"N": 1, "isfree": True, "init": 8.0, "prior": TopHat(mini=6.0, maxi=12.0)},
+           "log_lagn_5500": {"N": 1, "isfree": field_free, "init": 0.0}}
+    if field_free:
+        out["log_lagn_5500"]["prior"] = TopHat(mini=-50.0, maxi=20.0)
+    return out
+
+
+def _layout(grid=(8, 9), **kw):
+    return ParameterLayout(_shared(**kw), _spatial(), grid, derived=[PointSource()])
+
+
+# ---------------------------------------------------------------------------
+# deposition
+# ---------------------------------------------------------------------------
+
+def test_bspline2_weights_conserve_flux_centroid_and_spread():
+    """Per axis, for any position at least 1.5 px inside the grid: weights >= 0, sum 1, centroid exact, variance
+    exactly 1/4 px^2 (position-independent), at most 3 nonzero."""
+    c = np.array([3.0, 3.5, 3.25, 4.9, 2.01, 5.5 - 1e-9])
+    w = bspline2_weights(c, 10)
+    x = np.arange(10.0)
+    assert np.all(w >= 0) and np.all(np.sum(w > 0, axis=1) <= 3)
+    np.testing.assert_allclose(w.sum(1), 1.0, atol=1e-12)
+    np.testing.assert_allclose(w @ x, c, atol=1e-12)
+    np.testing.assert_allclose(w @ x ** 2 - c ** 2, 0.25, atol=1e-9)
+
+
+def test_bspline2_weights_are_continuously_differentiable():
+    """The second difference stays bounded (|B''| <= 2) across the support's breakpoints, pixel centres and
+    half-pixels: a kink (bilinear) would make it grow like 1 / h."""
+    h = 1e-4
+    for c0 in (3.0, 3.5, 4.5, 2.5 + 1e-3):
+        c = np.array([c0 - h, c0, c0 + h])
+        w = bspline2_weights(c, 10)
+        d2 = (w[2] - 2 * w[1] + w[0]) / h ** 2
+        assert np.max(np.abs(d2)) <= 2.0 + 1e-3, (c0, np.max(np.abs(d2)))
+
+
+# ---------------------------------------------------------------------------
+# the layout's derived field
+# ---------------------------------------------------------------------------
+
+def test_point_source_field_sums_to_the_total_and_floors_elsewhere():
+    lay = _layout()
+    th = lay.initial_theta()
+    f = lay.unpack(th, xp=np)["log_lagn_5500"]
+    w = 10.0 ** (f - 10.0)
+    on = w > 2 * W_FLOOR
+    assert on.sum() == 9                                             # 3 x 3 pixels
+    np.testing.assert_allclose(w[on].sum(), 1.0, rtol=1e-12)
+    np.testing.assert_allclose(f[~on], 10.0 + np.log10(W_FLOOR))
+    yy, xx = np.meshgrid(np.arange(8.0), np.arange(9.0), indexing="ij")
+    np.testing.assert_allclose([np.sum(w[on] * yy[on]), np.sum(w[on] * xx[on])], [3.3, 4.6], atol=1e-12)
+    # initial params carry the generated field; the field is not in theta
+    np.testing.assert_allclose(lay.initial_params()["log_lagn_5500"], f)
+    assert "log_lagn_5500" not in lay.theta_index and lay.derived_names == ("log_lagn_5500",)
+    assert lay.derived_bounds("log_lagn_5500") == (3.0, 14.0)
+
+
+def test_point_source_field_jax_matches_numpy():
+    jnp = pytest.importorskip("jax.numpy")
+    lay = _layout()
+    th = lay.initial_theta()
+    f_np = lay.unpack(th, xp=np)["log_lagn_5500"]
+    f_j = np.asarray(lay.unpack(jnp.asarray(th, jnp.float32))["log_lagn_5500"], float)
+    on = f_np > 0
+    np.testing.assert_allclose(f_j[on], f_np[on], atol=2e-5)
+    np.testing.assert_allclose(f_j[~on], f_np[~on], atol=1e-4)
+
+
+def test_point_source_centroid_gradient_is_exact():
+    """d(centroid)/d(centre) = 1 and the spread does not move with the centre (JAX gradients through the
+    layout's unpack, float32)."""
+    jax = pytest.importorskip("jax")
+    jnp = jax.numpy
+    lay = _layout()
+    i_l, i_y, i_x = (lay.theta_index[n].start for n in ("log_lagn_5500_total", "agn_yc", "agn_xc"))
+
+    def moments(theta):
+        f = lay.unpack(theta)["log_lagn_5500"]
+        w = 10.0 ** (f - theta[i_l])
+        xs = jnp.arange(9.0)[None, :]
+        cx = jnp.sum(w * xs)
+        return jnp.stack([cx, jnp.sum(w * (xs - theta[i_x]) ** 2)])
+
+    for yc, xc in ((3.3, 4.6), (3.0, 4.0), (3.5, 4.5), (2.9, 5.2)):
+        th = lay.initial_theta()
+        th[i_y], th[i_x] = yc, xc
+        J = np.asarray(jax.jacfwd(moments)(jnp.asarray(th, jnp.float32)), float)
+        np.testing.assert_allclose(J[0, [i_l, i_y, i_x]], [0.0, 0.0, 1.0], atol=2e-4)
+        np.testing.assert_allclose(J[1, [i_y, i_x]], [0.0, 0.0], atol=2e-3)
+
+
+def test_point_source_validation():
+    with pytest.raises(ValueError, match="configure it fixed"):
+        ParameterLayout(_shared(), _spatial(field_free=True), (8, 9), derived=[PointSource()])
+    sh = _shared()
+    del sh["agn_xc"]
+    with pytest.raises(ValueError, match="not in the model"):
+        ParameterLayout(sh, _spatial(), (8, 9), derived=[PointSource()])
+    with pytest.raises(ValueError, match="more than one source"):
+        ParameterLayout(_shared(), _spatial(), (8, 9), derived=[PointSource(), PointSource()])
+    # a numeric (fixed) centre needs no centre parameters
+    sh = {"log_lagn_5500_total": _shared()["log_lagn_5500_total"]}
+    lay = ParameterLayout(sh, _spatial(), (8, 9), derived=[PointSource(center=(3.0, 4.0))])
+    assert lay.ndim == 1 + 72
+
+
+# ---------------------------------------------------------------------------
+# the scene model
+# ---------------------------------------------------------------------------
+
+def _agn_models(tmp_path, monkeypatch):
+    """A 3 x 3 scene with stars and a power-law AGN: model A generates the AGN map from a point source at the
+    grid centre (all 9 pixels lit), model B has the same map as a free per-pixel field."""
+    pytest.importorskip("sedpy")
+    from test_replica_exchange import WAVE, LOGAGE, NODES
+    from spased.spectral import data, DustAttenuation
+    from spased.spectral.agn import AGNDisk
+    from spased.spectral.base import ModelComponents
+    from spased.spectral.ssp import SSPStars
+    from spased.spectral.sfh import DelayedTauSFH
+    from spased.models import Model, PixelGrid
+    from spased.observation.image_observation import ImageObservation
+    monkeypatch.setenv("SPASED_DATA", str(tmp_path))
+    lw = np.log10(WAVE)[None, None, :]
+    age = LOGAGE[None, :, None]
+    lnu = ((1 + 0.2 * NODES)[:, None, None] * np.exp(-(lw - (3.4 + 0.12 * (age - 8.0))) ** 2 / 0.6)
+           * 10 ** (-0.4 * (age - 8.0))) * 1e-15          # stars and the AGN of comparable brightness
+    data.save_table(data.table_path("fsps_ssp", "smooth"),
+                    dict(wave=WAVE, logzsol=NODES, logage=LOGAGE, lnu=lnu, mass_surviving=np.full((3, 40), 0.8),
+                         lbol=np.ones((3, 40)), log_qh=np.full((3, 40), 45.0)),
+                    {"schema": {"name": "fsps_ssp_grid", "version": 1}, "imf_type": 1})
+    sm = ModelComponents([SSPStars("smooth", basis="ssp", sfh=DelayedTauSFH()), AGNDisk(template="powerlaw"),
+                          DustAttenuation("calzetti")])
+    grid = PixelGrid(3, 3, 0.1)
+    init = {"logmass": np.linspace(8.5, 9.5, 9), "tage": 3.0, "tau": 1.0, "logzsol": -0.5, "dust2": 0.3,
+            "zred": 0.3, "log_lagn_5500": 0.0}
+    sh_a, sp_a = sm.scene_configs(spatial=["logmass", "dust2", "log_lagn_5500"],
+                                  free={"logmass": TopHat(mini=6, maxi=12), "dust2": TopHat(mini=0.0, maxi=2.0)},
+                                  init=init)
+    sh_a = dict(sh_a)
+    sh_a.update(_shared(log_l=9.5, yc=1.0, xc=1.0, half=0.4))
+    model_a = Model.from_configs(sh_a, sp_a, grid, components=sm, verbose=False, derived_fields=[PointSource()])
+    agn_map = model_a.layout.unpack(model_a.theta, xp=np)["log_lagn_5500"]
+    init_b = dict(init, log_lagn_5500=agn_map)
+    sh_b, sp_b = sm.scene_configs(spatial=["logmass", "dust2", "log_lagn_5500"],
+                                  free={"logmass": TopHat(mini=6, maxi=12), "dust2": TopHat(mini=0.0, maxi=2.0),
+                                        "log_lagn_5500": TopHat(mini=-50.0, maxi=20.0)}, init=init_b)
+    model_b = Model.from_configs(sh_b, sp_b, grid, components=sm, verbose=False)
+    psf = np.zeros((3, 3))
+    psf[1, 1] = 1.0
+    obs = [ImageObservation(np.full((3, 3), 1e-9), np.full((3, 3), 1e-10), np.zeros((3, 3), bool), f, psf,
+                            0.1, 0.1) for f in ("sdss_g0", "sdss_r0", "sdss_i0")]
+    return model_a, model_b, obs, sm
+
+
+def test_derived_map_predicts_the_same_images_as_the_map_per_pixel(tmp_path, monkeypatch):
+    model_a, model_b, obs, sm = _agn_models(tmp_path, monkeypatch)
+    pa, _ = model_a.predict(model_a.theta, obs, sps=sm)
+    pb, _ = model_b.predict(model_b.theta, obs, sps=sm)
+    for a, b in zip(pa, pb):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=2e-5)
+    # the AGN contributes: a faint source changes the images
+    th = model_a.theta.copy()
+    th[model_a.theta_index["log_lagn_5500_total"]] = 3.0
+    pf, _ = model_a.predict(th, obs, sps=sm)
+    assert max(np.max(np.abs(np.asarray(a) - np.asarray(f)) / np.abs(np.asarray(a)))
+               for a, f in zip(pa, pf)) > 1e-3
+    # set_parameters refreshes the generated map
+    model_a.set_parameters(th)
+    np.testing.assert_allclose(np.log10(np.sum(10.0 ** model_a.params["log_lagn_5500"])), 3.0, atol=1e-9)
+
+
+def test_one_zone_model_and_lift_map_the_source_total(tmp_path, monkeypatch):
+    from spased.fitting.integrated import one_zone_model, lift
+    model_a, _, _, sm = _agn_models(tmp_path, monkeypatch)
+    model1, approx = one_zone_model(model_a, sm)
+    lay1 = model1.layout
+    assert lay1.is_free("log_lagn_5500") and "agn_yc" not in lay1 and "log_lagn_5500_total" not in lay1
+    assert lay1.field_bounds("log_lagn_5500")[1].max() == 14.0 and "log_lagn_5500" in approx
+    d = model1.theta.copy()
+    d[model1.theta_index["log_lagn_5500"]] = 10.5
+    th = lift(model_a, model1, d, sps=sm)
+    got = model_a.layout.unpack(th, xp=np)
+    np.testing.assert_allclose(got["log_lagn_5500_total"], 10.5)
+    np.testing.assert_allclose(got["agn_yc"], 1.0)
+    np.testing.assert_allclose(got["agn_xc"], 1.0)
+    np.testing.assert_allclose(np.log10(np.sum(10.0 ** got["log_lagn_5500"])), 10.5, atol=1e-9)

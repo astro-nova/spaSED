@@ -210,8 +210,10 @@ def _stage1_parts(model, observations, choice, cfg):
     the integrated error floor."""
     from ..utils.fingerprint import _layout_contents
     g = model.pixel_grid
-    parts = {f"parameter {n}": fingerprint(v) for n, v in _layout_contents(model.layout).items()
-             if n != "grid"}
+    lc = _layout_contents(model.layout)
+    parts = {f"parameter {n}": fingerprint(v) for n, v in lc.items() if n not in ("grid", "derived")}
+    if "derived" in lc:
+        parts["derived fields"] = fingerprint(lc["derived"])
     parts.update({"grid": fingerprint(tuple(model.layout.grid_shape), g.n_y, g.n_x, float(g.pixel_scale),
                                       tuple(getattr(g, "center", (0.0, 0.0)))),
                   "components": fingerprint(repr(getattr(model, "components", None))),
