@@ -317,3 +317,22 @@ def test_one_zone_prior_mapping_for_the_source(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="not both"):
         one_zone_model(model_a, sm, prior_mapping={"log_lagn_5500": TopHat(mini=10.0, maxi=14.0),
                                                    "log_lagn_5500_total": TopHat(mini=10.0, maxi=14.0)})
+
+
+def test_one_zone_model_accepts_the_scene_emulator_with_a_narrower_box(tmp_path, monkeypatch):
+    """The one-zone model's own emulator check (prepare_obs -> _checked_emulator) uses the containment rule: a
+    narrower integrated_prior_mapping box (logmass T(7, 12) against the per-pixel 6-12 here) passed stage 2's
+    check but was refused there (2026-11-24)."""
+    from types import SimpleNamespace
+    from spased.fitting.integrated import one_zone_model
+    from spased.models.photometry_emulator import PhotometryEmulator
+    model_a, _, obs, sm = _agn_models(tmp_path, monkeypatch)
+    lo, hi = model_a.layout.bounds()
+    covered = {n: (float(lo[i].min()), float(hi[i].max())) for n, i in model_a.theta_index.items()}
+    covered["log_lagn_5500"] = model_a.layout.derived_bounds("log_lagn_5500")
+    bands = [o.filter_name for o in obs]
+    emu = PhotometryEmulator([], bands, 0.3, covered=covered)
+    model1, _ = one_zone_model(model_a, sm, prior_mapping={"logmass": TopHat(mini=7.0, maxi=12.0),
+                                                           "log_lagn_5500": TopHat(mini=10.0, maxi=14.0)})
+    model1.emulator = emu
+    assert model1._checked_emulator([SimpleNamespace(filter_name=b) for b in bands], 0.3, False) is emu

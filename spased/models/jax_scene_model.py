@@ -2090,7 +2090,9 @@ class Model:
         if free_zred or not np.isclose(emu.zred, zred_init, rtol=1e-6, atol=1e-7):
             raise ValueError(f"emulator built at z = {emu.zred:g}; the model has "
                              f"{'a free zred' if free_zred else f'z = {zred_init:g}'}")
-        emu.check_model(self.layout, self.theta_index)
+        # a model evaluated with another model's tables (the integrated fit's one-zone model) needs its boxes
+        # inside the built ones, not equal to them
+        emu.check_model(self.layout, self.theta_index, within=bool(getattr(self, "emulator_within", False)))
         return emu
 
     def _check_wave_support(self, sm, observations, zred_init, free_zred):

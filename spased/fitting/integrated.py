@@ -199,6 +199,8 @@ def one_zone_model(model, sps=None, prior_mapping=None):
     # report quantities named after a source's parameters: its total is the one-zone field; its centre and shape
     # have no one-zone value (resolve_quantities skips them with a note)
     model1.quantity_aliases = {src.luminosity: src.field for src in derived.values()}
+    # it runs on the scene's photometry emulator when compatible: its boxes need only lie inside the built ones
+    model1.emulator_within = True
     model1.quantity_omitted = tuple(n for n in src_inputs if n not in model1.quantity_aliases)
     return model1, approx
 
