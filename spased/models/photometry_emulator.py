@@ -763,6 +763,11 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
 
     exclude = set(amps)
     cands, covered = _candidates(model, sm, exclude)
+    # a derived amplitude field is covered over its source's total box: the one-zone model of the integrated fit
+    # samples the field itself (one pixel = the whole source), with that prior
+    for n in amps:
+        if n in derived:
+            covered[n] = layout.derived_bounds(n)
     bps = {} if breakpoints is None else _component_breakpoints(sm_eval)
     for k, v in (breakpoints.items() if isinstance(breakpoints, dict) else []):
         bps[k] = np.unique(np.concatenate([bps.get(k, np.zeros(0)), np.asarray(v, float)]))
@@ -1320,7 +1325,8 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
     """Accuracy of the emulator against the full forward model.
 
     1. Random pixels with every free parameter uniform over its prior box
-       (SFH, metallicity, dust, AGN, ...; amplitudes too), every band:
+       (SFH, metallicity, dust, AGN, ...; amplitudes too; a parametric
+       source's generated field per pixel over its total's box), every band:
        ``|Delta flux| / sigma_b`` where the exact flux is below ``10 sigma_b``
        (dark and faint bands; ``sigma_b`` the band's smallest pixel
        uncertainty; ``dsigma_median/p99/max``, ``faint_fraction``), and
@@ -1381,6 +1387,12 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
                     v = rng.uniform(a, b, n)
                 cols.append(v)
             drawn[name] = np.stack(cols, axis=1)
+        # a parametric source's generated field (e.g. a point-source AGN's log_lagn_5500) is not free: its
+        # per-pixel values are drawn over the source's total box, so the term is exercised from faint to the
+        # brightest pixel the prior allows (the source's own parameters do not enter the per-pixel photometry)
+        for name in getattr(layout, "derived_names", ()):
+            a, b = layout.derived_bounds(name)
+            drawn[name] = rng.uniform(a, b, n)[:, None]
 
         def chunk_params(s):
             p = {}

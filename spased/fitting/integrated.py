@@ -183,6 +183,10 @@ def one_zone_model(model, sps=None, prior_mapping=None):
         (spatial if spec.spatial else shared)[name] = entry
     model1 = Model.from_configs(shared, spatial, grid1, components=sps, verbose=False,
                                 trim_wavelengths=getattr(model, "trim_wavelengths", True))
+    # report quantities named after a source's parameters: its total is the one-zone field; its centre and shape
+    # have no one-zone value (resolve_quantities skips them with a note)
+    model1.quantity_aliases = {src.luminosity: src.field for src in derived.values()}
+    model1.quantity_omitted = tuple(n for n in src_inputs if n not in model1.quantity_aliases)
     return model1, approx
 
 
@@ -489,9 +493,10 @@ def fit_amplitudes(model, observations, sps, thetas, spatial_priors=None, maxite
     ``success``, ``message``, ``nit``, ``nfev``, ``lnp_before``, ``lnp_after``,
     ``capped`` (iteration limit reached), ``fields`` (refined names),
     ``moved_inside`` (indices nudged off a bound) and ``seconds``. Leaves
-    ``model`` at the last state. ``fields``: refine only these amplitude maps
-    (default: every free spatial amplitude map), e.g. ``["logmass"]`` to keep
-    a supplied AGN map fixed.
+    ``model`` at the last state. ``fields``: refine only these (default: every
+    free spatial amplitude map and every free parameter of a parametric
+    source, e.g. a point-source AGN's total and centre), e.g. ``["logmass"]``
+    to keep the AGN fixed.
     """
     import jax
     import jax.numpy as jnp
@@ -500,11 +505,14 @@ def fit_amplitudes(model, observations, sps, thetas, spatial_priors=None, maxite
     from ..utils.jax_dtype import float_dtype
     dtype = float_dtype()
     thetas = np.atleast_2d(np.asarray(thetas, float))
-    amp = amplitude_names(model, sps)
+    amp = dict(amplitude_names(model, sps))
+    for src in getattr(model.layout, "derived", ()):     # a parametric source: its total, centre and shape
+        amp.update({n: "source" for n in src.input_names() if model.layout.is_free(n)})
     if fields is not None:
         unknown = [n for n in fields if n not in amp]
         if unknown:
-            raise ValueError(f"fit_amplitudes: {unknown} are not free spatial amplitude maps {sorted(amp)}")
+            raise ValueError(f"fit_amplitudes: {unknown} are not free spatial amplitude maps or parametric-source "
+                             f"parameters {sorted(amp)}")
         amp = {n: amp[n] for n in fields}
     idx = (np.concatenate([np.arange(model.ndim)[model.theta_index[n]] for n in amp])
            if amp else np.zeros(0, int))
@@ -535,7 +543,7 @@ def fit_amplitudes(model, observations, sps, thetas, spatial_priors=None, maxite
         th, moved = nudge_inside(th, lo, hi, margin)
         lnp0 = float(lnp_j(jnp.asarray(th, dtype=dtype))) + offset
         rec = {"fields": sorted(amp), "moved_inside": moved.tolist(), "lnp_before": lnp0,
-               "success": True, "message": "no free spatial amplitude fields", "nit": 0,
+               "success": True, "message": "nothing to refine", "nit": 0,
                "nfev": 0, "capped": False}
         if len(idx):
             th_j = jnp.asarray(th, dtype=dtype)

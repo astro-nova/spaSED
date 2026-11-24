@@ -8,8 +8,10 @@
 # WITHOUT the shear (parked on TNG; NRPT runs without it).
 # [T0] setup from `target`; [T1] diagnostic populations: exact prior draws (beta 0) and block-Laplace draws around
 # stage 3's reference (initial.starts[-1], the cold rungs' start in NRPT: a DIAGNOSTIC centre, never a method input) at
-# beta 0.01 / 0.1 / 1 (independent per-pixel Gaussians from the per-pixel blocks of Q + beta G there: run-derived
-# widths; the betas are diagnostic, not settings); [T2] builds per population and arm: GB per metric, seconds,
+# beta 0.01 / 0.1 / 1 (independent per-pixel Gaussians from the per-pixel blocks of Q + beta G there, and the free
+# shared parameters from a Gaussian with precision beta G_ss + the prior box's (12 / width^2): run-derived widths; the
+# betas are diagnostic, not settings; fixed 2026-11-24: the shared parameters were held at the reference, which made
+# the collective covariance singular with free shared parameters, e.g. the AGN host's); [T2] builds per population and arm: GB per metric, seconds,
 # coarse condition, the decoupling's CG (iterations, kappa_ritz = the remaining kappa against the dense metric's
 # conditional contrast geometry), the collective check, device peak memory; [T3] operation costs at beta 1 against
 # one gradient, batched as the samplers run: apply, solve, one collision (apply_T(e_i) + apply).
@@ -36,6 +38,10 @@ theta_ref_t = np.asarray(initial.starts[-1], float)        # stage 3's reference
 assert theta_ref_t.shape == (d_t,), (theta_ref_t.shape, d_t)
 print(f"{st_t['n_y']} x {st_t['n_x']} x {st_t['n_b']} slots {st_t['slot_names']} (q {np.round(st_t['q'], 3).tolist()}), "
       f"{st_t['n_s']} shared, d {d_t}; reach {st_t['reach']}")
+if "model" in globals():                    # which parameters are slots and which are shared (e.g. a parametric AGN)
+    _lab_t = model.theta_labels()
+    print(f"  shared: {[_lab_t[i] for i in np.asarray(st_t['shared_idx'], int)]}")
+    print(f"  derived (generated, not sampled): {list(model.layout.derived_names)}")
 for kind, patch in ARMS_T:
     if kind == "m1":
         cells = smet._m1_cells(st_t, patch, reach=(1, 1))
@@ -52,12 +58,22 @@ _Gpp = np.einsum("pf,pfi,pfj->pij", smet._response_diag(st_t), _jac["g"], _jac["
 _Qd = np.zeros_like(_Gpp)
 _Qd[:, np.arange(st_t["n_b"]), np.arange(st_t["n_b"])] = st_t["degree"][:, None] * st_t["q"][None, :]
 _span = hi_t - lo_t
+_sh = np.asarray(st_t["shared_idx"], int)
+if len(_sh):                                                          # shared Gauss-Newton curvature, exact image
+    _ap = jax.jit(st_t["apply_L"])                                    # response (PSF, resampling, noise weights)
+    _Js = np.stack([np.asarray(_ap(jnp.asarray(_jac["h"][:, :, a].reshape(st_t["n_y"], st_t["n_x"], -1),
+                                               jnp.float32)), np.float64) for a in range(len(_sh))], axis=1)
+    _Gss = _Js.T @ _Js
+    _Pbox = np.diag(12.0 / _span[_sh] ** 2)                           # the prior box's variance as the prior part
 for b_ in (0.01, 0.1, 1.0):
     Lb = np.linalg.cholesky(_Qd + b_ * _Gpp)                          # per-pixel precision blocks at the centre
     xi = rng_t.standard_normal((1024, st_t["n_pix"], st_t["n_b"]))
     dX = np.linalg.solve(np.swapaxes(Lb, 1, 2)[None], xi[..., None])[..., 0]   # L^{-T} xi: covariance P^{-1}
     th = np.repeat(theta_ref_t[None], 1024, axis=0)
     th[:, st_t["pix_idx"]] += dX
+    if len(_sh):
+        Ls = np.linalg.cholesky(b_ * _Gss + _Pbox)
+        th[:, _sh] += np.linalg.solve(Ls.T, rng_t.standard_normal((len(_sh), 1024))).T
     th = np.clip(th, lo_t + 1e-6 * _span, hi_t - 1e-6 * _span)
     pops_t.append(("block-Laplace at stage 3's reference", b_, th.astype(np.float32)))
 for lab, b_, th in pops_t:

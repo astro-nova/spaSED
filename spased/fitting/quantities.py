@@ -256,7 +256,20 @@ def resolve_quantities(model, requested=None, verbose=True):
     if not requested:
         return default_quantities(model, verbose=verbose)
     out = []
+    aliases = getattr(model, "quantity_aliases", None) or {}
+    omitted = getattr(model, "quantity_omitted", None) or ()
     for q in requested:
+        if isinstance(q, str) and q in omitted:
+            if verbose:
+                print(f"[report] {q}: a parametric source's parameter with no one-zone value; not reported here")
+            continue
+        if isinstance(q, str) and q not in model.layout and q in aliases:
+            # a parametric source's total in the one-zone model: the one pixel holds the whole source
+            qs = log_luminosity_sum(aliases[q], label=q, description=f"{q}: the source's total (the one-zone "
+                                    f"{aliases[q]})")
+            qs.name = q
+            out.append(qs)
+            continue
         if isinstance(q, str):
             if q in _BUILTIN:
                 q = _BUILTIN[q]()

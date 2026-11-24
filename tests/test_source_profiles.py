@@ -244,3 +244,42 @@ def test_one_zone_model_and_lift_map_the_source_total(tmp_path, monkeypatch):
     np.testing.assert_allclose(got["log_lagn_5500_yc"], 1.0)
     np.testing.assert_allclose(got["log_lagn_5500_xc"], 1.0)
     np.testing.assert_allclose(np.log10(np.sum(10.0 ** got["log_lagn_5500"])), 10.5, atol=1e-9)
+
+
+def test_fit_amplitudes_refines_the_source_total_and_centre(tmp_path, monkeypatch):
+    """Stage 3's refinement includes a parametric source's free parameters by default (review 2026-11-24): from
+    a displaced, fainter start it recovers the total and centre that generated noise-free images."""
+    from spased.fitting.integrated import fit_amplitudes
+    from spased.observation.image_observation import ImageObservation
+    model_a, _, obs, sm = _agn_models(tmp_path, monkeypatch)
+    truth = model_a.theta.copy()
+    pred, _ = model_a.predict(truth, obs, sps=sm)
+    obs_t = [ImageObservation(np.asarray(p, float), 0.02 * np.asarray(p, float), np.zeros((3, 3), bool),
+                              o.filter_name, np.asarray(o.psf), 0.1, 0.1) for p, o in zip(pred, obs)]
+    ti = model_a.theta_index
+    th0 = truth.copy()
+    th0[ti["log_lagn_5500_total"]] = 9.0
+    th0[ti["log_lagn_5500_xc"]] = 1.25
+    th1, _, rec = fit_amplitudes(model_a, obs_t, sm, th0[None], maxiter=500, progress=False)
+    assert {"log_lagn_5500_total", "log_lagn_5500_xc", "log_lagn_5500_yc", "logmass"} <= set(rec[0]["fields"])
+    assert rec[0]["lnp_after"] > rec[0]["lnp_before"]
+    np.testing.assert_allclose(th1[0][ti["log_lagn_5500_total"]], 9.5, atol=0.05)
+    np.testing.assert_allclose(th1[0][ti["log_lagn_5500_xc"]], 1.0, atol=0.05)
+    # fields= still restricts the refinement
+    th2, _, rec2 = fit_amplitudes(model_a, obs_t, sm, th0[None], maxiter=5, progress=False, fields=["logmass"])
+    assert rec2[0]["fields"] == ["logmass"]
+    np.testing.assert_array_equal(th2[0][ti["log_lagn_5500_xc"]], th0[ti["log_lagn_5500_xc"]])
+
+
+def test_one_zone_report_quantities_name_the_source_total(tmp_path, monkeypatch):
+    """report_quantities on the integrated result: the source's total resolves to the one-zone field; its centre
+    has no one-zone value and is skipped (it raised 'unknown quantity' before, 2026-11-24)."""
+    from spased.fitting.integrated import one_zone_model
+    from spased.fitting.quantities import resolve_quantities, batch_fields
+    model_a, _, _, sm = _agn_models(tmp_path, monkeypatch)
+    model1, _ = one_zone_model(model_a, sm)
+    qs = resolve_quantities(model1, ["log_lagn_5500_total", "log_lagn_5500_xc"], verbose=False)
+    assert [q.name for q in qs] == ["log_lagn_5500_total"]
+    th = model1.theta.copy()
+    th[model1.theta_index["log_lagn_5500"]] = 10.25
+    np.testing.assert_allclose(qs[0].func(batch_fields(model1, th[None]), model1), [10.25], atol=1e-9)
