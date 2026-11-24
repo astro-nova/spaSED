@@ -126,7 +126,8 @@
       "Bash(python -m py_compile spased/models/photometry_emulator.py spased/fitting/integrated.py spased/fitting/quantities.py scripts/cells/psf_bspline_check_cell.py scripts/cells/scalable_metric_tng_probe_cell.py tests/test_source_profiles.py)",
       "Bash(python -m py_compile spased/plotting/reports.py spased/models/photometry_emulator.py spased/fitting/integrated.py tests/test_source_profiles.py)",
       "Bash(python -m py_compile spased/models/jax_scene_model.py spased/fitting/integrated.py)",
-      "Bash(python -m py_compile spased/fitting/stages.py spased/fitting/integrated.py tests/test_source_profiles.py)"
+      "Bash(python -m py_compile spased/fitting/stages.py spased/fitting/integrated.py tests/test_source_profiles.py)",
+      "Bash(python -m py_compile spased/dev/utils/native_resampling.py tests/dev/test_native_resampling.py)"
     ]
   }
 }

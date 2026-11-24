@@ -337,7 +337,20 @@ def _cut_offset(cut, shape):
     return tuple(out)
 
 
-def native_cutouts(obsdict, cut, native_scale=NATIVE_SCALE, segmask=None, verbose=True,
+def _seg_array(seg):
+    """A segmentation map as an array: a photutils ``SegmentationImage`` gives its label array
+    (``.data``); arrays pass through (an ndarray's own ``.data`` is a raw buffer, not used)."""
+    if seg is None or isinstance(seg, np.ndarray):
+        return seg
+    data = getattr(seg, "data", None)
+    return np.asarray(data if isinstance(data, np.ndarray) else seg)
+
+
+def _per_band(arg, filt):
+    return arg.get(filt) if isinstance(arg, dict) else arg
+
+
+def native_cutouts(obsdict, cut, native_scale=NATIVE_SCALE, segmask=None, segmap=None, verbose=True,
                    return_diagnostics=False):
     """Cut ``obsdict`` to ``cut = (slice_y, slice_x)``, putting resampled bands on their native grid.
 
@@ -350,10 +363,14 @@ def native_cutouts(obsdict, cut, native_scale=NATIVE_SCALE, segmask=None, verbos
         at the thumbnails' pixel scale.
     native_scale : ``{name key: native scale ["]}``; a band whose name contains a key goes back to
         that native grid, the others are only cut. ``{}`` cuts every band.
-    segmask : detected sources on the thumbnail grid (True or a nonzero segmentation id = source),
+    segmask : pixels to MASK on the thumbnail grid (True = another source; the target is not in it),
         one array for all bands or ``{filt: array}``; a band's ``obsdict[filt]['segmask']`` is used
-        when this is None. Only removes pixels from the noise estimate (sky); the cutout's data and
-        bad-pixel mask are unchanged. Without it, sources are found by clipping alone.
+        when this is None. Added to the cutout's bad-pixel mask before native binning (a native pixel
+        touching one is masked) and excluded from the noise estimate's sky (user 2026-11-24).
+    segmap : ALL detected sources on the thumbnail grid (nonzero label = source, the target included;
+        a photutils ``SegmentationImage`` or a label / boolean array), one for all bands or
+        ``{filt: map}``. Only excluded from the noise estimate's sky (not masked). Without segmask and
+        segmap, sources are found by clipping alone.
 
     Returns
     -------
@@ -387,18 +404,39 @@ def native_cutouts(obsdict, cut, native_scale=NATIVE_SCALE, segmask=None, verbos
                  mask=np.asarray(t['mask'], bool)[cut].copy())
         if 'segmask' in t:
             b['segmask'] = np.asarray(t['segmask'])[cut].copy()
+        sm = _per_band(segmask, filt)
+        if sm is None:
+            sm = t.get('segmask')
+        n_masked = 0
+        if sm is not None:
+            sm = np.asarray(sm) != 0
+            if sm.shape != np.shape(t['sci']):
+                raise ValueError(f"{filt}: segmask shape {sm.shape} differs from the thumbnail's "
+                                 f"{np.shape(t['sci'])}")
+            n_masked = int((sm[cut] & ~b['mask']).sum())
+            b['mask'] = b['mask'] | sm[cut]
+            if verbose:
+                print(f"{filt:12s} segmask: {n_masked} more fine px masked in the cutout")
+        sg = _seg_array(_per_band(segmap, filt))
+        sky_out = None
+        if sm is not None or sg is not None:
+            sky_out = np.zeros(np.shape(t['sci']), bool)
+            if sm is not None:
+                sky_out |= sm
+            if sg is not None:
+                if np.shape(sg) != np.shape(t['sci']):
+                    raise ValueError(f"{filt}: segmap shape {np.shape(sg)} differs from the thumbnail's "
+                                     f"{np.shape(t['sci'])}")
+                sky_out |= np.asarray(sg) != 0
         key = next((k for k in native_scale if k in filt), None)
         if key is None:
             new[filt] = b
             continue
         s_n = float(native_scale[key])
-        seg = segmask.get(filt) if isinstance(segmask, dict) else segmask
-        if seg is None:
-            seg = t.get('segmask')
-        est = estimate_native_noise(t['sci'], t['unc'], t['mask'], t['pxscale'], s_n, segmask=seg)
+        est = estimate_native_noise(t['sci'], t['unc'], t['mask'], t['pxscale'], s_n, segmask=sky_out)
         ratio = est['ratio']
         phase = tuple((est['phase'][a] - offset[a] / ratio) % 1.0 for a in (0, 1))
-        est.update(offset=offset, phase_cutout=phase)
+        est.update(offset=offset, phase_cutout=phase, n_segmask_masked=n_masked)
         diag[filt] = est
         new[filt] = _native_cutout(b, phase, est['sigma_factor'], s_n)
         if verbose:
