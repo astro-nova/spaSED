@@ -429,7 +429,7 @@ def prepare_model(observations, *, model, workdir, emulator, config=None, rerun=
 # stage 2
 # ---------------------------------------------------------------------------
 
-def fit_integrated(model_result, *, source="fit", config=None, rerun=False):
+def fit_integrated(model_result, *, source="fit", config=None, rerun=False, use_emulator=False):
     """Stage 2: the integrated (one-zone) fit, a compatible saved one, or an
     explicit skip.
 
@@ -441,6 +441,12 @@ def fit_integrated(model_result, *, source="fit", config=None, rerun=False):
         saved ``02_integrated`` result (``.h5`` or its restart pickle) of
         the same data, aperture, model and priors; ``None``: skip (stage 3
         then needs ``method="custom"`` or ``"configured"``).
+    use_emulator : bool
+        Fit the one-zone model with the scene's photometry emulator when it is
+        compatible (default False: the full spectral model, exact; for one
+        pixel the emulator is rarely faster, and its conditional terms
+        evaluate the exact model on their whole grid per call). The choice and
+        its reason are recorded in the result's ``forward_model``.
     rerun : bool
         Recompute even when the inputs match the saved result (stages 2-6
         go to ``revisions/``).
@@ -457,7 +463,7 @@ def fit_integrated(model_result, *, source="fit", config=None, rerun=False):
     inputs = {"fingerprint": fingerprint(model_result.inputs["fingerprint"],
                                          _section(cfg, "integrated"), mapping,
                                          cfg.basic.integrated_error_floor, cfg.basic.seed,
-                                         src),
+                                         src, *(("use_emulator",) if use_emulator else ())),
               "model": model_result.inputs["fingerprint"]}
     if rerun:
         _rerun(workdir, 2)
@@ -512,7 +518,10 @@ def fit_integrated(model_result, *, source="fit", config=None, rerun=False):
         res.save()
         budget.close()
         return res
-    emu1, reason = one_zone_emulator(model, model1, obs1)
+    if use_emulator:
+        emu1, reason = one_zone_emulator(model, model1, obs1)
+    else:
+        emu1, reason = None, "the full spectral model (use_emulator=False)"
     model1.emulator = emu1
     ic = cfg.sampling["integrated"]
     t0 = time.time()
@@ -649,9 +658,11 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
     ``"dynesty_best_fit"`` (default)
         The saved integrated sample with the highest finite likelihood,
         lifted to the grid (shared values and uniform non-amplitude fields;
-        amplitudes total / n_pix) and, with ``refine_amplitudes``, its free
-        spatial amplitude maps fitted to the images with all priors
-        (everything else held).
+        amplitudes total / n_pix; a parametric source's total from the
+        one-zone field, its centre at the configured value) and, with
+        ``refine_amplitudes``, its free spatial amplitude maps and the
+        parametric sources' free parameters fitted to the images with all
+        priors (everything else held).
     ``"dynesty_dispersed"``
         ``initialization.n_seeds`` representative joint draws, each lifted
         and refined separately.
@@ -670,9 +681,10 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
     outside the per-pixel prior). Amplitude entries are still refined with
     ``refine_amplitudes``.
 
-    ``refine_fields``: the amplitude maps the refinement adjusts (default: all
-    free spatial amplitude maps), e.g. ``["logmass"]`` to keep a supplied AGN
-    map fixed while the stellar mass map is fitted.
+    ``refine_fields``: what the refinement adjusts (default: all free spatial
+    amplitude maps and every free parameter of a parametric source, e.g.
+    ``log_lagn_5500_total``, ``_yc``, ``_xc``), e.g. ``["logmass"]`` to keep
+    the AGN fixed while the stellar mass map is fitted.
 
     Every start is validated (shapes, finite values, prior support) before
     refinement; ``BasicConfig.refine_amplitudes=False`` keeps supplied

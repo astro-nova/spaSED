@@ -336,3 +336,4 @@ def test_one_zone_model_accepts_the_scene_emulator_with_a_narrower_box(tmp_path,
                                                            "log_lagn_5500": TopHat(mini=10.0, maxi=14.0)})
     model1.emulator = emu
     assert model1._checked_emulator([SimpleNamespace(filter_name=b) for b in bands], 0.3, False) is emu
+

@@ -213,6 +213,7 @@ def one_zone_emulator(model, model1, observations1):
     emu = getattr(model, "emulator", None)
     if emu is None:
         return None, "no photometry emulator: the full spectral model"
+
     names = [o.filter_name for o in observations1]
     if list(emu.band_names) != names:
         return None, (f"emulator bands {list(emu.band_names)} differ from the integrated bands; "

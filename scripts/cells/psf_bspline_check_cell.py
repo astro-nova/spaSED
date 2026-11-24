@@ -1,8 +1,8 @@
 # PSF-width check for the parametric AGN (todo/parametric_agn.md, 2026-11-24): does the point source's quadratic
 # B-spline deposition (a constant extra spread, variance 1/4 model px^2 per axis) matter at this quasar's
-# brightness? CPU, about a minute. Needs: the AGN notebook's model with the point source (`model`, built with
-# params["parametric"]), its spectral model `sm` and the model-grid observations `OBS` (e.g. prepared.observations
-# from stage 1).
+# brightness? CPU, about a minute. Needs the pipeline notebook's stage-1 result `prepared` (prepare_model; the model
+# built with params["parametric"]); uses stage 3's start (`initial`) for the source centre when it exists, else
+# the model's configured centre.
 # Per band and sub-pixel offset of the source from the nearest pixel centre (0, 1/4, 1/2 px; review 2026-11-24: the
 # first version tested the pixel centre only): chi2 of "B-spline point - exact point" on the observed grid, with the
 # flux that matches the data's peak there (host light included, so an upper bound), and the peak drop. The exact
@@ -31,21 +31,30 @@ def _fourier_shift(img, dy, dx):
 
 
 # %% [P0]
-lay_p = model.layout
+model_p = prepared.model
+OBS = prepared.observations
+sm_p = model_p.components
+lay_p = model_p.layout
 assert lay_p.derived, "the model has no parametric source"
 src_p = lay_p.derived[0]
 n_y, n_x = lay_p.grid_shape
-yc_p, xc_p = (float(np.ravel(model.params[n])[0]) for n in src_p.center)
+if "initial" in globals():                      # stage 3's start: the refined centre
+    _f = lay_p.unpack(np.asarray(initial.starts[-1], float), xp=np)
+    yc_p, xc_p = (float(np.ravel(_f[n])[0]) for n in src_p.center)
+    _where = "stage 3's start"
+else:
+    yc_p, xc_p = (float(np.ravel(model_p.params[n])[0]) for n in src_p.center)
+    _where = "the model's configured centre"
 iy, ix = int(round(yc_p)), int(round(xc_p))
 delta = np.zeros((n_y, n_x))
 delta[iy, ix] = 1.0
-model.prepare_obs(OBS, sm)
+model_p.prepare_obs(OBS, sm_p)
 dt = float_dtype()
-print(f"[P0] source {src_p.field}: centre (y, x) = ({yc_p:.2f}, {xc_p:.2f}); tests at pixel ({iy}, {ix}) + offsets "
-      f"{OFFSETS_P}")
+print(f"[P0] source {src_p.field}: centre (y, x) = ({yc_p:.2f}, {xc_p:.2f}) from {_where}; tests at pixel "
+      f"({iy}, {ix}) + offsets {OFFSETS_P}")
 print(f"[P0] {'band':14s} {'FWHM[px]':>8s} {'.25/sig2':>8s} {'peak S/N':>8s}   chi2 per offset (peak drop)   "
       "[ringing of the reference]")
-for o, od in zip(OBS, model._obs_data_cache):
+for o, od in zip(OBS, model_p._obs_data_cache):
     P = np.asarray(od["psf"], float)
     fwhm = 2.0 * np.sqrt(np.sum(P >= 0.5 * P.max()) / np.pi)
     sig2 = (fwhm / 2.3548) ** 2
