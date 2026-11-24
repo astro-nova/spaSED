@@ -53,7 +53,8 @@ from .jax_smc2 import SMCStop
 __all__ = ["NRPTSettings", "run_nrpt", "load_checkpoint", "nrpt_report", "round_trips", "tau_batch_means",
            "ladder_split", "lineage_sides", "run_fixed_beta", "origin_profile", "VERSION"]
 
-VERSION = "2026-11-23c"     # + lineage origins, warmup per-sweep records, all-rung snapshots (recording only)
+VERSION = "2026-11-24a"     # start-copy metrics: the prior box's precision in the collective moments (23c: lineage
+                            # origins, warmup per-sweep records, all-rung snapshots)
 
 _TIME_KEYS = ("ref", "kernel", "swap", "record", "tune", "ckpt")
 
@@ -362,7 +363,8 @@ class _Metrics:
         elif kind_ == "states":
             mom = self._moments(X, np.ones(len(X)))
         else:
-            # at a single start: the collective covariance from the curvature along the uniform shifts, (U^T H0 U)^-1
+            # at a single start: the collective covariance from the curvature along the uniform shifts plus the prior
+            # box's precision, (U^T H0 U + diag(12 / width^2))^-1
             c0 = np.asarray(X, np.float64)
             _, _, parts = build(self.space, None, None, float(beta), kind=s.kind, patch=int(s.patch),
                                 moments=(c0, np.eye(self.k)), return_parts=True, map_batch=s.batch_size)
@@ -371,6 +373,15 @@ class _Metrics:
             HU = np.stack([np.asarray(parts["h0"](jnp.asarray(U[:, j], _float_dtype())), np.float64)
                            for j in range(self.k)], 1)
             Hc = U.T @ HU
+            # the prior box bounds every collective coordinate (variance at most width^2 / 12, a uniform's): its
+            # precision as the prior part, so a coordinate the data do not constrain at the start (a flat-prior
+            # shared parameter, e.g. dust1 without young stars) gets the box's spread, not an infinite one
+            # (2026-11-24, the first scene with free shared parameters; TopHat curvature is 0 inside the box)
+            st_ = self.space["metric_parts"]["structure"]
+            span = np.asarray(self.space["hi"], np.float64) - np.asarray(self.space["lo"], np.float64)
+            width = np.concatenate([span[np.asarray(st_["shared_idx"], int)],
+                                    np.median(span[np.asarray(st_["pix_idx"], int)], axis=0)])
+            Hc = Hc + np.diag(np.where(np.isfinite(width), 12.0 / width ** 2, 0.0))
             ev = np.linalg.eigvalsh(0.5 * (Hc + Hc.T))
             if not ev.min() > 0:
                 raise SMCStop(f"nrpt: the curvature along the collective directions at the start is not positive "
