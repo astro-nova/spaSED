@@ -382,8 +382,12 @@ class Result:
                 tag = name if spec.n == 1 else f"{name}[{c}]"
                 if idx is None and name in getattr(lay, "derived_names", ()):
                     from .quantities import batch_fields       # generated per state (a parametric source)
-                    vals = batch_fields(model, np.atleast_2d(np.asarray(th, float)))[name].reshape(
-                        -1, n_y, n_x, spec.n)[..., c]
+                    from ..models.source_profiles import W_FLOOR
+                    bf = batch_fields(model, np.atleast_2d(np.asarray(th, float)))
+                    vals = bf[name].reshape(-1, n_y, n_x, spec.n)[..., c]
+                    # pixels the source does not reach carry the numerical floor (1e-30 of its total): blank
+                    tot = np.asarray(bf[lay.derived_source(name).luminosity], float).reshape(-1, 1, 1)
+                    vals = np.where(vals <= tot + np.log10(W_FLOOR) + 1e-3, np.nan, vals)
                 elif idx is None:
                     vals = np.asarray(spec.init, float).reshape(n_y, n_x, spec.n)[..., c][None]
                 else:
