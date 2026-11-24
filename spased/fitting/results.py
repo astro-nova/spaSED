@@ -101,8 +101,12 @@ def _unpicklable_path(obj, path="result", depth=0, seen=None):
 
 def load_result(workdir, stage):
     """The saved result of ``stage`` (1-6) in ``workdir`` (its model and
-    observations are restored from the stage-1 files)."""
+    observations are restored from the stage-1 files). ``workdir`` may also
+    be a revision folder (``workdir/revisions/rev_*``), which keeps the
+    result files at its top level."""
     p = _restart_path(workdir, stage)
+    if not os.path.exists(p):
+        p = os.path.join(workdir, STAGE_FILES[stage] + ".result.pkl")       # a revision folder
     if not os.path.exists(p):
         raise FileNotFoundError(f"no saved stage-{stage} result in {workdir!r}")
     with open(p, "rb") as f:
