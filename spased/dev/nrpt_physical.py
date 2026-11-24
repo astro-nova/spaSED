@@ -498,6 +498,14 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         st = load_checkpoint(checkpoint_path)
         if st["settings"] != s.to_dict() or st["version"] != VERSION:
             raise SMCStop("nrpt checkpoint: settings or version differ")
+        # the posterior must be the same (2026-11-24; as the SMC driver): model, data, emulator and the reference
+        # state the target is centred on. A checkpoint without the record adopts this target (checked from now on).
+        fp = target.get("fingerprint")
+        if st.get("target_fingerprint") is not None and fp is not None and st["target_fingerprint"] != fp:
+            raise SMCStop("nrpt checkpoint: the target differs from the one this run was started with (model, data, "
+                          "emulator or the stage-3 reference [S0] centres it on); a resumed run must use the same")
+        if st.get("target_fingerprint") is None:
+            st["target_fingerprint"] = fp
         if st["status"] == "done":
             return st
     else:
@@ -542,7 +550,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
               "eps_max": np.full(N, float(ps.epsilon_initial)), "L_max": np.full(N, int(ps.L_max_initial), int),
               "dist": [None] * N, "buf": None, "rounds": [], "prod": None, "seconds": 0.0, "n_hot_initial": n_hot,
               "transfer_seconds": 0.0, "origin": origin, "birth": np.full(N, -1, np.int32), "gsweep": 0,
-              "warm": [], "snaps": []}
+              "warm": [], "snaps": [], "target_fingerprint": target.get("fingerprint")}
     metrics = _Metrics(space, s, st["betas"], st["slot_rung"], st["sources"], verbose=bool(verbose))
     st["sources"] = metrics.sources                                # exact moments (small; resumes rebuild from them)
     if verbose:

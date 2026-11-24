@@ -7,6 +7,8 @@ moments are exact); exact stop / resume. Tolerances and run lengths are test par
 import numpy as np
 import pytest
 
+from spased.dev.jax_smc2 import SMCStop
+
 from spased.dev import nrpt_physical as nr
 from test_scalable_metric import _linear_grid_target
 
@@ -163,6 +165,28 @@ def test_exact_stop_and_resume(tmp_path):
     assert [w["round"] for w in st["warm"]] == [w["round"] for w in ref["warm"]]
     with pytest.raises(ValueError):
         nr.NRPTSettings(kind="x")
+
+
+def test_resume_refuses_a_different_target(tmp_path):
+    """A resumed run must use the target it was started with (2026-11-24): a different target fingerprint is
+    refused; a checkpoint without the record adopts the resuming target."""
+    t = _linear_grid_target(tag="lin_nrpt_fp")
+    t["fingerprint"] = "A"
+    s = _small_settings(n_rounds=3, n_production=20)
+    ck = str(tmp_path / "nrpt.pkl")
+    st = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
+                     stop_after_sweeps=5)
+    assert st["target_fingerprint"] == "A"
+    t2 = dict(t, fingerprint="B")
+    with pytest.raises(SMCStop, match="target differs"):
+        nr.run_nrpt(t2, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
+                    stop_after_sweeps=5)
+    old = nr.load_checkpoint(ck)                                    # a checkpoint from before the record
+    old.pop("target_fingerprint")
+    nr._save(ck, old)
+    st = nr.run_nrpt(t2, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
+                     stop_after_sweeps=5)
+    assert st["target_fingerprint"] == "B"
 
 
 def test_metric_slots_per_rung_and_bands():

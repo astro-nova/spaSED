@@ -203,6 +203,28 @@ def _reuse(workdir, stage, inputs, label):
     return None
 
 
+def _same_emulator(old_inputs, choice, settings_fp):
+    """Whether the emulator ``choice`` is the one a saved stage-1 result used (its data and model already
+    match): "none" for none; "build" for an emulator built with the same settings; a path for an emulator with
+    the same contents. Results saved before 2026-11-24 lack these records (False: a new revision)."""
+    old = old_inputs.get("emulator_content")
+    if old is None:
+        return False
+    if choice == "none":
+        return old == "none"
+    if old == "none":
+        return False
+    if choice == "build":
+        return old_inputs.get("emulator_build_settings") == settings_fp
+    import pickle
+    from ..utils.fingerprint import emulator_fingerprint
+    try:
+        with open(choice, "rb") as f:
+            return emulator_fingerprint(pickle.load(f)) == old
+    except (OSError, pickle.UnpicklingError, EOFError):
+        return False
+
+
 def _stage1_parts(model, observations, choice, cfg):
     """Per-part hashes of stage 1's inputs, so a changed input can be named (not part of the reuse decision,
     which stays the combined fingerprint): each parameter's layout entry (prior, free / fixed, fixed value),
@@ -327,13 +349,23 @@ def prepare_model(observations, *, model, workdir, emulator, config=None, rerun=
     _validate_model_values(model)
     choice = emulator if isinstance(emulator, str) and emulator in ("build", "none") \
         else os.path.abspath(str(emulator))
-    inputs = {"fingerprint": fingerprint(_model_inputs_fingerprint(model, prepared), choice,
-                                         _section(cfg, "emulator"),
+    model_fp = _model_inputs_fingerprint(model, prepared)
+    settings_fp = fingerprint(_section(cfg, "emulator"))
+    inputs = {"fingerprint": fingerprint(model_fp, choice, _section(cfg, "emulator"),
                                          cfg.basic.integrated_error_floor),
               "emulator_choice": choice,
+              # the emulator by its contents (2026-11-24): "build" and a path to the same emulator are one input
+              "base": fingerprint(model_fp, cfg.basic.integrated_error_floor),
+              "emulator_build_settings": settings_fp if choice == "build" else None,
               "parts": _stage1_parts(model, prepared, choice, cfg)}
     if rerun:
         _rerun(workdir, 1)
+    elif (previous is not None and previous.inputs.get("fingerprint") != inputs["fingerprint"]
+          and previous.inputs.get("base") == inputs["base"]
+          and _same_emulator(previous.inputs, choice, settings_fp)):
+        print("[1/6] the emulator is given differently but is the same (contents / build settings): the saved "
+              "stage-1 result is kept")
+        inputs["fingerprint"] = previous.inputs["fingerprint"]
     old = _reuse(workdir, 1, inputs, "data, model or emulator choice")
     if old is not None and old.execution_finished:
         model.emulator = old._model.emulator
@@ -354,6 +386,7 @@ def prepare_model(observations, *, model, workdir, emulator, config=None, rerun=
                                         **cfg.sampling["emulator"]["build"])
         emu.meta = dict(getattr(emu, "meta", None) or {})
         emu.meta["spased_compat"] = _emulator_compat(model, prepared)
+        emu.meta["build_settings"] = settings_fp
         path = os.path.join(workdir, "restart", "emulator.pkl")
         import pickle
         with open(path, "wb") as f:
@@ -372,7 +405,10 @@ def prepare_model(observations, *, model, workdir, emulator, config=None, rerun=
             print("[1/6] note: this emulator predates compatibility records; checked against "
                   "bands, redshift, free parameters and bounds only")
         emu_info["path"] = choice
+        inputs["emulator_build_settings"] = (getattr(emu, "meta", None) or {}).get("build_settings")
         model.emulator = emu
+    from ..utils.fingerprint import emulator_fingerprint
+    inputs["emulator_content"] = emulator_fingerprint(model.emulator)          # "none" without an emulator
     if model.emulator is not None:
         from ..models.photometry_emulator import validate_photometry_emulator
         model.prepare_obs(prepared, model.components)      # bands, redshift, bounds checks

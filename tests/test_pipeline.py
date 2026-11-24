@@ -547,3 +547,26 @@ def test_pipeline_two_regions_end_to_end(toy, tmp_path, monkeypatch, reuse):
             assert again["unresolved"] == [f"mix {root}"]
         st = en._load(str(tmp_path / "pipe2" / "restart" / "engine" / "pipeline_state.pkl"))
         assert st["restarts"][-1]["stage"] == "freeze" and st["settings"]["acc_min"] == 1.01
+
+
+def test_stage1_emulator_given_differently_is_the_same(tmp_path):
+    """Stage 1 identifies the emulator by its contents (2026-11-24): a path to the emulator a saved result used,
+    or "build" with the settings it was built with, keeps the saved result; anything else is a new input."""
+    import pickle
+    from spased.fitting.stages import _same_emulator
+    from spased.models.photometry_emulator import PhotometryEmulator
+    from spased.utils.fingerprint import emulator_fingerprint
+    emu = PhotometryEmulator([], ["b"], 0.3, covered={"x": (0.0, 1.0)})
+    path = str(tmp_path / "emu.pkl")
+    with open(path, "wb") as f:
+        pickle.dump(emu, f)
+    old = {"emulator_content": emulator_fingerprint(emu), "emulator_build_settings": "S"}
+    assert _same_emulator(old, path, "S2")                    # the same file: same, whatever the settings
+    assert _same_emulator(old, "build", "S") and not _same_emulator(old, "build", "S2")
+    assert not _same_emulator(old, "none", "S")
+    other = PhotometryEmulator([], ["b"], 0.3, covered={"x": (0.0, 2.0)})
+    with open(path, "wb") as f:
+        pickle.dump(other, f)
+    assert not _same_emulator(old, path, "S")                 # different contents
+    assert _same_emulator({"emulator_content": "none"}, "none", "S")
+    assert not _same_emulator({}, "build", "S")               # saved before the records: a new revision
