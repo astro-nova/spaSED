@@ -283,3 +283,37 @@ def test_one_zone_report_quantities_name_the_source_total(tmp_path, monkeypatch)
     th = model1.theta.copy()
     th[model1.theta_index["log_lagn_5500"]] = 10.25
     np.testing.assert_allclose(qs[0].func(batch_fields(model1, th[None]), model1), [10.25], atol=1e-9)
+
+
+def test_emulator_check_within_for_the_one_zone_model():
+    """check_model(within=True) (the one-zone model on the scene's tables): boxes inside the built ones pass,
+    amplitudes may have any box, a box reaching outside is refused; the default still requires equal boxes."""
+    from spased.models.photometry_emulator import PhotometryEmulator
+    emu = PhotometryEmulator([], [], 0.0, covered={"dust2": (0.0, 2.0), "logmass": (4.0, 12.0)})
+
+    def lay(d2, lm):
+        return ParameterLayout({}, {"dust2": {"N": 1, "isfree": True, "init": 0.5, "prior": TopHat(mini=d2[0], maxi=d2[1])},
+                                    "logmass": {"N": 1, "isfree": True, "init": 9.0,
+                                                "prior": TopHat(mini=lm[0], maxi=lm[1])}}, (1, 1))
+    ok = lay((0.0, 1.0), (7.0, 13.0))
+    emu.check_model(ok, ok.theta_index, within=True)
+    with pytest.raises(ValueError, match="changed since"):
+        emu.check_model(ok, ok.theta_index)
+    out = lay((0.0, 3.0), (7.0, 12.0))
+    with pytest.raises(ValueError, match="not inside"):
+        emu.check_model(out, out.theta_index, within=True)
+
+
+def test_one_zone_prior_mapping_for_the_source(tmp_path, monkeypatch):
+    """integrated_prior_mapping may name the source's field or its total (the same one-zone parameter)."""
+    from spased.fitting.integrated import one_zone_model
+    model_a, _, _, sm = _agn_models(tmp_path, monkeypatch)
+    for key in ("log_lagn_5500", "log_lagn_5500_total"):
+        model1, approx = one_zone_model(model_a, sm, prior_mapping={key: TopHat(mini=10.0, maxi=14.0)})
+        lo, hi = model1.layout.field_bounds("log_lagn_5500")
+        assert (lo.min(), hi.max()) == (10.0, 14.0)
+        assert approx["log_lagn_5500"]["source"] == "integrated_prior_mapping"
+        assert 10.0 <= model1.theta[model1.theta_index["log_lagn_5500"]][0] <= 14.0
+    with pytest.raises(ValueError, match="not both"):
+        one_zone_model(model_a, sm, prior_mapping={"log_lagn_5500": TopHat(mini=10.0, maxi=14.0),
+                                                   "log_lagn_5500_total": TopHat(mini=10.0, maxi=14.0)})

@@ -235,8 +235,15 @@ class PhotometryEmulator:
     def __repr__(self):
         return self.describe()
 
-    def check_model(self, layout, theta_index):
-        """Raise if the model's parameters do not match this emulator."""
+    def check_model(self, layout, theta_index, within=False):
+        """Raise if the model's parameters do not match this emulator.
+
+        ``within=False`` (the scene model): every free parameter's prior box
+        equals its box at build (a changed prior means a stale emulator).
+        ``within=True`` (another model evaluated with these tables, e.g. the
+        one-zone model of the integrated fit): each box lies inside the
+        built one, and amplitudes (exact factors, no table range) may have
+        any box."""
         for t in self.terms:
             for a in t["axes"]:
                 if a["name"] not in layout:
@@ -250,8 +257,15 @@ class PhotometryEmulator:
             if name not in theta_index:
                 continue
             idx = np.arange(len(lo))[theta_index[name]]
-            if (not np.allclose(lo[idx].min(), blo, equal_nan=True)
-                    or not np.allclose(hi[idx].max(), bhi, equal_nan=True)):
+            l, h = float(lo[idx].min()), float(hi[idx].max())
+            if within:
+                if name in AMPLITUDE_PARAMS:
+                    continue
+                tol = 1e-9 * max(1.0, abs(bhi - blo))
+                if l < blo - tol or h > bhi + tol:
+                    raise ValueError(f"the box of {name!r} [{l:g}, {h:g}] is not inside the emulator's "
+                                     f"[{blo:g}, {bhi:g}]")
+            elif not np.allclose(l, blo, equal_nan=True) or not np.allclose(h, bhi, equal_nan=True):
                 raise ValueError(f"prior bounds of {name!r} changed since the emulator "
                                  "was built; rebuild it")
 

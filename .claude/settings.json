@@ -123,7 +123,8 @@
       "Bash(python -m py_compile spased/models/*.py spased/fitting/*.py spased/priors/base.py spased/utils/fingerprint.py tests/test_source_profiles.py scripts/cells/psf_bspline_check_cell.py)",
       "Bash(python -m py_compile spased/fitting/integrated.py)",
       "Bash(python -m py_compile spased/fitting/integrated.py spased/fitting/quantities.py)",
-      "Bash(python -m py_compile spased/models/photometry_emulator.py spased/fitting/integrated.py spased/fitting/quantities.py scripts/cells/psf_bspline_check_cell.py scripts/cells/scalable_metric_tng_probe_cell.py tests/test_source_profiles.py)"
+      "Bash(python -m py_compile spased/models/photometry_emulator.py spased/fitting/integrated.py spased/fitting/quantities.py scripts/cells/psf_bspline_check_cell.py scripts/cells/scalable_metric_tng_probe_cell.py tests/test_source_profiles.py)",
+      "Bash(python -m py_compile spased/plotting/reports.py spased/models/photometry_emulator.py spased/fitting/integrated.py tests/test_source_profiles.py)"
     ]
   }
 }

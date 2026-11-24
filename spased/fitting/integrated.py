@@ -132,7 +132,14 @@ def one_zone_model(model, sps=None, prior_mapping=None):
     sps = model.components if sps is None else sps
     prior_mapping = dict(prior_mapping or {})
     lay = model.layout
-    unknown = [n for n in prior_mapping if n not in lay or not lay.is_free(n)]
+    # a parametric source's one-zone prior: keyed by its field or its total (the same one-zone parameter)
+    totals = {src.luminosity: src.field for src in getattr(lay, "derived", ())}
+    for tot, fld in totals.items():
+        if tot in prior_mapping:
+            if fld in prior_mapping:
+                raise ValueError(f"integrated_prior_mapping: give {fld!r} or {tot!r}, not both")
+            prior_mapping[fld] = prior_mapping.pop(tot)
+    unknown = [n for n in prior_mapping if n not in lay or not (lay.is_free(n) or n in totals.values())]
     if unknown:
         raise ValueError(f"integrated_prior_mapping: {unknown} are not free model parameters")
     amp = amplitude_names(model, sps)
@@ -149,10 +156,16 @@ def one_zone_model(model, sps=None, prior_mapping=None):
             continue
         if name in derived:
             ls = lay.spec(derived[name].luminosity)
-            approx[name] = {"source": f"the total {ls.name} of {type(derived[name]).__name__} (exact)",
-                            "prior": f"{type(ls.prior).__name__}({getattr(ls.prior, 'params', {})})"}
-            spatial[name] = {"N": 1, "isfree": ls.free, "init": float(np.asarray(ls.init).ravel()[0]),
-                             "prior": ls.prior, "units": spec.units}
+            prior = prior_mapping.get(name, ls.prior)
+            approx[name] = {"source": ("integrated_prior_mapping" if name in prior_mapping else
+                                       f"the total {ls.name} of {type(derived[name]).__name__} (exact)"),
+                            "prior": f"{type(prior).__name__}({getattr(prior, 'params', {})})"}
+            init = float(np.asarray(ls.init).ravel()[0])
+            if ls.free:
+                lo_b, hi_b = (float(np.ravel(b)[0]) for b in prior.bounds())
+                if not lo_b <= init <= hi_b:
+                    init = float(np.ravel(prior.unit_transform(np.full(1, 0.5)))[0])
+            spatial[name] = {"N": 1, "isfree": ls.free, "init": init, "prior": prior, "units": spec.units}
             continue
         init = np.asarray(spec.init, float)
         if spec.spatial:
@@ -203,7 +216,7 @@ def one_zone_emulator(model, model1, observations1):
         return None, (f"emulator bands {list(emu.band_names)} differ from the integrated bands; "
                       "the full spectral model")
     try:
-        emu.check_model(model1.layout, model1.theta_index)
+        emu.check_model(model1.layout, model1.theta_index, within=True)
     except ValueError as err:
         return None, (f"emulator not valid for the one-zone parameters ({err}); the full "
                       "spectral model")
