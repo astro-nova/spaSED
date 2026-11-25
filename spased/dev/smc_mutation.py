@@ -506,7 +506,13 @@ def scene_target(observations, model, sps, spatial_priors=None, preconditioners=
     bands = [{"to_u": b["to_u"], "to_theta": b["to_theta"], "parts": b["parts"]} for b in tg["bands"]]
     fp = fingerprint(model_fingerprint(model, include_state=True), observations_fingerprint(observations),
                      repr(sps), sp, extras["preconditioners"], bool(slices))
-    return make_target(bands, tg["V_theta"], tg["sample_reference"], model.ndim,
+    # per part, so a resumed sampler can ignore parts it does not use (the GPU-built preconditioners are not
+    # bitwise reproducible between [S0] builds; NRPT does not use them: 2026-11-25)
+    fp_parts = {"model": model_fingerprint(model, include_state=True),
+                "observations": observations_fingerprint(observations), "components": fingerprint(repr(sps)),
+                "spatial_priors": fingerprint(sp), "preconditioners": fingerprint(extras["preconditioners"]),
+                "slices": str(bool(slices))}
+    tgt = make_target(bands, tg["V_theta"], tg["sample_reference"], model.ndim,
                        band_betas=[b["beta"] for b in tg["bands"]], summary_matrix=tg["summary_matrix"],
                        summary_names=tg["summary_names"], slice_cfg=tg["slice"], fingerprint=fp,
                        reference=extras["reference"],
@@ -514,6 +520,8 @@ def scene_target(observations, model, sps, spatial_priors=None, preconditioners=
                        collective=collective_directions(model),
                        metric_parts=_scene_metric_parts(observations, model, sps, sp, with_structure=True),
                        shear=pk.scene_shear(observations, model, sps))
+    tgt["fingerprint_parts"] = fp_parts
+    return tgt
 
 
 def _scene_metric_parts(observations, model, sps, sp, with_structure=False):

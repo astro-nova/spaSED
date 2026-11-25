@@ -462,6 +462,53 @@ def _compiled(target, s, space):
     return cache_[key_]
 
 
+# Target parts the NRPT run does not use: the preconditioner bands (jax_pt's tempered preconditioners; this kernel
+# works in physical theta with its own metric). They are rebuilt on the GPU by every [S0] and are not bitwise
+# reproducible, so they cannot decide whether a resumed run has the same posterior (2026-11-25).
+_UNUSED_TARGET_PARTS = ("preconditioners",)
+# V recomputed at the checkpoint's states must agree to float32 recomputation accuracy (relative / absolute): far
+# below any change of data, model or emulator (V moves by >> 1 nat), above the rounding of a float32 chi^2 sum.
+_V_RECOMPUTE_TOL = 1e-4
+
+
+def _check_resumed_target(target, st, V_fn, B, dtype, verbose):
+    """A resumed run must have the posterior it was started with (2026-11-24/25). With the parts recorded on both
+    sides (``fingerprint_parts``: model with its reference state, data, components, spatial priors, preconditioners),
+    every part the run uses must match. A checkpoint with only the combined fingerprint, when that differs: V is
+    recomputed at the checkpoint's states and must equal the stored V (this covers model, data, emulator and the
+    reference V is centred on; the scalar priors and spatial priors are in the model part, recorded from now on). A
+    checkpoint without any record adopts this target."""
+    fp, parts = target.get("fingerprint"), target.get("fingerprint_parts")
+    old_fp, old_parts = st.get("target_fingerprint"), st.get("target_parts")
+    if old_parts is not None and parts is not None:
+        diff = sorted(k for k in set(old_parts) | set(parts)
+                      if k not in _UNUSED_TARGET_PARTS and old_parts.get(k) != parts.get(k))
+        if diff:
+            raise SMCStop(f"nrpt checkpoint: the target differs from the one this run was started with in {diff} "
+                          "(model incl. the stage-3 reference [S0] centres it on, data, components, spatial priors); "
+                          "a resumed run must use the same")
+    elif old_fp is not None and fp is not None and old_fp != fp:
+        V_old = np.asarray(st["V"], np.float64)
+        V_new = _V_batched(V_fn, st["theta"], B, dtype)
+        ok = np.isclose(V_new, V_old, rtol=_V_RECOMPUTE_TOL, atol=_V_RECOMPUTE_TOL)
+        fin = np.isfinite(V_old) & np.isfinite(V_new)
+        dmax = float(np.max(np.abs(V_new - V_old)[fin])) if fin.any() else float("nan")
+        if not ok.all():
+            raise SMCStop(f"nrpt checkpoint: the target differs from the one this run was started with: V at the "
+                          f"checkpoint's {len(V_old)} states differs by up to {dmax:.4g} ({int((~ok).sum())} states "
+                          "outside the float32 recomputation tolerance; model, data, emulator or the stage-3 reference "
+                          "[S0] centres it on); a resumed run must use the same")
+        if verbose:
+            print(f"[nrpt] resume: the target's fingerprint differs from the checkpoint's (it includes the GPU-built "
+                  f"preconditioners, which this run does not use), but V at the checkpoint's {len(V_old)} states is "
+                  f"the same (max |dV| {dmax:.3g}): resuming. Spatial / scalar priors are not covered by this check "
+                  "(recorded per part from now on)")
+    if old_fp is None:
+        st["target_fingerprint"] = fp
+    if old_parts is None and parts is not None:
+        st["target_parts"] = parts
+
+
 def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_budget=None, verbose=1,
              progress=True, stop_after_sweeps=None):
     """NRPT with the shared physical kernel on ``target`` (``smc_mutation.make_target`` / ``scene_target``: needs
@@ -498,14 +545,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         st = load_checkpoint(checkpoint_path)
         if st["settings"] != s.to_dict() or st["version"] != VERSION:
             raise SMCStop("nrpt checkpoint: settings or version differ")
-        # the posterior must be the same (2026-11-24; as the SMC driver): model, data, emulator and the reference
-        # state the target is centred on. A checkpoint without the record adopts this target (checked from now on).
-        fp = target.get("fingerprint")
-        if st.get("target_fingerprint") is not None and fp is not None and st["target_fingerprint"] != fp:
-            raise SMCStop("nrpt checkpoint: the target differs from the one this run was started with (model, data, "
-                          "emulator or the stage-3 reference [S0] centres it on); a resumed run must use the same")
-        if st.get("target_fingerprint") is None:
-            st["target_fingerprint"] = fp
+        _check_resumed_target(target, st, V_fn, B, dtype, verbose)
         if st["status"] == "done":
             return st
     else:
@@ -550,7 +590,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
               "eps_max": np.full(N, float(ps.epsilon_initial)), "L_max": np.full(N, int(ps.L_max_initial), int),
               "dist": [None] * N, "buf": None, "rounds": [], "prod": None, "seconds": 0.0, "n_hot_initial": n_hot,
               "transfer_seconds": 0.0, "origin": origin, "birth": np.full(N, -1, np.int32), "gsweep": 0,
-              "warm": [], "snaps": [], "target_fingerprint": target.get("fingerprint")}
+              "warm": [], "snaps": [], "target_fingerprint": target.get("fingerprint"),
+              "target_parts": target.get("fingerprint_parts")}
     metrics = _Metrics(space, s, st["betas"], st["slot_rung"], st["sources"], verbose=bool(verbose))
     st["sources"] = metrics.sources                                # exact moments (small; resumes rebuild from them)
     if verbose:

@@ -168,25 +168,39 @@ def test_exact_stop_and_resume(tmp_path):
 
 
 def test_resume_refuses_a_different_target(tmp_path):
-    """A resumed run must use the target it was started with (2026-11-24): a different target fingerprint is
-    refused; a checkpoint without the record adopts the resuming target."""
+    """A resumed run must use the posterior it was started with (2026-11-24/25). Combined fingerprint only: a
+    different one is accepted when V at the checkpoint's states recomputes the same (a rebuilt [S0] target), refused
+    when V differs. Per-part records: a different preconditioner part is ignored, any other part refused. A
+    checkpoint without the record adopts the resuming target."""
+    import jax.numpy as jnp
     t = _linear_grid_target(tag="lin_nrpt_fp")
     t["fingerprint"] = "A"
     s = _small_settings(n_rounds=3, n_production=20)
     ck = str(tmp_path / "nrpt.pkl")
-    st = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
-                     stop_after_sweeps=5)
+    kw = dict(init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False, stop_after_sweeps=5)
+    st = nr.run_nrpt(t, s, **kw)
+    assert st["target_fingerprint"] == "A" and st["target_parts"] is None
+    st = nr.run_nrpt(dict(t, fingerprint="B", _nrpt_compiled={}), s, **kw)   # same V: a rebuilt target
     assert st["target_fingerprint"] == "A"
-    t2 = dict(t, fingerprint="B")
+    V0 = t["V_theta"]
+    t_other = dict(t, fingerprint="C", V_theta=lambda x: V0(x) + 5.0 * jnp.sum(x), _nrpt_compiled={})
     with pytest.raises(SMCStop, match="target differs"):
-        nr.run_nrpt(t2, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
-                    stop_after_sweeps=5)
+        nr.run_nrpt(t_other, s, **kw)
     old = nr.load_checkpoint(ck)                                    # a checkpoint from before the record
     old.pop("target_fingerprint")
     nr._save(ck, old)
-    st = nr.run_nrpt(t2, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
-                     stop_after_sweeps=5)
+    st = nr.run_nrpt(dict(t, fingerprint="B", _nrpt_compiled={}), s, **kw)
     assert st["target_fingerprint"] == "B"
+    # per-part records (scene targets from 2026-11-25)
+    parts = {"model": "m", "observations": "o", "preconditioners": "p1"}
+    ck2 = str(tmp_path / "nrpt_parts.pkl")
+    kw2 = dict(kw, checkpoint_path=ck2)
+    st = nr.run_nrpt(dict(t, fingerprint_parts=parts, _nrpt_compiled={}), s, **kw2)
+    assert st["target_parts"] == parts
+    nr.run_nrpt(dict(t, fingerprint="B", fingerprint_parts=dict(parts, preconditioners="p2"), _nrpt_compiled={}),
+                s, **kw2)
+    with pytest.raises(SMCStop, match=r"\['model'\]"):
+        nr.run_nrpt(dict(t, fingerprint_parts=dict(parts, model="m2"), _nrpt_compiled={}), s, **kw2)
 
 
 def test_metric_slots_per_rung_and_bands():

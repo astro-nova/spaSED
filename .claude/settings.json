@@ -127,7 +127,9 @@
       "Bash(python -m py_compile spased/plotting/reports.py spased/models/photometry_emulator.py spased/fitting/integrated.py tests/test_source_profiles.py)",
       "Bash(python -m py_compile spased/models/jax_scene_model.py spased/fitting/integrated.py)",
       "Bash(python -m py_compile spased/fitting/stages.py spased/fitting/integrated.py tests/test_source_profiles.py)",
-      "Bash(python -m py_compile spased/dev/utils/native_resampling.py tests/dev/test_native_resampling.py)"
+      "Bash(python -m py_compile spased/dev/utils/native_resampling.py tests/dev/test_native_resampling.py)",
+      "Bash(python -m py_compile scripts/cells/nrpt_result_plots_cell.py)",
+      "Bash(python -m py_compile spased/dev/nrpt_physical.py spased/dev/smc_mutation.py tests/dev/test_nrpt_physical.py)"
     ]
   }
 }
