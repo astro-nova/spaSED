@@ -138,7 +138,8 @@
       "Bash(python -m py_compile /tmp/claude-1000/-home-liza-projects-prospector2D/a0047b24-bbc0-457d-8e50-b7dafead094c/scratchpad/k3.py)",
       "Bash(python -m py_compile /tmp/claude-1000/-home-liza-projects-prospector2D/a0047b24-bbc0-457d-8e50-b7dafead094c/scratchpad/k3b.py)",
       "Bash(python -m py_compile spased/dev/nrpt_physical.py spased/dev/physical_kernel.py)",
-      "Bash(python -m py_compile spased/spectral/attenuation.py)"
+      "Bash(python -m py_compile spased/spectral/attenuation.py)",
+      "Bash(python -m py_compile scripts/cells/scene_target_cell.py)"
     ]
   }
 }

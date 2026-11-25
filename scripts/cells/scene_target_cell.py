@@ -10,11 +10,17 @@ from spased.dev import smc_mutation as sm
 from spased.fitting.jax_pt import build_tempered_preconditioners
 
 # %% [S0] scene target
+# BUILD_BANDS (2026-11-25): the tempered preconditioner bands (mass_chol + coarse correction at 4 betas, the slow part)
+# serve only samplers in the bands' coordinates (SMC with its default coordinates="sampler"). NRPT (nrpt_physical) and
+# everything in physical coordinates (SMC coordinates="physical_reflective", the metric probes, cold_chains_cell,
+# smc_throughput_cell) work in physical theta with their own metrics (target V_theta, box, metric_parts): False gives
+# them one identity band and the same density; NRPT's resume check ignores the preconditioner part.
+BUILD_BANDS = False
 theta_ref = np.asarray(initial.starts[-1], float)         # stage 3's reference (highest posterior start)
 model.set_parameters(theta_ref)
 t0 = time.time()
-pcs = build_tempered_preconditioners(prepared.observations, model, model.components, model.spatial_priors,
-                                     **config.sampling.preconditioner_settings())
+pcs = (build_tempered_preconditioners(prepared.observations, model, model.components, model.spatial_priors,
+                                      **config.sampling.preconditioner_settings()) if BUILD_BANDS else "identity")
 target = sm.scene_target(prepared.observations, model, model.components, model.spatial_priors,
                          preconditioners=pcs, slices=False)
 print(f"galaxy-wide directions: {target['collective']['names']}; regional summaries: {target['summary_names']}")
