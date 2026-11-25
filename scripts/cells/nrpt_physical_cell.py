@@ -161,6 +161,44 @@ for w_ in st2_.get("warm", []):
     print(f"  round {w_['round']:2d}: N {len(bw_):3d}, start copies {len(held_):3d} rungs, young among them {yf_:.2f}; "
           f"coldest young {cold_y}; beta = 1 tage {s_[-1, it_]:.2f}")
 
+# %% [N2s-any] second-start reading WITHOUT a benchmark label (CPU; after [N0s] + [N1]; any image, e.g. the AGN
+# host, which has no gap cut like TNG's TAGE_CUT). Is beta = 1 the same state from both starts? (1) cold rung of both
+# runs: V and every summary, median [16, 84], d = median shift / run-1 half-width, each run's ESS (batch means, every
+# production sweep) and the shift's rough Monte Carlo sd in the same units (1.25 sqrt(1/ESS1 + 1/ESS2): the median's
+# Gaussian inefficiency, half-width ~ sd); |d| well beyond it = a different state, within it = not distinguished at
+# these ESS. (2) per rung of run 2 and run 1's nearest beta: origin shares (start / initial draws / rung-0 draws),
+# median tage (if a summary) and median V (the untempered log-likelihood; nearest beta, so roughly comparable).
+st1_ = nr.load_checkpoint(os.path.join(WORKDIR, "nrpt_physical.pkl"))
+st2_ = nr.load_checkpoint(os.path.join(WORKDIR, "nrpt_physical_start2.pkl"))
+nm_ = nr.summary_names(target)
+S1_, S2_ = (np.stack(s_["prod"]["S"]).astype(np.float64) for s_ in (st1_, st2_))     # (sweeps, N, n_summ)
+V1_, V2_ = (np.stack(s_["prod"]["V"]).astype(np.float64) for s_ in (st1_, st2_))
+b1_, b2_ = np.asarray(st1_["betas"]), np.asarray(st2_["betas"])
+print(f"production sweeps: run 1 {len(S1_)} (N {len(b1_)}), run 2 {len(S2_)} (N {len(b2_)})")
+
+
+def _ess_(x):
+    t = nr.tau_batch_means(x)
+    return len(x) / (2.0 * t) if np.isfinite(t) and t > 0 else np.nan
+
+
+print("(1) beta = 1: run 1 | run 2, median [16, 84]; d = shift / run-1 half-width; ESS run 1 / run 2; MC sd of d")
+for n, x1, x2 in [("V", V1_[:, -1], V2_[:, -1])] + [(n, S1_[:, -1, i], S2_[:, -1, i]) for i, n in enumerate(nm_)]:
+    q1, q2 = np.percentile(x1, [16, 50, 84]), np.percentile(x2, [16, 50, 84])
+    hw, e1, e2 = 0.5 * (q1[2] - q1[0]), _ess_(x1), _ess_(x2)
+    d = (q2[1] - q1[1]) / hw if hw > 0 else np.nan
+    print(f"  {n:20s} {q1[1]:10.3f} [{q1[0]:10.3f}, {q1[2]:10.3f}] | {q2[1]:10.3f} [{q2[0]:10.3f}, {q2[2]:10.3f}]  "
+          f"d {d:+7.2f}  ESS {e1:6.1f} / {e2:6.1f}  MC sd {1.25 * np.sqrt(1 / e1 + 1 / e2):5.2f}")
+O1_, O2_ = nr.origin_profile(st1_), nr.origin_profile(st2_)
+it_ = nm_.index("mean tage") if "mean tage" in nm_ else None
+print("(2) per rung: run 2 | run 1 at the nearest beta: origin shares start / initial / rung-0, median tage, median V")
+for k in sorted(set(range(1, len(b2_), 2)) | {len(b2_) - 1}):
+    m = int(np.argmin(np.abs(np.log(b1_[1:]) - np.log(b2_[k])))) + 1
+    tg = "" if it_ is None else f"tage {np.median(S2_[:, k, it_]):7.3f} | {np.median(S1_[:, m, it_]):7.3f}  "
+    print(f"  {k:3d} beta {b2_[k]:8.3g} | {m:3d} beta {b1_[m]:8.3g}  origin {O2_[k, 0]:.2f}/{O2_[k, 1]:.2f}/"
+          f"{O2_[k, 2]:.2f} | {O1_[m, 0]:.2f}/{O1_[m, 1]:.2f}/{O1_[m, 2]:.2f}  {tg}V {np.median(V2_[:, k]):10.1f} | "
+          f"{np.median(V1_[:, m]):10.1f}")
+
 # %% [N2d] freeze check (CPU, after production; runs BEFORE VERSION 2026-11-23a only, which kept each rung's (eps, L)
 # distribution from the last round but ran it with metrics REBUILT at that round's end; from 2026-11-23a production
 # keeps the last round's ladder, metrics and steps, and this comparison is like for like). Per rung: the last

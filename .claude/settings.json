@@ -129,7 +129,12 @@
       "Bash(python -m py_compile spased/fitting/stages.py spased/fitting/integrated.py tests/test_source_profiles.py)",
       "Bash(python -m py_compile spased/dev/utils/native_resampling.py tests/dev/test_native_resampling.py)",
       "Bash(python -m py_compile scripts/cells/nrpt_result_plots_cell.py)",
-      "Bash(python -m py_compile spased/dev/nrpt_physical.py spased/dev/smc_mutation.py tests/dev/test_nrpt_physical.py)"
+      "Bash(python -m py_compile spased/dev/nrpt_physical.py spased/dev/smc_mutation.py tests/dev/test_nrpt_physical.py)",
+      "Bash(python -m py_compile k1.py)",
+      "Bash(python -m py_compile /tmp/claude-1000/-home-liza-projects-prospector2D/a0047b24-bbc0-457d-8e50-b7dafead094c/scratchpad/k2.py)",
+      "Bash(ls ~/.spased 2>/dev/null | head; ls ~/.spased/* 2>/dev/null | head -20; cd /home/liza/projects/prospector2D && grep -n \"_LN_OFF =\\\\|YOUNG_WINDOWS_YR =\" spased/spectral/sfh.py; grep -n \"logage\\\\|5.5\\\\|age grid\" spased/spectral/builders/fsps.py | head -20)",
+      "Read(//home/liza/**)",
+      "Bash(python -m py_compile /tmp/claude-1000/-home-liza-projects-prospector2D/a0047b24-bbc0-457d-8e50-b7dafead094c/scratchpad/r1_i1.py)"
     ]
   }
 }

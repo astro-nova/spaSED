@@ -16,7 +16,11 @@ Definitions (fine = the resampled 0.1" grid, native = the band's original pixel 
   native area sums have the least correlated neighbouring noise, i.e. minimum lag-1 correlation of
   the standardized native sums along that axis (robust Gnanadesikan-Kettenring correlation, median
   absolute deviations of sums and differences). Search: one candidate per fine pixel, then Brent's
-  bounded minimization within +-1 fine pixel of the best candidate.
+  bounded minimization within +-1 fine pixel of the best candidate. Bands from one original grid
+  (``phase_groups``, e.g. ``NATIVE_GROUPS``) share one phase: the same search on the mean of their
+  criteria (2026-11-25; per-band phases of one grid had scattered by up to half a native pixel).
+  Any phase gives exact geometry as long as the returned ``spatial_offset`` is applied; the phase
+  only decides which fine pixels are summed together (the noise model).
 - sigma factor sqrt(f): f = sum over all lags l of Cov(z_i, z_{i+l}), z = native sum / sqrt(summed
   variance map), on sky pixels. f * sigma_map^2 is the per-pixel variance that gives an
   independent-pixel likelihood the right information for signals smoother than the noise
@@ -45,14 +49,20 @@ from scipy.optimize import minimize_scalar
 
 from spased.models.image_geometry import covering_size
 
-__all__ = ["NATIVE_SCALE", "CLIP_SIGMA", "SHORT_RANGE_Z", "estimate_native_noise", "native_cutouts",
-           "phase_from_centre_shift"]
+__all__ = ["NATIVE_SCALE", "NATIVE_GROUPS", "CLIP_SIGMA", "SHORT_RANGE_Z", "estimate_native_noise",
+           "estimate_shared_phase", "native_cutouts", "phase_from_centre_shift"]
 
 # native pixel scale ["] by filter-name key (instrument properties: DECam 0.2637", Euclid NISP 0.3");
 # a filter matches the first key contained in its name
 NATIVE_SCALE = {
     "DECAM_g": 0.2637, "DECAM_r": 0.2637, "DECAM_i": 0.2637, "DECAM_z": 0.2637,
     "EUCLID_Y": 0.3, "EUCLID_J": 0.3, "EUCLID_H": 0.3,
+}
+# bands that share one original pixel grid (user 2026-11-25: the DECam coadds and the Euclid NISP images of
+# different filters came from one grid per instrument), for ``native_cutouts(phase_groups=NATIVE_GROUPS)``
+NATIVE_GROUPS = {
+    "DECam": ("DECAM_g", "DECAM_r", "DECAM_i", "DECAM_z"),
+    "NISP": ("EUCLID_Y", "EUCLID_J", "EUCLID_H"),
 }
 CLIP_SIGMA = 3.0
 SHORT_RANGE_Z = 1.645
@@ -147,9 +157,15 @@ def _lag1_corr(sci, var, bad, ratio, phase, axis):
 
 
 def _find_phase(sci, var, bad, ratio, axis):
+    return _find_phase_joint([(sci, var, bad)], ratio, axis)
+
+
+def _find_phase_joint(inputs, ratio, axis):
+    """One phase for several bands on the same native grid: the criterion is the mean of the bands' lag-1
+    correlations (each band's own standardization; equal weight per band)."""
     step = 1.0 / ratio                                    # one fine pixel, in native pixels
     grid = np.arange(0.0, 1.0, step)
-    crit = lambda p: _lag1_corr(sci, var, bad, ratio, p % 1.0, axis)
+    crit = lambda p: float(np.mean([_lag1_corr(s, v, b, ratio, p % 1.0, axis) for s, v, b in inputs]))
     scan = np.array([crit(p) for p in grid])
     p0 = grid[int(np.argmin(scan))]
     res = minimize_scalar(crit, bounds=(p0 - step, p0 + step), method="bounded")
@@ -241,37 +257,61 @@ def _noise_factor(z, sky, zcrit=SHORT_RANGE_Z):
     return f, sh.v, R, tail0, np.array([sh.mean(q) for q in range(R + 3)]), sh
 
 
-def estimate_native_noise(sci, unc, bad, pxscale, native_scale, segmask=None,
-                          clip_sigma=CLIP_SIGMA, short_range_z=SHORT_RANGE_Z):
-    """Native-grid phase (y, x) and short-range noise factor f of one resampled band.
-
-    sci, unc : fine-grid flux and 1-sigma maps (any consistent unit; no error floor in unc)
-    bad      : True = bad pixel (user convention)
-    segmask  : detected sources (True or a nonzero segmentation id = source); excluded from the
-               sky together with the bad pixels, before the clipping
-    The phase refers to the lower edge of fine pixel 0 of this image.
-
-    Returns a dict: phase, lag1_corr (phase criterion at the optimum), f, sigma_factor = sqrt(f),
-    v (variance of the standardized native sky), v_short = v - tail, area = f / v_short (short-range
-    correlation area), window (R), tail (smooth component's variance at lag 0, in sigma_map^2 units;
-    sqrt = its rms per native pixel), shell_cov (mean covariance per shell, r = 0..R+2), n_sky,
-    f_quadrants (same window on the four quadrants), ratio, n_segmask.
-    """
+def _phase_inputs(sci, unc, bad, segmask, clip_sigma):
+    """Fine-grid flux and variance with bad pixels zeroed, and the pixels left out of the sky (bad, detected,
+    clipped): the inputs of the phase criterion."""
     sci, unc = np.asarray(sci, float), np.asarray(unc, float)
     bad = (np.asarray(bad, bool) if bad is not None else np.zeros(sci.shape, bool))
     bad = bad | ~np.isfinite(sci) | ~np.isfinite(unc) | (unc <= 0)
     seg = np.zeros(sci.shape, bool) if segmask is None else (np.asarray(segmask) != 0)
     if seg.shape != sci.shape:
         raise ValueError(f"segmask shape {seg.shape} differs from the image's {sci.shape}")
-    ratio = float(native_scale) / float(pxscale)
     zf = np.where(bad, 0.0, sci / np.where(bad, 1.0, unc))
     src = ~_clip(zf, bad | seg, clip_sigma)                # bad, detected and clipped pixels
-    s0, v0 = np.where(bad, 0.0, sci), np.where(bad, 0.0, unc ** 2)
-    phase, corr = [], []
-    for axis in (0, 1):
-        p, rho, _, _ = _find_phase(s0, v0, src, ratio, axis)
-        phase.append(p)
-        corr.append(rho)
+    return np.where(bad, 0.0, sci), np.where(bad, 0.0, unc ** 2), src, int(seg.sum())
+
+
+def estimate_shared_phase(bands, pxscale, native_scale, segmasks=None, clip_sigma=CLIP_SIGMA):
+    """One native-grid phase (y, x) for several bands that share an original pixel grid (e.g. one survey's coadds
+    of different filters), all on one fine grid: the phase minimizing the bands' mean lag-1 correlation of
+    standardized native sums. ``bands``: list of (sci, unc, bad); ``segmasks``: None or one per band. Returns
+    (phase, mean lag-1 correlation per axis)."""
+    segmasks = [None] * len(bands) if segmasks is None else list(segmasks)
+    inputs = [_phase_inputs(s, u, b, m, clip_sigma)[:3] for (s, u, b), m in zip(bands, segmasks)]
+    ratio = float(native_scale) / float(pxscale)
+    out = [_find_phase_joint(inputs, ratio, axis)[:2] for axis in (0, 1)]
+    return tuple(p for p, _ in out), tuple(r for _, r in out)
+
+
+def estimate_native_noise(sci, unc, bad, pxscale, native_scale, segmask=None,
+                          clip_sigma=CLIP_SIGMA, short_range_z=SHORT_RANGE_Z, phase=None):
+    """Native-grid phase (y, x) and short-range noise factor f of one resampled band.
+
+    sci, unc : fine-grid flux and 1-sigma maps (any consistent unit; no error floor in unc)
+    bad      : True = bad pixel (user convention)
+    segmask  : detected sources (True or a nonzero segmentation id = source); excluded from the
+               sky together with the bad pixels, before the clipping
+    phase    : None (estimated from this band's noise) or a given (y, x) phase, e.g. a group's
+               shared phase (:func:`estimate_shared_phase`); f is measured at it
+    The phase refers to the lower edge of fine pixel 0 of this image.
+
+    Returns a dict: phase, lag1_corr (phase criterion at that phase), f, sigma_factor = sqrt(f),
+    v (variance of the standardized native sky), v_short = v - tail, area = f / v_short (short-range
+    correlation area), window (R), tail (smooth component's variance at lag 0, in sigma_map^2 units;
+    sqrt = its rms per native pixel), shell_cov (mean covariance per shell, r = 0..R+2), n_sky,
+    f_quadrants (same window on the four quadrants), ratio, n_segmask.
+    """
+    s0, v0, src, n_seg = _phase_inputs(sci, unc, bad, segmask, clip_sigma)
+    ratio = float(native_scale) / float(pxscale)
+    if phase is None:
+        phase, corr = [], []
+        for axis in (0, 1):
+            p, rho, _, _ = _find_phase(s0, v0, src, ratio, axis)
+            phase.append(p)
+            corr.append(rho)
+    else:
+        phase = [float(phase[0]) % 1.0, float(phase[1]) % 1.0]
+        corr = [_lag1_corr(s0, v0, src, ratio, phase[a], a) for a in (0, 1)]
     d, v, t, _, _ = _native_maps(s0, v0, src, ratio, phase)
     z, out = _standardize(d, v, t)
     sky = _clip(z, out, clip_sigma)
@@ -289,7 +329,7 @@ def estimate_native_noise(sci, unc, bad, pxscale, native_scale, segmask=None,
     return dict(phase=tuple(phase), lag1_corr=tuple(corr), f=float(f), sigma_factor=float(np.sqrt(f)),
                 v=float(var1), v_short=float(var1 - tail0), area=float(f / (var1 - tail0)),
                 window=int(R), tail=float(tail0), shell_cov=shells, n_sky=int(sky.sum()),
-                f_quadrants=tuple(float(q) for q in quads), ratio=ratio, n_segmask=int(seg.sum()))
+                f_quadrants=tuple(float(q) for q in quads), ratio=ratio, n_segmask=n_seg)
 
 
 # ---------------------------------------------------------------- old phase convention
@@ -351,7 +391,7 @@ def _per_band(arg, filt):
 
 
 def native_cutouts(obsdict, cut, native_scale=NATIVE_SCALE, segmask=None, segmap=None, verbose=True,
-                   return_diagnostics=False):
+                   return_diagnostics=False, phase_groups=None):
     """Cut ``obsdict`` to ``cut = (slice_y, slice_x)``, putting resampled bands on their native grid.
 
     Parameters
@@ -371,6 +411,11 @@ def native_cutouts(obsdict, cut, native_scale=NATIVE_SCALE, segmask=None, segmap
         a photutils ``SegmentationImage`` or a label / boolean array), one for all bands or
         ``{filt: map}``. Only excluded from the noise estimate's sky (not masked). Without segmask and
         segmap, sources are found by clipping alone.
+    phase_groups : None (every native band's phase from its own noise) or ``{group name: [filters]}``: bands
+        that share one original pixel grid (e.g. one survey's coadds in several filters, ``NATIVE_GROUPS``)
+        get ONE phase, estimated from all of them (:func:`estimate_shared_phase`); a group's bands must have
+        the same native scale. Each band's own estimate is still reported (``phase_own`` in the
+        diagnostics), as a check of the estimator's scatter.
 
     Returns
     -------
@@ -397,46 +442,83 @@ def native_cutouts(obsdict, cut, native_scale=NATIVE_SCALE, segmask=None, segmap
     if not np.allclose(scales, scales[0], rtol=1e-6, atol=0.0):     # header/WCS rounding only
         raise ValueError(f"thumbnail pixel scales differ: {dict(zip(filts, scales))}")
     offset = _cut_offset(cut, shapes.pop())
-    new, diag = {}, {}
-    for filt in filts:
+    group_of = {}
+    for g, members in (phase_groups or {}).items():
+        for filt in members:
+            if filt not in obsdict:
+                raise ValueError(f"phase group {g!r}: {filt!r} is not a band of obsdict")
+            if filt in group_of:
+                raise ValueError(f"{filt!r} is in two phase groups ({group_of[filt]!r}, {g!r})")
+            if next((k for k in native_scale if k in filt), None) is None:
+                raise ValueError(f"phase group {g!r}: {filt!r} has no native scale (it is only cut)")
+            group_of[filt] = g
+    for g, members in (phase_groups or {}).items():
+        sc = {float(native_scale[next(k for k in native_scale if k in f)]) for f in members}
+        if len(sc) != 1:
+            raise ValueError(f"phase group {g!r}: native scales differ {sorted(sc)}")
+    new, diag, sky_out_of, n_masked_of = {}, {}, {}, {}
+    for filt in filts:                                   # sky exclusions per band (needed by the group phases)
         t = obsdict[filt]
-        b = dict(t, sci=np.asarray(t['sci'])[cut].copy(), unc=np.asarray(t['unc'])[cut].copy(),
-                 mask=np.asarray(t['mask'], bool)[cut].copy())
-        if 'segmask' in t:
-            b['segmask'] = np.asarray(t['segmask'])[cut].copy()
         sm = _per_band(segmask, filt)
         if sm is None:
             sm = t.get('segmask')
-        n_masked = 0
-        if sm is not None:
-            sm = np.asarray(sm) != 0
-            if sm.shape != np.shape(t['sci']):
-                raise ValueError(f"{filt}: segmask shape {sm.shape} differs from the thumbnail's "
-                                 f"{np.shape(t['sci'])}")
-            n_masked = int((sm[cut] & ~b['mask']).sum())
-            b['mask'] = b['mask'] | sm[cut]
-            if verbose:
-                print(f"{filt:12s} segmask: {n_masked} more fine px masked in the cutout")
         sg = _seg_array(_per_band(segmap, filt))
         sky_out = None
         if sm is not None or sg is not None:
             sky_out = np.zeros(np.shape(t['sci']), bool)
             if sm is not None:
+                sm = np.asarray(sm) != 0
+                if sm.shape != np.shape(t['sci']):
+                    raise ValueError(f"{filt}: segmask shape {sm.shape} differs from the thumbnail's "
+                                     f"{np.shape(t['sci'])}")
                 sky_out |= sm
             if sg is not None:
                 if np.shape(sg) != np.shape(t['sci']):
                     raise ValueError(f"{filt}: segmap shape {np.shape(sg)} differs from the thumbnail's "
                                      f"{np.shape(t['sci'])}")
                 sky_out |= np.asarray(sg) != 0
+        sky_out_of[filt] = sky_out
+    group_phase = {}
+    for g, members in (phase_groups or {}).items():
+        s_n = float(native_scale[next(k for k in native_scale if k in members[0])])
+        ph, rho = estimate_shared_phase([(obsdict[f]['sci'], obsdict[f]['unc'], obsdict[f]['mask']) for f in members],
+                                        float(obsdict[members[0]]['pxscale']), s_n,
+                                        segmasks=[sky_out_of[f] for f in members])
+        group_phase[g] = ph
+        if verbose:
+            print(f"phase group {g}: shared phase (y, x) = ({ph[0]:.3f}, {ph[1]:.3f}) native px of the thumbnail "
+                  f"(mean lag-1 corr {rho[0]:+.3f}, {rho[1]:+.3f}) for {', '.join(members)}")
+    for filt in filts:
+        t = obsdict[filt]
+        b = dict(t, sci=np.asarray(t['sci'])[cut].copy(), unc=np.asarray(t['unc'])[cut].copy(),
+                 mask=np.asarray(t['mask'], bool)[cut].copy())
+        if 'segmask' in t:
+            b['segmask'] = np.asarray(t['segmask'])[cut].copy()
+        sm = _per_band(segmask, filt)                    # shapes were checked in the first pass
+        if sm is None:
+            sm = t.get('segmask')
+        n_masked = 0
+        if sm is not None:
+            sm = np.asarray(sm) != 0
+            n_masked = int((sm[cut] & ~b['mask']).sum())
+            b['mask'] = b['mask'] | sm[cut]
+            if verbose:
+                print(f"{filt:12s} segmask: {n_masked} more fine px masked in the cutout")
+        sky_out = sky_out_of[filt]
         key = next((k for k in native_scale if k in filt), None)
         if key is None:
             new[filt] = b
             continue
         s_n = float(native_scale[key])
-        est = estimate_native_noise(t['sci'], t['unc'], t['mask'], t['pxscale'], s_n, segmask=sky_out)
+        g = group_of.get(filt)
+        est = estimate_native_noise(t['sci'], t['unc'], t['mask'], t['pxscale'], s_n, segmask=sky_out,
+                                    phase=None if g is None else group_phase[g])
+        if g is not None:                                # the band's own estimate: the estimator's scatter
+            est['phase_own'] = estimate_shared_phase([(t['sci'], t['unc'], t['mask'])], t['pxscale'], s_n,
+                                                     segmasks=[sky_out])[0]
         ratio = est['ratio']
         phase = tuple((est['phase'][a] - offset[a] / ratio) % 1.0 for a in (0, 1))
-        est.update(offset=offset, phase_cutout=phase, n_segmask_masked=n_masked)
+        est.update(offset=offset, phase_cutout=phase, n_segmask_masked=n_masked, phase_group=g)
         diag[filt] = est
         new[filt] = _native_cutout(b, phase, est['sigma_factor'], s_n)
         if verbose:
@@ -446,5 +528,8 @@ def native_cutouts(obsdict, cut, native_scale=NATIVE_SCALE, segmask=None, segmap
                   f"f = {est['f']:.3f} -> sigma x {est['sigma_factor']:.3f} "
                   f"(short range R = {est['window']}, A {est['area']:.2f}; smooth tail rms "
                   f"{np.sqrt(max(est['tail'], 0.0)):.2f} sigma; {est['n_sky']} sky px; "
-                  f"quadrants {', '.join(f'{q:.3f}' for q in est['f_quadrants'])})")
+                  f"quadrants {', '.join(f'{q:.3f}' for q in est['f_quadrants'])})"
+                  + ("" if g is None else f"; group {g}, own phase (thumbnail) ({est['phase_own'][0]:.3f}, "
+                                          f"{est['phase_own'][1]:.3f}) vs shared ({est['phase'][0]:.3f}, "
+                                          f"{est['phase'][1]:.3f})"))
     return (new, diag) if return_diagnostics else new
