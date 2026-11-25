@@ -42,8 +42,7 @@ from .base import Stage, Parameter, Output, Derived, matmul
 
 __all__ = ["CURVES", "Screen", "DustAttenuation", "DEFAULT_CHANNEL_SCREENS",
            "calzetti00_static", "temple21_qso_static", "curve_tau", "cf00_dust_derived",
-           "bagpipes_dust_derived", "calzetti00_attenuation", "CALZETTI00_GAS_RATIO",
-           "gas_ratio_tau"]
+           "bagpipes_dust_derived"]
 
 _LAMV = 5500.0
 
@@ -475,46 +474,6 @@ def birth_ratio_tau(p, xp):
     """Birth-cloud tau_V of ``birth="ratio"``: ``dust_ratio * dust2`` (module
     level, so components holding it pickle)."""
     return p["dust_ratio"] * p["dust2"]
-
-
-#: Calzetti et al. (2000): E(B-V)_stars = 0.44 E(B-V)_gas, the stellar continuum
-#: behind their starburst curve (R_V = 4.05), the ionized gas behind a Milky-Way
-#: extinction curve (R_V = 3.1). In tau_V: tau_V(gas) / tau_V(stars) =
-#: 3.1 / (0.44 x 4.05) = 1.74.
-CALZETTI00_GAS_RATIO = 3.1 / (0.44 * 4.05)
-
-
-def gas_ratio_tau(p, xp):
-    """tau_V of a nebular-gas screen tied to the diffuse screen:
-    ``dust_gas_ratio * dust2`` (module level, so components holding it pickle)."""
-    return p["dust_gas_ratio"] * p["dust2"]
-
-
-def calzetti00_attenuation(agn=None, gas_curve="f99", **kwargs):
-    """``DustAttenuation`` with Calzetti et al.'s (2000) prescription: stars
-    behind the Calzetti curve with ``dust2`` (tau_V per pixel), nebular lines and
-    nebular continuum behind a Milky-Way curve (``gas_curve``: "f99", Fitzpatrick
-    1999, or "ccm89") with tau_V = ``dust_gas_ratio`` x ``dust2``
-    (``dust_gas_ratio`` defaults to :data:`CALZETTI00_GAS_RATIO`; fix it in the
-    parameter configuration), no birth-cloud screen on any channel (fix ``dust1``
-    at 0: it is declared but unused). ``agn``: a ``Screen`` for the AGN (e.g.
-    ``Screen("dust4", "temple21_qso")``), applied as before on top of the
-    diffuse screen unless ``channel_screens`` says otherwise. Further keyword
-    arguments go to ``DustAttenuation``; ``channel_screens`` entries given there
-    override the ones set here."""
-    screens = {"gas": Screen(gas_ratio_tau, gas_curve,
-                             params=(Parameter("dust_gas_ratio", CALZETTI00_GAS_RATIO, "",
-                                               "tau_V(gas) / tau_V(stars)"),))}
-    if agn is not None:
-        screens["agn"] = agn
-    screens.update(kwargs.pop("screens", None) or {})
-    channels = {"stellar_young": ("diffuse",), "neb_young": ("gas",), "neb_old": ("gas",),
-                "nebc_young": ("gas",), "nebc_old": ("gas",)}
-    channels.update(kwargs.pop("channel_screens", None) or {})
-    buckets = {"gas": "diffuse"}
-    buckets.update(kwargs.pop("screen_buckets", None) or {})
-    return DustAttenuation("calzetti", birth="dust1", screens=screens, channel_screens=channels,
-                           screen_buckets=buckets, **kwargs)
 
 
 @dataclass
