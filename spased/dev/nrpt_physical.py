@@ -10,16 +10,18 @@ pilot step limit) and NRPT's ladder helpers (``jax_pt._first_ladder``, ``_respac
 al.'s algorithm).
 
 - **Rung 0 (beta = 0):** a fresh exact draw of q every sweep (an exact transition for pi_0 = q).
-- **Rungs k >= 1:** one transition per sweep of the reflective HMC in physical coordinates with the rung's metric
-  slot (D1: one M1 per rung; or, with ``metric_bands``, one per band of adjacent rungs built at its middle rung) and
-  randomized (eps, L) from the rung's own distribution (D2). Slots are resident on the device (or copied from the host
-  per batch); each sweep's batches are the rungs sorted by L (exact: every rung keeps its own key, eps, L and metric).
+- **Rungs k >= 1:** transitions of the reflective HMC in physical coordinates with the rung's metric slot (D1: one M1
+  per rung; or, with ``metric_bands``, one per band of adjacent rungs built at its middle rung) and randomized (eps, L)
+  from the rung's own distribution (D2). Slots are resident on the device (or copied from the host per batch); each
+  sweep's batches are the rungs sorted by L (exact: every rung keeps its own key, eps, L and metric). ``fill`` (default
+  since 2026-11-25a, user): a rung makes floor(L_cap / L) transitions per sweep, L_cap its batch's largest L, using
+  the lockstep steps it would otherwise idle through (the count depends on the L draws only: exact); otherwise one.
 - **Swaps:** deterministic even-odd (DEO; even pairs on even sweeps), acceptance min(1, exp((b_{k+1} - b_k)(V_k -
   V_{k+1}))); the pair rejection is estimated by 1 - mean acceptance probability.
 - **Warmup:** rounds r = 1..n_rounds of 2^r sweeps (Syed et al.'s doubling). First half: pilot transitions (eps ~
   U(0, eps_max), L ~ U{1..L_max}, per rung; round 1 the published epsilon_initial / L_max_initial); second half:
-  tuned transitions from the rung's categorical distribution (Buchholz et al.'s scores, the pilot-divergence step
-  limit). At the end of every round but the last, from its tuned half: Lambda = sum of pair rejections, N =
+  tuned transitions from the rung's categorical distribution (Buchholz et al.'s scores; ``step_limit``: "none" (default
+  since 2026-11-25a) or the earlier "pilot_divergence" rescaling). At the end of every round but the last, from its tuned half: Lambda = sum of pair rejections, N =
   ceil(2 Lambda) + 1 (D3, Syed et al. via the Pigeons.jl docs), the ladder respaced to equal rejection, each rung's
   metric rebuilt from the states its source rung held (kept when they give no positive-definite collective
   covariance), states and tuning carried to the new rungs by nearest beta.
@@ -53,8 +55,8 @@ from .jax_smc2 import SMCStop
 __all__ = ["NRPTSettings", "run_nrpt", "load_checkpoint", "nrpt_report", "round_trips", "tau_batch_means",
            "ladder_split", "lineage_sides", "run_fixed_beta", "origin_profile", "VERSION"]
 
-VERSION = "2026-11-24a"     # start-copy metrics: the prior box's precision in the collective moments (23c: lineage
-                            # origins, warmup per-sweep records, all-rung snapshots)
+VERSION = "2026-11-25a"     # lockstep filling (fill) and step_limit "none" by default (user 2026-11-25); 24a: the
+                            # prior box's precision in the collective moments; 23c: origins, warmup records, snapshots
 
 _TIME_KEYS = ("ref", "kernel", "swap", "record", "tune", "ckpt")
 
@@ -117,7 +119,16 @@ class NRPTSettings:
     ``target_accept`` (the user's 0.90 / 0.85 for the comparison; no default), started at the pilot distribution's
     mean selected step (mu = log(10 eps0)); ``da_gamma`` 0.05, ``da_t0`` 10, ``da_kappa`` 0.75 are the published
     values (also Stan's). At the end of the last round eps is frozen at the averaged iterate, with L's distribution,
-    the ladder and the metrics of that round (no rebuild), and production starts."""
+    the ladder and the metrics of that round (no rebuild), and production starts.
+
+    ``step_limit`` (2026-11-25a, user): "none" (default): the pilot's selected (eps, L) are used as selected; a
+    transition whose energy diverges is rejected like any other (exact), so a rare state stiffer than its rung's metric
+    costs only its own rejections. "pilot_divergence" (the rule before 2026-11-25a): every selected step above the
+    largest pilot step below the smallest diverging one is shrunk to it with eps L kept, i.e. L multiplied without bound
+    (AGN host run 2: L up to 25,177 on the front rungs, 104 s per sweep). ``fill`` (2026-11-25a, user; default True):
+    lockstep filling, floor(L_cap / L) transitions per rung and sweep (``physical_kernel.make_affine_kernel(fill=)``);
+    per-sweep records then summarize them (``acc``: the accepted fraction; ``accp`` / ``j2``: means; ``ntr``: the
+    number); the pilot rule scores each rung's (eps, L) by those means."""
     n_rounds: int = 10
     n_chains_initial: int = 10
     n_production: Optional[int] = None
@@ -140,6 +151,8 @@ class NRPTSettings:
     da_gamma: float = 0.05
     da_t0: float = 10.0
     da_kappa: float = 0.75
+    step_limit: str = "none"
+    fill: bool = True
 
     def __post_init__(self):
         if self.n_rounds < 1 or self.n_chains_initial < 3 or self.batch_size < 1:
@@ -159,6 +172,8 @@ class NRPTSettings:
                 raise ValueError("dual_averaging needs target_accept in (0, 1) (no default: the user's choice)")
         elif self.target_accept is not None:
             raise ValueError("target_accept applies to step_rule='dual_averaging' only")
+        if self.step_limit not in ("none", "pilot_divergence"):
+            raise ValueError("step_limit: 'none' or 'pilot_divergence'")
 
     @property
     def dual_averaging(self):
@@ -453,13 +468,27 @@ def _compiled(target, s, space):
     st_ = space["metric_parts"]["structure"]
     cap = None if s.max_collisions is None else int(s.max_collisions)
     cache_ = target.setdefault("_nrpt_compiled", {})
-    key_ = (float(s.divergence_threshold), cap, str(s.kind), int(s.patch))
+    key_ = (float(s.divergence_threshold), cap, str(s.kind), int(s.patch), bool(s.fill))
     if key_ not in cache_:
         cache_[key_] = (pk.make_affine_kernel(space, s.divergence_threshold, cap, per_chain_metric=True,
                                               per_chain_beta=True, ops_fn=make_structured_ops(st_, s.kind,
-                                                                                              int(s.patch))),
+                                                                                              int(s.patch)),
+                                              fill=bool(s.fill)),
                         jax.jit(jax.vmap(target["V_theta"])))
     return cache_[key_]
+
+
+def _ediv(out_all, s):
+    """Energy divergences alone per chain (the filled kernel reports them directly: output 14)."""
+    return np.asarray(out_all[14], bool).copy() if s.fill else pk.energy_divergent(out_all)
+
+
+def _accepted(out_all, s):
+    """The per-sweep acceptance record: accepted (bool) or, with ``fill``, the accepted fraction of the sweep's
+    transitions."""
+    if s.fill:
+        return np.asarray(out_all[13], np.float32) / np.maximum(np.asarray(out_all[12], np.float32), 1.0)
+    return np.asarray(out_all[5], bool)
 
 
 # Target parts the NRPT run does not use: the preconditioner bands (jax_pt's tempered preconditioners; this kernel
@@ -631,15 +660,16 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             st["buf"] = {"pilot": {k: [] for k in ("eps", "L", "dH", "acc", "j2", "ediv")},
                          "mom": {"n": np.zeros(N), "sx": np.zeros((N, d)), "sa": np.zeros((N, k_col)),
                                  "saa": np.zeros((N, k_col, k_col))},
-                         "swap": [], "acc": [], "ediv": [], "cap": [], "accp": [], "j2": [], "T": [],
+                         "swap": [], "acc": [], "ediv": [], "cap": [], "accp": [], "j2": [], "T": [], "ntr": [],
                          "time": {"pilot": _time_bucket(), "tuned": _time_bucket()},
                          "transfer0": st["transfer_seconds"], "t0": st["seconds"]}
             if s.record_warmup:
                 st["warm"].append({"round": int(r), "betas": np.asarray(betas).copy(), "V": [], "rep": [], "S": [],
-                                   "origin": [], "birth": [], "coll": [], "maxd": [], "cap": [], "L": []})
+                                   "origin": [], "birth": [], "coll": [], "maxd": [], "cap": [], "L": [],
+                                   "ntr": []})
         if prod and st["prod"] is None:
             st["prod"] = {"V": [], "swap": [], "acc": [], "ediv": [], "cap": [], "coll": [], "maxd": [], "rep": [],
-                          "S": [], "cold": [], "accp": [], "j2": [], "T": [], "time": _time_bucket(),
+                          "S": [], "cold": [], "accp": [], "j2": [], "T": [], "ntr": [], "time": _time_bucket(),
                           "origin": [], "birth": [], "transfer0": st["transfer_seconds"], "t0": st["seconds"]}
         if bar is None and progress:
             bar = tqdm(total=n_r, initial=st["sweep"], desc=f"[nrpt] {'production' if prod else f'round {r}'} (N {N})")
@@ -724,13 +754,16 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         theta[1:] = out_all[0][1:]
         V[1:] = out_all[1][1:].astype(np.float64)
         out_all[5][0] = True                                        # rung 0: an exact draw (always "accepted")
-        ediv = pk.energy_divergent(out_all)
+        if s.fill:
+            out_all[12][0], out_all[13][0] = 1, 1
+        ntr = np.asarray(out_all[12], np.int32).copy() if s.fill else np.ones(N, np.int32)
+        ediv = _ediv(out_all, s)
         ediv[0] = False
         dt_sweep = time.perf_counter() - t_sweep
         prof["lockstep"].extend(ls_sweep)
         tb["kernel"] += dt_sweep
         tb["lockstep"] += float(np.mean(ls_sweep))
-        tb["steps"] += int(np.sum(L[1:]))                           # leapfrog steps (gradients) of the real rungs
+        tb["steps"] += int(np.sum(L[1:] * ntr[1:]))                 # leapfrog steps (gradients) of the real rungs
         tb["n"] += 1
         prof["sweep"] += dt_sweep
         prof["transfer"] += metrics.transfer_seconds
@@ -758,7 +791,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             P = st["prod"]
             P["V"].append(V.copy())
             P["swap"].append(a)
-            P["acc"].append(out_all[5].astype(bool))
+            P["acc"].append(_accepted(out_all, s))
+            P["ntr"].append(ntr)
             P["accp"].append(accp)
             P["j2"].append(j2)
             P["T"].append(TL)
@@ -788,6 +822,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 wr["maxd"].append(out_all[9].astype(np.int32))           # largest per drift
                 wr["cap"].append(out_all[10].astype(bool))
                 wr["L"].append(np.asarray(L, np.int32))
+                wr.setdefault("ntr", []).append(ntr)
             if pilot:
                 for kk, v in (("eps", eps), ("L", L), ("dH", out_all[2]), ("acc", out_all[3]), ("j2", out_all[4]),
                               ("ediv", ediv)):
@@ -801,7 +836,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 mo["sa"][1:] += ac
                 mo["saa"][1:] += ac[:, :, None] * ac[:, None, :]
                 bu["swap"].append(a)
-                bu["acc"].append(out_all[5].astype(bool))
+                bu["acc"].append(_accepted(out_all, s))
+                bu["ntr"].append(ntr)
                 bu["accp"].append(accp)
                 bu["j2"].append(j2)
                 bu["T"].append(TL)
@@ -821,10 +857,12 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                         dk = {"eps": pil["eps"][:, k], "L": pil["L"][:, k].astype(int),
                               "p": np.full(n_pil, 1.0 / n_pil)}
                         info = {"eps_next": float(st["eps_max"][k]), "L_max_next": int(st["L_max"][k])}
-                    try:
-                        eps_s = pilot_step_limit(pil["eps"][:, k], pil["ediv"][:, k].astype(bool))
-                    except SMCStop:                                 # the smallest pilot step diverged: halve the range
-                        eps_s = 0.5 * float(np.min(pil["eps"][:, k]))
+                    eps_s = None
+                    if s.step_limit == "pilot_divergence":          # the rule before 2026-11-25a (L unbounded)
+                        try:
+                            eps_s = pilot_step_limit(pil["eps"][:, k], pil["ediv"][:, k].astype(bool))
+                        except SMCStop:                             # the smallest pilot step diverged: halve the range
+                            eps_s = 0.5 * float(np.min(pil["eps"][:, k]))
                     if eps_s is not None:
                         dk = limit_step_distribution(dk, eps_s)
                     st["dist"][k] = dk
@@ -1338,7 +1376,7 @@ def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=
         fx["rec"]["V"].append(fx["V"].copy())
         fx["rec"]["S"].append(_summaries(target, fx["theta"]).astype(np.float32))
         fx["rec"]["accp"].append(np.clip(out_all[3].astype(np.float32), 0.0, 1.0))
-        fx["rec"]["ediv"].append(pk.energy_divergent(out_all))
+        fx["rec"]["ediv"].append(_ediv(out_all, s))
         fx["sweep"] = j + 1
         if bar is not None:
             bar.update(1)

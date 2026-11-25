@@ -74,6 +74,69 @@ def test_per_chain_metric_and_beta_equal_separate_shared_calls():
     assert len(out_pc) == 12
 
 
+def _per_chain_inputs(n, d, seed):
+    rng = np.random.default_rng(seed)
+    A = jnp.asarray(np.stack([np.eye(d) * 0.3 for _ in range(n)]), jnp.float32)
+    c = jnp.asarray(np.full((n, d), 0.5), jnp.float32)
+    th = jnp.asarray(rng.uniform(0.2, 0.8, (n, d)), jnp.float32)
+    return A, c, th
+
+
+def test_filled_kernel_with_one_transition_per_chain_equals_the_single_kernel():
+    """fill=True with L_cap < 2 L for every chain: one transition each, the same keys, so outputs 0-11 equal the
+    single-transition kernel's; output 12 (transitions) is 1."""
+    d, n = 3, 4
+    sp = _gauss_space(d)
+    A, c, th = _per_chain_inputs(n, d, 2)
+    keys = jax.vmap(lambda i: jax.random.fold_in(jax.random.PRNGKey(5), i))(jnp.arange(n))
+    eps = jnp.full(n, 0.25, jnp.float32)
+    L = jnp.array([5, 6, 7, 9], jnp.int32)
+    b = jnp.asarray([0.2, 0.5, 0.8, 1.0], jnp.float32)
+    args = (keys, th, eps, L, jnp.int32(9), b, A, c, jnp.zeros(1))
+    one = pk.make_affine_kernel(sp, per_chain_metric=True, per_chain_beta=True)(*args)
+    fil = pk.make_affine_kernel(sp, per_chain_metric=True, per_chain_beta=True, fill=True)(*args)
+    assert len(fil) == 15
+    np.testing.assert_array_equal(np.asarray(fil[12]), 1)
+    for a, b_ in zip(one, fil[:12]):
+        a, b_ = np.asarray(a), np.asarray(b_)
+        if a.dtype.kind in "biu":
+            np.testing.assert_array_equal(a, b_)
+        else:
+            np.testing.assert_allclose(a, b_, rtol=1e-5, atol=1e-6)
+    np.testing.assert_array_equal(np.asarray(fil[13]), np.asarray(one[5]).astype(int))
+
+
+def test_filled_kernel_transition_counts_and_known_answer():
+    """floor(L_cap / L) transitions per chain; a known answer (the box-truncated Gaussian of _gauss_space, moments by
+    quadrature) from many chains with L drawn per sweep, so every chain makes a varying number of transitions."""
+    d, n = 3, 256
+    sp = _gauss_space(d)
+    A, c, th = _per_chain_inputs(n, d, 4)
+    kern = pk.make_affine_kernel(sp, per_chain_metric=True, per_chain_beta=True, fill=True)
+    b = jnp.ones(n, jnp.float32)
+    eps = jnp.full(n, 0.3, jnp.float32)
+    L0 = jnp.asarray(np.tile([2, 3, 9, 4], n // 4), jnp.int32)
+    out = kern(jax.vmap(lambda i: jax.random.fold_in(jax.random.PRNGKey(0), i))(jnp.arange(n)), th, eps, L0,
+               jnp.int32(9), b, A, c, jnp.zeros(1))
+    np.testing.assert_array_equal(np.asarray(out[12])[:4], [4, 3, 1, 2])
+    assert np.all(np.asarray(out[13]) <= np.asarray(out[12]))
+    rng = np.random.default_rng(7)
+    for sweep in range(150):
+        L = rng.integers(1, 7, n)
+        keys = jax.vmap(lambda i: jax.random.fold_in(jax.random.PRNGKey(100 + sweep), i))(jnp.arange(n))
+        out = kern(keys, th, eps, jnp.asarray(L, jnp.int32), jnp.int32(int(L.max())), b, A, c, jnp.zeros(1))
+        th = out[0]
+    x = np.asarray(th, np.float64)
+    assert np.all((x >= 0) & (x <= 1))
+    grid = np.linspace(0.0, 1.0, 20001)
+    for i, p_ in enumerate(np.linspace(4.0, 9.0, d)):
+        w = np.exp(-0.5 * p_ * (grid - 0.4) ** 2)
+        m = np.sum(w * grid) / np.sum(w)
+        sd = np.sqrt(np.sum(w * (grid - m) ** 2) / np.sum(w))
+        assert abs(x[:, i].mean() - m) < 4 * sd / np.sqrt(n), (i, x[:, i].mean(), m)
+        assert 0.8 < x[:, i].std() / sd < 1.2, (i, x[:, i].std(), sd)
+
+
 def test_metric_in_shear_coordinates_uses_the_samples_in_w():
     g = lambda th: jnp.array([2.0 * th[1] ** 2])
     sp = pk.make_space(lambda th: jnp.zeros((), th.dtype), lambda th: jnp.zeros((), th.dtype), [0, 0], [3, 1], 2,

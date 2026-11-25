@@ -80,6 +80,30 @@ def test_known_answer_on_the_linear_grid_target():
     assert all(r_["time"]["tuned"]["n"] == 2 ** r_["round"] // 2 for r_ in full)
     assert last["pilot_only"] and last["time"]["pilot"]["n"] == 2 ** 5 // 2 and last["time"]["tuned"]["n"] == 0
     assert 0 < rep["warmup_hours"] < rep["total_hours"]
+    # lockstep filling (default since 2026-11-25a): transitions per rung and sweep recorded, acceptance as fractions,
+    # leapfrog steps counted per transition
+    ntr = np.stack(P["ntr"])
+    assert ntr.shape == (300, len(st["betas"])) and np.all(ntr >= 1) and np.any(ntr[:, 1:] > 1)
+    acc = np.stack(P["acc"]).astype(float)
+    assert np.all((acc >= 0) & (acc <= 1))
+    assert tp["steps"] >= 300 * (len(st["betas"]) - 1)
+
+
+def test_step_limit_and_fill_settings_and_the_earlier_rule_still_runs():
+    """step_limit / fill: validated; the defaults are "none" / True (user 2026-11-25); the earlier rule
+    ("pilot_divergence", one transition per sweep) still runs to a finite result on the known-answer target."""
+    s = nr.NRPTSettings()
+    assert s.step_limit == "none" and s.fill is True
+    with pytest.raises(ValueError):
+        nr.NRPTSettings(step_limit="x")
+    t = _linear_grid_target(tag="lin_nrpt_old_rule")
+    tr = t["truth"]
+    st = nr.run_nrpt(t, _small_settings(n_rounds=4, n_production=100, step_limit="pilot_divergence", fill=False),
+                     init_theta=tr["mean"], verbose=0, progress=False)
+    assert st["status"] == "done"
+    assert np.all(np.stack(st["prod"]["ntr"]) == 1)
+    assert np.stack(st["prod"]["acc"]).dtype == bool
+    assert np.all(np.isfinite(np.stack(st["prod"]["V"])))
 
 
 def test_production_starts_at_the_last_pilot_with_everything_frozen(tmp_path):

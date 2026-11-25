@@ -50,7 +50,7 @@ __all__ = ["make_space", "shear_offset", "to_w", "to_theta", "reflect_drift", "a
            "continuity_dense", "affine_dense_covariance", "build_affine_metric", "make_affine_kernel",
            "scene_shear", "energy_divergent", "shear_strength", "KERNEL_VERSION"]
 
-KERNEL_VERSION = "2026-11-18a"     # + the optional shear strength argument (the full shear unchanged)
+KERNEL_VERSION = "2026-11-25a"     # + optional lockstep filling (fill=True); the default kernel unchanged
 
 _RANK_TOL = 1e-12          # numerical criterion: eigenvalue <= _RANK_TOL x the largest counts as rank deficient
 _S_FLOOR = 1e-30           # the amplitude map's floor of the summed response (pixels without data)
@@ -526,7 +526,7 @@ def energy_divergent(out):
 
 
 def make_affine_kernel(space, div_thr=1000.0, max_collisions=None, per_chain_metric=False, per_chain_beta=False,
-                       ops_fn=None, strength_arg=False):
+                       ops_fn=None, strength_arg=False, fill=False):
     """Vmapped, jitted HMC transition in w = c + A z (A lower triangular): per-chain (eps, L) (``L_cap`` the
     batch's largest L), reflections at the walled coordinates by :func:`affine_reflect_drift`, density
     ``log q(theta(w)) + beta V(theta(w))`` with no Jacobian term (A constant, the shear unit triangular), the
@@ -536,7 +536,13 @@ def make_affine_kernel(space, div_thr=1000.0, max_collisions=None, per_chain_met
     ``ops_fn``: ``A -> {"apply", "row", "solve"}`` for a structured metric (``A`` then any pytree, e.g. the
     scalable metric's, :func:`spased.dev.scalable_metric.make_structured_ops`); default :func:`dense_ops`.
     ``strength_arg``: the last argument is the shear strength s ``(n_entries,)`` (shared by all chains), entering
-    the forward map, its inverse and the boundary rule; otherwise it is unused and the full shear applies."""
+    the forward map, its inverse and the boundary rule; otherwise it is unused and the full shear applies.
+    ``fill`` (lockstep filling, user 2026-11-25): each chain makes floor(L_cap / L) consecutive transitions within
+    the call's L_cap steps instead of one (a number fixed by the step lengths alone, so the kernel stays exact; the
+    gradient of a chain past its own L is computed in lockstep anyway). Outputs 0-11 then summarize the chain's
+    transitions: 0 / 1 the final state and V, 2 the first transition's dH, 3 / 4 the mean acceptance probability and
+    squared jump, 5 any accepted, 6 any numerical rejection, 7 / 8 summed collisions, 9 the largest, 10 / 11 any cap /
+    boundary; added: 12 the number of transitions, 13 the number accepted, 14 any energy divergence (alone)."""
     ops_fn = dense_ops if ops_fn is None else ops_fn
     V, log_q = space["V"], space["log_q"]
     lo, hi, lo_w, hi_w = space["lo"], space["hi"], space["lo_w"], space["hi_w"]
@@ -598,6 +604,84 @@ def make_affine_kernel(space, div_thr=1000.0, max_collisions=None, per_chain_met
         return (theta_new, V(theta_new), dH, acc_prob, jump2, take, (err > div_thr) | rej, ncoll, nzero, nmax, cap,
                 bnd)
 
+    def one_filled(key, theta, eps, L, L_cap, b, A, c, third):
+        """``fill``: floor(L_cap / L) consecutive transitions of L steps each, inside the call's L_cap steps. The
+        number depends only on (L, L_cap), never on the state, so the composition of exact transitions is exact.
+        Transition 0 uses the single-transition kernel's keys (with L_cap < 2 L the outputs equal it); transition t
+        draws its momentum from fold_in(k_p, t) and its uniform from fold_in(k_u, t). A transition rejected early
+        (cap, boundary) idles until its L steps have elapsed."""
+        ops = ops_fn(A)
+        s_ = third if (strength_arg and sh is not None) else None
+
+        def f(z):
+            th, out = recover(c + ops["apply"](z), s_)
+            th = jnp.clip(th, lo, hi)
+            return log_q(th) + b * V(th), out
+
+        vg = jax.value_and_grad(f, has_aux=True)
+        w0 = to_w(space, theta, s_)
+        z0 = ops["solve"](w0 - c)
+        (lp0, _), g0 = vg(z0)
+        k_p, k_u = jax.random.split(key)
+        n_tr = jnp.maximum(1, L_cap // L)
+        p0 = jax.random.normal(k_p, z0.shape, dtype=z0.dtype)
+        H0 = -lp0 + 0.5 * jnp.sum(p0 * p0)
+        fz = jnp.zeros((), z0.dtype)
+        zero_b = jnp.zeros((), bool)
+        zero_i = jnp.zeros((), jnp.int32)
+
+        def leap(i, carry):
+            (z, p, x, lp, g, zs, xs, lps, gs, H0_, err, cap, bnd, nc, nz, nmax,
+             s_acc, s_j2, n_take, any_ed, any_cap, any_bnd, dH_first) = carry
+            t = i // L
+            active = t < n_tr
+            go = active & ~cap & ~bnd
+            p1 = p + 0.5 * eps * g
+            z1, p1, x1, n1, c1, n01 = affine_reflect_drift(z, p1, x, jnp.where(go, eps, 0.0), ops["apply"],
+                                                           ops["row"], lo_w, hi_w, max_collisions,
+                                                           count_zero_steps=True)
+            (lp1, out1), g1 = vg(z1)
+            p1 = p1 + 0.5 * eps * g1
+            e = (-lp1 + 0.5 * jnp.sum(p1 * p1)) - H0_
+            e = jnp.where(jnp.isnan(e), jnp.inf, e)
+            sel = lambda new, old: jnp.where(go, new, old)
+            z, p, x, lp, g = sel(z1, z), sel(p1, p), sel(x1, x), sel(lp1, lp), sel(g1, g)
+            err = sel(jnp.maximum(err, e), err)
+            cap, bnd = cap | (go & c1), bnd | (go & out1)
+            nc, nz = nc + jnp.where(go, n1, 0), nz + jnp.where(go, n01, 0)
+            nmax = jnp.maximum(nmax, jnp.where(go, n1, 0))
+            # end of a transition: Metropolis correction, then the next transition starts from the chain's state
+            end = active & ((i + 1) % L == 0)
+            rej = cap | bnd
+            dH = (-lp + 0.5 * jnp.sum(p * p)) - H0_
+            dH = jnp.where(jnp.isnan(dH) | rej, jnp.inf, dH)
+            acc_prob = jnp.exp(jnp.minimum(0.0, -dH))
+            ku_t = jnp.where(t == 0, k_u, jax.random.fold_in(k_u, t))
+            take = jnp.log(jax.random.uniform(ku_t, dtype=z0.dtype)) < -dH
+            jump2 = jnp.where(rej, 0.0, jnp.sum((z - zs) ** 2))
+            zn, xn = jnp.where(take, z, zs), jnp.where(take, x, xs)
+            lpn, gn = jnp.where(take, lp, lps), jnp.where(take, g, gs)
+            pn = jax.random.normal(jax.random.fold_in(k_p, t + 1), z0.shape, dtype=z0.dtype)
+            se = lambda new, old: jnp.where(end, new, old)
+            s_acc, s_j2 = s_acc + jnp.where(end, acc_prob, 0.0), s_j2 + jnp.where(end, jump2, 0.0)
+            n_take = n_take + jnp.where(end & take, 1, 0)
+            any_ed = any_ed | (end & (err > div_thr) & ~rej)
+            any_cap, any_bnd = any_cap | (end & cap), any_bnd | (end & bnd)
+            dH_first = jnp.where(end & (t == 0), dH, dH_first)
+            return (se(zn, z), se(pn, p), se(xn, x), se(lpn, lp), se(gn, g), se(zn, zs), se(xn, xs), se(lpn, lps),
+                    se(gn, gs), se(-lpn + 0.5 * jnp.sum(pn * pn), H0_), se(fz, err), cap & ~end, bnd & ~end,
+                    nc, nz, nmax, s_acc, s_j2, n_take, any_ed, any_cap, any_bnd, dH_first)
+
+        init = (z0, p0, w0, lp0, g0, z0, w0, lp0, g0, H0, fz, zero_b, zero_b, zero_i, zero_i, zero_i,
+                fz, fz, zero_i, zero_b, zero_b, zero_b, fz)
+        (_, _, _, _, _, zs, _, _, _, _, _, _, _, ncoll, nzero, nmax, s_acc, s_j2, n_take, any_ed, any_cap,
+         any_bnd, dH_first) = jax.lax.fori_loop(0, L_cap, leap, init)
+        th_s, _ = recover(c + ops["apply"](zs), s_)
+        theta_new = jnp.where(n_take > 0, jnp.clip(th_s, lo, hi), theta)   # never accepted: exactly the input
+        nf = n_tr.astype(z0.dtype)
+        return (theta_new, V(theta_new), dH_first, s_acc / nf, s_j2 / nf, n_take > 0, any_ed | any_cap | any_bnd,
+                ncoll, nzero, nmax, any_cap, any_bnd, n_tr, n_take, any_ed)
+
     ax_b = 0 if per_chain_beta else None
     ax_m = 0 if per_chain_metric else None
-    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, ax_b, ax_m, ax_m, None)))
+    return jax.jit(jax.vmap(one_filled if fill else one, in_axes=(0, 0, 0, 0, None, ax_b, ax_m, ax_m, None)))
