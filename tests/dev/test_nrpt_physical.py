@@ -191,6 +191,37 @@ def test_exact_stop_and_resume(tmp_path):
         nr.NRPTSettings(kind="x")
 
 
+def test_resume_may_change_the_storage_settings_only(tmp_path):
+    """keep_every / snapshot_every may change on resume (user 2026-11-25): the sampling is unchanged, the cold states
+    carry their production sweeps (back-filled for older checkpoints), the change is logged; other settings refused."""
+    t = _linear_grid_target(tag="lin_nrpt_keep")
+    s = _small_settings(n_rounds=3, n_production=40, keep_every=10)
+    ref = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    ck = str(tmp_path / "nrpt.pkl")
+    kw = dict(init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False)
+    st = None
+    for _ in range(100):                                            # into production under keep_every 10
+        st = nr.run_nrpt(t, s, stop_after_sweeps=7, **kw)
+        if st["prod"] is not None and len(st["prod"]["V"]) >= 12:
+            break
+    n_before = len(st["prod"]["V"])
+    old = nr.load_checkpoint(ck)                                    # a checkpoint from before the sweep record
+    old["prod"].pop("cold_sweep")
+    nr._save(ck, old)
+    with pytest.raises(SMCStop, match="settings or version differ"):
+        nr.run_nrpt(t, _small_settings(n_rounds=3, n_production=40, keep_every=10, seed=4), **kw)
+    s2 = _small_settings(n_rounds=3, n_production=40, keep_every=1, snapshot_every=8)
+    end = nr.run_nrpt(t, s2, **kw)
+    assert end["status"] == "done"
+    np.testing.assert_allclose(np.stack(end["prod"]["V"]), np.stack(ref["prod"]["V"]), rtol=1e-6, atol=1e-6)
+    expect = [j for j in range(n_before) if j % 10 == 0] + list(range(n_before, 40))
+    assert end["prod"]["cold_sweep"] == expect
+    assert len(end["prod"]["cold"]) == len(expect)
+    assert end["settings"]["keep_every"] == 1 and end["settings"]["snapshot_every"] == 8
+    assert {c["setting"] for c in end["recording_changes"]} == {"keep_every", "snapshot_every"}
+    assert all(c["production_sweep"] == n_before for c in end["recording_changes"])
+
+
 def test_resume_refuses_a_different_target(tmp_path):
     """A resumed run must use the posterior it was started with (2026-11-24/25). Combined fingerprint only: a
     different one is accepted when V at the checkpoint's states recomputes the same (a rebuilt [S0] target), refused

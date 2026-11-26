@@ -102,8 +102,10 @@ For float64, enable at the top of your script **before importing the model**: `i
    The fit evaluates the spectral model only on the rest-frame range its filters can see
    (`Model(trim_wavelengths=True)`, default: filter transmission / (1+z) over the
    redshift range, ±10%; with energy balance the blue end stays at the grid start and the red
-   end reaches ≥ 5 µm), via `ModelComponents.restrict_wave` (needs `SSPStars` as the grid owner;
-   components that integrate over the full grid refuse, and the full grid is kept). Displayed
+   end reaches ≥ 5 µm), via `ModelComponents.restrict_wave` (a grid-defining component must support it, as
+   `SSPStars` does; a grid given with `ModelComponents(wave=...)` and defined by no component,
+   e.g. an AGN-only model, is sliced directly; components that integrate over the full grid
+   refuse, and the full grid is kept). Displayed
    spectra and SED extraction keep the full grid. `SSPStars(wave_range=...)` trims explicitly.
 2. For each filter/observation:
    a. Project continuum (F_nu weights) and lines (delta functions) through the filter → model flux image

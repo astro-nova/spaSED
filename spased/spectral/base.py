@@ -635,34 +635,51 @@ class ModelComponents:
             if src is not None and src[0] == "component":
                 self._by_name[src[1]].consumed.add(qn)
 
-        # Components that integrate over the far-IR of the model grid (their
-        # energy normalisation would change) refuse a grid that was trimmed.
-        if any(getattr(c, "wave_trimmed", False) for c in self.components):
-            need = [c.name for c in self.components
-                    if getattr(c, "needs_full_ir", False)]
-            if need:
-                raise ValueError(
-                    f"The wavelength grid was trimmed (ends at "
-                    f"{self.wave.max():.3g} AA), but {need} integrate over the "
-                    "far-IR of the model grid; use the full grid with these "
-                    "components")
+        #: True when the grid was trimmed (by a component's ``wave_range`` or
+        #: by :meth:`restrict_wave`)
+        self.wave_trimmed = any(getattr(c, "wave_trimmed", False)
+                                for c in self.components)
+        self._refuse_trimmed_far_ir()
+
+    def _refuse_trimmed_far_ir(self):
+        """Components that integrate over the far-IR of the model grid (their
+        energy normalisation would change) refuse a grid that was trimmed."""
+        if not self.wave_trimmed:
+            return
+        need = [c.name for c in self.components
+                if getattr(c, "needs_full_ir", False)]
+        if need:
+            raise ValueError(
+                f"The wavelength grid was trimmed (ends at "
+                f"{self.wave.max():.3g} AA), but {need} integrate over the "
+                "far-IR of the model grid; use the full grid with these "
+                "components")
 
     def restrict_wave(self, lo, hi):
         """A copy of this model on the rest-frame range ``[lo, hi]`` [AA].
 
-        The component that defines the grid must support ``restrict_wave``
-        (e.g. :class:`~spased.spectral.ssp.SSPStars`); the others are copied
-        and set up again on the new grid. This model is not changed. Raises
+        The grid belongs to the model. A component with spectra tabulated on
+        it (e.g. :class:`~spased.spectral.ssp.SSPStars`) defines it and must
+        support ``restrict_wave`` (it cuts its tables); a grid given with
+        ``wave=`` and defined by no component is sliced here. The range is
+        widened to contain 5000-6000 AA (the L5500 normalisations need a
+        contiguous grid around 5500 AA). The other components are copied and
+        set up again on the new grid. This model is not changed. Raises
         ``NotImplementedError`` if the grid cannot be restricted and
         ``ValueError`` if a component needs the far-IR of the grid.
         """
         import copy
         owner = next((c for c in self.components
                       if c.wavelength_grid() is not None), None)
-        if (owner is None or len(owner.wavelength_grid()) != len(self.wave)
+        wave = None
+        if owner is None:
+            lo_, hi_ = min(float(lo), 5000.0), max(float(hi), 6000.0)
+            wave = self.wave[(self.wave >= lo_) & (self.wave <= hi_)]
+        elif (len(owner.wavelength_grid()) != len(self.wave)
                 or not np.allclose(owner.wavelength_grid(), self.wave)):
-            raise NotImplementedError("the wavelength grid is not defined by a component")
-        if not hasattr(owner, "restrict_wave"):
+            raise NotImplementedError(
+                f"the model grid differs from the one {type(owner).__name__} defines")
+        elif not hasattr(owner, "restrict_wave"):
             raise NotImplementedError(
                 f"{type(owner).__name__} cannot restrict its wavelength grid")
         comps = []
@@ -673,7 +690,10 @@ class ModelComponents:
                 nc = copy.copy(c)
                 nc._consts = {}
                 comps.append(nc)
-        new = ModelComponents(comps, ties=self.ties, param_ties=self.param_ties)
+        new = ModelComponents(comps, ties=self.ties, param_ties=self.param_ties,
+                              wave=wave)
+        new.wave_trimmed = True
+        new._refuse_trimmed_far_ir()
         new.xp = self.xp
         return new
 

@@ -110,7 +110,9 @@ class NRPTSettings:
     during the run) and the global sweep of that founding event, through kernel steps, swaps and respacing.
     ``record_warmup``: per-sweep V, replica indices, summaries and origins in every warmup round (``st["warm"]``).
     ``snapshot_every``: all rungs' states every that many production sweeps (``st["snaps"]``; None: only at round
-    ends, the freeze and the end; ~N x ndim x 4 bytes each).
+    ends, the freeze and the end; ~N x ndim x 4 bytes each). ``keep_every`` and ``snapshot_every`` are storage only
+    and may change when a run resumes (user 2026-11-25; every other setting must match): the cold states' production
+    sweeps are in ``st["prod"]["cold_sweep"]``, each change in ``st["recording_changes"]``.
 
     ``step_rule`` (stage-2 experiment, review 2026-11-23): "buchholz" (default, D2: the tuned half draws (eps, L) from
     the pilot's categorical distribution) or "dual_averaging": the pilot half as before; the tuned half keeps the
@@ -255,6 +257,30 @@ def _keys(s, tag, n):
 def load_checkpoint(path):
     with open(path, "rb") as f:
         return pickle.load(f)
+
+
+# Storage-only settings (user 2026-11-25): a resume may change them; sampling and random streams do not depend on them.
+RECORDING_SETTINGS = ("keep_every", "snapshot_every")
+
+
+def _without_recording(d):
+    return {k: v for k, v in d.items() if k not in RECORDING_SETTINGS}
+
+
+def _adopt_recording_settings(st, s):
+    """Resume with this call's storage settings. Each change is logged in ``st["recording_changes"]`` (production
+    sweep, old, new); the cold states' production sweeps go to ``prod["cold_sweep"]`` (back-filled for checkpoints
+    written before the record existed: every ``keep_every`` sweeps from 0 under the stored setting)."""
+    new = s.to_dict()
+    P = st.get("prod")
+    if P is not None and "cold_sweep" not in P:
+        P["cold_sweep"] = [i * int(st["settings"]["keep_every"]) for i in range(len(P["cold"]))]
+    for k in RECORDING_SETTINGS:
+        if st["settings"].get(k) != new[k]:
+            st.setdefault("recording_changes", []).append(
+                {"setting": k, "old": st["settings"].get(k), "new": new[k],
+                 "production_sweep": int(st["sweep"]) if P is not None else None})
+            st["settings"][k] = new[k]
 
 
 def _save(path, st):
@@ -572,8 +598,10 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
 
     if checkpoint_path is not None and os.path.exists(checkpoint_path):
         st = load_checkpoint(checkpoint_path)
-        if st["settings"] != s.to_dict() or st["version"] != VERSION:
+        if (_without_recording(st["settings"]) != _without_recording(s.to_dict())
+                or st["version"] != VERSION):
             raise SMCStop("nrpt checkpoint: settings or version differ")
+        _adopt_recording_settings(st, s)
         _check_resumed_target(target, st, V_fn, B, dtype, verbose)
         if st["status"] == "done":
             return st
@@ -806,6 +834,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             P["birth"].append(st["birth"].copy())
             if j % int(s.keep_every) == 0:
                 P["cold"].append(theta[-1].copy())
+                P.setdefault("cold_sweep", []).append(int(j))
             if s.snapshot_every is not None and (j + 1) % int(s.snapshot_every) == 0:
                 _snapshot(st, f"production sweep {j + 1}")
             tb["record"] += time.perf_counter() - t_c

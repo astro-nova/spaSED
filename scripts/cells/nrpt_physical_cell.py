@@ -97,7 +97,7 @@ else:
 mv_ = r_.get("movement")
 print(f"{'rung':>4s} {'beta':>9s} {'rej':>5s} {'acc':>5s} {'ediv':>6s} {'cap':>6s} {'mean eps':>9s} {'mean L':>7s} "
       f"{t_lab_:>9s} {'E jump2':>8s}")
-for k in list(range(1, r_["N"], max(1, r_["N"] // 20))) + [r_["N"] - 1]:
+for k in sorted(set(range(1, r_["N"], max(1, r_["N"] // 20))) | {r_["N"] - 1}):
     e_, l_ = r_["mean_eps"][k], r_["mean_L"][k]
     ed_ = np.nan if r_["energy_div"] is None else r_["energy_div"][k]
     cp_ = np.nan if r_["cap"] is None else r_["cap"][k]

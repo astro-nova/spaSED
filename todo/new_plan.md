@@ -234,6 +234,7 @@ thresholds are the user's; restate them for the chosen sampler (the NRPT-era E1�
 | Joint MBAR, restricted ladders, umbrella windows (October machinery) | A weight route needs them and the user agrees |
 | Within-region kernel work (collective moves, NCMC, feature charts) | Local relaxation limits cost on a real image |
 | Tempered transitions, structured / variational reference (V0b failed) | Crossings limit and the path is the cause |
+| Per-band tempering path (each band's weight 0 → 1 along one frozen ladder; exact swap ratio Σ_b Δβ_b ΔV_b). Screen: per-band V (summing to the sampler's V) on both lineages and intermediate snapshots (TNG run 2 rungs 59–60; corrected AGN states); bands moving in proportion → park. Then a two-band toy, three fixed paths at matched wall time (bidirectional conversions, ±0.1 weights); a label-free rule only if one path helps. Λ alone is not the objective | The Calzetti AGN host still gives start-dependent β = 1 with healthy kernels |
 | Scientific prior changes | Separate from sampler tests |
 
 ## Records
