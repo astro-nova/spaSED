@@ -282,14 +282,20 @@ def dense_ops(A):
 # the metric
 # ---------------------------------------------------------------------------
 
-def continuity_dense(metric_parts, d):
+def continuity_dense(metric_parts, d, beta=None):
     """Dense Q: the continuity prior's curvature, q times the 4-neighbour graph Laplacian per smoothed parameter and
-    component (the density is -1/2 sum q (theta_i - theta_j)^2 over vertical and horizontal neighbours)."""
+    component (the density is -1/2 sum q (theta_i - theta_j)^2 over vertical and horizontal neighbours). A block
+    marked ``"tempered"`` (its term is in V, tempered with the likelihood) counts beta x q; it needs ``beta``."""
     Q = np.zeros((d, d))
     for blk in (metric_parts or {}).get("continuity", []):
         idx = np.asarray(blk["idx"])
+        scale = 1.0
+        if blk.get("tempered"):
+            if beta is None:
+                raise ValueError("continuity_dense: a tempered continuity block needs beta")
+            scale = float(beta)
         for cc in range(idx.shape[2]):
-            q = float(np.asarray(blk["prec"]).reshape(-1)[cc])
+            q = scale * float(np.asarray(blk["prec"]).reshape(-1)[cc])
             if q == 0:
                 continue
             ids = idx[:, :, cc]
@@ -362,7 +368,7 @@ def build_affine_metric(space, theta, weights, beta, max_ndim=None, kind="affine
     theta_c = (c if sh is None else
                np.asarray(_cached(space, "to_theta_s", lambda: jax.jit(lambda w, s_: to_theta(space, w, s_)))(
                    jnp.asarray(c, dtype), s_j), np.float64))
-    H0 = continuity_dense(space["metric_parts"], d)
+    H0 = continuity_dense(space["metric_parts"], d, beta)
     wp = space["metric_parts"].get("weighted_predictions")
     if wp is not None:
         J = np.asarray(_cached(space, "wpjac", lambda: jax.jit(jax.jacfwd(wp)))(jnp.asarray(theta_c, dtype)),

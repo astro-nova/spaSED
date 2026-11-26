@@ -487,52 +487,71 @@ def make_target(bands, V_theta, sample_reference, ndim, band_betas=None, summary
 
 def scene_target(observations, model, sps, spatial_priors=None, preconditioners=None,
                  precondition_betas=(1.0, 0.1, 0.01, 0.001), slices=False, slice_patterns_per_sweep=5,
-                 slice_width=0.1, slice_max_steps=8, regions=None, verbose=1):
+                 slice_width=0.1, slice_max_steps=8, regions=None, verbose=1, tempered_continuity=None):
     """The target of a scene: the tempered density ``q exp(beta V)`` with q the exact joint prior (refused with
     the reason otherwise), the preconditioner bands built at ``model.theta`` (the stage-3 reference; built here
     when ``preconditioners`` is None), and the regional-mean summaries. Shared building blocks of
     :mod:`spased.fitting.jax_pt`; no replica exchange. Slice settings are only used with ``slices=True`` (an
-    extension; the numbers are the project's NRPT defaults and need confirmation)."""
+    extension; the numbers are the project's NRPT defaults and need confirmation).
+
+    ``tempered_continuity`` (2026-11-26): names of maps whose ContinuityPrior moves from q into V (tempered with
+    the likelihood; the posterior is unchanged). q then holds those maps independent and uniform on their boxes,
+    which is exactly sampleable when the box-truncated continuity map is not (a width that is not small against the
+    box). The scalable metric's prior part follows: beta x that continuity precision, plus the box's precision."""
     from ..fitting.jax_pt import _cached_scene_target
     from ..fitting.prior_draws import _as_prior_set
     from ..utils.fingerprint import fingerprint, model_fingerprint, observations_fingerprint
     priors_arg = spatial_priors
     sp = _as_prior_set(spatial_priors)
+    tempered = sorted(str(n) for n in (tempered_continuity or []))
     tg, extras = _cached_scene_target(
         observations, model, sps, priors_arg, sp, preconditioners, precondition_betas=precondition_betas,
-        reference="prior", slice_moves="auto",
+        reference={"tempered_continuity": tempered} if tempered else "prior", slice_moves="auto",
         slice_patterns_per_sweep=slice_patterns_per_sweep, slice_width=slice_width,
         slice_max_steps=slice_max_steps, regions=regions, reuse_kernels=True, lvl=verbose)
     bands = [{"to_u": b["to_u"], "to_theta": b["to_theta"], "parts": b["parts"]} for b in tg["bands"]]
     fp = fingerprint(model_fingerprint(model, include_state=True), observations_fingerprint(observations),
-                     repr(sps), sp, extras["preconditioners"], bool(slices))
+                     repr(sps), sp, extras["preconditioners"], bool(slices), *([tempered] if tempered else []))
     # per part, so a resumed sampler can ignore parts it does not use (the GPU-built preconditioners are not
     # bitwise reproducible between [S0] builds; NRPT does not use them: 2026-11-25)
     fp_parts = {"model": model_fingerprint(model, include_state=True),
                 "observations": observations_fingerprint(observations), "components": fingerprint(repr(sps)),
                 "spatial_priors": fingerprint(sp), "preconditioners": fingerprint(extras["preconditioners"]),
                 "slices": str(bool(slices))}
+    if tempered:                    # only then: targets without it keep their recorded parts (resumable)
+        fp_parts["tempered_continuity"] = ",".join(tempered)
     tgt = make_target(bands, tg["V_theta"], tg["sample_reference"], model.ndim,
                        band_betas=[b["beta"] for b in tg["bands"]], summary_matrix=tg["summary_matrix"],
                        summary_names=tg["summary_names"], slice_cfg=tg["slice"], fingerprint=fp,
                        reference=extras["reference"],
                        extras={"preconditioners": extras["preconditioners"], "theta_ref": extras["theta_ref"]},
                        collective=collective_directions(model),
-                       metric_parts=_scene_metric_parts(observations, model, sps, sp, with_structure=True),
+                       metric_parts=_scene_metric_parts(observations, model, sps, sp, with_structure=True,
+                                                        tempered_continuity=tempered),
                        shear=pk.scene_shear(observations, model, sps))
     tgt["fingerprint_parts"] = fp_parts
     return tgt
 
 
-def _scene_metric_parts(observations, model, sps, sp, with_structure=False):
+def _scene_metric_parts(observations, model, sps, sp, with_structure=False, tempered_continuity=()):
     """The continuity structure (indices and precisions per smoothed parameter) and the weighted predictions as a
     function of physical theta (through the bijection and back, so it is the forward model at theta), for the
     affine metric. ``"diag_prior"`` (2026-11-23): the exact curvature of a RadialDecayPrior with a fixed centre,
     r_i^2 / r_scale^2 per pixel on every component of each map it acts on (used by the scalable metric; the dense
-    metric ignores it). A free centre makes it state-dependent and is not included (a warning)."""
+    metric ignores it). A free centre makes it state-dependent and is not included (a warning).
+
+    ``tempered_continuity`` (2026-11-26): maps whose continuity term the target tempers with the likelihood (in V,
+    not q): their continuity blocks carry ``"tempered": True`` (curvature beta x precision). A map (component) with
+    no curvature in q (no continuity prior in q, no radial prior; a uniform box) gets the box's precision
+    12 / width^2 per pixel in ``"diag_prior"``: q's own inverse variance, as the NRPT start already uses for the
+    galaxy-wide coordinates (2026-11-24). Without it such a map's prior part is 0 and the metric is singular at
+    beta 0 (2026-11-26, a per-pixel AGN map without a spatial prior)."""
+    from ..fitting.prior_draws import _is_a
+    from ..priors.distributions import Uniform
     lay = model.layout
     n_y, n_x = lay.grid_shape
     all_idx = np.arange(model.ndim)
+    tempered = {str(n) for n in (tempered_continuity or ())}
     cont = []
     for pr in (sp.priors if sp is not None else []):
         if type(pr).__name__ != "ContinuityPrior":
@@ -541,8 +560,24 @@ def _scene_metric_parts(observations, model, sps, sp, with_structure=False):
             if name not in model.theta_index:
                 continue
             cont.append({"name": name, "idx": all_idx[model.theta_index[name]].reshape(n_y, n_x, -1),
-                         "prec": np.asarray(pr.precision(name, lay), float)})
+                         "prec": np.asarray(pr.precision(name, lay), float), "tempered": name in tempered})
+    radial_names = {n for pr in (sp.priors if sp is not None else []) if type(pr).__name__ == "RadialDecayPrior"
+                    for n in pr.param_names}
     diag = []
+    lo_b, hi_b = lay.bounds()
+    for name in lay.spatial_names:
+        if name not in model.theta_index or name in radial_names or not _is_a(lay.spec(name).prior, Uniform):
+            continue
+        idx = all_idx[model.theta_index[name]].reshape(n_y * n_x, -1)
+        nc = idx.shape[1]
+        in_q = np.zeros(nc)
+        for blk in cont:
+            if blk["name"] == name and not blk["tempered"]:
+                in_q = in_q + np.broadcast_to(np.asarray(blk["prec"], float).reshape(-1), (nc,))
+        width = hi_b[idx] - lo_b[idx]
+        flat = (in_q <= 0)[None, :] & np.isfinite(width) & (width > 0)
+        if flat.any():
+            diag.append({"name": name, "prec": np.where(flat, 12.0 / np.where(flat, width, 1.0) ** 2, 0.0)})
     for pr in (sp.priors if sp is not None else []):
         if type(pr).__name__ != "RadialDecayPrior":
             continue

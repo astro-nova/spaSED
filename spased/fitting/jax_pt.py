@@ -2104,6 +2104,35 @@ def _report_band(b, t0, cc, sc, extra=""):
           + extra)
 
 
+def _split_continuity(model, spatial_priors, names):
+    """``(kept, moved)``: the spatial priors without the continuity terms of
+    the maps ``names``, and those terms as their own ContinuityPriors."""
+    from .prior_draws import _is_a
+    from ..priors.continuity_prior import ContinuityPrior
+    names = [str(n) for n in names]
+    if not names:
+        raise ValueError("reference['tempered_continuity']: name at least one map")
+    lay = model.layout
+    bad = [n for n in names if n not in model.theta_index or n not in lay.spatial_names]
+    if bad:
+        raise ValueError(f"reference['tempered_continuity']: {bad} are not free spatial parameters")
+    kept, moved, found = [], [], set()
+    for p in (spatial_priors.priors if spatial_priors is not None else []):
+        here = [n for n in p.pixel_sigma if n in names] if _is_a(p, ContinuityPrior) else []
+        if not here:
+            kept.append(p)
+            continue
+        found.update(here)
+        rest = {n: s for n, s in p.pixel_sigma.items() if n not in here}
+        if rest:
+            kept.append(type(p)(rest))
+        moved.append(type(p)({n: p.pixel_sigma[n] for n in here}))
+    missing = sorted(set(names) - found)
+    if missing:
+        raise ValueError(f"reference['tempered_continuity']: {missing} have no ContinuityPrior")
+    return (SpatialPriorSet(kept) if kept else None), moved
+
+
 def _scene_reference(model, spatial_priors, reference):
     """Spatial priors of the reference ``q`` and those left to the ratio.
 
@@ -2112,10 +2141,29 @@ def _scene_reference(model, spatial_priors, reference):
     continuity prior, and the other spatial priors move into ``V`` (``ln p -
     ln q``), tempered with the likelihood. Anything still not exactly
     sampleable is an explicit implementation requirement.
+
+    ``reference={"tempered_continuity": [names]}`` (2026-11-26): the
+    continuity terms of those maps move into ``V`` explicitly; ``q`` (the
+    rest of the prior, those maps independent and uniform on their boxes)
+    must then be exactly sampleable. For a continuity width that is not small
+    against its box, whose box-truncated draws by rejection do not finish
+    (e.g. a per-pixel AGN luminosity map). The posterior is unchanged.
     """
     from .prior_draws import _exact_prior_plan, _continuity_precision, _is_a
     from ..priors.continuity_prior import ContinuityPrior
     from ..priors.radial_prior import RadialDecayPrior
+    if isinstance(reference, dict):
+        unknown = sorted(set(reference) - {"tempered_continuity"})
+        if unknown:
+            raise ValueError(f"reference: unknown keys {unknown} (known: 'tempered_continuity')")
+        names = list(reference.get("tempered_continuity") or [])
+        q_set, moved = _split_continuity(model, spatial_priors, names)
+        plan, reason = _exact_prior_plan(model, q_set)
+        if plan is None:
+            raise NotImplementedError(
+                f"exact draws of q do not apply without the continuity of {names} either ({reason})")
+        return q_set, moved, (f"q = prior without the continuity of {names} (those maps uniform on "
+                              "their boxes); their continuity terms are tempered with the likelihood")
     plan, reason = _exact_prior_plan(model, spatial_priors)
     if plan is not None:
         return spatial_priors, [], "exact joint prior draws (q = prior)"
@@ -2424,6 +2472,8 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
         prior without the spatial priors that block exact draws, with those
         tempered as part of ``V``; raises ``NotImplementedError`` if no such
         reference exists. ``"prior"``: exact prior draws or an error.
+        ``{"tempered_continuity": [names]}``: the continuity terms of those
+        maps tempered as part of ``V`` (q: the rest of the prior, exact).
     slice_moves : "auto", None, True, dict or ndarray
         Collective slice moves after the local kernel's transitions
         (:func:`~spased.fitting.jax_sampling.make_slice_patterns`; ``"auto"``:

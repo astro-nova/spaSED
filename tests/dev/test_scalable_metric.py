@@ -391,6 +391,67 @@ def test_diagonal_prior_precision_enters_h0_and_lets_a_slot_without_continuity_b
         sm.make_structure((n, n), pix, [], [3.0, 0.0], 2 * n * n, diag_prec=-qd - 1.0)
 
 
+@pytest.mark.parametrize("beta", [0.0, 0.3, 1.0])
+def test_tempered_continuity_enters_as_beta_q_and_builds_at_beta_zero_with_the_box_precision(beta):
+    """2026-11-26 (per-pixel AGN map): slot 0 keeps its continuity in q; slot 1's continuity is tempered with the
+    likelihood (qt) and q holds it uniform on its box (diag 12 / width^2). The prior part of H0 is
+    Q0 + beta Q1 + diag(box) densely (also through continuity_dense with the "tempered" flag), and M1 / B0 build
+    and invert exactly at every beta, including 0 where slot 1 has only the box precision."""
+    n = 3
+    npx = n * n
+    pix = np.stack([np.arange(npx), npx + np.arange(npx)], axis=1)
+    box = np.stack([np.zeros(npx), np.full(npx, 12.0 / 11.0 ** 2)], axis=1)       # [3, 14]: width 11
+    st = sm.make_structure((n, n), pix, [], [3.0, 0.0], 2 * npx, diag_prec=box, cont_prec_tempered=[0.0, 1.0 / 9])
+    cont = [{"idx": np.arange(npx).reshape(n, n, 1), "prec": [3.0]},
+            {"idx": (npx + np.arange(npx)).reshape(n, n, 1), "prec": [1.0 / 9], "tempered": True}]
+    Qd = pk.continuity_dense({"continuity": cont}, 2 * npx, beta)
+    Q0 = pk.continuity_dense({"continuity": cont[:1]}, 2 * npx)
+    Q1 = pk.continuity_dense({"continuity": [dict(cont[1], tempered=False)]}, 2 * npx)
+    np.testing.assert_allclose(Qd, Q0 + beta * Q1, rtol=1e-12, atol=1e-12)
+    with pytest.raises(ValueError):
+        pk.continuity_dense({"continuity": cont}, 2 * npx)                        # tempered block without beta
+    Hd = Qd + np.diag(box.T.reshape(-1))
+    rng = np.random.default_rng(6)
+    V = rng.normal(size=(npx, 2))
+    P = {"T": jnp.eye(2)[None].repeat(npx, 0), "Tps": jnp.zeros((npx, 2, 0)), "beta": jnp.asarray(beta),
+         "Cinv": jnp.eye(2)}
+    got = np.asarray(sm._h_q(st, jnp.asarray(V, jnp.float32), P), float)
+    ref = (Hd @ np.concatenate([V[:, 0], V[:, 1]])).reshape(2, npx).T
+    np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-5)
+    Hj = jnp.asarray(Hd, jnp.float32)
+    space = pk.make_space(lambda th: -0.5 * th @ Hj @ th, lambda th: jnp.zeros((), th.dtype),
+                          np.full(2 * npx, -1.0), np.full(2 * npx, 1.0), 2 * npx,
+                          metric_parts={"continuity": [], "structure": st})
+    theta = rng.uniform(-0.5, 0.5, (300, 2 * npx)).astype(np.float32)
+    z = jnp.asarray(rng.normal(size=2 * npx), jnp.float32)
+    for kind in ("m1", "b0"):
+        (M, _, _), _ = sm.build_structured_metric(space, theta, np.ones(300), beta, kind=kind)
+        ops = sm.make_structured_ops(st, kind)(M)
+        assert float(jnp.linalg.norm(ops["solve"](ops["apply"](z)) - z)) < 1e-4, kind
+
+
+def test_split_continuity_moves_only_the_named_maps():
+    """2026-11-26: reference={"tempered_continuity": [...]} takes those maps' widths out of their ContinuityPrior
+    (the rest stays in q) and refuses names that are not free spatial maps or have no continuity prior."""
+    from types import SimpleNamespace
+    from spased.fitting.jax_pt import _split_continuity
+    from spased.priors import ContinuityPrior, SpatialPriorSet
+    model = SimpleNamespace(theta_index={"a": slice(0, 4), "b": slice(4, 8), "s": slice(8, 9)},
+                            layout=SimpleNamespace(spatial_names=("a", "b")))
+    sp = SpatialPriorSet([ContinuityPrior({"a": 0.5, "b": 3.0})])
+    kept, moved = _split_continuity(model, sp, ["b"])
+    assert len(kept.priors) == 1 and list(kept.priors[0].pixel_sigma) == ["a"]
+    assert kept.priors[0].pixel_sigma["a"][0] == 0.5
+    assert len(moved) == 1 and list(moved[0].pixel_sigma) == ["b"] and moved[0].pixel_sigma["b"][0] == 3.0
+    kept, moved = _split_continuity(model, sp, ["a", "b"])
+    assert kept is None and len(moved) == 1
+    for bad in (["s"], ["c"], []):
+        with pytest.raises(ValueError):
+            _split_continuity(model, sp, bad)
+    with pytest.raises(ValueError):
+        _split_continuity(model, SpatialPriorSet([ContinuityPrior({"a": 0.5})]), ["b"])
+
+
 def test_contrast_check_is_one_for_an_exact_metric():
     # the review's 2-D example: exact match, A^T H0 A has eigenvalues [1, 100]
     H0 = np.diag([100.0, 1.0])

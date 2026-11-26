@@ -82,7 +82,7 @@ _MAP_BATCH = 16                # default states per call when mapping the popula
 # ---------------------------------------------------------------------------
 
 def make_structure(grid_shape, pix_idx, shared_idx, cont_prec, ndim, pixel_phot=None, apply_L=None, n_f=0,
-                   reach=(0, 0), slot_names=None, diag_prec=None):
+                   reach=(0, 0), slot_names=None, diag_prec=None, cont_prec_tempered=None):
     """The grid structure the scalable metric needs.
 
     ``pix_idx`` ``(n_pix, n_b)``: theta index of every spatial slot per pixel (pixels in C order); ``shared_idx``
@@ -96,7 +96,9 @@ def make_structure(grid_shape, pix_idx, shared_idx, cont_prec, ndim, pixel_phot=
     ``diag_prec`` ``(n_pix, n_b)`` (default 0): a per-pixel diagonal prior precision added to the continuity part,
     e.g. a RadialDecayPrior with a fixed centre, r_i^2 / r_scale^2 on the slots it acts on (2026-11-23: without it a
     slot with no continuity prior and no data curvature, the AGN map away from the nucleus, makes the metric
-    singular)."""
+    singular). ``cont_prec_tempered`` ``(n_b,)`` (default 0; 2026-11-26): a continuity precision the target
+    tempers with the likelihood (in V, not in the reference q), entering the metric as beta times it: the
+    continuity curvature of a slot at temperature beta is ``q + beta qt``."""
     n_y, n_x = int(grid_shape[0]), int(grid_shape[1])
     n_pix = n_y * n_x
     pix_idx = np.asarray(pix_idx, int)
@@ -108,7 +110,9 @@ def make_structure(grid_shape, pix_idx, shared_idx, cont_prec, ndim, pixel_phot=
         raise ValueError("make_structure: pix_idx and shared_idx must cover every free parameter exactly once")
     n_b = pix_idx.shape[1]
     q = np.broadcast_to(np.asarray(cont_prec, float).reshape(-1), (n_b,)).copy()
-    if np.any(q < 0):
+    qt = (np.zeros(n_b) if cont_prec_tempered is None
+          else np.broadcast_to(np.asarray(cont_prec_tempered, float).reshape(-1), (n_b,)).copy())
+    if np.any(q < 0) or np.any(qt < 0):
         raise ValueError("make_structure: continuity precisions must be >= 0")
     if (pixel_phot is None) != (apply_L is None):
         raise ValueError("make_structure: pixel_phot and apply_L go together")
@@ -122,7 +126,7 @@ def make_structure(grid_shape, pix_idx, shared_idx, cont_prec, ndim, pixel_phot=
     deg[:, 1:] += 1
     deg[:, :-1] += 1
     st = {"n_y": n_y, "n_x": n_x, "n_pix": n_pix, "n_b": n_b, "n_s": int(shared_idx.size), "ndim": int(ndim),
-          "pix_idx": pix_idx, "shared_idx": shared_idx, "q": q, "qd": qd, "degree": deg.reshape(-1),
+          "pix_idx": pix_idx, "shared_idx": shared_idx, "q": q, "qt": qt, "qd": qd, "degree": deg.reshape(-1),
           "pixel_phot": pixel_phot, "apply_L": apply_L, "n_f": int(n_f) if pixel_phot is not None else 0,
           "reach": (int(reach[0]), int(reach[1])),
           "slot_names": list(slot_names) if slot_names is not None else [f"slot{b}" for b in range(n_b)],
@@ -162,6 +166,15 @@ def _flat(st, F):
     return F.reshape(st["n_pix"], -1)
 
 
+def _q_at(st, beta, xp=np, dtype=None):
+    """The slots' continuity precision at temperature ``beta``: ``q + beta qt`` (qt: the tempered part)."""
+    q = xp.asarray(st["q"], dtype) if dtype is not None else xp.asarray(st["q"])
+    qt = st.get("qt")
+    if qt is None:
+        return q
+    return q + beta * (xp.asarray(qt, dtype) if dtype is not None else xp.asarray(qt))
+
+
 def _collective_rows(st):
     """D_c as a dense ``(k, d)`` matrix (float64): shared values, then each slot's grid mean."""
     d, n_s, n_b, n_pix = st["ndim"], st["n_s"], st["n_b"], st["n_pix"]
@@ -185,12 +198,13 @@ def scene_structure(observations, model, sps, metric_parts=None):
     n_y, n_x = lay.grid_shape
     n_pix = n_y * n_x
     all_idx = np.arange(model.ndim)
-    cont = {blk["name"]: np.asarray(blk["prec"], float).reshape(-1)
-            for blk in (metric_parts or {}).get("continuity", []) if "name" in blk}
+    blocks = [blk for blk in (metric_parts or {}).get("continuity", []) if "name" in blk]
+    cont = {blk["name"]: np.asarray(blk["prec"], float).reshape(-1) for blk in blocks if not blk.get("tempered")}
+    cont_t = {blk["name"]: np.asarray(blk["prec"], float).reshape(-1) for blk in blocks if blk.get("tempered")}
     diag = {}
     for blk in (metric_parts or {}).get("diag_prior", []):
         diag[blk["name"]] = diag.get(blk["name"], 0.0) + np.asarray(blk["prec"], float).reshape(n_pix, -1)
-    cols, q, names, qd = [], [], [], []
+    cols, q, qt, names, qd = [], [], [], [], []
     for name in lay.spatial_names:
         if name not in model.theta_index:
             continue
@@ -198,8 +212,9 @@ def scene_structure(observations, model, sps, metric_parts=None):
         nc = idx.shape[1]
         cols.append(idx)
         qd.append(np.broadcast_to(diag.get(name, 0.0), (n_pix, nc)))
-        pr = cont.get(name)
-        q += list(np.broadcast_to(pr, (nc,))) if pr is not None else [0.0] * nc
+        for store, src in ((q, cont), (qt, cont_t)):
+            pr = src.get(name)
+            store += list(np.broadcast_to(pr, (nc,))) if pr is not None else [0.0] * nc
         names += [name] if nc == 1 else [f"{name}[{c}]" for c in range(nc)]
     if not cols:
         raise ValueError("scene_structure: the model has no free spatial parameters")
@@ -229,7 +244,7 @@ def scene_structure(observations, model, sps, metric_parts=None):
         ry, rx = max(ry, (ky - 1) + (sy - 1)), max(rx, (kx - 1) + (sx - 1))
     return make_structure((n_y, n_x), np.concatenate(cols, axis=1), shared_idx, q, model.ndim,
                           pixel_phot=pixel_phot, apply_L=apply_L, n_f=n_f, reach=(ry, rx), slot_names=names,
-                          diag_prec=np.concatenate(qd, axis=1))
+                          diag_prec=np.concatenate(qd, axis=1), cont_prec_tempered=qt)
 
 
 def _row_span(Wm):
@@ -408,7 +423,7 @@ def _gn_local(st, t, g):
 def _h_local(st, V, P):
     """The local spatial part of H0 in w: T^T (Q + beta G) T on ``(n_pix, n_b)`` (no shared entries, no
     completion), for the probes."""
-    q = jnp.asarray(st["q"], V.dtype)
+    q = _q_at(st, P["beta"], jnp, V.dtype)
     t = jnp.einsum("pij,pj->pi", P["T"], V, precision=_HP)
     out = q * _flat(st, _laplacian(_grid(st, t))) + jnp.asarray(st["qd"], V.dtype) * t
     if st["pixel_phot"] is not None:
@@ -419,7 +434,7 @@ def _h_local(st, V, P):
 def _h_full(st, x, P, completion=True):
     """H0 (or H_bar with ``completion``) applied to a full d-vector in w."""
     V, vs = _split(st, x)
-    q = jnp.asarray(st["q"], x.dtype)
+    q = _q_at(st, P["beta"], jnp, x.dtype)
     t = jnp.einsum("pij,pj->pi", P["T"], V, precision=_HP) + jnp.einsum("pis,s->pi", P["Tps"], vs, precision=_HP)
     c_pix = q * _flat(st, _laplacian(_grid(st, t))) + jnp.asarray(st["qd"], x.dtype) * t
     c_s = jnp.zeros_like(vs)
@@ -698,7 +713,7 @@ def _b0_blocks(st, P, Gpp, Cinv_ss):
     n_pix, n_b = st["n_pix"], st["n_b"]
     mu = np.asarray(gmrf_dct_eigenvalues(st["n_y"], st["n_x"]), np.float64).reshape(-1)
     Gbar = float(P["beta"]) * Gpp.mean(axis=0) if Gpp is not None else np.zeros((n_b, n_b))
-    K = mu[:, None, None] * np.diag(st["q"])[None] + Gbar[None]
+    K = mu[:, None, None] * np.diag(_q_at(st, float(P["beta"])))[None] + Gbar[None]
     K = K + np.diag(np.asarray(st.get("qd", np.zeros((1, n_b))), np.float64).mean(axis=0))[None]   # approx.
     K[0] = K[0] + np.asarray(Cinv_ss) / n_pix                           # mode 0: sqrt(n_pix) x the grid mean
     Kt, Kinv_T, cond = _factor_blocks(K, "DCT-mode (B0)")
@@ -773,8 +788,9 @@ def _pixel_response(st):
 
 
 def _h_q(st, V, P):
-    """The prior part of H0 in w on the slots: T^T (Q + diag qd) T (reach 1 pixel)."""
-    q = jnp.asarray(st["q"], V.dtype)
+    """The prior part of H0 in w on the slots: T^T (Q + diag qd) T (reach 1 pixel); Q at the temperature
+    ``P["beta"]`` (its tempered part)."""
+    q = _q_at(st, P["beta"], jnp, V.dtype)
     t = jnp.einsum("pij,pj->pi", P["T"], V, precision=_HP)
     return jnp.einsum("pji,pj->pi", P["T"], q * _flat(st, _laplacian(_grid(st, t)))
                       + jnp.asarray(st["qd"], V.dtype) * t, precision=_HP)
@@ -819,7 +835,7 @@ def _m1_blocks(st, P, Binv_T, comp_Cinv_ss, patch):
     S4 = np.zeros((n_cells, n_b, n_cells, n_b))
     I, J = cells["pairs"]
     n_probes = nc * n_b
-    PT = {"T": P["T"]}
+    PT = {"T": P["T"], "beta": P["beta"]}          # beta: a tempered continuity part (_q_at)
     for i in range(0, n_probes, _PROBE_BATCH):
         cbs = np.arange(i, min(n_probes, i + _PROBE_BATCH))
         cbs_pad = np.concatenate([cbs, np.full(_PROBE_BATCH - len(cbs), cbs[-1])])
@@ -1121,7 +1137,7 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     # per-pixel blocks of H_bar in w
     t0 = time.perf_counter()
     Ht = np.zeros((st["n_pix"], st["n_b"], st["n_b"]))
-    Ht[:, np.arange(st["n_b"]), np.arange(st["n_b"])] = (st["degree"][:, None] * st["q"][None, :]
+    Ht[:, np.arange(st["n_b"]), np.arange(st["n_b"])] = (st["degree"][:, None] * _q_at(st, float(beta))[None, :]
                                                          + np.asarray(st["qd"], np.float64))
     Gpp = None
     if st["pixel_phot"] is not None:

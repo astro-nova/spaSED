@@ -235,7 +235,14 @@ def draw_exact_prior(model, spatial_priors, n, rng):
         if kind == "shared":
             theta[:, idx] = rng.uniform(a, b, size=(n, idx.size))
         elif kind == "spatial":
-            x, rate = _sample_box_gmrf(n, n_y, n_x, a, b, extra, rng)
+            try:
+                x, rate = _sample_box_gmrf(n, n_y, n_x, a, b, extra, rng)
+            except RuntimeError as err:
+                tag = name if layout.n_per_pixel[name] == 1 else f"{name}[{c}]"
+                raise RuntimeError(
+                    f"{tag}: {err} (prior box [{a:g}, {b:g}], ContinuityPrior pixel_sigma "
+                    f"{extra ** -0.5:.4g} on the {n_y}x{n_x} grid: the map's typical range "
+                    "exceeds the box)") from None
             theta[:, idx] = x.reshape(n, -1)
             acceptance[name if layout.n_per_pixel[name] == 1 else f"{name}_{c}"] = rate
     for kind, name, c, idx, a, b, extra in plan:
