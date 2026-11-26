@@ -1,25 +1,58 @@
-Please read the description of the mock test I'm proposing here and create the mock observations. Feel free to ask me any clarifying questions before you start.
+
 # Mock quasar test suite
 
 The purpose of this test suite is to demonstrate the recovery of joint quasar & host properties using spaSED. We construct a mock post-merger system of two galaxies, each modelled with simple Sersic profiles. After a merger, a quasar is triggered in one of the hosts. The system is imaged with a series of space- and ground-based instruments, which are modelled simultaneously. 
 
 ## The physical system
 
-Galaxies: both are $n=1$ Sersic profiles viewed with some inclination, with overlapping light. The galaxies are located at $z=2$. Both have young star formation histories (modeling a merger-induced starburst).
+Galaxies: Sersic profiles ($n=1$ and $n=2$) viewed with some inclination, with overlapping light. The galaxies are located at $z=2$. Both have the same young star formation history (modeling a merger-induced starburst), so the overlapping light is a single per-pixel SED with the summed mass.
 
 ### Scene properties
 
-* 50x50 pixel thumbnail with 0.1"/px resolution
-* Imaged with Rubin LSST (ugrizy), 0.7" PSF FWHM (assume constant across bands)
+* 60x60 pixel thumbnail with 0.1"/px resolution (6"). Changed from 50x50: 5" is not a whole number of NISP pixels (16.67 at 0.3"), and spaSED needs matching footprints. 6" is 30 LSST px and 20 NISP px, and keeps source 2 ~12 px inside the edges.
+* Imaged with Rubin LSST (ugrizy), 0.7" PSF FWHM (assume constant across bands). Moffat with beta = 4.765 (Trujillo et al. 2001).
 * Imaged with Euclid (VIS + YJH), different pixel scale and PSFs. 
-* At z=2, 1" = 8.4 kpc, so at 0.1"/px 1 px = 840 pc. 
+* Cosmology: WMAP9, the spaSED default (`spased.spectral.cosmology`), for both the geometry and the luminosities. At z=2, 1" = 8.55 kpc, so at 0.1"/px 1 px = 855 pc. 
 * Filters: Rubin ugrizy, Euclid VIS + YJH (provided in data/filters in the format `LSST.{filter}.dat` or `Euclid.{filter}.dat` where `filter` is either ugrizy or VIS/Y/J/H).
-* Total SNR (same order): 50x5, 70, 30, 30, 30. #### Check this - is it reasonable? I don't know. 
-* PSFs: use 0.7" Moffat for Rubin; empirical PSFs for Euclid (provided in data/psf)
+* PSFs and depths are given in a table below. Empirical PSFs are in `./data/psfs/Euclid.{filter}.PSF.fits` (all at 0.1"/px). Their centroids are ~1 px off the stamp centre in both axes, so the script recentres them by an integer shift (and clips the few tiny negative VIS values). The FWHMs in the table are from the PSF headers.
   
+
+| Filter | Pixel scale ["] | PSF FWHM ["] | PSF type | Depth (AB) |
+| --- | --- | --- | --- | --- |
+| LSST u | 0.2 | 0.7 | Moffat | 25.89 (5σ point, 10 yr) |
+| LSST g | 0.2 | 0.7 | Moffat | 27.35 (5σ point, 10 yr) |
+| LSST r | 0.2 | 0.7 | Moffat | 27.35 (5σ point, 10 yr) |
+| LSST i | 0.2 | 0.7 | Moffat | 26.96 (5σ point, 10 yr) |
+| LSST z | 0.2 | 0.7 | Moffat | 26.32 (5σ point, 10 yr) |
+| LSST y | 0.2 | 0.7 | Moffat | 25.31 (5σ point, 10 yr) |
+| Euclid VIS | 0.1 | 0.21 | Empirical | 24.5 (10σ extended) |
+| Euclid Y | 0.3 | 0.49 | Empirical (oversampled to 0.1")| 24.0 (5σ point) |
+| Euclid J | 0.3 | 0.53 | Empirical (oversampled to 0.1")| 24.0 (5σ point) |
+| Euclid H | 0.3 | 0.58 | Empirical (oversampled to 0.1") | 24.0 (5σ point) |
+
+### Noise
+
+The originally proposed total SNR of 1000 per band is too optimistic: roughly 10x what Euclid Wide gives for this system (the quasar at H ≈ 20.7 after dust gets a total S/N of ~100; the host at ~22-23 mag in LSST g/r gets a few hundred at most). That is closer to Euclid Deep. So the noise is set by survey depths instead:
+
+* Sky: Gaussian, sigma per pixel set so that the band reaches its depth (background-limited). Point-source depths use the PSF-weighted S/N. The VIS depth is for the VIS requirement's extended source, a 0.3" FWHM galaxy in a 1.3" diameter aperture.
+* Source: Poisson in electrons, using the band zeropoint (1 e-/s) and the total exposure time.
+* Error map: sqrt(sky^2 + source variance), computed from the noiseless model. One noise realisation with a fixed seed.
+* LSST: zeropoints and single-visit depths from SMTN-002. 10-year depth = single visit + 1.25 log10(N_visits), and exposure = N_visits x 30 s.
+* Euclid: depths from the Euclid Wide Survey page. NISP zeropoints from Schirmer et al. (2022) Table 3. The VIS zeropoint (25.77) is derived from the VIS filter curve, calibrated on the NISP ones.
+* **To check:** the LSST visit counts (56/80/184/184/160/160), and the Euclid Wide exposure times (VIS 4x566 s, NISP 4x87.2 s per band). Neither came from a primary source.
+* The script prints the resulting total S/N per band and the maximum per-pixel S/N (for deciding on an `error_floor` in the fit).
+
+### Conventions
+
+* Pixel coordinates on the model grid, pixel centres at integers, image centre at (29.5, 29.5).
+* PA counter-clockwise from +y towards -x (north through east, with north up and east left).
+* Effective radius along the semi-major axis, q = b/a.
+* Stellar mass = total mass formed by the whole galaxy. The light falling outside the thumbnail is lost (~2% of source 2).
+
 ### Source 1 properties
 
 * Position: centre of the thumbnail
+* Stellar mass: log M = 10.0
 * Sersic index: n=1
 * Effective radius: 5 kpc (~6px)
 * Ellipticity: q=0.3
@@ -30,25 +63,29 @@ Galaxies: both are $n=1$ Sersic profiles viewed with some inclination, with over
   
 ### Source 2 properties
 
-* Position: Offset by (15, 15) kpc
+* Position: Offset by (15, 15) kpc in (y, x), i.e. ~17.5 px along each axis
+* Stellar mass: log M = 9.5
 * Sersic index: n=2
-* Effective radius: 3 kpc
+* Effective radius: 3 kpc (~3.5px)
 * Ellipticity: q=0.5
 * PA: 115 deg 
 * SFH: delayed-tau with t_age=0.1 and tau=2 
 * Metallicity: solar
 * Dust attenuation: tau = 0.3, no birth cloud dust, Calzetti
 
+Both sources: nebular lines and continuum on (gas_logz tied to logzsol, gas_logu = -2 default). Ly-alpha is kept, as in FSPS; at z=2 it falls in LSST u. IGM absorption on.
+
 ### Quasar properties
 
-* Position: image centre
-* Temple quasar model (with default settings).
-* Dust attenuation (dust4): 1.0
+* Position: image centre (spaSED `PointSource`)
+* Temple quasar model: `QSOGenAGN` with default settings
+* Dust attenuation (dust4): 1.0, with QSOGen's quasar curve (`temple21_qso`). The quasar also sees the host's dust2 = 0.3 (spaSED default).
 * Quasar luminosity: log L (5500A): 12
 * Everything else is default
   
 ## To do 
 
-* Create mock observations of this system including flux maps and error maps (`generate_mock.py`). Mocks should live in `./data/observations/`.
-* Use the full spectral library from spaSED
+* ~~Create mock observations of this system including flux maps and error maps (`generate_mock.py`). Mocks should live in `./data/observations/`.~~ Done, not yet run (needs the GPU server): `python generate_mock.py --plot`. Writes `mock_quasar.h5` (the `ObservationSet` + truth: parameter maps, noiseless / host-only / quasar-only images), per-band FITS and `summary.json`.
+* ~~Use the full spectral library from spaSED~~ Exact FSPS SSP basis at full resolution, no photometry emulator. The mock is made with spaSED's own forward model, so a fit with the same components has no model mismatch.
+* Check the unverified noise numbers above.
 * We will then fit this data with spaSED and see how well recovery works. 
