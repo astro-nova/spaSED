@@ -372,16 +372,23 @@ class Result:
             th, w, kind, label = self._states_named(state)
         model = self.model
         lay = model.layout
-        source = "plot_maps(fields=...)" if fields else "BasicConfig.report_fields"
         derived = getattr(lay, "derived_names", ())
         # default: the free spatial fields, then generated ones (a parametric source's map)
-        fields = list(fields or self.config.basic.report_fields
-                      or ([n for n in lay.spatial_names if n in model.theta_index]
-                          + [n for n in lay.spatial_names if n in derived])[:4])
-        bad = [n for n in fields if n not in lay.spatial_names]
-        if bad:
-            raise ValueError(f"{source}: {bad} not spatial parameters of this model; "
-                             f"spatial: {list(lay.spatial_names)}")
+        default = ([n for n in lay.spatial_names if n in model.theta_index]
+                   + [n for n in lay.spatial_names if n in derived])[:4]
+        if fields:
+            fields = list(fields)
+            bad = [n for n in fields if n not in lay.spatial_names]
+            if bad:
+                raise ValueError(f"{bad} not spatial parameters of this model; "
+                                 f"spatial: {list(lay.spatial_names)}")
+        else:
+            fields = list(self.config.basic.report_fields or default)
+            bad = [n for n in fields if n not in lay.spatial_names]
+            if bad:       # a setting (possibly saved with an earlier model) must not stop the report
+                print(f"[maps] BasicConfig.report_fields {bad} are not spatial parameters of this "
+                      f"model (spatial: {list(lay.spatial_names)}); default fields shown")
+                fields = default
         if not fields:
             print("[maps] this model has no spatial fields: no map page")
             return None

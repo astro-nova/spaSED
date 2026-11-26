@@ -338,6 +338,9 @@ def prepare_model(observations, *, model, workdir, emulator, config=None, rerun=
     os.makedirs(os.path.join(workdir, "restart"), exist_ok=True)
     previous = _saved(workdir, 1)
     cfg = _config(config, previous, workdir)
+    if config is None and previous is not None:
+        print(f"[1/6] settings: the ones saved in {workdir} by the previous run "
+              "(pass config= to change them)")
     if os.path.abspath(cfg.basic.workdir) != os.path.abspath(workdir):
         cfg.basic.workdir = workdir
     budget = _Budget(workdir, cfg.basic, 1)
