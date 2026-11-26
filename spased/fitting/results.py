@@ -372,13 +372,22 @@ class Result:
             th, w, kind, label = self._states_named(state)
         model = self.model
         lay = model.layout
+        source = "plot_maps(fields=...)" if fields else "BasicConfig.report_fields"
+        derived = getattr(lay, "derived_names", ())
+        # default: the free spatial fields, then generated ones (a parametric source's map)
         fields = list(fields or self.config.basic.report_fields
-                      or [n for n in lay.spatial_names if n in model.theta_index][:4])
+                      or ([n for n in lay.spatial_names if n in model.theta_index]
+                          + [n for n in lay.spatial_names if n in derived])[:4])
+        bad = [n for n in fields if n not in lay.spatial_names]
+        if bad:
+            raise ValueError(f"{source}: {bad} not spatial parameters of this model; "
+                             f"spatial: {list(lay.spatial_names)}")
+        if not fields:
+            print("[maps] this model has no spatial fields: no map page")
+            return None
         maps = []
         n_y, n_x = lay.grid_shape
         for name in fields:
-            if name not in lay.spatial_names:
-                raise ValueError(f"{name!r} is not a spatial parameter")
             spec = lay.spec(name)
             idx = (model.theta_index[name] if name in model.theta_index else None)
             units = f" [{spec.units}]" if spec.units else ""
