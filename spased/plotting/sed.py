@@ -278,10 +278,27 @@ def _plot_observed(ax, fwave, observed, uncertainty, good, colors):
 
 
 def _plot_residuals(residual_ax, fwave, observed, uncertainty, good, phot,
-                    colors):
+                    colors, phot_low=None, phot_high=None):
+    """Chi of the center model photometry; with the model's 16/84 range,
+    each point carries that range in chi units as an error bar in its band
+    color (observed noise excluded: it is the chi unit)."""
     with np.errstate(divide="ignore", invalid="ignore"):
         chi = (observed - phot) / uncertainty
+        if phot_low is not None and phot_high is not None:
+            chi_low = (observed - np.asarray(phot_high, dtype=float)) / uncertainty
+            chi_high = (observed - np.asarray(phot_low, dtype=float)) / uncertainty
+        else:
+            chi_low = chi_high = None
     good = np.flatnonzero(good)
+    if chi_low is not None:
+        for i in good:
+            if np.isfinite(chi_low[i]) and np.isfinite(chi_high[i]):
+                residual_ax.errorbar(
+                    fwave[i], chi[i],
+                    yerr=[[max(chi[i] - chi_low[i], 0.0)],
+                          [max(chi_high[i] - chi[i], 0.0)]],
+                    fmt="none", ecolor=colors[i], elinewidth=1, capsize=3,
+                    zorder=2)
     residual_ax.scatter(fwave[good], chi[good], c=[colors[i] for i in good],
                         edgecolors="k", linewidths=0.5, zorder=3)
     residual_ax.axhline(0, color="k", lw=0.5, ls="--")
@@ -539,7 +556,7 @@ def plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None,
         limits += [observed[good], (observed + uncertainty)[good]]
         if residual_ax is not None:
             _plot_residuals(residual_ax, fwave, observed, uncertainty, good,
-                            phot, band_colors)
+                            phot, band_colors, phot_low, phot_high)
     elif residual_ax is not None:
         residual_ax.set_visible(False)
 
@@ -693,8 +710,10 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
     ax, ratio_ax, residual_ax : matplotlib Axes, optional
         Existing axes; all needed are created when ``ax`` is None.
         ``residual_ax`` shows chi residuals of the total photometry when
-        observed photometry is present, and is also available as
-        ``ax.scene_residual_ax``. ``ratio_ax`` shows ln(FSPS / emulator)
+        observed photometry is present (with samples, each with the model's
+        16-84% range in chi units as an error bar in its band color), and is
+        also available as ``ax.scene_residual_ax``. ``ratio_ax`` shows
+        ln(FSPS / emulator)
         when the center SED carries that comparison.
     show_age_bins : bool
         Show each stellar age-range spectrum, when the SED has them.
@@ -865,7 +884,7 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
         limits += [observed[good], (observed + uncertainty)[good]]
         if residual_ax is not None and phot is not None:
             _plot_residuals(residual_ax, fwave, observed, uncertainty, good,
-                            phot, band_colors)
+                            phot, band_colors, phot_low, phot_high)
     elif residual_ax is not None:
         residual_ax.set_visible(False)
 
