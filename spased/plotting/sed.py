@@ -684,10 +684,12 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
 
     Parameters
     ----------
-    sed : dict, optional
+    sed : dict or list of dict, optional
         ``Model.component_sed`` output, or a dictionary supplying
         observations and display metadata; it is not treated as a best fit
-        when samples are provided.
+        when samples are provided. A list (``component_sed`` of a stack of
+        draws) is taken as ``samples``: the curves and model photometry are
+        then posterior medians with 16-84% ranges.
     ax, ratio_ax, residual_ax : matplotlib Axes, optional
         Existing axes; all needed are created when ``ax`` is None.
         ``residual_ax`` shows chi residuals of the total photometry when
@@ -749,6 +751,11 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
     """
     import matplotlib.pyplot as plt
 
+    if isinstance(sed, (list, tuple)):
+        # component_sed of a stack of draws: one SED per draw.
+        if samples is not None:
+            raise ValueError("pass the draws either as sed or as samples")
+        sed, samples = None, sed
     samples = list(samples) if samples is not None else []
     if sed is None and best_fit is None and not samples:
         raise ValueError("provide sed, samples, or best_fit")

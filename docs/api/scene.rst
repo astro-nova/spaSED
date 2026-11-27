@@ -247,6 +247,10 @@ and geometry.
       :py:class:`~spased.sources.fsps_components.ProspectorAlphaComponents`,
       the whole split is recomputed with FSPS (needs python-fsps).
 
+      :param theta: One parameter vector ``(ndim,)``, or a stack of
+         posterior draws ``(n_draws, ndim)``; a stack returns a list with
+         one SED per draw (geometry computed once), for
+         ``plot_scene_components``.
       :param components: The fitted
          :py:class:`~spased.spectral.ModelComponents`, or a
          ``ProspectorAlphaComponents``.

@@ -90,6 +90,21 @@ that they add up to the total:
                               observations=obs_list)
    ax, _ = plot_scene_components(best_fit=csed)
 
+Given a stack of posterior draws, ``theta`` of shape ``(n_draws, ndim)``,
+``component_sed`` returns one SED per draw (the aperture and PSF weights are
+computed once), and the plot shows the posterior median of every component
+and of the photometry with its 16-84% range:
+
+.. code-block:: python
+
+   csed = model.component_sed(draws, sm, pixel=(20, 20), radius=0.3,
+                              observations=obs_list)
+   ax, _ = plot_scene_components(csed)
+
+Use draws rather than the per-parameter median: the median parameter vector
+is not a posterior state, and its prediction can differ from the median
+prediction (e.g. when flux is shared among neighbouring pixels under the PSF).
+
 With ``age_ranges=[(0, 1e8), (1e8, 1e9), ...]`` and an FSPS model of the stars
 (``age_model=ProspectorAlphaComponents()``, needs python-fsps), it also gives
 the light of the stars formed in each range of lookback time. Passing

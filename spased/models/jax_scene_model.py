@@ -2703,7 +2703,7 @@ class Model:
                     warnings.warn(
                         "Intrinsic aperture model photometry and observed "
                         "photometry have different spatial responses without "
-                        "the PSF.", UserWarning, stacklevel=3)
+                        "the PSF.", UserWarning, stacklevel=4)
         return out
 
     def _add_fsps_age_bins(self, out, params, sm, age_model, age_ranges, flat,
@@ -2781,7 +2781,14 @@ class Model:
 
         Parameters
         ----------
-        theta : ndarray of shape ``(ndim,)``
+        theta : ndarray of shape ``(ndim,)`` or ``(n_draws, ndim)``
+            One parameter vector, or a stack of posterior draws. For a stack
+            the aperture and PSF geometry is computed once and one SED per
+            draw is returned (a list), ready for
+            ``plot_scene_components(samples=...)``, which shows their
+            medians and 16-84% ranges. Prefer draws to a per-parameter
+            median: the median parameter vector is not a posterior state and
+            its prediction is not the median prediction.
         components : ModelComponents or ProspectorAlphaComponents
         pixel : (int, int)
             Model-grid ``(iy, ix)``.
@@ -2822,7 +2829,7 @@ class Model:
 
         Returns
         -------
-        sed : dict
+        sed : dict, or list of dict for a stack of ``theta``
             ``wavelength`` (observed frame, AA) and, in maggies:
             ``total``, ``agn``, ``dust_emission``, ``attenuated``,
             ``intrinsic``, ``dust_absorbed``, ``nebular`` (if requested);
@@ -2876,8 +2883,14 @@ class Model:
         neither spectrum is rescaled. The plot also reports the median
         ratio over its displayed wavelength range.
 
-        Updates the model's parameter state to ``theta``.
+        Updates the model's parameter state to ``theta`` (the last draw for a
+        stack).
         """
+        thetas = np.asarray(theta, dtype=float)
+        if thetas.ndim not in (1, 2):
+            raise ValueError("theta must have shape (ndim,) or (n_draws, ndim)")
+        if thetas.ndim == 2 and thetas.shape[0] == 0:
+            raise ValueError("theta holds no draws")
         iy, ix = self._check_pixel(pixel)
         grid = self.pixel_grid
         if apply_psf is None:
@@ -2919,6 +2932,19 @@ class Model:
                 np.abs(all_weights) > 1e-7 * scale, axis=0))
         else:
             flat = np.flatnonzero(intrinsic_flat > 0)
+        args = (components, (iy, ix), radius, sps, nebular, max_pixels,
+                observations, apply_psf, age_ranges, age_model, geometry,
+                intrinsic_flat, band_weights, flat)
+        if thetas.ndim == 2:
+            return [self._component_sed_at(t, *args) for t in thetas]
+        return self._component_sed_at(thetas, *args)
+
+    def _component_sed_at(self, theta, components, pixel, radius, sps,
+                          nebular, max_pixels, observations, apply_psf,
+                          age_ranges, age_model, geometry, intrinsic_flat,
+                          band_weights, flat):
+        """:meth:`component_sed` at one ``theta``, geometry precomputed."""
+        iy, ix = pixel
         if is_model_components(components):
             if sps is not None:
                 raise ValueError(
@@ -3066,7 +3092,7 @@ class Model:
                     warnings.warn(
                         "Intrinsic aperture model photometry and observed "
                         "photometry have different spatial responses without "
-                        "the PSF.", UserWarning, stacklevel=2)
+                        "the PSF.", UserWarning, stacklevel=3)
 
         if sps is not None:
             emu_wave, emu_spec = self._weighted_spectrum(theta, sps, flat,
@@ -3099,7 +3125,7 @@ class Model:
                     "The FSPS setup "
                     "may not match the emulator training: check the fixed "
                     "dust-emission parameters (IR), gas_logu (lines) and "
-                    "units (a constant offset).", UserWarning, stacklevel=2)
+                    "units (a constant offset).", UserWarning, stacklevel=3)
             out["emulator_wavelength"] = emu_wave
             out["emulator_spectrum"] = emu_spec
             out["emulator_log_ratio"] = log_ratio

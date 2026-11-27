@@ -39,6 +39,9 @@ is described in :doc:`/guide/results/index` and :doc:`/guide/results/seds`.
    given, the photometry and residuals, and the ln(FSPS/emulator) ratio when
    available.
 
+   :param sed: One ``component_sed`` output, or the list it returns for a
+      stack of draws, which is taken as ``samples`` (medians with 16-84%
+      ranges).
    :param components: Components to draw besides the total and age ranges:
       component names (``"agn_disk"``), or emitter classes by name
       (``"AGNDisk"``, ``"SpeculatorContinuum"``) or as the class itself,
