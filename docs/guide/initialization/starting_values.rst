@@ -1,11 +1,12 @@
 Starting values
 ===============
 
-The search for the best fit starts from ``init``, and the sampler starts from
-the best fit, so reasonable starting values save optimiser time and help it
-into the right region. The multi-start search (:doc:`/guide/fitting/map`)
-also starts from points spread over the priors, so starting values need to
-be reasonable, not exact.
+In the six-stage fit, ``init`` tells spaSED where a free parameter can
+start. The default :doc:`initialisation </guide/fitting/index>` builds a
+scene from the integrated fit and refines its amplitudes against the
+images. Choose ``method="configured"`` to use the values you supplied, or
+pass ``custom_init_map`` to replace selected fields before refinement.
+For a fixed parameter, ``init`` sets its value throughout the fit.
 
 A single value or a map
 -----------------------

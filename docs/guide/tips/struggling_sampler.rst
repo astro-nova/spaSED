@@ -1,7 +1,18 @@
 When the sampler struggles
 ==========================
 
-The symptoms of a sampler that is not mixing are a very small adapted step
+If you are running :doc:`physical-coordinate NRPT </guide/fitting/nrpt>`,
+start with ``nrpt_report``. A cold chain can move well within one solution
+while no replica crosses the whole ladder. Look at the round trips and
+origins at the cold end. If many *local* moves fail, look at energy errors
+and collision-cap rejections by rung. For the six-stage fit,
+``adapted.report()`` covers the warmup checks and ``fit.report()`` tells you
+whether relative region probabilities have been resolved.
+
+Local NUTS chains
+-----------------
+
+Signs that a local NUTS chain is struggling include a very small adapted step
 size, many leapfrog steps per iteration, and a high tree-depth saturation.
 The usual remedies, roughly in order:
 

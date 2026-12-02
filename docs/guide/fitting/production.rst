@@ -1,5 +1,5 @@
-Production run
-==============
+Sampling with local NUTS
+========================
 
 What this step does
 -------------------

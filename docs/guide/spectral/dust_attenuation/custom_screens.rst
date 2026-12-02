@@ -26,7 +26,7 @@ parameters (each a parameter name, a constant or a function), and
 parameter declared here behaves like any other.
 
 ``channel_screens`` maps a channel to a tuple of screens and is merged with
-the defaults (:doc:`index`); an empty tuple leaves a channel unattenuated.
+the defaults (:doc:`screens`); an empty tuple leaves a channel unattenuated.
 For example, to send custom AGN broad lines through the disk's screens:
 
 .. code-block:: python

@@ -16,13 +16,15 @@ Noise (per band, independent per pixel):
   * source: Poisson in electrons, K = 10**(0.4 ZP_1e/s) * t_exp electrons per maggie.
   image = Poisson(K f) / K + N(0, sigma_sky^2);  error map = sqrt(sigma_sky^2 + f / K), from the noiseless model f.
 
-Outputs (default ./data/observations/):
-  mock_quasar.h5       group "observations": ObservationSet.to_hdf5 (load with ObservationSet.from_hdf5);
-                       group "truth": parameter maps, noiseless / host-only / quasar-only images, pre-PSF model-grid
-                       images, noise settings, the configuration as JSON
-  fits/<band>.fits     SCI, ERR, PSF, MODEL, HOST, QSO extensions (maggies per pixel), for inspection
-  summary.json         per-band depths, noise, magnitudes and S/N diagnostics
-  thumbnails.png       with --plot
+Outputs (default ./data/):
+  observations/<band>.fits  one file per band (LSST_u ... LSST_y, Euclid_VIS, Euclid_Y/J/H): extensions SCI (data),
+                            ERR (1-sigma error map), PSF, and the noiseless truth MODEL, HOST, QSO, all maggies per
+                            pixel; the header has the filter file, pixel scale and PSF supersampling.
+                            Load as an ObservationSet with `load_observations()` (this module).
+  truth.fits                parameter maps (LOGMASS, MASS_SOURCE1/2, LOG_LAGN_5500; shared values in the header) and
+                            the pre-PSF model-grid images <band>_MODEL_GRID / _HOST_GRID / _QSO_GRID
+  summary.json              configuration, model, per-band depths, noise, magnitudes and S/N diagnostics
+  thumbnails.png            with --plot
 
 Run on the GPU server (needs the FSPS SSP table in $SPASED_DATA):  python generate_mock.py [--seed N] [--plot]
 
@@ -352,15 +354,37 @@ def euclid_vis_zeropoint(bands):
 
 # =====================================================================================================================
 # Main
+def load_observations(obs_dir=DATA / "observations", filter_dir=DATA / "filters", **band_kwargs):
+    """ObservationSet from the per-band FITS files (band order of `band_list`; extra kwargs go to add_band,
+    e.g. error_floor=0.02)."""
+    from astropy.io import fits
+    from sedpy.observate import Filter
+    from spased.observation import ObservationSet
+    obs = ObservationSet()
+    for b in band_list():
+        path = Path(obs_dir) / f"{b['name']}.fits"
+        if not path.exists():
+            continue
+        with fits.open(path) as h:
+            hdr = h[0].header
+            filt = Filter(hdr["BAND"], data=tuple(np.loadtxt(Path(filter_dir) / hdr["FILTFILE"], unpack=True)))
+            obs.add_band(name=hdr["BAND"], image=h["SCI"].data, uncertainty=h["ERR"].data, psf=h["PSF"].data,
+                         filter=filt, pixel_scale=hdr["PIXSCALE"], psf_supersampling=hdr["PSFSUPER"],
+                         flux_unit=hdr["BUNIT"], **band_kwargs)
+    if not len(obs):
+        raise FileNotFoundError(f"no band files in {obs_dir}")
+    return obs
+
+
 # =====================================================================================================================
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED, help="noise realisation seed")
-    ap.add_argument("--outdir", type=Path, default=DATA / "observations")
+    ap.add_argument("--outdir", type=Path, default=DATA,
+                    help="band files go to <outdir>/observations/, truth and summary to <outdir>")
     ap.add_argument("--x64", action="store_true", help="evaluate the forward model in float64")
     ap.add_argument("--plot", action="store_true", help="save the ObservationSet thumbnails")
-    ap.add_argument("--no-fits", action="store_true", help="skip the per-band FITS files")
     args = ap.parse_args()
 
     # scipy's compiled modules before JAX (the project's notebooks need this order)
@@ -368,7 +392,7 @@ def main():
     import jax
     if args.x64:
         jax.config.update("jax_enable_x64", True)
-    import h5py
+    from astropy.io import fits
     from sedpy.observate import Filter
     from spased import priors
     from spased.models import Model, PixelGrid
@@ -550,61 +574,61 @@ def main():
                               "agn=Screen(dust4, temple21_qso)), IGMAbsorption; gas_logz tied to logzsol"),
                   coordinates=("model pixels, centres at integers, grid centre (N-1)/2; PA counter-clockwise "
                                "from +y towards -x; r_e semi-major"))
-    h5_path = args.outdir / "mock_quasar.h5"
-    with h5py.File(h5_path, "w") as fh:
-        obs.to_hdf5(fh.create_group("observations"))
-        tr = fh.create_group("truth")
-        tr.attrs["config_json"] = json.dumps(config, default=float)
-        tr.attrs["model"] = repr(model)
-        tr.attrs["flux_units"] = "maggies per pixel"
-        maps = tr.create_group("maps")
-        maps.create_dataset("logmass", data=logmass)
-        for name, m in mass_maps.items():
-            maps.create_dataset(f"mass_{name}", data=m)
-        maps.create_dataset("log_lagn_5500", data=lagn_field)
-        for key in ("tage", "tau", "logzsol", "dust2", "dust_ratio", "dust4", "zred"):
-            maps.attrs[key] = float(np.ravel(model.params[key])[0])
-        maps.attrs["log_lagn_5500_total"] = QUASAR["log_lagn_5500"]
-        maps.attrs["log_lagn_5500_yc"], maps.attrs["log_lagn_5500_xc"] = qso_yc, qso_xc
-        for k, b in enumerate(bands):
-            g = tr.create_group(b["name"])
-            for key, arr in (("model", total[k]), ("host", host[k]), ("qso", qso[k]),
-                             ("model_grid", total_grid[k]), ("host_grid", host_grid[k]),
-                             ("qso_grid", qso_grid[k])):
-                g.create_dataset(key, data=arr, compression="gzip")
-            for key, val in summary[b["name"]].items():
-                g.attrs[key] = val
-    print(f"\nwrote {h5_path}")
+    # per band: data, error map, PSF and the noiseless truth on the observed pixels
+    obs_dir = args.outdir / "observations"
+    obs_dir.mkdir(parents=True, exist_ok=True)
+    for k, b in enumerate(bands):
+        hdr = fits.Header()
+        hdr["BAND"], hdr["SURVEY"], hdr["BUNIT"] = b["name"], b["survey"], "maggies"
+        hdr["FILTFILE"] = (b["filter_file"].name, "transmission curve in data/filters")
+        hdr["PIXSCALE"] = (b["pixel_scale"], "arcsec/pixel")
+        hdr["PSFSUPER"] = (b["psf_supersampling"], "PSF pixel scale = PIXSCALE / PSFSUPER")
+        hdr["ZRED"], hdr["SEED"] = ZRED, args.seed
+        hdr["DEPTH"] = (b["depth"], f"AB, {b['nsigma']:g} sigma {b['kind']}")
+        hdr["SKYSIG"] = (b["sigma_sky"], "maggies per pixel")
+        hdr["EPERMAG"] = (b["k_e_per_maggie"], "electrons per maggie (Poisson term)")
+        hdr["COMMENT"] = "SCI = data, ERR = 1-sigma error map, PSF; MODEL/HOST/QSO = noiseless truth"
+        hdus = [fits.PrimaryHDU(header=hdr)]
+        for ext, arr in (("SCI", b["image"]), ("ERR", b["err"]), ("PSF", b["psf"]), ("MODEL", total[k]),
+                         ("HOST", host[k]), ("QSO", qso[k])):
+            hdus.append(fits.ImageHDU(np.asarray(arr, dtype=np.float64), name=ext))
+        fits.HDUList(hdus).writeto(obs_dir / f"{b['name']}.fits", overwrite=True)
+    print(f"\nwrote {len(bands)} band files to {obs_dir}/")
 
-    # round trip
-    with h5py.File(h5_path, "r") as fh:
-        back = ObservationSet.from_hdf5(fh["observations"])
+    # truth: parameter maps (model grid) and the pre-PSF model-grid images per band
+    hdr = fits.Header()
+    hdr["BUNIT"] = "maggies per model pixel (images)"
+    hdr["PIXSCALE"] = (MODEL_SCALE, "arcsec/pixel of the model grid")
+    for key in ("zred", "tage", "tau", "logzsol", "dust2", "dust_ratio", "dust4"):
+        hdr[key.upper()[:8]] = float(np.ravel(model.params[key])[0])
+    hdr["LAGNTOT"] = (QUASAR["log_lagn_5500"], "log_lagn_5500_total")
+    hdr["LAGN_YC"], hdr["LAGN_XC"] = (qso_yc, "quasar centre, model px"), (qso_xc, "quasar centre, model px")
+    hdr["OFFLOG"] = (OFF_LOG, "log amplitude of the switched-off component")
+    hdr["SEED"] = args.seed
+    hdr["COMMENT"] = "configuration and model: summary.json"
+    hdus = [fits.PrimaryHDU(header=hdr), fits.ImageHDU(logmass, name="LOGMASS")]
+    for name, m in mass_maps.items():
+        hdus.append(fits.ImageHDU(m, name=f"MASS_{name.upper()}"))
+    hdus.append(fits.ImageHDU(lagn_field, name="LOG_LAGN_5500"))
+    for k, b in enumerate(bands):
+        for key, arr in (("MODEL_GRID", total_grid[k]), ("HOST_GRID", host_grid[k]), ("QSO_GRID", qso_grid[k])):
+            hdus.append(fits.ImageHDU(np.asarray(arr, dtype=np.float64), name=f"{b['name']}_{key}"))
+    truth_path = args.outdir / "truth.fits"
+    fits.HDUList(hdus).writeto(truth_path, overwrite=True)
+    print(f"wrote {truth_path}")
+
+    # round trip through the FITS files
+    back = load_observations(obs_dir)
+    if back.names != obs.names:
+        raise RuntimeError(f"band files {back.names} differ from the bands {obs.names}")
     for b in bands:
-        if not np.allclose(back.band(b["name"])["flux"], b["image"], rtol=0, atol=0):
-            raise RuntimeError(f"{b['name']}: the HDF5 round trip changed the image")
+        if not (np.array_equal(back.band(b["name"])["flux"], b["image"])
+                and np.array_equal(back.band(b["name"])["uncertainty"], b["err"])):
+            raise RuntimeError(f"{b['name']}: the FITS round trip changed the image or error map")
 
     with open(args.outdir / "summary.json", "w") as fh:
-        json.dump(dict(config=config, bands=summary), fh, indent=1, default=float)
-
-    if not args.no_fits:
-        from astropy.io import fits
-        fdir = args.outdir / "fits"
-        fdir.mkdir(exist_ok=True)
-        for k, b in enumerate(bands):
-            hdr = fits.Header()
-            hdr["BAND"], hdr["BUNIT"] = b["name"], "maggies"
-            hdr["PIXSCALE"] = (b["pixel_scale"], "arcsec/pixel")
-            hdr["PSFSCALE"] = (b["pixel_scale"] / b["psf_supersampling"], "arcsec/pixel of the PSF extension")
-            hdr["ZRED"], hdr["SEED"] = ZRED, args.seed
-            hdr["DEPTH"] = (b["depth"], f"AB, {b['nsigma']:g} sigma {b['kind']}")
-            hdr["SKYSIG"] = (b["sigma_sky"], "maggies per pixel")
-            hdr["EPERMAG"] = (b["k_e_per_maggie"], "electrons per maggie (Poisson term)")
-            hdus = [fits.PrimaryHDU(header=hdr)]
-            for ext, arr in (("SCI", b["image"]), ("ERR", b["err"]), ("PSF", b["psf"]), ("MODEL", total[k]),
-                             ("HOST", host[k]), ("QSO", qso[k])):
-                hdus.append(fits.ImageHDU(np.asarray(arr, dtype=np.float64), name=ext))
-            fits.HDUList(hdus).writeto(fdir / f"{b['name']}.fits", overwrite=True)
-        print(f"wrote {fdir}/")
+        json.dump(dict(config=config, model=repr(model), bands=summary), fh, indent=1, default=float)
+    print(f"wrote {args.outdir / 'summary.json'}")
 
     if args.plot:
         import matplotlib

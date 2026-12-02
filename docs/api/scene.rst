@@ -2,7 +2,8 @@ The scene model
 ===============
 
 The model grid, the scene model, and the helpers that prepare starting values
-and geometry.
+and geometry. A :doc:`parametric point source </guide/initialization/point_source>`
+can supply a spatial field from shared source parameters.
 
 ``spased.models.pixel_grid``
 ------------------------------
@@ -126,7 +127,9 @@ and geometry.
    samplers, and the extraction of spectra.
 
    :param ModelComponents components: the per-pixel spectral model.
-   :param dict params: ``{name: {"spatial", "free", "init", "prior"}}`` (see
+   :param dict params: group names under ``shared``, ``spatial`` and optionally
+      ``parametric`` (see :doc:`/guide/initialization/point_source`), or supply
+      the flat form ``{name: {"spatial", "free", "init", "prior"}}`` (see
       :py:meth:`~spased.spectral.ModelComponents.scene_configs`). Fixed
       ``init`` values are the model's values; free ones are provisional
       starting values (finite, inside the prior) until the initialization

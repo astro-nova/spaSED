@@ -30,5 +30,6 @@ starts from them.
    :maxdepth: 1
 
    parameters
+   point_source
    starting_values
    mass_map

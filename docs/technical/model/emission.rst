@@ -156,8 +156,8 @@ The FSPS curves are ports of FSPS's ``dust_type`` options, as in Prospector's
 
 Three screens are defined by default:
 
-* ``diffuse``: :math:`\tau_V` = ``dust2``, the chosen curve with slope
-  ``dust_index``;
+* ``diffuse``: :math:`\tau_V` = ``dust2``, the chosen :doc:`diffuse curve </guide/spectral/dust_attenuation/curves>`
+  and its shape parameters;
 * ``birth``: :math:`\tau_V` = ``dust_ratio`` × ``dust2`` (or a free ``dust1``),
   a power law with slope ``dust1_index`` (default −1, as FSPS);
 * ``agn``: :math:`\tau_V` = ``dust4``, a power law with slope ``dust4_index``,
@@ -175,12 +175,12 @@ Each channel is mapped to a set of screens:
      - diffuse + birth
    * - ``stellar_old``, ``neb_old``, ``nebc_old``, ``stellar_nosplit``
      - diffuse
-   * - ``agn`` (the disk)
+   * - ``agn`` (disk or QSOGen), ``agn_broad`, ``agn_balmer`, ``agn_feii``
      - diffuse + agn
    * - ``agn_torus``
      - diffuse (as FSPS)
-   * - ``agn_lines``
-     - none (as Prospector)
+   * - ``agn_lines``, ``agn_scattered``
+     - none
 
 An intrinsic channel without a mapping gets the diffuse screen and a warning.
 Both the mapping and the screens can be replaced, for example to give the AGN

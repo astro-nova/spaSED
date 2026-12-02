@@ -11,11 +11,9 @@ It fits every pixel of a set of multi-wavelength images at the same time. The
 result is a set of posterior maps of stellar mass, star formation history,
 metallicity, dust and AGN emission across the galaxy.
 
-.. note::
-
-   Placeholder for the example figure: input images in several bands at
-   different resolutions, the recovered maps, and the residuals (from the
-   quickstart fit).
+For your first fit, follow the :doc:`guide/fitting/index` from integrated
+colours to resolved maps. If you already have a starting scene and want to
+follow replicas between temperatures, see :doc:`guide/fitting/nrpt`.
 
 How this documentation is organised
 -----------------------------------

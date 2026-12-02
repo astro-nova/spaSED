@@ -52,14 +52,18 @@ Where things live
      - The ``$SPASED_DATA`` table registry and the builders of its tables
    * - ``spased.spectral.presets``
      - Named model configurations (``prospector_alpha``)
+   * - ``spased.fitting``
+     - Six-stage image fitting, result objects and physical quantities
+   * - ``spased.dev.nrpt_physical``
+     - Physical-coordinate replica exchange and ladder diagnostics
    * - ``spased.fitting.jax_sampling``
      - MAP optimisation, mass-matrix estimators, the preconditioning
        diagnostic, and NUTS
    * - ``spased.fitting.diagnostics``
      - :py:func:`~spased.fitting.diagnostics.profile_forward_model` and
        :py:func:`~spased.fitting.diagnostics.diagnose_posterior`
-   * - ``spased.plotting.sed``, ``spased.plotting.sfh``
-     - SED plots and SFH summaries
+   * - ``spased.plotting.sed``, ``spased.plotting.reports``
+     - SED plots and stage reports
    * - ``spased.sources.fsps_components``
      - FSPS age ranges and comparison spectra for
        :py:meth:`~spased.models.jax_scene_model.Model.component_sed`

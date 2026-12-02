@@ -48,30 +48,29 @@ and 30–100 Myr) by their durations:
    sfr_100 = (sfr[..., :2] * dt).sum(-1) / dt.sum()          # (n_samples, ny, nx)
    log_ssfr_100 = np.log10(sfr_100) - logmass                # specific SFR per pixel
 
-For other averaging times and for mass-weighted ages, ``spased.plotting.sfh``
-has vectorised helpers (the SFR period is in Gyr, and the ages are returned in
-Gyr):
+For another time window, weight each bin's SFR by the number of years it
+overlaps the window. For example, with the same ``agebins`` and ``sfr``
+as above, the recent SFR over 1 Gyr is::
 
-.. code-block:: python
+   edges_yr = 10**agebins
+   overlap = np.maximum(0, np.minimum(edges_yr[:, 1], 1e9) - edges_yr[:, 0])
+   sfr_1gyr = (sfr * overlap).sum(axis=-1) / 1e9
 
-   from spased.plotting.sfh import nonpar_recent_sfr, nonpar_mwa
+Delayed-tau histories
+---------------------
 
-   lm, rat = logmass.reshape(-1), sfr_ratios.reshape(-1, 6)
-   sfr_1gyr = nonpar_recent_sfr(lm, rat, agebins, sfr_period=1.0).reshape(-1, ny, nx)
-   mwa = nonpar_mwa(lm, rat, agebins, chunksize=100_000).reshape(-1, ny, nx)
+For a resolved stage-6 fit with a delayed-tau SFH, you can export a recent
+SFR and a mass-weighted age for the whole galaxy along with each draw::
 
-With many samples and pixels these arrays get large; ``chunksize`` bounds the
-memory, or thin the samples first.
+   from spased.fitting import delayed_tau_sfr, delayed_tau_mass_weighted_age
 
-Parametric histories
---------------------
+   recent = fit.export(quantities=[delayed_tau_sfr(100), delayed_tau_mass_weighted_age()])
+   log_sfr = recent["quantities"]["log_sfr_100myr"]
+   age_gyr = recent["quantities"]["mw_age"]
+   weights = recent["weight"]
 
-For the parametric histories (:doc:`/guide/spectral/ssp/index`), the SFR of
-the last 10 and 20 Myr is ``sfr_young`` above. For other quantities (the SFR
-over 100 Myr, the mass-weighted age), evaluate the history's formula on a time
-grid per sample and pixel.
-
-.. note::
-
-   To add: a helper for SFR(t), recent SFR and mass-weighted age of the
-   parametric histories, and its example here.
+The SFR is the log10 of the total mass formed in the last 100 Myr divided by
+100 million years, in solar masses per year. The calculation integrates the
+delayed-tau history in log space, so it can represent very low recent SFRs
+in old populations. The age weights stars by their formed mass and then
+combines the pixels by formed mass, giving one age per draw in Gyr.

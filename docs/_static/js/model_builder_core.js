@@ -96,15 +96,20 @@
     add("sfh","Star formation history",`ssp/${{delayed:"delayed_tau",double:"double_power_law"}[c.sfh]||c.sfh}`,rows);
     if(c.attenuation!=="none") {
       rows=[parameter("dust2",0.3,top(0,4),true)];
-      if(["kc13","power_law","salim18","noll09"].includes(c.attenuation)) rows.push(parameter("dust_index",c.attenuation==="power_law"?-0.7:-0.3,c.attenuation==="power_law"?top(-1.5,0):top(-1,0.4)));
-      if(["salim18","noll09","ccm89"].includes(c.attenuation)) rows.push(parameter("dust_bump",1,top(0,c.attenuation==="ccm89"?2:4),false,c.attenuation==="ccm89"));
-      if(["ccm89","f99"].includes(c.attenuation)) rows.push(parameter("dust_R_V",3.1,top(2,6),false,true));
-      if(c.attenuation==="noll09") rows.push(parameter("dust_lam0",2175,top(2100,2250),false,true),parameter("dust_fwhm",350,top(200,600),false,true));
       if(["young","both"].includes(o.screens)) rows.push(o.birth==="ratio"?parameter("dust_ratio",1,prior("ClippedNormal",{mean:1,sigma:0.3,mini:0,maxi:2}),false,true):parameter("dust1",0.3,top(0,4),true),parameter("dust1_index",-1,null,false,true));
       if(["agn","both"].includes(o.screens)) rows.push(parameter("dust4",0.5,top(0,4),false,true),parameter("dust4_index",-0.8,null,false,true));
       if(o.lineScale) rows.push(parameter("line_tau_scale",1,top(0.5,3)));
       if(o.unobscured) rows.push(parameter("f_unobscured",0.1,top(0,1),true));
-      add("attenuation","Dust attenuation",`dust_attenuation/${c.attenuation.startsWith("g03")?"g03":c.attenuation}`,rows);
+      add("screens","Dust screens","dust_attenuation/screens",rows);
+      rows=[];
+      if(["kc13","power_law","salim18","noll09"].includes(c.attenuation)) rows.push(parameter("dust_index",c.attenuation==="power_law"?-0.7:-0.3,c.attenuation==="power_law"?top(-1.5,0):top(-1,0.4)));
+      if(["salim18","noll09","ccm89"].includes(c.attenuation)) rows.push(parameter("dust_bump",1,top(0,c.attenuation==="ccm89"?2:4),false,c.attenuation==="ccm89"));
+      if(["ccm89","f99"].includes(c.attenuation)) rows.push(parameter("dust_R_V",3.1,top(2,6),false,true));
+      if(c.attenuation==="noll09") rows.push(parameter("dust_lam0",2175,top(2100,2250),false,true),parameter("dust_fwhm",350,top(200,600),false,true));
+      if (rows.length) {
+        const curvePage = c.attenuation.startsWith("g03") ? "g03" : c.attenuation;
+        add("attenuation","Diffuse curve shape",`dust_attenuation/${curvePage}`,rows);
+      }
     }
     if(c.emission!=="none") {
       if(c.emission==="dl07") rows=[parameter("duste_umin",1,top(0.1,25),false,true),parameter("duste_qpah",2,top(0.47,4.58),false,true),parameter("duste_gamma",0.01,top(0,1),false,true)];

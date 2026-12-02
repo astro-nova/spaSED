@@ -4,15 +4,14 @@ Fitting
 .. py:module:: spased.fitting
 
 The pipeline is six calls, all importable from :py:mod:`spased.fitting`
-(:doc:`/guide/fitting/index` walks through them; the reference notebook is
-``nbs/09 Pipeline example.ipynb``):
+and described in :doc:`/guide/fitting/index`.
 
 .. code-block:: python
 
    from spased.fitting import (BasicConfig, SamplingConfig, PipelineConfig, prepare_model,
                                fit_integrated, initialize_model, warmup, explore, sample)
 
-.. py:function:: prepare_model(observations, *, model, workdir, emulator, config=None)
+.. py:function:: prepare_model(observations, *, model, workdir, emulator, config=None, rerun=False)
 
    Stage 1: validate and save the data (an
    :py:class:`~spased.observation.ObservationSet` or prepared observations),
@@ -21,33 +20,37 @@ The pipeline is six calls, all importable from :py:mod:`spased.fitting`
    emulator per band; measure the integrated photometry. Returns a
    :py:class:`ModelResult` (``01_model.h5``).
 
-.. py:function:: fit_integrated(model_result, *, source="fit", config=None)
+.. py:function:: fit_integrated(model_result, *, source="fit", config=None, rerun=False, use_emulator=False)
 
    Stage 2: nested sampling (dynesty) of the one-zone model with each
    parameter's own prior; ``source`` a compatible saved result to load, or
    ``None`` to skip explicitly. Returns an :py:class:`IntegratedResult` with
    the original weighted samples, likelihoods, evidence and stopping
-   information (``02_integrated.h5``).
+   information (``02_integrated.h5``). The default evaluates the full spectral
+   model. Set ``use_emulator=True`` to use a compatible scene emulator.
 
-.. py:function:: initialize_model(model_result, integrated_result=None, *, method="dynesty_best_fit", init_values=None, config=None)
+.. py:function:: initialize_model(model_result, integrated_result=None, *, method="dynesty_best_fit", init_values=None, custom_init_map=None, refine_fields=None, config=None, rerun=False)
 
    Stage 3: starting state(s). ``"dynesty_best_fit"`` (the saved sample with
    the highest likelihood, lifted, amplitude maps refined),
    ``"dynesty_dispersed"``, ``"custom"`` (complete dict(s) of arrays) or
    ``"configured"``. Returns an :py:class:`InitializationResult` with the
-   original and adjusted states and the optimizer outcomes.
+   original and adjusted states and the optimizer outcomes. With an
+   integrated or configured start, ``custom_init_map`` overrides individual
+   free parameters before refinement. ``refine_fields`` selects which free
+   amplitude maps or parametric source parameters refinement can adjust.
 
-.. py:function:: warmup(initialization_result, *, config=None)
+.. py:function:: warmup(initialization_result, *, config=None, rerun=False)
 
    Stage 4: adapt and freeze the replica-exchange sampler; cost projection.
    Returns a :py:class:`WarmupResult`; every sweep in ``04_warmup.h5``.
 
-.. py:function:: explore(warmup_result, *, config=None)
+.. py:function:: explore(warmup_result, *, config=None, rerun=False)
 
    Stage 5: exploration, discovery, heating and confirmation lanes, merge
    tree and frozen regions. Returns an :py:class:`ExplorationResult`.
 
-.. py:function:: sample(exploration_result, *, config=None, extend_prod=None)
+.. py:function:: sample(exploration_result, *, config=None, extend_prod=None, rerun=False)
 
    Stage 6: region probabilities, the weighted posterior (or explicitly
    conditional results), stability, finite-sampling errors, posterior
@@ -65,12 +68,13 @@ The pipeline is six calls, all importable from :py:mod:`spased.fitting`
 
 Calling a finished stage with the same inputs reads its saved result;
 calling an unfinished one continues it; changed inputs start a new revision
-from that stage (earlier outputs move to ``revisions/``).
+from that stage (superseded outputs move to ``revisions/``). Each numbered
+stage accepts ``rerun=True`` to start that stage again with matching inputs.
 
 Configuration
 -------------
 
-.. py:class:: BasicConfig(workdir, analysis="image", integrated_error_floor=0.02, integrated_prior_mapping=None, refine_amplitudes=True, max_call_minutes=None, max_total_hours=None, seed=0, report_quantities=None, report_fields=None)
+.. py:class:: BasicConfig(workdir="spased_fit", analysis="image", integrated_error_floor=0.02, integrated_prior_mapping=None, refine_amplitudes=True, max_call_minutes=None, max_total_hours=None, seed=0, report_quantities=None, report_fields=None)
 
    The notebook choices: work directory, integrated error floor and one-zone
    priors on totals, amplitude refinement, run allowances, seed, and the
@@ -120,6 +124,27 @@ Results
    ``stellar_mass_formed()``, ``mass_weighted_mean(name)``,
    ``shared_parameter(name)``, ``delayed_tau_sfr(average_myr)``,
    ``delayed_tau_mass_weighted_age()``, ``log_luminosity_sum(name)``.
+
+Physical-coordinate sampler
+---------------------------
+
+The development entry points live in ``spased.dev.nrpt_physical``. For a
+scene target built from stage 3, see :doc:`/guide/fitting/nrpt`.
+
+.. py:module:: spased.dev.nrpt_physical
+
+.. py:function:: run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_budget=None, verbose=1, progress=True, stop_after_sweeps=None)
+
+   Run or resume a ladder with ``NRPTSettings``. The per-call budget is in
+   seconds. The returned state contains ``status``, ``betas``, warmup
+   ``rounds`` and the production record ``prod``.
+
+.. py:function:: nrpt_report(st, target=None, verbose=True)
+
+   Summarise costs, swaps, round trips, local moves and cold-chain effective
+   sample sizes. Pass the original target to label the physical quantities.
+
+.. py:currentmodule:: spased.fitting
 
 Underneath: the production sampler and local tools
 --------------------------------------------------

@@ -1,7 +1,24 @@
 Saving and resuming
 ===================
 
-Every result is a dictionary of NumPy arrays and plain values, so it can be
+For the six-stage fit, keep the work directory together. Repeating a stage
+with matching inputs loads its finished result or resumes the saved work.
+You can also read a stage directly in a fresh session::
+
+   from spased.fitting import load_result
+
+   initial = load_result("my_fit", 3)
+   initial.plot_thumbnails()
+
+Pass ``rerun=True`` to a stage to repeat it deliberately. The previous run
+is archived under ``revisions/`` from that stage onward. To extend stage 6
+with additional production sweeps, use ``sample(discovery, extend_prod=...)``.
+The :doc:`physical-coordinate sampler <nrpt>` uses its own checkpoint path.
+
+Saving local NUTS chains
+------------------------
+
+Each local NUTS result is a dictionary of NumPy arrays and plain values, so it can be
 pickled: the MAP result, the warm-ups, and each production chunk with its
 ``continue_from``. To resume sampling in a later session, rebuild the same
 model, observations and spatial priors from the same script, load the pickled

@@ -25,3 +25,21 @@ shared between output pixels, the output variances are
 \sigma_i^2`, and neighbouring output pixels become correlated, so an integer
 factor is the simpler choice. The mask needs its own treatment too, for
 example masking any output pixel that overlaps a masked input pixel.
+
+Starting from thumbnails on a common fine grid
+----------------------------------------------
+
+If a survey has already resampled several bands onto a fine grid, adjacent
+pixels can share noise. The development helper
+``spased.dev.utils.native_resampling.native_cutouts`` takes matched
+thumbnails and a common cutout and returns selected bands to their native
+pixel scale. Give it uncertainties before the error floor. It estimates the
+native grid's alignment and a correction to the summed variances from the
+short-range sky covariance. Use ``phase_groups`` for filters that share an
+original pixel grid.
+
+The returned ``spatial_offset`` locates the native grid's centre relative
+to the cutout, in arcseconds, in ``(y, x)`` order. Carry it into the
+observation along with the returned pixel scale and mask. The helper keeps
+the PSF at its supplied sampling. For example, with a returned native band
+``b``, its PSF supersampling is ``b["pxscale"] / b["psf_pxscale"]``.

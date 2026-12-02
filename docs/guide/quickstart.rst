@@ -1,13 +1,8 @@
 Quickstart
 ==========
 
-.. note::
-
-   Placeholder. This page will be replaced by ``quickstart.ipynb``, rendered
-   with its stored outputs: the fit of a TNG galaxy that appears in the paper,
-   reproducing the paper's figure. The plan of the notebook is below; each cell
-   is preceded by one to three sentences ending in a link to the section that
-   explains it.
+This walkthrough follows one galaxy from multi-band cutouts to parameter
+maps. Each step links to the inputs or fitting calls you need.
 
 The galaxy is a TNG50 galaxy at :math:`z = 0.5`, observed in ten bands: CASTOR
 UV, u and g, and Roman F087, F106, F129, F146, F158, F184 and F213, at two
@@ -21,7 +16,7 @@ model. Five parameters vary from pixel to pixel: ``logmass``, ``logzsol``,
    :header-rows: 1
    :widths: 6 64 30
 
-   * - Cell
+   * - Step
      - What it does
      - Explained in
    * - 1
@@ -54,7 +49,7 @@ model. Five parameters vary from pixel to pixel: ``logmass``, ``logzsol``,
        ``initialize_model``, ``warmup``, ``explore``, ``sample``, each with
        its ``report()``
      - :doc:`fitting/index`
-   * - 11
-     - Maps compared with the TNG truth, residual images, an aperture SED;
-       the paper figure
+   * - 8
+     - Compare the recovered maps with the TNG truth and inspect residual
+       images and an aperture SED
      - :doc:`results/index`

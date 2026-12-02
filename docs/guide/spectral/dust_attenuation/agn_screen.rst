@@ -10,7 +10,10 @@ Create
 On by default: the channels of :doc:`/guide/spectral/agn/index` (the disk,
 broad lines, Balmer continuum and Fe II) are seen through the diffuse and the
 AGN screens. The torus is seen through the diffuse screen only, and the narrow
-lines through none.
+lines through none. With :doc:`/guide/spectral/agn/qsogen` the whole quasar
+template passes through the AGN screen. To use its quasar reddening law,
+replace the default AGN power law with ``Screen("dust4", "temple21_qso")``.
+The scattered-light channel bypasses both screens.
 
 Parameters
 ----------

@@ -1,5 +1,5 @@
-The best fit (MAP)
-==================
+Finding a local MAP
+===================
 
 What this step does
 -------------------

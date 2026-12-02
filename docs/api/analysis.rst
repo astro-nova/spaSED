@@ -64,25 +64,6 @@ is described in :doc:`/guide/results/index` and :doc:`/guide/results/seds`.
 
    Smooth spectra to resolution ``R`` on a log-wavelength grid, for display.
 
-``spased.plotting.sfh``
--------------------------
-
-.. py:module:: spased.plotting.sfh
-
-Vectorised summaries of continuity SFHs over many samples; ``agebins`` are
-in log10 yr, as returned by
-:py:func:`~spased.spectral.zred_to_agebins`.
-
-.. py:function:: nonpar_recent_sfr(logmass, logsfr_ratios, agebins, sfr_period=0.1, chunksize=None, progress=False)
-
-   The SFR (M☉/yr) averaged over the last ``sfr_period`` Gyr, for each row
-   of ``logmass`` ``(n,)`` and ``logsfr_ratios`` ``(n, nbins - 1)``.
-   ``chunksize`` bounds memory.
-
-.. py:function:: nonpar_mwa(logmass, logsfr_ratios, agebins, chunksize=None, progress=False)
-
-   The mass-weighted age in Gyr, per row.
-
 ``spased.sources.fsps_components``
 ------------------------------------
 

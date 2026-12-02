@@ -1,5 +1,5 @@
-Preparing the sampler
-=====================
+Preparing a local NUTS chain
+============================
 
 What this step does
 -------------------

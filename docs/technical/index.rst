@@ -91,10 +91,8 @@ How the pages fit together
 * :doc:`spatial_priors/index` describes the GMRF and radial AGN priors.
 * :doc:`initialization/index` describes the parameter priors, the
   transformation to unconstrained coordinates, and the starting mass map.
-* :doc:`fitting/index` describes the optimisation and sampling: JAX and
-  automatic differentiation, the MAP and its multi-start search, why NUTS,
-  the preconditioning that makes it efficient at this dimension, and the
-  warm-up, slice moves and production runs.
+* :doc:`fitting/index` describes replica exchange, the physical-coordinate
+  kernel and its metrics, and the local optimisation and NUTS tools.
 * :doc:`results/index` describes the PSF-matched extraction of pixel and
   aperture spectra and the chain diagnostics.
 * :doc:`precision` describes why single-precision Hamiltonian Monte Carlo

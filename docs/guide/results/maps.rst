@@ -6,7 +6,7 @@ reshapes directly into a stack of maps:
 
 .. code-block:: python
 
-   samples = result["samples"]
+   samples = fit.export(equal_weight=True, n=500, seed=1)["theta"]   # resolved stage-6 fit
    idx = model.theta_index
    ny, nx = grid.n_y, grid.n_x
 

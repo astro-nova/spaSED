@@ -70,6 +70,17 @@ The posterior
 Inference
 ~~~~~~~~~
 
+* **An integrated fit seeds the spatial fit.** Project the best integrated
+  sample onto the grid, then refine the amplitudes against the images.
+  (:doc:`/guide/fitting/index`)
+* **Replica exchange connects the reference and the posterior.** The
+  six-stage fit estimates region weights after discovery. The development
+  NRPT driver records the cold chain and replica origins.
+  (:doc:`/technical/fitting/replica_exchange`)
+
+Local optimisation and NUTS
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 * **MAP by L-BFGS-B on exact gradients, with staged re-centring**, so that the
   stopping rule becomes effectively absolute near the mode.
   (:doc:`/technical/fitting/optimization`)
@@ -107,14 +118,15 @@ A methods section can follow the path of the technical summary:
    free and fixed parameters and their ties.
 4. **Priors.** The parameter priors and their ranges, the GMRF strengths with
    the neighbour step each implies, and the radial AGN prior if used.
-5. **Inference.** The mass initialisation, the MAP with re-centred L-BFGS-B,
-   the Gauss–Newton block preconditioner (with the whitening, if used) and its
-   measured condition number, NUTS warmup and production, and the
-   convergence evidence from several chains.
+5. **Inference.** Describe how the integrated fit supplied the starting
+   scene, which amplitudes were refined and which sampler you used. For
+   replica exchange, give the reference, metric, local moves, ladder size,
+   frozen production length and evidence of mixing. For a six-stage fit,
+   report how the region probabilities and their uncertainties were obtained.
 6. **Numerical precision.** A sentence on the float32 measures, which a
    referee familiar with HMC may otherwise ask about.
 
-A compact description of the sampler, for example: "We sample the posterior
+For a local NUTS fit, a compact description would be "We sample the posterior
 with NUTS (Hoffman & Gelman 2014) as implemented in BlackJAX, in coordinates
 that combine smooth bijections to an unconstrained space, a per-pixel
 block-diagonal preconditioner given by the Cholesky factors of the exact

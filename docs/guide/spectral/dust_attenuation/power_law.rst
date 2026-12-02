@@ -10,13 +10,11 @@ Create
 
    DustAttenuation("power_law")
 
-Parameters
-----------
+Curve shape
+-----------
 
-The curve's own parameters come first, then the parameters of the birth-cloud and
-AGN screens, which every ``DustAttenuation`` has (:doc:`index`). The last
-column gives the values that reproduce the set-up the curve was designed for
-(below).
+The :doc:`screens` set the optical depth and which light crosses it.
+These parameters change the wavelength dependence of the diffuse screen.
 
 .. list-table::
    :header-rows: 1
@@ -29,13 +27,6 @@ column gives the values that reproduce the set-up the curve was designed for
      - Suggested start
      - Usually
      - Charlot & Fall (2000)
-   * - ``dust2``
-     - :math:`\tau_V` of the diffuse screen
-     - 0
-     - ``TopHat(mini=0, maxi=4)``
-     - 0.3
-     - spatial
-     - free
    * - ``dust_index``
      - power-law index :math:`\delta`
      - 0 (grey)
@@ -43,34 +34,6 @@ column gives the values that reproduce the set-up the curve was designed for
      - −0.7
      - shared or fixed
      - −0.7
-   * - ``dust_ratio``
-     - birth-cloud :math:`\tau_V` / ``dust2`` (:doc:`birth_cloud`)
-     - 1
-     - ``ClippedNormal(mean=1, sigma=0.3, mini=0, maxi=2)`` (Prospector-α)
-     - 1
-     - fixed, or shared
-     - :math:`(1-\mu)/\mu`, ≈ 2.3 for :math:`\mu = 0.3`; or use ``cf00_dust_derived``
-   * - ``dust1_index``
-     - power-law index of the birth-cloud screen
-     - −1
-     - —
-     - −1
-     - fixed
-     - −0.7 (MAGPHYS: −1.3)
-   * - ``dust4``
-     - :math:`\tau_V` of the AGN screen (:doc:`agn_screen`); acts only on AGN components
-     - 0
-     - illustrative ``TopHat(mini=0, maxi=4)``
-     - 0.5
-     - fixed at 0 without an AGN
-     - 0
-   * - ``dust4_index``
-     - power-law index of the AGN screen
-     - −0.8
-     - —
-     - −0.8
-     - fixed
-     - —
 
 Physics
 -------

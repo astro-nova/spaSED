@@ -68,9 +68,10 @@ separate component, so you add only the pieces your data can see.
 The AGN in the scene
 --------------------
 
-The AGN amplitude is a spatial parameter like any other: one value per model
-pixel, convolved with the same PSFs as the stars. The components do not
-impose a point source; the :doc:`radial prior </guide/spatial_priors/radial_agn>`
+For an unresolved nucleus, a :doc:`point source </guide/initialization/point_source>`
+places the total AGN luminosity at a fitted or fixed centre. You can also fit
+one amplitude per model pixel, convolved with the same PSFs as the stars.
+In that case the :doc:`radial prior </guide/spatial_priors/radial_agn>`
 pulls the amplitude to its "no AGN" value away from the nucleus, so the AGN
 light ends up where the data put it, within about a PSF of the centre. The
 shape parameters (slopes, ``agn_tau``, line ratios, widths) are not

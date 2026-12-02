@@ -1,5 +1,5 @@
-Warm-up
-=======
+Warming up a local NUTS chain
+=============================
 
 What this step does
 -------------------

@@ -14,7 +14,8 @@ One model pixel
 
 .. code-block:: python
 
-   sed = model.pixel_sed(ms["best"]["theta_map"], obs_list, sm, pixel=(20, 20))
+   theta = fit.export(equal_weight=True, n=1, seed=1)["theta"][0]
+   sed = model.pixel_sed(theta, obs_list, sm, pixel=(20, 20))
    sed["wavelength"]          # observed frame, Angstrom
    sed["spectrum"]            # f_nu in maggies, continuum and lines
    sed["phot"]                # the spectrum projected through each filter
@@ -33,7 +34,7 @@ in the same aperture, so that model and data can be compared directly:
 
 .. code-block:: python
 
-   ap = model.aperture_sed(ms["best"]["theta_map"], obs_list, sm, pixel=(20, 20), radius=0.3)
+   ap = model.aperture_sed(theta, obs_list, sm, pixel=(20, 20), radius=0.3)
    ap["phot_obs"], ap["phot_unc"]     # observed aperture photometry and its uncertainty
    ap["phot_model"]                   # model photometry, through each band's PSF and pixels
    ap["spectrum"]                     # the model spectrum summed over the aperture
@@ -62,12 +63,11 @@ residuals:
 
    from spased.plotting.sed import plot_scene_sed
 
-   rng = np.random.default_rng(1)
-   draws = samples[rng.choice(len(samples), 100, replace=False)]
+   # For a stage-6 result with resolved region probabilities
+   draws = fit.export(equal_weight=True, n=100, seed=1)["theta"]
    seds = [model.aperture_sed(t, obs_list, sm, pixel=(20, 20), radius=0.3) for t in draws]
-   best = model.aperture_sed(ms["best"]["theta_map"], obs_list, sm, pixel=(20, 20), radius=0.3)
 
-   ax, residual_ax = plot_scene_sed(samples=seds, best_fit=best, N_samples=10)
+   ax, residual_ax = plot_scene_sed(samples=seds, N_samples=10)
    ax.figure.savefig("aperture_sed.pdf", bbox_inches="tight")
 
 The percentiles use all the samples you pass; ``N_samples`` only sets how many
@@ -86,9 +86,9 @@ that they add up to the total:
 
    from spased.plotting.sed import plot_scene_components
 
-   csed = model.component_sed(ms["best"]["theta_map"], sm, pixel=(20, 20), radius=0.3,
+   csed = model.component_sed(theta, sm, pixel=(20, 20), radius=0.3,
                               observations=obs_list)
-   ax, _ = plot_scene_components(best_fit=csed)
+   ax, _ = plot_scene_components(csed)
 
 Given a stack of posterior draws, ``theta`` of shape ``(n_draws, ndim)``,
 ``component_sed`` returns one SED per draw (the aperture and PSF weights are

@@ -12,5 +12,9 @@ its themes (``docs/requirements.txt``), not JAX:
 The theme is chosen with ``SPASED_DOCS_THEME``: ``book`` (the default) or
 ``rtd``.
 
-The quickstart notebook is rendered from its stored outputs; the
-documentation build does not execute it.
+The figures are checked in as SVGs, so the HTML build can use them directly.
+To regenerate them from the checkout, run these commands from the project
+root with Matplotlib and the relevant spaSED dependencies installed::
+
+   python docs/figures/generate_spectral_figures.py
+   python docs/figures/generate_pipeline_diagrams.py

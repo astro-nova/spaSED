@@ -12,13 +12,11 @@ Create
 
    DustAttenuation("ccm89")
 
-Parameters
-----------
+Curve shape
+-----------
 
-The curve's own parameters come first, then the parameters of the birth-cloud and
-AGN screens, which every ``DustAttenuation`` has (:doc:`index`). The last
-column gives the values that reproduce the set-up the curve was designed for
-(below).
+The :doc:`screens` set the optical depth and which light crosses it.
+These parameters change the wavelength dependence of the diffuse screen.
 
 .. list-table::
    :header-rows: 1
@@ -31,13 +29,6 @@ column gives the values that reproduce the set-up the curve was designed for
      - Suggested start
      - Usually
      - foreground screen
-   * - ``dust2``
-     - :math:`\tau_V` of the diffuse screen
-     - 0
-     - ``TopHat(mini=0, maxi=4)``
-     - 0.3
-     - spatial
-     - free
    * - ``dust_R_V``
      - :math:`R_V = A_V/E(B-V)` (FSPS ``mwr``)
      - 3.1
@@ -52,38 +43,6 @@ column gives the values that reproduce the set-up the curve was designed for
      - 1
      - fixed or shared
      - 1 (Milky Way)
-   * - ``dust_ratio``
-     - birth-cloud :math:`\tau_V` / ``dust2`` (:doc:`birth_cloud`)
-     - 1
-     - ``ClippedNormal(mean=1, sigma=0.3, mini=0, maxi=2)`` (Prospector-α)
-     - 1
-     - fixed, or shared
-     - **0** (FSPS ``dust_type=1``: free)
-   * - ``dust1_index``
-     - power-law index of the birth-cloud screen
-     - −1
-     - —
-     - −1
-     - fixed
-     - — (FSPS: −1)
-   * - ``dust4``
-     - :math:`\tau_V` of the AGN screen (:doc:`agn_screen`); acts only on AGN components
-     - 0
-     - illustrative ``TopHat(mini=0, maxi=4)``
-     - 0.5
-     - fixed at 0 without an AGN
-     - 0
-   * - ``dust4_index``
-     - power-law index of the AGN screen
-     - −0.8
-     - —
-     - −0.8
-     - fixed
-     - —
-
-This curve has a fixed shape and **no** ``dust_index``; passing one to
-``scene_configs`` raises an error (``Not parameters of this model``). Use
-:doc:`salim18` or :doc:`power_law` for a free slope.
 
 Physics
 -------

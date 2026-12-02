@@ -62,8 +62,8 @@ normally work, and the :doc:`quickstart` shows all of them on one galaxy:
 4. **Parameters and starting values** (:doc:`initialization/index`): which
    parameters vary per pixel, which are fitted, their priors and where the fit
    starts.
-5. **The fit** (:doc:`fitting/index`): a search for the best fit from several
-   starts, the set-up of the sampler, a warm-up, and the production run.
+5. **The fit** (:doc:`fitting/index`): an integrated fit, a starting scene on the grid,
+   then warmup, exploration and sampling across temperatures.
 6. **The results** (:doc:`results/index`): maps, derived quantities, model
    images and residuals, and the spectra of pixels and apertures.
 

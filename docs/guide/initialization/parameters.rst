@@ -22,6 +22,11 @@ configuration dictionaries of the scene model:
    }
    model = Model(sm, params, grid, spatial_priors=spatial_priors)
 
+If you prefer to group parameters by where they live, put each name in
+``params["shared"]`` or ``params["spatial"]``. For a map generated from a
+total luminosity and a centre, use ``params["parametric"]``. See
+:doc:`point_source` for a complete source definition.
+
 Each entry can have:
 
 ``spatial``

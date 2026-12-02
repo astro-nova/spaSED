@@ -1,11 +1,12 @@
 Fitting
 =======
 
-A fit is six calls, all from :py:mod:`spased.fitting`. Each saves its
-outputs in the work directory, returns a result whose ``report()`` answers
-one astronomical question with a few figures and ends with **ready to
-continue**, **more work needed** or **cannot continue** (with the reason and
-the next action), and resumes when called again:
+Start by checking whether one spectrum can explain the total fluxes. Then use
+that fit to place the light on the grid and sample the resolved scene. The
+six calls below come from :py:mod:`spased.fitting`. Each saves a result in
+the work directory. Its ``report()`` shows what the stage found and whether
+it is ready to continue. If you are running the physical-coordinate NRPT
+workflow, follow the first three stages here, then turn to :doc:`nrpt`.
 
 .. list-table::
    :header-rows: 1
@@ -42,8 +43,7 @@ the next action), and resumes when called again:
    from spased.fitting import (BasicConfig, SamplingConfig, PipelineConfig, prepare_model,
                                fit_integrated, initialize_model, warmup, explore, sample)
 
-   config = PipelineConfig(BasicConfig(workdir="my_fit", max_call_minutes=180,
-                                       max_total_hours=10),
+   config = PipelineConfig(BasicConfig(workdir="my_fit"),
                            SamplingConfig.load_default())     # or .load("sampling.yaml")
    prepared = prepare_model(obs, model=model, workdir="my_fit", emulator="build",
                             config=config)
@@ -58,10 +58,55 @@ Every completed sampling step of every temperature is stored, unthinned, in
 ``04_warmup.h5`` … ``06_sampling.h5``. Basic choices live in
 :py:class:`~spased.fitting.BasicConfig`; every numerical choice in the
 packaged, commented ``sampling.default.yaml``
-(:py:class:`~spased.fitting.SamplingConfig`). Changing an input starts a new
-revision from the affected stage; earlier outputs are moved to
-``revisions/``, never deleted. ``nbs/09 Pipeline example.ipynb`` runs all six
-stages on a small synthetic image.
+(:py:class:`~spased.fitting.SamplingConfig`). If a stage's inputs change, its previous outputs and affected later stages
+go into ``revisions/``. :doc:`saving` explains how to pick up a run.
+
+From total light to a starting scene
+------------------------------------
+
+Stage 1 measures the integrated photometry and can build or load an emulator
+for the resolved fit. Use ``emulator="none"`` for the full spectral model.
+Stage 2 uses the full model by default even if you built an emulator for the
+images. With ``fit_integrated(prepared, use_emulator=True)`` it can use a
+compatible emulator. The result's ``forward_model`` records the choice.
+
+Stage 3 starts with the saved integrated draw of highest finite likelihood.
+Shared values carry over and the population fields start uniform. A total
+luminosity or mass is divided among the pixels in linear units. For a
+:doc:`point source </guide/initialization/point_source>` the total stays
+with the source. Image refinement then fits the free amplitude maps and
+free source parameters. Inspect ``initial.plot_thumbnails()`` to see where
+the model placed the light.
+
+If you already have a stellar mass map, you can keep its shape while
+letting stage 3 refine another amplitude. For example, in a host fit with
+a free per-pixel AGN luminosity::
+
+   initial = initialize_model(prepared, integrated,
+                              custom_init_map={"logmass": logmass_map},
+                              refine_fields=["log_lagn_5500"])
+
+``custom_init_map`` replaces only the named free parameters before
+refinement. Use ``method="custom", init_values=...`` for a complete
+starting scene, or ``method="configured"`` to start from the values in
+``params``. Both work if you skipped stage 2. For several starting scenes
+from the integrated posterior, ``method="dynesty_dispersed"`` selects
+representative joint draws.
+
+What to read after warmup
+-------------------------
+
+``adapted.report()`` shows the final ladder, numerical failures and a cost
+projection. During exploration, compare the candidate maps and residuals.
+Two plausible patterns of age and dust are a reason to carry both forward.
+Only stage 6 estimates their relative probabilities. Read ``fit.report()``
+before combining them. :doc:`/guide/results/index` shows how to use the
+weights or inspect a conditional result.
+
+.. toctree::
+   :maxdepth: 1
+
+   nrpt
 
 Local fitting tools (diagnostics)
 ---------------------------------

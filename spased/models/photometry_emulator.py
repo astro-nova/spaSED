@@ -26,7 +26,9 @@ Terms:
 - **young**: ``a_j`` = the young-window SFRs; everything driven by them
   (nebular lines and continuum, young-star tables).
 - **one term per absolute amplitude parameter** (``log_lagn_5500``,
-  ``log_ltorus``, ``log_lhbeta_agn``, ``log_lhbeta_broad``): the components
+  ``log_ltorus``, ``log_lhbeta_agn``, ``log_lhbeta_broad``, and any parameter a
+  component declares with ``Parameter.amplitude``, e.g. a renamed second AGN
+  amplitude): the components
   normalized to it (an AGN disk and the torus or lines normalized to the
   disk, ...).
 - Without an ``SSPStars`` emitter (e.g. the speculator emulator): one stellar
@@ -79,6 +81,21 @@ AMPLITUDE_PARAMS = {"logmass": "log10", "mass": "linear",
                     "log_lagn_5500": "log10", "log_ltorus": "log10",
                     "log_lhbeta_agn": "log10", "log_lhbeta_broad": "log10"}
 _STELLAR_AMPS = ("logmass", "mass")
+
+
+def _amplitude_scales(sm):
+    """``{name: "log10" | "linear"}``: :data:`AMPLITUDE_PARAMS` plus every parameter a
+    component declares as its absolute normalization (``Parameter.amplitude``), e.g. the
+    amplitude of a second AGN component renamed with ``rename_params``. The built-in
+    names keep their order first, so models without such parameters get the same terms."""
+    out = dict(AMPLITUDE_PARAMS)
+    declared = sm.amplitude_parameters() if hasattr(sm, "amplitude_parameters") else {}
+    for n, s in declared.items():
+        if out.get(n, s) != s:
+            raise ValueError(f"photometry emulator: {n!r} is declared a {s} amplitude, "
+                             f"expected {out[n]}")
+        out[n] = s
+    return out
 
 
 def _limited_slope(a, b, xp=jnp):
@@ -252,6 +269,8 @@ class PhotometryEmulator:
         if missing:
             raise ValueError(f"free parameters {missing} were not free when the emulator "
                              "was built; rebuild it for this configuration")
+        amp_names = set(AMPLITUDE_PARAMS) | {t["amp"]["name"] for t in self.terms
+                                             if t["amp"]["kind"] == "param"}
         lo, hi = layout.bounds()
         for name, (blo, bhi) in self.covered.items():
             if name not in theta_index:
@@ -259,7 +278,7 @@ class PhotometryEmulator:
             idx = np.arange(len(lo))[theta_index[name]]
             l, h = float(lo[idx].min()), float(hi[idx].max())
             if within:
-                if name in AMPLITUDE_PARAMS:
+                if name in amp_names:
                     continue
                 tol = 1e-9 * max(1.0, abs(bhi - blo))
                 if l < blo - tol or h > bhi + tol:
@@ -702,7 +721,8 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
     rng = np.random.default_rng(0)
 
     # --- amplitudes and the stellar basis ---------------------------------
-    amps = [n for n in AMPLITUDE_PARAMS if n in layout]
+    amp_scale = _amplitude_scales(sm)
+    amps = [n for n in amp_scale if n in layout]
     stellar_amp = next((n for n in _STELLAR_AMPS if n in layout), None)
     ssp = next((c for c in sm_eval.components if _is_a(c, "SSPStars")
                 and getattr(c, "zinterp", None) == "reference"), None)
@@ -729,10 +749,10 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
             idx = np.arange(model.ndim)[model.theta_index[n]]
             a, b = float(lo_all[idx].min()), float(hi_all[idx].max())
         elif n in derived:
-            if AMPLITUDE_PARAMS[n] != "log10":
+            if amp_scale[n] != "log10":
                 raise NotImplementedError(f"photometry emulator: derived amplitude {n!r} must be log10")
             a, b = layout.derived_bounds(n)
-        if AMPLITUDE_PARAMS[n] == "log10":
+        if amp_scale[n] == "log10":
             refs[n] = (b - 0.1 * (b - a) if np.isfinite(a) and np.isfinite(b)
                        else float(np.max(v)))
             offs[n] = refs[n] - 40.0
@@ -768,10 +788,10 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
             n, h = spec["on"], amp_hi[spec["on"]]
             if not np.isfinite(h):
                 return 1.0
-            return (10.0 ** (h - refs[n]) if AMPLITUDE_PARAMS[n] == "log10"
+            return (10.0 ** (h - refs[n]) if amp_scale[n] == "log10"
                     else max(h / refs[n], 1.0))
         h = amp_hi.get(stellar_amp, np.nan)
-        m_max = (10.0 ** h if AMPLITUDE_PARAMS.get(stellar_amp) == "log10" else h) \
+        m_max = (10.0 ** h if amp_scale.get(stellar_amp) == "log10" else h) \
             if np.isfinite(h) else 1e13
         return m_max if spec["kind"] == "basis" else m_max / 1e6    # SFR <= M / 1 Myr
 
@@ -963,7 +983,8 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
         return ks, np.max(rel, axis=(1, 3)) > dependence_tol, Xr   # dep: (n_j, len(ks))
 
     # --- stellar mode, then the terms -------------------------------------
-    stars_axes = {"name": "stars", "kind": "param", "n_j": 1, "on": stellar_amp}
+    stars_axes = {"name": "stars", "kind": "param", "n_j": 1, "on": stellar_amp,
+                  "scale": amp_scale.get(stellar_amp)}
     if basis_possible and stellar == "basis":
         mode["basis"] = True
     elif basis_possible and stellar == "auto":
@@ -987,7 +1008,8 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
         specs.append(stars_axes)
     for n in amps:
         if n not in _STELLAR_AMPS:
-            specs.append({"name": n, "kind": "param", "n_j": 1, "on": n})
+            specs.append({"name": n, "kind": "param", "n_j": 1, "on": n,
+                          "scale": amp_scale[n]})
 
     terms = []
     for spec in specs:
@@ -1198,7 +1220,7 @@ def _build_conditional_term(name, spec, pixel_k, shared_k, cands, bps, n_cubic,
         a["nodes"] = np.asarray(a["nodes"], dtype=float)
     return {"name": name,
             "amp": {"kind": "param", "name": spec["on"],
-                    "scale": AMPLITUDE_PARAMS[spec["on"]], "ref": refs[spec["on"]]},
+                    "scale": spec["scale"], "ref": refs[spec["on"]]},
             "axes": axes, "table": None, "flux_scale": scale,
             "accuracy": {"p99_error": err, "history": history},
             "conditional": {"shared": [(cands[k]["name"], cands[k]["component"],
@@ -1219,7 +1241,7 @@ def _check_linear(spec, evaluate, random_X, amp_rows, overrides, refs, offs, amp
         a0 = amp_rows(n, spec["on"])
         a1 = a0.copy()
         k = amps.index(spec["on"])
-        if AMPLITUDE_PARAMS[spec["on"]] == "log10":
+        if spec["scale"] == "log10":
             a1[:, k] += 1.0
             expect = 10.0
         else:
@@ -1322,7 +1344,7 @@ def _build_term(name, spec, js, axes_k, cands, bps, n_nodes, z_subdiv, max_table
     elif spec["kind"] == "sfr_young":
         amp = {"kind": "sfr_young"}
     else:
-        amp = {"kind": "param", "name": spec["on"], "scale": AMPLITUDE_PARAMS[spec["on"]],
+        amp = {"kind": "param", "name": spec["on"], "scale": spec["scale"],
                "ref": refs[spec["on"]]}
     for a in axes:
         a["nodes"] = np.asarray(a["nodes"], dtype=float)

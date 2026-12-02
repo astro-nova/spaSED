@@ -85,7 +85,7 @@ Both sources: nebular lines and continuum on (gas_logz tied to logzsol, gas_logu
   
 ## To do 
 
-* ~~Create mock observations of this system including flux maps and error maps (`generate_mock.py`). Mocks should live in `./data/observations/`.~~ Done, not yet run (needs the GPU server): `python generate_mock.py --plot`. Writes `mock_quasar.h5` (the `ObservationSet` + truth: parameter maps, noiseless / host-only / quasar-only images), per-band FITS and `summary.json`.
+* ~~Create mock observations of this system including flux maps and error maps (`generate_mock.py`). Mocks should live in `./data/observations/`.~~ Done, not yet run (needs the GPU server): `python generate_mock.py --plot`. Writes one FITS file per band, `data/observations/{band}.fits` (`LSST_u` … `LSST_y`, `Euclid_VIS`, `Euclid_Y/J/H`; extensions SCI, ERR, PSF and the noiseless MODEL / HOST / QSO; load all of them as an `ObservationSet` with `generate_mock.load_observations()`), `data/truth.fits` (parameter maps and pre-PSF model-grid images) and `data/summary.json`.
 * ~~Use the full spectral library from spaSED~~ Exact FSPS SSP basis at full resolution, no photometry emulator. The mock is made with spaSED's own forward model, so a fit with the same components has no model mismatch.
 * Check the unverified noise numbers above.
 * We will then fit this data with spaSED and see how well recovery works. 

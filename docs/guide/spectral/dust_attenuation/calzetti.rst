@@ -11,65 +11,11 @@ Create
 
    DustAttenuation("calzetti")
 
-Parameters
-----------
+Curve shape
+-----------
 
-The curve's own parameters come first, then the parameters of the birth-cloud and
-AGN screens, which every ``DustAttenuation`` has (:doc:`index`). The last
-column gives the values that reproduce the set-up the curve was designed for
-(below).
-
-.. list-table::
-   :header-rows: 1
-   :widths: 12 22 7 19 9 14 17
-
-   * - Parameter
-     - Meaning
-     - Default
-     - Suggested prior
-     - Suggested start
-     - Usually
-     - Calzetti et al. (2000); FSPS ``dust_type=2``
-   * - ``dust2``
-     - :math:`\tau_V` of the diffuse screen
-     - 0
-     - ``TopHat(mini=0, maxi=4)``
-     - 0.3
-     - spatial
-     - free
-   * - ``dust_ratio``
-     - birth-cloud :math:`\tau_V` / ``dust2`` (:doc:`birth_cloud`)
-     - 1
-     - ``ClippedNormal(mean=1, sigma=0.3, mini=0, maxi=2)`` (Prospector-α)
-     - 1
-     - fixed, or shared
-     - **0** (one screen)
-   * - ``dust1_index``
-     - power-law index of the birth-cloud screen
-     - −1
-     - —
-     - −1
-     - fixed
-     - — (no birth screen)
-   * - ``dust4``
-     - :math:`\tau_V` of the AGN screen (:doc:`agn_screen`); acts only on AGN components
-     - 0
-     - illustrative ``TopHat(mini=0, maxi=4)``
-     - 0.5
-     - fixed at 0 without an AGN
-     - 0
-   * - ``dust4_index``
-     - power-law index of the AGN screen
-     - −0.8
-     - —
-     - −0.8
-     - fixed
-     - —
-
-This curve has a fixed shape and **no** ``dust_index``; passing one to
-``scene_configs`` raises an error (``Not parameters of this model``). For a
-free slope, use :doc:`salim18`: at :math:`\delta = B = 0` it is exactly this
-curve.
+The wavelength dependence is fixed. Set the diffuse optical depth with
+``dust2`` (see :doc:`screens`).
 
 Physics
 -------
