@@ -100,12 +100,11 @@ def _asinh_norm(lo, hi):
         return colors.Normalize(vmin=lo, vmax=hi)
 
 
-def _psf_ellipse(ax, shape_info, extent):
+
+def _psf_ellipse(ax, shape_info, x0, y0, **ellipse_kwargs):
     from matplotlib.patches import Ellipse
-    x0 = extent[0] + 0.12 * (extent[1] - extent[0])
-    y0 = extent[2] + 0.12 * (extent[3] - extent[2])
     e = Ellipse((x0, y0), shape_info["fwhm_major"], shape_info["fwhm_minor"],
-                angle=shape_info["angle_deg"], fill=False, color="w", lw=1.2)
+                angle=shape_info["angle_deg"], **ellipse_kwargs)
     ax.add_patch(e)
 
 
