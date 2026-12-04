@@ -67,7 +67,7 @@ MODEL_SCALE = 0.1               # arcsec / px
 # falling off the grid is lost (spaSED models zero emission outside the footprint).
 SOURCES = {
     "source1": dict(log_mass=10.0, dyx_kpc=(0.0, 0.0), n=1.0, re_kpc=5.0, q=0.3, pa_deg=30.0),
-    "source2": dict(log_mass=9.5, dyx_kpc=(2.0, 2.0), n=2.0, re_kpc=3.0, q=0.4, pa_deg=115.0),
+    "source2": dict(log_mass=9.5, dyx_kpc=(8.0, 2.0), n=2.0, re_kpc=3.0, q=0.4, pa_deg=115.0),
 }
 
 # Stellar population, both galaxies: delayed tau (Gyr), solar metallicity, Calzetti tau_V = 0.3, no birth-cloud dust
@@ -81,7 +81,7 @@ GAS_LOGU = -2.0                 # NebularLines / NebularContinuum default
 # Quasar: QSOGen with its defaults, log10 lambda L_lambda(5500 A) / Lsun of the pre-line continuum = 12, at the
 # image centre; dust4 = 1.0 on QSOGen's quasar curve (user, 2026-11-26), on top of the host's dust2 (spaSED default
 # screens for the "agn" channel: diffuse + agn).
-QUASAR = dict(log_lagn_5500=12.0, dyx_kpc=(0.0, 0.0), dust4=1.0)
+QUASAR = dict(log_lagn_5500=13.0, dyx_kpc=(0.0, 0.0), dust4=1.0)
 
 # PSFs
 MOFFAT_FWHM = 0.7               # arcsec, LSST, all bands (description.md)
