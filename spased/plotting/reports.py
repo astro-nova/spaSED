@@ -100,13 +100,19 @@ def _asinh_norm(lo, hi):
         return colors.Normalize(vmin=lo, vmax=hi)
 
 
-
-def _psf_ellipse(ax, shape_info, x0, y0, **ellipse_kwargs):
+def _psf_ellipse(ax, shape_info, pixel_scale, xy=(0.12, 0.12), **ellipse_kwargs):
+    """PSF FWHM ellipse centred at ``xy`` (axes fraction) on an image shown in pixel
+    coordinates; ``pixel_scale`` (arcsec/pixel) is that of the displayed image."""
     from matplotlib.patches import Ellipse
-    e = Ellipse((x0, y0), shape_info["fwhm_major"], shape_info["fwhm_minor"],
-                angle=shape_info["angle_deg"], **ellipse_kwargs)
-    ax.add_patch(e)
-
+    from mpl_toolkits.axes_grid1.anchored_artists import AnchoredAuxTransformBox
+    box = AnchoredAuxTransformBox(ax.transData, loc="center", bbox_to_anchor=xy,
+                                  bbox_transform=ax.transAxes, pad=0.0, borderpad=0.0,
+                                  frameon=False)
+    box.drawing_area.add_artist(
+        Ellipse((0, 0), shape_info["fwhm_major"] / pixel_scale,
+                shape_info["fwhm_minor"] / pixel_scale,
+                angle=shape_info["angle_deg"], **ellipse_kwargs))
+    ax.add_artist(box)
 
 def _footprint_box(ax, footprint):
     from matplotlib.patches import Rectangle
