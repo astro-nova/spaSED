@@ -16,7 +16,7 @@ import numpy as np
 
 from ..utils.stats import weighted_quantile, normalize_weights
 
-__all__ = ["MAGGIE_TO_UJY", "plot_band_mosaic", "plot_psfs", "plot_observed_sed",
+__all__ = ["MAGGIE_TO_UJY", "plot_thumbnails", "plot_psfs", "plot_observed_sed",
            "plot_emulator_histograms", "model_table", "plot_sed_fit", "plot_corner",
            "plot_maps", "plot_image_mosaic", "plot_traces", "plot_pairs", "plot_stability",
            "show"]
@@ -114,98 +114,48 @@ def _psf_ellipse(ax, shape_info, pixel_scale, xy=(0.12, 0.12), **ellipse_kwargs)
                 angle=shape_info["angle_deg"], **ellipse_kwargs))
     ax.add_artist(box)
 
-def _footprint_box(ax, footprint):
-    from matplotlib.patches import Rectangle
-    if footprint is None:
-        return
-    h, w = footprint["height_arcsec"], footprint["width_arcsec"]
-    cy, cx = footprint.get("center", (0.0, 0.0))
-    ax.add_patch(Rectangle((cx - w / 2, cy - h / 2), w, h, fill=False, ls="--", lw=1.0,
-                           color="c"))
-
-
-def _footprint_fraction(item, footprint):
-    """Overlap weight of each pixel with the footprint (1 everywhere without)."""
-    if footprint is None:
-        return np.ones(item["flux"].shape)
-    from ..models.image_geometry import overlap_matrix_1d
-    ny, nx = item["flux"].shape
-    s = item["pixel_scale"]
-    cy, cx = footprint.get("center", (0.0, 0.0))
-    wy = overlap_matrix_1d(ny, 1, s, footprint["height_arcsec"], item["offset"][0], cy)[0]
-    wx = overlap_matrix_1d(nx, 1, s, footprint["width_arcsec"], item["offset"][1], cx)[0]
-    return wy[:, None] * wx[None, :]
-
-
-def _flux_text(flux, sigma):
-    """AB magnitude of a positive flux, else flux +- sigma in microJansky."""
-    if flux > 0:
-        return f"m_AB = {-2.5 * np.log10(flux):.2f}"
-    return f"F = {flux * MAGGIE_TO_UJY:.3g} ± {sigma * MAGGIE_TO_UJY:.2g} µJy"
-
-
-def plot_band_mosaic(source, filters=None, footprint=None, ncols=None):
-    """Band mosaic at native resolution: image above, per-pixel S/N below.
-
-    Excluded pixels are grey; ``footprint`` (``{"height_arcsec",
-    "width_arcsec", "center"}``) is drawn dashed and sets the aperture of the
-    annotations (else each band's whole image). Annotations: pixel scale,
-    the PSF's Gaussian-equivalent FWHM from its second moments (ellipse,
-    lower left; an illustration of resolution, not the model pixel), the AB
-    magnitude of the unmasked aperture (flux +- error when not positive), its
-    integrated S/N and the masked share of the aperture. Bands beyond
-    ``ncols`` (default 6) continue on further figures.
-    """
+def plot_thumbnails(obs: "ObservationSet", subplot_size=2, vmin_mags=24.1, vmax_mags=30.9, vmin_snr=0, vmax_snr=99):
+    """AB magnitude per pixel (top) and S/N per pixel (bottom) of every band, with the PSF
+    FWHM ellipse, total magnitude, pixel scale and, when ``obs.zred`` is set, kpc/pixel."""
     plt = _plt()
-    items = _band_items(source)
-    if filters is not None:
-        items = [it for it in items if it["name"] in set(filters)]
-    ncols = int(ncols or min(_MAX_COLS, max(1, len(items))))
-    figs = []
-    for page in range(0, len(items), ncols):
-        chunk = items[page:page + ncols]
-        fig, axes = plt.subplots(2, len(chunk), figsize=(2.6 * len(chunk), 5.4), squeeze=False)
-        for j, it in enumerate(chunk):
-            ext = _extent(it["flux"].shape, it["pixel_scale"], it["offset"])
-            img = _masked(it["flux"] * MAGGIE_TO_UJY, it["excluded"])
-            lo, hi = _image_limits(img.compressed())
-            ax = axes[0, j]
-            im = ax.imshow(img, origin="lower", extent=ext, cmap=_cmap("magma"),
-                           norm=_asinh_norm(lo, hi), interpolation="nearest")
-            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.02, label="µJy / pixel")
-            _footprint_box(ax, footprint)
-            _psf_ellipse(ax, it["psf_shape"], ext)
-            f = _footprint_fraction(it, footprint)
-            good = ~it["excluded"]
-            F = float(np.sum(f * np.where(good, it["flux"], 0.0)))
-            S = float(np.sqrt(np.sum((f * np.where(good, it["sigma"], 0.0)) ** 2)))
-            masked = float(np.sum(f * it["excluded"]) / max(np.sum(f), 1e-300))
-            ax.set_title(it["name"], fontsize=9)
-            ax.text(0.03, 0.97, f"{_flux_text(F, S)}\nS/N = {F / S if S > 0 else np.nan:.1f}\n"
-                    f"masked {100 * masked:.1f}%", transform=ax.transAxes, va="top",
-                    fontsize=7, color="w")
-            ax.text(0.97, 0.03, f"{it['pixel_scale']:.3g}\"/pix\nPSF {it['psf_shape']['fwhm_major']:.2f}"
-                    f"\"x{it['psf_shape']['fwhm_minor']:.2f}\"", transform=ax.transAxes,
-                    ha="right", va="bottom", fontsize=6.5, color="w")
-            sn = _masked(it["flux"] / np.where(it["sigma"] > 0, it["sigma"], np.nan),
-                         it["excluded"])
-            vmax = max(5.0, float(np.nanpercentile(np.abs(sn.compressed()), 99))
-                       if sn.count() else 5.0)
-            ax = axes[1, j]
-            im = ax.imshow(sn, origin="lower", extent=ext, cmap=_cmap("RdBu_r"), vmin=-vmax,
-                           vmax=vmax, interpolation="nearest")
-            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.02, label="S/N per pixel")
-            _footprint_box(ax, footprint)
-            ax.set_xlabel("Δx [arcsec]", fontsize=8)
-            if j == 0:
-                axes[0, j].set_ylabel("Δy [arcsec]", fontsize=8)
-                ax.set_ylabel("Δy [arcsec]", fontsize=8)
-        fig.suptitle("Observed bands at native resolution (grey: excluded pixels; ellipse: "
-                     "PSF FWHM from second moments" + ("; dashed: model footprint"
-                                                       if footprint else "") + ")", fontsize=9)
-        fig.tight_layout()
-        figs.append(fig)
-    return figs[0] if len(figs) == 1 else figs
+
+    n_bands = len(obs.bands)
+
+    fig, axs = plt.subplots(2, n_bands, figsize=(n_bands*subplot_size*1.05, 2*subplot_size), squeeze=False)
+    plt.subplots_adjust(wspace=0, hspace=0, left=0, right=0.95, top=1, bottom=0)
+
+    for i, band in enumerate(obs.bands):
+
+        im1 = axs[0,i].imshow(-2.5*np.log10(np.abs(band['flux'])), cmap='inferno_r', vmin=vmin_mags, vmax=vmax_mags)
+        im2 = axs[1,i].imshow(band['flux']/band['uncertainty'], cmap='gray_r', vmin=vmin_snr, vmax=vmax_snr)
+
+        if i == n_bands-1:
+            cax1 = fig.add_axes([0.95, 0.5, 0.007, 0.5])
+            cbar1 = fig.colorbar(im1, cax=cax1)
+            cax2 = fig.add_axes([0.95, 0, 0.007, 0.5])
+            cbar2 = fig.colorbar(im2, cax=cax2)
+            cbar1.set_label('AB mag', labelpad=7)
+            cbar2.set_label('SNR', labelpad=7)
+
+        # Plot PSF properties
+        _psf_ellipse(axs[1,i], band['psf_shape'], band['pixel_scale'], (0.1, 0.1),  color='k', lw=1, fill=None)
+
+        # Print some properties
+        mag = -2.5*np.log10(np.sum(band['flux']))
+        axs[1,i].text(0.03, 0.87, f'{mag:0.1f} mag',
+                      transform=axs[1,i].transAxes, color='k', size=12, ha='left', va='top')
+        axs[1,i].text(0.03, 0.96, f'{band["name"].replace("_"," ")}',
+                      transform=axs[1,i].transAxes, color='k', size=12, ha='left', va='top')
+        axs[1,i].text(0.97, 0.01, f'{band["pixel_scale"]:0.2f} arcsec/px',
+                      transform=axs[1,i].transAxes, color='k', size=12, ha='right', va='bottom')
+        if obs.zred is not None:
+            from astropy.cosmology import WMAP9 as cosmo
+            kpc_arcsec = 1/cosmo.arcsec_per_kpc_proper(obs.zred).value
+            axs[1,i].text(0.97, 0.11, f'{kpc_arcsec*band["pixel_scale"]:0.2f} kpc/px',
+                          transform=axs[1,i].transAxes, color='k', size=12, ha='right', va='bottom')
+    for ax in axs.flatten():
+        ax.axis('off')
+    return axs
 
 
 def plot_psfs(source, filters=None):

@@ -56,6 +56,9 @@ class ObservationSet:
         offsets refer to; metadata only.
     wcs : dict, optional
         WCS headers per band, kept as metadata (no reprojection is done).
+    zred : float, optional
+        Redshift of the source; metadata only (the fit takes its redshift
+        from the model). When set, :meth:`plot_thumbnails` shows kpc/pixel.
 
     Examples
     --------
@@ -65,9 +68,12 @@ class ObservationSet:
     >>> obs.plot_thumbnails()
     """
 
-    def __init__(self, sky_center=None, wcs=None):
+    def __init__(self, sky_center=None, wcs=None, zred=None):
+        if zred is not None and not (np.isfinite(zred) and zred > 0):
+            raise ValueError(f"zred must be finite and positive, not {zred!r}")
         self.bands = []
         self.sky_center = sky_center
+        self.zred = None if zred is None else float(zred)
         self.wcs = dict(wcs or {})
         self._prepared = {}
 
@@ -278,11 +284,11 @@ class ObservationSet:
                 "aperture": {"height": h, "width": w, "center": tuple(center)}}
 
     # ------------------------------------------------------------------
-    def plot_thumbnails(self, filters=None, footprint=None, ncols=None):
-        """Two-row band mosaic at native resolution: image above, per-pixel
-        S/N below (see :func:`spased.plotting.reports.plot_band_mosaic`)."""
-        from ..plotting.reports import plot_band_mosaic
-        return plot_band_mosaic(self, filters=filters, footprint=footprint, ncols=ncols)
+    def plot_thumbnails(self, **kwargs):
+        """AB mag and S/N per pixel of every band; returns the axes (see
+        :func:`spased.plotting.reports.plot_thumbnails` for the options)."""
+        from ..plotting.reports import plot_thumbnails
+        return plot_thumbnails(self, **kwargs)
 
     def plot_psfs(self, filters=None):
         """Each band's PSF (log scale) with its measured second-moment FWHM."""
@@ -315,6 +321,8 @@ class ObservationSet:
         group.attrs["n_bands"] = len(self.bands)
         if self.sky_center is not None:
             group.attrs["sky_center"] = np.asarray(self.sky_center, float)
+        if self.zred is not None:
+            group.attrs["zred"] = self.zred
         for k, b in enumerate(self.bands):
             g = group.create_group(f"band_{k:02d}")
             g.attrs["name"] = b["name"]
@@ -341,7 +349,9 @@ class ObservationSet:
         """Rebuild a set written by :meth:`to_hdf5`."""
         from sedpy.observate import Filter
         sky = group.attrs.get("sky_center")
-        out = cls(sky_center=None if sky is None else tuple(sky))
+        zred = group.attrs.get("zred")
+        out = cls(sky_center=None if sky is None else tuple(sky),
+                  zred=None if zred is None else float(zred))
         for k in range(int(group.attrs["n_bands"])):
             g = group[f"band_{k:02d}"]
             filt = Filter(str(g.attrs["filter_name"]),

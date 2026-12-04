@@ -658,7 +658,7 @@ class ModelResult(Result):
         """Band mosaic (images, S/N, masks, footprint), the observed
         integrated SED (stage-2 inputs) with bandpasses, the emulator's
         accuracy by band, and the model choices."""
-        from ..plotting.reports import (plot_band_mosaic, plot_observed_sed,
+        from ..plotting.reports import (plot_thumbnails, plot_observed_sed,
                                         plot_emulator_histograms, model_table, show)
         m = self._model
         g = m.pixel_grid
@@ -681,8 +681,9 @@ class ModelResult(Result):
                   f"band {rec['band']} sees rest {rec['band_rest_wave'][0]:.0f}-"
                   f"{rec['band_rest_wave'][1]:.0f} AA at z = {rec['zred']:g} "
                   f"({100 * rec['response_outside']:.3g}% of its response outside)")
-        figs = [plot_band_mosaic(self._obs_set if self._obs_set is not None else
-                                 self._observations, footprint=dict(ip["aperture"]))]
+        figs = []
+        if self._obs_set is not None:
+            figs.append(plot_thumbnails(self._obs_set)[0, 0].figure)
         figs.append(plot_observed_sed(
             self.band_wave, [b["flux"] for b in ip["bands"]],
             [b["sigma_floored"] for b in ip["bands"]], self.filters, self.band_names,

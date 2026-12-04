@@ -633,11 +633,9 @@ def main():
     if args.plot:
         import matplotlib
         matplotlib.use("Agg")
-        fig = obs.plot_thumbnails()
-        fig = fig[0] if isinstance(fig, tuple) else fig
-        if hasattr(fig, "savefig"):
-            fig.savefig(args.outdir / "thumbnails.png", dpi=120, bbox_inches="tight")
-            print(f"wrote {args.outdir / 'thumbnails.png'}")
+        fig = obs.plot_thumbnails()[0, 0].figure
+        fig.savefig(args.outdir / "thumbnails.png", dpi=120, bbox_inches="tight")
+        print(f"wrote {args.outdir / 'thumbnails.png'}")
 
 
 if __name__ == "__main__":

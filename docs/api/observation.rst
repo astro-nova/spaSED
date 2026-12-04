@@ -6,10 +6,12 @@ Observations
 
 .. py:module:: spased.observation.observation_set
 
-.. py:class:: ObservationSet(sky_center=None, wcs=None)
+.. py:class:: ObservationSet(sky_center=None, wcs=None, zred=None)
 
    Every band of one source at its native resolution, without the model
-   grid. Prepared on the model grid by :py:meth:`prepare`.
+   grid. Prepared on the model grid by :py:meth:`prepare`. ``zred`` is
+   metadata (the fit takes the redshift from the model); when set,
+   :py:meth:`plot_thumbnails` shows kpc per pixel.
 
    .. py:method:: add_band(name, image, uncertainty, psf, filter, pixel_scale, flux_unit, zeropoint=None, mask=None, psf_supersampling=1.0, error_floor=None, spatial_offset=(0.0, 0.0), allow_partial_overlap=False)
 
@@ -28,13 +30,13 @@ Observations
       One :py:class:`~spased.observation.image_observation.ImageObservation`
       per band on the model grid's pixel scale (cached per grid).
 
-   .. py:method:: plot_thumbnails(filters=None, footprint=None)
+   .. py:method:: plot_thumbnails(subplot_size=2, vmin_mags=24.1, vmax_mags=30.9, vmin_snr=0, vmax_snr=99)
                   plot_psfs(filters=None)
                   plot_sed(aperture=None, show_bandpasses=True)
 
-      Image and per-pixel S/N per band (masks, PSF FWHM from second
-      moments, AB magnitude of the unmasked aperture, integrated S/N);
-      PSFs; observed photometry with bandpasses (a preview before the model
+      AB magnitude and S/N per pixel of every band (PSF FWHM ellipse from
+      second moments, total magnitude, arcsec/pixel and, with ``zred``,
+      kpc/pixel; returns the axes); PSFs; observed photometry with bandpasses (a preview before the model
       footprint is fixed).
 
    .. py:method:: aperture_photometry(name, height=None, width=None, center=(0.0, 0.0))

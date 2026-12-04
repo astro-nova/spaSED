@@ -60,7 +60,7 @@ obs.add_band(name="f158", image=..., uncertainty=..., psf=..., filter=roman_f158
 ```
 
 ```python
-obs.plot_thumbnails()     # image and S/N per band, masks, PSF FWHM, magnitudes
+obs.plot_thumbnails()     # AB mag and S/N per pixel per band, PSF FWHM, total magnitudes
 obs.plot_psfs()
 obs.plot_sed()            # whole-image photometry: a preview only
 ```
