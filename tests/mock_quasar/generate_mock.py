@@ -67,7 +67,7 @@ MODEL_SCALE = 0.1               # arcsec / px
 # falling off the grid is lost (spaSED models zero emission outside the footprint).
 SOURCES = {
     "source1": dict(log_mass=10.0, dyx_kpc=(0.0, 0.0), n=1.0, re_kpc=5.0, q=0.3, pa_deg=30.0),
-    "source2": dict(log_mass=9.5, dyx_kpc=(15.0, 15.0), n=2.0, re_kpc=3.0, q=0.5, pa_deg=115.0),
+    "source2": dict(log_mass=9.5, dyx_kpc=(10.0, 10.0), n=2.0, re_kpc=3.0, q=0.5, pa_deg=115.0),
 }
 
 # Stellar population, both galaxies: delayed tau (Gyr), solar metallicity, Calzetti tau_V = 0.3, no birth-cloud dust
@@ -266,7 +266,7 @@ def load_euclid_psf(path):
 def block_sum_odd(psf, factor):
     """A centred odd PSF summed into factor x factor blocks, the centre pixel at the centre of the centre block
     (zero-padded symmetrically as needed; factor odd)."""
-    if factor == 1:
+    if factor == 1:g
         return psf
     if factor % 2 == 0:
         raise ValueError("block_sum_odd needs an odd factor")
