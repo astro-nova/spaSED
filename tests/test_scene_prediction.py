@@ -1,0 +1,143 @@
+"""Model.predict_scene / ScenePrediction: the prediction computed once at one theta (per-pixel spectra per
+component, fine-grid band images, PSF-convolved observed-pixel images) and the pixel / aperture SEDs read
+from it, checked against the forward model of the fit on a toy scene (FSPS-like SSP table written to a
+temporary $SPASED_DATA, a real PSF and observed pixels twice the model pixels)."""
+
+import numpy as np
+import pytest
+
+WAVE = np.logspace(2.5, 6, 400)
+NODES = np.array([-1.0, -0.5, 0.0])
+LOGAGE = np.linspace(5.5, 10.1, 40)
+BANDS = ("sdss_g0", "sdss_r0", "sdss_i0")
+
+
+@pytest.fixture
+def scene(tmp_path, monkeypatch):
+    pytest.importorskip("sedpy")
+    pytest.importorskip("photutils")
+    from spased.spectral import data, DustAttenuation
+    from spased.spectral.base import ModelComponents
+    from spased.spectral.ssp import SSPStars
+    from spased.spectral.sfh import DelayedTauSFH
+    from spased import priors
+    from spased.models import Model, PixelGrid
+    from spased.observation.image_observation import ImageObservation
+    monkeypatch.setenv("SPASED_DATA", str(tmp_path))
+    lw = np.log10(WAVE)[None, None, :]
+    age = LOGAGE[None, :, None]
+    lnu = ((1 + 0.2 * NODES)[:, None, None]
+           * np.exp(-(lw - (3.4 + 0.12 * (age - 8.0)))**2 / 0.6)
+           * 10**(-0.4 * (age - 8.0))) * 1e-3
+    data.save_table(data.table_path("fsps_ssp", "smooth"),
+                    dict(wave=WAVE, logzsol=NODES, logage=LOGAGE, lnu=lnu,
+                         mass_surviving=np.full((3, 40), 0.8), lbol=np.ones((3, 40)),
+                         log_qh=np.full((3, 40), 45.0)),
+                    {"schema": {"name": "fsps_ssp_grid", "version": 1}, "imf_type": 1})
+    sm = ModelComponents([SSPStars("smooth", basis="ssp", sfh=DelayedTauSFH()),
+                          DustAttenuation("calzetti")])
+    n = 6
+    yy, xx = np.mgrid[:n, :n]
+    shared, spatial = sm.scene_configs(
+        spatial=["logmass", "dust2"],
+        free={"logmass": priors.TopHat(mini=6, maxi=12), "dust2": priors.TopHat(mini=0.0, maxi=2.0)},
+        init={"logmass": (9.5 - 0.1 * ((yy - 2.5)**2 + (xx - 2.5)**2)).ravel(),
+              "dust2": np.linspace(0.1, 0.6, n * n), "tage": 3.0, "tau": 1.0,
+              "logzsol": -0.5, "zred": 0.3})
+    grid = PixelGrid(n, n, 0.1)
+    # observed pixels 0.2" (3 x 3), PSF on those pixels
+    psf = np.array([[0.05, 0.1, 0.05], [0.1, 0.4, 0.1], [0.05, 0.1, 0.05]])
+
+    def observe(images):
+        return [ImageObservation(np.asarray(f, dtype=float), np.full((3, 3), 1e-11), np.zeros((3, 3), bool),
+                                 b, psf, 0.2, 0.1) for f, b in zip(images, BANDS)]
+
+    model = Model.from_configs(shared, spatial, grid, components=sm, verbose=False)
+    obs = observe([np.full((3, 3), 1e-9)] * len(BANDS))
+    pred, _ = model.predict(model.theta, obs, sps=sm)
+    obs = observe([1.03 * np.asarray(p) for p in pred])     # data 3% above the model
+    return model, obs, sm
+
+
+def _close(a, b):
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    np.testing.assert_allclose(a, b, rtol=0, atol=1e-4 * np.max(np.abs(b)))
+
+
+def test_prediction_matches_forward_model(scene):
+    """Fine images = predict_model_grid, observed-pixel images = predict (no emulator in the toy)."""
+    model, obs, sm = scene
+    theta = np.asarray(model.theta)
+    pred = model.predict_scene(theta, obs, sm)
+    fine, _ = model.predict_model_grid(theta, obs, sps=sm)
+    coarse, _ = model.predict(theta, obs, sps=sm)
+    assert pred.components and set(pred.fine_images) == {"total", *pred.components}
+    for b in range(len(obs)):
+        _close(pred.fine_images["total"][b], fine[b])
+        _close(pred.images["total"][b], coarse[b])
+        assert pred.images["total"][b].shape == (3, 3)
+    total = sum(pred.fine_images[c] for c in pred.components)
+    _close(pred.fine_images["total"], total)
+
+
+def test_pixel_sed(scene):
+    """A pixel's band fluxes are its fine-image values and the filter projection of its spectrum."""
+    model, obs, sm = scene
+    pred = model.predict_scene(np.asarray(model.theta), obs, sm)
+    sed = pred.pixel_sed((2, 3))
+    _close(sed["phot"], pred.fine_images["total"][:, 2, 3])
+    _close(sed["phot"], model._spectrum_photometry(sed["spectrum"], sed["zred"]))
+    _close(sed["total"], sum(sed[c] for c in sed["components"]))
+    assert sed["apply_psf"] is False and "phot_obs" not in sed
+
+
+def test_aperture_sed_sums(scene):
+    """An aperture covering the whole grid sums every pixel: model photometry = sum of each band's
+    observed-pixel image, observed = sum of the data, intrinsic = sum of the fine images."""
+    model, obs, sm = scene
+    pred = model.predict_scene(np.asarray(model.theta), obs, sm)
+    with pytest.warns(UserWarning, match="extends beyond"):
+        ap = pred.aperture_sed(position=(0.0, 0.0), radius=10.0)
+    assert ap["n_pixels"] == 36 and ap["sed_kind"] == "aperture"
+    _close(ap["phot_model"], [img.sum() for img in pred.images["total"]])
+    _close(ap["phot_obs"], [np.sum(o.flux) for o in obs])
+    _close(ap["phot_intrinsic"], pred.fine_images["total"].sum(axis=(1, 2)))
+    _close(ap["phot_obs"], 1.03 * ap["phot_model"])
+    _close(ap["phot_intrinsic"], model._spectrum_photometry(ap["spectrum"], ap["zred"]))
+    np.testing.assert_allclose(ap["phot_unc"], 3 * 1e-11, rtol=1e-6)   # sqrt(9 pixels) x sigma
+
+
+def test_aperture_is_reused_and_masked(scene):
+    """Different apertures from one prediction; a masked observed pixel leaves both data and model."""
+    model, obs, sm = scene
+    pred = model.predict_scene(np.asarray(model.theta), obs, sm)
+    small = pred.aperture_sed(pixel=(2, 2), radius=0.15)
+    assert 0 < small["n_pixels"] < 36
+    obs[0].mask[1, 1] = False                    # ImageObservation stores True = good
+    pred = model.predict_scene(np.asarray(model.theta), obs, sm)
+    ap = pred.aperture_sed(position=(0.0, 0.0), radius=0.29)
+    assert ap["masked_fraction"][0] > 0 and ap["masked_fraction"][1] == 0
+    from spased.models.image_geometry import circular_aperture_weights
+    w = circular_aperture_weights((3, 3), 0.2, (0.0, 0.0), (0.0, 0.0), 0.29)
+    w[1, 1] = 0.0
+    _close(ap["phot_model"][0], np.sum(w * pred.images["total"][0]))
+    _close(ap["phot_obs"][0], np.sum(w * obs[0].flux))
+
+
+def test_plots_run(scene):
+    import matplotlib
+    matplotlib.use("Agg")
+    from spased.plotting.sed import plot_scene_sed, plot_scene_components
+    model, obs, sm = scene
+    theta = np.asarray(model.theta)
+    seds = []
+    for shift in (0.0, 0.05):
+        th = theta.copy()
+        th[model.theta_index["dust2"]] += shift
+        seds.append(model.predict_scene(th, obs, sm).aperture_sed(pixel=(2, 2), radius=0.25))
+    ax, rax = plot_scene_sed(seds[0])
+    assert rax is not None
+    ax, rax = plot_scene_components(samples=seds, show_component_phot=True)
+    assert rax is not None
+    ax, rax = plot_scene_components(model.predict_scene(theta, obs, sm).pixel_sed((1, 1)))
+    assert rax is None

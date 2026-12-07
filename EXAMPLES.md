@@ -570,23 +570,20 @@ wave, spec = sm.spectrum(model.params, n_pix=grid.n_pix)  # continuum + lines dr
 
 ### SEDs of a pixel or an aperture
 
-The scene model extracts observed-frame spectra and photometry directly, in maggies:
+`model.predict_scene` runs the forward model once (the full spectral model, never the emulator) and keeps every pixel's spectrum per emitter, each band's fine-grid image and each band's image on its observed pixels; SEDs of any pixel or aperture are then read from it:
 
 ```python
-sed = model.pixel_sed(theta, obs_list, sm, pixel=(20, 20))           # the model pixel itself
-ap = model.aperture_sed(theta, obs_list, sm, pixel=(20, 20), radius=0.3)
+pred = model.predict_scene(theta, obs_list)
+sed = pred.pixel_sed((20, 20))                      # the model pixel itself, before the PSF
+ap = pred.aperture_sed(pixel=(20, 20), radius=0.3)  # or position=(y, x) in arcsec
 print(ap["phot_model"], ap["phot_obs"], ap["phot_unc"])
+print(ap["components"])          # e.g. ['stellar', 'nebular_lines', 'nebular_continuum', ...]
 
-# one spectrum per emitter of sm, attenuated
 from spased.plotting.sed import plot_scene_components
-comp = model.component_sed(theta, sm, pixel=(20, 20), radius=0.3, observations=obs_list)
-print(comp["components"])        # e.g. ['stellar', 'nebular_lines', 'nebular_continuum', ...]
-plot_scene_components(comp, components=["SSPStars", "NebularLines", "NebularContinuum"])
+plot_scene_components(ap, components=["SSPStars", "NebularLines", "NebularContinuum"])
 ```
 
-`pixel_sed` gives the pixel's own spectrum before the PSF. `aperture_sed` gives the model and observed photometry in a circular aperture (radius in arcseconds), with the model seen through each band's PSF and pixel grid, so `phot_model` and `phot_obs` can be compared directly. `ap["spectrum"]` is the model's own spectrum summed over the aperture, and its filter projection is `ap["phot_intrinsic"]`; for an aperture that contains the PSF's spread the two photometries agree closely. Emission lines are drawn into the wavelength bins of the model, so the synthetic photometry of these spectra agrees with the fit's. `component_sed` splits the spectrum into the model's emitters, which add up to the total. `components=` of `plot_scene_components` takes component names or emitter classes. The plotting helpers in `spased.plotting.sed` draw all three.
-
-For the Prospector-α continuity SFH, `component_sed` can also split the stars by age: `age_ranges=[(0, 1e8), (1e8, 14e9)]` with `age_model=ProspectorAlphaComponents()` (from `spased.sources.fsps_components`) recomputes each range with FSPS (python-fsps). It does not apply to parametric histories such as the delayed-τ one.
+`ap["spectrum"]` (= `ap["total"]`) is the model spectrum summed over the model pixels in the circle, with no PSF, split into the model's emitters (which add up to the total); its filter projection is `ap["phot_intrinsic"]`. `ap["phot_model"]` is the same aperture on each band's model image on its observed pixels (PSF and pixel integration applied), so it compares directly with `phot_obs`; for an aperture that contains the PSF's spread the two model photometries agree closely. Emission lines are drawn into the wavelength bins of the model, so the synthetic photometry of these spectra agrees with the fit's. For posterior draws, predict one draw at a time and keep only its SEDs (a prediction holds every pixel's spectrum).
 
 ## 11. Speed
 

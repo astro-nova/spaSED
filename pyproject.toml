@@ -45,8 +45,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Stellar age ranges and FSPS comparisons in component_sed, SSPStars table
-# builds, and the FSPS-based tests. Also needs $SPS_HOME.
+# SSPStars table builds and the FSPS-based tests. Also needs $SPS_HOME.
 fsps = ["fsps"]
 # Training new speculator networks in the same environment, on Python 3.10.
 # The speculator package itself is installed from a clone

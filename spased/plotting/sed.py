@@ -3,7 +3,6 @@
 
 import warnings
 
-import matplotlib.pyplot as plt
 import numpy as np
 
 from sedpy.smoothing import smoothspec

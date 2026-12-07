@@ -46,8 +46,8 @@ for w in WINDOWS:
         idx = keep[np.linspace(0, len(keep) - 1, N_STATES).astype(int)]
         comps, tot = [], []
         for i in idx:
-            sed = model.component_sed(np.asarray(LS[i, 1 + c], float), sm, pixel, radius=RADIUS,
-                                      observations=obs_list)
+            sed = model.predict_scene(np.asarray(LS[i, 1 + c], float), obs_list, sm).aperture_sed(
+                pixel, RADIUS)
             cp = sed["component_phot"]
             comps.append({k: np.asarray(v, float) for k, v in cp.items() if np.ndim(v) == 1})
             tot.append(np.asarray(sed["phot"], float))

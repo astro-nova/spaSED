@@ -144,6 +144,9 @@ spased/
                             # components via Parameter.amplitude): y = v + a, a = flux in noise units
                             # (log-like below the noise, linear above); triangular, exact Jacobian;
                             # build_amplitude_map -> build_log_posterior_fn(amplitude_map=...)
+    scene_prediction.py     # ScenePrediction (Model.predict_scene): the full spectral model once at one theta:
+                            # per-pixel spectra per emitter, fine-grid band images, PSF-convolved observed-pixel
+                            # images; pixel_sed / aperture_sed sum them (forward order, photutils weights)
     photometry_emulator.py  # per-run photometry emulator: sum of terms, exact amplitude x table
                             # (stellar mass per SSP age/bin from the exact SFH, young-window SFRs,
                             # absolute AGN amplitudes); terms with many galaxy-wide (shared)
@@ -151,7 +154,7 @@ spased/
                             # recomputed from the exact model at the current shared values;
                             # build/validate/emulator_log_weights;
                             # model.emulator = emu replaces the SED step in the forward model
-    transforms.py           # Prospector parameter transforms (logsfr_ratios_to_masses, ...; used by fsps_components)
+    transforms.py           # Prospector parameter transforms (logsfr_ratios_to_masses, ...; reference for spectral/sfh.py, not imported)
     priors.py, priors_beta.py, jax_priors.py, spatial_priors.py   # shims for spased.priors
   priors/                   # own package (old spased.models.{priors,priors_beta,jax_priors,spatial_priors} are shims)
     distributions.py        # 1D prior distributions (TopHat, Normal, ClippedNormal, LogUniform, StudentT, ...)
@@ -193,8 +196,6 @@ spased/
     data/                   # shipped .npz tables (nebular, young stars, DL07, torus)
   sources/
     jax_speculator_basis.py # JaxSpeculatorBasis (legacy emulator-only source, JAX)
-    fsps_components.py      # FSPS age-bin / legacy component spectra for component_sed
-    galaxy_basis.py         # FastStepBasis (FSPS; used by fsps_components)
     constants.py, agn_data/ # physical constants; AGN template tables (read by spectral/agn.py; incl. the
                             # QSOGen table agn_qsogen_t21.npz from builders/agn.build_qsogen_table)
   likelihood/

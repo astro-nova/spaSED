@@ -499,11 +499,12 @@ Each NUTS sample needs many gradient evaluations of the full model, so even smal
 
 ## SEDs from a Fit
 
-`Model` can extract spectra and photometry for a pixel or an aperture from any parameter vector (the MAP or a posterior sample):
+`model.predict_scene(theta, observations)` runs the forward model once at any parameter vector (the MAP or a posterior sample), with the full spectral model, and returns a `ScenePrediction`: every model pixel's spectrum split into the emitters of the `ModelComponents` (`SSPStars`, `NebularLines`, `NebularContinuum`, `AGNDisk`, `DustEmission`, ...), each after dust attenuation, each band's fine-grid image, and each band's image on its observed pixels. From it:
 
-- `pixel_sed(theta, observations, sps, pixel)`: the model pixel's own spectrum and synthetic photometry, before the PSF.
-- `aperture_sed(theta, observations, sps, pixel, radius)`: the model and observed photometry in a circular aperture, with the model seen through each band's PSF and pixel grid, so the two are directly comparable.
-- `component_sed(theta, sm, pixel, radius=None, ...)`: the spectrum split into the emitters of the `ModelComponents` `sm` (`SSPStars`, `NebularLines`, `NebularContinuum`, `AGNDisk`, `DustEmission`, ...), each after dust attenuation; they sum to the total. Stellar age ranges (`age_ranges=`) are available for the Prospector-α continuity SFH: they are recomputed with FSPS through `age_model=ProspectorAlphaComponents()` (`spased.sources.fsps_components`, needs python-fsps). Passing a `ProspectorAlphaComponents` instead of `sm` gives the older all-FSPS decomposition. `plot_scene_components(..., components=["AGNDisk", ...])` chooses which components are drawn.
+- `pred.pixel_sed(pixel)`: the model pixel's own spectrum (total and per emitter) and band fluxes, before the PSF.
+- `pred.aperture_sed(pixel=..., radius=...)` (or `position=(y, x)` in arcsec): the spectrum summed over the circle (no PSF), the model photometry from each band's model image on its observed pixels, and the observed photometry in the same aperture, so the two are directly comparable.
+
+`plot_scene_sed` and `plot_scene_components(..., components=["AGNDisk", ...])` draw these.
 
 With a `ModelComponents`, emission lines appear in these spectra drawn into the model's wavelength bins, so their synthetic photometry agrees with the fit's. The plotting helpers in `spased.plotting.sed` show these outputs.
 
@@ -568,7 +569,6 @@ spased/
     data/                   # shipped tables (nebular, young stars, DL07, torus)
   sources/
     jax_speculator_basis.py   # legacy emulator-only source (still accepted as sps)
-    fsps_components.py      # FSPS component spectra for component_sed
   config/
     sampling.default.yaml   # every numerical choice of the pipeline, documented
   fitting/

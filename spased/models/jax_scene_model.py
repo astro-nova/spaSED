@@ -13,7 +13,7 @@ from ..priors import SpatialPriorSet
 from .image_geometry import (overlap_matrix_1d as _physical_overlap_matrix_1d,
                              covering_size, resample_flux, resample_psf)
 from ..utils.jax_dtype import float_dtype as _float_dtype
-from ..spectral.base import ModelComponents, pixel_param, is_model_components
+from ..spectral.base import pixel_param, is_model_components
 from ..spectral.speculator import LN_MAGGIES_10PC_OFFSET
 from ..spectral.dust_emission import _nu_weights
 from ..sources.constants import to_cgs_at_10pc, ckms
@@ -745,6 +745,9 @@ def jax_predict_on_grid(theta, sps, n_filters, layout,
 # layout (their single source of truth); these names are kept for importers.
 _build_pixel_block_indices = pixel_block_indices
 _free_shared_indices = free_shared_indices
+
+
+_PARAM_SECTIONS = ("shared", "spatial", "parametric")
 
 
 def _scene_param_sections(components, params):

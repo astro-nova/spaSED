@@ -403,8 +403,8 @@ def load_model(summary=DATA / "summary.json", truth=None):
     model, e.g.
 
         model = load_model()
-        obs = load_observations().prepare(model.pixel_grid)
-        sed = model.component_sed(model.theta, model.components, (30, 30), radius=0.5, observations=obs)
+        pred = model.predict_scene(model.theta, load_observations().prepare(model.pixel_grid))
+        sed = pred.aperture_sed(position=(0.0, 0.0), radius=0.5)     # centred on the quasar
         plot_scene_components(sed)
 
     Built in the current JAX precision: for a run made with --x64, enable x64 before importing spased."""
