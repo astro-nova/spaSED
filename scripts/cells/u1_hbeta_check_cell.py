@@ -11,6 +11,7 @@
 # AGN notebook's setup cells (model with emulator, obs_list, sm). Uncertainties assume independent
 # pixels (M2/M3: the resampled AGN bands carry correlated noise, f ~ 0.6-1.5 per band).
 import pickle, numpy as np
+from photutils.aperture import CircularAperture
 
 assert TAG == "agn"
 WINDOWS, N_STATES, SETTLE, RADIUS = (1, 2, 8), 8, 200, 1.0      # RADIUS in arcsec
@@ -47,7 +48,7 @@ for w in WINDOWS:
         comps, tot = [], []
         for i in idx:
             sed = model.predict_scene(np.asarray(LS[i, 1 + c], float), obs_list, sm).aperture_sed(
-                pixel, RADIUS)
+                CircularAperture((pixel[1], pixel[0]), r=RADIUS / model.pixel_grid.pixel_scale))
             cp = sed["component_phot"]
             comps.append({k: np.asarray(v, float) for k, v in cp.items() if np.ndim(v) == 1})
             tot.append(np.asarray(sed["phot"], float))

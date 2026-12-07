@@ -214,7 +214,7 @@ can supply a spatial field from shared source parameters.
       The current values of a spatial parameter as ``(n_y, n_x)``, or
       ``(n_y, n_x, N)``.
 
-   .. py:method:: predict_scene(theta, observations, sps=None, chunk_size=256)
+   .. py:method:: predict_scene(theta, observations, sps=None, component_breakdown=True, include_dustfree=False, chunk_size=256)
 
       Everything the model predicts at ``theta``, computed once: the full
       spectral model (never the photometry emulator) at every model pixel,
@@ -224,8 +224,16 @@ can supply a spatial field from shared source parameters.
 
       :param theta: One parameter vector ``(ndim,)``; predict draws one at a
          time.
+      :param observations: The :py:class:`~spased.observation.ObservationSet`
+         (prepared on the model grid here).
       :param sps: Default the model's own components; a legacy emulator
          basis gives the total only.
+      :param bool component_breakdown: Keep each emitting component's spectra
+         and images (default); False keeps only the totals.
+      :param bool include_dustfree: Also keep every spectrum without dust
+         attenuation (``spectra_dustfree``, spectra only): other stages (IGM,
+         ...) still applied, dust emission unchanged. Needs a
+         ModelComponents; doubles the memory of the spectra.
       :param int chunk_size: Model pixels evaluated together.
       :returns: A :py:class:`~spased.models.ScenePrediction`.
 
@@ -235,6 +243,7 @@ can supply a spatial field from shared source parameters.
    ``theta``, ``zred``, ``wavelength`` (observed frame, Å), ``components``
    and ``component_types`` (emitter names in model order and their classes),
    ``spectra`` (name -> ``(n_pix, n_wave)`` float32, maggies),
+   ``spectra_dustfree`` (the same without dust attenuation, or None),
    ``fine_images`` (``"total"`` and each component -> ``(n_band, n_y, n_x)``),
    ``images`` (``"total"`` and each component -> each band's image on its
    observed pixels), ``filters``, ``filter_names``, ``filter_wavelength``.
@@ -249,16 +258,18 @@ can supply a spatial field from shared source parameters.
          their wavelength bins), ``phot`` = ``phot_intrinsic`` and
          ``component_phot`` (the pixel's band fluxes), ``zred``, ``filters``,
          ``filter_names``, ``filter_wavelength``, ``pixel``, ``sed_kind`` and
-         ``apply_psf`` (False).
+         ``apply_psf`` (False); with dust-free spectra, ``dustfree`` (name ->
+         spectrum).
 
-   .. py:method:: aperture_sed(pixel=None, radius=None, position=None, apply_psf=True)
+   .. py:method:: aperture_sed(aperture, apply_psf=True)
 
-      A circular aperture, with the observed photometry in the same
-      aperture.
+      An aperture, with the observed photometry in the same aperture.
 
-      :param pixel: Model pixel at the aperture centre, or
-      :param position: the centre ``(y, x)`` in arcsec (grid coordinates).
-      :param float radius: Aperture radius in arcsec.
+      :param aperture: A photutils pixel aperture (circular, elliptical,
+         rectangular, annulus, ...) with one position, in model-grid pixel
+         coordinates ``(x, y)`` (model pixel ``(iy, ix)`` is at ``(ix, iy)``);
+         each band gets the same aperture on the sky, on its own pixels, with
+         exact overlap weights.
       :param bool apply_psf: Model photometry from each band's model image on
          its observed pixels (default), which matches the observed
          photometry; False uses the intrinsic photometry (with a warning).
@@ -266,7 +277,8 @@ can supply a spatial field from shared source parameters.
          model pixels in the circle, no PSF), plus ``phot_obs``,
          ``phot_unc`` (:math:`\sqrt{\sum w^2\sigma^2}`), ``masked_fraction``,
          ``phot_intrinsic`` and, with the PSF, ``phot_model`` (= ``phot``),
-         and ``position``, ``radius``, ``n_pixels``.
+         and ``aperture``, ``aperture_label``, ``position`` (the centre,
+         ``(y, x)`` arcsec), ``n_pixels``.
 
 .. py:function:: rebin_to_pixel_scale(image, psf, new_pixel_scale, pixel_scale, renormalize_psf=True, psf_odd=True)
 

@@ -8,15 +8,14 @@ import numpy as np
 from sedpy.smoothing import smoothspec
 
 from ..utils.stats import weighted_quantile, normalize_weights
-from .reports import (MAGGIE_TO_UJY, _band_colors, _bandpass_strip, _finish_sed_axes,
-                      _plot_observed_points, _sed_figure)
+from .reports import (MAGGIE_TO_UJY, _band_colors, _bandpass_strip, _filter_span,
+                      _finish_sed_axes, _plot_observed_points, _sed_figure)
 
 # SED dictionaries hold wavelengths in AA and fluxes in maggies; the figures
 # show µm and µJy. The conversion happens where values are read from them.
 _AA_TO_UM = 1e-4
 
-__all__ = ["convolve_spec", "to_nufnu", "plot_scene_sed",
-           "plot_scene_components"]
+__all__ = ["convolve_spec", "to_nufnu", "plot_sed", "plot_sed_breakdown"]
 
 
 def convolve_spec(wave, flux, R, minw=1e3, maxw=5e4,
@@ -305,12 +304,12 @@ def _filter_objects(base, filters):
     return filters
 
 
-def _plot_bandpasses(ax, base, filters):
+def _plot_bandpasses(ax, base, filters, upside_down=False):
     """Filter curves in the bandpass strip ``ax``, in the band colours."""
     filters = [f for f in _filter_objects(base, filters)
                if getattr(f, "wave_effective", None) is not None]
     _bandpass_strip(ax, filters, _band_colors([f.wave_effective for f in filters]),
-                    _AA_TO_UM)
+                    _AA_TO_UM, upside_down=upside_down)
 
 
 def _plot_lines(ax, zred, xlim):
@@ -334,14 +333,17 @@ def _title(base):
     return None
 
 
-def _xlim(wave, fwave, pad):
-    valid = np.asarray(fwave, dtype=float)
-    valid = valid[np.isfinite(valid) & (valid > 0)]
-    if valid.size:
-        return valid.min() / pad, valid.max() * pad
-    valid = np.asarray(wave, dtype=float)
-    valid = valid[np.isfinite(valid) & (valid > 0)]
-    return valid.min(), valid.max()
+def _wave_range(base, filters, wave, wave_range):
+    """``wave_range`` [µm], or by default the range where the filters transmit,
+    10% wider at each end (the whole spectrum without filters)."""
+    if wave_range is not None:
+        return tuple(float(v) for v in wave_range)
+    lo, hi = _filter_span(_filter_objects(base, filters), _AA_TO_UM)
+    if np.isfinite(lo) and np.isfinite(hi) and hi > lo > 0:
+        return 0.9 * lo, 1.1 * hi
+    wave = np.asarray(wave, dtype=float)
+    wave = wave[np.isfinite(wave) & (wave > 0)]
+    return float(wave.min()), float(wave.max())
 
 
 def _set_ylim(ax, wave, spectrum, xlim, dynamic_range, points=()):
@@ -375,17 +377,20 @@ def _warn_inconsistent():
         "inconsistent.", UserWarning, stacklevel=3)
 
 
-def plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None,
-                   pad=2.0, label=None, *, weights=None, best_fit=None, N_samples=None,
-                   seed=None, psf_uncorrected=False, apply_psf=None,
-                   filters=None, show_filters=True, bandpass_ax=None,
-                   zred=None, show_lines=True, dynamic_range=1e3):
-    """Plot a pixel or aperture SED with observed and model photometry.
+def plot_sed(sed=None, samples=None, ax=None, residual_ax=None,
+             wave_range=None, label=None, *, weights=None, best_fit=None,
+             N_samples=None, seed=None, psf_uncorrected=False, apply_psf=None,
+             filters=None, show_filters=True, bandpass_position="top", bandpass_ax=None,
+             zred=None, show_lines=True, dynamic_range=1e3):
+    """Plot a pixel or aperture SED with model and observed photometry.
 
     The figure follows :func:`spased.plotting.reports.plot_observed_sed`:
     observed-frame wavelength in µm, flux density in µJy, one colour per band
     (bandpass, observed point and model box), band names, and the bandpasses
-    in a strip below the residuals; the wavelength axis is logarithmic.
+    in a strip (by default above the SED, hanging from the top); the
+    wavelength axis is logarithmic. The observed photometry is the SED's own
+    (an aperture SED has it, a pixel SED does not); the residual panel is
+    drawn only when it is there.
 
     The model is drawn as a single spectrum over the full wavelength range:
     the best fit, or the pointwise posterior median, with a shaded 16–84%
@@ -413,10 +418,11 @@ def plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None,
         None: equal weights. Percentiles are weighted and displayed draws
         are chosen in proportion to their weights.
     ax, residual_ax : matplotlib Axes, optional
-        Existing axes. Both are created when ``ax`` is None; the residual
-        panel is drawn only when observed photometry is available.
-    pad : float
-        Wavelength-axis padding around the filter effective wavelengths.
+        Existing axes. All needed are created when ``ax`` is None; the
+        residual panel is drawn only with observed photometry.
+    wave_range : pair of float, optional
+        Observed-frame wavelength limits in µm. Default: where the filters
+        transmit, 10% wider at each end.
     label : str, optional
         Plot title, defaulting to the pixel and aperture radius.
     best_fit : dict, optional
@@ -437,8 +443,10 @@ def plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None,
     filters : sequence of sedpy filters or names, optional
         Throughput curves; defaults to ``filters`` or ``filter_names`` in sed.
     show_filters : bool
-        Draw the filter curves in a strip below the figure (when ``ax`` is
-        given: in ``bandpass_ax``, if given).
+        Draw the filter curves in a strip (when ``ax`` is given: in
+        ``bandpass_ax``, if given).
+    bandpass_position : {"top", "bottom"}
+        The strip above the SED (upside down) or below everything.
     bandpass_ax : matplotlib Axes, optional
         Existing axes for the filter curves, used with ``ax``.
     zred : float, optional
@@ -462,14 +470,15 @@ def plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None,
     display_base = {**model, **base}
     wave = _source_wave(model, "spectrum")
     fwave = np.asarray(display_base.get("filter_wavelength", []), dtype=float) * _AA_TO_UM
-    xlim = _xlim(wave, fwave, pad)
+    xlim = _wave_range(display_base, filters, wave, wave_range)
     apply_psf = _resolve_apply_psf(model, base, apply_psf, psf_uncorrected)
     has_obs = ("phot_obs" in display_base and "phot_unc" in display_base and
                fwave.size > 0)
     if has_obs and not apply_psf:
         _warn_inconsistent()
     if ax is None:
-        _, ax, panels, bandpass_ax = _sed_figure(int(has_obs), bandpasses=show_filters)
+        _, ax, panels, bandpass_ax = _sed_figure(int(has_obs), bandpasses=show_filters,
+                                                 bandpass_position=bandpass_position)
         residual_ax = panels[0] if has_obs else None
     panels = [residual_ax] if has_obs and residual_ax is not None else []
     ax.set_xscale("log")
@@ -515,10 +524,12 @@ def plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None,
     ax.set_xlim(*xlim)
     _set_ylim(ax, wave, spectrum, xlim, dynamic_range, limits)
     if show_filters and bandpass_ax is not None:
-        _plot_bandpasses(bandpass_ax, display_base, filters)
+        _plot_bandpasses(bandpass_ax, display_base, filters,
+                         upside_down=bandpass_position == "top")
     if show_lines:
         _plot_lines(ax, display_base.get("zred") if zred is None else zred, xlim)
-    _finish_sed_axes(ax, panels, bandpass_ax if show_filters else None)
+    _finish_sed_axes(ax, panels, bandpass_ax if show_filters else None,
+                     bandpass_position=bandpass_position)
     title = _title(display_base) if label is None else label
     if title is not None:
         ax.set_title(title)
@@ -593,19 +604,19 @@ def _component_styles(sed, components, component_colors):
     return [_TOTAL_STYLE, *styles]
 
 
-def plot_scene_components(sed=None, ax=None, residual_ax=None,
-                          wave_range=(0.1, 30.0), dynamic_range=1e4,
-                          label=None, *, components=None,
-                          component_colors=None, samples=None, weights=None,
-                          best_fit=None, N_samples=None, seed=None,
-                          psf_uncorrected=False, apply_psf=None,
-                          show_component_phot=False, filters=None,
-                          show_filters=True, bandpass_ax=None, zred=None,
-                          show_lines=True, show_dustfree=None):
+def plot_sed_breakdown(sed=None, ax=None, residual_ax=None,
+                       wave_range=None, dynamic_range=1e4,
+                       label=None, *, components=None,
+                       component_colors=None, samples=None, weights=None,
+                       best_fit=None, N_samples=None, seed=None,
+                       psf_uncorrected=False, apply_psf=None,
+                       show_component_phot=False, filters=None,
+                       show_filters=True, bandpass_position="top", bandpass_ax=None,
+                       zred=None, show_lines=True, show_dustfree=None):
     """Plot a pixel or aperture SED split into its emitting components.
 
-    The layout and units follow :func:`plot_scene_sed` (µm, µJy, band
-    colours and names, bandpass strip at the bottom).
+    The layout and units follow :func:`plot_sed` (µm, µJy, band colours and
+    names, the bandpass strip; residuals only with observed photometry).
 
     The components are the spectral model's emitters (``SSPStars``,
     ``NebularLines``, ``QSOGenAGN``, ``DustEmission``, ...), each after all
@@ -615,7 +626,7 @@ def plot_scene_components(sed=None, ax=None, residual_ax=None,
     draws of the total are also shown. Spectra are the physical pixel or
     aperture sums (no PSF); ``apply_psf`` selects only the photometry.
     Observed photometry, model photometry of the total and the residual
-    panel follow :func:`plot_scene_sed`.
+    panel follow :func:`plot_sed`.
 
     Parameters
     ----------
@@ -629,8 +640,9 @@ def plot_scene_components(sed=None, ax=None, residual_ax=None,
         ``residual_ax`` shows chi residuals of the total photometry when
         observed photometry is present (with samples, each with the model's
         16-84% range in chi units as an error bar in its band colour).
-    wave_range : pair of float
-        Observed-frame wavelength limits in µm.
+    wave_range : pair of float, optional
+        Observed-frame wavelength limits in µm. Default: where the filters
+        transmit, 10% wider at each end.
     dynamic_range : float
         Lower flux limit is the total spectrum peak divided by this value.
     label : str, optional
@@ -665,8 +677,10 @@ def plot_scene_components(sed=None, ax=None, residual_ax=None,
     filters : sequence of sedpy filters or names, optional
         Throughput curves; defaults to the SED's filters.
     show_filters : bool
-        Draw the filter curves in a strip below the figure (when ``ax`` is
-        given: in ``bandpass_ax``, if given).
+        Draw the filter curves in a strip (when ``ax`` is given: in
+        ``bandpass_ax``, if given).
+    bandpass_position : {"top", "bottom"}
+        The strip above the SED (upside down) or below everything.
     bandpass_ax : matplotlib Axes, optional
         Existing axes for the filter curves, used with ``ax``.
     zred : float, optional
@@ -697,6 +711,7 @@ def plot_scene_components(sed=None, ax=None, residual_ax=None,
     display_base = {**model, **base}
     wave = _source_wave(model)
     fwave = np.asarray(display_base.get("filter_wavelength", []), dtype=float) * _AA_TO_UM
+    wave_range = _wave_range(display_base, filters, wave, wave_range)
     apply_psf = _resolve_apply_psf(model, base, apply_psf, psf_uncorrected)
     has_obs = ("phot_obs" in display_base and "phot_unc" in display_base and
                fwave.size > 0)
@@ -705,7 +720,8 @@ def plot_scene_components(sed=None, ax=None, residual_ax=None,
     if ax is None:
         # wider and taller than the observed SED: many curves and a long legend
         _, ax, panels, bandpass_ax = _sed_figure(int(has_obs), bandpasses=show_filters,
-                                                 width=9.0, main_height=3.6)
+                                                 width=9.0, main_height=3.6,
+                                                 bandpass_position=bandpass_position)
         residual_ax = panels[0] if has_obs else None
     panels = [residual_ax] if has_obs and residual_ax is not None else []
     ax.set_xscale("log")
@@ -786,11 +802,13 @@ def plot_scene_components(sed=None, ax=None, residual_ax=None,
     if total is not None:
         _set_ylim(ax, wave, total, wave_range, dynamic_range, limits)
     if show_filters and bandpass_ax is not None:
-        _plot_bandpasses(bandpass_ax, display_base, filters)
+        _plot_bandpasses(bandpass_ax, display_base, filters,
+                         upside_down=bandpass_position == "top")
     if show_lines:
         _plot_lines(ax, display_base.get("zred") if zred is None else zred,
                     wave_range)
-    _finish_sed_axes(ax, panels, bandpass_ax if show_filters else None)
+    _finish_sed_axes(ax, panels, bandpass_ax if show_filters else None,
+                     bandpass_position=bandpass_position)
     title = _title(display_base) if label is None else label
     if title is not None:
         ax.set_title(title)

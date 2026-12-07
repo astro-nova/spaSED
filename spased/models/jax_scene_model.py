@@ -2292,7 +2292,7 @@ class Model:
     # The prediction at one parameter state (spectra, fine and coarse images)
     # ------------------------------------------------------------------
 
-    def predict_scene(self, theta, observations, sps=None, component_breakdown=True,
+    def predict_scene(self, theta, observations, sps=None, component_breakdown=False,
                       include_dustfree=False, chunk_size=256):
         """Everything the model predicts at ``theta``, computed once.
 

@@ -45,7 +45,7 @@ The model
 
       Ordered dicts of :py:class:`Parameter` declarations.
 
-   .. py:method:: evaluate(params, n_pix=None, xp=None, return_channels=False)
+   .. py:method:: evaluate(params, n_pix=None, xp=None, return_channels=False, dustfree=False)
 
       Evaluate every pixel.
 
@@ -54,6 +54,10 @@ The model
       :param int n_pix: Number of pixels (inferred if omitted).
       :param xp: ``numpy`` or ``jax.numpy``, overriding the backend.
       :param bool return_channels: Also return each channel after all stages.
+      :param bool dustfree: Also return each channel without dust attenuation
+         (``dustfree_channels``): every stage's change is applied as its
+         ratio new / old except a stage's with ``attenuates_dust``
+         (:py:class:`DustAttenuation`); other stages still apply.
       :returns: A :py:class:`SpectralOutput`.
 
    .. py:method:: spectrum(params, n_pix=None, line_sigma_kms=100.0, wave=None)
@@ -125,6 +129,11 @@ The model
    .. py:attribute:: channels
 
       Per-channel arrays (with ``return_channels``).
+
+   .. py:attribute:: dustfree_channels
+
+      Per-channel arrays without dust attenuation, linear (with
+      ``dustfree``).
 
    .. py:attribute:: quantities
 

@@ -34,7 +34,7 @@ is described in :doc:`/guide/results/index` and :doc:`/guide/results/seds`.
    :returns: ``(ax, residual_ax)``; ``residual_ax`` is None without observed
       photometry.
 
-.. py:function:: plot_scene_components(sed=None, ax=None, residual_ax=None, wave_range=(0.1, 30.0), dynamic_range=1e4, label=None, *, components=None, component_colors=None, samples=None, weights=None, best_fit=None, N_samples=None, seed=None, psf_uncorrected=False, apply_psf=None, show_component_phot=False, filters=None, show_filters=True, bandpass_ax=None, zred=None, show_lines=True)
+.. py:function:: plot_scene_components(sed=None, ax=None, residual_ax=None, wave_range=(0.1, 30.0), dynamic_range=1e4, label=None, *, components=None, component_colors=None, samples=None, weights=None, best_fit=None, N_samples=None, seed=None, psf_uncorrected=False, apply_psf=None, show_component_phot=False, filters=None, show_filters=True, bandpass_ax=None, zred=None, show_lines=True, show_dustfree=None)
 
    Plot a pixel or aperture SED split into the spectral model's emitters
    (``SSPStars``, ``NebularLines``, ``QSOGenAGN``, ...), which add up to the
@@ -53,6 +53,9 @@ is described in :doc:`/guide/results/index` and :doc:`/guide/results/seds`.
    :param dict component_colors: Colours overriding the defaults, keyed like
       ``components``.
    :param weights: Posterior weight of each draw (None: equal).
+   :param show_dustfree: Draw each component without dust attenuation as a
+      dashed line (from ``predict_scene(..., include_dustfree=True)``); None:
+      when the SED has them.
    :param wave_range: Observed-frame wavelength limits in µm.
 
    :returns: ``(ax, residual_ax)``; ``residual_ax`` is None without observed

@@ -29,6 +29,13 @@ model pixel, in the forward model's usual order, and keeps:
 * ``pred.images``: those images through each band's PSF and pixels, i.e. the
   model images the likelihood compares with the data.
 
+Two options change what is kept: ``component_breakdown=False`` keeps only the
+totals (less memory), and ``include_dustfree=True`` also keeps every spectrum
+without dust attenuation (``pred.spectra_dustfree``; spectra only, no images):
+the same model with the dust attenuation left out, every other stage (IGM, ...)
+still applied, dust emission unchanged, and a channel attenuated by its own
+emitter left attenuated.
+
 The SEDs below only sum these arrays, so any number of pixels and apertures
 costs one model evaluation. The prediction holds :math:`n_{\rm pix} \times
 n_{\rm wave}` single-precision values per component (about 70 MB for 3600
@@ -57,18 +64,26 @@ An aperture
 
 .. code-block:: python
 
-   ap = pred.aperture_sed(pixel=(20, 20), radius=0.3)   # or position=(y, x) in arcsec
+   from photutils.aperture import CircularAperture
+
+   # model-grid pixel coordinates (x, y): model pixel (iy, ix) is at (ix, iy)
+   aperture = CircularAperture((20, 20), r=0.3 / model.pixel_grid.pixel_scale)
+   ap = pred.aperture_sed(aperture)
    ap["phot_obs"], ap["phot_unc"]     # observed aperture photometry and its uncertainty
    ap["phot_model"]                   # the same aperture on each band's model image
    ap["spectrum"]                     # the model spectrum summed over the aperture
    ap["phot_intrinsic"]               # the filter projection of that spectrum
+   ap["dustfree"]                     # with include_dustfree: each spectrum without dust
 
-``radius`` is in arcseconds. The model photometry is the aperture sum of each
-band's model image on its observed pixels (exact pixel-area weights, the
-observed mask), so it includes the light the PSF scatters into the aperture
-and loses the light scattered out, just as the observed photometry does.
-``ap["spectrum"]`` is the physical spectrum of the model pixels inside the
-circle, with no PSF: for a small aperture in a band with a broad PSF (or a
+Any photutils pixel aperture works (circular, elliptical, rectangular,
+annulus, ...), with a single position, in model-grid pixel coordinates. Each
+band gets the same aperture on the sky, mapped onto its own pixels (pixel
+scale and offset), with photutils' exact pixel-overlap weights. The model
+photometry is the aperture sum of each band's model image on its observed
+pixels (with the observed mask), so it includes the light the PSF scatters
+into the aperture and loses the light scattered out, just as the observed
+photometry does. ``ap["spectrum"]`` is the physical spectrum of the model
+pixels inside the aperture, with no PSF: for a small aperture in a band with a broad PSF (or a
 point source), ``phot_model`` lies below it, and ``phot_model`` is the one to
 compare with the data. ``ap["masked_fraction"]`` gives, per band, the
 fraction of the aperture on masked pixels; no correction fills them.
@@ -87,13 +102,14 @@ same with every emitter:
    from spased.plotting.sed import plot_scene_sed, plot_scene_components
 
    draws = fit.export(equal_weight=True, n=100, seed=1)["theta"]
-   seds = [model.predict_scene(t, obs).aperture_sed(pixel=(20, 20), radius=0.3)
-           for t in draws]
+   seds = [model.predict_scene(t, obs).aperture_sed(aperture) for t in draws]
 
    ax, residual_ax = plot_scene_sed(samples=seds, N_samples=10)
    ax, residual_ax = plot_scene_components(samples=seds)
 
-The percentiles use all the samples you pass; ``N_samples`` only sets how many
+With dust-free spectra, ``plot_scene_components`` also draws each component
+without dust as a dashed line (``show_dustfree``). The percentiles use all the
+samples you pass; ``N_samples`` only sets how many
 individual draws are drawn. The shaded band is the uncertainty of the model
 prediction, not a new realisation of the observational noise. Use draws
 rather than the per-parameter median: the median parameter vector is not a

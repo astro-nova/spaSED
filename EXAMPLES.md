@@ -574,7 +574,8 @@ wave, spec = sm.spectrum(model.params, n_pix=grid.n_pix)  # continuum + lines dr
 ```python
 pred = model.predict_scene(theta, obs)
 sed = pred.pixel_sed((20, 20))                      # the model pixel itself, before the PSF
-ap = pred.aperture_sed(pixel=(20, 20), radius=0.3)  # or position=(y, x) in arcsec
+from photutils.aperture import CircularAperture   # any photutils pixel aperture, model-grid pixels (x, y)
+ap = pred.aperture_sed(CircularAperture((20, 20), r=0.3 / grid.pixel_scale))
 print(ap["phot_model"], ap["phot_obs"], ap["phot_unc"])
 print(ap["components"])          # e.g. ['stellar', 'nebular_lines', 'nebular_continuum', ...]
 

@@ -29,9 +29,11 @@ bin's width in frequency), so that the filter projection of the displayed
 spectrum reproduces the delta-function line photometry of the fit whenever the
 transmission is smooth over one bin.
 
-For an aperture, :math:`a_b` holds the fraction of each observed pixel of band
-:math:`b` inside the circle (the exact circle–pixel overlap, from photutils)
-times the mask. The observed photometry and its uncertainty are
+An aperture is any photutils pixel aperture, given in model-grid pixels; each
+band gets the same aperture on the sky, mapped onto its own pixels through a
+WCS of each grid (pixel scale and offset, one common tangent point). For band
+:math:`b`, :math:`a_b` holds the fraction of each observed pixel inside the
+aperture (photutils' exact overlap) times the mask. The observed photometry and its uncertainty are
 
 .. math::
 
@@ -39,11 +41,11 @@ times the mask. The observed photometry and its uncertainty are
    \Bigl(\sum_i a_{b,i}^2\, \sigma_{b,i}^2\Bigr)^{1/2} ,
 
 the latter for independent pixels: it is the uncertainty of that weighted sum,
-so a pixel half inside the circle contributes a quarter of its variance. The
+so a pixel half inside the aperture contributes a quarter of its variance. The
 matching model photometry is the same sum over the model image,
 :math:`a_b^{\mathsf T}\hat d_b`, so it includes the light the PSF scatters into
 the aperture and loses the light scattered out, as the data do. The aperture
 spectrum is the sum of the pixel spectra with weights equal to the fraction of
-each *model* pixel inside the circle, with no PSF; its filter projection is the
+each *model* pixel inside the aperture, with no PSF; its filter projection is the
 intrinsic aperture photometry. All of these are sums over arrays computed once,
 so any number of apertures costs one evaluation of the model.

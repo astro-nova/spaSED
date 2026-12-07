@@ -212,25 +212,40 @@ def _band_colors(wave):
     return np.clip(colors, 0.0, None)
 
 
-def _sed_figure(n_panels=0, bandpasses=True, width=_SED_WIDTH, main_height=_SED_MAIN):
-    """Figure with the SED axes (``main_height`` in) above ``n_panels`` panels and
-    the bandpass strip (0.9 in each), all sharing x. Returns ``fig, ax, panels,
-    strip`` (``strip`` None without bandpasses)."""
-    n_low = n_panels + int(bandpasses)
-    height = main_height + _SED_PANEL * n_low
+def _sed_figure(n_panels=0, bandpasses=True, width=_SED_WIDTH, main_height=_SED_MAIN,
+                bandpass_position="bottom"):
+    """Figure with the SED axes (``main_height`` in) above ``n_panels`` panels
+    (0.9 in each), and the bandpass strip (0.9 in) at the bottom or on top, all
+    sharing x and without gaps. Returns ``fig, ax, panels, strip`` (``strip``
+    None without bandpasses)."""
+    if bandpass_position not in ("top", "bottom"):
+        raise ValueError("bandpass_position must be 'top' or 'bottom'")
+    top = bandpasses and bandpass_position == "top"
+    rows = ((["strip"] if top else []) + ["main"] + ["panel"] * n_panels
+            + (["strip"] if bandpasses and not top else []))
+    size = {"strip": _SED_PANEL, "panel": _SED_PANEL, "main": main_height}
+    height = sum(size[r] for r in rows)
     fig = plt.figure(figsize=(width, height))
-    ax = fig.add_axes([0, _SED_PANEL * n_low / height, 1, main_height / height])
-    strip = (fig.add_axes([0, 0, 1, _SED_PANEL / height], sharex=ax) if bandpasses
-             else None)
-    panels = [fig.add_axes([0, _SED_PANEL * (n_low - 1 - k) / height, 1,
-                            _SED_PANEL / height], sharex=ax) for k in range(n_panels)]
+    y, place = height, []                       # rows from the top down
+    for r in rows:
+        y -= size[r]
+        place.append((r, y))
+    main_y = next(y for r, y in place if r == "main")
+    ax = fig.add_axes([0, main_y / height, 1, main_height / height])
+    strip, panels = None, []
+    for r, y in place:
+        if r == "strip":
+            strip = fig.add_axes([0, y / height, 1, _SED_PANEL / height], sharex=ax)
+        elif r == "panel":
+            panels.append(fig.add_axes([0, y / height, 1, _SED_PANEL / height], sharex=ax))
     return fig, ax, panels, strip
 
 
-def _bandpass_strip(ax, filters, colors, wave_scale=1e-4):
+def _bandpass_strip(ax, filters, colors, wave_scale=1e-4, upside_down=False):
     """Each filter's throughput scaled to a peak of 0.85, filled, in its band
     colour; filter wavelengths [AA] times ``wave_scale`` (µm, divided by 1 + z
-    in the rest frame)."""
+    in the rest frame). ``upside_down``: hanging from the top, for a strip
+    above the SED."""
     for f, color in zip(filters, colors):
         w = np.asarray(f.wavelength, dtype=float) * wave_scale
         t = np.asarray(f.transmission, dtype=float)
@@ -240,9 +255,9 @@ def _bandpass_strip(ax, filters, colors, wave_scale=1e-4):
         w, t = w[ok], 0.85 * t[ok] / t[ok].max()
         ax.fill_between(w, t, alpha=0.1, color=color)
         ax.plot(w, t, lw=0.5, color=color)
-    ax.set_ylim(0, 0.99)
+    ax.set_ylim((0.99, 0) if upside_down else (0, 0.99))
     ax.set_facecolor("#f5f5f5")
-    ax.spines["top"].set_visible(False)
+    ax.spines["bottom" if upside_down else "top"].set_visible(False)
     ax.tick_params(left=False, labelleft=False)
 
 
@@ -282,21 +297,26 @@ def _sed_ylim(*values):
     return (v.min() * 0.8, v.max() * 1.5) if v.size else (None, None)
 
 
-def _finish_sed_axes(ax, panels, strip, frame="Observed", freq_axis=False):
+def _finish_sed_axes(ax, panels, strip, frame="Observed", freq_axis=False,
+                     bandpass_position="bottom"):
     """Labels, ticks and spines of an SED figure; ``frame`` is "Observed" or
     "Rest"; ``freq_axis`` adds the frequency on top. Only the bottom axes keep
     x ticks; the SED axes run into the strip without a line when nothing lies
-    between them."""
-    bottom = strip if strip is not None else panels[-1] if panels else ax
+    between them (always for a strip on top)."""
+    top = strip is not None and bandpass_position == "top"
+    bottom = (panels[-1] if panels else ax) if top or strip is None else strip
     for upper in (ax, *panels):
         if upper is not bottom:
             upper.tick_params(bottom=False, labelbottom=False)
-    if strip is not None and not panels:
+    if top:
+        strip.tick_params(bottom=False, labelbottom=False)
+        ax.spines["top"].set_visible(False)
+    elif strip is not None and not panels:
         ax.spines["bottom"].set_visible(False)
     ax.set_ylabel(r"Flux [$\mu$Jy]")
     bottom.set_xlabel(rf"{frame}-frame wavelength [$\mu$m]", labelpad=7)
     if freq_axis:
-        secax = ax.secondary_xaxis("top", functions=(_um_to_mhz, _um_to_mhz))
+        secax = (strip if top else ax).secondary_xaxis("top", functions=(_um_to_mhz, _um_to_mhz))
         secax.set_xlabel(f"{frame} frequency [MHz]", labelpad=7)
         secax.set_xscale("log")
 

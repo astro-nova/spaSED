@@ -402,9 +402,11 @@ def load_model(summary=DATA / "summary.json", truth=None):
     logmass map; default: next to the summary). ``model.theta`` is the truth and ``model.components`` the spectral
     model, e.g.
 
+        from photutils.aperture import CircularAperture
         model = load_model()
         pred = model.predict_scene(model.theta, load_observations())
-        sed = pred.aperture_sed(position=(0.0, 0.0), radius=0.5)     # centred on the quasar
+        centre = (0.5 * (model.pixel_grid.n_x - 1), 0.5 * (model.pixel_grid.n_y - 1))   # the quasar
+        sed = pred.aperture_sed(CircularAperture(centre, r=0.5 / model.pixel_grid.pixel_scale))
         plot_scene_components(sed)
 
     Built in the current JAX precision: for a run made with --x64, enable x64 before importing spased."""
