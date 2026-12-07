@@ -23,7 +23,8 @@ Outputs (default ./data/):
                             Load as an ObservationSet with `load_observations()` (this module).
   truth.fits                parameter maps (LOGMASS, MASS_SOURCE1/2, LOG_LAGN_5500; shared values in the header) and
                             the pre-PSF model-grid images <band>_MODEL_GRID / _HOST_GRID / _QSO_GRID
-  summary.json              configuration, model, per-band depths, noise, magnitudes and S/N diagnostics
+  summary.json              configuration, model, per-band depths, noise, magnitudes and S/N diagnostics;
+                            `load_model()` (this module) rebuilds the true scene model from it and truth.fits
   thumbnails.png            with --plot
 
 Run on the GPU server (needs the FSPS SSP table in $SPASED_DATA):  python generate_mock.py [--seed N] [--plot]
@@ -353,7 +354,75 @@ def euclid_vis_zeropoint(bands):
 
 
 # =====================================================================================================================
-# Main
+# Model and data loaders
+
+def build_model(zred, stellar, quasar, gas_logu, nebular_exclude, grid_n, pixel_scale, logmass, quasar_centre_px):
+    """The scene model of the mock: the spectral components and parameters of the truth, ``logmass`` (model-grid
+    map, log10 Msun per pixel) free, the quasar's total luminosity free at ``quasar["log_lagn_5500"]``, its centre
+    ``quasar_centre_px`` (y, x model pixels) fixed. ``model.theta`` is the truth."""
+    from spased import priors
+    from spased.models import Model, PixelGrid
+    from spased.spectral import (ModelComponents, SSPStars, DelayedTauSFH, NebularLines, NebularContinuum,
+                                 DustAttenuation, Screen, QSOGenAGN, IGMAbsorption)
+    sm = ModelComponents(
+        [SSPStars(basis="ssp", sfh=DelayedTauSFH()),                   # full table resolution
+         NebularLines(exclude=list(nebular_exclude) or None),
+         NebularContinuum(),
+         QSOGenAGN(),
+         DustAttenuation("calzetti", birth="ratio", screens={"agn": Screen("dust4", "temple21_qso")}),
+         IGMAbsorption()],
+        param_ties={"gas_logz": "logzsol"})
+    T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)                 # wide: lets the script switch components
+    params = {
+        "shared": {
+            "zred": {"init": zred},
+            "tage": {"init": stellar["tage"]},
+            "tau": {"init": stellar["tau"]},
+            "logzsol": {"init": stellar["logzsol"]},
+            "dust2": {"init": stellar["dust2"]},
+            "dust_ratio": {"init": stellar["dust_ratio"]},
+            "dust4": {"init": quasar["dust4"]},
+            "gas_logu": {"init": gas_logu},
+            "igm_factor": {"init": 1.0},
+        },
+        "spatial": {
+            "logmass": {"free": True, "init": np.asarray(logmass, dtype=float), "prior": T(-30.0, 30.0)},
+        },
+        "parametric": {"log_lagn_5500": {"model": "point", "model_params": {
+            "total": {"free": True, "init": quasar["log_lagn_5500"], "prior": T(-30.0, 30.0)},
+            "yc": {"free": False, "init": float(quasar_centre_px[0])},
+            "xc": {"free": False, "init": float(quasar_centre_px[1])}}}},
+    }
+    grid = PixelGrid(n_x=grid_n, n_y=grid_n, pixel_scale=pixel_scale)
+    return Model(sm, params, grid, verbose=False)
+
+
+def load_model(summary=DATA / "summary.json", truth=None):
+    """The mock's true scene model from a run's ``summary.json`` (its configuration) and ``truth.fits`` (the
+    logmass map; default: next to the summary). ``model.theta`` is the truth and ``model.components`` the spectral
+    model, e.g.
+
+        model = load_model()
+        obs = load_observations().prepare(model.pixel_grid)
+        sed = model.component_sed(model.theta, model.components, (30, 30), radius=0.5, observations=obs)
+        plot_scene_components(sed)
+
+    Built in the current JAX precision: for a run made with --x64, enable x64 before importing spased."""
+    from astropy.io import fits
+    summary = Path(summary)
+    with open(summary) as fh:
+        c = json.load(fh)["config"]
+    truth = summary.parent / "truth.fits" if truth is None else Path(truth)
+    with fits.open(truth) as h:
+        logmass = np.asarray(h["LOGMASS"].data, dtype=float)
+    if c.get("x64"):
+        import jax
+        if not jax.config.jax_enable_x64:
+            warnings.warn("the mock was made in float64 (--x64); this model is evaluated in float32")
+    return build_model(c["zred"], c["stellar"], c["quasar"], c["gas_logu"], c["nebular_exclude"],
+                       c["grid"]["n"], c["grid"]["pixel_scale"], logmass, c["quasar_centre_px"])
+
+
 def load_observations(obs_dir=DATA / "observations", filter_dir=DATA / "filters", **band_kwargs):
     """ObservationSet from the per-band FITS files (band order of `band_list`; extra kwargs go to add_band,
     e.g. error_floor=0.02)."""
@@ -377,6 +446,8 @@ def load_observations(obs_dir=DATA / "observations", filter_dir=DATA / "filters"
 
 
 # =====================================================================================================================
+# Main
+# =====================================================================================================================
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -394,12 +465,8 @@ def main():
         jax.config.update("jax_enable_x64", True)
     from astropy.io import fits
     from sedpy.observate import Filter
-    from spased import priors
-    from spased.models import Model, PixelGrid
     from spased.observation import ObservationSet
-    from spased.spectral import (ModelComponents, SSPStars, DelayedTauSFH, NebularLines, NebularContinuum,
-                                 DustAttenuation, Screen, QSOGenAGN, IGMAbsorption, luminosity_distance_mpc,
-                                 age_of_universe_yr)
+    from spased.spectral import luminosity_distance_mpc, age_of_universe_yr
 
     args.outdir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(args.seed)
@@ -414,7 +481,6 @@ def main():
         raise ValueError("tage exceeds the age of the universe")
     kpc_per_px = kpc_per_arcsec * MODEL_SCALE
     c0 = 0.5 * (GRID_N - 1)
-    grid = PixelGrid(n_x=GRID_N, n_y=GRID_N, pixel_scale=MODEL_SCALE)
 
     mass_maps, sersic_info = {}, {}
     for name, s in SOURCES.items():
@@ -464,36 +530,8 @@ def main():
         b["shape"] = (int(round(ratio)),) * 2
 
     # ---------------------------------------------------------------- spectral model and scene
-    sm = ModelComponents(
-        [SSPStars(basis="ssp", sfh=DelayedTauSFH()),                   # full table resolution
-         NebularLines(exclude=NEBULAR_EXCLUDE or None),
-         NebularContinuum(),
-         QSOGenAGN(),
-         DustAttenuation("calzetti", birth="ratio", screens={"agn": Screen("dust4", "temple21_qso")}),
-         IGMAbsorption()],
-        param_ties={"gas_logz": "logzsol"})
-    T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)                 # wide: lets the script switch components
-    params = {
-        "shared": {
-            "zred": {"init": ZRED},
-            "tage": {"init": STELLAR["tage"]},
-            "tau": {"init": STELLAR["tau"]},
-            "logzsol": {"init": STELLAR["logzsol"]},
-            "dust2": {"init": STELLAR["dust2"]},
-            "dust_ratio": {"init": STELLAR["dust_ratio"]},
-            "dust4": {"init": QUASAR["dust4"]},
-            "gas_logu": {"init": GAS_LOGU},
-            "igm_factor": {"init": 1.0},
-        },
-        "spatial": {
-            "logmass": {"free": True, "init": logmass, "prior": T(-30.0, 30.0)},
-        },
-        "parametric": {"log_lagn_5500": {"model": "point", "model_params": {
-            "total": {"free": True, "init": QUASAR["log_lagn_5500"], "prior": T(-30.0, 30.0)},
-            "yc": {"free": False, "init": qso_yc},
-            "xc": {"free": False, "init": qso_xc}}}},
-    }
-    model = Model(sm, params, grid, verbose=False)
+    model = build_model(ZRED, STELLAR, QUASAR, GAS_LOGU, NEBULAR_EXCLUDE, GRID_N, MODEL_SCALE, logmass,
+                        (qso_yc, qso_xc))
     print(model)
 
     # placeholder observations on the final geometry (data enter only after the prediction)
@@ -502,7 +540,7 @@ def main():
         placeholder.add_band(name=b["name"], image=np.zeros(b["shape"]), uncertainty=np.ones(b["shape"]),
                              psf=b["psf"], filter=b["filter"], pixel_scale=b["pixel_scale"],
                              psf_supersampling=b["psf_supersampling"], flux_unit="maggies")
-    obs_list = placeholder.prepare(grid)
+    obs_list = placeholder.prepare(model.pixel_grid)
 
     theta = np.asarray(model.theta, dtype=float)
     i_mass = model.theta_index["logmass"]

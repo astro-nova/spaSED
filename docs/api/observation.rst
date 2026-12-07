@@ -32,12 +32,14 @@ Observations
 
    .. py:method:: plot_thumbnails(subplot_size=2, vmin_mags=24.1, vmax_mags=30.9, vmin_snr=0, vmax_snr=99)
                   plot_psfs(filters=None)
-                  plot_sed(aperture=None, show_bandpasses=True)
+                  plot_sed(rest_frame=True, zred=None, aperture=None, freq_axis=False)
 
       AB magnitude and S/N per pixel of every band (PSF FWHM ellipse from
       second moments, total magnitude, arcsec/pixel and, with ``zred``,
-      kpc/pixel; returns the axes); PSFs; observed photometry with bandpasses (a preview before the model
-      footprint is fixed).
+      kpc/pixel; returns the axes); PSFs; observed photometry with bandpasses, in µJy against rest-frame (at ``zred``,
+      default the set's ``zred``) or observed-frame wavelength in µm, optionally
+      with the frequency on top (a preview before the model footprint is fixed;
+      returns the figure).
 
    .. py:method:: aperture_photometry(name, height=None, width=None, center=(0.0, 0.0))
                   mask(name)

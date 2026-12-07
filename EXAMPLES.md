@@ -62,7 +62,7 @@ obs.add_band(name="f158", image=..., uncertainty=..., psf=..., filter=roman_f158
 ```python
 obs.plot_thumbnails()     # AB mag and S/N per pixel per band, PSF FWHM, total magnitudes
 obs.plot_psfs()
-obs.plot_sed()            # whole-image photometry: a preview only
+obs.plot_sed(rest_frame=False)   # whole-image photometry: a preview only (rest frame: zred=)
 ```
 
 The scene model checks the geometry when the observations are prepared: each image must cover exactly the model's footprint. If an image deliberately covers a different area (a model halo around the data, or a cropped image), pass `allow_partial_overlap=True`. The current geometry supports aligned axes and offsets, not rotations or distortions, and the likelihood assumes independent Gaussian pixel noise.

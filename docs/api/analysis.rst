@@ -10,13 +10,17 @@ is described in :doc:`/guide/results/index` and :doc:`/guide/results/seds`.
 
 .. py:module:: spased.plotting.sed
 
-.. py:function:: plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None, pad=2.0, label=None, *, best_fit=None, N_samples=None, seed=None, psf_uncorrected=False, apply_psf=None, filters=None, show_filters=True, filter_height=0.15, zred=None, show_lines=True, dynamic_range=1e3)
+.. py:function:: plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None, pad=2.0, label=None, *, best_fit=None, N_samples=None, seed=None, psf_uncorrected=False, apply_psf=None, filters=None, show_filters=True, bandpass_ax=None, zred=None, show_lines=True, dynamic_range=1e3)
 
    Plot a pixel or aperture SED (from
    :py:meth:`~spased.models.jax_scene_model.Model.pixel_sed` or
    :py:meth:`~spased.models.jax_scene_model.Model.aperture_sed`):
    the model spectrum, model and observed photometry, filter curves, line
-   markers and a :math:`\chi` residual panel.
+   markers and a :math:`\chi` residual panel. Same look as
+   :py:meth:`~spased.observation.observation_set.ObservationSet.plot_sed`:
+   observed-frame wavelength in µm (log axis), flux density in µJy, one
+   colour and a name label per band, the filter curves in a strip below
+   (in ``bandpass_ax`` when ``ax`` is given).
 
    :param sed: One SED, or a dict with the observations and metadata.
    :param samples: SEDs at posterior draws; their 16/50/84 percentiles are
@@ -30,7 +34,7 @@ is described in :doc:`/guide/results/index` and :doc:`/guide/results/seds`.
    :returns: ``(ax, residual_ax)``; ``residual_ax`` is None without observed
       photometry.
 
-.. py:function:: plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True, wave_range=(1e3, 3e5), dynamic_range=1e4, label=None, *, components=None, component_colors=None, samples=None, best_fit=None, N_samples=None, seed=None, residual_ax=None, psf_uncorrected=False, apply_psf=None, show_component_phot=False, filters=None, show_filters=True, filter_height=0.15, zred=None, show_lines=True)
+.. py:function:: plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True, wave_range=(0.1, 30.0), dynamic_range=1e4, label=None, *, components=None, component_colors=None, samples=None, best_fit=None, N_samples=None, seed=None, residual_ax=None, psf_uncorrected=False, apply_psf=None, show_component_phot=False, filters=None, show_filters=True, bandpass_ax=None, zred=None, show_lines=True)
 
    Plot the physical decomposition from
    :py:meth:`~spased.models.jax_scene_model.Model.component_sed`:
@@ -51,6 +55,7 @@ is described in :doc:`/guide/results/index` and :doc:`/guide/results/seds`.
    :param dict component_colors: Colours overriding the defaults, keyed like
       ``components``.
    :param bool show_age_bins: Draw the age ranges, when the SED has them.
+   :param wave_range: Observed-frame wavelength limits in µm.
 
    :returns: ``(ax, ratio_ax)``; ``ratio_ax`` is None without the emulator
       comparison. The residual axes are available as
