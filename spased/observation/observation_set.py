@@ -295,24 +295,27 @@ class ObservationSet:
         from ..plotting.reports import plot_psfs
         return plot_psfs(self, filters=filters)
 
-    def plot_sed(self, aperture=None, show_bandpasses=True):
+    def plot_sed(self, rest_frame=True, zred=None, aperture=None, freq_axis=False):
         """Observed photometry over ``aperture`` (``(height, width)`` arcsec
-        about the common centre; default each band's whole unmasked image, a
-        preview only) with the bandpasses below."""
+        about the common centre; default each band's whole unmasked image)
+        with the bandpasses below; returns the figure. ``rest_frame`` plots
+        rest-frame wavelengths at ``zred`` (default: this set's ``zred``);
+        ``freq_axis`` adds the frequency on top."""
         from ..plotting.reports import plot_observed_sed
-        phot = []
-        for b in self.bands:
-            h, w = (None, None) if aperture is None else aperture
-            phot.append(self.aperture_photometry(b["name"], h, w))
-        wave = np.array([b["filter"].wave_effective for b in self.bands])
-        return plot_observed_sed(wave, np.array([p["flux"] for p in phot]),
-                                 np.array([p["sigma"] for p in phot]),
+        if not rest_frame:
+            zred = None
+        elif zred is None:
+            if self.zred is None:
+                raise ValueError('pass "zred" for a rest-frame plot (this ObservationSet '
+                                 'has none), or rest_frame=False')
+            zred = self.zred
+            print("Using the `ObservationSet` redshift")
+        h, w = (None, None) if aperture is None else aperture
+        phot = [self.aperture_photometry(b["name"], h, w) for b in self.bands]
+        return plot_observed_sed([b["filter"].wave_effective for b in self.bands],
+                                 [p["flux"] for p in phot], [p["sigma"] for p in phot],
                                  [b["filter"] for b in self.bands], self.names,
-                                 show_bandpasses=show_bandpasses,
-                                 title=("observed photometry, whole unmasked images (preview)"
-                                        if aperture is None else
-                                        f"observed photometry, {aperture[0]:g}\" x "
-                                        f"{aperture[1]:g}\" aperture"))
+                                 zred=zred, freq_axis=freq_axis)
 
     # ------------------------------------------------------------------
     def to_hdf5(self, group):
