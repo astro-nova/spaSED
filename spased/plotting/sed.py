@@ -758,7 +758,7 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None,
         dustfree = [s.get("dustfree", {}) for s in seds]
         draw_df = (all(key in d for d in dustfree) if show_dustfree is None
                    else bool(show_dustfree))
-        if draw_df and key != "total" or (draw_df and not display_base.get("components")):
+        if draw_df:
             if not all(key in d for d in dustfree):
                 raise ValueError(f"no dust-free spectrum of {key!r}: predict with "
                                  "include_dustfree=True")

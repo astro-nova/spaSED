@@ -579,8 +579,8 @@ ap = pred.aperture_sed(CircularAperture((20, 20), r=0.3 / grid.pixel_scale))
 print(ap["phot_model"], ap["phot_obs"], ap["phot_unc"])
 print(ap["components"])          # e.g. ['stellar', 'nebular_lines', 'nebular_continuum', ...]
 
-from spased.plotting.sed import plot_scene_components
-plot_scene_components(ap, components=["SSPStars", "NebularLines", "NebularContinuum"])
+from spased.plotting.sed import plot_sed_breakdown
+plot_sed_breakdown(ap, components=["SSPStars", "NebularLines", "NebularContinuum"])
 ```
 
 `ap["spectrum"]` (= `ap["total"]`) is the model spectrum summed over the model pixels in the circle, with no PSF, split into the model's emitters (which add up to the total); its filter projection is `ap["phot_intrinsic"]`. `ap["phot_model"]` is the same aperture on each band's model image on its observed pixels (PSF and pixel integration applied), so it compares directly with `phot_obs`; for an aperture that contains the PSF's spread the two model photometries agree closely. Emission lines are drawn into the wavelength bins of the model, so the synthetic photometry of these spectra agrees with the fit's. For posterior draws, predict one draw at a time and keep only its SEDs (a prediction holds every pixel's spectrum).

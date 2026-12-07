@@ -504,7 +504,7 @@ Each NUTS sample needs many gradient evaluations of the full model, so even smal
 - `pred.pixel_sed(pixel)`: the model pixel's own spectrum (total and per emitter) and band fluxes, before the PSF.
 - `pred.aperture_sed(aperture)`, with any photutils pixel aperture in model-grid pixel coordinates (e.g. `CircularAperture((ix, iy), r=...)`): the spectrum summed over the aperture (no PSF), the model photometry from each band's model image on its observed pixels, and the observed photometry in the same aperture, so the two are directly comparable.
 
-`plot_scene_sed` and `plot_scene_components(..., components=["AGNDisk", ...])` draw these.
+`plot_sed` and `plot_sed_breakdown(..., components=["AGNDisk", ...])` draw these.
 
 With a `ModelComponents`, emission lines appear in these spectra drawn into the model's wavelength bins, so their synthetic photometry agrees with the fit's. The plotting helpers in `spased.plotting.sed` show these outputs.
 

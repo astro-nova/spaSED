@@ -10,19 +10,23 @@ is described in :doc:`/guide/results/index` and :doc:`/guide/results/seds`.
 
 .. py:module:: spased.plotting.sed
 
-.. py:function:: plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None, pad=2.0, label=None, *, best_fit=None, N_samples=None, seed=None, psf_uncorrected=False, apply_psf=None, filters=None, show_filters=True, bandpass_ax=None, zred=None, show_lines=True, dynamic_range=1e3)
+.. py:function:: plot_sed(sed=None, samples=None, ax=None, residual_ax=None, wave_range=None, label=None, *, weights=None, best_fit=None, N_samples=None, seed=None, psf_uncorrected=False, apply_psf=None, filters=None, show_filters=True, bandpass_position="top", bandpass_ax=None, zred=None, show_lines=True, dynamic_range=1e3)
 
    Plot a pixel or aperture SED (from
    :py:meth:`~spased.models.ScenePrediction.pixel_sed` or
    :py:meth:`~spased.models.ScenePrediction.aperture_sed`):
    the model spectrum, model and observed photometry, filter curves, line
-   markers and a :math:`\chi` residual panel. Same look as
+   markers and, when the SED has observed photometry (an aperture SED), a
+   :math:`\chi` residual panel. Same look as
    :py:meth:`~spased.observation.observation_set.ObservationSet.plot_sed`:
    observed-frame wavelength in µm (log axis), flux density in µJy, one
-   colour and a name label per band, the filter curves in a strip below
-   (in ``bandpass_ax`` when ``ax`` is given).
+   colour and a name label per band, the filter curves in a strip above the
+   SED, hanging from the top (``bandpass_position="bottom"``: below
+   everything; in ``bandpass_ax`` when ``ax`` is given).
 
    :param sed: One SED, or a dict with the observations and metadata.
+   :param wave_range: Observed-frame limits in µm; default where the filters
+      transmit, 10% wider at each end.
    :param samples: SEDs at posterior draws; their 16/50/84 percentiles are
       drawn.
    :param best_fit: An SED drawn as the centre line instead of the median.
@@ -34,12 +38,12 @@ is described in :doc:`/guide/results/index` and :doc:`/guide/results/seds`.
    :returns: ``(ax, residual_ax)``; ``residual_ax`` is None without observed
       photometry.
 
-.. py:function:: plot_scene_components(sed=None, ax=None, residual_ax=None, wave_range=(0.1, 30.0), dynamic_range=1e4, label=None, *, components=None, component_colors=None, samples=None, weights=None, best_fit=None, N_samples=None, seed=None, psf_uncorrected=False, apply_psf=None, show_component_phot=False, filters=None, show_filters=True, bandpass_ax=None, zred=None, show_lines=True, show_dustfree=None)
+.. py:function:: plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, dynamic_range=1e4, label=None, *, components=None, component_colors=None, samples=None, weights=None, best_fit=None, N_samples=None, seed=None, psf_uncorrected=False, apply_psf=None, show_component_phot=False, filters=None, show_filters=True, bandpass_position="top", bandpass_ax=None, zred=None, show_lines=True, show_dustfree=None)
 
    Plot a pixel or aperture SED split into the spectral model's emitters
    (``SSPStars``, ``NebularLines``, ``QSOGenAGN``, ...), which add up to the
    total, with posterior bands if ``samples`` are given, the photometry and
-   the residuals; same look as :py:func:`plot_scene_sed`.
+   the residuals; same look as :py:func:`plot_sed`.
 
    :param sed: One :py:meth:`~spased.models.ScenePrediction.pixel_sed` or
       :py:meth:`~spased.models.ScenePrediction.aperture_sed` output, or a
@@ -56,7 +60,8 @@ is described in :doc:`/guide/results/index` and :doc:`/guide/results/seds`.
    :param show_dustfree: Draw each component without dust attenuation as a
       dashed line (from ``predict_scene(..., include_dustfree=True)``); None:
       when the SED has them.
-   :param wave_range: Observed-frame wavelength limits in µm.
+   :param wave_range: Observed-frame wavelength limits in µm; default where
+      the filters transmit, 10% wider at each end.
 
    :returns: ``(ax, residual_ax)``; ``residual_ax`` is None without observed
       photometry.

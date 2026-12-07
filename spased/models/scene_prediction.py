@@ -154,8 +154,8 @@ class ScenePrediction:
     # ------------------------------------------------------------------ SEDs
     def _spectra_for(self, weights):
         """Weighted sum over model pixels of every stored spectrum: the total,
-        the components and (if kept) the dust-free spectra (the keys of
-        ``spectra_dustfree``)."""
+        the components and (if kept) the dust-free spectra (``"total"`` and the
+        keys of ``spectra_dustfree``)."""
         w = np.asarray(weights, dtype=float).ravel()
         idx = np.flatnonzero(w)
 
@@ -167,6 +167,8 @@ class ScenePrediction:
         total = out["total"] if "total" in out else sum(out.values())
         comps = {name: out[name] for name in self.components}
         dustfree = None if self.spectra_dustfree is None else summed(self.spectra_dustfree)
+        if dustfree is not None and "total" not in dustfree:
+            dustfree = {"total": sum(dustfree.values()), **dustfree}
         return total, comps, dustfree
 
     def _model_phot(self, weights):
@@ -197,7 +199,8 @@ class ScenePrediction:
         dict
             ``wavelength`` [AA], ``spectrum`` = ``total`` and one spectrum per
             name in ``components`` (maggies); with dust-free spectra,
-            ``dustfree`` (name -> spectrum, the keys of ``spectra_dustfree``);
+            ``dustfree`` (``"total"`` and each component -> spectrum without
+            dust attenuation; dust emission, if modelled, unchanged in the total);
             ``phot`` = ``phot_intrinsic`` and ``component_phot`` =
             ``component_phot_intrinsic`` (per key, maggies); ``filters``,
             ``filter_names``, ``filter_wavelength``, ``zred``, ``sed_kind``

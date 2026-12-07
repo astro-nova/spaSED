@@ -407,7 +407,7 @@ def load_model(summary=DATA / "summary.json", truth=None):
         pred = model.predict_scene(model.theta, load_observations())
         centre = (0.5 * (model.pixel_grid.n_x - 1), 0.5 * (model.pixel_grid.n_y - 1))   # the quasar
         sed = pred.aperture_sed(CircularAperture(centre, r=0.5 / model.pixel_grid.pixel_scale))
-        plot_scene_components(sed)
+        plot_sed_breakdown(sed)
 
     Built in the current JAX precision: for a run made with --x64, enable x64 before importing spased."""
     from astropy.io import fits

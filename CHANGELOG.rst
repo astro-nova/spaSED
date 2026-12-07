@@ -4,6 +4,20 @@ Unreleased (six-stage pipeline rework, 2026-10-21)
 ++++++++++++++++++++++++++++++++++++++++++++++++++
 Implements ``todo/pipeline_rework.md``. Not run on a GPU yet.
 
+- **SEDs of pixels and apertures (2026-12-07), breaking:** ``Model.predict_scene(theta,
+  obs_set, component_breakdown=True, include_dustfree=False)`` runs the forward model
+  once (full spectral model, no emulator) and returns a ``ScenePrediction``
+  (per-pixel spectra per emitter, fine-grid and observed-pixel band images);
+  ``pred.pixel_sed((iy, ix))`` and ``pred.aperture_sed(aperture)`` (any photutils
+  pixel aperture in model-grid pixels) sum them. ``Model.pixel_sed``,
+  ``aperture_sed`` and ``component_sed``, the FSPS decomposition and age ranges
+  (``spased.sources.fsps_components``, ``galaxy_basis``) and
+  ``circular_aperture_weights`` are removed. ``plot_scene_sed`` → ``plot_sed``,
+  ``plot_scene_components`` → ``plot_sed_breakdown`` (µm, µJy, bandpass strip on
+  top, default range the filters ±10%, residuals only with observed photometry).
+  Public functions taking observations accept the ``ObservationSet``. photutils
+  is a dependency.
+
 - **Breaking renames, no aliases:** ``JaxSceneModel`` → ``Model``,
   ``SpectralModel`` → ``ModelComponents``, ``GMRFPrior`` → ``ContinuityPrior``,
   ``RadialAGNPrior`` → ``RadialDecayPrior``, ``is_spectral_model`` →
@@ -36,7 +50,7 @@ Implements ``todo/pipeline_rework.md``. Not run on a GPU yet.
   fallback); rectangular footprints; best-fit initialization from the
   highest-likelihood sample; validated lifting; amplitude-refinement outcomes.
 - Content-based kernel-cache keys (``spased.utils.fingerprint``); weighted
-  SED bands (``plot_scene_sed(weights=...)``); ``spased.utils.stats``.
+  SED bands (``plot_sed(weights=...)``); ``spased.utils.stats``.
 - New dependencies: dynesty, h5py, pyyaml.
 
 Unreleased (NUTS geometry and pipeline tools, 2026-10-01)

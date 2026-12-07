@@ -91,23 +91,23 @@ fraction of the aperture on masked pixels; no correction fills them.
 Plotting with uncertainties
 ---------------------------
 
-:py:func:`~spased.plotting.sed.plot_scene_sed` draws a pixel or aperture SED:
+:py:func:`~spased.plotting.sed.plot_sed` draws a pixel or aperture SED:
 the model spectrum with its 16–84% band, model and observed photometry, the
 filter curves, the main emission lines, and a panel of :math:`\chi`
-residuals. :py:func:`~spased.plotting.sed.plot_scene_components` draws the
+residuals. :py:func:`~spased.plotting.sed.plot_sed_breakdown` draws the
 same with every emitter:
 
 .. code-block:: python
 
-   from spased.plotting.sed import plot_scene_sed, plot_scene_components
+   from spased.plotting.sed import plot_sed, plot_sed_breakdown
 
    draws = fit.export(equal_weight=True, n=100, seed=1)["theta"]
    seds = [model.predict_scene(t, obs).aperture_sed(aperture) for t in draws]
 
-   ax, residual_ax = plot_scene_sed(samples=seds, N_samples=10)
-   ax, residual_ax = plot_scene_components(samples=seds)
+   ax, residual_ax = plot_sed(samples=seds, N_samples=10)
+   ax, residual_ax = plot_sed_breakdown(samples=seds)
 
-With dust-free spectra, ``plot_scene_components`` also draws each component
+With dust-free spectra, ``plot_sed_breakdown`` also draws each component
 without dust as a dashed line (``show_dustfree``). The percentiles use all the
 samples you pass; ``N_samples`` only sets how many
 individual draws are drawn. The shaded band is the uncertainty of the model

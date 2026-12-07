@@ -149,6 +149,8 @@ def test_breakdown_and_dustfree(scene):
     no_dust = theta.copy()
     no_dust[model.theta_index["dust2"]] = 0.0
     ref = model.predict_scene(no_dust, obs, sm).pixel_sed((2, 3))
+    _close(a["dustfree"]["total"], ref["total"])
+    _close(a["dustfree"]["total"], sum(a["dustfree"][c] for c in full.components))
     for c in full.components:
         _close(a["dustfree"][c], ref[c])
         assert np.all(a["dustfree"][c] >= a[c] * (1 - 1e-5))
@@ -159,7 +161,7 @@ def test_breakdown_and_dustfree(scene):
 def test_plots_run(scene):
     import matplotlib
     matplotlib.use("Agg")
-    from spased.plotting.sed import plot_scene_sed, plot_scene_components
+    from spased.plotting.sed import plot_sed, plot_sed_breakdown
     model, obs, sm = scene
     theta = np.asarray(model.theta)
     seds = []
@@ -168,11 +170,11 @@ def test_plots_run(scene):
         th[model.theta_index["dust2"]] += shift
         seds.append(model.predict_scene(th, obs, sm, include_dustfree=True)
                     .aperture_sed(_circle(2.0, 2.0, 2.5)))
-    ax, rax = plot_scene_sed(seds[0])
+    ax, rax = plot_sed(seds[0])
     assert rax is not None
-    ax, rax = plot_scene_components(samples=seds, show_component_phot=True)
+    ax, rax = plot_sed_breakdown(samples=seds, show_component_phot=True)
     assert rax is not None
-    ax, rax = plot_scene_components(model.predict_scene(theta, obs, sm).pixel_sed((1, 1)))
+    ax, rax = plot_sed_breakdown(model.predict_scene(theta, obs, sm).pixel_sed((1, 1)))
     assert rax is None
 
 

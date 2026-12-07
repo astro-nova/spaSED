@@ -258,8 +258,9 @@ can supply a spatial field from shared source parameters.
          their wavelength bins), ``phot`` = ``phot_intrinsic`` and
          ``component_phot`` (the pixel's band fluxes), ``zred``, ``filters``,
          ``filter_names``, ``filter_wavelength``, ``pixel``, ``sed_kind`` and
-         ``apply_psf`` (False); with dust-free spectra, ``dustfree`` (name ->
-         spectrum).
+         ``apply_psf`` (False); with dust-free spectra, ``dustfree``
+         (``"total"`` and each component -> spectrum without dust
+         attenuation).
 
    .. py:method:: aperture_sed(aperture, apply_psf=True)
 
