@@ -26,6 +26,7 @@ from ..priors import SpatialPriorSet
 from ..likelihood.image_noise import image_noise
 from ..utils.jax_dtype import float_dtype as _float_dtype, use_float_dtype
 from ..utils.verbosity import verbosity
+from ..utils.observations import image_observations
 
 
 def _resolve_estimation_dtype(estimation_dtype):
@@ -227,6 +228,7 @@ def run_jax_optimize(observations, model, sps,
     duration : float
         Wall time in seconds.
     """
+    observations = image_observations(observations, model.pixel_grid)
     verbose = verbosity(verbose, model)
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
@@ -679,6 +681,7 @@ def run_multistart_optimize(observations, model, sps, starts=None,
     to build the reference, not as estimates; the messages and gradient norms
     are reported so that a start that stopped early is visible.
     """
+    observations = image_observations(observations, model.pixel_grid)
     lvl = verbosity(verbose, model)
     optimize_kwargs.pop("freeze", None)
     optimize_kwargs.setdefault("verbose", False)
@@ -955,6 +958,7 @@ def estimate_diag_inverse_mass_matrix(observations, model, sps,
         - ``"floor"``: floor value used
         - ``"n_negatives"``: count of negative entries (clipped)
     """
+    observations = image_observations(observations, model.pixel_grid)
     verbose = verbosity(verbose, model)
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
@@ -1182,6 +1186,7 @@ def assess_inverse_mass_matrix(observations, model, sps,
         ``soft_direction_entries`` (entries as ``(name, (y, x) or None,
         component or None, share, theta_index)``).
     """
+    observations = image_observations(observations, model.pixel_grid)
     verbose = verbosity(verbose, model)
     if n_power_iter is not None:
         warnings.warn("assess_inverse_mass_matrix: n_power_iter is ignored "
@@ -1425,6 +1430,7 @@ def estimate_block_diag_inverse_mass_matrix(observations, model, sps,
         Diagnostics. Keys: ``"hessian_blocks"``, ``"block_param_names"``,
         ``"n_jittered"``.
     """
+    observations = image_observations(observations, model.pixel_grid)
     verbose = verbosity(verbose, model)
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
@@ -1781,6 +1787,7 @@ def estimate_gn_block_diag_imm(observations, model, sps,
         Diagnostics: ``hessian_blocks``, ``pixel_block_indices``,
         ``block_param_layout``, ``n_jittered``.
     """
+    observations = image_observations(observations, model.pixel_grid)
     verbose = verbosity(verbose, model)
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
@@ -2417,6 +2424,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
         (``|h - G K| / |h|``), ``k_regularized_fraction``,
         ``k_rank_deficient_fraction`` and ``prior_clipped_eigenvalue_sum``.
     """
+    observations = image_observations(observations, model.pixel_grid)
     verbose = verbosity(verbose, model)
     from ..models.jax_scene_model import _compute_filter_fluxes, _project_image
 
@@ -2622,6 +2630,7 @@ def estimate_shared_block(observations, model, sps, u_map=None,
         ``H_shared`` (the exact symmetrized Hessian block), ``eigenvalues``
         and ``n_floored``.
     """
+    observations = image_observations(observations, model.pixel_grid)
     verbose = verbosity(verbose, model)
     if not np.isfinite(min_curvature) or min_curvature <= 0:
         raise ValueError("min_curvature must be finite and positive")
@@ -2852,6 +2861,7 @@ def estimate_coarse_correction(observations, model, sps,
         ``n_floored``, ``mass_chol_fingerprint``, ``u_ref`` and ``duration``
         (seconds, excluding compilation).
     """
+    observations = image_observations(observations, model.pixel_grid)
     verbose = verbosity(verbose, model)
     if curvature not in ("exact", "gauss-newton"):
         raise ValueError("curvature must be 'exact' or 'gauss-newton'")
@@ -3412,6 +3422,7 @@ def prepare_sampling(observations, model, sps, map_result,
         :func:`run_jax_nuts` keyword arguments for that chain
         (``init_jitter`` or ``init_theta``, and ``rng_seed``).
     """
+    observations = image_observations(observations, model.pixel_grid)
     if "results" in map_result:                       # run_multistart_optimize
         theta_best = np.asarray(map_result["best"]["theta_map"], dtype=np.float64)
         optima = [(f"optimum {e['optimum']} ({e['label']})", e["theta_map"])
@@ -3557,7 +3568,7 @@ def run_jax_nuts(observations, model, sps,
 
     Parameters
     ----------
-    observations : list of ImageObservation
+    observations : ObservationSet or list of ImageObservation
         The image observations to fit.
 
     model : Model
@@ -3768,6 +3779,7 @@ def run_jax_nuts(observations, model, sps,
     duration : float
         Wall time in seconds.
     """
+    observations = image_observations(observations, model.pixel_grid)
     lvl = verbosity(verbose, model)
     # Wrap list of priors in a SpatialPriorSet if needed
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):

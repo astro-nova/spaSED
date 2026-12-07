@@ -69,46 +69,6 @@ def observation_to_model_pixel(position, observation, pixel_grid):
     return tuple(out)
 
 
-def circular_aperture_weights(shape, pixel_scale, grid_center, position,
-                              radius):
-    """Exact fraction of each pixel's area inside a circular aperture
-    (photutils' exact circle-pixel overlap).
-
-    Parameters
-    ----------
-    shape : (int, int)
-        ``(n_y, n_x)`` of the grid.
-    pixel_scale : float
-        Pixel size, in the same angular units as ``position`` and ``radius``.
-    grid_center : (float, float)
-        Physical ``(y, x)`` midpoint of the grid.
-    position : (float, float)
-        Physical ``(y, x)`` centre of the aperture.
-    radius : float
-        Aperture radius.
-
-    Returns
-    -------
-    weights : ndarray of shape ``shape``
-        Values in ``[0, 1]``; the aperture sum of an integrated-flux image is
-        ``(weights * image).sum()``.
-    """
-    from photutils.aperture import CircularAperture
-    radius = float(radius)
-    if not np.isfinite(radius) or radius <= 0:
-        raise ValueError("radius must be finite and positive")
-    n_y, n_x = (int(n) for n in shape)
-    # photutils pixel coordinates: (x, y), pixel centres at integers, so the
-    # grid midpoint is at (n - 1) / 2 (as in centered_edges)
-    x = 0.5 * (n_x - 1) + (position[1] - grid_center[1]) / pixel_scale
-    y = 0.5 * (n_y - 1) + (position[0] - grid_center[0]) / pixel_scale
-    mask = CircularAperture((x, y), r=radius / pixel_scale).to_mask(method="exact")
-    weights = mask.to_image((n_y, n_x))
-    if weights is None:                      # no overlap with the grid
-        return np.zeros((n_y, n_x), dtype=float)
-    return np.clip(np.asarray(weights, dtype=float), 0.0, 1.0)
-
-
 def covering_size(n_in, input_scale, output_scale, odd=False):
     """Smallest output size whose centred footprint covers the input."""
     if (int(n_in) < 1 or not np.isfinite(input_scale)

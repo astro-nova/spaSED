@@ -18,7 +18,7 @@ can be extended later.
    state = {label: {"warmup_result": warmups[label]} for label in keep}
    for chunk in range(6):                                     # 6 x 500 draws per chain
        for label in keep:
-           res, _ = run_jax_nuts(obs_list, model, sm, spatial_priors=spatial_priors,
+           res, _ = run_jax_nuts(obs, model, sm, spatial_priors=spatial_priors,
                                  num_samples=500, **state[label])
            draws[label].append(res["samples"])
            state[label] = {"continue_from": res["continue_from"]}
@@ -50,7 +50,7 @@ What to check
 
 .. code-block:: python
 
-   final = compare_chains(chains, model, obs_list, sm, spatial_priors=spatial_priors)
+   final = compare_chains(chains, model, obs, sm, spatial_priors=spatial_priors)
 
 * **Tree-depth saturation** should be near 0, and the mean number of steps per
   iteration a few hundred at most. High saturation means the coordinates miss

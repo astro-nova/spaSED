@@ -577,6 +577,7 @@ class DustAttenuation(Stage):
     uses it) and ``tau_diffuse`` (callable ``wave -> (n_pix, n_wave)`` optical
     depth of the diffuse screen, used for dust self-absorption).
     """
+    attenuates_dust = True     # left out of ModelComponents.evaluate(..., dustfree=True)
 
     def __init__(self, curve="kc13", birth="ratio", channel_screens=None,
                  screens=None, energy_balance=None, screen_buckets=None,

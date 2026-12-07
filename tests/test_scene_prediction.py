@@ -91,14 +91,20 @@ def test_pixel_sed(scene):
     assert sed["apply_psf"] is False and "phot_obs" not in sed
 
 
+def _circle(x, y, r):
+    from photutils.aperture import CircularAperture
+    return CircularAperture((x, y), r=r)              # model-grid pixels, (x, y)
+
+
 def test_aperture_sed_sums(scene):
     """An aperture covering the whole grid sums every pixel: model photometry = sum of each band's
     observed-pixel image, observed = sum of the data, intrinsic = sum of the fine images."""
     model, obs, sm = scene
     pred = model.predict_scene(np.asarray(model.theta), obs, sm)
     with pytest.warns(UserWarning, match="extends beyond"):
-        ap = pred.aperture_sed(position=(0.0, 0.0), radius=10.0)
+        ap = pred.aperture_sed(_circle(2.5, 2.5, 10.0))
     assert ap["n_pixels"] == 36 and ap["sed_kind"] == "aperture"
+    np.testing.assert_allclose(ap["position"], (0.0, 0.0), atol=1e-12)
     _close(ap["phot_model"], [img.sum() for img in pred.images["total"]])
     _close(ap["phot_obs"], [np.sum(o.flux) for o in obs])
     _close(ap["phot_intrinsic"], pred.fine_images["total"].sum(axis=(1, 2)))
@@ -108,20 +114,46 @@ def test_aperture_sed_sums(scene):
 
 
 def test_aperture_is_reused_and_masked(scene):
-    """Different apertures from one prediction; a masked observed pixel leaves both data and model."""
+    """Different apertures from one prediction; the band aperture is the same one on the sky; a
+    masked observed pixel leaves both data and model."""
+    from photutils.aperture import EllipticalAperture
     model, obs, sm = scene
     pred = model.predict_scene(np.asarray(model.theta), obs, sm)
-    small = pred.aperture_sed(pixel=(2, 2), radius=0.15)
+    small = pred.aperture_sed(_circle(2.0, 2.0, 1.5))
     assert 0 < small["n_pixels"] < 36
+    ell = pred.aperture_sed(EllipticalAperture((2.5, 2.5), a=2.5, b=1.2, theta=0.5))
+    assert 0 < ell["n_pixels"] < 36
     obs[0].mask[1, 1] = False                    # ImageObservation stores True = good
     pred = model.predict_scene(np.asarray(model.theta), obs, sm)
-    ap = pred.aperture_sed(position=(0.0, 0.0), radius=0.29)
+    ap = pred.aperture_sed(_circle(2.5, 2.5, 2.9))          # 0.29" on the 0.1" model grid
     assert ap["masked_fraction"][0] > 0 and ap["masked_fraction"][1] == 0
-    from spased.models.image_geometry import circular_aperture_weights
-    w = circular_aperture_weights((3, 3), 0.2, (0.0, 0.0), (0.0, 0.0), 0.29)
+    # the same circle on the 0.2" band pixels: centre (1, 1), radius 1.45 px
+    w = _circle(1.0, 1.0, 1.45).to_mask(method="exact").to_image((3, 3))
     w[1, 1] = 0.0
     _close(ap["phot_model"][0], np.sum(w * pred.images["total"][0]))
     _close(ap["phot_obs"][0], np.sum(w * obs[0].flux))
+
+
+def test_breakdown_and_dustfree(scene):
+    """Without the breakdown only totals are kept (and agree); the dust-free spectra equal an
+    ordinary prediction with the dust optical depth set to zero."""
+    model, obs, sm = scene
+    theta = np.asarray(model.theta)
+    full = model.predict_scene(theta, obs, sm, include_dustfree=True)
+    lean = model.predict_scene(theta, obs, sm, component_breakdown=False)
+    assert lean.components == [] and set(lean.spectra) == {"total"}
+    assert set(full.spectra_dustfree) == set(full.spectra)
+    a, b = full.pixel_sed((2, 3)), lean.pixel_sed((2, 3))
+    _close(b["total"], a["total"])
+    _close(b["phot"], a["phot"])
+    no_dust = theta.copy()
+    no_dust[model.theta_index["dust2"]] = 0.0
+    ref = model.predict_scene(no_dust, obs, sm).pixel_sed((2, 3))
+    for c in full.components:
+        _close(a["dustfree"][c], ref[c])
+        assert np.all(a["dustfree"][c] >= a[c] * (1 - 1e-5))
+    lean_df = model.predict_scene(theta, obs, sm, component_breakdown=False, include_dustfree=True)
+    _close(lean_df.pixel_sed((2, 3))["dustfree"]["total"], ref["total"])
 
 
 def test_plots_run(scene):
@@ -134,7 +166,8 @@ def test_plots_run(scene):
     for shift in (0.0, 0.05):
         th = theta.copy()
         th[model.theta_index["dust2"]] += shift
-        seds.append(model.predict_scene(th, obs, sm).aperture_sed(pixel=(2, 2), radius=0.25))
+        seds.append(model.predict_scene(th, obs, sm, include_dustfree=True)
+                    .aperture_sed(_circle(2.0, 2.0, 2.5)))
     ax, rax = plot_scene_sed(seds[0])
     assert rax is not None
     ax, rax = plot_scene_components(samples=seds, show_component_phot=True)
@@ -153,7 +186,7 @@ def test_observation_set_is_prepared(scene):
                       psf=PSF, filter=o._filter,
                       pixel_scale=o.pixel_scale, psf_supersampling=1, flux_unit="maggies")
     theta = np.asarray(model.theta)
-    a = model.predict_scene(theta, oset, sm).aperture_sed(position=(0.0, 0.0), radius=0.29)
-    b = model.predict_scene(theta, obs, sm).aperture_sed(position=(0.0, 0.0), radius=0.29)
+    a = model.predict_scene(theta, oset, sm).aperture_sed(_circle(2.5, 2.5, 2.9))
+    b = model.predict_scene(theta, obs, sm).aperture_sed(_circle(2.5, 2.5, 2.9))
     _close(a["phot_model"], b["phot_model"])
     _close(a["phot_obs"], b["phot_obs"])

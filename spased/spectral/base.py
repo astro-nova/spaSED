@@ -411,6 +411,9 @@ class Emitter(Component):
 class Stage(Component):
     """A component that transforms existing channels."""
     kind = "stage"
+    #: True for dust attenuation: ``evaluate(..., dustfree=True)`` leaves its
+    #: change out of the dust-free channels
+    attenuates_dust = False
 
 
 class Derived(Component):
@@ -527,6 +530,9 @@ class SpectralOutput:
         line list) after all stages.
     quantities : dict
         All provided quantities, keyed ``"component.quantity"``.
+    dustfree_channels : dict
+        With ``evaluate(..., dustfree=True)``: every channel after all stages
+        except dust attenuation (continuum: linear L_nu, lines: L), else empty.
     """
     wave: np.ndarray
     ln_lnu: object
@@ -535,6 +541,7 @@ class SpectralOutput:
     line_lum: object
     channels: dict
     quantities: dict
+    dustfree_channels: dict = field(default_factory=dict)
 
 
 _KIND_RANK = {"derived": 0, "emitter": 1, "stage": 2}
@@ -910,7 +917,7 @@ class ModelComponents:
                 n_pix = max(n_pix, size // spec.n)
         return n_pix
 
-    def evaluate(self, params, n_pix=None, xp=None, return_channels=False):
+    def evaluate(self, params, n_pix=None, xp=None, return_channels=False, dustfree=False):
         """Evaluate the model for every pixel.
 
         Parameters
@@ -922,6 +929,15 @@ class ModelComponents:
             Number of pixels; inferred from parameter sizes if omitted.
         xp : module, optional
             Array namespace override (``numpy`` or ``jax.numpy``).
+        return_channels : bool
+            Also return every channel after all stages.
+        dustfree : bool
+            Also return every channel without dust attenuation
+            (``dustfree_channels``): each stage's change is applied to them
+            as its ratio new / old, except a stage's with ``attenuates_dust``
+            (:class:`~spased.spectral.attenuation.DustAttenuation`). Other
+            stages (IGM, ...) still apply; dust emission is unchanged; a
+            channel attenuated by its own emitter stays attenuated.
 
         Returns
         -------
@@ -946,6 +962,7 @@ class ModelComponents:
 
         ctx = Context(self, n_pix, xp)
         provided = {}
+        df = {}                                          # dust-free channels (linear)
         for comp in self._order:
             q = {}
             for qn in list(comp.requires) + list(comp.optional_requires):
@@ -965,6 +982,10 @@ class ModelComponents:
                 for orig, cur in comp._param_rename.items():
                     comp_p[orig] = p[cur]
             out = comp(comp_p, q, ctx, xp)
+            if dustfree:
+                before_c = {ch: ctx.lin(ch) for ch in (*out.continuum, *out.continuum_lin)
+                            if ch in ctx.continuum}
+                before_l = {ch: ctx.lines[ch] for ch in out.lines if ch in ctx.lines}
             for k, v in out.params.items():
                 spec = self.derived_parameters.get(k)
                 p[k] = v if spec is None else pixel_param({k: v}, spec, n_pix, xp)
@@ -978,6 +999,18 @@ class ModelComponents:
                 ctx.is_log[ch] = False
             for ch, v in out.lines.items():
                 ctx.lines[ch] = v
+            if dustfree:
+                skip = getattr(comp, "attenuates_dust", False)
+                for chs, before, now in (((*out.continuum, *out.continuum_lin), before_c, ctx.lin),
+                                         (tuple(out.lines), before_l, ctx.lines.__getitem__)):
+                    for ch in chs:
+                        new = now(ch)
+                        if ch not in before:             # a new channel
+                            df[ch] = new
+                        elif not skip:                   # the stage's factor new / old
+                            old = before[ch]
+                            safe = xp.where(old != 0, old, 1.0)
+                            df[ch] = df[ch] * xp.where(old != 0, new / safe, 1.0)
 
         # --- sum continuum channels in linear space ---
         # (cheaper than logaddexp, especially for gradients; under jit the
@@ -1003,7 +1036,8 @@ class ModelComponents:
         quantities = {f"{c}.{k}": v for (c, k), v in provided.items()}
         return SpectralOutput(wave=self.wave, ln_lnu=ln_tot, lnu=lnu,
                               line_wave=self.line_wave, line_lum=line_lum,
-                              channels=channels, quantities=quantities)
+                              channels=channels, quantities=quantities,
+                              dustfree_channels=df)
 
     def const_line_map(self, ch, xp):
         key = ("_line_map", ch, "np" if xp is np else "jax")

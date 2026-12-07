@@ -40,6 +40,7 @@ import jax.numpy as jnp
 
 from ..utils.jax_dtype import float_dtype as _float_dtype
 from ..utils.verbosity import verbosity
+from ..utils.observations import image_observations
 
 __all__ = ["build_amplitude_map", "spatial_response", "AMPLITUDE_MAP_FORMAT"]
 
@@ -59,6 +60,7 @@ def spatial_response(observations, model, sps, w_chunk=512, dtype=None):
     Fisher information of a unit flux change in model pixel ``p``, band ``f``
     (PSF and resampling included). Parameter-independent.
     """
+    observations = image_observations(observations, model.pixel_grid)
     from .jax_scene_model import _project_image
     from ..likelihood.image_noise import image_noise
     dtype = dtype or _float_dtype()
@@ -119,6 +121,7 @@ def build_amplitude_map(observations, model, sps, beta=1.0, params="auto",
         Picklable: ``names``, ``beta``, ``x_d`` (per name), ``sqrt_w``
         (``(n_pix, n_filters)``), ``shared_values`` and bookkeeping.
     """
+    observations = image_observations(observations, model.pixel_grid)
     from ..spectral.base import is_model_components
     verbose = verbosity(verbose, model)
     if not is_model_components(sps):

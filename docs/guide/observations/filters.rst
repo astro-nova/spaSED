@@ -12,8 +12,8 @@ or ``"wise_w3"``. For a filter that sedpy does not have, build a sedpy
 
    wave, trans = np.loadtxt("filters/Roman_WFI.F158.dat", unpack=True)   # Angstrom, throughput
    roman_f158 = Filter("roman_f158", data=(wave, trans))
-   obs_f158 = ImageObservation(flux=..., uncertainty=..., mask=..., filter_name=roman_f158,
-                               psf=..., pixel_scale=0.11, model_pixel_scale=grid.pixel_scale)
+   obs.add_band(name="roman_f158", image=..., uncertainty=..., mask=..., filter=roman_f158,
+                psf=..., pixel_scale=0.11, flux_unit="maggies")
 
 The transmission is in sedpy's photon-counting convention.
 

@@ -153,9 +153,8 @@ print(model.ndim)          # 5 per pixel + 1 shared = 8001 for 40 x 40
 ### Checks before fitting
 
 ```python
-obs_list = obs.prepare(grid)                 # the model-grid observations
-timings = profile_forward_model(model, obs_list, sm)
-info = diagnose_posterior(model, obs_list, sm, spatial_priors=spatial_priors)
+timings = profile_forward_model(model, obs, sm)
+info = diagnose_posterior(model, obs, sm, spatial_priors=spatial_priors)
 ```
 
 The profile shows where the time goes in one evaluation (often the spectral model and the PSF convolutions of the largest images). The diagnostics should show a finite log-posterior, no non-finite gradients, and reduced χ² values that are large but not absurd at the starting point. A reduced χ² of 10⁴ or more usually means a unit problem: a missing or wrong zeropoint, or images in different flux units.
@@ -250,7 +249,7 @@ spatial_priors = [
 model = Model(sm, params_agn, grid, spatial_priors=spatial_priors)
 ```
 
-The AGN parameters are spatial so that the fit can place the AGN light, and the radial prior keeps them near the grid centre: at a distance r (in model pixels) it acts as a Gaussian of width `r_scale / r` on each amplitude, pulling it towards its explicit off value (zero here). It says where AGN light may appear; it is not a surface-brightness profile. If the nucleus is not at the centre of the grid, give its position in model pixels, e.g. `RadialDecayPrior(..., center=observation_to_model_pixel(peak_yx, obs_list[0], grid))`, or pass `extra_shared=radial_center_config(yx)` to `Model` and `center=("center_y", "center_x")` (with `half_width=` to fit the position as well). Choose `r_scale` near the PSF's half-width in model pixels, since the AGN is a point source smeared only by the PSF. The prior suits linear amplitudes where zero means "no AGN"; that is why `fagn_bbb` is used rather than a log parameter, and why the bounds start at 0 here (the torus and disk modules accept 0, unlike the stock emulator's `fagn` input). `agn_tau` stays shared and fixed at 20; with good mid-IR coverage it can be freed as a shared parameter within 5–150.
+The AGN parameters are spatial so that the fit can place the AGN light, and the radial prior keeps them near the grid centre: at a distance r (in model pixels) it acts as a Gaussian of width `r_scale / r` on each amplitude, pulling it towards its explicit off value (zero here). It says where AGN light may appear; it is not a surface-brightness profile. If the nucleus is not at the centre of the grid, give its position in model pixels, e.g. `RadialDecayPrior(..., center=observation_to_model_pixel(peak_yx, obs[0], grid))`, or pass `extra_shared=radial_center_config(yx)` to `Model` and `center=("center_y", "center_x")` (with `half_width=` to fit the position as well). Choose `r_scale` near the PSF's half-width in model pixels, since the AGN is a point source smeared only by the PSF. The prior suits linear amplitudes where zero means "no AGN"; that is why `fagn_bbb` is used rather than a log parameter, and why the bounds start at 0 here (the torus and disk modules accept 0, unlike the stock emulator's `fagn` input). `agn_tau` stays shared and fixed at 20; with good mid-IR coverage it can be freed as a shared parameter within 5–150.
 
 For a galaxy without an AGN, leave the AGN modules out altogether: every continuum channel costs time in each gradient. A type-1 nucleus with broad lines is in section 8.
 
@@ -543,8 +542,8 @@ The model image of a vector of marginal medians is not the posterior-predicted i
 
 ```python
 theta = samples[np.argmax(w)]                                  # one sampled state
-model_images, _ = model.predict(theta, obs_list, sm)
-for o, im in zip(obs_list, model_images):
+model_images, _ = model.predict(theta, obs, sm)
+for o, im in zip(obs.prepare(model.pixel_grid), model_images):   # each band on the model grid (error floor applied)
     chi = (o.flux - np.asarray(im)) / o.uncertainty
     print(o.filter_name, np.sqrt(np.mean(chi[o.mask]**2)))
 ```
@@ -573,7 +572,7 @@ wave, spec = sm.spectrum(model.params, n_pix=grid.n_pix)  # continuum + lines dr
 `model.predict_scene` runs the forward model once (the full spectral model, never the emulator) and keeps every pixel's spectrum per emitter, each band's fine-grid image and each band's image on its observed pixels; SEDs of any pixel or aperture are then read from it:
 
 ```python
-pred = model.predict_scene(theta, obs_list)
+pred = model.predict_scene(theta, obs)
 sed = pred.pixel_sed((20, 20))                      # the model pixel itself, before the PSF
 ap = pred.aperture_sed(pixel=(20, 20), radius=0.3)  # or position=(y, x) in arcsec
 print(ap["phot_model"], ap["phot_obs"], ap["phot_unc"])

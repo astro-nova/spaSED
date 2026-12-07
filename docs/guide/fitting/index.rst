@@ -165,9 +165,8 @@ be set once for the whole fit:
 .. code-block:: python
 
    model.verbose = 2          # or Model(..., verbose=2)
-   ms = run_multistart_optimize(obs_list, model, sm, spatial_priors=spatial_priors)
-   # obs_list = obs.prepare(grid): the model-grid observations of an ObservationSet
-   prep = prepare_sampling(obs_list, model, sm, ms, spatial_priors=spatial_priors,
+   ms = run_multistart_optimize(obs, model, sm, spatial_priors=spatial_priors)
+   prep = prepare_sampling(obs, model, sm, ms, spatial_priors=spatial_priors,
                            verbose=1)        # an explicit argument overrides it
 
 ``initialize_logmass_from_image`` runs before the model exists and takes its
@@ -182,7 +181,7 @@ stage of one model evaluation:
 
 .. code-block:: python
 
-   timings = profile_forward_model(model, obs_list, sm)
+   timings = profile_forward_model(model, obs, sm)
 
 Each sample of the posterior needs many evaluations of the model and its
 gradient, so even small per-call costs add up; the profile shows where the
@@ -196,7 +195,7 @@ likelihood and spatial-prior terms, the gradient of each parameter, and the
 
 .. code-block:: python
 
-   info = diagnose_posterior(model, obs_list, sm, spatial_priors=spatial_priors)
+   info = diagnose_posterior(model, obs, sm, spatial_priors=spatial_priors)
 
 At the starting point the log-posterior should be finite, no gradient should
 be infinite or NaN, and the reduced :math:`\chi^2` of each image should be

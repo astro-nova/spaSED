@@ -4,7 +4,8 @@
 the photometry emulator) at every model pixel and keeps three products:
 
 * ``spectra``: each pixel's observed-frame spectrum (f_nu, maggies) per emitting
-  component (``SSPStars``, ``NebularLines``, ``QSOGenAGN``, ...);
+  component (``SSPStars``, ``NebularLines``, ``QSOGenAGN``, ...), and optionally
+  the same without dust attenuation (``spectra_dustfree``);
 * ``fine_images``: each band's flux per model pixel, the filter projection of
   those spectra (before the PSF);
 * ``images``: the fine images through each band's PSF and resampling, on the
@@ -14,34 +15,60 @@ A :class:`ScenePrediction` then gives the SED of any pixel or aperture by summin
 these arrays, so changing the aperture costs no model evaluation. Every step is
 the forward model run in its usual order: spectra, filters, PSF, resampling, then
 the aperture sum.
+
+Apertures are photutils pixel apertures in **model-grid pixel coordinates**
+(``(x, y)``, pixel centres at integers, as photutils counts them; model pixel
+``(iy, ix)`` is at ``(ix, iy)``). Each band gets the same aperture on the sky,
+mapped onto its own pixels (pixel scale and ``spatial_offset``), with photutils'
+exact pixel-overlap weights.
 """
 
 import warnings
 
 import numpy as np
 
-from .image_geometry import circular_aperture_weights, pixel_center
+from .image_geometry import pixel_center
 
 __all__ = ["ScenePrediction"]
 
 # SED keys that a component name must not shadow
 _RESERVED = {"total", "spectrum", "wavelength", "zred", "sed_kind", "apply_psf", "pixel",
-             "position", "radius", "n_pixels", "phot", "phot_intrinsic", "phot_model",
-             "phot_obs", "phot_unc", "masked_fraction", "filters", "filter_names",
-             "filter_wavelength", "components", "component_types", "component_phot",
-             "component_phot_intrinsic"}
+             "aperture", "aperture_label", "position", "n_pixels", "phot", "phot_intrinsic",
+             "phot_model", "phot_obs", "phot_unc", "masked_fraction", "filters",
+             "filter_names", "filter_wavelength", "components", "component_types",
+             "component_phot", "component_phot_intrinsic", "dustfree"}
+
+# common tangent point of the grids' WCS (any; RA 180 keeps away from the wrap at 0)
+_CRVAL = (180.0, 0.0)
 
 
-def _aperture_weights(shape, scale, grid_center, position, radius, label):
-    """Circular-aperture pixel weights, warning if the grid truncates it."""
-    half = (0.5 * shape[0] * scale, 0.5 * shape[1] * scale)
-    if any(abs(p - c) + radius > h + 1e-9 * scale
-           for p, c, h in zip(position, grid_center, half)):
-        warnings.warn(f"Aperture extends beyond the {label} footprint; it is truncated there.",
-                      UserWarning, stacklevel=4)
-    w = circular_aperture_weights(shape, scale, grid_center, position, radius)
+def _grid_wcs(shape, pixel_scale, center):
+    """A TAN WCS of a pixel grid of ``shape`` and ``pixel_scale`` [arcsec] whose
+    midpoint is at physical ``center`` ``(y, x)`` [arcsec]; all grids share the
+    tangent point, so mapping an aperture between them is exact up to the
+    projection's curvature over the field (negligible over arcseconds)."""
+    from astropy.wcs import WCS
+    n_y, n_x = shape
+    w = WCS(naxis=2)
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w.wcs.cdelt = [pixel_scale / 3600.0, pixel_scale / 3600.0]
+    # FITS pixels count from 1; physical (0, 0) is at 0-based pixel (n - 1) / 2 - center / scale
+    w.wcs.crpix = [0.5 * (n_x - 1) - center[1] / pixel_scale + 1.0,
+                   0.5 * (n_y - 1) - center[0] / pixel_scale + 1.0]
+    w.wcs.crval = list(_CRVAL)
+    return w
+
+
+def _aperture_weights(aperture, shape, label):
+    """Exact fraction of each pixel inside ``aperture`` (photutils), warning when
+    the grid cuts the aperture."""
+    image = aperture.to_mask(method="exact").to_image(tuple(shape))
+    w = np.zeros(shape) if image is None else np.clip(np.asarray(image, dtype=float), 0, 1)
     if not np.any(w):
-        raise ValueError(f"Aperture covers no {label} pixels")
+        raise ValueError(f"The aperture covers no {label} pixels")
+    if w.sum() < aperture.area * (1.0 - 1e-6):
+        warnings.warn(f"The aperture extends beyond the {label} footprint; it is truncated "
+                      "there.", UserWarning, stacklevel=4)
     return w
 
 
@@ -60,12 +87,14 @@ class ScenePrediction:
         Observed-frame wavelength [AA].
     components : list of str
         Emitting components in model order (empty for a legacy emulator basis,
-        which predicts only the total).
+        or without the component breakdown: then only the total is kept).
     component_types : dict
         Component name -> class name.
     spectra : dict
-        Component name (or ``"total"`` for a legacy basis) ->
+        Component name (or ``"total"`` without components) ->
         ``(n_y * n_x, n_wave)`` float32 spectra, maggies, pixels in C order.
+    spectra_dustfree : dict or None
+        The same without dust attenuation (``include_dustfree``).
     fine_images : dict
         ``"total"`` and each component -> ``(n_band, n_y, n_x)`` maggies per model pixel.
     images : dict
@@ -76,7 +105,7 @@ class ScenePrediction:
     """
 
     def __init__(self, *, theta, zred, wavelength, components, component_types, spectra,
-                 fine_images, images, observations, pixel_grid):
+                 fine_images, images, observations, pixel_grid, spectra_dustfree=None):
         self.theta = np.asarray(theta, dtype=float)
         self.zred = float(zred)
         self.wavelength = np.asarray(wavelength, dtype=float)
@@ -87,6 +116,7 @@ class ScenePrediction:
             raise ValueError(f"Component names {sorted(clash)} clash with SED keys; "
                              "rename those components")
         self.spectra = spectra
+        self.spectra_dustfree = spectra_dustfree
         self.fine_images = fine_images
         self.images = images
         self.observations = list(observations)
@@ -99,19 +129,13 @@ class ScenePrediction:
         g = self.pixel_grid
         return (f"ScenePrediction(z={self.zred:g}, grid {g.n_y}x{g.n_x}, "
                 f"{len(self.filters)} bands, {self.wavelength.size} wavelengths, "
-                f"components={self.components or ['total']})")
+                f"components={self.components or ['total']}"
+                + (", dust-free spectra" if self.spectra_dustfree is not None else "") + ")")
 
     # ------------------------------------------------------------------ geometry
     @property
     def _center(self):
-        return getattr(self.pixel_grid, "center", (0.0, 0.0))
-
-    def pixel_position(self, pixel):
-        """Physical ``(y, x)`` centre [arcsec] of model pixel ``(iy, ix)``."""
-        g = self.pixel_grid
-        iy, ix = self._check_pixel(pixel)
-        return (pixel_center(iy, g.n_y, g.pixel_scale, self._center[0]),
-                pixel_center(ix, g.n_x, g.pixel_scale, self._center[1]))
+        return tuple(getattr(self.pixel_grid, "center", (0.0, 0.0)))
 
     def _check_pixel(self, pixel):
         g = self.pixel_grid
@@ -120,68 +144,89 @@ class ScenePrediction:
             raise IndexError(f"pixel {pixel} outside the {g.shape} model grid")
         return iy, ix
 
+    def pixel_position(self, pixel):
+        """Physical ``(y, x)`` centre [arcsec] of model pixel ``(iy, ix)``."""
+        g = self.pixel_grid
+        iy, ix = self._check_pixel(pixel)
+        return (pixel_center(iy, g.n_y, g.pixel_scale, self._center[0]),
+                pixel_center(ix, g.n_x, g.pixel_scale, self._center[1]))
+
     # ------------------------------------------------------------------ SEDs
     def _spectra_for(self, weights):
-        """Weighted sum over model pixels of every component's spectrum."""
+        """Weighted sum over model pixels of every stored spectrum: the total,
+        the components and (if kept) the dust-free spectra (the keys of
+        ``spectra_dustfree``)."""
         w = np.asarray(weights, dtype=float).ravel()
         idx = np.flatnonzero(w)
-        out = {name: w[idx] @ np.asarray(arr[idx], dtype=float)
-               for name, arr in self.spectra.items()}
+
+        def summed(spectra):
+            return {name: w[idx] @ np.asarray(arr[idx], dtype=float)
+                    for name, arr in spectra.items()}
+
+        out = summed(self.spectra)
         total = out["total"] if "total" in out else sum(out.values())
-        return total, {name: out[name] for name in self.components}
+        comps = {name: out[name] for name in self.components}
+        dustfree = None if self.spectra_dustfree is None else summed(self.spectra_dustfree)
+        return total, comps, dustfree
 
     def _model_phot(self, weights):
         """Weighted sum over model pixels of each band's fine image, per key."""
         w = np.asarray(weights, dtype=float)
         return {key: np.einsum("byx,yx->b", img, w) for key, img in self.fine_images.items()}
 
-    def _base(self, total, comps, kind, apply_psf):
+    def _base(self, weights, kind, apply_psf):
+        total, comps, dustfree = self._spectra_for(weights)
         out = {"wavelength": self.wavelength, "spectrum": total, "total": total, **comps,
                "components": list(self.components),
                "component_types": dict(self.component_types),
                "zred": self.zred, "sed_kind": kind, "apply_psf": bool(apply_psf),
                "filters": self.filters, "filter_names": self.filter_names,
                "filter_wavelength": self.filter_wavelength}
+        if dustfree is not None:
+            out["dustfree"] = dustfree
         return out
 
     def pixel_sed(self, pixel):
-        """SED of one model pixel: its spectrum per component and its band fluxes
-        before the PSF (``phot``, the fine images at that pixel). There is no
-        observed counterpart: observed pixels contain PSF-spread light from
-        their neighbours.
+        """SED of one model pixel ``(iy, ix)``: its spectrum per component and
+        its band fluxes before the PSF (``phot``, the fine images at that
+        pixel). There is no observed counterpart: observed pixels contain
+        PSF-spread light from their neighbours.
 
         Returns
         -------
         dict
             ``wavelength`` [AA], ``spectrum`` = ``total`` and one spectrum per
-            name in ``components`` (maggies); ``phot`` = ``phot_intrinsic`` and
-            ``component_phot`` = ``component_phot_intrinsic`` (per key, maggies);
-            ``filters``, ``filter_names``, ``filter_wavelength``, ``zred``,
-            ``sed_kind`` (``"model_pixel"``), ``apply_psf`` (False), ``pixel``.
+            name in ``components`` (maggies); with dust-free spectra,
+            ``dustfree`` (name -> spectrum, the keys of ``spectra_dustfree``);
+            ``phot`` = ``phot_intrinsic`` and ``component_phot`` =
+            ``component_phot_intrinsic`` (per key, maggies); ``filters``,
+            ``filter_names``, ``filter_wavelength``, ``zred``, ``sed_kind``
+            (``"model_pixel"``), ``apply_psf`` (False), ``pixel``.
         """
         iy, ix = self._check_pixel(pixel)
         g = self.pixel_grid
         w = np.zeros((g.n_y, g.n_x))
         w[iy, ix] = 1.0
-        total, comps = self._spectra_for(w)
-        out = self._base(total, comps, "model_pixel", False)
+        out = self._base(w, "model_pixel", False)
         phot = self._model_phot(w)
         out.update(pixel=(iy, ix), phot=phot["total"], phot_intrinsic=phot["total"],
                    component_phot=phot, component_phot_intrinsic=phot)
         return out
 
-    def aperture_sed(self, pixel=None, radius=None, position=None, apply_psf=True):
-        """SED of a circular aperture of ``radius`` [arcsec] centred on model
-        pixel ``pixel`` or at ``position`` (``(y, x)`` arcsec, the grid's
-        coordinates).
+    def aperture_sed(self, aperture, apply_psf=True):
+        """SED of a photutils pixel aperture (any shape: circular, elliptical,
+        rectangular, annulus, ...) in model-grid pixel coordinates (``(x,
+        y)``, see the module docstring), e.g.
+        ``CircularAperture((ix, iy), r=radius_arcsec / grid.pixel_scale)``.
 
-        * spectra: the sum of the model pixels' spectra inside the circle
-          (exact area weights), per component; no PSF.
+        * spectra: the sum of the model pixels' spectra inside the aperture
+          (exact overlap weights), per component; no PSF.
         * ``phot_intrinsic``: the same sum of the fine images (= the filter
           projection of ``spectrum``).
-        * ``phot_model`` (with ``apply_psf``): the aperture sum of each band's
-          PSF-convolved, resampled model image on its observed pixels, with the
-          observed mask; this is what compares with ``phot_obs``.
+        * ``phot_model`` (with ``apply_psf``): the same aperture, on the sky,
+          summed over each band's PSF-convolved, resampled model image on its
+          observed pixels, with the observed mask; this compares with
+          ``phot_obs``.
         * ``phot_obs`` / ``phot_unc``: the same aperture on the data; the
           uncertainty is ``sqrt(sum w^2 sigma^2)`` (independent pixels).
 
@@ -192,37 +237,41 @@ class ScenePrediction:
         Returns
         -------
         dict
-            The keys of :meth:`pixel_sed` (``sed_kind`` ``"aperture"``,
-            ``pixel`` None when ``position`` is given), plus ``position``,
-            ``radius``, ``n_pixels`` (model pixels in the circle),
-            ``phot_obs``, ``phot_unc``, ``masked_fraction`` and, with the PSF,
-            ``phot_model``; ``phot`` and ``component_phot`` follow
-            ``apply_psf``.
+            The keys of :meth:`pixel_sed` (``sed_kind`` ``"aperture"``, no
+            ``pixel``) plus ``aperture``, ``aperture_label``, ``position``
+            (the aperture centre, physical ``(y, x)`` arcsec), ``n_pixels``
+            (model pixels touched), ``phot_obs``, ``phot_unc``,
+            ``masked_fraction`` and, with the PSF, ``phot_model``; ``phot``
+            and ``component_phot`` follow ``apply_psf``.
         """
-        if radius is None or not np.isfinite(radius) or radius <= 0:
-            raise ValueError("radius must be a finite positive number (arcsec)")
-        if (pixel is None) == (position is None):
-            raise ValueError("give either pixel= or position=")
-        if position is None:
-            position = self.pixel_position(pixel)
-            pixel = self._check_pixel(pixel)
-        position = tuple(float(p) for p in position)
+        from photutils.aperture import PixelAperture
+        if not isinstance(aperture, PixelAperture):
+            raise TypeError("aperture must be a photutils pixel aperture in model-grid pixel "
+                            f"coordinates (e.g. CircularAperture), not {type(aperture).__name__}")
+        if not aperture.isscalar:
+            raise ValueError("the aperture must have a single position")
         g = self.pixel_grid
-        w_model = _aperture_weights((g.n_y, g.n_x), g.pixel_scale, self._center, position,
-                                    radius, "model grid")
-        total, comps = self._spectra_for(w_model)
-        out = self._base(total, comps, "aperture", apply_psf)
+        shape = (g.n_y, g.n_x)
+        w_model = _aperture_weights(aperture, shape, "model grid")
+        out = self._base(w_model, "aperture", apply_psf)
         intrinsic = self._model_phot(w_model)
-        out.update(pixel=pixel, position=position, radius=float(radius),
+        x, y = (float(v) for v in np.ravel(aperture.positions))
+        position = (self._center[0] + (y - 0.5 * (g.n_y - 1)) * g.pixel_scale,
+                    self._center[1] + (x - 0.5 * (g.n_x - 1)) * g.pixel_scale)
+        out.update(aperture=aperture, position=position,
+                   aperture_label=(f'{type(aperture).__name__} at '
+                                   f'({position[0]:.2f}", {position[1]:.2f}")'),
                    n_pixels=int(np.count_nonzero(w_model)),
                    phot_intrinsic=intrinsic["total"], component_phot_intrinsic=intrinsic)
 
+        on_sky = aperture.to_sky(_grid_wcs(shape, g.pixel_scale, self._center))
         phot_obs, phot_unc, masked, psf_phot = [], [], [], {k: [] for k in self.images}
         for b, obs in enumerate(self.observations):
             offset = getattr(obs, "spatial_offset", (0.0, 0.0))
-            w = _aperture_weights(np.shape(obs.flux), obs.pixel_scale,
-                                  (self._center[0] + offset[0], self._center[1] + offset[1]),
-                                  position, radius, f"{obs.filter_name} image")
+            band_shape = np.shape(obs.flux)
+            band_center = (self._center[0] + offset[0], self._center[1] + offset[1])
+            band_aperture = on_sky.to_pixel(_grid_wcs(band_shape, obs.pixel_scale, band_center))
+            w = _aperture_weights(band_aperture, band_shape, f"{obs.filter_name} image")
             good = np.asarray(obs.mask, dtype=bool)
             w_good = np.where(good, w, 0.0)
             phot_obs.append(float(np.sum(w_good * np.where(good, obs.flux, 0.0))))

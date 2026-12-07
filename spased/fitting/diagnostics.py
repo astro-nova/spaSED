@@ -23,6 +23,7 @@ from ..priors import SpatialPriorSet
 from ..spectral.base import ModelComponents, is_model_components
 from ..utils.jax_dtype import float_dtype as _float_dtype
 from ..utils.verbosity import verbosity
+from ..utils.observations import image_observations
 
 
 __all__ = ["profile_forward_model", "diagnose_posterior", "compare_chains",
@@ -40,8 +41,8 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
     ----------
     model : Model
         Configured model (with observations prepared).
-    observations : list of ImageObservation
-        The observation list.
+    observations : ObservationSet or list of ImageObservation
+        The observed bands.
     sps : ModelComponents or JaxSpeculatorBasis
         The JAX spectral source.
     theta : ndarray, optional
@@ -54,6 +55,7 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
     timings : dict
         Dictionary of ``{stage_name: time_in_seconds}`` (averaged).
     """
+    observations = image_observations(observations, model.pixel_grid)
     if theta is None:
         theta = model.theta
     theta_jax = jnp.array(theta, dtype=_float_dtype())
@@ -209,7 +211,7 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
     Parameters
     ----------
     model : Model
-    observations : list of ImageObservation
+    observations : ObservationSet or list of ImageObservation
     sps : ModelComponents or JaxSpeculatorBasis
     spatial_priors : SpatialPriorSet or list, optional
     theta : ndarray, optional
@@ -220,6 +222,7 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
     info : dict
         Diagnostic information dictionary.
     """
+    observations = image_observations(observations, model.pixel_grid)
     if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
         spatial_priors = SpatialPriorSet(spatial_priors)
 
@@ -601,6 +604,7 @@ def compare_chains(chains, model, observations=None, sps=None,
         any summary: they moved during the run, e.g. crossed between regions,
         and their group assignment is unreliable).
     """
+    observations = image_observations(observations, model.pixel_grid)
     verbose = verbosity(verbose, model)
     if isinstance(chains, (dict, np.ndarray)):
         chains = [chains]

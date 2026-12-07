@@ -17,6 +17,7 @@ from ..spectral.base import pixel_param, is_model_components
 from ..spectral.speculator import LN_MAGGIES_10PC_OFFSET
 from ..spectral.dust_emission import _nu_weights
 from ..sources.constants import to_cgs_at_10pc, ckms
+from ..utils.observations import image_observations
 
 # ln(Lsun / (4 pi (10 pc)^2)): line luminosity [Lsun] -> flux [erg/s/cm^2] at 10 pc
 _LN_TO_CGS = float(np.log(to_cgs_at_10pc))
@@ -1028,6 +1029,7 @@ class Model:
         Content-based cache keys detect changed filters, PSFs, scales, shapes,
         and SPS wavelength grids on every public prediction call.
         """
+        observations = image_observations(observations, self.pixel_grid)
         if not observations:
             raise ValueError("At least one image observation is required")
         if sps is None:
@@ -1213,7 +1215,7 @@ class Model:
         Parameters
         ----------
         theta : ndarray or jnp.ndarray of shape ``(ndim,)``
-        observations : list of ImageObservation
+        observations : ObservationSet or list of ImageObservation
         sps : ModelComponents or JaxSpeculatorBasis
 
         Returns
@@ -1221,6 +1223,7 @@ class Model:
         predictions : list of jnp.ndarray
         mfrac : float
         """
+        observations = image_observations(observations, self.pixel_grid)
         if sps is None:
             sps = getattr(self, "_sps_ref", None)
             sps = self.components if sps is None else sps
@@ -1242,7 +1245,7 @@ class Model:
         Parameters
         ----------
         theta : ndarray or jnp.ndarray of shape ``(ndim,)``
-        observations : list of ImageObservation
+        observations : ObservationSet or list of ImageObservation
         sps : ModelComponents or JaxSpeculatorBasis
 
         Returns
@@ -1251,6 +1254,7 @@ class Model:
             One ``(n_y, n_x)`` image per observation, in maggies.
         mfrac : float
         """
+        observations = image_observations(observations, self.pixel_grid)
         if sps is None:
             sps = getattr(self, "_sps_ref", None)
             sps = self.components if sps is None else sps
@@ -1350,7 +1354,7 @@ class Model:
 
         Parameters
         ----------
-        observations : list of ImageObservation
+        observations : ObservationSet or list of ImageObservation
         sps : ModelComponents or JaxSpeculatorBasis
         spatial_priors : SpatialPriorSet, optional
             Spatial priors (GMRF, radial AGN, etc.)
@@ -1414,6 +1418,7 @@ class Model:
             inward by 1e-4 of the interval before conversion. Interior
             values retain their inverse; the sampling transform is unchanged.
         """
+        observations = image_observations(observations, self.pixel_grid)
         self.prepare_obs(observations, sps)
         layout = self.layout
 
@@ -2287,7 +2292,8 @@ class Model:
     # The prediction at one parameter state (spectra, fine and coarse images)
     # ------------------------------------------------------------------
 
-    def predict_scene(self, theta, observations, sps=None, chunk_size=256):
+    def predict_scene(self, theta, observations, sps=None, component_breakdown=True,
+                      include_dustfree=False, chunk_size=256):
         """Everything the model predicts at ``theta``, computed once.
 
         The full spectral model (never the photometry emulator) is evaluated
@@ -2312,6 +2318,15 @@ class Model:
         sps : ModelComponents or JaxSpeculatorBasis, optional
             Default: the model's own components. A legacy emulator basis
             gives the total only (no components).
+        component_breakdown : bool
+            Keep each emitting component's spectra and images (default);
+            False keeps only the totals (less memory).
+        include_dustfree : bool
+            Also keep every spectrum without dust attenuation
+            (``spectra_dustfree``; spectra only, no images): all other stages
+            (IGM, ...) applied, dust emission unchanged, and a channel
+            attenuated by its own emitter stays attenuated. Needs a
+            ModelComponents; doubles the memory of the spectra.
         chunk_size : int
             Model pixels evaluated together (device memory).
 
@@ -2334,8 +2349,7 @@ class Model:
         if theta.shape != (self.ndim,):
             raise ValueError(f"theta must have shape ({self.ndim},), not {theta.shape}; "
                              "predict draws one at a time")
-        if hasattr(observations, "prepare"):          # an ObservationSet
-            observations = observations.prepare(self.pixel_grid)
+        observations = image_observations(observations, self.pixel_grid)
         self.prepare_obs(observations, sps)
         self.set_parameters(theta)
         params, pixel_params = _unpack_scene_params(
@@ -2345,8 +2359,12 @@ class Model:
         matrix = (projection.weights_at(jnp.asarray(zred, dtype=_float_dtype()), full=True)
                   if projection.free_redshift else self._full_filter_matrix)
         matrix = jnp.asarray(matrix, dtype=_float_dtype())
-        wave, spectra, phot, names, types = self._pixel_spectra(
-            params, pixel_params, sps, matrix, int(chunk_size))
+        if include_dustfree and not is_model_components(sps):
+            raise ValueError("include_dustfree needs a ModelComponents (a legacy emulator "
+                             "basis has no dust stage to leave out)")
+        wave, spectra, phot, names, types, dustfree = self._pixel_spectra(
+            params, pixel_params, sps, matrix, int(chunk_size), bool(component_breakdown),
+            bool(include_dustfree))
 
         n_y, n_x = self.pixel_grid.n_y, self.pixel_grid.n_x
         fine = {key: phot[key].T.reshape(-1, n_y, n_x) for key in phot}
@@ -2361,29 +2379,35 @@ class Model:
         return ScenePrediction(theta=theta, zred=zred, wavelength=wave, components=names,
                                component_types=types, spectra=spectra, fine_images=fine,
                                images=images, observations=observations,
-                               pixel_grid=self.pixel_grid)
+                               pixel_grid=self.pixel_grid, spectra_dustfree=dustfree)
 
-    def _pixel_spectra(self, params, pixel_params, sps, matrix, chunk_size):
+    def _pixel_spectra(self, params, pixel_params, sps, matrix, chunk_size, breakdown=True,
+                       dustfree=False):
         """Every model pixel's observed-frame spectrum (maggies) per emitting
-        component, and its band fluxes (``spectrum @ matrix``).
+        component (or only ``"total"`` without ``breakdown``), and its band
+        fluxes (``spectrum @ matrix``).
 
         Returns ``wave`` [AA], ``spectra`` (name -> ``(n_pix, n_wave)``
         float32), ``phot`` (name -> ``(n_pix, n_band)``), the component names
-        in model order (empty for a legacy basis, whose single entry is
-        ``"total"``) and their class names.
+        in model order (empty for a legacy basis or without ``breakdown``,
+        whose single entry is ``"total"``), their class names, and the
+        dust-free spectra (same keys as ``spectra``; None unless
+        ``dustfree``).
         """
         n = self._n_pix
         p = jax.lax.Precision.HIGHEST
         zred = _scene_zred(params)
-        spectra, phot = {}, {}
+        spectra, phot, spectra_df = {}, {}, {}
 
-        def store(name, idx, spec):
-            if name not in spectra:
-                spectra[name] = np.empty((n, spec.shape[-1]), dtype=np.float32)
-                phot[name] = np.empty((n, matrix.shape[1]), dtype=float)
+        def store(target, name, idx, spec, with_phot):
             spec = jnp.broadcast_to(spec, (idx.size, spec.shape[-1]))
-            spectra[name][idx] = np.asarray(spec, dtype=np.float32)
-            phot[name][idx] = np.asarray(jnp.matmul(spec, matrix, precision=p), dtype=float)
+            if name not in target:
+                target[name] = np.empty((n, spec.shape[-1]), dtype=np.float32)
+                if with_phot:
+                    phot[name] = np.empty((n, matrix.shape[1]), dtype=float)
+            target[name][idx] = np.asarray(spec, dtype=np.float32)
+            if with_phot:
+                phot[name][idx] = np.asarray(jnp.matmul(spec, matrix, precision=p), dtype=float)
 
         if not is_model_components(sps):
             theta_batch = sps.build_theta_batch(pixel_params)
@@ -2393,20 +2417,19 @@ class Model:
             for start in range(0, n, chunk_size):
                 idx = np.arange(start, min(start + chunk_size, n))
                 log_spec = sps.log_spectrum_batch(theta_batch[idx]) + log_norms[idx][:, None]
-                store("total", idx, jnp.exp(jnp.clip(log_spec, -87.0, 87.0)))
+                store(spectra, "total", idx, jnp.exp(jnp.clip(log_spec, -87.0, 87.0)), True)
             wave = np.asarray(sps.wavelengths, dtype=float) * (1.0 + float(zred))
-            return wave, spectra, phot, [], {}
+            return wave, spectra, phot, [], {}, None
 
         sm = sps
         ln_cont, _ = _spectral_distance_terms(zred)
         norm = jnp.exp(ln_cont)
         render = self._line_render_matrix(sm) if sm.has_lines else None
-        for start in range(0, n, chunk_size):
-            idx = np.arange(start, min(start + chunk_size, n))
-            out = sm.evaluate(self._pixel_subset_params(params, idx), n_pix=idx.size,
-                              xp=jnp, return_channels=True)
+
+        def by_owner(channels, linear):
+            """Observed-frame f_nu per emitting component (or total)."""
             sums = {}
-            for ch, value in out.channels.items():
+            for ch, value in channels.items():
                 owner, info = sm.channels.get(ch, (ch, None))
                 if info is not None and info.kind == "lines":
                     if render is None:
@@ -2414,13 +2437,26 @@ class Model:
                     lum = jnp.matmul(value, sm.const_line_map(ch, jnp), precision=p)
                     lnu = jnp.matmul(lum, render, precision=p)
                 else:
-                    lnu = jnp.exp(value)
-                sums[owner] = lnu * norm if owner not in sums else sums[owner] + lnu * norm
-            for owner, spec in sums.items():
-                store(owner, idx, spec)
-        names = [c.name for c in sm.components if c.name in spectra]
-        names += [name for name in spectra if name not in names]
+                    lnu = value if linear else jnp.exp(value)
+                key = owner if breakdown else "total"
+                sums[key] = lnu * norm if key not in sums else sums[key] + lnu * norm
+            return sums
+
+        for start in range(0, n, chunk_size):
+            idx = np.arange(start, min(start + chunk_size, n))
+            out = sm.evaluate(self._pixel_subset_params(params, idx), n_pix=idx.size,
+                              xp=jnp, return_channels=True, dustfree=dustfree)
+            for owner, spec in by_owner(out.channels, linear=False).items():
+                store(spectra, owner, idx, spec, True)
+            if dustfree:
+                for owner, spec in by_owner(out.dustfree_channels, linear=True).items():
+                    store(spectra_df, owner, idx, spec, False)
+        if breakdown:
+            names = [c.name for c in sm.components if c.name in spectra]
+            names += [name for name in spectra if name not in names]
+        else:
+            names = []
         types = {name: type(sm._by_name[name]).__name__ if name in sm._by_name else name
                  for name in names}
         wave = np.asarray(sm.wave, dtype=float) * (1.0 + float(zred))
-        return wave, spectra, phot, names, types
+        return wave, spectra, phot, names, types, (spectra_df if dustfree else None)

@@ -65,6 +65,7 @@ import blackjax
 from ..priors import SpatialPriorSet
 from ..utils.jax_dtype import float_dtype as _float_dtype
 from ..utils.verbosity import verbosity
+from ..utils.observations import image_observations
 
 __all__ = ["replica_exchange", "run_replica_exchange", "build_tempered_preconditioners",
            "fixed_temperature_start", "region_constraint", "pt_feasibility",
@@ -2046,6 +2047,7 @@ def build_tempered_preconditioners(observations, model, sps, spatial_priors=None
     "amplitude_map"}`` (``shared_coupling``: the shared block, stored under
     the transform's argument name; its ``K`` is zero)
     """
+    observations = image_observations(observations, model.pixel_grid)
     from .jax_sampling import (estimate_gn_block_diag_imm_fast, estimate_coarse_correction,
                                estimate_shared_block)
     lvl = verbosity(verbose, model)
@@ -2508,6 +2510,7 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
         As :func:`replica_exchange`, plus ``reference`` (description),
         ``preconditioners`` and ``theta_ref``.
     """
+    observations = image_observations(observations, model.pixel_grid)
     from .prior_draws import _as_prior_set
     call_start = time.time()
     lvl = verbosity(verbose, model)
@@ -2865,6 +2868,7 @@ def pt_feasibility(observations, model, sps, spatial_priors=None, preconditioner
     -------
     (result, projection)
     """
+    observations = image_observations(observations, model.pixel_grid)
     kwargs.setdefault("num_sweeps", 0)
     res = run_replica_exchange(observations, model, sps, spatial_priors=spatial_priors,
                                preconditioners=preconditioners, warmup_rounds=rounds,
@@ -3040,6 +3044,7 @@ def pt_emulator_check(result, model, observations, sm, emu, batch_size=8, verbos
         ``sd_tempered`` (N,) (NaN without snapshots), ``beta1`` (the
         ``emulator_log_weights`` result for the ``beta = 1`` draws).
     """
+    observations = image_observations(observations, model.pixel_grid)
     from ..models.photometry_emulator import emulator_log_weights
     betas = np.asarray(result["betas"])
     out = {"sd_tempered": np.full(len(betas), np.nan)}

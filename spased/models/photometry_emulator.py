@@ -61,6 +61,7 @@ import jax
 import jax.numpy as jnp
 
 from ..utils.jax_dtype import float_dtype as _float_dtype
+from ..utils.observations import image_observations
 
 __all__ = ["PhotometryEmulator", "build_photometry_emulator",
            "validate_photometry_emulator", "emulator_log_weights"]
@@ -657,7 +658,7 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
     ----------
     model : Model
         At its current ``theta`` (fixed parameters and the box come from it).
-    observations : list of ImageObservation
+    observations : ObservationSet or list of ImageObservation
         Define the bands (order and filters) and their projection.
     sm : ModelComponents
     n_nodes : int
@@ -703,6 +704,7 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
     -------
     emu : PhotometryEmulator
     """
+    observations = image_observations(observations, model.pixel_grid)
     from .jax_scene_model import _spectral_model_fluxes, _unpack_scene_params
 
     t0 = time.time()
@@ -1384,6 +1386,7 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
     definitions, so the per-band error distributions can be plotted and
     reproduced.
     """
+    observations = image_observations(observations, model.pixel_grid)
     from .jax_scene_model import _spectral_model_fluxes, _unpack_scene_params
 
     out = {}
@@ -1582,6 +1585,7 @@ def emulator_log_weights(samples, model, observations, sm, emu, batch_size=8,
         ~0.1 or less means the emulator posterior is practically exact) and
         ``log_ratio`` (``lnL_exact - lnL_emu`` per draw, up to one constant).
     """
+    observations = image_observations(observations, model.pixel_grid)
     if isinstance(samples, dict):
         samples = samples["samples"] if "samples" in samples else samples["trace"]
     samples = np.asarray(samples)

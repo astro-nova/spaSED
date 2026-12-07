@@ -24,7 +24,7 @@ Then ``compare_chains`` checks the chains against each other.
    for k, start in enumerate(prep["chain_starts"]):
        kw = {key: v for key, v in start.items() if key != "label"}
        warmups[start["label"]], t = run_jax_nuts(
-           obs_list, model, sm, spatial_priors=spatial_priors,
+           obs, model, sm, spatial_priors=spatial_priors,
            mass_chol=prep["mass_chol"], coarse_correction=prep["coarse_correction"],
            num_warmup=1000, warmup_only=True, **kw)
        with open(f"warmup_{k}.pkl", "wb") as f:

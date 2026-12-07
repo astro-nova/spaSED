@@ -14,7 +14,7 @@ The prediction
 .. code-block:: python
 
    theta = fit.export(equal_weight=True, n=1, seed=1)["theta"][0]
-   pred = model.predict_scene(theta, obs_list)
+   pred = model.predict_scene(theta, obs)
 
 It evaluates the full spectral model (never the photometry emulator) at every
 model pixel, in the forward model's usual order, and keeps:
@@ -87,7 +87,7 @@ same with every emitter:
    from spased.plotting.sed import plot_scene_sed, plot_scene_components
 
    draws = fit.export(equal_weight=True, n=100, seed=1)["theta"]
-   seds = [model.predict_scene(t, obs_list).aperture_sed(pixel=(20, 20), radius=0.3)
+   seds = [model.predict_scene(t, obs).aperture_sed(pixel=(20, 20), radius=0.3)
            for t in draws]
 
    ax, residual_ax = plot_scene_sed(samples=seds, N_samples=10)

@@ -327,15 +327,11 @@ def _plot_lines(ax, zred, xlim):
 
 
 def _title(base):
+    if base.get("aperture_label"):
+        return base["aperture_label"]
     if base.get("pixel") is not None:
-        title = f"pixel {tuple(base['pixel'])}"
-    elif base.get("position") is not None:
-        title = 'centre ({:.2f}", {:.2f}")'.format(*base["position"])
-    else:
-        return None
-    if base.get("radius") is not None:
-        title += f', r = {base["radius"]:g}"'
-    return title
+        return f"pixel {tuple(base['pixel'])}"
+    return None
 
 
 def _xlim(wave, fwave, pad):
@@ -605,7 +601,7 @@ def plot_scene_components(sed=None, ax=None, residual_ax=None,
                           psf_uncorrected=False, apply_psf=None,
                           show_component_phot=False, filters=None,
                           show_filters=True, bandpass_ax=None, zred=None,
-                          show_lines=True):
+                          show_lines=True, show_dustfree=None):
     """Plot a pixel or aperture SED split into its emitting components.
 
     The layout and units follow :func:`plot_scene_sed` (µm, µJy, band
@@ -677,6 +673,10 @@ def plot_scene_components(sed=None, ax=None, residual_ax=None,
         Redshift for emission-line markers; defaults to the SED's zred.
     show_lines : bool
         Whether to mark diagnostic emission lines.
+    show_dustfree : bool or None
+        Draw each component's spectrum without dust attenuation as a dashed
+        line in its colour (from ``predict_scene(..., include_dustfree=True)``;
+        the center only, no band). None: when the SED has them.
 
     Returns
     -------
@@ -717,6 +717,7 @@ def plot_scene_components(sed=None, ax=None, residual_ax=None,
                  "total", "0.5", "posterior draws (total)")
     limits = []
     total = None
+    drew_dustfree = False
     for key, color, ls, lw, name in _component_styles(
             display_base, components, component_colors):
         if not all(key in s for s in seds):
@@ -731,6 +732,21 @@ def plot_scene_components(sed=None, ax=None, residual_ax=None,
                           if display_base.get("sed_kind") == "aperture" else ""))
         ax.plot(wave, center, color=color, ls=ls, lw=lw,
                 label=total_label if key == "total" else name)
+        dustfree = [s.get("dustfree", {}) for s in seds]
+        draw_df = (all(key in d for d in dustfree) if show_dustfree is None
+                   else bool(show_dustfree))
+        if draw_df and key != "total" or (draw_df and not display_base.get("components")):
+            if not all(key in d for d in dustfree):
+                raise ValueError(f"no dust-free spectrum of {key!r}: predict with "
+                                 "include_dustfree=True")
+            df_center, _, _ = _spectrum_summary(
+                {"wavelength": model["wavelength"], key: dustfree[0][key]},
+                [{"wavelength": s["wavelength"], key: d[key]} for s, d in zip(samples, dustfree[1:])],
+                None if best_fit is None else {"wavelength": model["wavelength"],
+                                               key: dustfree[0][key]},
+                key, wave, weights)
+            ax.plot(wave, df_center, color=color, ls="--", lw=0.8, alpha=0.8)
+            drew_dustfree = True
         if key == "total":
             total = center
         elif show_component_phot and fwave.size:
@@ -741,6 +757,8 @@ def plot_scene_components(sed=None, ax=None, residual_ax=None,
                 _plot_model_phot(ax, fwave, point, low, high, color,
                                  f"{name} photometry", ".")
 
+    if drew_dustfree:
+        ax.plot([], [], color="0.3", ls="--", lw=0.8, label="without dust attenuation")
     phot = phot_low = phot_high = None
     band_colors = _band_colors(fwave)
     if fwave.size:

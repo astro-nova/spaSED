@@ -33,6 +33,7 @@ evidence never weights spatial solutions.
 import time
 
 import numpy as np
+from ..utils.observations import image_observations
 
 __all__ = ["integrated_photometry", "one_zone_model", "check_nested_support", "run_nested",
            "one_zone_emulator", "posterior_weights", "equal_weight_indices", "select_best_fit",
@@ -70,6 +71,7 @@ def integrated_photometry(observations, model, error_floor=0.02):
     ``outside_share`` (unmasked flux outside the footprint), the overlap
     ``weights`` and the ``aperture`` (rectangle, arcsec).
     """
+    observations = image_observations(observations, model.pixel_grid)
     from ..observation.image_observation import ImageObservation
     g = model.pixel_grid
     height, width = g.n_y * g.pixel_scale, g.n_x * g.pixel_scale
@@ -514,6 +516,7 @@ def fit_amplitudes(model, observations, sps, thetas, spatial_priors=None, maxite
     source, e.g. a point-source AGN's total and centre), e.g. ``["logmass"]``
     to keep the AGN fixed.
     """
+    observations = image_observations(observations, model.pixel_grid)
     import jax
     import jax.numpy as jnp
     from scipy.optimize import minimize

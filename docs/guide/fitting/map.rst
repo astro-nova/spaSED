@@ -31,7 +31,7 @@ separately from here on.
 
 .. code-block:: python
 
-   ms = run_multistart_optimize(obs_list, model, sm, spatial_priors=spatial_priors,
+   ms = run_multistart_optimize(obs, model, sm, spatial_priors=spatial_priors,
                                 maxcor=100)
 
 What to look at
@@ -51,7 +51,7 @@ The best solution is a good place to look at the fit before sampling:
 
 .. code-block:: python
 
-   info = diagnose_posterior(model, obs_list, sm, spatial_priors=spatial_priors,
+   info = diagnose_posterior(model, obs, sm, spatial_priors=spatial_priors,
                              theta=ms["best"]["theta_map"])
 
 Per-band mean squared residuals (in units of the uncertainty) near one are a

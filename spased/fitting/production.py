@@ -35,6 +35,7 @@ Entry points:
 import numpy as np
 
 from .jax_pt import run_replica_exchange, pt_feasibility, pt_report, DRIVER_REVISION
+from ..utils.observations import image_observations
 
 __all__ = ["PRODUCTION_SETTINGS", "run_production_ladder", "production_feasibility",
            "sampler_manifest"]
@@ -73,6 +74,7 @@ def run_production_ladder(observations, model, sps, spatial_priors=None,
         The ``run_replica_exchange`` result, plus ``manifest``
         (:func:`sampler_manifest`).
     """
+    observations = image_observations(observations, model.pixel_grid)
     settings, overrides = _settings(kwargs, "run_production_ladder")
     result = run_replica_exchange(observations, model, sps, spatial_priors=spatial_priors,
                                   preconditioners=preconditioners, **settings)
@@ -86,6 +88,7 @@ def production_feasibility(observations, model, sps, spatial_priors=None,
     a projected cost) in the production configuration; keyword arguments as
     for :func:`run_production_ladder` and ``pt_feasibility`` (``rounds``,
     ``max_replicas``, ``time_budget``, ``continue_from``)."""
+    observations = image_observations(observations, model.pixel_grid)
     settings, _ = _settings(kwargs, "production_feasibility")
     # the feasibility rounds replace the warmup schedule; its replica cap is
     # its own unless given

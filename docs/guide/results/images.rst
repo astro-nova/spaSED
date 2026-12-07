@@ -7,10 +7,11 @@ grid, after the PSF convolution and pixel integration:
 
 .. code-block:: python
 
-   model_images, _ = model.predict(theta, obs_list, sm)
-   for obs, im in zip(obs_list, model_images):
-       chi = np.where(obs.mask, (obs.flux - np.asarray(im)) / obs.uncertainty, np.nan)
-       print(f"{obs.filter_name:20s} rms chi = {np.sqrt(np.nanmean(chi**2)):.2f}")
+   model_images, _ = model.predict(theta, obs, sm)
+   bands = obs.prepare(model.pixel_grid)      # each band on the model grid (error floor applied)
+   for o, im in zip(bands, model_images):
+       chi = np.where(o.mask, (o.flux - np.asarray(im)) / o.uncertainty, np.nan)
+       print(f"{o.filter_name:20s} rms chi = {np.sqrt(np.nanmean(chi**2)):.2f}")
 
 The :math:`\chi` maps are the most direct check of a fit. Coherent structure
 in them usually means something specific:
@@ -27,7 +28,7 @@ integration: the model's view of what is physically there in each band.
 
 .. code-block:: python
 
-   fine_images, _ = model.predict_model_grid(theta, obs_list, sm)   # one (ny, nx) per band
+   fine_images, _ = model.predict_model_grid(theta, obs, sm)   # one (ny, nx) per band
 
 A data / model / residual figure
 --------------------------------
@@ -40,10 +41,10 @@ scale:
    import matplotlib.pyplot as plt
 
    b = 0
-   obs, prediction = obs_list[b], np.asarray(model_images[b])
-   good = obs.mask
-   vmin, vmax = np.percentile(obs.flux[good], [1, 99])
-   chi = np.where(good, (obs.flux - prediction) / obs.uncertainty, np.nan)
+   o, prediction = bands[b], np.asarray(model_images[b])
+   good = o.mask                               # True = good pixel on the prepared band
+   vmin, vmax = np.percentile(o.flux[good], [1, 99])
+   chi = np.where(good, (o.flux - prediction) / o.uncertainty, np.nan)
    fig, axes = plt.subplots(1, 3, figsize=(10, 3), layout="constrained")
    for ax, arr, title in zip(axes[:2], [obs.flux, prediction], ["Data", "Model"]):
        im = ax.imshow(np.where(good, arr, np.nan), origin="lower", vmin=vmin, vmax=vmax)

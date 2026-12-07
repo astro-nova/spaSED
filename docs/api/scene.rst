@@ -342,11 +342,6 @@ Host-side (numpy) geometry for aligned grids of integrated fluxes.
    sum by default. Warns when an even PSF narrower than about one pixel needs
    a half-pixel interpolation.
 
-.. py:function:: circular_aperture_weights(shape, pixel_scale, grid_center, position, radius)
-
-   Exact fraction of each pixel's area inside a circle (photutils' exact
-   circle-pixel overlap).
-
 .. py:function:: covering_size(n_in, input_scale, output_scale, odd=False)
 
    The smallest number of output pixels whose centred footprint covers the

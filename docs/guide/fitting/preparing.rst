@@ -31,7 +31,7 @@ change of coordinates in which they are similar. It has three parts:
 
 .. code-block:: python
 
-   prep = prepare_sampling(obs_list, model, sm, ms, spatial_priors=spatial_priors)
+   prep = prepare_sampling(obs, model, sm, ms, spatial_priors=spatial_priors)
 
 It prints one line per part: the log-posterior of the reference point, a
 warning if the corrections show a problem, and the condition number with the

@@ -425,7 +425,7 @@ HST F814W:      0.05"/pix, 40 x 40
 Spitzer IRAC:   0.60"/pix,  3 x 3 would cover 1.8", so it needs allow_partial_overlap=True
 ```
 
-By default each image must cover exactly the model's footprint, centred on the same point, and `Model` checks this. `PixelGrid(center=...)` places the model footprint and `ImageObservation(spatial_offset=(dy, dx))` places an image relative to it. `allow_partial_overlap=True` permits a deliberate mismatch, such as a model halo around the data or a cropped image; there is no emission outside the model footprint. `rebin_to_pixel_scale` (in `jax_scene_model`) rebins an image and its PSF together to a new pixel scale, if you want to prepare cutouts that way.
+By default each image must cover exactly the model's footprint, centred on the same point, and `Model` checks this. `PixelGrid(center=...)` places the model footprint and `ObservationSet.add_band(..., spatial_offset=(dy, dx))` places an image relative to it. `allow_partial_overlap=True` permits a deliberate mismatch, such as a model halo around the data or a cropped image; there is no emission outside the model footprint. `rebin_to_pixel_scale` (in `jax_scene_model`) rebins an image and its PSF together to a new pixel scale, if you want to prepare cutouts that way.
 
 PSFs are given on the observation's pixel scale, or supersampled by `psf_supersampling`. `ImageObservation` resamples each PSF to the model grid on a centred, odd-sized grid (so the convolution introduces no half-pixel shift) and normalises it. Masks follow the convention `True` = bad pixel, and pixels with non-finite values or non-positive uncertainty are masked automatically. Fluxes are in maggies; give a `zeropoint` to convert images in counts, and an `error_floor` (fractional, e.g. 0.02) to add a systematic floor to the uncertainties.
 
@@ -470,7 +470,7 @@ The fit runs in float32, which is what fits in GPU memory for realistic grids. T
 
 Two tools help find performance bottlenecks and problems with the posterior. Run them after building the model and observations, before a long fit.
 
-`profile_forward_model(model, obs_list, sm)` times each stage of one model evaluation:
+`profile_forward_model(model, obs, sm)` times each stage of one model evaluation:
 
 ```
 === Forward Model Profile ===
@@ -487,7 +487,7 @@ Two tools help find performance bottlenecks and problems with the posterior. Run
 
 Each NUTS sample needs many gradient evaluations of the full model, so even small per-call costs add up. The spectral model is usually cheapest with `max_resolution=500` on the stellar component, `SSPStars` or the emulator (see [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md#speed)).
 
-`diagnose_posterior(model, obs_list, sm, spatial_priors=spatial_priors, theta=...)` evaluates the log-posterior and its gradient at a point (by default `model.theta`; the MAP is a good second check) and prints the prior, likelihood and spatial-prior terms, gradient norms per parameter group, and the χ² of each image:
+`diagnose_posterior(model, obs, sm, spatial_priors=spatial_priors, theta=...)` evaluates the log-posterior and its gradient at a point (by default `model.theta`; the MAP is a good second check) and prints the prior, likelihood and spatial-prior terms, gradient norms per parameter group, and the χ² of each image:
 
 | Symptom | Diagnosis | Fix |
 |---------|-----------|-----|
