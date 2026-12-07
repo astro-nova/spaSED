@@ -91,26 +91,13 @@ def _draw_indices(samples, n_samples, seed=None, weights=None):
     return np.sort(np.random.default_rng(seed).choice(n, k, replace=False, p=p))
 
 
-def _intrinsic(sed, field):
-    """Spectrum ``field`` in µJy."""
-    if field == "spectrum":
-        field = "spectrum_intrinsic" if "spectrum_intrinsic" in sed else "spectrum"
-    return np.asarray(sed[field], dtype=float) * MAGGIE_TO_UJY
-
-
-def _has_spectrum(sed, key):
-    return (key in sed or (key == "spectrum" and "spectrum_intrinsic" in sed))
-
-
 def _spectrum_values(sed, key):
-    """Physical pixel or aperture spectrum, without fitted PSF corrections."""
-    return _intrinsic(sed, key)
+    """Pixel or aperture spectrum ``key`` (no PSF) in µJy."""
+    return np.asarray(sed[key], dtype=float) * MAGGIE_TO_UJY
 
 
-def _source_wave(sed, field):
-    """Wavelengths [µm] of ``field``; FSPS age bins may have their own grid."""
-    if field == "age_bins" and "age_wavelength" in sed:
-        return np.asarray(sed["age_wavelength"], dtype=float) * _AA_TO_UM
+def _source_wave(sed, field=None):
+    """Wavelengths [µm] of the SED's spectra."""
     return np.asarray(sed["wavelength"], dtype=float) * _AA_TO_UM
 
 
@@ -319,18 +306,6 @@ def _filter_objects(base, filters):
     return filters
 
 
-def _project_phot(sed, key, filters):
-    """Filter projection of a spectrum (observed-frame f_nu in maggies)."""
-    from sedpy.observate import getSED
-    from ..sources.constants import lightspeed, jansky_cgs
-
-    wave = np.asarray(sed["wavelength"], dtype=float)
-    flambda = (_spectrum_values(sed, key) * lightspeed / wave**2
-               * (3631.0 * jansky_cgs))
-    return np.atleast_1d(np.squeeze(np.asarray(
-        getSED(wave, flambda, filters, linear_flux=True))))
-
-
 def _plot_bandpasses(ax, base, filters):
     """Filter curves in the bandpass strip ``ax``, in the band colours."""
     filters = [f for f in _filter_objects(base, filters)
@@ -353,9 +328,12 @@ def _plot_lines(ax, zred, xlim):
 
 
 def _title(base):
-    if "pixel" not in base:
+    if base.get("pixel") is not None:
+        title = f"pixel {tuple(base['pixel'])}"
+    elif base.get("position") is not None:
+        title = 'centre ({:.2f}", {:.2f}")'.format(*base["position"])
+    else:
         return None
-    title = f"pixel {tuple(base['pixel'])}"
     if base.get("radius") is not None:
         title += f', r = {base["radius"]:g}"'
     return title
@@ -417,8 +395,8 @@ def plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None,
     The model is drawn as a single spectrum over the full wavelength range:
     the best fit, or the pointwise posterior median, with a shaded 16–84%
     band and ``N_samples`` randomly chosen draws. This is always the
-    physical pixel or aperture sum (``spectrum_intrinsic`` for apertures),
-    with no wavelength-dependent correction to force it through photometry.
+    physical pixel or aperture sum (no PSF), with no wavelength-dependent
+    correction to force it through photometry.
     The aperture is assumed to contain the PSF spread; ``apply_psf`` selects
     only the photometry and residuals. Filter integration of a best-fit
     spectrum gives its intrinsic model photometry. A pointwise posterior
@@ -428,7 +406,8 @@ def plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None,
     Parameters
     ----------
     sed : dict, optional
-        Scene SED (``Model.pixel_sed`` or ``aperture_sed``), or a
+        Scene SED (:meth:`~spased.models.ScenePrediction.pixel_sed` or
+        :meth:`~spased.models.ScenePrediction.aperture_sed`), or a
         dictionary supplying observations and display metadata. With samples,
         this does not imply a best fit.
     samples : sequence of dict, optional
@@ -552,69 +531,47 @@ def plot_scene_sed(sed=None, samples=None, ax=None, residual_ax=None,
     return ax, residual_ax if has_obs else None
 
 
-def _age_label(lo, hi):
-    """Readable lookback-time range for log10(yr) bin edges."""
-    def fmt(logt):
-        t = 10**logt
-        if logt <= 0:
-            return "0"
-        return f"{t / 1e9:.3g} Gyr" if t >= 1e9 else f"{t / 1e6:.3g} Myr"
-    return f"{fmt(lo)}–{fmt(hi)}"
-
-
-# key, color, linestyle, linewidth, legend label
-_COMPONENT_STYLES = (
-    ("total", "k", "-", 1.2, "total"),
-    ("attenuated", "C1", "-", 1.0, "stars + nebular, attenuated"),
-    ("intrinsic", "C1", ":", 1.0, "stars + nebular, dust-free"),
-    ("dust_emission", "darkred", "--", 1.2, "dust emission"),
-    ("agn", "darkgreen", "-", 1.0, "AGN torus"),
-    ("nebular", "C4", "-", 0.6, "nebular"),
-)
-
 # ModelComponents emitter class -> color, linestyle, linewidth
 _EMITTER_STYLES = {
+    "SSPStars": ("C1", "-", 1.0),
     "SpeculatorContinuum": ("C1", "-", 1.0),
     "YoungStars": ("C0", "-", 0.8),
     "NebularContinuum": ("C4", "--", 0.8),
     "NebularLines": ("C4", "-", 0.6),
     "AGNDisk": ("C2", "-", 1.0),
+    "QSOGenAGN": ("C2", "-", 1.0),
     "AGNLines": ("C2", ":", 0.8),
     "AGNTorus": ("darkgreen", "--", 1.0),
     "DustEmission": ("darkred", "--", 1.2),
 }
 _FALLBACK_COLORS = ("C3", "C5", "C6", "C8", "C9", "C7", "C0")
+_TOTAL_STYLE = ("total", "k", "-", 1.2, "total")
 
 
 def _component_styles(sed, components, component_colors):
-    """``(key, color, ls, lw, label)`` of each component to draw.
+    """``(key, color, ls, lw, label)`` of the total and each component to draw.
 
-    SEDs from a ModelComponents list their emitters in ``components``; the
-    FSPS decomposition has the fixed keys of ``_COMPONENT_STYLES``.
-    ``components`` selects by key (component name) or emitter class, given
-    as a name or the class itself; None selects every component.
+    The SED lists its emitting components in ``components``. ``components``
+    selects by name or emitter class, given as a name or the class itself;
+    None selects every component.
     """
     types = dict(sed.get("component_types", {}))
-    if "components" in sed:
-        names = list(sed["components"])
-        counts = {}
-        for name in names:
-            cls = types.get(name, name)
-            counts[cls] = counts.get(cls, 0) + 1
-        fallback = iter(_FALLBACK_COLORS * len(names))
-        styled, styles = set(), []
-        for name in names:
-            cls = types.get(name, name)
-            if cls in _EMITTER_STYLES and cls not in styled:
-                color, ls, lw = _EMITTER_STYLES[cls]
-            else:
-                color, ls, lw = next(fallback), "-", 1.0
-            styled.add(cls)
-            label = cls if counts[cls] == 1 else f"{cls} ({name})"
-            styles.append((name, color, ls, lw, label))
-    else:
-        styles = [style for style in _COMPONENT_STYLES
-                  if style[0] != "total"]
+    names = list(sed.get("components", []))
+    counts = {}
+    for name in names:
+        cls = types.get(name, name)
+        counts[cls] = counts.get(cls, 0) + 1
+    fallback = iter(_FALLBACK_COLORS * max(len(names), 1))
+    styled, styles = set(), []
+    for name in names:
+        cls = types.get(name, name)
+        if cls in _EMITTER_STYLES and cls not in styled:
+            color, ls, lw = _EMITTER_STYLES[cls]
+        else:
+            color, ls, lw = next(fallback), "-", 1.0
+        styled.add(cls)
+        label = cls if counts[cls] == 1 else f"{cls} ({name})"
+        styles.append((name, color, ls, lw, label))
 
     def matches(selector, key):
         if isinstance(selector, type):
@@ -638,61 +595,45 @@ def _component_styles(sed, components, component_colors):
             (key, next((c for sel, c in component_colors.items()
                         if matches(sel, key)), color), ls, lw, label)
             for key, color, ls, lw, label in styles]
-    return [_COMPONENT_STYLES[0], *styles]
+    return [_TOTAL_STYLE, *styles]
 
 
-def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
+def plot_scene_components(sed=None, ax=None, residual_ax=None,
                           wave_range=(0.1, 30.0), dynamic_range=1e4,
                           label=None, *, components=None,
-                          component_colors=None, samples=None, best_fit=None,
-                          N_samples=None, seed=None, residual_ax=None,
+                          component_colors=None, samples=None, weights=None,
+                          best_fit=None, N_samples=None, seed=None,
                           psf_uncorrected=False, apply_psf=None,
                           show_component_phot=False, filters=None,
                           show_filters=True, bandpass_ax=None, zred=None,
                           show_lines=True):
-    """Plot the physical decomposition of a pixel or aperture SED.
+    """Plot a pixel or aperture SED split into its emitting components.
 
     The layout and units follow :func:`plot_scene_sed` (µm, µJy, band
     colours and names, bandpass strip at the bottom).
 
-    For ``component_sed`` of a ModelComponents, the components are its
-    emitters (``SpeculatorContinuum``, ``NebularLines``, ``AGNDisk``,
-    ``DustEmission``, ...), each after dust attenuation; ``components``
-    chooses which are drawn. For the FSPS decomposition they are the
-    attenuated and dust-free stellar + nebular light, dust emission, AGN
-    torus and nebular emission. The total, and each stellar age range when
-    ``component_sed`` was given ``age_ranges``, are drawn as well.
-    Every curve is a single spectrum over the full wavelength range: the best
-    fit or the pointwise posterior median, with its 16–84% band in the
-    component's color. ``N_samples`` randomly chosen draws of the total are
-    also shown. Spectra always retain their physical pixel or aperture
-    sums, without wavelength-dependent corrections. Apertures are assumed
-    to contain the PSF spread; ``apply_psf`` selects only the photometry.
-    Observed photometry, model photometry of the total and a residual panel
-    follow :func:`plot_scene_sed`, including the filter curves; each band's
-    curve, observed point and model box share one color. The age ranges are
-    those chosen with ``component_sed(..., age_ranges=...)`` (plus
-    ``age_model=`` for a ModelComponents); without them the SED carries no
-    age breakdown and none is drawn.
+    The components are the spectral model's emitters (``SSPStars``,
+    ``NebularLines``, ``QSOGenAGN``, ``DustEmission``, ...), each after all
+    stages (dust attenuation, IGM); they sum to the total. Every curve is a
+    single spectrum: the best fit or the pointwise posterior median, with its
+    16–84% band in the component's colour; ``N_samples`` randomly chosen
+    draws of the total are also shown. Spectra are the physical pixel or
+    aperture sums (no PSF); ``apply_psf`` selects only the photometry.
+    Observed photometry, model photometry of the total and the residual
+    panel follow :func:`plot_scene_sed`.
 
     Parameters
     ----------
     sed : dict or list of dict, optional
-        ``Model.component_sed`` output, or a dictionary supplying
-        observations and display metadata; it is not treated as a best fit
-        when samples are provided. A list (``component_sed`` of a stack of
-        draws) is taken as ``samples``: the curves and model photometry are
-        then posterior medians with 16-84% ranges.
-    ax, ratio_ax, residual_ax : matplotlib Axes, optional
+        :meth:`~spased.models.ScenePrediction.pixel_sed` or
+        :meth:`~spased.models.ScenePrediction.aperture_sed` output; with
+        samples it is not treated as a best fit. A list is taken as
+        ``samples``.
+    ax, residual_ax : matplotlib Axes, optional
         Existing axes; all needed are created when ``ax`` is None.
         ``residual_ax`` shows chi residuals of the total photometry when
         observed photometry is present (with samples, each with the model's
-        16-84% range in chi units as an error bar in its band color), and is
-        also available as ``ax.scene_residual_ax``. ``ratio_ax`` shows
-        ln(FSPS / emulator)
-        when the center SED carries that comparison.
-    show_age_bins : bool
-        Show each stellar age-range spectrum, when the SED has them.
+        16-84% range in chi units as an error bar in its band colour).
     wave_range : pair of float
         Observed-frame wavelength limits in µm.
     dynamic_range : float
@@ -700,17 +641,18 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
     label : str, optional
         Plot title; defaults to pixel and aperture radius.
     components : str, type or sequence of them, optional
-        Components to draw besides the total and age ranges: component
-        names (``"agn_disk"``, ``"stellar"``) or emitter classes, by name
-        (``"AGNDisk"``, ``"SpeculatorContinuum"``) or as the class itself.
-        A class selects every emitter of that class. For the FSPS
-        decomposition use its keys (``"attenuated"``, ``"agn"``, ...). None
-        (default) draws all; an empty list draws none.
+        Components to draw besides the total: component names
+        (``"agn_disk"``, ``"stellar"``) or emitter classes, by name
+        (``"AGNDisk"``, ``"SSPStars"``) or as the class itself. A class
+        selects every emitter of that class. None (default) draws all; an
+        empty list draws none.
     component_colors : dict, optional
-        Colors overriding the defaults, keyed like ``components``.
+        Colours overriding the defaults, keyed like ``components``.
     samples : sequence of dict, optional
-        ``component_sed`` outputs at posterior draws, used for the 16/50/84
-        percentiles of every component and of the photometry.
+        SEDs at posterior draws, used for the 16/50/84 percentiles of every
+        component and of the photometry.
+    weights : array, optional
+        Posterior weight of each draw (None: equal weights).
     best_fit : dict, optional
         Explicit center instead of the posterior median.
     N_samples : int or None
@@ -720,16 +662,13 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
         Seed for choosing the displayed draws.
     apply_psf : bool or None
         Draw PSF-matched (True) or intrinsic (False) model photometry.
-        Spectra always retain their physical aperture sums.
         None follows the SED's ``apply_psf`` entry.
     psf_uncorrected : bool
         Legacy alias for ``apply_psf=False``.
     show_component_phot : bool
-        Also mark the synthetic photometry of each component.
+        Also mark the model photometry of each component.
     filters : sequence of sedpy filters or names, optional
-        Throughput curves; defaults to the SED's filters. For an intrinsic
-        SED from ``component_sed`` without ``observations``, the total
-        spectrum is also projected through them for the model photometry.
+        Throughput curves; defaults to the SED's filters.
     show_filters : bool
         Draw the filter curves in a strip below the figure (when ``ax`` is
         given: in ``bandpass_ax``, if given).
@@ -742,61 +681,49 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
 
     Returns
     -------
-    ax, ratio_ax : matplotlib Axes
-        ``ratio_ax`` is None when the emulator comparison is unavailable.
+    ax, residual_ax : matplotlib Axes
+        ``residual_ax`` is None without observed photometry.
     """
     if isinstance(sed, (list, tuple)):
-        # component_sed of a stack of draws: one SED per draw.
         if samples is not None:
             raise ValueError("pass the draws either as sed or as samples")
         sed, samples = None, sed
     samples = list(samples) if samples is not None else []
     if sed is None and best_fit is None and not samples:
         raise ValueError("provide sed, samples, or best_fit")
+    if weights is not None and len(np.asarray(weights)) != len(samples):
+        raise ValueError(f"{len(np.asarray(weights))} weights for {len(samples)} draws")
     base = sed if sed is not None else best_fit if best_fit is not None else samples[0]
     model = best_fit if best_fit is not None else samples[0] if samples else base
     display_base = {**model, **base}
-    wave = _source_wave(model, "spectrum")
+    wave = _source_wave(model)
     fwave = np.asarray(display_base.get("filter_wavelength", []), dtype=float) * _AA_TO_UM
     apply_psf = _resolve_apply_psf(model, base, apply_psf, psf_uncorrected)
-    # Without observations in the SED, filters= still gives bandpasses and
-    # intrinsic model photometry projected from the total spectrum.
-    projection_filters = None
-    if not fwave.size and not apply_psf:
-        projection_filters = _filter_objects(display_base, filters)
-        fwave = np.array([f.wave_effective for f in projection_filters],
-                         dtype=float) * _AA_TO_UM
     has_obs = ("phot_obs" in display_base and "phot_unc" in display_base and
                fwave.size > 0)
     if has_obs and not apply_psf:
         _warn_inconsistent()
-    has_emu = ("emulator_spectrum" in model and
-               (not samples or best_fit is not None))
     if ax is None:
         # wider and taller than the observed SED: many curves and a long legend
-        _, ax, axes, bandpass_ax = _sed_figure(int(has_obs) + int(has_emu),
-                                               bandpasses=show_filters, width=9.0,
-                                               main_height=3.6)
-        residual_ax = axes.pop(0) if has_obs else None
-        ratio_ax = axes.pop(0) if has_emu else None
-    ax.scene_residual_ax = residual_ax if has_obs else None
-    panels = [a for a, used in ((residual_ax, has_obs), (ratio_ax, has_emu))
-              if used and a is not None]
+        _, ax, panels, bandpass_ax = _sed_figure(int(has_obs), bandpasses=show_filters,
+                                                 width=9.0, main_height=3.6)
+        residual_ax = panels[0] if has_obs else None
+    panels = [residual_ax] if has_obs and residual_ax is not None else []
     ax.set_xscale("log")
 
     center_name = "best fit" if best_fit is not None else (
         "posterior median" if samples else "model")
     seds = [model, *samples]
-    _draw_curves(ax, samples, _draw_indices(samples, N_samples, seed),
+    _draw_curves(ax, samples, _draw_indices(samples, N_samples, seed, weights),
                  "total", "0.5", "posterior draws (total)")
     limits = []
     total = None
     for key, color, ls, lw, name in _component_styles(
             display_base, components, component_colors):
-        if not all(_has_spectrum(s, key) for s in seds):
+        if not all(key in s for s in seds):
             continue
-        center, low, high = _spectrum_summary(model, samples, best_fit, key,
-                                              wave)
+        center, low, high = _spectrum_summary(model, samples, best_fit, key, wave,
+                                              weights)
         if low is not None:
             ax.fill_between(wave, low, high, color=color, lw=0,
                             alpha=0.25 if key == "total" else 0.15)
@@ -810,44 +737,17 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
         elif show_component_phot and fwave.size:
             point, low, high = _phot_summary(
                 model, samples, best_fit,
-                lambda s, key=key: _component_phot(s, key, apply_psf))
+                lambda s, key=key: _component_phot(s, key, apply_psf), weights)
             if point is not None:
                 _plot_model_phot(ax, fwave, point, low, high, color,
                                  f"{name} photometry", ".")
 
-    if show_age_bins and all(_has_spectrum(s, "age_bins") for s in seds):
-        age_wave = _source_wave(model, "age_bins")
-        center, low, high = _spectrum_summary(model, samples, best_fit,
-                                              "age_bins", age_wave)
-        center = np.atleast_2d(center)
-        if show_component_phot and fwave.size:
-            age_phot = _phot_summary(
-                model, samples, best_fit,
-                lambda s: _component_phot(s, "age_bins", apply_psf))
-        cmap = plt.get_cmap("plasma")
-        n = len(center)
-        for i, edges in enumerate(model["agebins"][:n]):
-            color = cmap(i / max(n - 1, 1) * 0.85)
-            if low is not None:
-                ax.fill_between(age_wave, low[i], high[i], color=color, lw=0,
-                                alpha=0.1)
-            ax.plot(age_wave, center[i], color=color, lw=0.6, alpha=0.9,
-                    label="stars " + _age_label(*edges))
-            if show_component_phot and fwave.size and age_phot[0] is not None:
-                _plot_model_phot(
-                    ax, fwave, age_phot[0][i],
-                    None if age_phot[1] is None else age_phot[1][i],
-                    None if age_phot[2] is None else age_phot[2][i],
-                    color, None, ".")
-
-    phot = None
+    phot = phot_low = phot_high = None
     band_colors = _band_colors(fwave)
     if fwave.size:
         phot, phot_low, phot_high = _phot_summary(
             model, samples, best_fit,
-            lambda s: (_project_phot(s, "total", projection_filters)
-                       if projection_filters else
-                       _component_phot(s, "total", apply_psf)))
+            lambda s: _component_phot(s, "total", apply_psf), weights)
         if phot is not None:
             _plot_band_phot(ax, fwave, phot, phot_low, phot_high,
                             band_colors, f"{center_name} photometry"
@@ -864,32 +764,6 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
     elif residual_ax is not None:
         residual_ax.set_visible(False)
 
-    if has_emu:
-        # Both totals use the same intrinsic spatial aperture and mass scale.
-        emu_wave = np.asarray(model["emulator_wavelength"], dtype=float) * _AA_TO_UM
-        ax.plot(emu_wave, np.asarray(model["emulator_spectrum"], dtype=float) * MAGGIE_TO_UJY,
-                color="0.5", lw=0.8, ls="--", label="total (emulator)")
-        if ratio_ax is not None:
-            log_ratio = np.asarray(model["emulator_log_ratio"], dtype=float)
-            ratio_ax.plot(emu_wave, log_ratio, color="0.3", lw=0.6)
-            ratio_ax.axhline(0, color="k", lw=0.5)
-            visible = (np.isfinite(log_ratio) & (emu_wave >= wave_range[0])
-                       & (emu_wave <= wave_range[1]))
-            if np.any(visible):
-                values = log_ratio[visible]
-                offset = float(np.median(values))
-                ratio_ax.axhline(
-                    offset, color="C1", ls="--", lw=0.8,
-                    label=f"median FSPS/emulator = {np.exp(offset):.3g}")
-                lo = min(-0.3, float(values.min()))
-                hi = max(0.3, float(values.max()))
-                padding = 0.05 * (hi - lo)
-                ratio_ax.set_ylim(lo - padding, hi + padding)
-                ratio_ax.legend(fontsize=7, loc="best")
-            ratio_ax.set_ylabel("ln(FSPS / emulator)")
-    elif ratio_ax is not None:
-        ratio_ax.set_visible(False)
-
     ax.set_yscale("log")
     ax.set_xlim(*wave_range)
     if total is not None:
@@ -904,4 +778,4 @@ def plot_scene_components(sed=None, ax=None, ratio_ax=None, show_age_bins=True,
     if title is not None:
         ax.set_title(title)
     ax.legend(fontsize=7, ncol=2, loc="upper left", framealpha=0.8)
-    return ax, ratio_ax if has_emu else None
+    return ax, residual_ax if has_obs else None

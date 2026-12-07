@@ -125,9 +125,10 @@ Some checks depend on the data and are best run on each new fit:
   grid;
 * :py:func:`~spased.fitting.jax_sampling.assess_inverse_mass_matrix` with the
   chosen preconditioner;
-* the FSPS comparison of
-  :py:meth:`~spased.models.jax_scene_model.Model.component_sed`
-  (``sps=``) for a few pixels, especially below :math:`z = 0.5`;
+* for an emulator fit, the spectra of a few pixels against the exact-FSPS
+  preset ``prospector_alpha(zred, backend="fsps_bins")`` at the same
+  parameters (:py:meth:`~spased.models.Model.predict_scene`), especially
+  below :math:`z = 0.5`;
 * the residual images at the MAP and after sampling;
 * convergence across chains with different seeds.
 

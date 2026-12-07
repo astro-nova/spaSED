@@ -126,10 +126,9 @@ inside.
 
 In these networks redshift only sets the ages of the star formation history
 bins (through the age of the universe). Below :math:`z = 0.5` the oldest bin
-reaches ages the network never saw, so low-redshift fits deserve a check, for
-example with the FSPS comparison of
-:py:meth:`~spased.models.jax_scene_model.Model.component_sed`
-(:doc:`/guide/results/seds`).
+reaches ages the network never saw, so low-redshift fits deserve a check, for example by predicting the same parameters with the exact-FSPS preset
+``prospector_alpha(zred, backend="fsps_bins")`` (:py:meth:`~spased.models.Model.predict_scene`)
+and comparing the spectra (:doc:`/guide/results/seds`).
 
 The common stellar parameters
 -----------------------------

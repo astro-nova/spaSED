@@ -428,8 +428,8 @@ Priors should stay within these ranges. The redshift range deserves a
 specific note: since redshift sets the SFH bins, a galaxy at :math:`z < 0.5`
 has an oldest bin older than any in the training set. An early comparison
 with FSPS at :math:`z = 0.05` was fine, but low-redshift fits are worth
-checking with the FSPS comparison of
-:py:meth:`~spased.models.jax_scene_model.Model.component_sed`.
+checking against the exact-FSPS preset ``prospector_alpha(zred, backend="fsps_bins")``
+at the same parameters (:py:meth:`~spased.models.Model.predict_scene`).
 
 Other networks
 --------------

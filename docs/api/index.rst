@@ -64,9 +64,6 @@ Where things live
        :py:func:`~spased.fitting.diagnostics.diagnose_posterior`
    * - ``spased.plotting.sed``, ``spased.plotting.reports``
      - SED plots and stage reports
-   * - ``spased.sources.fsps_components``
-     - FSPS age ranges and comparison spectra for
-       :py:meth:`~spased.models.jax_scene_model.Model.component_sed`
    * - ``spased.utils.jax_dtype``
      - The float32/float64 switch
 

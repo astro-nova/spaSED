@@ -2,23 +2,50 @@ Spectra of pixels and apertures
 ===============================
 
 A fit is easier to judge, and to explain, by looking at the spectrum of a
-region next to its photometry. The scene model extracts spectra and
-photometry for a single model pixel or for a circular aperture, from any
-parameter vector, and the plotting helpers in ``spased.plotting.sed`` draw
-them with their posterior uncertainty. All methods return observed-frame
-spectra in maggies (:math:`f_\nu`) on the model's wavelength grid, and set the
-model's parameters to the vector you pass.
+region next to its photometry. :py:meth:`~spased.models.Model.predict_scene`
+runs the forward model once at a parameter vector and keeps everything it
+predicts; the SED of any pixel or aperture is then read from it, and the
+plotting helpers in ``spased.plotting.sed`` draw it with its posterior
+uncertainty.
+
+The prediction
+--------------
+
+.. code-block:: python
+
+   theta = fit.export(equal_weight=True, n=1, seed=1)["theta"][0]
+   pred = model.predict_scene(theta, obs_list)
+
+It evaluates the full spectral model (never the photometry emulator) at every
+model pixel, in the forward model's usual order, and keeps:
+
+* ``pred.spectra``: each model pixel's observed-frame spectrum
+  (:math:`f_\nu` in maggies, lines drawn into their wavelength bins), split
+  into the emitters of the spectral model (``SSPStars``, ``NebularLines``,
+  ``QSOGenAGN``, ...), each after dust and IGM, so that they add up to the
+  total;
+* ``pred.fine_images``: each band's flux per model pixel, the filter
+  projection of those spectra (before the PSF);
+* ``pred.images``: those images through each band's PSF and pixels, i.e. the
+  model images the likelihood compares with the data.
+
+The SEDs below only sum these arrays, so any number of pixels and apertures
+costs one model evaluation. The prediction holds :math:`n_{\rm pix} \times
+n_{\rm wave}` single-precision values per component (about 70 MB for 3600
+pixels and 5000 wavelengths), so for many posterior draws extract what you
+need from each prediction and let it go (see below). It also sets the model's
+parameters to ``theta``.
 
 One model pixel
 ---------------
 
 .. code-block:: python
 
-   theta = fit.export(equal_weight=True, n=1, seed=1)["theta"][0]
-   sed = model.pixel_sed(theta, obs_list, sm, pixel=(20, 20))
+   sed = pred.pixel_sed((20, 20))
    sed["wavelength"]          # observed frame, Angstrom
-   sed["spectrum"]            # f_nu in maggies, continuum and lines
-   sed["phot"]                # the spectrum projected through each filter
+   sed["spectrum"]            # the total f_nu in maggies (= sed["total"])
+   sed[sed["components"][0]]  # one emitter's spectrum
+   sed["phot"]                # the pixel's flux in each band, before the PSF
 
 This is what the model says is physically in that pixel, before the PSF. It
 cannot be compared directly with the observed pixel values, because every
@@ -28,28 +55,23 @@ neighbours, and the observed pixels are generally larger than the model's.
 An aperture
 -----------
 
-:py:meth:`~spased.models.jax_scene_model.Model.aperture_sed` gives the
-spectrum and photometry of a circular aperture, and the observed photometry
-in the same aperture, so that model and data can be compared directly:
-
 .. code-block:: python
 
-   ap = model.aperture_sed(theta, obs_list, sm, pixel=(20, 20), radius=0.3)
+   ap = pred.aperture_sed(pixel=(20, 20), radius=0.3)   # or position=(y, x) in arcsec
    ap["phot_obs"], ap["phot_unc"]     # observed aperture photometry and its uncertainty
-   ap["phot_model"]                   # model photometry, through each band's PSF and pixels
+   ap["phot_model"]                   # the same aperture on each band's model image
    ap["spectrum"]                     # the model spectrum summed over the aperture
    ap["phot_intrinsic"]               # the filter projection of that spectrum
 
-``pixel`` is the model pixel at the centre and ``radius`` is in arcseconds.
-The model photometry sees exactly what the observation sees: the aperture on
-each band's image is traced back through the pixel integration and the PSF to
-a weight on every model pixel. It therefore includes the light the PSF
-scatters into the aperture from outside, and loses the light scattered out,
-just as the observed photometry does. ``ap["spectrum"]`` is the physical
-spectrum of the model pixels inside the aperture, with no PSF; for a small
-aperture in a band with a broad PSF, ``phot_model`` is the one to compare with
-the data. ``ap["masked_fraction"]`` gives, per band, the fraction of the
-aperture on masked pixels; no correction fills them.
+``radius`` is in arcseconds. The model photometry is the aperture sum of each
+band's model image on its observed pixels (exact pixel-area weights, the
+observed mask), so it includes the light the PSF scatters into the aperture
+and loses the light scattered out, just as the observed photometry does.
+``ap["spectrum"]`` is the physical spectrum of the model pixels inside the
+circle, with no PSF: for a small aperture in a band with a broad PSF (or a
+point source), ``phot_model`` lies below it, and ``phot_model`` is the one to
+compare with the data. ``ap["masked_fraction"]`` gives, per band, the
+fraction of the aperture on masked pixels; no correction fills them.
 
 Plotting with uncertainties
 ---------------------------
@@ -57,60 +79,26 @@ Plotting with uncertainties
 :py:func:`~spased.plotting.sed.plot_scene_sed` draws a pixel or aperture SED:
 the model spectrum with its 16–84% band, model and observed photometry, the
 filter curves, the main emission lines, and a panel of :math:`\chi`
-residuals:
+residuals. :py:func:`~spased.plotting.sed.plot_scene_components` draws the
+same with every emitter:
 
 .. code-block:: python
 
-   from spased.plotting.sed import plot_scene_sed
+   from spased.plotting.sed import plot_scene_sed, plot_scene_components
 
-   # For a stage-6 result with resolved region probabilities
    draws = fit.export(equal_weight=True, n=100, seed=1)["theta"]
-   seds = [model.aperture_sed(t, obs_list, sm, pixel=(20, 20), radius=0.3) for t in draws]
+   seds = [model.predict_scene(t, obs_list).aperture_sed(pixel=(20, 20), radius=0.3)
+           for t in draws]
 
    ax, residual_ax = plot_scene_sed(samples=seds, N_samples=10)
-   ax.figure.savefig("aperture_sed.pdf", bbox_inches="tight")
+   ax, residual_ax = plot_scene_components(samples=seds)
 
 The percentiles use all the samples you pass; ``N_samples`` only sets how many
 individual draws are drawn. The shaded band is the uncertainty of the model
-prediction, not a new realisation of the observational noise.
-
-Splitting the spectrum into components
---------------------------------------
-
-:py:meth:`~spased.models.jax_scene_model.Model.component_sed` splits
-the spectrum of a pixel or aperture into the emitters of the spectral model
-(stars, nebular lines, dust emission, AGN, ...), each after dust and IGM, so
-that they add up to the total:
-
-.. code-block:: python
-
-   from spased.plotting.sed import plot_scene_components
-
-   csed = model.component_sed(theta, sm, pixel=(20, 20), radius=0.3,
-                              observations=obs_list)
-   ax, _ = plot_scene_components(csed)
-
-Given a stack of posterior draws, ``theta`` of shape ``(n_draws, ndim)``,
-``component_sed`` returns one SED per draw (the aperture and PSF weights are
-computed once), and the plot shows the posterior median of every component
-and of the photometry with its 16-84% range:
-
-.. code-block:: python
-
-   csed = model.component_sed(draws, sm, pixel=(20, 20), radius=0.3,
-                              observations=obs_list)
-   ax, _ = plot_scene_components(csed)
-
-Use draws rather than the per-parameter median: the median parameter vector
-is not a posterior state, and its prediction can differ from the median
-prediction (e.g. when flux is shared among neighbouring pixels under the PSF).
-
-With ``age_ranges=[(0, 1e8), (1e8, 1e9), ...]`` and an FSPS model of the stars
-(``age_model=ProspectorAlphaComponents()``, needs python-fsps), it also gives
-the light of the stars formed in each range of lookback time. Passing
-``ProspectorAlphaComponents()`` itself as the components recomputes the
-decomposition with FSPS and compares it with the emulator, which is worth
-doing for a few pixels of an emulator fit below :math:`z = 0.5`.
+prediction, not a new realisation of the observational noise. Use draws
+rather than the per-parameter median: the median parameter vector is not a
+posterior state, and its prediction can differ from the median prediction
+(e.g. when flux is shared among neighbouring pixels under the PSF).
 
 The derivation of the PSF-matched aperture photometry is in
 :doc:`/technical/results/index`.

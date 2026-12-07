@@ -214,78 +214,59 @@ can supply a spatial field from shared source parameters.
       The current values of a spatial parameter as ``(n_y, n_x)``, or
       ``(n_y, n_x, N)``.
 
-   .. py:method:: pixel_sed(theta, observations, sps, pixel)
+   .. py:method:: predict_scene(theta, observations, sps=None, chunk_size=256)
 
-      The spectrum of one model pixel, before the PSF, and its photometry.
+      Everything the model predicts at ``theta``, computed once: the full
+      spectral model (never the photometry emulator) at every model pixel,
+      each pixel's observed-frame spectrum per emitting component, its band
+      fluxes (filter projection) and those images through each band's PSF
+      and pixels. Sets the model's parameters to ``theta``.
+
+      :param theta: One parameter vector ``(ndim,)``; predict draws one at a
+         time.
+      :param sps: Default the model's own components; a legacy emulator
+         basis gives the total only.
+      :param int chunk_size: Model pixels evaluated together.
+      :returns: A :py:class:`~spased.models.ScenePrediction`.
+
+.. py:class:: spased.models.ScenePrediction
+
+   The prediction of :py:meth:`Model.predict_scene`. Attributes:
+   ``theta``, ``zred``, ``wavelength`` (observed frame, Å), ``components``
+   and ``component_types`` (emitter names in model order and their classes),
+   ``spectra`` (name -> ``(n_pix, n_wave)`` float32, maggies),
+   ``fine_images`` (``"total"`` and each component -> ``(n_band, n_y, n_x)``),
+   ``images`` (``"total"`` and each component -> each band's image on its
+   observed pixels), ``filters``, ``filter_names``, ``filter_wavelength``.
+
+   .. py:method:: pixel_sed(pixel)
+
+      One model pixel, before the PSF.
 
       :param pixel: Model-grid index ``(iy, ix)``.
-      :returns: A dict with ``wavelength`` (observed frame, Å), ``spectrum``
-         (:math:`f_\nu` in maggies, lines drawn into their wavelength bins),
-         ``phot``, ``zred``, ``filters``, ``filter_names``,
-         ``filter_wavelength``, ``pixel``, ``sed_kind`` and ``apply_psf``.
+      :returns: A dict with ``wavelength`` (Å), ``spectrum`` = ``total`` and
+         one spectrum per name in ``components`` (maggies, lines drawn into
+         their wavelength bins), ``phot`` = ``phot_intrinsic`` and
+         ``component_phot`` (the pixel's band fluxes), ``zred``, ``filters``,
+         ``filter_names``, ``filter_wavelength``, ``pixel``, ``sed_kind`` and
+         ``apply_psf`` (False).
 
-   .. py:method:: aperture_sed(theta, observations, sps, pixel, radius, psf=None, apply_psf=True)
+   .. py:method:: aperture_sed(pixel=None, radius=None, position=None, apply_psf=True)
 
-      The spectrum and photometry of a circular aperture, with observed
-      photometry in the same aperture.
+      A circular aperture, with the observed photometry in the same
+      aperture.
 
-      :param pixel: Model pixel at the aperture centre.
+      :param pixel: Model pixel at the aperture centre, or
+      :param position: the centre ``(y, x)`` in arcsec (grid coordinates).
       :param float radius: Aperture radius in arcsec.
-      :param bool apply_psf: Compute the model photometry through each band's
-         PSF and pixels (default), so that it matches the observed photometry.
-         ``psf`` is a legacy alias.
-      :returns: A dict with ``phot_obs``, ``phot_unc``, ``masked_fraction``,
-         ``spectrum`` and ``spectrum_intrinsic`` (the model spectrum summed over
-         the aperture), ``phot_intrinsic``, and, with the PSF, ``phot_model``
-         (= ``phot``) and the per-band spectra ``band_spectra``; plus the
-         metadata of :py:meth:`pixel_sed` and ``radius``.
-
-   .. py:method:: component_sed(theta, components, pixel, radius=None, sps=None, nebular=True, max_pixels=100, observations=None, apply_psf=None, age_ranges=None, age_model=None)
-
-      The spectrum of a pixel or aperture split into physical components.
-      With a :py:class:`~spased.spectral.ModelComponents`, these are its
-      emitters, each after dust attenuation and IGM absorption, and they add
-      up to the total. With a
-      :py:class:`~spased.sources.fsps_components.ProspectorAlphaComponents`,
-      the whole split is recomputed with FSPS (needs python-fsps).
-
-      :param theta: One parameter vector ``(ndim,)``, or a stack of
-         posterior draws ``(n_draws, ndim)``; a stack returns a list with
-         one SED per draw (geometry computed once), for
-         ``plot_scene_components``.
-      :param components: The fitted
-         :py:class:`~spased.spectral.ModelComponents`, or a
-         ``ProspectorAlphaComponents``.
-      :param radius: Aperture radius in arcsec, or None for a single pixel.
-      :param sps: FSPS decomposition only: the emulator total over the same
-         pixels is computed and compared with the FSPS total (warning above
-         5%).
-      :param bool nebular: FSPS decomposition only: also compute the nebular
-         contribution.
-      :param int max_pixels: Refuse unions of pixels larger than this for the
-         FSPS calls (the age ranges, or the FSPS decomposition).
-      :param observations: Filters for synthetic photometry, and observed
-         aperture photometry.
-      :param apply_psf: PSF-matched aperture (default for apertures; needs
-         ``observations``).
-      :param age_ranges: Lookback-time ranges ``[(lo, hi), ...]`` in yr for an
-         age breakdown, computed with FSPS.
-      :param age_model: With a ModelComponents, the
-         ``ProspectorAlphaComponents`` that computes the age ranges; required
-         with ``age_ranges``.
-      :returns: A dict of observed-frame spectra in maggies. With a
-         ModelComponents: ``total`` and one spectrum per emitter under its
-         component name, listed in ``components``, with the class names in
-         ``component_types``. With the FSPS decomposition: ``total``,
-         ``agn``, ``dust_emission``, ``attenuated``, ``intrinsic``,
-         ``dust_absorbed`` and ``nebular``, and with ``sps``,
-         ``emulator_spectrum``, ``emulator_log_ratio``,
-         ``emulator_mismatch``, ``emulator_normalization_ratio`` and
-         ``emulator_shape_mismatch``. Either way, with ``age_ranges``,
-         ``age_bins``, ``agebins`` and ``sfh_mass`` (and ``age_wavelength``
-         for a ModelComponents); with ``observations``, ``phot``,
-         ``component_phot``, ``phot_obs`` and ``phot_unc``; with the PSF,
-         the per-band spectra ``band_components``.
+      :param bool apply_psf: Model photometry from each band's model image on
+         its observed pixels (default), which matches the observed
+         photometry; False uses the intrinsic photometry (with a warning).
+      :returns: The keys of :py:meth:`pixel_sed` (spectra summed over the
+         model pixels in the circle, no PSF), plus ``phot_obs``,
+         ``phot_unc`` (:math:`\sqrt{\sum w^2\sigma^2}`), ``masked_fraction``,
+         ``phot_intrinsic`` and, with the PSF, ``phot_model`` (= ``phot``),
+         and ``position``, ``radius``, ``n_pixels``.
 
 .. py:function:: rebin_to_pixel_scale(image, psf, new_pixel_scale, pixel_scale, renormalize_psf=True, psf_odd=True)
 
