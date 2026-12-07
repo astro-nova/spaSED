@@ -70,8 +70,9 @@ def observation_to_model_pixel(position, observation, pixel_grid):
 
 
 def circular_aperture_weights(shape, pixel_scale, grid_center, position,
-                              radius, oversample=16):
-    """Fraction of each pixel's area inside a circular aperture.
+                              radius):
+    """Exact fraction of each pixel's area inside a circular aperture
+    (photutils' exact circle-pixel overlap).
 
     Parameters
     ----------
@@ -85,8 +86,6 @@ def circular_aperture_weights(shape, pixel_scale, grid_center, position,
         Physical ``(y, x)`` centre of the aperture.
     radius : float
         Aperture radius.
-    oversample : int, optional
-        Sub-pixel samples per axis used to estimate partial coverage.
 
     Returns
     -------
@@ -94,32 +93,21 @@ def circular_aperture_weights(shape, pixel_scale, grid_center, position,
         Values in ``[0, 1]``; the aperture sum of an integrated-flux image is
         ``(weights * image).sum()``.
     """
+    from photutils.aperture import CircularAperture
     radius = float(radius)
-    oversample = int(oversample)
     if not np.isfinite(radius) or radius <= 0:
         raise ValueError("radius must be finite and positive")
-    if oversample < 1:
-        raise ValueError("oversample must be a positive integer")
-    weights = np.zeros(tuple(shape), dtype=float)
-    sub = (np.arange(oversample) + 0.5) / oversample
-    ranges = []
-    samples = []
-    for n, c, p in zip(shape, grid_center, position):
-        edges = centered_edges(n, pixel_scale, c)
-        # Only pixels overlapping the aperture's bounding box.
-        lo = max(int(np.searchsorted(edges, p - radius, side="right")) - 1, 0)
-        hi = min(int(np.searchsorted(edges, p + radius, side="left")), n)
-        if hi <= lo:
-            return weights
-        ranges.append(slice(lo, hi))
-        samples.append((edges[lo:hi, None] + sub[None, :] * pixel_scale
-                        ).ravel() - p)
-    dy, dx = samples
-    inside = (dy[:, None] ** 2 + dx[None, :] ** 2) <= radius ** 2
-    ny, nx = ranges[0].stop - ranges[0].start, ranges[1].stop - ranges[1].start
-    weights[ranges[0], ranges[1]] = inside.reshape(
-        ny, oversample, nx, oversample).mean(axis=(1, 3))
-    return weights
+    n_y, n_x = (int(n) for n in shape)
+    # photutils pixel coordinates: (x, y), pixel centres at integers, so the
+    # grid midpoint is at (n - 1) / 2 (as in centered_edges)
+    x = 0.5 * (n_x - 1) + (position[1] - grid_center[1]) / pixel_scale
+    y = 0.5 * (n_y - 1) + (position[0] - grid_center[0]) / pixel_scale
+    mask = CircularAperture((x, y), r=radius / pixel_scale).to_mask(method="exact")
+    weights = mask.to_image((n_y, n_x))
+    if weights is None:                      # no overlap with the grid
+        return np.zeros((n_y, n_x), dtype=float)
+    return np.clip(np.asarray(weights, dtype=float), 0.0, 1.0)
+
 
 def covering_size(n_in, input_scale, output_scale, odd=False):
     """Smallest output size whose centred footprint covers the input."""

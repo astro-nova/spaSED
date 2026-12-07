@@ -355,4 +355,4 @@ The suite covers only the sampler code still under development: `test_pipeline.p
 
 ## Dependencies
 
-Core (`pip install -e .`): numpy, scipy, astropy, matplotlib, astro-sedpy, tqdm, jax, blackjax — newest versions by default. Extras: `fsps`, `test`, `speculator` (training only: TF 2.13.1 + TFP 0.21.0 pin Python 3.10, numpy 1.24.3, jax 0.4.30, blackjax 1.2.5 — a tested set). Fitting never needs TensorFlow or the speculator package. `conda_install.sh [--speculator] [--gpu cuda12|cuda13] [--fsps]` builds either environment.
+Core (`pip install -e .`): numpy, scipy, astropy, matplotlib, astro-sedpy, photutils, tqdm, jax, blackjax — newest versions by default. Extras: `fsps`, `test`, `speculator` (training only: TF 2.13.1 + TFP 0.21.0 pin Python 3.10, numpy 1.24.3, jax 0.4.30, blackjax 1.2.5 — a tested set). Fitting never needs TensorFlow or the speculator package. `conda_install.sh [--speculator] [--gpu cuda12|cuda13] [--fsps]` builds either environment.

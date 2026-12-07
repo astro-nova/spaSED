@@ -8,7 +8,7 @@ From the repository root, install the package in editable mode:
    pip install -e .
 
 This installs everything a fit needs: ``numpy``, ``scipy``, ``astropy``,
-``matplotlib``, ``astro-sedpy``, ``tqdm`` and the JAX stack (``jax`` and
+``matplotlib``, ``astro-sedpy``, ``photutils``, ``tqdm`` and the JAX stack (``jax`` and
 ``blackjax``), at the newest versions available for your platform. For a GPU,
 add the CUDA build of the same JAX version, for example
 ``pip install "jax[cuda12]==<installed version>"``.

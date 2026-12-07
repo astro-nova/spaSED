@@ -512,6 +512,7 @@ With a `ModelComponents`, emission lines appear in these spectra drawn into the 
 From the repository root: `pip install -e .`. This installs everything a fit needs, at the newest versions available for your platform:
 
 - `numpy`, `scipy`, `astropy`, `matplotlib`, `tqdm`
+- `photutils` (exact circular-aperture weights for aperture SEDs)
 - `astro-sedpy` for the filter curves (imported as `sedpy`; the package called `sedpy` on PyPI is a different one)
 - `dynesty` (integrated fit), `h5py` (stage outputs), `pyyaml` (the sampling configuration)
 - `jax` and `blackjax`. For a GPU, add the CUDA build of the same JAX version (`pip install "jax[cuda12]==<version>"`).

@@ -35,6 +35,7 @@ dependencies = [
     "astropy>=6.0",
     "matplotlib>=3.8.4",    # plotting helpers (spased.plotting)
     "astro-sedpy>=0.4.1",   # filter curves; imports as sedpy
+    "photutils",            # exact circular-aperture pixel weights (aperture SEDs)
     "jax>=0.4.30",          # for a GPU, install jax[cuda12] or jax[cuda13] (see conda_install.sh)
     "blackjax>=1.2",
     "tqdm",                 # sampling progress bars

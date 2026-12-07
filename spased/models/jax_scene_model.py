@@ -748,16 +748,14 @@ _build_pixel_block_indices = pixel_block_indices
 _free_shared_indices = free_shared_indices
 
 
-def _aperture_weights(shape, scale, grid_center, position, radius,
-                      oversample, label):
+def _aperture_weights(shape, scale, grid_center, position, radius, label):
     """Circular-aperture pixel weights, warning if the grid truncates it."""
     half = (0.5 * shape[0] * scale, 0.5 * shape[1] * scale)
     if any(abs(p - c) + radius > h + 1e-9 * scale
            for p, c, h in zip(position, grid_center, half)):
         warnings.warn(f"Aperture extends beyond the {label} footprint; it is "
                       "truncated there.", UserWarning, stacklevel=4)
-    w = circular_aperture_weights(shape, scale, grid_center, position,
-                                  radius, oversample)
+    w = circular_aperture_weights(shape, scale, grid_center, position, radius)
     if not np.any(w):
         raise ValueError(f"Aperture covers no {label} pixels")
     return w
@@ -2330,15 +2328,15 @@ class Model:
                   if projection.free_redshift else self._full_filter_matrix)
         return np.asarray(spectrum) @ np.asarray(matrix)
 
-    def _aperture_sed_geometry(self, observations, pixel, radius, oversample,
-                               apply_psf, obs_data_list=None):
+    def _aperture_sed_geometry(self, observations, pixel, radius, apply_psf,
+                               obs_data_list=None):
         """Observed aperture sums and model-grid weights for each band."""
         grid = self.pixel_grid
         center = getattr(grid, "center", (0.0, 0.0))
         position = self._pixel_position(*pixel)
         intrinsic = _aperture_weights(
             grid.shape, grid.pixel_scale, center, position, radius,
-            oversample, "model grid")
+            "model grid")
         phot_obs, phot_unc, masked_fraction, band_weights = [], [], [], []
         zero_image = jnp.zeros(grid.shape, dtype=_float_dtype())
         for i, obs in enumerate(observations):
@@ -2353,7 +2351,7 @@ class Model:
             w = _aperture_weights(
                 obs.flux.shape, obs.pixel_scale,
                 (center[0] + offset[0], center[1] + offset[1]),
-                position, radius, oversample, f"{obs.filter_name} image")
+                position, radius, f"{obs.filter_name} image")
             good = np.asarray(obs.mask, dtype=bool)
             w_good = np.where(good, w, 0.0)
             phot_obs.append(float(np.sum(
@@ -2463,7 +2461,7 @@ class Model:
         }
 
     def aperture_sed(self, theta, observations, sps, pixel, radius,
-                     oversample=16, psf=None, apply_psf=True):
+                     psf=None, apply_psf=True):
         """Extract an aperture SED with the observational PSF by default.
 
         Each observed band's masked, fractional-pixel aperture is pulled back
@@ -2480,8 +2478,6 @@ class Model:
             Model-grid aperture centre.
         radius : float
             Aperture radius in the angular units of the pixel scales.
-        oversample : int, optional
-            Sub-pixel samples per axis for aperture coverage.
         psf : bool, optional
             Legacy alias for ``apply_psf``; when supplied it takes precedence.
         apply_psf : bool, optional
@@ -2512,7 +2508,7 @@ class Model:
         self.prepare_obs(observations, sps)
         self.set_parameters(np.asarray(theta))
         geometry = self._aperture_sed_geometry(
-            observations, (iy, ix), radius, oversample, apply_psf,
+            observations, (iy, ix), radius, apply_psf,
             self._obs_data_cache)
         intrinsic = geometry.pop("intrinsic_weights").ravel()
         bands = geometry.pop("band_weights")
@@ -2756,7 +2752,7 @@ class Model:
             out["band_components"]["age_bins"] = band_age
 
     def component_sed(self, theta, components, pixel, radius=None, sps=None,
-                      oversample=16, nebular=True, max_pixels=100,
+                      nebular=True, max_pixels=100,
                       observations=None, apply_psf=None, age_ranges=None,
                       age_model=None):
         """Physical-component SED of a pixel or aperture.
@@ -2798,8 +2794,6 @@ class Model:
             If given, the emulator total over the same pixels is returned
             too, with an FSPS-vs-emulator check (see Returns). Recommended:
             the check verifies the FSPS setup matches the emulator training.
-        oversample : int, optional
-            Sub-pixel samples per axis for aperture coverage.
         nebular : bool, optional
             Also compute the nebular contribution (one extra FSPS call per
             pixel).
@@ -2914,14 +2908,13 @@ class Model:
         else:
             if observations is not None:
                 geometry = self._aperture_sed_geometry(
-                    observations, (iy, ix), radius, oversample, apply_psf)
+                    observations, (iy, ix), radius, apply_psf)
                 intrinsic = geometry["intrinsic_weights"]
             else:
                 intrinsic = _aperture_weights(
                     grid.shape, grid.pixel_scale,
                     getattr(grid, "center", (0.0, 0.0)),
-                    self._pixel_position(iy, ix), radius, oversample,
-                    "model grid")
+                    self._pixel_position(iy, ix), radius, "model grid")
         intrinsic_flat = intrinsic.ravel()
         band_weights = (geometry["band_weights"].reshape(
             len(observations), self._n_pix) if apply_psf else None)

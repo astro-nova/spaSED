@@ -224,14 +224,13 @@ can supply a spatial field from shared source parameters.
          ``phot``, ``zred``, ``filters``, ``filter_names``,
          ``filter_wavelength``, ``pixel``, ``sed_kind`` and ``apply_psf``.
 
-   .. py:method:: aperture_sed(theta, observations, sps, pixel, radius, oversample=16, psf=None, apply_psf=True)
+   .. py:method:: aperture_sed(theta, observations, sps, pixel, radius, psf=None, apply_psf=True)
 
       The spectrum and photometry of a circular aperture, with observed
       photometry in the same aperture.
 
       :param pixel: Model pixel at the aperture centre.
       :param float radius: Aperture radius in arcsec.
-      :param int oversample: Sub-pixel samples per axis for partial coverage.
       :param bool apply_psf: Compute the model photometry through each band's
          PSF and pixels (default), so that it matches the observed photometry.
          ``psf`` is a legacy alias.
@@ -241,7 +240,7 @@ can supply a spatial field from shared source parameters.
          (= ``phot``) and the per-band spectra ``band_spectra``; plus the
          metadata of :py:meth:`pixel_sed` and ``radius``.
 
-   .. py:method:: component_sed(theta, components, pixel, radius=None, sps=None, oversample=16, nebular=True, max_pixels=100, observations=None, apply_psf=None, age_ranges=None, age_model=None)
+   .. py:method:: component_sed(theta, components, pixel, radius=None, sps=None, nebular=True, max_pixels=100, observations=None, apply_psf=None, age_ranges=None, age_model=None)
 
       The spectrum of a pixel or aperture split into physical components.
       With a :py:class:`~spased.spectral.ModelComponents`, these are its
@@ -362,10 +361,10 @@ Host-side (numpy) geometry for aligned grids of integrated fluxes.
    sum by default. Warns when an even PSF narrower than about one pixel needs
    a half-pixel interpolation.
 
-.. py:function:: circular_aperture_weights(shape, pixel_scale, grid_center, position, radius, oversample=16)
+.. py:function:: circular_aperture_weights(shape, pixel_scale, grid_center, position, radius)
 
-   Fraction of each pixel's area inside a circle, estimated on an
-   ``oversample × oversample`` sub-grid.
+   Exact fraction of each pixel's area inside a circle (photutils' exact
+   circle-pixel overlap).
 
 .. py:function:: covering_size(n_in, input_scale, output_scale, odd=False)
 
