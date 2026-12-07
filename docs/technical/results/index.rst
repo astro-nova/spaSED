@@ -10,29 +10,40 @@ Results
 Spectra of pixels and apertures
 -------------------------------
 
-The same machinery gives the spectra behind a fit
-(:doc:`/guide/results/seds`). A pixel's spectrum is the observed-frame
-:math:`F_\nu` of that pixel on the full wavelength grid. For display, each
-emission line is added to the continuum by spreading its luminosity over the
-single wavelength bin that contains it (dividing by the bin's width in
-frequency), so that the filter projection of the displayed spectrum reproduces
-the delta-function line photometry of the fit whenever the transmission is
-smooth over one bin.
+The spectra behind a fit (:doc:`/guide/results/seds`) come from
+:py:meth:`~spased.models.Model.predict_scene`, which runs the forward model of
+the fit once, in its usual order, with the full spectral model (never the
+photometry emulator):
 
-For an aperture, the observed photometry of band :math:`b` is
-:math:`a_b^{\mathsf T} d_b`, where :math:`a_b` holds the fraction of each image
-pixel inside the circle (estimated on a sub-pixel grid) times the mask. The
-matching model photometry is
+1. every model pixel's observed-frame :math:`F_\nu` on the full wavelength
+   grid, kept per emitting component;
+2. its projection through each filter, the fine image :math:`m_{\cdot b}`
+   of band :math:`b`;
+3. the band's PSF convolution and resampling :math:`\mathcal{A}_b`, the model
+   image :math:`\hat d_b = \mathcal{A}_b\, m_{\cdot b}` on the observed pixels
+   (what the likelihood compares with the data).
+
+For display, each emission line is added to the continuum by spreading its
+luminosity over the single wavelength bin that contains it (dividing by the
+bin's width in frequency), so that the filter projection of the displayed
+spectrum reproduces the delta-function line photometry of the fit whenever the
+transmission is smooth over one bin.
+
+For an aperture, :math:`a_b` holds the fraction of each observed pixel of band
+:math:`b` inside the circle (the exact circle–pixel overlap, from photutils)
+times the mask. The observed photometry and its uncertainty are
 
 .. math::
 
-   a_b^{\mathsf T}\hat d_b = a_b^{\mathsf T}\mathcal{A}_b\,m_{\cdot b}
-   = \bigl(\mathcal{A}_b^{\mathsf T} a_b\bigr)^{\mathsf T} m_{\cdot b} ,
+   a_b^{\mathsf T} d_b , \qquad
+   \Bigl(\sum_i a_{b,i}^2\, \sigma_{b,i}^2\Bigr)^{1/2} ,
 
-so the aperture is carried back to a weight on every model pixel by the
-transpose of the projection, computed as a vector–Jacobian product of the
-(linear) convolution and resampling. The per-band model spectrum is the sum of
-the pixel spectra with these weights, and its projection through the band's
-filter is the PSF-matched model photometry. The intrinsic aperture spectrum,
-with weights equal to the fraction of each *model* pixel inside the circle, is
-returned alongside.
+the latter for independent pixels: it is the uncertainty of that weighted sum,
+so a pixel half inside the circle contributes a quarter of its variance. The
+matching model photometry is the same sum over the model image,
+:math:`a_b^{\mathsf T}\hat d_b`, so it includes the light the PSF scatters into
+the aperture and loses the light scattered out, as the data do. The aperture
+spectrum is the sum of the pixel spectra with weights equal to the fraction of
+each *model* pixel inside the circle, with no PSF; its filter projection is the
+intrinsic aperture photometry. All of these are sums over arrays computed once,
+so any number of apertures costs one evaluation of the model.

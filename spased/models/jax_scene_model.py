@@ -2305,9 +2305,10 @@ class Model:
         Parameters
         ----------
         theta : ndarray of shape ``(ndim,)``
-        observations : list of ImageObservation
+        observations : ObservationSet or list of ImageObservation
             Bands, PSFs and geometry of the images (and the data for observed
-            aperture photometry).
+            aperture photometry). An ObservationSet is prepared on the
+            model's grid (``observations.prepare(model.pixel_grid)``).
         sps : ModelComponents or JaxSpeculatorBasis, optional
             Default: the model's own components. A legacy emulator basis
             gives the total only (no components).
@@ -2333,6 +2334,8 @@ class Model:
         if theta.shape != (self.ndim,):
             raise ValueError(f"theta must have shape ({self.ndim},), not {theta.shape}; "
                              "predict draws one at a time")
+        if hasattr(observations, "prepare"):          # an ObservationSet
+            observations = observations.prepare(self.pixel_grid)
         self.prepare_obs(observations, sps)
         self.set_parameters(theta)
         params, pixel_params = _unpack_scene_params(

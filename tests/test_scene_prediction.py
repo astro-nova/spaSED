@@ -10,6 +10,8 @@ WAVE = np.logspace(2.5, 6, 400)
 NODES = np.array([-1.0, -0.5, 0.0])
 LOGAGE = np.linspace(5.5, 10.1, 40)
 BANDS = ("sdss_g0", "sdss_r0", "sdss_i0")
+# observed pixels 0.2" (3 x 3 on the 0.6" field), PSF on those pixels
+PSF = np.array([[0.05, 0.1, 0.05], [0.1, 0.4, 0.1], [0.05, 0.1, 0.05]])
 
 
 @pytest.fixture
@@ -45,12 +47,10 @@ def scene(tmp_path, monkeypatch):
               "dust2": np.linspace(0.1, 0.6, n * n), "tage": 3.0, "tau": 1.0,
               "logzsol": -0.5, "zred": 0.3})
     grid = PixelGrid(n, n, 0.1)
-    # observed pixels 0.2" (3 x 3), PSF on those pixels
-    psf = np.array([[0.05, 0.1, 0.05], [0.1, 0.4, 0.1], [0.05, 0.1, 0.05]])
 
     def observe(images):
         return [ImageObservation(np.asarray(f, dtype=float), np.full((3, 3), 1e-11), np.zeros((3, 3), bool),
-                                 b, psf, 0.2, 0.1) for f, b in zip(images, BANDS)]
+                                 b, PSF, 0.2, 0.1) for f, b in zip(images, BANDS)]
 
     model = Model.from_configs(shared, spatial, grid, components=sm, verbose=False)
     obs = observe([np.full((3, 3), 1e-9)] * len(BANDS))
@@ -141,3 +141,19 @@ def test_plots_run(scene):
     assert rax is not None
     ax, rax = plot_scene_components(model.predict_scene(theta, obs, sm).pixel_sed((1, 1)))
     assert rax is None
+
+
+def test_observation_set_is_prepared(scene):
+    """An ObservationSet is accepted and prepared on the model's grid."""
+    from spased.observation import ObservationSet
+    model, obs, sm = scene
+    oset = ObservationSet()
+    for o in obs:
+        oset.add_band(name=o.filter_name, image=np.asarray(o.flux), uncertainty=np.asarray(o.uncertainty),
+                      psf=PSF, filter=o._filter,
+                      pixel_scale=o.pixel_scale, psf_supersampling=1, flux_unit="maggies")
+    theta = np.asarray(model.theta)
+    a = model.predict_scene(theta, oset, sm).aperture_sed(position=(0.0, 0.0), radius=0.29)
+    b = model.predict_scene(theta, obs, sm).aperture_sed(position=(0.0, 0.0), radius=0.29)
+    _close(a["phot_model"], b["phot_model"])
+    _close(a["phot_obs"], b["phot_obs"])

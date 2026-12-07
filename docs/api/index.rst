@@ -30,8 +30,12 @@ Where things live
      - :py:class:`~spased.models.pixel_grid.PixelGrid`, the model grid
    * - ``spased.models.jax_scene_model``
      - :py:class:`~spased.models.jax_scene_model.Model` (forward model,
-       log-posterior, SED extraction) and
+       log-posterior, scene prediction) and
        :py:func:`~spased.models.jax_scene_model.rebin_to_pixel_scale`
+   * - ``spased.models.scene_prediction``
+     - :py:class:`~spased.models.ScenePrediction`, the prediction of
+       :py:meth:`~spased.models.jax_scene_model.Model.predict_scene` (spectra,
+       fine and observed-pixel images; pixel and aperture SEDs)
    * - ``spased.models.initialization``
      - Sérsic fitting and the starting mass map
    * - ``spased.models.image_geometry``
