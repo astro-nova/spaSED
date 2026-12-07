@@ -288,6 +288,13 @@ def _plot_residuals(residual_ax, fwave, observed, uncertainty, good, phot,
         residual_ax.plot(fwave[i], chi[i], "o", color=colors[i], zorder=3)
     residual_ax.axhline(0, color="k", lw=0.5, ls="--")
     residual_ax.set_ylabel(r"$\chi$")
+    reach = [np.abs(chi[good])]
+    if chi_low is not None:
+        reach += [np.abs(chi_low[good]), np.abs(chi_high[good])]
+    reach = np.concatenate(reach)
+    reach = reach[np.isfinite(reach)]
+    lim = max(3.0, 1.2 * float(reach.max())) if reach.size else 3.0
+    residual_ax.set_ylim(-lim, lim)
 
 
 def _filter_objects(base, filters):
@@ -812,5 +819,5 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None,
     title = _title(display_base) if label is None else label
     if title is not None:
         ax.set_title(title)
-    ax.legend(fontsize=7, ncol=2, loc="upper left", framealpha=0.8)
+    ax.legend(fontsize=7, ncol=2, loc="lower right", framealpha=0.8)
     return ax, residual_ax if has_obs else None

@@ -307,9 +307,9 @@ def _finish_sed_axes(ax, panels, strip, frame="Observed", freq_axis=False,
     bottom = (panels[-1] if panels else ax) if top or strip is None else strip
     for upper in (ax, *panels):
         if upper is not bottom:
-            upper.tick_params(bottom=False, labelbottom=False)
+            upper.tick_params(which="both", bottom=False, labelbottom=False)
     if top:
-        strip.tick_params(bottom=False, labelbottom=False)
+        strip.tick_params(which="both", bottom=False, labelbottom=False)
         ax.spines["top"].set_visible(False)
     elif strip is not None and not panels:
         ax.spines["bottom"].set_visible(False)
