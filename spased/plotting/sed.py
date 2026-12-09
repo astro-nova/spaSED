@@ -155,7 +155,6 @@ class _View:
     total: _Curve = None
     components: list = field(default_factory=list)
     draws: list = field(default_factory=list)      # displayed draw spectra of the total
-    band_label: str = "16–84%"
     fwave: np.ndarray = None         # photometry wavelengths
     obs: tuple = None                # (flux, sigma)
     phot: dict = field(default_factory=dict)       # "model"/"intrinsic" -> summary
@@ -431,8 +430,8 @@ def _draw_lines(ax, view, xlim):
 
 def _draw_key(ax, entries):
     """Key to the right of the axes, from the top: ``("text", label, color)``
-    (a coloured name), ``("line", label, line kwargs)`` or ``("band", label,
-    color)``; None leaves a gap."""
+    (a coloured name) or ``("line", label, line kwargs)``; None leaves a
+    gap."""
     from matplotlib.lines import Line2D
     from matplotlib.transforms import offset_copy
     step = _KEY_STEP * matplotlib.rcParams["font.size"]
@@ -448,11 +447,7 @@ def _draw_key(ax, entries):
             ax.text(_KEY_X, 1, label, color=style, transform=tr, ha="left", va="center",
                     clip_on=False)
         else:
-            if kind == "line":
-                art = Line2D([_KEY_X, _KEY_X + 0.03], [1, 1], **style)
-            else:
-                art = Line2D([_KEY_X, _KEY_X + 0.03], [1, 1], color=style, alpha=0.2, lw=6,
-                             solid_capstyle="butt")
+            art = Line2D([_KEY_X, _KEY_X + 0.03], [1, 1], **style)
             art.set_transform(tr)
             art.set_clip_on(False)
             ax.add_artist(art)
@@ -484,8 +479,6 @@ def _key_entries(view, dustfree):
     if dustfree:
         style += [("line", "Dusty", dict(color="k", lw=0.5)),
                   ("line", "Dust-free", dict(color="k", lw=0.5, dashes=_DUSTFREE_DASHES))]
-    if view.total is not None and view.total.low is not None:
-        style.append(("band", view.band_label, "0.3"))
     if view.draws:
         style.append(("line", "Draws", dict(color="0.5", lw=0.5)))
     if entries and style:
@@ -495,7 +488,7 @@ def _key_entries(view, dustfree):
 
 def _render(view, *, ax=None, residual_ax=None, bandpass_ax=None, show_filters=True,
             photometry=None, show_dustfree=None, show_component_phot=False, wave_range=None,
-            xscale="linear", ymin=None, ymax=None, show_lines=False, show_key=True):
+            xscale="linear", ymin=None, ymax=None, show_lines=False, show_legend=True):
     """Draw ``view`` in the common style; returns ``fig, ax, residual_ax,
     bandpass_ax`` (None for panels not drawn)."""
     if xscale not in ("linear", "log"):
@@ -569,7 +562,7 @@ def _render(view, *, ax=None, residual_ax=None, bandpass_ax=None, show_filters=T
     _report_hidden(view, inside, kinds, ax.get_ylim())
     if show_lines and xlim is not None:
         _draw_lines(ax, view, xlim)
-    if show_key:
+    if show_legend:
         _draw_key(ax, _key_entries(view, dustfree))
         _draw_phot_key(ax, kinds)
     _finish_axes(fig, ax, residual_ax, bandpass_ax, view, xscale, created)
@@ -629,14 +622,6 @@ def _band_names(filters, names):
     if len(names) != len(filters):
         names = [getattr(f, "name", f"band {i}") for i, f in enumerate(filters)]
     return [str(n).replace("_", " ") for n in names]
-
-
-def _title(base):
-    if base.get("aperture_label"):
-        return base["aperture_label"]
-    if base.get("pixel") is not None:
-        return f"pixel {tuple(base['pixel'])}"
-    return None
 
 
 def _summary(center_sed, samples, best_fit, weights, get):
@@ -746,7 +731,7 @@ def _select_components(sed, components, component_labels, component_colors):
 
 def _scene_view(sed, samples, best_fit, weights, *, components, component_labels,
                 component_colors, show_component_phot, rest_frame, zred, filters,
-                N_samples, seed, label):
+                N_samples, seed):
     """The figure content of a scene SED (or of draws of it)."""
     if isinstance(sed, (list, tuple)):
         if samples is not None:
@@ -772,8 +757,7 @@ def _scene_view(sed, samples, best_fit, weights, *, components, component_labels
                              "show) or rest_frame=False")
     z_frame = float(z_src) if rest_frame else 0.0
     view = _View(frame="Rest" if rest_frame else "Observed", z_frame=z_frame,
-                 zred=None if z_src is None else float(z_src),
-                 title=_title(meta) if label is None else label)
+                 zred=None if z_src is None else float(z_src))
 
     if "wavelength" in center:
         wave_aa = np.asarray(center["wavelength"], dtype=float)
@@ -816,13 +800,13 @@ def _scene_view(sed, samples, best_fit, weights, *, components, component_labels
     return view
 
 
-def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, label=None, *,
+def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, *,
                        components=None, component_labels=None, component_colors=None,
                        samples=None, weights=None, best_fit=None, N_samples=0, seed=None,
                        photometry=None, show_component_phot=False, rest_frame=True, zred=None,
                        filters=None, show_filters=True, bandpass_ax=None, show_dustfree=None,
                        xscale="linear", ymin=None, ymax=None, show_lines=False,
-                       show_key=True):
+                       show_legend=True):
     """Plot a pixel or aperture SED split into its emitting components.
 
     The style is described in the module docstring. The components are the
@@ -847,8 +831,6 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, lab
     wave_range : pair of float, optional
         Wavelength limits in µm, in the plotted frame. Default: where the
         filters transmit, widened by 3% of that span at each end.
-    label : str, optional
-        Title; default the aperture or pixel.
     components : str, type or sequence of them, optional
         Components to draw besides the total: component names
         (``"agn_disk"``, ``"stellar"``) or emitter classes, by name
@@ -906,9 +888,9 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, lab
         a printed note.
     show_lines : bool
         Mark diagnostic emission lines.
-    show_key : bool
-        Draw the keys: curves to the right of the axes, photometry in the top
-        left corner.
+    show_legend : bool
+        Draw the legends: the curve labels to the right of the axes and the
+        photometry labels in the top left corner. False: neither.
 
     Returns
     -------
@@ -919,20 +901,20 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, lab
     view = _scene_view(sed, samples, best_fit, weights, components=components,
                        component_labels=component_labels, component_colors=component_colors,
                        show_component_phot=show_component_phot, rest_frame=rest_frame,
-                       zred=zred, filters=filters, N_samples=N_samples, seed=seed, label=label)
+                       zred=zred, filters=filters, N_samples=N_samples, seed=seed)
     _, ax, residual_ax, _ = _render(
         view, ax=ax, residual_ax=residual_ax, bandpass_ax=bandpass_ax,
         show_filters=show_filters, photometry=photometry, show_dustfree=show_dustfree,
         show_component_phot=show_component_phot, wave_range=wave_range, xscale=xscale,
-        ymin=ymin, ymax=ymax, show_lines=show_lines, show_key=show_key)
+        ymin=ymin, ymax=ymax, show_lines=show_lines, show_legend=show_legend)
     return ax, residual_ax
 
 
-def plot_sed(sed=None, samples=None, ax=None, residual_ax=None, wave_range=None, label=None,
-             *, weights=None, best_fit=None, N_samples=0, seed=None, photometry=None,
+def plot_sed(sed=None, samples=None, ax=None, residual_ax=None, wave_range=None, *,
+             weights=None, best_fit=None, N_samples=0, seed=None, photometry=None,
              rest_frame=True, zred=None, filters=None, show_filters=True, bandpass_ax=None,
              show_dustfree=None, xscale="linear", ymin=None, ymax=None, show_lines=False,
-             show_key=True):
+             show_legend=True):
     """Plot a pixel or aperture SED: the total spectrum (with its 16–84% band
     when ``samples`` are given), the photometry and the residuals, in the
     style of the module docstring. :func:`plot_sed_breakdown` with no
@@ -945,11 +927,11 @@ def plot_sed(sed=None, samples=None, ax=None, residual_ax=None, wave_range=None,
     """
     return plot_sed_breakdown(
         sed, ax=ax, residual_ax=residual_ax, wave_range=wave_range,
-        label=label, components=[], samples=samples,
+        components=[], samples=samples,
         weights=weights, best_fit=best_fit, N_samples=N_samples, seed=seed,
         photometry=photometry, rest_frame=rest_frame, zred=zred, filters=filters,
         show_filters=show_filters, bandpass_ax=bandpass_ax, show_dustfree=show_dustfree,
-        xscale=xscale, ymin=ymin, ymax=ymax, show_lines=show_lines, show_key=show_key)
+        xscale=xscale, ymin=ymin, ymax=ymax, show_lines=show_lines, show_legend=show_legend)
 
 
 # ---------------------------------------------------------------------------
@@ -965,19 +947,19 @@ def _array_view(wave_aa, filters, names, zred, title):
 
 
 def plot_observed_sed(wave_aa, flux, sigma, filters, names, zred=None, title=None,
-                      xscale="linear", ymin=None, ymax=None):
+                      xscale="linear", ymin=None, ymax=None, show_legend=True):
     """Observed photometry (maggies; µJy on the plot, 1σ error bars) at the
     bands' effective wavelengths ``wave_aa`` [Å], with the bandpasses on top;
     observed frame, or rest frame at ``zred``. No model. Returns the figure."""
     view = _array_view(wave_aa, filters, names, zred, title)
     view.obs = (np.asarray(flux, dtype=float) * MAGGIE_TO_UJY,
                 np.asarray(sigma, dtype=float) * MAGGIE_TO_UJY)
-    return _render(view, xscale=xscale, ymin=ymin, ymax=ymax)[0]
+    return _render(view, xscale=xscale, ymin=ymin, ymax=ymax, show_legend=show_legend)[0]
 
 
 def plot_sed_fit(wave_aa, filters, names, obs_flux, obs_sigma, spectrum_wave=None,
                  spectrum_q=None, phot_q=None, title=None, center_label="posterior median",
-                 band_label="16–84%", zred=None, xscale="linear", ymin=None, ymax=None):
+                 zred=None, xscale="linear", ymin=None, ymax=None, show_legend=True):
     """An SED fit from summaries: observed photometry, the model spectrum
     (``spectrum_q``: 16/50/84 rows, or one row for a point model, maggies on
     ``spectrum_wave`` [Å]), the model photometry (``phot_q`` likewise; open
@@ -993,8 +975,7 @@ def plot_sed_fit(wave_aa, filters, names, obs_flux, obs_sigma, spectrum_wave=Non
         view.wave = np.asarray(spectrum_wave, dtype=float) * _AA_TO_UM / (1 + view.z_frame)
         q = (sq[1], sq[0], sq[2]) if len(sq) == 3 else (sq[0], None, None)
         view.total = _Curve(center_label[:1].upper() + center_label[1:], *q)
-        view.band_label = band_label
     if phot_q is not None:
         pq = np.atleast_2d(np.asarray(phot_q, dtype=float)) * MAGGIE_TO_UJY
         view.phot["model"] = (pq[1], pq[0], pq[2]) if len(pq) == 3 else (pq[0], None, None)
-    return _render(view, xscale=xscale, ymin=ymin, ymax=ymax)[0]
+    return _render(view, xscale=xscale, ymin=ymin, ymax=ymax, show_legend=show_legend)[0]
