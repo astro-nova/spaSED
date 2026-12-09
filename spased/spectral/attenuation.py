@@ -37,6 +37,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 
 import numpy as np
+from scipy.interpolate import CubicSpline
 
 from .base import Stage, Parameter, Output, Derived, matmul
 
@@ -233,40 +234,13 @@ def _ccm89_impl(wave, shape, xp):
 
 
 def _natural_cubic_spline_weights(xk, xq):
-    """Numpy-only linear map ``W`` (len(xq), len(xk)) with
-    ``spline(xq) = W @ y(xk)`` for a natural cubic spline through fixed
-    knots ``xk``.  Standard textbook construction (e.g. Numerical Recipes
-    Ch. 3.3); ``xk``/``xq`` are always plain (static) wavelength arrays in
-    this module, so this never touches ``xp``/gradients directly -- only the
-    knot *values* it is multiplied against are differentiable.
-    """
+    """Linear map ``W`` (len(xq), len(xk)) with ``spline(xq) = W @ y(xk)``
+    for a natural cubic spline through the fixed knots ``xk`` (the spline of
+    each unit vector; outside the knots the end cubics are extrapolated).
+    ``xk``/``xq`` are static wavelength arrays; only the knot values it is
+    multiplied against are differentiable."""
     xk = np.asarray(xk, dtype=float)
-    xq = np.asarray(xq, dtype=float)
-    n = len(xk)
-    h = np.diff(xk)
-    A = np.zeros((n, n))
-    B = np.zeros((n, n))
-    A[0, 0] = A[-1, -1] = 1.0
-    for i in range(1, n - 1):
-        A[i, i - 1] = h[i - 1]
-        A[i, i] = 2 * (h[i - 1] + h[i])
-        A[i, i + 1] = h[i]
-        B[i, i - 1] = 6.0 / h[i - 1]
-        B[i, i] = -6.0 * (1.0 / h[i - 1] + 1.0 / h[i])
-        B[i, i + 1] = 6.0 / h[i]
-    M = np.linalg.solve(A, B)                      # y'' = M @ y
-    idx = np.clip(np.searchsorted(xk, xq, side="right") - 1, 0, n - 2)
-    x0, x1 = xk[idx], xk[idx + 1]
-    hk = x1 - x0
-    t = (xq - x0) / hk
-    a, b = 1 - t, t
-    ca = (a**3 - a) * hk**2 / 6.0
-    cb = (b**3 - b) * hk**2 / 6.0
-    W = np.zeros((len(xq), n))
-    W[np.arange(len(xq)), idx] += a
-    W[np.arange(len(xq)), idx + 1] += b
-    W += ca[:, None] * M[idx, :] + cb[:, None] * M[idx + 1, :]
-    return W
+    return CubicSpline(xk, np.eye(len(xk)), bc_type="natural")(np.asarray(xq, dtype=float))
 
 
 def _fm90_drude(x, x0, gamma):

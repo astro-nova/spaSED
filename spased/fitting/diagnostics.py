@@ -72,27 +72,13 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
     timings = {}
 
     def _time(label, fn, n=n_repeat):
-        """Time a function, blocking on JAX async dispatch."""
-        # Warmup call (includes compile if first time)
-        result = fn()
-        if hasattr(result, 'block_until_ready'):
-            result.block_until_ready()
-        elif isinstance(result, (list, tuple)) and len(result) > 0:
-            r = result[-1] if isinstance(result, list) else result[0]
-            if hasattr(r, 'block_until_ready'):
-                r.block_until_ready()
-
+        """Time a function, blocking on every output (JAX dispatches
+        asynchronously); the first call compiles and is not timed."""
+        result = jax.block_until_ready(fn())
         times = []
         for _ in range(n):
             t0 = time.perf_counter()
-            result = fn()
-            # Block to get accurate timing
-            if hasattr(result, 'block_until_ready'):
-                result.block_until_ready()
-            elif isinstance(result, (list, tuple)) and len(result) > 0:
-                r = result[-1] if isinstance(result, list) else result[0]
-                if hasattr(r, 'block_until_ready'):
-                    r.block_until_ready()
+            result = jax.block_until_ready(fn())
             times.append(time.perf_counter() - t0)
         avg = np.mean(times)
         timings[label] = avg
@@ -410,7 +396,8 @@ def split_rhat(draws):
         The maximum of the bulk (rank-normalized) and tail (folded) split
         R-hat; NaN with fewer than 4 draws per chain.
     """
-    from scipy.stats import norm, rankdata
+    from scipy.special import ndtri
+    from scipy.stats import rankdata
 
     x = np.asarray(draws, dtype=np.float64)
     half = x.shape[1] // 2
@@ -428,7 +415,7 @@ def split_rhat(draws):
 
     def rank_normal(y):
         r = rankdata(y, method="average").reshape(y.shape)
-        return norm.ppf((r - 0.375) / (y.size + 0.25))
+        return ndtri((r - 0.375) / (y.size + 0.25))
 
     bulk = rhat(rank_normal(split))
     tail = rhat(rank_normal(np.abs(split - np.median(split))))

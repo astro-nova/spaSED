@@ -15,7 +15,7 @@ candidates rather than dropped or merged.
 """
 
 import numpy as np
-from scipy.cluster.vq import kmeans2
+from scipy.cluster.vq import kmeans2, vq
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
@@ -61,11 +61,7 @@ def microstates(coords, n_micro, seed=0, max_fit=20000):
     fit = allc if len(allc) <= max_fit else allc[rng.choice(len(allc), max_fit, replace=False)]
     n_micro = int(min(n_micro, len(fit)))
     centres, _ = kmeans2(fit, n_micro, iter=50, minit="++", seed=int(seed))
-
-    def assign(y):
-        return np.concatenate([np.argmin(((y[i:i + 2000, None, :] - centres[None]) ** 2).sum(-1),
-                                         axis=1) for i in range(0, len(y), 2000)])
-    return [assign(y) for y in coords], centres
+    return [vq(np.asarray(y, dtype=centres.dtype), centres)[0] for y in coords], centres
 
 
 def count_matrix(dtrajs, lag, n):
