@@ -64,7 +64,8 @@ _RESID_H = 0.17 * 4.5
 _KEY_X = 1.01                    # key column, axes fraction
 _KEY_STEP = 1.36                 # key line spacing in font sizes (0.06 of the SED axes)
 _LABEL_X = -0.075                # y-label position, axes fraction
-_YMIN_FRACTION = 1e-3            # ymin: 0.1% of the attenuated total's minimum (user, 2026-12-09)
+_YMIN_FRACTION = 0.01            # ymin: 1% of the attenuated total's 10th percentile
+_YMIN_PERCENTILE = 10            # (user, 2026-12-09)
 
 # photometry kind -> marker, marker area [pt^2], filled, key label; drawn in this order
 _PHOT_STYLE = {"obs": (".", 60, True, "Observed"),
@@ -234,7 +235,8 @@ def _xlim(view, wave_range, log):
 
 def _ylim(view, inside, dustfree):
     """Flux limits from the attenuated total spectrum in range, minimum ``lo``
-    and peak ``hi`` (positive values): the bottom at 0.1% of ``lo``; the top
+    and peak ``hi`` (positive values): the bottom at 1% of its 10th
+    percentile (robust to a few near-zero values); the top
     at ``top dy^0.09`` as in the reference figure, ``dy = hi / lo`` and
     ``top`` the peak of the drawn totals (the dust-free one too when shown).
     None (autoscale) without a spectrum."""
@@ -244,7 +246,7 @@ def _ylim(view, inside, dustfree):
     if not total.size:
         return None
     lo, hi = total.min(), total.max()
-    bottom = _YMIN_FRACTION * lo
+    bottom = _YMIN_FRACTION * np.percentile(total, _YMIN_PERCENTILE)
     dy = hi / lo
     top = hi
     if dustfree and view.total.dustfree is not None:
@@ -897,8 +899,8 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, lab
     xscale : {"linear", "log"}
         Wavelength axis scale.
     ymin, ymax : float, optional
-        Flux limits [µJy], replacing the default ones: the bottom at 0.1% of
-        the attenuated total's minimum in range, the top at the peak (of the
+        Flux limits [µJy], replacing the default ones: the bottom at 1% of
+        the attenuated total's 10th percentile in range, the top at the peak (of the
         dust-free total when shown) times ``dy^0.09``, ``dy`` the attenuated
         total's max / min. Curves and photometry left outside are listed in
         a printed note.
