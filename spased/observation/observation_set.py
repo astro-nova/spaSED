@@ -49,6 +49,10 @@ def _psf_moments(psf, scale):
 class ObservationSet:
     """All observed bands of one source, at their native pixel scales.
 
+    ``bands`` is kept in order of effective wavelength (bands with equal ones in
+    the order added), whatever order they are added in; every product of the
+    set (``names``, :meth:`prepare`, plots, HDF5) and of the fit follows it.
+
     Parameters
     ----------
     sky_center : pair, optional
@@ -81,7 +85,7 @@ class ObservationSet:
     def add_band(self, name, image, uncertainty, psf, filter, pixel_scale, flux_unit,
                  zeropoint=None, mask=None, psf_supersampling=1.0, error_floor=None,
                  spatial_offset=(0.0, 0.0), allow_partial_overlap=False):
-        """Validate and store one band.
+        """Validate and store one band (at its place in effective wavelength).
 
         Parameters
         ----------
@@ -181,7 +185,9 @@ class ObservationSet:
         if len(spatial_offset) != 2 or not np.all(np.isfinite(spatial_offset)):
             raise ValueError(f"band {name!r}: spatial_offset must be a finite (dy, dx) pair")
         filt = filter if isinstance(filter, Filter) else FilterSet([filter]).filters[0]
-        self.bands.append({
+        # keep the bands ordered by effective wavelength (after equal ones)
+        at = sum(b["filter"].wave_effective <= filt.wave_effective for b in self.bands)
+        self.bands.insert(at, {
             "name": name, "flux": img * factor, "uncertainty": unc * factor,
             "flux_unit": flux_unit, "zeropoint": zeropoint, "to_maggies": float(factor),
             "mask_user": user_mask, "mask_nonfinite": nonfinite, "mask_uncertainty": bad_unc,
@@ -368,7 +374,7 @@ class ObservationSet:
                                       if "error_floor" in g.attrs else None),
                          spatial_offset=tuple(g.attrs["spatial_offset"]),
                          allow_partial_overlap=bool(g.attrs["allow_partial_overlap"]))
-            b = out.bands[-1]
+            b = out.band(str(g.attrs["name"]))
             b["flux_unit"] = str(g.attrs["flux_unit"])
             b["to_maggies"] = float(g.attrs["to_maggies"])
             b["zeropoint"] = (float(g.attrs["zeropoint"]) if "zeropoint" in g.attrs else None)

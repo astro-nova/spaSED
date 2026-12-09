@@ -75,10 +75,9 @@ An aperture
    ap["phot_intrinsic"]               # the filter projection of that spectrum
    ap["dustfree"]                     # with include_dustfree: each spectrum without dust
 
-Every per-band entry of an SED (``filters``, ``filter_names``,
-``filter_wavelength``, the photometry, ``masked_fraction``) lists the bands by
-effective wavelength; ``ap["band_index"]`` gives each entry's index in the
-observations (the order of ``pred.images`` and ``pred.fine_images``).
+Every per-band entry of an SED (the photometry, ``masked_fraction``, ...)
+follows ``filters`` / ``filter_names``: the order of the observations, which an
+``ObservationSet`` keeps by effective wavelength.
 
 Any photutils pixel aperture works (circular, elliptical, rectangular,
 annulus, ...), with a single position, in model-grid pixel coordinates. Each

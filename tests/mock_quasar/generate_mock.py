@@ -564,6 +564,10 @@ def main():
     total = predict(theta)            # last, so model.params holds the truth
     total_grid = predict(theta, grid_only=True)
     lagn_field = np.asarray(model.params["log_lagn_5500"], dtype=float)
+    # the set orders its bands by effective wavelength; back to the order of `bands` (noise draws)
+    order = [placeholder.names.index(b["name"]) for b in bands]
+    host, qso, host_grid, qso_grid, total, total_grid = (
+        [x[i] for i in order] for x in (host, qso, host_grid, qso_grid, total, total_grid))
     for b, t, h, q in zip(bands, total, host, qso):
         dev = np.max(np.abs(t - h - q)) / np.max(t)
         if dev > 1e-4:
