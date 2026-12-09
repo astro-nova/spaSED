@@ -9,7 +9,7 @@ from .parameter_layout import ParameterLayout
 from .initialization import (initialize_logmass_from_image, fit_sersic_2d,
                              DEFAULT_ML_RATIOS)
 from .jax_scene_model import Model
-from .scene_prediction import ScenePrediction
+from .scene_prediction import ScenePrediction, summarize_seds
 from .photometry_emulator import (PhotometryEmulator, build_photometry_emulator,
                                   validate_photometry_emulator, emulator_log_weights)
 from .amplitude_map import build_amplitude_map
@@ -19,7 +19,7 @@ from .source_profiles import PointSource
 __all__ = ["PixelGrid",
            "ParameterLayout",
            "Model",
-           "ScenePrediction",
+           "ScenePrediction", "summarize_seds",
            "PhotometryEmulator",
            "build_photometry_emulator",
            "validate_photometry_emulator", "emulator_log_weights",

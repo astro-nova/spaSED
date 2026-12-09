@@ -29,13 +29,13 @@ import numpy as np
 
 from .image_geometry import pixel_center
 
-__all__ = ["ScenePrediction"]
+__all__ = ["ScenePrediction", "summarize_seds"]
 
 # SED keys that a component name must not shadow
 _RESERVED = {"total", "spectrum", "wavelength", "zred", "sed_kind", "apply_psf", "pixel",
              "aperture", "aperture_label", "position", "n_pixels", "phot", "phot_intrinsic",
              "phot_model", "phot_obs", "phot_unc", "masked_fraction", "filters",
-             "filter_names", "filter_wavelength", "components", "component_types",
+             "filter_names", "filter_wavelength", "band_index", "components", "component_types",
              "component_phot", "component_phot_intrinsic", "dustfree"}
 
 # common tangent point of the grids' WCS (any; RA 180 keeps away from the wrap at 0)
@@ -72,6 +72,87 @@ def _aperture_weights(aperture, shape, label):
     return w
 
 
+# per-draw model photometry summarized by summarize_seds (each when every draw has it)
+_MODEL_PHOT = ("phot_model", "phot_intrinsic", "phot")
+# keys that must be the same in every draw (data and aperture, not the model)
+_FIXED = ("phot_obs", "phot_unc", "masked_fraction")
+
+
+def summarize_seds(seds, weights=None):
+    """Both photometric uncertainties of a pixel or aperture SED from posterior draws.
+
+    ``phot_unc`` of one SED is the noise of the *observed* photometry
+    (``sqrt(sum w^2 sigma^2)`` over the data pixels); it is the same in every
+    draw. The *model* uncertainty is the spread of the model photometry over
+    the draws, which this function adds.
+
+    Parameters
+    ----------
+    seds : list of dict
+        :meth:`ScenePrediction.pixel_sed` or :meth:`ScenePrediction.aperture_sed`
+        of the same pixel / aperture at posterior draws.
+    weights : array-like, optional
+        Posterior weight of each draw (None: equal), as in the SED plots.
+
+    Returns
+    -------
+    dict
+        The draw-independent keys of the first SED (``filter_names``,
+        ``filter_wavelength``, ``band_index``, ``sed_kind``, ``aperture``, ``phot_obs``,
+        ``phot_unc`` (observed noise), ``masked_fraction``, ...), ``n_draws``
+        and, for each of ``phot_model``, ``phot_intrinsic`` and ``phot``
+        present in every draw: ``<key>_p16``, ``<key>_p50``, ``<key>_p84``
+        (weighted percentiles, the ones the SED plots draw) and ``<key>_std``
+        (weighted standard deviation), in maggies per band. The model spread
+        is the posterior uncertainty of the prediction; it does not include
+        the observational noise (``phot_unc``).
+
+        With observed photometry and ``phot_model`` (aperture SEDs with the
+        PSF), also the residuals in the sign convention of the SED plots:
+
+        * ``phot_sigma = sqrt(phot_unc^2 + phot_model_std^2)``: both
+          uncertainties, added in quadrature;
+        * ``chi = (phot_obs - phot_model_p50) / phot_sigma``;
+        * ``chi_obs = (phot_obs - phot_model_p50) / phot_unc``: observed noise
+          only (the chi of the plots' residual panel).
+    """
+    from ..utils.stats import normalize_weights, weighted_quantile
+    seds = list(seds)
+    if not seds:
+        raise ValueError("no SEDs to summarize")
+    w = normalize_weights(weights, len(seds))
+    first = seds[0]
+    for key in _FIXED:
+        if key in first and not all(
+                key in s and np.array_equal(np.asarray(s[key]), np.asarray(first[key]))
+                for s in seds[1:]):
+            raise ValueError(f"'{key}' differs between the SEDs: they are not the same "
+                             "aperture on the same observations")
+    out = {k: v for k, v in first.items()
+           if k in _FIXED or k in ("sed_kind", "apply_psf", "pixel", "aperture",
+                                   "aperture_label", "position", "n_pixels", "filters",
+                                   "filter_names", "filter_wavelength", "band_index",
+                                   "zred")}
+    out["n_draws"] = len(seds)
+    for key in _MODEL_PHOT:
+        if not all(key in s for s in seds):
+            continue
+        values = np.stack([np.asarray(s[key], dtype=float) for s in seds])
+        p16, p50, p84 = weighted_quantile(values, [0.16, 0.5, 0.84], w, axis=0)
+        mean = np.tensordot(w, values, axes=(0, 0))
+        out.update({f"{key}_p16": p16, f"{key}_p50": p50, f"{key}_p84": p84,
+                    f"{key}_std": np.sqrt(np.tensordot(w, (values - mean) ** 2, axes=(0, 0)))})
+    if "phot_obs" in out and "phot_model_p50" in out:
+        obs = np.asarray(out["phot_obs"], dtype=float)
+        unc = np.asarray(out["phot_unc"], dtype=float)
+        sigma = np.hypot(unc, out["phot_model_std"])
+        resid = obs - out["phot_model_p50"]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            out.update(phot_sigma=sigma, chi=np.where(sigma > 0, resid / sigma, np.nan),
+                       chi_obs=np.where(unc > 0, resid / unc, np.nan))
+    return out
+
+
 class ScenePrediction:
     """Spectra and band images of a model at one ``theta`` (see the module docstring).
 
@@ -101,7 +182,11 @@ class ScenePrediction:
         ``"total"`` and each component -> list of each band's image on its observed
         pixels (PSF and resampling applied), maggies.
     filters, filter_names, filter_wavelength :
-        Band filters, names and effective wavelengths [AA].
+        Band filters, names and effective wavelengths [AA], in observation order
+        (the order of ``fine_images`` and ``images``).
+    band_order : ndarray of int
+        Observation indices sorted by effective wavelength: the band order of every
+        SED (its ``band_index``).
     """
 
     def __init__(self, *, theta, zred, wavelength, components, component_types, spectra,
@@ -124,6 +209,8 @@ class ScenePrediction:
         self.filters = [o._filter for o in self.observations]
         self.filter_names = [o.filter_name for o in self.observations]
         self.filter_wavelength = np.array([f.wave_effective for f in self.filters])
+        # SEDs list the bands by effective wavelength (stable for equal ones)
+        self.band_order = np.argsort(self.filter_wavelength, kind="stable")
 
     def __repr__(self):
         g = self.pixel_grid
@@ -172,9 +259,11 @@ class ScenePrediction:
         return total, comps, dustfree
 
     def _model_phot(self, weights):
-        """Weighted sum over model pixels of each band's fine image, per key."""
+        """Weighted sum over model pixels of each band's fine image, per key, bands
+        by effective wavelength."""
         w = np.asarray(weights, dtype=float)
-        return {key: np.einsum("byx,yx->b", img, w) for key, img in self.fine_images.items()}
+        return {key: np.einsum("byx,yx->b", img, w)[self.band_order]
+                for key, img in self.fine_images.items()}
 
     def _base(self, weights, kind, apply_psf):
         total, comps, dustfree = self._spectra_for(weights)
@@ -182,8 +271,10 @@ class ScenePrediction:
                "components": list(self.components),
                "component_types": dict(self.component_types),
                "zred": self.zred, "sed_kind": kind, "apply_psf": bool(apply_psf),
-               "filters": self.filters, "filter_names": self.filter_names,
-               "filter_wavelength": self.filter_wavelength}
+               "filters": [self.filters[b] for b in self.band_order],
+               "filter_names": [self.filter_names[b] for b in self.band_order],
+               "filter_wavelength": self.filter_wavelength[self.band_order],
+               "band_index": self.band_order.copy()}
         if dustfree is not None:
             out["dustfree"] = dustfree
         return out
@@ -204,7 +295,9 @@ class ScenePrediction:
             ``phot`` = ``phot_intrinsic`` and ``component_phot`` =
             ``component_phot_intrinsic`` (per key, maggies); ``filters``,
             ``filter_names``, ``filter_wavelength``, ``zred``, ``sed_kind``
-            (``"model_pixel"``), ``apply_psf`` (False), ``pixel``.
+            (``"model_pixel"``), ``apply_psf`` (False), ``pixel``. Every
+            per-band entry lists the bands by effective wavelength;
+            ``band_index`` gives each one's index in the observations.
         """
         iy, ix = self._check_pixel(pixel)
         g = self.pixel_grid
@@ -269,7 +362,8 @@ class ScenePrediction:
 
         on_sky = aperture.to_sky(_grid_wcs(shape, g.pixel_scale, self._center))
         phot_obs, phot_unc, masked, psf_phot = [], [], [], {k: [] for k in self.images}
-        for b, obs in enumerate(self.observations):
+        for b in self.band_order:
+            obs = self.observations[b]
             offset = getattr(obs, "spatial_offset", (0.0, 0.0))
             band_shape = np.shape(obs.flux)
             band_center = (self._center[0] + offset[0], self._center[1] + offset[1])

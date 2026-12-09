@@ -158,6 +158,62 @@ def test_breakdown_and_dustfree(scene):
     _close(lean_df.pixel_sed((2, 3))["dustfree"]["total"], ref["total"])
 
 
+def test_sed_bands_by_wavelength(scene):
+    """SEDs list the bands by effective wavelength whatever the observation order; band_index maps
+    each entry back to the observations, and the prediction's images keep the observation order."""
+    model, obs, sm = scene
+    rev = list(obs)[::-1]                                   # i, r, g
+    pred = model.predict_scene(np.asarray(model.theta), rev, sm)
+    assert pred.filter_names == [o.filter_name for o in rev]
+    ap = pred.aperture_sed(_circle(2.0, 2.0, 2.5))
+    assert ap["filter_names"] == list(BANDS)
+    assert np.all(np.diff(ap["filter_wavelength"]) > 0)
+    np.testing.assert_array_equal(ap["band_index"], [2, 1, 0])
+    assert all(f is rev[b]._filter for f, b in zip(ap["filters"], ap["band_index"]))
+    ref = model.predict_scene(np.asarray(model.theta), obs, sm).aperture_sed(_circle(2.0, 2.0, 2.5))
+    for key in ("phot_obs", "phot_unc", "phot_model", "phot_intrinsic", "masked_fraction"):
+        _close(ap[key], ref[key])
+    # model-grid circle (2, 2), r 2.5 = band-pixel circle (0.75, 0.75), r 1.25 (0.2" pixels)
+    _close(ap["phot_model"], [np.sum(_circle(0.75, 0.75, 1.25).to_mask(method="exact").to_image((3, 3))
+                                     * pred.images["total"][b]) for b in ap["band_index"]])
+    px = pred.pixel_sed((2, 3))
+    _close(px["phot"], pred.fine_images["total"][ap["band_index"], 2, 3])
+
+
+def test_summarize_seds(scene):
+    """Draws give the model photometry spread; the observed phot_unc is carried unchanged; SEDs of
+    different apertures are refused."""
+    from spased.models import summarize_seds
+    model, obs, sm = scene
+    theta = np.asarray(model.theta)
+    preds = []
+    for shift in (0.0, 0.05, 0.1):
+        th = theta.copy()
+        th[model.theta_index["dust2"]] += shift
+        preds.append(model.predict_scene(th, obs, sm))
+    seds = [p.aperture_sed(_circle(2.0, 2.0, 2.5)) for p in preds]
+    out = summarize_seds(seds, weights=[1.0, 2.0, 1.0])
+    values = np.stack([s["phot_model"] for s in seds])
+    np.testing.assert_array_equal(out["phot_unc"], seds[0]["phot_unc"])
+    np.testing.assert_array_equal(out["phot_obs"], seds[0]["phot_obs"])
+    _close(out["phot_model_p50"], values[1])                 # the heaviest draw is the median
+    assert np.all(out["phot_model_p16"] <= out["phot_model_p50"])
+    assert np.all(out["phot_model_p50"] <= out["phot_model_p84"])
+    mean = (values[0] + 2 * values[1] + values[2]) / 4
+    _close(out["phot_model_std"], np.sqrt(((values - mean) ** 2 * [[1], [2], [1]]).sum(0) / 4))
+    assert np.all(out["phot_model_std"] > 0) and out["n_draws"] == 3
+    assert "phot_intrinsic_p50" in out
+    sigma = np.hypot(seds[0]["phot_unc"], out["phot_model_std"])
+    _close(out["phot_sigma"], sigma)
+    _close(out["chi"], (seds[0]["phot_obs"] - values[1]) / sigma)
+    _close(out["chi_obs"], (seds[0]["phot_obs"] - values[1]) / seds[0]["phot_unc"])
+    assert np.all(np.abs(out["chi"]) <= np.abs(out["chi_obs"]))
+    np.testing.assert_array_equal(out["band_index"], seds[0]["band_index"])
+    assert "chi" not in summarize_seds([preds[0].pixel_sed((1, 1))])   # no observed photometry
+    with pytest.raises(ValueError, match="phot_obs"):
+        summarize_seds([seds[0], preds[1].aperture_sed(_circle(2.0, 2.0, 1.5))])
+
+
 def test_plots_run(scene):
     import matplotlib
     matplotlib.use("Agg")

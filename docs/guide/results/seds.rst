@@ -75,6 +75,11 @@ An aperture
    ap["phot_intrinsic"]               # the filter projection of that spectrum
    ap["dustfree"]                     # with include_dustfree: each spectrum without dust
 
+Every per-band entry of an SED (``filters``, ``filter_names``,
+``filter_wavelength``, the photometry, ``masked_fraction``) lists the bands by
+effective wavelength; ``ap["band_index"]`` gives each entry's index in the
+observations (the order of ``pred.images`` and ``pred.fine_images``).
+
 Any photutils pixel aperture works (circular, elliptical, rectangular,
 annulus, ...), with a single position, in model-grid pixel coordinates. Each
 band gets the same aperture on the sky, mapped onto its own pixels (pixel
@@ -115,6 +120,30 @@ prediction, not a new realisation of the observational noise. Use draws
 rather than the per-parameter median: the median parameter vector is not a
 posterior state, and its prediction can differ from the median prediction
 (e.g. when flux is shared among neighbouring pixels under the PSF).
+
+Both photometric uncertainties
+------------------------------
+
+``ap["phot_unc"]`` is the uncertainty of the *observed* aperture photometry,
+:math:`\sqrt{\sum w^2 \sigma^2}` over the data pixels (independent pixel
+noise, error floor included); it is the same in every draw. The uncertainty
+of the *model* photometry is its spread over posterior draws.
+:py:func:`~spased.models.summarize_seds` returns both:
+
+.. code-block:: python
+
+   from spased.models import summarize_seds
+
+   s = summarize_seds(seds)                      # weights=... for weighted draws
+   s["phot_obs"], s["phot_unc"]                  # data and its noise
+   s["phot_model_p16"], s["phot_model_p50"], s["phot_model_p84"]
+   s["phot_model_std"]                           # model spread (no data noise)
+   s["chi"]          # (phot_obs - phot_model_p50) / sqrt(phot_unc^2 + phot_model_std^2)
+   s["chi_obs"]      # the same with the observed noise only (the plots' residual panel)
+
+The percentiles are the ones the plots draw; ``phot_intrinsic`` and ``phot``
+get the same summaries. ``chi`` treats both uncertainties as independent and
+Gaussian; a skewed model spread shows in the percentiles, not in ``phot_model_std``.
 
 The derivation of the PSF-matched aperture photometry is in
 :doc:`/technical/results/index`.
