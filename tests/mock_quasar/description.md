@@ -5,11 +5,11 @@ The purpose of this test suite is to demonstrate the recovery of joint quasar & 
 
 ## The physical system
 
-Galaxies: Sersic profiles ($n=1$ and $n=3$) viewed with some inclination, with overlapping light. The galaxies are located at $z=2$. Both have the same star formation history (a double power law that rose to a peak ~0.6 Gyr before $z=2$), so the overlapping light is a single per-pixel SED with the summed mass.
+Galaxies: Sersic profiles ($n=1$ and $n=3$) viewed with some inclination, with overlapping light. The galaxies are located at $z=2$. Both have the same star formation history (delayed-tau, peaking 0.5 Gyr before $z=2$), so the overlapping light is a single per-pixel SED with the summed mass.
 
 ### Scene properties
 
-* 60x60 pixel thumbnail with 0.1"/px resolution (6"). Changed from 50x50: 5" is not a whole number of NISP pixels (16.67 at 0.3"), and spaSED needs matching footprints. 6" is 30 LSST px and 20 NISP px, and keeps source 2's centre ~20 px inside the nearest edge.
+* 30x30 pixel thumbnail with 0.1"/px resolution (3"). The footprint must be a whole number of LSST (0.2") and NISP (0.3") pixels, since spaSED needs matching footprints: 3" is 15 LSST px and 10 NISP px. Source 2's centre is ~5 px inside the nearest edge.
 * Imaged with Rubin LSST (ugrizy), 0.7" PSF FWHM (assume constant across bands). Moffat with beta = 4.765 (Trujillo et al. 2001).
 * Imaged with Euclid (VIS + YJH), different pixel scale and PSFs. 
 * Cosmology: WMAP9, the spaSED default (`spased.utils.cosmology`), for both the geometry and the luminosities. At z=2, 1" = 8.55 kpc, so at 0.1"/px 1 px = 855 pc. 
@@ -44,17 +44,17 @@ The originally proposed total SNR of 1000 per band is too optimistic: roughly 10
 
 ### Conventions
 
-* Pixel coordinates on the model grid, pixel centres at integers, image centre at (29.5, 29.5).
+* Pixel coordinates on the model grid, pixel centres at integers, image centre at (14.5, 14.5).
 * PA counter-clockwise from +y towards -x (north through east, with north up and east left).
 * Effective radius along the semi-major axis, q = b/a.
-* Stellar mass = total mass formed by the whole galaxy. The light falling outside the thumbnail is lost (~0.02% of source 1, ~6% of source 2, whose $n=3$ wings are extended).
+* Stellar mass = total mass formed by the whole galaxy. The light falling outside the thumbnail is lost (~0.02% of source 1, ~9% of source 2).
 
 ### Source 1 properties
 
 * Position: centre of the thumbnail
 * Stellar mass: log M = 10.0
 * Sersic index: n=1
-* Effective radius: 5 kpc (~5.8 px)
+* Effective radius: 2.5 kpc (~2.9 px)
 * Ellipticity: q=0.3
 * PA: 30 deg 
 * SFH: see below (same for both sources)
@@ -63,10 +63,10 @@ The originally proposed total SNR of 1000 per band is too optimistic: roughly 10
   
 ### Source 2 properties
 
-* Position: Offset by (8, 2.5) kpc in (y, x), i.e. (9.4, 2.9) px, centre at (38.9, 32.4)
+* Position: Offset by (8, 2.5) kpc in (y, x), i.e. (9.4, 2.9) px, centre at (23.9, 17.4)
 * Stellar mass: log M = 10.0
 * Sersic index: n=3
-* Effective radius: 6 kpc (~7.0 px)
+* Effective radius: 3 kpc (~3.5 px)
 * Ellipticity: q=0.5
 * PA: 115 deg 
 * SFH: see below (same for both sources)
@@ -75,9 +75,9 @@ The originally proposed total SNR of 1000 per band is too optimistic: roughly 10
 
 ### Star formation history (both sources)
 
-* Double power law (`DoublePowerLawSFH`, the Bagpipes form of Carnall et al. 2018): SFR ∝ 1 / ((t/τ)^α + (t/τ)^-β), t = time since the Big Bang.
-* τ = 3 Gyr, α = 5 (falling slope), β = 2.5 (rising slope).
-* At z=2 (age of the universe 3.33 Gyr) the SFR peaked ~0.6 Gyr earlier and is still ~77% of the peak; mass-weighted age ~0.9 Gyr, half the mass formed in the last ~0.84 Gyr.
+* Delayed-tau (`DelayedTauSFH`): SFR ∝ t exp(-t/τ), t = time since star formation began, t_age ago.
+* t_age = 1 Gyr, τ = 0.5 Gyr.
+* The SFR peaked 0.5 Gyr before z=2 and is ~74% of the peak at z=2; mass-weighted age ~0.46 Gyr, SFR at z=2 ~9 M☉/yr per 10¹⁰ M☉ formed.
 
 Both sources: nebular lines and continuum on (gas_logz tied to logzsol, gas_logu = -2 default). Ly-alpha is kept, as in FSPS; at z=2 it falls in LSST u. IGM absorption on.
 
