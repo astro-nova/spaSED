@@ -34,7 +34,7 @@ __all__ = ["ScenePrediction", "summarize_seds"]
 # SED keys that a component name must not shadow
 _RESERVED = {"total", "spectrum", "wavelength", "zred", "sed_kind", "apply_psf", "pixel",
              "aperture", "aperture_label", "position", "n_pixels", "phot", "phot_intrinsic",
-             "phot_model", "phot_obs", "phot_unc", "masked_fraction", "filters",
+             "phot_model", "phot_obs", "phot_unc", "chi", "masked_fraction", "filters",
              "filter_names", "filter_wavelength", "components", "component_types",
              "component_phot", "component_phot_intrinsic", "dustfree"}
 
@@ -314,6 +314,10 @@ class ScenePrediction:
           ``phot_obs``.
         * ``phot_obs`` / ``phot_unc``: the same aperture on the data; the
           uncertainty is ``sqrt(sum w^2 sigma^2)`` (independent pixels).
+        * ``chi`` (with ``apply_psf``): ``(phot_obs - phot_model) / phot_unc``,
+          the residual of this one model state in observed-noise units (NaN
+          where ``phot_unc`` is 0). With posterior draws,
+          :func:`summarize_seds` adds the model spread.
 
         With ``apply_psf=False`` the model photometry is the intrinsic one,
         which has a different spatial response from the data (a warning says
@@ -326,7 +330,7 @@ class ScenePrediction:
             ``pixel``) plus ``aperture``, ``aperture_label``, ``position``
             (the aperture centre, physical ``(y, x)`` arcsec), ``n_pixels``
             (model pixels touched), ``phot_obs``, ``phot_unc``,
-            ``masked_fraction`` and, with the PSF, ``phot_model``; ``phot``
+            ``masked_fraction`` and, with the PSF, ``phot_model`` and ``chi``; ``phot``
             and ``component_phot`` follow ``apply_psf``.
         """
         from photutils.aperture import PixelAperture
@@ -369,8 +373,11 @@ class ScenePrediction:
         out.update(phot_obs=np.asarray(phot_obs), phot_unc=np.asarray(phot_unc),
                    masked_fraction=np.asarray(masked))
         if apply_psf:
+            unc = out["phot_unc"]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                chi = np.where(unc > 0, (out["phot_obs"] - psf_phot["total"]) / unc, np.nan)
             out.update(phot_model=psf_phot["total"], phot=psf_phot["total"],
-                       component_phot=psf_phot)
+                       component_phot=psf_phot, chi=chi)
         else:
             warnings.warn("Intrinsic aperture model photometry and observed photometry have "
                           "different spatial responses without the PSF.", UserWarning,

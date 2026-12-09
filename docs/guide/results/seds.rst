@@ -71,6 +71,7 @@ An aperture
    ap = pred.aperture_sed(aperture)
    ap["phot_obs"], ap["phot_unc"]     # observed aperture photometry and its uncertainty
    ap["phot_model"]                   # the same aperture on each band's model image
+   ap["chi"]                          # (phot_obs - phot_model) / phot_unc
    ap["spectrum"]                     # the model spectrum summed over the aperture
    ap["phot_intrinsic"]               # the filter projection of that spectrum
    ap["dustfree"]                     # with include_dustfree: each spectrum without dust

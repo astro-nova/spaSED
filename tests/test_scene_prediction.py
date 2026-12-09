@@ -111,6 +111,9 @@ def test_aperture_sed_sums(scene):
     _close(ap["phot_obs"], 1.03 * ap["phot_model"])
     _close(ap["phot_intrinsic"], model._spectrum_photometry(ap["spectrum"], ap["zred"]))
     np.testing.assert_allclose(ap["phot_unc"], 3 * 1e-11, rtol=1e-6)   # sqrt(9 pixels) x sigma
+    _close(ap["chi"], (ap["phot_obs"] - ap["phot_model"]) / ap["phot_unc"])
+    with pytest.warns(UserWarning, match="spatial responses"):
+        assert "chi" not in pred.aperture_sed(_circle(2.0, 2.0, 1.5), apply_psf=False)
 
 
 def test_aperture_is_reused_and_masked(scene):
