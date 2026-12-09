@@ -56,7 +56,7 @@ ZRED = 2.0
 # Model grid: 30 x 30 at 0.1"/px = 3.0", so that the LSST (0.2") and NISP (0.3") footprints are whole pixels
 # (15 and 10 px). Source 2's centre (offset (8, 2.5) kpc) lies ~5 px inside the nearest edge; ~9% of its light
 # falls off the grid.
-GRID_N = 60
+GRID_N = 50
 MODEL_SCALE = 0.1               # arcsec / px
 
 # Geometry conventions (model-grid pixel coordinates, pixel centres at integers, grid centre (N - 1) / 2 as for
@@ -85,7 +85,7 @@ GAS_LOGU = -2.0                 # NebularLines / NebularContinuum default
 # Quasar: QSOGen with its defaults, log10 lambda L_lambda(5500 A) / Lsun of the pre-line continuum = 13, at the
 # image centre; dust4 = 1.0 on QSOGen's quasar curve (user, 2026-11-26), on top of the host's dust2 (spaSED default
 # screens for the "agn" channel: diffuse + agn).
-QUASAR = dict(log_lagn_5500=13.0, dyx_kpc=(0.0, 0.0), dust4=1.0)
+QUASAR = dict(log_lagn_5500=12.5, dyx_kpc=(0.0, 0.0), dust4=1.0)
 
 # PSFs
 MOFFAT_FWHM = 0.7               # arcsec, LSST, all bands (description.md)
