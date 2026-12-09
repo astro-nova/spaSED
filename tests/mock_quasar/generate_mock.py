@@ -56,7 +56,7 @@ ZRED = 2.0
 # Model grid: 30 x 30 at 0.1"/px = 3.0", so that the LSST (0.2") and NISP (0.3") footprints are whole pixels
 # (15 and 10 px). Source 2's centre (offset (8, 2.5) kpc) lies ~5 px inside the nearest edge; ~9% of its light
 # falls off the grid.
-GRID_N = 30
+GRID_N = 60
 MODEL_SCALE = 0.1               # arcsec / px
 
 # Geometry conventions (model-grid pixel coordinates, pixel centres at integers, grid centre (N - 1) / 2 as for
@@ -68,14 +68,14 @@ MODEL_SCALE = 0.1               # arcsec / px
 # Masses: total stellar mass formed (log10 Msun) of the whole galaxy before cropping (user, 2026-11-26); the mass
 # falling off the grid is lost (spaSED models zero emission outside the footprint).
 SOURCES = {
-    "source1": dict(log_mass=10.0, dyx_kpc=(0.0, 0.0), n=1.0, re_kpc=2.5, q=0.3, pa_deg=30.0),
-    "source2": dict(log_mass=10.0, dyx_kpc=(4.0, 1.3), n=3.0, re_kpc=3.0, q=0.5, pa_deg=115.0),
+    "source1": dict(log_mass=10.0, dyx_kpc=(0.0, 0.0), n=1.0, re_kpc=5.0, q=0.3, pa_deg=30.0),
+    "source2": dict(log_mass=10.0, dyx_kpc=(8.0, 2.5), n=3.0, re_kpc=6.0, q=0.5, pa_deg=115.0),
 }
 
 # Stellar population, both galaxies: delayed tau SFR ~ t exp(-t/tau), t since the start tage ago (Gyr), solar
 # metallicity, Calzetti tau_V = 0.3, no birth-cloud dust. The SFR peaks tau = 0.5 Gyr after the start, i.e. 0.5 Gyr
 # before z = 2, and is ~74% of the peak at z = 2; mass-weighted age ~0.46 Gyr.
-STELLAR = dict(tage=1.0, tau=0.5, logzsol=0.0, dust2=0.3, dust_ratio=0.0)
+STELLAR = dict(tage=0.5, tau=1, logzsol=0.0, dust2=0.3, dust_ratio=0.0)
 
 # Nebular emission: FSPS/Cloudy tables shipped with spaSED, gas_logz tied to logzsol, gas_logu at its default.
 # Ly-alpha (observed 3647 A, in LSST u) is kept as in FSPS/Prospector; list it here to drop it.
