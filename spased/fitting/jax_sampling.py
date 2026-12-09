@@ -1563,43 +1563,13 @@ def _gn_prior_diag_contributions(model, u_map, spatial_priors,
     n_pix = pixel_block_indices.shape[0]
     n_block = pixel_block_indices.shape[1]
     u_np = np.asarray(u_map, dtype=np.float64)
-    ndim = u_np.shape[0]
     param_layout = model.layout
 
-    # ---- Bijection types per dim (must mirror build_log_posterior_fn) ----
-    all_lo, all_hi = param_layout.bounds()
-    fin_lo = np.isfinite(all_lo)
-    fin_hi = np.isfinite(all_hi)
-    ttype = np.zeros(ndim, dtype=np.int32)
-    ttype[fin_lo & fin_hi] = 1   # sigmoid
-    ttype[fin_lo & ~fin_hi] = 2  # exp shift (lower bound only)
-    ttype[~fin_lo & fin_hi] = 3  # neg-exp shift (upper bound only)
-
-    # f'(u) = dtheta/du, and Hessian of -log|J| (negative log Jacobian).
-    fprime = np.ones(ndim, dtype=np.float64)
-    neg_logjac_diag = np.zeros(ndim, dtype=np.float64)
-    theta_np = u_np.copy()  # physical point (for a free radial-prior centre)
-
-    # Sigmoid
-    mask1 = ttype == 1
-    if mask1.any():
-        u_clip = np.clip(u_np[mask1], -50.0, 50.0)
-        sig_u = 1.0 / (1.0 + np.exp(-u_clip))
-        width = (all_hi - all_lo)[mask1]
-        fprime[mask1] = width * sig_u * (1.0 - sig_u)
-        neg_logjac_diag[mask1] = 2.0 * sig_u * (1.0 - sig_u)
-        theta_np[mask1] = all_lo[mask1] + width * sig_u
-    # exp shift: theta = lo + exp(u); f' = exp(u); -log|J| = -u, Hessian = 0
-    mask2 = ttype == 2
-    if mask2.any():
-        fprime[mask2] = np.exp(np.minimum(u_np[mask2], 50.0))
-        theta_np[mask2] = all_lo[mask2] + fprime[mask2]
-    # neg-exp shift: theta = hi - exp(-u); f' = exp(-u); -log|J| = u, Hessian = 0
-    mask3 = ttype == 3
-    if mask3.any():
-        fprime[mask3] = np.exp(np.minimum(-u_np[mask3], 50.0))
-        theta_np[mask3] = all_hi[mask3] - fprime[mask3]
-    # Identity (ttype == 0): fprime = 1, neg_logjac_diag = 0 — already set.
+    # ---- The bijection (models/bounds.py, as build_log_posterior_fn) ----
+    # f'(u) = dtheta/du, the Hessian of -log|J|, and the physical point (for a
+    # free radial-prior centre)
+    from ..models.bounds import BoundTransform
+    theta_np, fprime, neg_logjac_diag = BoundTransform.from_layout(param_layout).derivatives(u_np)
     if bijection_override is not None:
         o_idx, o_fp, o_nlj = bijection_override
         fprime[o_idx] = o_fp

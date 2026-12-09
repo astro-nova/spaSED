@@ -178,19 +178,6 @@ def _rebin(model_image, wy, wx):
                       precision=p)
 
 
-def _nearest_odd(x):
-    """Nearest odd integer to ``x`` (>= 1).
-
-    Used to keep a rebinned PSF centered: an odd kernel has its symmetric
-    center on a pixel, so ``fftconvolve(mode='same')`` applies no net shift
-    (an even kernel would shift the convolved image by half a pixel).
-    """
-    n = int(round(x))
-    if n % 2 == 0:
-        n = n - 1 if x < n else n + 1
-    return max(1, n)
-
-
 def rebin_to_pixel_scale(image, psf, new_pixel_scale, pixel_scale,
                          renormalize_psf=True, psf_odd=True):
     """Flux-conservingly rebin an image *and* its PSF to a new pixel scale.
@@ -505,6 +492,20 @@ def _spectral_distance_terms(zred, lumdist=None):
             _LN_TO_CGS - ln_dfactor)
 
 
+def _line_band_matrix(line_wave, sm, params, zred, projection):
+    """The fit's line-to-band projection: ``(lmat, ln_line)`` with ``lmat``
+    ``(n_lines, n_filters)`` (:func:`_line_filter_matrix`: delta functions, or
+    each channel's Gaussian width integrated against the transmission) and
+    ``ln_line`` the line distance term, so that band flux [maggies] =
+    ``(line_lum @ lmat) * exp(ln_line)``. Shared by the likelihood and
+    :meth:`Model.predict_scene`, so both give the same line photometry."""
+    _, ln_line = _spectral_distance_terms(zred, projection.luminosity_distance)
+    line_obs = jnp.asarray(line_wave, dtype=_float_dtype()) * (1.0 + zred)
+    sigma_obs = _line_sigma_wave_obs(sm, params, line_obs)
+    return (_line_filter_matrix(line_obs, projection.filters, projection.ab_zero_counts,
+                                sigma_obs), ln_line)
+
+
 def _spectral_model_fluxes(params, sm, projection, n_pix):
     """Filter fluxes ``(n_pix, n_filters)`` in maggies from a ModelComponents.
 
@@ -527,15 +528,12 @@ def _spectral_model_fluxes(params, sm, projection, n_pix):
         sm = projection.fit_sps
     out = sm.evaluate(params, n_pix=n_pix, xp=jnp)
     zred = _scene_zred(params)
-    ln_cont, ln_line = _spectral_distance_terms(zred, projection.luminosity_distance)
+    ln_cont, _ = _spectral_distance_terms(zred, projection.luminosity_distance)
     p = jax.lax.Precision.HIGHEST
     all_phot = jnp.matmul(out.lnu, projection.weights_at(zred),
                           precision=p) * jnp.exp(ln_cont)
     if out.line_lum is not None:
-        line_obs = jnp.asarray(out.line_wave, dtype=_float_dtype()) * (1.0 + zred)
-        sigma_obs = _line_sigma_wave_obs(sm, params, line_obs)
-        lmat = _line_filter_matrix(line_obs, projection.filters,
-                                   projection.ab_zero_counts, sigma_obs)
+        lmat, ln_line = _line_band_matrix(out.line_wave, sm, params, zred, projection)
         all_phot = all_phot + jnp.matmul(out.line_lum, lmat,
                                          precision=p) * jnp.exp(ln_line)
     return all_phot
@@ -1435,83 +1433,14 @@ class Model:
         # Prior bounds over all of theta (the layout is their one definition).
         all_lo, all_hi = layout.bounds()
 
-        # ---- Build per-dimension transform type as an integer code ----
-        # 0 = unbounded (identity), 1 = both bounds (sigmoid),
-        # 2 = lower-only (exp shift), 3 = upper-only (neg-exp shift)
-        fin_lo = np.isfinite(all_lo)
-        fin_hi = np.isfinite(all_hi)
-        invalid_bounds = fin_lo & fin_hi & (all_hi <= all_lo)
-        if np.any(invalid_bounds):
-            bad = np.flatnonzero(invalid_bounds).tolist()
-            raise ValueError(f"Prior upper bound must exceed lower bound at {bad}")
-        ttype = np.zeros(layout.ndim, dtype=np.int32)
-        ttype[fin_lo & fin_hi] = 1
-        ttype[fin_lo & ~fin_hi] = 2
-        ttype[~fin_lo & fin_hi] = 3
-        ttype_j = jnp.array(ttype)
-
-        # Precompute widths for doubly-bounded dims (safe default 1 elsewhere)
-        widths = np.where(ttype == 1, all_hi - all_lo, 1.0)
-        # XLA evaluates both arms of ``where``. Keep inactive expressions
-        # finite so an identity transform cannot acquire NaN tangents from an
-        # unused expression involving an infinite bound.
-        safe_lo = np.where(fin_lo, all_lo, 0.0)
-        safe_hi = np.where(fin_hi, all_hi, 0.0)
-        lo_j = jnp.array(safe_lo, dtype=_float_dtype())
-        hi_j = jnp.array(safe_hi, dtype=_float_dtype())
-        w_j = jnp.array(widths, dtype=_float_dtype())
-        log_w_j = jnp.log(w_j)  # precompute for Jacobian
-
         # ---- Bijection: unconstrained u <-> constrained theta ----
-        def constrain(u):
-            """Map unconstrained u -> constrained theta (per-element)."""
-            sig_u = jax.nn.sigmoid(u)
-            # type 0: theta = u
-            # type 1: theta = lo + width * sigmoid(u)
-            # type 2: theta = lo + exp(u)
-            # type 3: theta = hi - exp(-u)
-            lower_exp = jnp.exp(jnp.where(ttype_j == 2, u, 0.0))
-            upper_exp = jnp.exp(jnp.where(ttype_j == 3, -u, 0.0))
-            theta = jnp.where(ttype_j == 1, lo_j + w_j * sig_u,
-                    jnp.where(ttype_j == 2, lo_j + lower_exp,
-                    jnp.where(ttype_j == 3, hi_j - upper_exp,
-                              u)))
-            return theta
-
-        def unconstrain(theta):
-            """Map theta -> u, using finite interior starts at endpoints."""
-            # Normalized position in [0,1] for doubly-bounded dims
-            t = (theta - lo_j) / w_j
-            limits = jnp.finfo(theta.dtype)
-            t_safe = jnp.clip(t, limits.tiny, 1.0 - limits.eps / 2)
-            # A boundary MAP has no finite logit. Using finfo.tiny at the
-            # lower bound gives u ~ -87 in float32, deep in a numerically
-            # saturated tail. Use a modest interior initialization on BOTH
-            # sides (|u| ~ 9.21), without clipping valid near-boundary values.
-            # This only chooses a start/reference for numerical endpoints;
-            # constrain() and the NUTS log-Jacobian still allow all real u.
-            boundary_fraction = 1e-4
-            t_safe = jnp.where(t <= 0.0, boundary_fraction,
-                              jnp.where(t >= 1.0, 1.0 - boundary_fraction,
-                                        t_safe))
-            u = jnp.where(ttype_j == 1, jnp.log(t_safe) - jnp.log1p(-t_safe),
-                jnp.where(ttype_j == 2, jnp.log(jnp.maximum(theta - lo_j, 1e-30)),
-                jnp.where(ttype_j == 3, -jnp.log(jnp.maximum(hi_j - theta, 1e-30)),
-                          theta)))
-            return u
-
-        def ldj_terms(u):
-            """log|d(theta_i)/d(u_i)| per dimension."""
-            # type 1 (sigmoid): log(width) + log(sig(u)) + log(1-sig(u))
-            #   = log(width) - softplus(-u) - softplus(u)
-            # type 2 (exp): log(exp(u)) = u
-            # type 3 (neg-exp): log(exp(-u)) = -u
-            # type 0: log(1) = 0
-            return jnp.where(ttype_j == 1,
-                             log_w_j - jax.nn.softplus(-u) - jax.nn.softplus(u),
-                   jnp.where(ttype_j == 2, u,
-                   jnp.where(ttype_j == 3, -u,
-                             0.0)))
+        # One definition (models/bounds.py), shared with the Gauss-Newton
+        # curvature estimators and the amplitude map.
+        from .bounds import BoundTransform
+        bijection = BoundTransform(all_lo, all_hi)
+        ttype, widths = bijection.ttype, bijection.width
+        safe_lo, safe_hi = bijection.safe_lo, bijection.safe_hi
+        constrain, unconstrain, ldj_terms = bijection.jax_functions(_float_dtype())
 
         def log_det_jacobian(u):
             """Sum of log|d(theta_i)/d(u_i)| over all dimensions."""
@@ -2337,9 +2266,13 @@ class Model:
         Notes
         -----
         Updates the model's parameter state to ``theta`` (as :meth:`predict`
-        does). Lines are drawn into their wavelength bins, so the fine images
-        equal :meth:`predict_model_grid`'s (delta-function lines) to numerical
-        precision when no emulator is set.
+        does). In the spectra, lines are drawn into their wavelength bins (for
+        display); the band fluxes and images project the lines exactly as the
+        fit does (delta functions, or a channel's Gaussian width integrated
+        against the transmission), so the fine images equal
+        :meth:`predict_model_grid`'s to numerical precision when no emulator is
+        set. A broad line near a filter edge therefore gives band fluxes that
+        differ from the filter projection of the plotted spectrum.
         """
         from .scene_prediction import ScenePrediction
         if sps is None:
@@ -2388,7 +2321,9 @@ class Model:
         fluxes (``spectrum @ matrix``).
 
         Returns ``wave`` [AA], ``spectra`` (name -> ``(n_pix, n_wave)``
-        float32), ``phot`` (name -> ``(n_pix, n_band)``), the component names
+        float32), ``phot`` (name -> ``(n_pix, n_band)``: the continuum's filter
+        projection plus the lines through the fit's line-to-band projection,
+        :func:`_line_band_matrix`), the component names
         in model order (empty for a legacy basis or without ``breakdown``,
         whose single entry is ``"total"``), their class names, and the
         dust-free spectra (same keys as ``spectra``; None unless
@@ -2399,15 +2334,20 @@ class Model:
         zred = _scene_zred(params)
         spectra, phot, spectra_df = {}, {}, {}
 
-        def store(target, name, idx, spec, with_phot):
+        def store(target, name, idx, spec, band=None):
+            """Keep ``spec``; with ``band`` (its band fluxes, or True to
+            project ``spec``) also the band fluxes."""
             spec = jnp.broadcast_to(spec, (idx.size, spec.shape[-1]))
             if name not in target:
                 target[name] = np.empty((n, spec.shape[-1]), dtype=np.float32)
-                if with_phot:
+                if band is not None:
                     phot[name] = np.empty((n, matrix.shape[1]), dtype=float)
             target[name][idx] = np.asarray(spec, dtype=np.float32)
-            if with_phot:
-                phot[name][idx] = np.asarray(jnp.matmul(spec, matrix, precision=p), dtype=float)
+            if band is True:
+                band = jnp.matmul(spec, matrix, precision=p)
+            if band is not None:
+                band = jnp.broadcast_to(band, (idx.size, band.shape[-1]))
+                phot[name][idx] = np.asarray(band, dtype=float)
 
         if not is_model_components(sps):
             theta_batch = sps.build_theta_batch(pixel_params)
@@ -2417,40 +2357,55 @@ class Model:
             for start in range(0, n, chunk_size):
                 idx = np.arange(start, min(start + chunk_size, n))
                 log_spec = sps.log_spectrum_batch(theta_batch[idx]) + log_norms[idx][:, None]
-                store(spectra, "total", idx, jnp.exp(jnp.clip(log_spec, -87.0, 87.0)), True)
+                store(spectra, "total", idx, jnp.exp(jnp.clip(log_spec, -87.0, 87.0)), band=True)
             wave = np.asarray(sps.wavelengths, dtype=float) * (1.0 + float(zred))
             return wave, spectra, phot, [], {}, None
 
         sm = sps
-        ln_cont, _ = _spectral_distance_terms(zred)
+        projection = self._combined_filter_matrix
+        ln_cont, _ = _spectral_distance_terms(zred, projection.luminosity_distance)
         norm = jnp.exp(ln_cont)
         render = self._line_render_matrix(sm) if sm.has_lines else None
+        if render is not None:
+            # lines enter the band fluxes as in the fit (finite widths
+            # integrated against the transmission), not through their
+            # one-bin rendering in the spectra
+            line_mat, ln_line = _line_band_matrix(sm.line_wave, sm, params, zred, projection)
+            line_scale = jnp.exp(ln_line)
 
-        def by_owner(channels, linear):
-            """Observed-frame f_nu per emitting component (or total)."""
-            sums = {}
+        def by_owner(channels, linear, with_phot):
+            """Observed-frame f_nu per emitting component (or total), and
+            (``with_phot``) its band fluxes."""
+            sums, bands = {}, {}
             for ch, value in channels.items():
                 owner, info = sm.channels.get(ch, (ch, None))
                 if info is not None and info.kind == "lines":
                     if render is None:
                         continue
                     lum = jnp.matmul(value, sm.const_line_map(ch, jnp), precision=p)
-                    lnu = jnp.matmul(lum, render, precision=p)
+                    spec = jnp.matmul(lum, render, precision=p) * norm
+                    band = (jnp.matmul(lum, line_mat, precision=p) * line_scale
+                            if with_phot else None)
                 else:
-                    lnu = value if linear else jnp.exp(value)
+                    spec = (value if linear else jnp.exp(value)) * norm
+                    band = jnp.matmul(spec, matrix, precision=p) if with_phot else None
                 key = owner if breakdown else "total"
-                sums[key] = lnu * norm if key not in sums else sums[key] + lnu * norm
-            return sums
+                sums[key] = spec if key not in sums else sums[key] + spec
+                if with_phot:
+                    bands[key] = band if key not in bands else bands[key] + band
+            return sums, bands
 
         for start in range(0, n, chunk_size):
             idx = np.arange(start, min(start + chunk_size, n))
             out = sm.evaluate(self._pixel_subset_params(params, idx), n_pix=idx.size,
                               xp=jnp, return_channels=True, dustfree=dustfree)
-            for owner, spec in by_owner(out.channels, linear=False).items():
-                store(spectra, owner, idx, spec, True)
+            sums, bands = by_owner(out.channels, linear=False, with_phot=True)
+            for owner, spec in sums.items():
+                store(spectra, owner, idx, spec, band=bands[owner])
             if dustfree:
-                for owner, spec in by_owner(out.dustfree_channels, linear=True).items():
-                    store(spectra_df, owner, idx, spec, False)
+                for owner, spec in by_owner(out.dustfree_channels, linear=True,
+                                            with_phot=False)[0].items():
+                    store(spectra_df, owner, idx, spec)
         if breakdown:
             names = [c.name for c in sm.components if c.name in spectra]
             names += [name for name in spectra if name not in names]

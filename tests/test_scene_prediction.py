@@ -88,7 +88,7 @@ def test_pixel_sed(scene):
     _close(sed["phot"], pred.fine_images["total"][:, 2, 3])
     _close(sed["phot"], model._spectrum_photometry(sed["spectrum"], sed["zred"]))
     _close(sed["total"], sum(sed[c] for c in sed["components"]))
-    assert sed["apply_psf"] is False and "phot_obs" not in sed
+    assert sed["sed_kind"] == "model_pixel" and "phot_obs" not in sed
 
 
 def _circle(x, y, r):
@@ -112,8 +112,6 @@ def test_aperture_sed_sums(scene):
     _close(ap["phot_intrinsic"], model._spectrum_photometry(ap["spectrum"], ap["zred"]))
     np.testing.assert_allclose(ap["phot_unc"], 3 * 1e-11, rtol=1e-6)   # sqrt(9 pixels) x sigma
     _close(ap["chi"], (ap["phot_obs"] - ap["phot_model"]) / ap["phot_unc"])
-    with pytest.warns(UserWarning, match="spatial responses"):
-        assert "chi" not in pred.aperture_sed(_circle(2.0, 2.0, 1.5), apply_psf=False)
 
 
 def test_aperture_is_reused_and_masked(scene):
@@ -135,6 +133,51 @@ def test_aperture_is_reused_and_masked(scene):
     w[1, 1] = 0.0
     _close(ap["phot_model"][0], np.sum(w * pred.images["total"][0]))
     _close(ap["phot_obs"][0], np.sum(w * obs[0].flux))
+
+
+def test_broad_line_at_filter_edge(scene):
+    """A broad line just past a filter's red edge: the band fluxes project it as the fit does
+    (Gaussian width integrated against the transmission), not through its one-bin drawing in the
+    spectrum, which misses the band entirely."""
+    from spased.spectral.base import ModelComponents
+    from spased.spectral.ssp import SSPStars
+    from spased.spectral.sfh import DelayedTauSFH
+    from spased.spectral.agn import AGNBroadLines
+    from spased import priors
+    from spased.models import Model, PixelGrid
+    _, obs, _ = scene
+    zred, fwhm = 0.3, 30000.0                                  # km/s: sigma ~ 4% of the wavelength
+    f = obs[1]._filter                                         # sdss_r0
+    red_edge = float(np.max(np.asarray(f.wavelength)[np.asarray(f.transmission) > 0]))
+    sigma_frac = fwhm / 2.99792458e5 / (2 * np.sqrt(2 * np.log(2)))
+    line_obs = red_edge * (1 + sigma_frac)                      # one sigma past the edge
+    sm = ModelComponents([SSPStars("smooth", basis="ssp", sfh=DelayedTauSFH()),
+                          AGNBroadLines(normalization="absolute", width=fwhm,
+                                        lines=[("edge", line_obs / (1 + zred), 1.0)])])
+    n = 6
+
+    def predict(log_lhb):
+        shared, spatial = sm.scene_configs(
+            spatial=["logmass"], free={"logmass": priors.TopHat(mini=6, maxi=12)},
+            init={"logmass": np.full(n * n, 9.0), "tage": 3.0, "tau": 1.0, "logzsol": -0.5,
+                  "zred": zred, "log_lhbeta_broad": log_lhb})
+        model = Model.from_configs(shared, spatial, PixelGrid(n, n, 0.1), components=sm,
+                                   verbose=False)
+        theta = np.asarray(model.theta)
+        return model, theta, model.predict_scene(theta, obs, sm, component_breakdown=True)
+
+    # the toy SSP table has an arbitrary scale: make the line's in-band wing ~ the r-band continuum
+    _, _, unit = predict(0.0)
+    in_band = unit.fine_images["agn_broad"][1].sum()
+    assert in_band > 0                                          # the wing inside the band counts
+    model, theta, pred = predict(float(np.log10(unit.fine_images["stellar"][1].sum() / in_band)))
+    fine, _ = model.predict_model_grid(theta, obs, sps=sm)
+    for b in range(len(obs)):
+        _close(pred.fine_images["total"][b], fine[b])          # = the likelihood's photometry
+    line_r = pred.fine_images["agn_broad"][1].sum()
+    np.testing.assert_allclose(line_r, pred.fine_images["stellar"][1].sum(), rtol=1e-3)
+    binned_r = model._spectrum_photometry(pred.spectra["agn_broad"].sum(axis=0), pred.zred)[1]
+    assert binned_r < 0.1 * line_r                             # the one-bin drawing misses it
 
 
 def test_breakdown_and_dustfree(scene):
@@ -206,12 +249,27 @@ def test_plots_run(scene):
         th[model.theta_index["dust2"]] += shift
         seds.append(model.predict_scene(th, obs, sm, include_dustfree=True)
                     .aperture_sed(_circle(2.0, 2.0, 2.5)))
+    import matplotlib.pyplot as plt
+    from spased.plotting.reports import plot_observed_sed, plot_sed_fit
     ax, rax = plot_sed(seds[0])
     assert rax is not None
-    ax, rax = plot_sed_breakdown(samples=seds, show_component_phot=True)
-    assert rax is not None
-    ax, rax = plot_sed_breakdown(model.predict_scene(theta, obs, sm).pixel_sed((1, 1)))
+    ax, rax = plot_sed(seds[0], photometry=("obs", "intrinsic"))   # no model photometry: no residuals
     assert rax is None
+    ax, rax = plot_sed_breakdown(samples=seds, show_component_phot=True, N_samples=1)
+    assert rax is not None
+    ax, rax = plot_sed_breakdown(model.predict_scene(theta, obs, sm).pixel_sed((1, 1)),
+                                 rest_frame=False, xscale="log", show_lines=True)
+    assert rax is None
+    with pytest.raises(ValueError, match="dust-free"):
+        plot_sed(model.predict_scene(theta, obs, sm).pixel_sed((1, 1)), show_dustfree=True)
+    s = seds[0]
+    plot_observed_sed(s["filter_wavelength"], s["phot_obs"], s["phot_unc"], s["filters"],
+                      s["filter_names"], zred=s["zred"])
+    plot_sed_fit(s["filter_wavelength"], s["filters"], s["filter_names"], s["phot_obs"],
+                 s["phot_unc"], spectrum_wave=s["wavelength"],
+                 spectrum_q=np.stack([d["total"] for d in (seds[0], seds[0], seds[1])]),
+                 phot_q=np.stack([d["phot_model"] for d in (seds[0], seds[0], seds[1])]))
+    plt.close("all")
 
 
 def test_observation_set_is_prepared(scene):

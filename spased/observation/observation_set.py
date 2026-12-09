@@ -215,6 +215,9 @@ class ObservationSet:
         return iter(self.bands)
 
     def band(self, name):
+        """The stored record of band ``name`` (a dict, not a copy). Edits to it
+        (flux, uncertainty, masks, PSF, ...) are picked up by the next
+        :meth:`prepare`, whose cache is keyed by the contents."""
         for b in self.bands:
             if b["name"] == name:
                 return b
@@ -237,20 +240,25 @@ class ObservationSet:
     # ------------------------------------------------------------------
     def prepare(self, pixel_grid):
         """The model-grid observations (one :class:`ImageObservation` per
-        band, PSFs resampled to ``pixel_grid``'s scale), cached per grid."""
+        band, PSFs resampled to ``pixel_grid``'s scale), cached per grid and
+        band contents (:meth:`fingerprint`), so an edited band record gives
+        new observations instead of the cached ones."""
         if not self.bands:
             raise ValueError("ObservationSet: no bands")
         key = (pixel_grid.n_y, pixel_grid.n_x, float(pixel_grid.pixel_scale),
-               tuple(getattr(pixel_grid, "center", (0.0, 0.0))), len(self.bands))
+               tuple(getattr(pixel_grid, "center", (0.0, 0.0))), self.fingerprint())
         if key in self._prepared:
             return self._prepared[key]
         out = []
         for b in self.bands:
+            finite = np.isfinite(b["flux"])
+            unc_ok = np.isfinite(b["uncertainty"]) & (b["uncertainty"] > 0)
             o = ImageObservation(
-                flux=np.where(np.isfinite(b["flux"]), b["flux"], 0.0),
-                uncertainty=np.where(np.isfinite(b["uncertainty"]) & (b["uncertainty"] > 0),
-                                     b["uncertainty"], 1.0),
-                mask=self.mask(b["name"]), filter_name=b["filter"], psf=b["psf"],
+                flux=np.where(finite, b["flux"], 0.0),
+                uncertainty=np.where(unc_ok, b["uncertainty"], 1.0),
+                # the stored masks plus the data as it is now (a band record may have been edited)
+                mask=self.mask(b["name"]) | ~finite | ~unc_ok,
+                filter_name=b["filter"], psf=b["psf"],
                 pixel_scale=b["pixel_scale"], model_pixel_scale=pixel_grid.pixel_scale,
                 psf_supersampling=b["psf_supersampling"], error_floor=b["error_floor"],
                 name=b["name"], spatial_offset=b["spatial_offset"],
@@ -301,12 +309,12 @@ class ObservationSet:
         from ..plotting.reports import plot_psfs
         return plot_psfs(self, filters=filters)
 
-    def plot_sed(self, rest_frame=True, zred=None, aperture=None, freq_axis=False):
+    def plot_sed(self, rest_frame=True, zred=None, aperture=None):
         """Observed photometry over ``aperture`` (``(height, width)`` arcsec
         about the common centre; default each band's whole unmasked image)
-        with the bandpasses below; returns the figure. ``rest_frame`` plots
-        rest-frame wavelengths at ``zred`` (default: this set's ``zred``);
-        ``freq_axis`` adds the frequency on top."""
+        with the bandpasses on top (the style of :mod:`spased.plotting.sed`);
+        returns the figure. ``rest_frame`` plots
+        rest-frame wavelengths at ``zred`` (default: this set's ``zred``)."""
         from ..plotting.reports import plot_observed_sed
         if not rest_frame:
             zred = None
@@ -321,7 +329,7 @@ class ObservationSet:
         return plot_observed_sed([b["filter"].wave_effective for b in self.bands],
                                  [p["flux"] for p in phot], [p["sigma"] for p in phot],
                                  [b["filter"] for b in self.bands], self.names,
-                                 zred=zred, freq_axis=freq_axis)
+                                 zred=zred)
 
     # ------------------------------------------------------------------
     def to_hdf5(self, group):

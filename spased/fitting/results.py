@@ -425,23 +425,27 @@ class Result:
         """Data, model and ``(data - model) / sigma`` per band at its native
         pixels; ``fine_grid=True`` adds the band's PSF-convolved model on the
         model grid (all image rows then in µJy / arcsec²). Posterior and
-        exploratory results show the weighted mean of predicted images of
-        posterior draws (not the image of marginal medians)."""
+        exploratory results show the mean of the predicted images of draws
+        resampled by weight (``reporting.n_prediction_draws``; not the image of
+        marginal medians)."""
         from ..plotting.reports import plot_image_mosaic
         th, w, kind, label = self._need(("point", "posterior", "exploratory"), "plot_thumbnails")
         if state is not None and hasattr(self, "_states_named"):
             th, w, kind, label = self._states_named(state)
         obs = self.observations
-        idx = self._draw_indices(len(th), w)
+        idx = self._draw_indices(len(th), w,
+                                 self.config.sampling["reporting"]["n_prediction_draws"])
         pred = self._predict()
         imgs = [pred(th[i]) for i in idx]
-        ww = normalize_weights(None if w is None else np.asarray(w)[idx], len(idx))
-        model_imgs = [sum(ww[k] * imgs[k][b] for k in range(len(idx))) for b in range(len(obs))]
+        # the draws are already resampled by weight: a plain mean (weighting
+        # again would count high-weight draws twice)
+        model_imgs = [sum(imgs[k][b] for k in range(len(idx))) / len(idx)
+                      for b in range(len(obs))]
         fine = None
         if fine_grid:
             pf = self._predict(fine=True)
             fi = [pf(th[i]) for i in idx]
-            fine = [sum(ww[k] * fi[k][b] for k in range(len(idx))) for b in range(len(obs))]
+            fine = [sum(fi[k][b] for k in range(len(idx))) / len(idx) for b in range(len(obs))]
         sel = [b for b, o in enumerate(obs) if filters is None or o.filter_name in filters
                or getattr(o, "name", None) in filters]
         rr = self.config.sampling["reporting"]["residual_range"]
@@ -457,8 +461,10 @@ class Result:
                                  title=label + (" — mean of predicted images of "
                                                 f"{len(idx)} draws" if len(idx) > 1 else ""))
 
-    def _draw_indices(self, n, w):
-        k = int(self.config.sampling["reporting"]["n_prediction_draws"])
+    def _draw_indices(self, n, w, k):
+        """``min(k, n)`` draws with replacement, probability = weight (so the
+        draws are equally weighted)."""
+        k = int(k)
         if n <= 1:
             return np.arange(n)
         p = normalize_weights(w, n)
@@ -476,8 +482,7 @@ class Result:
             th, w, kind, label = self._states_named(state)
         mr = self.model_result
         obs = self.observations
-        idx = self._draw_indices(len(th), w) if len(th) > 1 else np.arange(len(th))
-        idx = idx[:int(self.config.sampling["reporting"]["n_sed_draws"])]
+        idx = self._draw_indices(len(th), w, self.config.sampling["reporting"]["n_sed_draws"])
         pred = self._predict()
         specs, phots = [], []
         for i in idx:
@@ -1065,10 +1070,12 @@ class WarmupResult(Result):
                           title="Warmup at the ordinary likelihood (beta = 1 slot): traces are "
                                 "not posterior constraints; dotted: adaptation changes")
         s = self.summary_info
+        fail_text = (f"{s['failures_final']} of {s['attempts_final']} attempted local moves "
+                     "(numerical integration failures, not rejected astrophysical models)"
+                     if "failures_final" in s else
+                     f"not available ({s.get('failures_final_missing', 'no record')})")
         print(f"[4/6 Warmup] adaptation {'finished' if s.get('finished') else 'NOT finished'}; "
-              f"numerical failures in the final adaptation interval: "
-              f"{s.get('failures_final', 0)} of {s.get('attempts_final', 0)} attempted local "
-              "moves (numerical integration failures, not rejected astrophysical models)")
+              f"numerical failures in the final adaptation interval: {fail_text}")
         try:
             import pandas as pd
             show(pd.DataFrame([{"item": k, "value": v} for k, v in self.cost.items()
@@ -1265,23 +1272,40 @@ class FitResult(Result):
 
     def export(self, quantities=None, equal_weight=False, n=None, seed=0):
         """Eligible samples for a corner plot or paper table: ``{"theta",
-        "weight", "leaf", "quantities"}`` (never heated or warmup states).
-        ``equal_weight``: a derived resample of ``n`` draws, recording how it
-        was drawn."""
+        "weight", "leaf", "quantities", "complete"}`` (never heated or warmup
+        states). Unresolved results export the conditional samples of each
+        frozen region (``leaf``) with ``weight`` None: they are not a global
+        posterior. ``equal_weight``: a derived resample of ``n`` draws (one
+        index array applied to every per-draw field, ``weight`` uniform,
+        ``draw_index`` the rows drawn), recording how it was drawn; refused
+        for unresolved results, which have no weights between regions."""
         from .quantities import resolve_quantities, evaluate_quantities
-        th, w = self.samples(), self.sample_weight
-        out = {"theta": th, "weight": w, "leaf": np.asarray(self.combined["sample_leaf"]),
+        th = self.samples()
+        if th is None:
+            raise ValueError("export: no eligible samples")
+        if self.complete:
+            w, leaf = self.sample_weight, np.asarray(self.combined["sample_leaf"])
+        else:
+            w, leaf = None, np.asarray(self.combined["conditional_leaf"])
+        out = {"theta": th, "weight": w, "leaf": leaf, "complete": self.complete,
                "parameter_order": list(self.model.layout.free_names)}
         if quantities is not None:
             qs = resolve_quantities(self.model, quantities, verbose=False)
             out["quantities"] = {q.name: v for q, v in
                                  zip(qs, evaluate_quantities(self.model, qs, th).T)}
         if equal_weight:
+            if not self.complete:
+                raise ValueError("export(equal_weight=True): the region probabilities are "
+                                 "unresolved, so the conditional samples have no weights to "
+                                 "resample by (export without equal_weight)")
             rng = np.random.default_rng(seed)
             n = int(n or len(th))
             idx = rng.choice(len(th), n, replace=True, p=normalize_weights(w, len(th)))
-            out = {k: (v[idx] if isinstance(v, np.ndarray) and len(v) == len(th) else v)
-                   for k, v in out.items()}
+            out["theta"], out["leaf"] = th[idx], leaf[idx]
+            out["weight"] = np.full(n, 1.0 / n)
+            if "quantities" in out:
+                out["quantities"] = {k: v[idx] for k, v in out["quantities"].items()}
+            out["draw_index"] = idx
             out["derived"] = (f"equal-weight resample of {n} draws with replacement, "
                               f"probabilities = sample weights, seed {seed}")
         return out

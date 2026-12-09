@@ -25,7 +25,9 @@ model pixel, in the forward model's usual order, and keeps:
   ``QSOGenAGN``, ...), each after dust and IGM, so that they add up to the
   total;
 * ``pred.fine_images``: each band's flux per model pixel, the filter
-  projection of those spectra (before the PSF);
+  projection of those spectra (before the PSF); emission lines enter as in
+  the fit (a line with a width integrated against the transmission), not
+  through their one-bin drawing in the spectra;
 * ``pred.images``: those images through each band's PSF and pixels, i.e. the
   model images the likelihood compares with the data.
 
@@ -73,7 +75,7 @@ An aperture
    ap["phot_model"]                   # the same aperture on each band's model image
    ap["chi"]                          # (phot_obs - phot_model) / phot_unc
    ap["spectrum"]                     # the model spectrum summed over the aperture
-   ap["phot_intrinsic"]               # the filter projection of that spectrum
+   ap["phot_intrinsic"]               # its band fluxes before the PSF (lines as in the fit)
    ap["dustfree"]                     # with include_dustfree: each spectrum without dust
 
 Every per-band entry of an SED (the photometry, ``masked_fraction``, ...)
@@ -96,11 +98,16 @@ fraction of the aperture on masked pixels; no correction fills them.
 Plotting with uncertainties
 ---------------------------
 
-:py:func:`~spased.plotting.sed.plot_sed` draws a pixel or aperture SED:
-the model spectrum with its 16–84% band, model and observed photometry, the
-filter curves, the main emission lines, and a panel of :math:`\chi`
-residuals. :py:func:`~spased.plotting.sed.plot_sed_breakdown` draws the
-same with every emitter:
+Every SED figure in spased (these two, ``ObservationSet.plot_sed`` and the
+pipeline reports) has the same style, described in :py:mod:`spased.plotting.sed`:
+the bandpasses with band names on top, the spectrum in µJy against rest-frame
+wavelength in µm (``rest_frame=False`` for the observed frame, ``xscale="log"``
+for a log axis), photometry as observed dots, model squares (PSF-matched) and
+diamonds (intrinsic, no PSF), a key to the right, and residuals
+``(observed - model) / σ_obs`` with the ±1σ and ±3σ ranges shaded.
+:py:func:`~spased.plotting.sed.plot_sed` draws the total spectrum;
+:py:func:`~spased.plotting.sed.plot_sed_breakdown` adds every emitter, coloured
+by brightness:
 
 .. code-block:: python
 
@@ -109,13 +116,15 @@ same with every emitter:
    draws = fit.export(equal_weight=True, n=100, seed=1)["theta"]
    seds = [model.predict_scene(t, obs).aperture_sed(aperture) for t in draws]
 
-   ax, residual_ax = plot_sed(samples=seds, N_samples=10)
-   ax, residual_ax = plot_sed_breakdown(samples=seds)
+   ax, residual_ax = plot_sed(samples=seds)
+   ax, residual_ax = plot_sed_breakdown(samples=seds, photometry=("obs", "model"))
 
-With dust-free spectra, ``plot_sed_breakdown`` also draws each component
-without dust as a dashed line (``show_dustfree``). The percentiles use all the
-samples you pass; ``N_samples`` only sets how many
-individual draws are drawn. The shaded band is the uncertainty of the model
+With draws, every curve is the pointwise median with its 16–84% band shaded in
+its colour, the model photometry carries its 16–84% range as a bar, and so do
+the residuals. ``N_samples=k`` also draws ``k`` individual spectra (the
+percentiles use all of them either way). With dust-free spectra
+(``include_dustfree=True``) each curve is also drawn without dust, dashed
+(``show_dustfree``). The shaded band is the uncertainty of the model
 prediction, not a new realisation of the observational noise. Use draws
 rather than the per-parameter median: the median parameter vector is not a
 posterior state, and its prediction can differ from the median prediction

@@ -230,7 +230,7 @@ def _stage1_parts(model, observations, choice, cfg):
     which stays the combined fingerprint): each parameter's layout entry (prior, free / fixed, fixed value),
     grid, components, spatial priors, wavelength trimming, each band's data, the emulator choice and settings,
     the integrated error floor."""
-    from ..utils.fingerprint import _layout_contents
+    from ..utils.fingerprint import _layout_contents, components_fingerprint
     g = model.pixel_grid
     lc = _layout_contents(model.layout)
     parts = {f"parameter {n}": fingerprint(v) for n, v in lc.items() if n not in ("grid", "derived")}
@@ -238,7 +238,7 @@ def _stage1_parts(model, observations, choice, cfg):
         parts["derived fields"] = fingerprint(lc["derived"])
     parts.update({"grid": fingerprint(tuple(model.layout.grid_shape), g.n_y, g.n_x, float(g.pixel_scale),
                                       tuple(getattr(g, "center", (0.0, 0.0)))),
-                  "components": fingerprint(repr(getattr(model, "components", None))),
+                  "components": components_fingerprint(getattr(model, "components", None)),
                   "spatial priors": fingerprint(getattr(model, "spatial_priors", None)),
                   "wavelength trimming": fingerprint(bool(getattr(model, "trim_wavelengths", True))),
                   "emulator choice": fingerprint(choice),
@@ -285,9 +285,9 @@ def _check_previous(previous, cls, what):
 def _emulator_compat(model, observations):
     """What a photometry emulator's tables depend on: fixed values, free set
     and bounds, components and filters."""
-    from ..utils.fingerprint import _layout_contents
+    from ..utils.fingerprint import _layout_contents, components_fingerprint
     lay = _layout_contents(model.layout)
-    return fingerprint(lay, repr(model.components),
+    return fingerprint(lay, components_fingerprint(model.components),
                        [(np.asarray(o._filter.wavelength), np.asarray(o._filter.transmission))
                         for o in observations])
 
@@ -965,13 +965,17 @@ def warmup(initialization_result, *, config=None, rerun=False):
                        step_size_range=[float(eps[1:].min()), float(eps[1:].max())],
                        n_replicas=int(len(res_w["betas"])),
                        Lambda=[float(r["Lambda"]) for r in res_w["rounds"] if r.get("respaced")])
-        segs = read_top_safe(files)
-        last = [s for s in segs if s["phase"] == "warmup"]
-        if last:
-            fin = last[-1]
-            summary.update(failures_final=int(np.sum(fin["divergent_all"])),
-                           attempts_final=int(len(fin["sweep"]) * (fin["n_slots"] - 1)),
-                           final_interval_sweeps=[int(fin["sweep"][0]), int(fin["sweep"][-1])])
+        from .storage import read_last_segment_failures
+        try:
+            fin = read_last_segment_failures(files, "explore", "warmup")
+            missing = None if fin is not None else "no warmup segment in the stage file"
+        except (OSError, KeyError) as err:
+            fin, missing = None, f"the stage file could not be read ({err})"
+        if fin is not None:
+            summary.update(failures_final=fin["failures"], attempts_final=fin["attempts"],
+                           final_interval_sweeps=list(fin["sweeps"]))
+        else:
+            summary["failures_final_missing"] = missing
         tm = res_w.get("timing", {})
         try:
             proj = project_pt_cost(res_w, verbose=False) or {}
@@ -1003,11 +1007,18 @@ def warmup(initialization_result, *, config=None, rerun=False):
     res = WarmupResult(workdir, cfg, initialization_result.model_result, files, summary, cost,
                        status="finished" if finished else "stopped", inputs=inputs,
                        timing={"seconds": time.time() - budget.t0})
-    if finished:
-        frac = summary.get("failures_final", 0) / max(summary.get("attempts_final", 1), 1)
+    if finished and "failures_final" not in summary:
+        # no evidence is not a pass
+        res.check("numerical failures", None, "final adaptation interval not available: "
+                  f"{summary['failures_final_missing']}")
+        res.assessment = _assess("more work needed", "adaptation finished, but the record of "
+                                 "its final interval is missing, so numerical failures could "
+                                 "not be checked.", f"check the stage-4 file ({files[0]}).")
+    elif finished:
+        frac = summary["failures_final"] / max(summary["attempts_final"], 1)
         ok = frac <= cfg.sampling["warmup"]["failure_fraction_max"]
         res.check("numerical failures", ok,
-                  f"{summary.get('failures_final', 0)} of {summary.get('attempts_final', 0)} "
+                  f"{summary['failures_final']} of {summary['attempts_final']} "
                   "local moves in the final adaptation interval")
         res.assessment = (_assess("ready to continue", "adaptation finished and frozen.",
                                   "explore(adapted).") if ok else
@@ -1022,14 +1033,6 @@ def warmup(initialization_result, *, config=None, rerun=False):
     res.save()
     budget.close()
     return res
-
-
-def read_top_safe(files):
-    from .storage import read_top
-    try:
-        return read_top(files, "explore", phase="warmup")
-    except (OSError, KeyError):
-        return []
 
 
 def _engine_settings_change(eng, cfg):

@@ -583,7 +583,7 @@ from spased.plotting.sed import plot_sed_breakdown
 plot_sed_breakdown(ap, components=["SSPStars", "NebularLines", "NebularContinuum"])
 ```
 
-`ap["spectrum"]` (= `ap["total"]`) is the model spectrum summed over the model pixels in the circle, with no PSF, split into the model's emitters (which add up to the total); its filter projection is `ap["phot_intrinsic"]`. `ap["phot_model"]` is the same aperture on each band's model image on its observed pixels (PSF and pixel integration applied), so it compares directly with `phot_obs`; for an aperture that contains the PSF's spread the two model photometries agree closely. Emission lines are drawn into the wavelength bins of the model, so the synthetic photometry of these spectra agrees with the fit's. For posterior draws, predict one draw at a time and keep only its SEDs (a prediction holds every pixel's spectrum).
+`ap["spectrum"]` (= `ap["total"]`) is the model spectrum summed over the model pixels in the circle, with no PSF, split into the model's emitters (which add up to the total); its filter projection is `ap["phot_intrinsic"]`. `ap["phot_model"]` is the same aperture on each band's model image on its observed pixels (PSF and pixel integration applied), so it compares directly with `phot_obs`; for an aperture that contains the PSF's spread the two model photometries agree closely. Emission lines are drawn into the wavelength bins of the model for display; the photometry projects them exactly as the fit does (a broad line near a filter edge is integrated against the transmission), so it agrees with the likelihood. For posterior draws, predict one draw at a time and keep only its SEDs (a prediction holds every pixel's spectrum).
 
 ## 11. Speed
 

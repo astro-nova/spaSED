@@ -2387,9 +2387,10 @@ def _target_key(observations, model, sps, spatial_priors, preconditioners, setti
     preconditioners and emulator (:mod:`spased.utils.fingerprint`), dtype and
     settings. A changed flux, mask, PSF, prior or fixed value gives a new key,
     whether the object was edited in place or replaced."""
-    from ..utils.fingerprint import fingerprint, model_fingerprint, observations_fingerprint
+    from ..utils.fingerprint import (fingerprint, model_fingerprint, observations_fingerprint,
+                                     components_fingerprint)
     key = (model_fingerprint(model, include_state=True),
-           observations_fingerprint(observations), fingerprint(repr(sps)),
+           observations_fingerprint(observations), components_fingerprint(sps),
            fingerprint(spatial_priors), fingerprint(preconditioners),
            str(_float_dtype()), settings)
     objs = (observations, model, sps, spatial_priors, preconditioners,

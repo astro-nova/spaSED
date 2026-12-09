@@ -414,6 +414,24 @@ def read_refs(files, refs):
     return np.zeros((0, 0), np.float32) if out is None else out
 
 
+def read_last_segment_failures(files, run, phase):
+    """Numerical failures in the last ``phase`` segment of ``run`` (e.g. the
+    final warmup interval), from its sweep indices and divergence flags only:
+    ``{"failures"`` (over every slot but the reference), ``"attempts"`` (rows x
+    those slots), ``"sweeps"`` (first, last)``}``; None when ``run`` has no
+    such segment."""
+    segs = [s for s in run_segments(files, run) if s[2]["phase"] == phase]
+    if not segs:
+        return None
+    p, name, _, n, _ = segs[-1]
+    with _h5py().File(p, "r") as f:
+        seg = f[f"runs/{run}/{name}"]
+        sweep = seg["sweep"][()]
+        dv = np.asarray(seg["divergent"][()])
+    return {"failures": int(dv[:, 1:].sum()), "attempts": int(n * (dv.shape[1] - 1)),
+            "sweeps": (int(sweep[0]), int(sweep[-1]))}
+
+
 def read_top(files, run, phase=None, fields=("theta", "V", "divergent", "acceptance"),
              rows=None):
     """Per segment (warmup round or production), the coldest slot's records

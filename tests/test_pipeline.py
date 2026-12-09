@@ -309,6 +309,86 @@ def test_fingerprint_sees_every_prior():
     assert fingerprint(cfg(1.0, 2.0)) != base
 
 
+def test_components_fingerprint_sees_settings_and_tables():
+    """Spectral models that differ only in a setting describe() does not list (the break of a
+    broken-power-law disk) get different fingerprints; equal models the same one, also after an
+    evaluation (backend caches are not content)."""
+    from spased.utils.fingerprint import components_fingerprint
+    from spased.spectral.base import ModelComponents
+    from spased.spectral.agn import AGNDisk
+    wave = np.logspace(3, 5, 300)
+
+    def make(break_wave):
+        return ModelComponents([AGNDisk(template="broken_powerlaw", break_wave=break_wave,
+                                        normalization="absolute")], wave=wave)
+    a, b, a2 = make(4000.0), make(6000.0), make(4000.0)
+    assert repr(a) == repr(b)                     # the description alone cannot tell them apart
+    assert components_fingerprint(a) != components_fingerprint(b)
+    assert components_fingerprint(a) == components_fingerprint(a2)
+    a.evaluate({name: np.array([8.0 if name == "log_lagn_5500" else spec.default])
+                for name, spec in a.parameters.items()}, n_pix=1)
+    assert components_fingerprint(a) == components_fingerprint(a2)
+
+
+def test_last_warmup_segment_failures(tmp_path):
+    """The warmup assessment reads the final segment's divergence flags only (every slot but the
+    reference); a run without a warmup segment gives None (unassessed, never a pass)."""
+    pytest.importorskip("h5py")
+    from spased.fitting.storage import SampleStore, read_last_segment_failures
+    path = str(tmp_path / "w.h5")
+    st = SampleStore(path, "explore", flush_every=100)
+    st.begin(0, ndim=2, summary_names=["a"])
+    betas = np.array([0.0, 0.5, 1.0])
+    sweep = 0
+    for rnd, flags in ((0, [False, True, True]), (1, [True, False, True])):
+        for _ in range(4):
+            st.append("warmup", rnd, betas, sweep, -1, np.zeros((3, 2)), np.zeros(3),
+                      np.zeros((3, 1)), np.arange(3), np.ones(3), np.array(flags), 0.1)
+            sweep += 1
+    st.flush()
+    fin = read_last_segment_failures([path], "explore", "warmup")
+    assert fin == {"failures": 4, "attempts": 8, "sweeps": (4, 7)}
+    assert read_last_segment_failures([path], "explore", "production") is None
+    assert read_last_segment_failures([str(tmp_path / "missing.h5")], "explore", "warmup") is None
+
+
+def _fake_fit(monkeypatch, complete):
+    """A FitResult with three stored draws and stand-in quantities (row i -> 10 i)."""
+    from types import SimpleNamespace
+    from spased.fitting import quantities as Q
+    from spased.fitting.results import FitResult
+    monkeypatch.setattr(Q, "resolve_quantities", lambda model, q, verbose=False:
+                        [SimpleNamespace(name="q")])
+    monkeypatch.setattr(Q, "evaluate_quantities", lambda model, qs, th: 10.0 * th[:, :1])
+    fit = object.__new__(FitResult)
+    fit._cache = {"samples": np.arange(3.0)[:, None] * np.ones((1, 2))}
+    fit.combined = ({"complete": True, "sample_weight": [0.1, 0.0, 0.9],
+                     "sample_leaf": np.array([0, 1, 2])} if complete else
+                    {"complete": False, "conditional_leaf": np.array([0, 1, 1])})
+    fit._model_result = SimpleNamespace(_model=SimpleNamespace(
+        layout=SimpleNamespace(free_names=["a", "b"])))
+    return fit
+
+
+def test_export_resamples_every_field_together(monkeypatch):
+    """An equal-weight export applies one draw index to theta, leaf and every quantity, and gives
+    uniform weights; unresolved results export their conditional samples and refuse a resample."""
+    fit = _fake_fit(monkeypatch, complete=True)
+    out = fit.export(quantities=["q"], equal_weight=True, n=5, seed=1)
+    idx = out["draw_index"]
+    assert len(idx) == 5 and not np.any(idx == 1)          # the zero-weight draw is never drawn
+    np.testing.assert_array_equal(out["theta"][:, 0], idx)
+    np.testing.assert_array_equal(out["leaf"], idx)
+    np.testing.assert_array_equal(out["quantities"]["q"], 10.0 * idx)
+    np.testing.assert_allclose(out["weight"], np.full(5, 0.2))
+    cond = _fake_fit(monkeypatch, complete=False)
+    out = cond.export(quantities=["q"])
+    assert out["weight"] is None and not out["complete"]
+    np.testing.assert_array_equal(out["leaf"], [0, 1, 1])
+    with pytest.raises(ValueError, match="unresolved"):
+        cond.export(equal_weight=True)
+
+
 def test_restricted_runs_get_independent_streams():
     """Runs started from one source get their own JAX key and host generator per tag
     (the two ladders of a segment must not share random numbers), reproducibly."""

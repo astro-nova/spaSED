@@ -219,7 +219,7 @@ can supply a spatial field from shared source parameters.
       Everything the model predicts at ``theta``, computed once: the full
       spectral model (never the photometry emulator) at every model pixel,
       each pixel's observed-frame spectrum per emitting component, its band
-      fluxes (filter projection) and those images through each band's PSF
+      fluxes (filter projection; lines projected as in the fit) and those images through each band's PSF
       and pixels. Sets the model's parameters to ``theta``.
 
       :param theta: One parameter vector ``(ndim,)``; predict draws one at a
@@ -257,12 +257,12 @@ can supply a spatial field from shared source parameters.
          one spectrum per name in ``components`` (maggies, lines drawn into
          their wavelength bins), ``phot`` = ``phot_intrinsic`` and
          ``component_phot`` (the pixel's band fluxes), ``zred``, ``filters``,
-         ``filter_names``, ``filter_wavelength``, ``pixel``, ``sed_kind`` and
-         ``apply_psf`` (False); with dust-free spectra, ``dustfree``
+         ``filter_names``, ``filter_wavelength``, ``pixel`` and ``sed_kind``;
+         with dust-free spectra, ``dustfree``
          (``"total"`` and each component -> spectrum without dust
          attenuation).
 
-   .. py:method:: aperture_sed(aperture, apply_psf=True)
+   .. py:method:: aperture_sed(aperture)
 
       An aperture, with the observed photometry in the same aperture.
 
@@ -271,14 +271,12 @@ can supply a spatial field from shared source parameters.
          coordinates ``(x, y)`` (model pixel ``(iy, ix)`` is at ``(ix, iy)``);
          each band gets the same aperture on the sky, on its own pixels, with
          exact overlap weights.
-      :param bool apply_psf: Model photometry from each band's model image on
-         its observed pixels (default), which matches the observed
-         photometry; False uses the intrinsic photometry (with a warning).
       :returns: The keys of :py:meth:`pixel_sed` (spectra summed over the
          model pixels in the circle, no PSF), plus ``phot_obs``,
          ``phot_unc`` (:math:`\sqrt{\sum w^2\sigma^2}`), ``masked_fraction``,
-         ``phot_intrinsic`` and, with the PSF, ``phot_model`` (= ``phot``),
-         and ``aperture``, ``aperture_label``, ``position`` (the centre,
+         ``phot_intrinsic`` (no PSF), ``phot_model`` (= ``phot``: each band's
+         PSF-convolved model image on its observed pixels, which matches the
+         observed photometry), ``chi``, and ``aperture``, ``aperture_label``, ``position`` (the centre,
          ``(y, x)`` arcsec), ``n_pixels``.
 
 .. py:function:: rebin_to_pixel_scale(image, psf, new_pixel_scale, pixel_scale, renormalize_psf=True, psf_odd=True)

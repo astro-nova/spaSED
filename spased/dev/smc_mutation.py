@@ -500,7 +500,8 @@ def scene_target(observations, model, sps, spatial_priors=None, preconditioners=
     box). The scalable metric's prior part follows: beta x that continuity precision, plus the box's precision."""
     from ..fitting.jax_pt import _cached_scene_target
     from ..fitting.prior_draws import _as_prior_set
-    from ..utils.fingerprint import fingerprint, model_fingerprint, observations_fingerprint
+    from ..utils.fingerprint import (fingerprint, model_fingerprint, observations_fingerprint,
+                                     components_fingerprint)
     priors_arg = spatial_priors
     sp = _as_prior_set(spatial_priors)
     tempered = sorted(str(n) for n in (tempered_continuity or []))
@@ -511,11 +512,11 @@ def scene_target(observations, model, sps, spatial_priors=None, preconditioners=
         slice_max_steps=slice_max_steps, regions=regions, reuse_kernels=True, lvl=verbose)
     bands = [{"to_u": b["to_u"], "to_theta": b["to_theta"], "parts": b["parts"]} for b in tg["bands"]]
     fp = fingerprint(model_fingerprint(model, include_state=True), observations_fingerprint(observations),
-                     repr(sps), sp, extras["preconditioners"], bool(slices), *([tempered] if tempered else []))
+                     components_fingerprint(sps), sp, extras["preconditioners"], bool(slices), *([tempered] if tempered else []))
     # per part, so a resumed sampler can ignore parts it does not use (the GPU-built preconditioners are not
     # bitwise reproducible between [S0] builds; NRPT does not use them: 2026-11-25)
     fp_parts = {"model": model_fingerprint(model, include_state=True),
-                "observations": observations_fingerprint(observations), "components": fingerprint(repr(sps)),
+                "observations": observations_fingerprint(observations), "components": components_fingerprint(sps),
                 "spatial_priors": fingerprint(sp), "preconditioners": fingerprint(extras["preconditioners"]),
                 "slices": str(bool(slices))}
     if tempered:                    # only then: targets without it keep their recorded parts (resumable)

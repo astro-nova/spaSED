@@ -10,16 +10,31 @@ sampler call starts, never per sampler step.
 """
 
 import hashlib
+import types
 
 import numpy as np
 
 __all__ = ["fingerprint", "model_fingerprint", "observations_fingerprint",
-           "observation_set_fingerprint", "emulator_fingerprint"]
+           "observation_set_fingerprint", "emulator_fingerprint", "components_fingerprint"]
 
 _MAX_DEPTH = 6
 
+# Attributes of spectral components that are caches or back-references, not
+# content: backend copies of constants, the last 1D evaluation, the name index
+# of ModelComponents (its components are hashed themselves) and a stage's
+# reference to the model it belongs to.
+_COMPONENT_CACHES = frozenset({"_consts", "_last_1d", "_by_name", "_model",
+                               "_fingerprint_cache"})
 
-def _update(h, obj, depth=0, seen=None):
+
+def _callable_name(obj):
+    """A function by its module and qualified name (its repr holds a memory
+    address, which differs between sessions)."""
+    return (f"{getattr(obj, '__module__', '')}."
+            f"{getattr(obj, '__qualname__', type(obj).__qualname__)}")
+
+
+def _update(h, obj, depth=0, seen=None, private=False):
     seen = set() if seen is None else seen
     if obj is None or isinstance(obj, (bool, int, float, str, complex, np.generic)):
         h.update(repr(obj).encode())
@@ -27,8 +42,11 @@ def _update(h, obj, depth=0, seen=None):
     if isinstance(obj, (bytes, bytearray)):
         h.update(bytes(obj))
         return
+    if isinstance(obj, types.ModuleType):          # e.g. a backend namespace (numpy, jax.numpy)
+        h.update(obj.__name__.encode())
+        return
     if callable(obj) and not hasattr(obj, "__dict__"):
-        h.update(repr(obj).encode())
+        h.update(_callable_name(obj).encode())
         return
     try:
         arr = np.asarray(obj)
@@ -39,7 +57,7 @@ def _update(h, obj, depth=0, seen=None):
             return
     except Exception:
         pass
-    if id(obj) in seen or depth > _MAX_DEPTH:
+    if id(obj) in seen or depth > (2 * _MAX_DEPTH if private else _MAX_DEPTH):
         h.update(type(obj).__name__.encode())
         return
     # ``seen`` holds the objects on the current path only (cycle guard): the temporary
@@ -47,29 +65,36 @@ def _update(h, obj, depth=0, seen=None):
     # must still be hashed by content
     seen.add(id(obj))
     try:
-        _update_contents(h, obj, depth, seen)
+        _update_contents(h, obj, depth, seen, private)
     finally:
         seen.discard(id(obj))
 
 
-def _update_contents(h, obj, depth, seen):
+def _update_contents(h, obj, depth, seen, private=False):
     if isinstance(obj, dict):
         for k in sorted(obj, key=repr):
             h.update(repr(k).encode())
-            _update(h, obj[k], depth + 1, seen)
+            _update(h, obj[k], depth + 1, seen, private)
         return
     if isinstance(obj, (list, tuple, set, frozenset)):
         items = sorted(obj, key=repr) if isinstance(obj, (set, frozenset)) else obj
         h.update(f"{type(obj).__name__}{len(items)}".encode())
         for v in items:
-            _update(h, v, depth + 1, seen)
+            _update(h, v, depth + 1, seen, private)
         return
     h.update(f"{type(obj).__module__}.{type(obj).__qualname__}".encode())
     state = getattr(obj, "__dict__", None)
     if state is not None:
-        # caches, compiled functions and device copies are not content
-        _update(h, {k: v for k, v in state.items()
-                    if not k.startswith("_") and not callable(v)}, depth + 1, seen)
+        # caches, compiled functions and device copies are not content; with
+        # ``private`` (spectral components, whose tables and derived settings
+        # live in private attributes) only the known caches are left out
+        if private:
+            keep = {k: v for k, v in state.items()
+                    if k not in _COMPONENT_CACHES and not callable(v)}
+        else:
+            keep = {k: v for k, v in state.items()
+                    if not k.startswith("_") and not callable(v)}
+        _update(h, keep, depth + 1, seen, private)
     else:
         h.update(repr(obj).encode())
 
@@ -107,6 +132,31 @@ def emulator_fingerprint(emu):
     return value
 
 
+def components_fingerprint(components):
+    """Content hash of a spectral model (:class:`~spased.spectral.base.ModelComponents`
+    or a legacy basis): its description plus every setting, wavelength grid and
+    input table its components hold, private attributes included (tables and
+    derived arrays live there; ``describe()`` lists only the parameters, so
+    e.g. two ``AGNDisk`` break wavelengths gave one repr). Backend caches and
+    back-references (``_COMPONENT_CACHES``) and callables are left out; a
+    callable tie is identified by its qualified name."""
+    if components is None:
+        return fingerprint(None)
+    h = hashlib.sha1()
+    h.update(repr(components).encode())
+    subs = getattr(components, "components", None)
+    if isinstance(subs, (list, tuple)):
+        # the container without its list (each component below, depth counted from it)
+        _update(h, {k: v for k, v in vars(components).items()
+                    if k != "components" and k not in _COMPONENT_CACHES and not callable(v)},
+                0, None, True)
+        for c in subs:
+            _update(h, c, 0, None, True)
+    else:
+        _update(h, components, 0, None, True)
+    return h.hexdigest()
+
+
 def _layout_contents(layout):
     out = {"grid": tuple(layout.grid_shape)}
     for name in layout.names:
@@ -127,7 +177,7 @@ def model_fingerprint(model, include_state=False):
     g = model.pixel_grid
     parts = [_layout_contents(model.layout),
              (g.n_y, g.n_x, float(g.pixel_scale), tuple(getattr(g, "center", (0.0, 0.0)))),
-             repr(getattr(model, "components", None)),
+             components_fingerprint(getattr(model, "components", None)),
              getattr(model, "spatial_priors", None),
              emulator_fingerprint(getattr(model, "emulator", None)),
              bool(getattr(model, "trim_wavelengths", True))]

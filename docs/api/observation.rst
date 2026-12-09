@@ -32,7 +32,7 @@ Observations
 
    .. py:method:: plot_thumbnails(subplot_size=2, vmin_mags=24.1, vmax_mags=30.9, vmin_snr=0, vmax_snr=99)
                   plot_psfs(filters=None)
-                  plot_sed(rest_frame=True, zred=None, aperture=None, freq_axis=False)
+                  plot_sed(rest_frame=True, zred=None, aperture=None)
 
       AB magnitude and S/N per pixel of every band (PSF FWHM ellipse from
       second moments, total magnitude, arcsec/pixel and, with ``zred``,

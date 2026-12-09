@@ -10,61 +10,75 @@ is described in :doc:`/guide/results/index` and :doc:`/guide/results/seds`.
 
 .. py:module:: spased.plotting.sed
 
-.. py:function:: plot_sed(sed=None, samples=None, ax=None, residual_ax=None, wave_range=None, label=None, *, weights=None, best_fit=None, N_samples=None, seed=None, psf_uncorrected=False, apply_psf=None, filters=None, show_filters=True, bandpass_position="top", bandpass_ax=None, zred=None, show_lines=True, dynamic_range=1e3)
+All SED figures share one style (module docstring): bandpasses with band
+names on top, flux density [µJy] against wavelength [µm] (rest frame by
+default), 16–84% bands shaded in each curve's colour, observed / model
+(PSF-matched) / intrinsic photometry as dots / squares / diamonds with their
+key in the top left corner, a key of the curves to the right and residuals
+with the ±1σ, ±3σ ranges shaded. Panels appear only with their content. The flux
+limits come from the attenuated total spectrum in range (its minimum, at
+least 0.1% of its peak, to its peak, widened by the reference figure's
+factors); ``ymin`` / ``ymax`` replace either, and a printed note lists the
+curves and photometry left outside.
 
-   Plot a pixel or aperture SED (from
+.. py:function:: plot_sed(sed=None, samples=None, ax=None, residual_ax=None, wave_range=None, label=None, *, weights=None, best_fit=None, N_samples=0, seed=None, photometry=None, rest_frame=True, zred=None, filters=None, show_filters=True, bandpass_ax=None, show_dustfree=None, xscale="linear", ymin=None, ymax=None, show_lines=False, show_key=True)
+
+   A pixel or aperture SED (from
    :py:meth:`~spased.models.ScenePrediction.pixel_sed` or
-   :py:meth:`~spased.models.ScenePrediction.aperture_sed`):
-   the model spectrum, model and observed photometry, filter curves, line
-   markers and, when the SED has observed photometry (an aperture SED), a
-   :math:`\chi` residual panel. Same look as
-   :py:meth:`~spased.observation.observation_set.ObservationSet.plot_sed`:
-   observed-frame wavelength in µm (log axis), flux density in µJy, one
-   colour and a name label per band, the filter curves in a strip above the
-   SED, hanging from the top (``bandpass_position="bottom"``: below
-   everything; in ``bandpass_ax`` when ``ax`` is given).
+   :py:meth:`~spased.models.ScenePrediction.aperture_sed`): the total
+   spectrum, the photometry and, with observed and model photometry, the
+   residuals. :py:func:`plot_sed_breakdown` without components; same
+   parameters.
 
-   :param sed: One SED, or a dict with the observations and metadata.
-   :param wave_range: Observed-frame limits in µm; default where the filters
-      transmit, 10% wider at each end.
-   :param samples: SEDs at posterior draws; their 16/50/84 percentiles are
-      drawn.
-   :param best_fit: An SED drawn as the centre line instead of the median.
-   :param N_samples: Number of individual draws to show (None: all, 0: none).
-   :param apply_psf: Draw PSF-matched (True) or intrinsic (False) model
-      photometry; default: the SED's own setting.
-   :param float dynamic_range: The lower flux limit is the spectrum's peak
-      divided by this.
-   :returns: ``(ax, residual_ax)``; ``residual_ax`` is None without observed
-      photometry.
+   :returns: ``(ax, residual_ax)``; ``residual_ax`` is None without
+      residuals.
 
-.. py:function:: plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, dynamic_range=1e4, label=None, *, components=None, component_colors=None, samples=None, weights=None, best_fit=None, N_samples=None, seed=None, psf_uncorrected=False, apply_psf=None, show_component_phot=False, filters=None, show_filters=True, bandpass_position="top", bandpass_ax=None, zred=None, show_lines=True, show_dustfree=None)
+.. py:function:: plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, label=None, *, components=None, component_labels=None, component_colors=None, samples=None, weights=None, best_fit=None, N_samples=0, seed=None, photometry=None, show_component_phot=False, rest_frame=True, zred=None, filters=None, show_filters=True, bandpass_ax=None, show_dustfree=None, xscale="linear", ymin=None, ymax=None, show_lines=False, show_key=True)
 
-   Plot a pixel or aperture SED split into the spectral model's emitters
-   (``SSPStars``, ``NebularLines``, ``QSOGenAGN``, ...), which add up to the
-   total, with posterior bands if ``samples`` are given, the photometry and
-   the residuals; same look as :py:func:`plot_sed`.
+   The SED split into the spectral model's emitters (``SSPStars``,
+   ``NebularLines``, ``QSOGenAGN``, ...), which add up to the total; each
+   in a ``gist_earth_r`` colour ranked by its median flux.
 
-   :param sed: One :py:meth:`~spased.models.ScenePrediction.pixel_sed` or
-      :py:meth:`~spased.models.ScenePrediction.aperture_sed` output, or a
-      list of them (one per draw), taken as ``samples`` (medians with 16-84%
-      ranges).
-   :param components: Components to draw besides the total: component names
-      (``"agn_disk"``), or emitter classes by name (``"AGNDisk"``,
-      ``"SSPStars"``) or as the class itself, which select every emitter of
-      that class. None: all; ``[]``: none. An unknown name raises and lists
-      the available ones.
-   :param dict component_colors: Colours overriding the defaults, keyed like
-      ``components``.
+   :param sed: One SED, or a list of them (one per draw), taken as
+      ``samples``.
+   :param samples: SEDs at posterior draws: medians and shaded 16–84% bands
+      of every curve, 16–84% ranges of the model photometry and residuals.
    :param weights: Posterior weight of each draw (None: equal).
-   :param show_dustfree: Draw each component without dust attenuation as a
-      dashed line (from ``predict_scene(..., include_dustfree=True)``); None:
-      when the SED has them.
-   :param wave_range: Observed-frame wavelength limits in µm; default where
-      the filters transmit, 10% wider at each end.
+   :param best_fit: An SED drawn as the centre instead of the median.
+   :param N_samples: Number of individual draws of the total to draw (None:
+      all).
+   :param components: Components to draw besides the total: component names
+      (``"agn_disk"``), or emitter classes by name (``"AGNDisk"``) or as the
+      class itself. None: all; ``[]``: none.
+   :param component_labels: Key labels replacing the class names: a dict
+      keyed like ``components``, or a list with one per plotted component (in
+      the order of ``components``) or per component of the SED.
+   :param component_colors: Colours replacing the brightness ranking, given
+      like ``component_labels``.
+   :param photometry: Kinds to show among ``"obs"``, ``"model"``
+      (PSF-matched) and ``"intrinsic"`` (no PSF); None: all the SED has.
+   :param bool rest_frame: Rest-frame wavelengths at the SED's ``zred`` (or
+      ``zred``); False: observed frame.
+   :param wave_range: Wavelength limits in µm in the plotted frame; default
+      the filters' span widened by 3% at each end.
+   :param show_dustfree: Each curve without dust, dashed (from
+      ``predict_scene(..., include_dustfree=True)``); None: when the SED has
+      them.
+   :param xscale: ``"linear"`` (default) or ``"log"``.
+   :param ymin, ymax: Flux limits [µJy] replacing the default ones.
+   :returns: ``(ax, residual_ax)``; ``residual_ax`` is None without
+      residuals.
 
-   :returns: ``(ax, residual_ax)``; ``residual_ax`` is None without observed
-      photometry.
+.. py:function:: plot_observed_sed(wave_aa, flux, sigma, filters, names, zred=None, title=None, xscale="linear", ymin=None, ymax=None)
+
+   Observed photometry only (used by ``ObservationSet.plot_sed``); rest
+   frame at ``zred``. Returns the figure.
+
+.. py:function:: plot_sed_fit(wave_aa, filters, names, obs_flux, obs_sigma, spectrum_wave=None, spectrum_q=None, phot_q=None, title=None, center_label="posterior median", band_label="16–84%", zred=None, xscale="linear", ymin=None, ymax=None)
+
+   An SED fit from summaries (16/50/84 rows, or one row for a point model):
+   spectrum with its band, model photometry, observed photometry and
+   residuals (the pipeline reports). Returns the figure.
 
 .. py:function:: to_nufnu(ang, maggies, microns=True)
 

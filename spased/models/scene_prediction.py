@@ -7,7 +7,9 @@ the photometry emulator) at every model pixel and keeps three products:
   component (``SSPStars``, ``NebularLines``, ``QSOGenAGN``, ...), and optionally
   the same without dust attenuation (``spectra_dustfree``);
 * ``fine_images``: each band's flux per model pixel, the filter projection of
-  those spectra (before the PSF);
+  those spectra (before the PSF); lines enter as in the fit (a line with a width
+  integrated against the transmission), not through their one-bin drawing in
+  the spectra;
 * ``images``: the fine images through each band's PSF and resampling, on the
   observed pixels (what the likelihood compares with the data).
 
@@ -32,7 +34,7 @@ from .image_geometry import pixel_center
 __all__ = ["ScenePrediction", "summarize_seds"]
 
 # SED keys that a component name must not shadow
-_RESERVED = {"total", "spectrum", "wavelength", "zred", "sed_kind", "apply_psf", "pixel",
+_RESERVED = {"total", "spectrum", "wavelength", "zred", "sed_kind", "pixel",
              "aperture", "aperture_label", "position", "n_pixels", "phot", "phot_intrinsic",
              "phot_model", "phot_obs", "phot_unc", "chi", "masked_fraction", "filters",
              "filter_names", "filter_wavelength", "components", "component_types",
@@ -107,8 +109,7 @@ def summarize_seds(seds, weights=None):
         is the posterior uncertainty of the prediction; it does not include
         the observational noise (``phot_unc``).
 
-        With observed photometry and ``phot_model`` (aperture SEDs with the
-        PSF), also the residuals in the sign convention of the SED plots:
+        With observed photometry and ``phot_model`` (aperture SEDs), also the residuals in the sign convention of the SED plots:
 
         * ``phot_sigma = sqrt(phot_unc^2 + phot_model_std^2)``: both
           uncertainties, added in quadrature;
@@ -129,7 +130,7 @@ def summarize_seds(seds, weights=None):
             raise ValueError(f"'{key}' differs between the SEDs: they are not the same "
                              "aperture on the same observations")
     out = {k: v for k, v in first.items()
-           if k in _FIXED or k in ("sed_kind", "apply_psf", "pixel", "aperture",
+           if k in _FIXED or k in ("sed_kind", "pixel", "aperture",
                                    "aperture_label", "position", "n_pixels", "filters",
                                    "filter_names", "filter_wavelength", "zred")}
     out["n_draws"] = len(seds)
@@ -234,16 +235,22 @@ class ScenePrediction:
                 pixel_center(ix, g.n_x, g.pixel_scale, self._center[1]))
 
     # ------------------------------------------------------------------ SEDs
-    def _spectra_for(self, weights):
-        """Weighted sum over model pixels of every stored spectrum: the total,
-        the components and (if kept) the dust-free spectra (``"total"`` and the
-        keys of ``spectra_dustfree``)."""
-        w = np.asarray(weights, dtype=float).ravel()
-        idx = np.flatnonzero(w)
+    def _spectra_for(self, weights=None, pixel=None):
+        """Weighted sum over model pixels of every stored spectrum (or one
+        ``pixel``'s row): the total, the components and (if kept) the dust-free
+        spectra (``"total"`` and the keys of ``spectra_dustfree``)."""
+        if pixel is not None:
+            k = pixel[0] * self.pixel_grid.n_x + pixel[1]
 
-        def summed(spectra):
-            return {name: w[idx] @ np.asarray(arr[idx], dtype=float)
-                    for name, arr in spectra.items()}
+            def summed(spectra):
+                return {name: np.asarray(arr[k], dtype=float) for name, arr in spectra.items()}
+        else:
+            w = np.asarray(weights, dtype=float).ravel()
+            idx = np.flatnonzero(w)
+
+            def summed(spectra):
+                return {name: w[idx] @ np.asarray(arr[idx], dtype=float)
+                        for name, arr in spectra.items()}
 
         out = summed(self.spectra)
         total = out["total"] if "total" in out else sum(out.values())
@@ -253,17 +260,22 @@ class ScenePrediction:
             dustfree = {"total": sum(dustfree.values()), **dustfree}
         return total, comps, dustfree
 
-    def _model_phot(self, weights):
-        """Weighted sum over model pixels of each band's fine image, per key."""
+    def _model_phot(self, weights=None, pixel=None):
+        """Weighted sum over model pixels of each band's fine image (or one
+        ``pixel``'s values), per key."""
+        if pixel is not None:
+            iy, ix = pixel
+            return {key: np.asarray(img[:, iy, ix], dtype=float)
+                    for key, img in self.fine_images.items()}
         w = np.asarray(weights, dtype=float)
         return {key: np.einsum("byx,yx->b", img, w) for key, img in self.fine_images.items()}
 
-    def _base(self, weights, kind, apply_psf):
-        total, comps, dustfree = self._spectra_for(weights)
+    def _base(self, weights, kind, pixel=None):
+        total, comps, dustfree = self._spectra_for(weights, pixel)
         out = {"wavelength": self.wavelength, "spectrum": total, "total": total, **comps,
                "components": list(self.components),
                "component_types": dict(self.component_types),
-               "zred": self.zred, "sed_kind": kind, "apply_psf": bool(apply_psf),
+               "zred": self.zred, "sed_kind": kind,
                "filters": self.filters, "filter_names": self.filter_names,
                "filter_wavelength": self.filter_wavelength}
         if dustfree is not None:
@@ -286,19 +298,16 @@ class ScenePrediction:
             ``phot`` = ``phot_intrinsic`` and ``component_phot`` =
             ``component_phot_intrinsic`` (per key, maggies); ``filters``,
             ``filter_names``, ``filter_wavelength``, ``zred``, ``sed_kind``
-            (``"model_pixel"``), ``apply_psf`` (False), ``pixel``.
+            (``"model_pixel"``), ``pixel``.
         """
         iy, ix = self._check_pixel(pixel)
-        g = self.pixel_grid
-        w = np.zeros((g.n_y, g.n_x))
-        w[iy, ix] = 1.0
-        out = self._base(w, "model_pixel", False)
-        phot = self._model_phot(w)
+        out = self._base(None, "model_pixel", pixel=(iy, ix))
+        phot = self._model_phot(pixel=(iy, ix))
         out.update(pixel=(iy, ix), phot=phot["total"], phot_intrinsic=phot["total"],
                    component_phot=phot, component_phot_intrinsic=phot)
         return out
 
-    def aperture_sed(self, aperture, apply_psf=True):
+    def aperture_sed(self, aperture):
         """SED of a photutils pixel aperture (any shape: circular, elliptical,
         rectangular, annulus, ...) in model-grid pixel coordinates (``(x,
         y)``, see the module docstring), e.g.
@@ -308,20 +317,16 @@ class ScenePrediction:
           (exact overlap weights), per component; no PSF.
         * ``phot_intrinsic``: the same sum of the fine images (= the filter
           projection of ``spectrum``).
-        * ``phot_model`` (with ``apply_psf``): the same aperture, on the sky,
+        * ``phot_model`` (= ``phot``): the same aperture, on the sky,
           summed over each band's PSF-convolved, resampled model image on its
           observed pixels, with the observed mask; this compares with
           ``phot_obs``.
         * ``phot_obs`` / ``phot_unc``: the same aperture on the data; the
           uncertainty is ``sqrt(sum w^2 sigma^2)`` (independent pixels).
-        * ``chi`` (with ``apply_psf``): ``(phot_obs - phot_model) / phot_unc``,
+        * ``chi``: ``(phot_obs - phot_model) / phot_unc``,
           the residual of this one model state in observed-noise units (NaN
           where ``phot_unc`` is 0). With posterior draws,
           :func:`summarize_seds` adds the model spread.
-
-        With ``apply_psf=False`` the model photometry is the intrinsic one,
-        which has a different spatial response from the data (a warning says
-        so).
 
         Returns
         -------
@@ -330,8 +335,8 @@ class ScenePrediction:
             ``pixel``) plus ``aperture``, ``aperture_label``, ``position``
             (the aperture centre, physical ``(y, x)`` arcsec), ``n_pixels``
             (model pixels touched), ``phot_obs``, ``phot_unc``,
-            ``masked_fraction`` and, with the PSF, ``phot_model`` and ``chi``; ``phot``
-            and ``component_phot`` follow ``apply_psf``.
+            ``masked_fraction``, ``phot_model`` = ``phot``, ``chi``, and
+            ``component_phot`` (PSF-matched, per key).
         """
         from photutils.aperture import PixelAperture
         if not isinstance(aperture, PixelAperture):
@@ -342,7 +347,7 @@ class ScenePrediction:
         g = self.pixel_grid
         shape = (g.n_y, g.n_x)
         w_model = _aperture_weights(aperture, shape, "model grid")
-        out = self._base(w_model, "aperture", apply_psf)
+        out = self._base(w_model, "aperture")
         intrinsic = self._model_phot(w_model)
         x, y = (float(v) for v in np.ravel(aperture.positions))
         position = (self._center[0] + (y - 0.5 * (g.n_y - 1)) * g.pixel_scale,
@@ -372,15 +377,9 @@ class ScenePrediction:
         psf_phot = {k: np.asarray(v) for k, v in psf_phot.items()}
         out.update(phot_obs=np.asarray(phot_obs), phot_unc=np.asarray(phot_unc),
                    masked_fraction=np.asarray(masked))
-        if apply_psf:
-            unc = out["phot_unc"]
-            with np.errstate(divide="ignore", invalid="ignore"):
-                chi = np.where(unc > 0, (out["phot_obs"] - psf_phot["total"]) / unc, np.nan)
-            out.update(phot_model=psf_phot["total"], phot=psf_phot["total"],
-                       component_phot=psf_phot, chi=chi)
-        else:
-            warnings.warn("Intrinsic aperture model photometry and observed photometry have "
-                          "different spatial responses without the PSF.", UserWarning,
-                          stacklevel=2)
-            out.update(phot=intrinsic["total"], component_phot=intrinsic)
+        unc = out["phot_unc"]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            chi = np.where(unc > 0, (out["phot_obs"] - psf_phot["total"]) / unc, np.nan)
+        out.update(phot_model=psf_phot["total"], phot=psf_phot["total"],
+                   component_phot=psf_phot, chi=chi)
         return out

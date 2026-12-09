@@ -1,7 +1,7 @@
 """Figures of the pipeline's stage reports.
 
-Conventions shared by every figure: observed wavelength in microns, flux
-density in microJansky, positions in arcsec relative to the common centre,
+Conventions shared by every figure: flux density in microJansky, positions
+in arcsec relative to the common centre,
 physical parameter labels with units. Data and model panels of a band share
 a colour scale; residuals are ``(data - model) / adopted uncertainty`` on a
 common symmetric scale (default -5..+5) with out-of-range pixels marked;
@@ -9,7 +9,8 @@ masked pixels are drawn in grey, never as zero flux. Weighted summaries use
 :func:`spased.utils.stats.weighted_quantile`.
 
 The functions return matplotlib figures and never change the objects they
-plot.
+plot. The SED figures (``plot_observed_sed``, ``plot_sed_fit``) are in
+:mod:`spased.plotting.sed`, in the style shared by every SED plot.
 """
 
 import matplotlib
@@ -17,13 +18,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from ..utils.stats import weighted_quantile, normalize_weights
+# SED figures live in spased.plotting.sed; re-exported for the stage reports
+from .sed import MAGGIE_TO_UJY, plot_observed_sed, plot_sed_fit  # noqa: F401
 
 __all__ = ["MAGGIE_TO_UJY", "plot_thumbnails", "plot_psfs", "plot_observed_sed",
            "plot_emulator_histograms", "model_table", "plot_sed_fit", "plot_corner",
            "plot_maps", "plot_image_mosaic", "plot_traces", "plot_pairs", "plot_stability",
            "show"]
 
-MAGGIE_TO_UJY = 3631e6           # 1 maggie = 3631 Jy
 _MASK_RGBA = (0.6, 0.6, 0.6, 1.0)
 _MAX_COLS = 6
 
@@ -176,181 +178,6 @@ def plot_psfs(source, filters=None):
     return fig
 
 
-# ---------------------------------------------------------------------------
-# SED figures. All of them follow the observed-SED layout: the SED axes on top,
-# optional panels (residuals, ...) and a strip of bandpasses below without gaps,
-# one colour per band (blue to red), wavelength in µm, flux density in µJy.
-# ---------------------------------------------------------------------------
-
-_SED_WIDTH = 7.0     # inches
-_SED_MAIN = 2.4      # height of the SED axes, inches
-_SED_PANEL = 0.9     # height of the bandpass strip and of every extra panel, inches
-
-
-def _um_to_mhz(x):
-    """Frequency [MHz] of a wavelength [µm]; the map is its own inverse."""
-    x = np.asarray(x, dtype=float)
-    with np.errstate(divide="ignore"):
-        return np.where(x > 0, 2.99792458e8 / x, np.inf)
-
-
-def _band_colors(wave):
-    """RGBA colour of each band from ``jet((rank + 2) / (n + 2))``, ``rank`` its
-    wavelength rank, so a band's point, model and bandpass always match.
-
-    Darkened as in the reference figure: once the RGBA sum over all bands
-    exceeds 3.7 (any two or more bands), every channel, alpha included, is
-    lowered by 0.1."""
-    wave = np.asarray(wave, dtype=float)
-    n = wave.size
-    rank = np.empty(n, dtype=int)
-    rank[np.argsort(wave, kind="stable")] = np.arange(n)
-    cmap = matplotlib.colormaps["jet"]
-    colors = np.array([cmap((r + 2) / (n + 2)) for r in rank]).reshape(n, 4)
-    if colors.sum() > 3.7:
-        colors = colors - 0.1
-    return np.clip(colors, 0.0, None)
-
-
-def _sed_figure(n_panels=0, bandpasses=True, width=_SED_WIDTH, main_height=_SED_MAIN,
-                bandpass_position="bottom"):
-    """Figure with the SED axes (``main_height`` in) above ``n_panels`` panels
-    (0.9 in each), and the bandpass strip (0.9 in) at the bottom or on top, all
-    sharing x and without gaps. Returns ``fig, ax, panels, strip`` (``strip``
-    None without bandpasses)."""
-    if bandpass_position not in ("top", "bottom"):
-        raise ValueError("bandpass_position must be 'top' or 'bottom'")
-    top = bandpasses and bandpass_position == "top"
-    rows = ((["strip"] if top else []) + ["main"] + ["panel"] * n_panels
-            + (["strip"] if bandpasses and not top else []))
-    size = {"strip": _SED_PANEL, "panel": _SED_PANEL, "main": main_height}
-    height = sum(size[r] for r in rows)
-    fig = plt.figure(figsize=(width, height))
-    y, place = height, []                       # rows from the top down
-    for r in rows:
-        y -= size[r]
-        place.append((r, y))
-    main_y = next(y for r, y in place if r == "main")
-    ax = fig.add_axes([0, main_y / height, 1, main_height / height])
-    strip, panels = None, []
-    for r, y in place:
-        if r == "strip":
-            strip = fig.add_axes([0, y / height, 1, _SED_PANEL / height], sharex=ax)
-        elif r == "panel":
-            panels.append(fig.add_axes([0, y / height, 1, _SED_PANEL / height], sharex=ax))
-    return fig, ax, panels, strip
-
-
-def _bandpass_strip(ax, filters, colors, wave_scale=1e-4, upside_down=False):
-    """Each filter's throughput scaled to a peak of 0.85, filled, in its band
-    colour; filter wavelengths [AA] times ``wave_scale`` (µm, divided by 1 + z
-    in the rest frame). ``upside_down``: hanging from the top, for a strip
-    above the SED."""
-    for f, color in zip(filters, colors):
-        w = np.asarray(f.wavelength, dtype=float) * wave_scale
-        t = np.asarray(f.transmission, dtype=float)
-        ok = np.isfinite(w) & np.isfinite(t)
-        if not np.any(ok) or t[ok].max() <= 0:
-            continue
-        w, t = w[ok], 0.85 * t[ok] / t[ok].max()
-        ax.fill_between(w, t, alpha=0.1, color=color)
-        ax.plot(w, t, lw=0.5, color=color)
-    ax.set_ylim((0.99, 0) if upside_down else (0, 0.99))
-    ax.set_facecolor("#f5f5f5")
-    ax.spines["bottom" if upside_down else "top"].set_visible(False)
-    ax.tick_params(left=False, labelleft=False)
-
-
-def _filter_span(filters, wave_scale=1e-4):
-    """Shortest and longest wavelength where any filter transmits."""
-    lo, hi = np.inf, -np.inf
-    for f in filters:
-        w = np.asarray(f.wavelength, dtype=float)[np.asarray(f.transmission, dtype=float) > 0]
-        if w.size:
-            lo, hi = min(lo, w.min() * wave_scale), max(hi, w.max() * wave_scale)
-    return lo, hi
-
-
-def _plot_observed_points(ax, wave, flux, sigma, names, colors):
-    """Observed photometry with 1-sigma error bars, each band in its colour and
-    labelled vertically with its name: below the point when it is above the
-    middle of the flux range, above it otherwise. Set the x scale first."""
-    flux = np.asarray(flux, dtype=float)
-    positive = flux[flux > 0]
-    ymin, ymax = (positive.min(), flux.max()) if positive.size else (1.0, 1.0)
-    dy = (ymax / ymin) ** 0.02
-    log_x = ax.get_xscale() == "log"
-    for w, f, s, name, color in zip(wave, flux, sigma, names, colors):
-        ax.errorbar(w, f, yerr=s, fmt="o", ecolor=color, c=color, capsize=2)
-        x = w / 1.004 if log_x else w - 0.009
-        above = f > 0.5 * (ymax + ymin)
-        ax.text(x, f / dy if above else f * dy, name.replace("_", " "), rotation=90,
-                c=color, va="top" if above else "bottom", ha="center")
-
-
-def _sed_ylim(*values):
-    """Flux limits of the reference figure: 0.8 x the smallest and 1.5 x the
-    largest positive value."""
-    v = np.concatenate([np.ravel(np.asarray(x, dtype=float)) for x in values
-                        if x is not None])
-    v = v[np.isfinite(v) & (v > 0)]
-    return (v.min() * 0.8, v.max() * 1.5) if v.size else (None, None)
-
-
-def _finish_sed_axes(ax, panels, strip, frame="Observed", freq_axis=False,
-                     bandpass_position="bottom"):
-    """Labels, ticks and spines of an SED figure; ``frame`` is "Observed" or
-    "Rest"; ``freq_axis`` adds the frequency on top. Only the bottom axes keep
-    x ticks; the SED axes run into the strip without a line when nothing lies
-    between them (always for a strip on top)."""
-    top = strip is not None and bandpass_position == "top"
-    bottom = (panels[-1] if panels else ax) if top or strip is None else strip
-    for upper in (ax, *panels):
-        if upper is not bottom:
-            upper.tick_params(which="both", bottom=False, labelbottom=False)
-    if top:
-        strip.tick_params(which="both", bottom=False, labelbottom=False)
-        ax.spines["top"].set_visible(False)
-    elif strip is not None and not panels:
-        ax.spines["bottom"].set_visible(False)
-    ax.set_ylabel(r"Flux [$\mu$Jy]")
-    bottom.set_xlabel(rf"{frame}-frame wavelength [$\mu$m]", labelpad=7)
-    if freq_axis:
-        secax = (strip if top else ax).secondary_xaxis("top", functions=(_um_to_mhz, _um_to_mhz))
-        secax.set_xlabel(f"{frame} frequency [MHz]", labelpad=7)
-        secax.set_xscale("log")
-
-
-def _ordered(wave_aa, *per_band):
-    """Band order by wavelength, and each per-band sequence in that order."""
-    order = np.argsort(np.asarray(wave_aa, dtype=float), kind="stable")
-    return order, [None if x is None else [x[i] for i in order] for x in per_band]
-
-
-def plot_observed_sed(wave_aa, flux, sigma, filters, names, zred=None, freq_axis=False,
-                      title=None):
-    """Observed photometry (µJy, 1-sigma error bars) against wavelength in µm,
-    observed frame, or rest frame at ``zred``, with the bandpasses below and
-    every band in one colour and labelled. No model. ``freq_axis`` adds the
-    frequency on top."""
-    scale = 1e-4 / (1.0 + (zred or 0.0))
-    order, (filters, names) = _ordered(wave_aa, filters, names)
-    w = np.asarray(wave_aa, dtype=float)[order] * scale
-    f = np.asarray(flux, dtype=float)[order] * MAGGIE_TO_UJY
-    s = np.asarray(sigma, dtype=float)[order] * MAGGIE_TO_UJY
-    colors = _band_colors(w)
-
-    fig, ax, panels, strip = _sed_figure()
-    _plot_observed_points(ax, w, f, s, names, colors)
-    _bandpass_strip(strip, filters, colors, scale)
-    ax.set_ylim(*_sed_ylim(f))
-    ax.set_yscale("log")
-    _finish_sed_axes(ax, panels, strip, "Observed" if zred is None else "Rest", freq_axis)
-    if title:
-        ax.set_title(title, fontsize=10)
-    return fig
-
-
 def plot_emulator_histograms(random, band_names, max_relative=None, max_noise=None):
     """Per-band distribution of the emulator's error on independent
     validation states: ``100 (emulated - reference) / reference`` where the
@@ -456,67 +283,6 @@ def model_table(model):
         return pd.DataFrame(rows).set_index("parameter")
     except ImportError:          # pragma: no cover
         return rows
-
-
-def plot_sed_fit(wave_aa, filters, names, obs_flux, obs_sigma, spectrum_wave=None,
-                 spectrum_q=None, phot_q=None, title=None, center_label="posterior median",
-                 band_label="16–84%", zred=None, freq_axis=False):
-    """SED with residuals in the layout of :func:`plot_observed_sed`: observed
-    photometry, the model spectrum (``spectrum_q``: 16/50/84 rows, or one row
-    for a point model; drawn over the bandpasses' range), model photometry
-    (``phot_q`` likewise; open squares in the band colours), residuals
-    ``(data - model) / sigma`` of the median (or point) photometry and the
-    bandpasses. A pointwise median spectrum is not the spectrum of one
-    parameter vector; model photometry comes from each draw, not from the
-    median spectrum. ``zred`` gives the rest frame."""
-    scale = 1e-4 / (1.0 + (zred or 0.0))
-    order, (filters, names) = _ordered(wave_aa, filters, names)
-    w = np.asarray(wave_aa, dtype=float)[order] * scale
-    f = np.asarray(obs_flux, dtype=float)[order] * MAGGIE_TO_UJY
-    s = np.asarray(obs_sigma, dtype=float)[order] * MAGGIE_TO_UJY
-    colors = _band_colors(w)
-    pq = (None if phot_q is None else
-          np.atleast_2d(np.asarray(phot_q, dtype=float))[:, order] * MAGGIE_TO_UJY)
-
-    fig, ax, panels, strip = _sed_figure(n_panels=int(pq is not None))
-    if spectrum_q is not None:
-        sw = np.asarray(spectrum_wave, dtype=float) * scale
-        sq = np.atleast_2d(np.asarray(spectrum_q, dtype=float)) * MAGGIE_TO_UJY
-        lo, hi = _filter_span(filters, scale)
-        sel = (sw >= lo) & (sw <= hi)
-        if len(sq) == 3:
-            ax.fill_between(sw[sel], sq[0][sel], sq[2][sel], color="0.5", alpha=0.3, lw=0,
-                            label=band_label)
-        ax.plot(sw[sel], sq[1 if len(sq) == 3 else 0][sel], color="k", lw=0.8,
-                label=f"{center_label} spectrum")
-    mid = None
-    if pq is not None:
-        mid = pq[1] if len(pq) == 3 else pq[0]
-        for i, color in enumerate(colors):
-            yerr = ([[mid[i] - pq[0, i]], [pq[2, i] - mid[i]]] if len(pq) == 3 else None)
-            ax.errorbar(w[i], mid[i], yerr=yerr, fmt="s", mfc="none", mec=color, ecolor=color,
-                        ms=7, capsize=2)
-        ax.plot([], [], "s", mfc="none", mec="0.3", ms=7,
-                label="model photometry" + (" (16/50/84)" if len(pq) == 3 else ""))
-    _plot_observed_points(ax, w, f, s, names, colors)
-    ax.plot([], [], "o", color="0.3", label="observed")
-    ax.set_ylim(*_sed_ylim(f, pq))
-    ax.set_yscale("log")
-    ax.legend(fontsize=7)
-    if mid is not None:
-        axr = panels[0]
-        r = (f - mid) / np.where(s > 0, s, np.nan)
-        axr.axhline(0, color="k", lw=0.5, ls="--")
-        for x, y, color in zip(w, r, colors):
-            axr.plot(x, y, "o", color=color)
-        lim = max(3.0, float(np.nanmax(np.abs(r))) * 1.2 if np.any(np.isfinite(r)) else 3.0)
-        axr.set_ylim(-lim, lim)
-        axr.set_ylabel("(data − model)/σ")
-    _bandpass_strip(strip, filters, colors, scale)
-    _finish_sed_axes(ax, panels, strip, "Observed" if zred is None else "Rest", freq_axis)
-    if title:
-        ax.set_title(title, fontsize=10)
-    return fig
 
 
 def _weighted_hist(x, w, bins, rng):

@@ -1,21 +1,77 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+"""SED figures: one style for every SED plot in spased.
 
-import warnings
+Every SED figure is drawn by one renderer from the same content, whatever it
+came from (a :class:`~spased.models.ScenePrediction` SED, posterior draws of
+one, pipeline summaries or observed photometry alone):
 
+* **bandpasses** on top: each filter's throughput (peak 1) filled in its band
+  colour and labelled with the band name;
+* **the SED**: flux density [µJy, log] against wavelength [µm], rest frame
+  by default. The total spectrum is black; each emitting component
+  (``SSPStars``, ``NebularLines``, ``QSOGenAGN``, ...) is a thin line in a
+  ``gist_earth_r`` colour ranked by its median flux in the plotted range
+  (darkest = brightest). With posterior draws every curve carries its 16–84%
+  band, shaded in its colour; spectra without dust attenuation are dashed. A
+  key of coloured names sits to the right of the axes;
+* **photometry** in the band colours: observed (filled dots, 1σ error bars),
+  model comparable with the data (open squares; PSF-matched for an aperture
+  SED) and intrinsic model (open diamonds, no PSF: the filter projection of
+  the drawn spectrum), with a key in the top left corner. With draws, the
+  16–84% range of the model photometry is a bar without caps;
+* **residuals** ``(observed - model) / σ_obs`` of the model photometry, with
+  the ±1σ and ±3σ ranges shaded; with draws, the model's 16–84% range in the
+  same units as a bar.
+
+Panels appear only with their content: no residuals without both observed
+and model photometry, no strip without filters. The flux limits come from
+the attenuated total spectrum in the plotted range (``ymin`` / ``ymax``
+replace either); curves and photometry left outside them are listed in a
+printed note. SED dictionaries hold
+wavelengths in Å and fluxes in maggies; the conversion to µm and µJy happens
+here.
+
+Entry points: :func:`plot_sed` and :func:`plot_sed_breakdown` for scene SEDs
+(:meth:`~spased.models.ScenePrediction.pixel_sed`,
+:meth:`~spased.models.ScenePrediction.aperture_sed`), :func:`plot_observed_sed`
+(photometry only; used by ``ObservationSet.plot_sed``) and
+:func:`plot_sed_fit` (spectrum and photometry summaries given as arrays; the
+pipeline reports).
+"""
+
+from dataclasses import dataclass, field
+
+import matplotlib
+import matplotlib.pyplot as plt
 import numpy as np
 
-from sedpy.smoothing import smoothspec
-
 from ..utils.stats import weighted_quantile, normalize_weights
-from .reports import (MAGGIE_TO_UJY, _band_colors, _bandpass_strip, _filter_span,
-                      _finish_sed_axes, _plot_observed_points, _sed_figure)
 
-# SED dictionaries hold wavelengths in AA and fluxes in maggies; the figures
-# show µm and µJy. The conversion happens where values are read from them.
+__all__ = ["MAGGIE_TO_UJY", "plot_sed", "plot_sed_breakdown", "plot_observed_sed",
+           "plot_sed_fit", "convolve_spec", "to_nufnu"]
+
+MAGGIE_TO_UJY = 3631e6           # 1 maggie = 3631 Jy
 _AA_TO_UM = 1e-4
 
-__all__ = ["convolve_spec", "to_nufnu", "plot_sed", "plot_sed_breakdown"]
+# Layout of the reference figure, 7 x 4.5 in: bandpass strip 13%, SED 70%,
+# residuals 17% of the height; axes span the full width (labels and the key
+# lie outside them).
+_WIDTH = 7.0
+_STRIP_H = 0.13 * 4.5
+_MAIN_H = 0.70 * 4.5
+_RESID_H = 0.17 * 4.5
+_KEY_X = 1.01                    # key column, axes fraction
+_KEY_STEP = 1.36                 # key line spacing in font sizes (0.06 of the SED axes)
+_LABEL_X = -0.075                # y-label position, axes fraction
+_YMIN_FRACTION = 1e-3            # flux floor: 0.1% of the total's peak (user, 2026-12-09)
+
+# photometry kind -> marker, marker area [pt^2], filled, key label; drawn in this order
+_PHOT_STYLE = {"obs": (".", 60, True, "Observed"),
+               "model": ("s", 50, False, "Model"),
+               "intrinsic": ("D", 50, False, "Model [intrinsic]")}
+_PHOT_KINDS = tuple(_PHOT_STYLE)
+_DUSTFREE_DASHES = (3, 6)
 
 
 def convolve_spec(wave, flux, R, minw=1e3, maxw=5e4,
@@ -33,6 +89,7 @@ def convolve_spec(wave, flux, R, minw=1e3, maxw=5e4,
     R : float
         Resolution in units of lambda/sigma(lambda)
     """
+    from sedpy.smoothing import smoothspec
     dlnlam = 1.0 / R / 2
     owave = np.exp(np.arange(np.log(minw), np.log(maxw), dlnlam))
     fout = [smoothspec(wave, f, resolution=R, outwave=owave, smoothtype="R", fftsmooth=fftsmooth)
@@ -71,6 +128,157 @@ _DIAGNOSTIC_LINES = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Figure content, independent of its source. Fluxes in µJy, wavelengths in µm
+# in the displayed frame; ``summary`` = (center, low, high), low/high None
+# without draws.
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _Curve:
+    label: str
+    center: np.ndarray
+    low: np.ndarray = None
+    high: np.ndarray = None
+    dustfree: np.ndarray = None
+    color: object = None             # None: assigned by brightness rank
+    phot: tuple = None               # component photometry summary
+
+
+@dataclass
+class _View:
+    frame: str                       # "Rest" or "Observed"
+    z_frame: float                   # wavelengths are divided by 1 + z_frame
+    zred: float = None               # the source's redshift (line markers)
+    wave: np.ndarray = None
+    total: _Curve = None
+    components: list = field(default_factory=list)
+    draws: list = field(default_factory=list)      # displayed draw spectra of the total
+    band_label: str = "16–84%"
+    fwave: np.ndarray = None         # photometry wavelengths
+    obs: tuple = None                # (flux, sigma)
+    phot: dict = field(default_factory=dict)       # "model"/"intrinsic" -> summary
+    filters: list = field(default_factory=list)
+    names: list = field(default_factory=list)      # one per filter
+    title: str = None
+
+
+# ---------------------------------------------------------------------------
+# The renderer
+# ---------------------------------------------------------------------------
+
+def _band_colors(n):
+    """RGBA colour of band ``i`` of ``n``: ``jet((i + 2) / (n + 2))``. Bands come
+    in wavelength order (as an ``ObservationSet`` keeps them), so the colours
+    run blue to red. Bright colours (RGBA sum above 3.7: the yellows and light
+    greens) are darkened by 0.1 in each of R, G, B."""
+    cmap = matplotlib.colormaps["jet"]
+    colors = np.array([cmap((i + 2) / (n + 2)) for i in range(n)]).reshape(n, 4)
+    bright = colors.sum(axis=1) > 3.7
+    colors[bright, :3] -= 0.1
+    return np.clip(colors, 0.0, None)
+
+
+def _sed_figure(residuals, bandpasses):
+    """Figure with the bandpass strip (optional) above the SED axes above the
+    residual panel (optional), sharing x, without gaps. Returns ``fig, ax,
+    residual_ax, strip`` (None for the panels left out)."""
+    rows = (["strip"] if bandpasses else []) + ["main"] + (["resid"] if residuals else [])
+    size = {"strip": _STRIP_H, "main": _MAIN_H, "resid": _RESID_H}
+    height = sum(size[r] for r in rows)
+    fig = plt.figure(figsize=(_WIDTH, height))
+    y, rect = height, {}
+    for r in rows:
+        y -= size[r]
+        rect[r] = [0, y / height, 1, size[r] / height]
+    ax = fig.add_axes(rect["main"])
+    strip = fig.add_axes(rect["strip"], sharex=ax) if bandpasses else None
+    resid = fig.add_axes(rect["resid"], sharex=ax) if residuals else None
+    return fig, ax, resid, strip
+
+
+def _filter_span(filters, wave_scale=_AA_TO_UM):
+    """Shortest and longest wavelength where any filter transmits."""
+    lo, hi = np.inf, -np.inf
+    for f in filters:
+        w = np.asarray(f.wavelength, dtype=float)[np.asarray(f.transmission, dtype=float) > 0]
+        if w.size:
+            lo, hi = min(lo, w.min() * wave_scale), max(hi, w.max() * wave_scale)
+    return lo, hi
+
+
+def _positive(*arrays):
+    vals = [np.ravel(np.asarray(a, dtype=float)) for a in arrays if a is not None]
+    v = np.concatenate(vals) if vals else np.array([])
+    return v[np.isfinite(v) & (v > 0)]
+
+
+def _xlim(view, wave_range, log):
+    """``wave_range``, else the filters' span widened by 3% of it at each end
+    (in log wavelength on a log axis), else the spectrum's range."""
+    if wave_range is not None:
+        return tuple(float(v) for v in wave_range)
+    lo, hi = _filter_span(view.filters, _AA_TO_UM / (1 + view.z_frame))
+    if not (np.isfinite(lo) and np.isfinite(hi) and hi > lo > 0):
+        w = _positive(view.wave if view.wave is not None else view.fwave)
+        if not w.size:
+            return None
+        lo, hi = w.min(), w.max()
+        return (lo, hi) if hi > lo else (0.9 * lo, 1.1 * hi)
+    if log:
+        d = np.log(hi / lo)
+        return lo * np.exp(-0.03 * d), hi * np.exp(0.03 * d)
+    d = hi - lo
+    return lo - 0.03 * d, hi + 0.03 * d
+
+
+def _ylim(view, inside, dustfree):
+    """Flux limits of the reference figure from the attenuated total spectrum
+    in range: ``lo dy^0.11 .. hi dy^0.09``, ``dy = hi / lo``, with ``hi`` its
+    maximum (the dust-free total's when drawn, for the top) and ``lo`` its
+    minimum, at least 0.1% of ``hi`` (so deep absorption, e.g. by the IGM,
+    does not set it). None (autoscale) without a spectrum."""
+    if view.total is None or inside is None:
+        return None
+    total = _positive(view.total.center[inside])
+    if not total.size:
+        return None
+    hi = total.max()
+    lo = max(total.min(), _YMIN_FRACTION * hi)
+    dy = hi / lo
+    if dy <= 1:
+        return None
+    top = hi
+    if dustfree and view.total.dustfree is not None:
+        top = max(top, _positive(view.total.dustfree[inside]).max(initial=hi))
+    return lo * dy ** 0.11, top * dy ** 0.09
+
+
+def _report_hidden(view, inside, kinds, ylim):
+    """Print the curves and photometric points that lie wholly outside the flux
+    limits ``ylim``."""
+    lo, hi = ylim
+    notes = []
+    if inside is not None and np.any(inside):
+        curves = ([view.total] if view.total is not None else []) + view.components
+        hidden = [c.label for c in curves
+                  if not np.any((c.center[inside] >= lo) & (c.center[inside] <= hi))]
+        if hidden:
+            notes.append(f"spectra too faint for the flux range: {', '.join(hidden)}")
+    if view.fwave is not None and view.fwave.size:
+        n = view.fwave.size
+        names = view.names if len(view.names) == n else [f"band {i}" for i in range(n)]
+        values = [view.obs[0]] if "obs" in kinds else []
+        values += [view.phot[k][0] for k in ("model", "intrinsic") if k in kinds]
+        out = [names[i] for i in range(n)
+               if values and all(np.isfinite(v[i]) and not lo <= v[i] <= hi for v in values)]
+        if out:
+            notes.append(f"photometry outside the flux range: {', '.join(out)}")
+    if notes:
+        print(f"Not on the plot ({lo:.3g}-{hi:.3g} µJy): " + "; ".join(notes)
+              + ". Pass ymin / ymax to show them.")
+
+
 def _draw_indices(samples, n_samples, seed=None, weights=None):
     """Subset of draws to display (chosen with probability proportional to
     their weights); percentiles always use every draw with its weight."""
@@ -89,213 +297,318 @@ def _draw_indices(samples, n_samples, seed=None, weights=None):
     return np.sort(np.random.default_rng(seed).choice(n, k, replace=False, p=p))
 
 
-def _spectrum_values(sed, key):
-    """Pixel or aperture spectrum ``key`` (no PSF) in µJy."""
-    return np.asarray(sed[key], dtype=float) * MAGGIE_TO_UJY
+def _component_colors(components, sel):
+    """Fill in the colours not set explicitly: ``gist_earth_r((rank + 1) / (n +
+    2))``, rank by median flux in the plotted range (as in the reference
+    figure). Returns the components from the brightest down (the key order)."""
+    med = [float(np.nanmedian(c.center[sel])) if np.any(sel) and np.any(np.isfinite(c.center[sel]))
+           else -np.inf for c in components]
+    order = np.argsort(med, kind="stable")
+    cmap = matplotlib.colormaps["gist_earth_r"]
+    n = len(components)
+    for rank, i in enumerate(order):
+        if components[i].color is None:
+            components[i].color = cmap((rank + 1) / (n + 2))
+    return [components[i] for i in order[::-1]]
 
 
-def _source_wave(sed, field=None):
-    """Wavelengths [µm] of the SED's spectra."""
-    return np.asarray(sed["wavelength"], dtype=float) * _AA_TO_UM
+def _draw_curve(ax, wave, curve, sel, lw, band_alpha, dustfree, zorder):
+    if curve.low is not None:
+        ax.fill_between(wave[sel], curve.low[sel], curve.high[sel], color=curve.color,
+                        alpha=band_alpha, lw=0, zorder=zorder)
+    ax.plot(wave[sel], curve.center[sel], lw=lw, color=curve.color, zorder=zorder)
+    if dustfree and curve.dustfree is not None:
+        ax.plot(wave[sel], curve.dustfree[sel], lw=0.5, color=curve.color,
+                dashes=_DUSTFREE_DASHES, zorder=zorder)
 
 
-def _on_wave(sed, field, wave):
-    source_wave = _source_wave(sed, field)
-    values = _spectrum_values(sed, field)
-    if source_wave.shape == wave.shape and np.array_equal(source_wave, wave):
-        return values
-    rows = values.reshape(-1, values.shape[-1])
-    interpolated = np.stack([
-        np.interp(wave, source_wave, row, left=np.nan, right=np.nan)
-        for row in rows])
-    return interpolated.reshape(values.shape[:-1] + wave.shape)
+def _errorbar(ax, x, y, yerr, color, marker, area, filled, capsize, zorder):
+    ax.errorbar(x, y, yerr=yerr, marker=marker, ms=np.sqrt(area), mec=color,
+                mfc=color if filled else "none", ecolor=color, ls="none",
+                capsize=capsize, elinewidth=1, zorder=zorder)
 
 
-def _quantiles(values, weights=None):
-    """Weighted 16/50/84 percentiles over draws (the shared implementation,
-    :func:`spased.utils.stats.weighted_quantile`)."""
-    return weighted_quantile(np.stack(values), [0.16, 0.5, 0.84], weights, axis=0)
+def _interval(c, lo, hi, i):
+    if lo is None:
+        return None
+    return [[max(c[i] - lo[i], 0.0)], [max(hi[i] - c[i], 0.0)]]
 
 
-def _spectrum_summary(model, samples, best_fit, key, wave, weights=None):
-    """Center spectrum (best fit or median) and its 16/84 band on ``wave``."""
-    if not samples:
-        return _on_wave(model, key, wave), None, None
-    low, median, high = _quantiles([_on_wave(s, key, wave)
-                                    for s in samples], weights)
-    center = (_on_wave(best_fit, key, wave) if best_fit is not None
-              else median)
-    return center, low, high
-
-
-def _phot_summary(model, samples, best_fit, get, weights=None):
-    """Center photometry and its 16/84 interval; ``get`` extracts one draw's."""
-    if not samples:
-        return get(model), None, None
-    values = [get(s) for s in samples]
-    if any(v is None for v in values):
-        return None, None, None
-    low, median, high = _quantiles(values, weights)
-    center = get(best_fit) if best_fit is not None else median
-    return center, low, high
-
-
-def _resolve_apply_psf(model, base, apply_psf, psf_uncorrected):
-    """Photometry mode: PSF-matched (comparable with data) or intrinsic.
-
-    The displayed spectra are always the single intrinsic model spectrum;
-    this only selects which model photometry is drawn and used for residuals.
-    """
-    if psf_uncorrected:
-        if apply_psf is True:
-            raise ValueError("apply_psf=True conflicts with psf_uncorrected=True")
-        return False
-    if apply_psf is not None:
-        return bool(apply_psf)
-    for sed in (model, base):
-        if "apply_psf" in sed:
-            return bool(sed["apply_psf"])
-    return "phot_model" in model
-
-
-def _model_phot(sed, apply_psf):
-    """Model photometry [µJy], PSF-matched or intrinsic."""
-    return _phot_values(sed, apply_psf) * MAGGIE_TO_UJY
-
-
-def _phot_values(sed, apply_psf):
-    if apply_psf:
-        if "phot_model" in sed:
-            return np.asarray(sed["phot_model"], dtype=float)
-        if "phot" in sed and sed.get("apply_psf") is not False:
-            return np.asarray(sed["phot"], dtype=float)
-        raise ValueError("apply_psf=True requires PSF-matched photometry")
-    if "phot_intrinsic" in sed:
-        return np.asarray(sed["phot_intrinsic"], dtype=float)
-    if sed.get("apply_psf") is True:
-        raise ValueError("apply_psf=False requires phot_intrinsic")
-    return np.asarray(sed["phot"], dtype=float)
-
-
-def _component_phot(sed, key, apply_psf):
-    if apply_psf:
-        mapping = sed.get("component_phot", {}) or {}
-    else:
-        mapping = sed.get("component_phot_intrinsic")
-        if mapping is None and sed.get("apply_psf") is not True:
-            mapping = sed.get("component_phot", {})
-        mapping = mapping or {}
-    if key in mapping:
-        return np.asarray(mapping[key], dtype=float) * MAGGIE_TO_UJY
-    if key == "total" and ("phot" in sed or "phot_intrinsic" in sed):
-        return _model_phot(sed, apply_psf)
-    return None
-
-
-def _draw_curves(ax, samples, indices, key, color, label=None):
-    """Add the displayed draw spectra as one artist for responsive plotting."""
-    if not len(indices):
-        return
-    from matplotlib.collections import LineCollection
-    segments = [np.column_stack((_source_wave(samples[i], key),
-                                 _spectrum_values(samples[i], key)))
-                for i in indices]
-    ax.add_collection(LineCollection(
-        segments, colors=[color], linewidths=0.5,
-        alpha=float(np.clip(3 / len(indices), 0.08, 0.35)), label=label))
-
-
-def _phot_interval(ax, wave, point, low, high, color, label, marker="s"):
-    """Mark posterior endpoints independently of the best-fit point."""
-    wave, point, low, high = (np.asarray(v, dtype=float) for v in
-                              (wave, point, low, high))
-    valid = np.isfinite(wave) & np.isfinite(low) & np.isfinite(high)
-    cap = wave[valid] * 0.012
-    ax.vlines(wave[valid], low[valid], high[valid], color=color, lw=1)
-    ax.hlines(low[valid], wave[valid] - cap, wave[valid] + cap,
-              color=color, lw=1)
-    ax.hlines(high[valid], wave[valid] - cap, wave[valid] + cap,
-              color=color, lw=1)
-    ax.plot(wave, point, marker=marker, ls="none", mfc="none",
-            mec=color, ms=7, label=label)
-
-
-def _plot_model_phot(ax, fwave, point, low, high, color, label, marker):
-    if low is not None:
-        _phot_interval(ax, fwave, point, low, high, color, label, marker)
-    else:
-        ax.plot(fwave, point, marker=marker, ls="none", mfc="none",
-                mec=color, ms=7, label=label)
-
-
-def _plot_band_phot(ax, fwave, point, low, high, colors, label):
-    """Model photometry as open boxes, each in its bandpass color."""
-    for i, color in enumerate(colors):
-        band = slice(i, i + 1)
-        _plot_model_phot(ax, fwave[band], point[band],
-                         None if low is None else low[band],
-                         None if high is None else high[band],
-                         color, None, "s")
-    ax.plot([], [], marker="s", ls="none", mfc="none", mec="0.3", ms=7,
-            label=label)
-
-
-def _observed(sed, fwave):
-    """Observed photometry and uncertainty [µJy] and the usable bands."""
-    observed = np.asarray(sed["phot_obs"], dtype=float) * MAGGIE_TO_UJY
-    uncertainty = np.asarray(sed["phot_unc"], dtype=float) * MAGGIE_TO_UJY
-    good = (np.isfinite(fwave) & np.isfinite(observed) &
-            np.isfinite(uncertainty) & (uncertainty > 0))
-    return observed, uncertainty, good
-
-
-def _plot_observed(ax, fwave, observed, uncertainty, good, colors, names):
-    """Observed photometry as in :func:`spased.plotting.reports.plot_observed_sed`."""
-    good = np.flatnonzero(good)
-    _plot_observed_points(ax, fwave[good], observed[good], uncertainty[good],
-                          [names[i] for i in good], [colors[i] for i in good])
-    ax.plot([], [], "o", color="0.3", label="observed photometry")
-
-
-def _band_names(sed, n):
-    names = list(sed.get("filter_names", []))
-    return names if len(names) == n else [f"band {i}" for i in range(n)]
-
-
-def _plot_residuals(residual_ax, fwave, observed, uncertainty, good, phot,
-                    colors, phot_low=None, phot_high=None):
-    """Chi of the center model photometry; with the model's 16/84 range,
-    each point carries that range in chi units as an error bar in its band
-    color (observed noise excluded: it is the chi unit)."""
-    with np.errstate(divide="ignore", invalid="ignore"):
-        chi = (observed - phot) / uncertainty
-        if phot_low is not None and phot_high is not None:
-            chi_low = (observed - np.asarray(phot_high, dtype=float)) / uncertainty
-            chi_high = (observed - np.asarray(phot_low, dtype=float)) / uncertainty
+def _draw_photometry(ax, view, colors, kinds):
+    for kind in _PHOT_KINDS:
+        if kind not in kinds:
+            continue
+        marker, area, filled, _ = _PHOT_STYLE[kind]
+        if kind == "obs":
+            flux, sigma = view.obs
+            for i in np.flatnonzero(np.isfinite(flux) & np.isfinite(sigma) & (sigma > 0)):
+                _errorbar(ax, view.fwave[i], flux[i], sigma[i], colors[i], marker, area,
+                          filled, 3, 5)
         else:
-            chi_low = chi_high = None
-    good = np.flatnonzero(good)
-    if chi_low is not None:
-        for i in good:
-            if np.isfinite(chi_low[i]) and np.isfinite(chi_high[i]):
-                residual_ax.errorbar(
-                    fwave[i], chi[i],
-                    yerr=[[max(chi[i] - chi_low[i], 0.0)],
-                          [max(chi_high[i] - chi[i], 0.0)]],
-                    fmt="none", ecolor=colors[i], elinewidth=1, capsize=3,
-                    zorder=2)
-    for i in good:
-        residual_ax.plot(fwave[i], chi[i], "o", color=colors[i], zorder=3)
-    residual_ax.axhline(0, color="k", lw=0.5, ls="--")
-    residual_ax.set_ylabel(r"$\chi$")
-    reach = [np.abs(chi[good])]
-    if chi_low is not None:
-        reach += [np.abs(chi_low[good]), np.abs(chi_high[good])]
-    reach = np.concatenate(reach)
-    reach = reach[np.isfinite(reach)]
-    lim = max(3.0, 1.2 * float(reach.max())) if reach.size else 3.0
-    residual_ax.set_ylim(-lim, lim)
+            c, lo, hi = view.phot[kind]
+            for i in np.flatnonzero(np.isfinite(c)):
+                _errorbar(ax, view.fwave[i], c[i], _interval(c, lo, hi, i), colors[i],
+                          marker, area, filled, 0, 4)
 
+
+def _draw_component_phot(ax, view):
+    for curve in view.components:
+        if curve.phot is None:
+            continue
+        c, lo, hi = curve.phot
+        for i in np.flatnonzero(np.isfinite(c)):
+            _errorbar(ax, view.fwave[i], c[i], _interval(c, lo, hi, i), curve.color,
+                      "o", 12, True, 0, 4)
+
+
+def _chi(view):
+    """``(observed - model) / sigma`` of the model photometry's center and, with
+    draws, of its 16/84 percentiles; None without both."""
+    if view.obs is None or "model" not in view.phot:
+        return None
+    flux, sigma = view.obs
+    c, lo, hi = view.phot["model"]
+    unit = np.where(np.isfinite(sigma) & (sigma > 0), sigma, np.nan)
+    chi = (flux - c) / unit
+    if not np.any(np.isfinite(chi)):
+        return None
+    if lo is None:
+        return chi, None, None
+    return chi, (flux - hi) / unit, (flux - lo) / unit
+
+
+def _draw_residuals(rax, view, chi, colors):
+    chi, chi_lo, chi_hi = chi
+    rax.axhspan(-3, 3, alpha=0.5, color="#f0f0f0", lw=0)
+    rax.axhspan(-1, 1, alpha=0.5, color="#e0e0e0", lw=0)
+    rax.axhline(0, lw=0.5, color="#aaa")
+    for i in np.flatnonzero(np.isfinite(chi)):
+        if chi_lo is not None and np.isfinite(chi_lo[i]) and np.isfinite(chi_hi[i]):
+            rax.errorbar(view.fwave[i], chi[i], yerr=_interval(chi, chi_lo, chi_hi, i),
+                         fmt="none", ecolor=colors[i], elinewidth=1, capsize=0, zorder=2)
+        rax.scatter(view.fwave[i], chi[i], s=60, marker=".", color=colors[i], zorder=3)
+    reach = np.abs(np.concatenate([a for a in (chi, chi_lo, chi_hi) if a is not None]))
+    reach = reach[np.isfinite(reach)]
+    lim = 1.3 * reach.max() if reach.size and reach.max() > 0 else 1.0
+    rax.set_ylim(-lim, lim)
+    rax.set_ylabel(r"Residual [$\sigma$]")
+    rax.spines["top"].set_linewidth(0.5)
+
+
+def _draw_strip(sax, view):
+    """Each filter's throughput scaled to a peak of 1, filled, in its band
+    colour, with the band name at the middle of its half-maximum range."""
+    colors = _band_colors(len(view.filters))
+    scale = _AA_TO_UM / (1 + view.z_frame)
+    for f, name, color in zip(view.filters, view.names, colors):
+        w = np.asarray(f.wavelength, dtype=float) * scale
+        t = np.asarray(f.transmission, dtype=float)
+        ok = np.isfinite(w) & np.isfinite(t)
+        if not np.any(ok) or t[ok].max() <= 0:
+            continue
+        w, t = w[ok], t[ok] / t[ok].max()
+        sax.fill_between(w, t, alpha=0.1, color=color, lw=0)
+        sax.plot(w, t, lw=0.5, color=color)
+        half = w[t >= 0.5]
+        sax.text(0.5 * (half.min() + half.max()), 0.5, name, color=color, rotation=90,
+                 ha="left", va="center", size=6, clip_on=True)
+    sax.set_ylim(0, 1.01)
+    sax.axis("off")
+
+
+def _draw_lines(ax, view, xlim):
+    """Diagnostic emission lines of the source within ``xlim``."""
+    if view.zred is None or not np.isfinite(view.zred):
+        return
+    shift = (1 + view.zred) / (1 + view.z_frame) * _AA_TO_UM
+    visible = [(name, rest * shift) for name, rest in _DIAGNOSTIC_LINES
+               if xlim[0] <= rest * shift <= xlim[1]]
+    for i, (name, w) in enumerate(visible):
+        ax.axvline(w, color="0.45", alpha=0.3, lw=0.6, zorder=0)
+        ax.text(w, 0.98 - 0.09 * (i % 3), name, rotation=90, fontsize=6, color="0.4",
+                va="top", ha="right", transform=ax.get_xaxis_transform(), clip_on=True)
+
+
+def _draw_key(ax, entries):
+    """Key to the right of the axes, from the top: ``("text", label, color)``
+    (a coloured name), ``("line", label, line kwargs)`` or ``("band", label,
+    color)``; None leaves a gap."""
+    from matplotlib.lines import Line2D
+    from matplotlib.transforms import offset_copy
+    step = _KEY_STEP * matplotlib.rcParams["font.size"]
+    y = 0.5 * step
+    for entry in entries:
+        if entry is None:
+            y += 0.6 * step
+            continue
+        kind, label, style = entry
+        tr = offset_copy(ax.transAxes, fig=ax.figure, y=-y, units="points")
+        x_text = _KEY_X
+        if kind == "text":
+            ax.text(_KEY_X, 1, label, color=style, transform=tr, ha="left", va="center",
+                    clip_on=False)
+        else:
+            if kind == "line":
+                art = Line2D([_KEY_X, _KEY_X + 0.03], [1, 1], **style)
+            else:
+                art = Line2D([_KEY_X, _KEY_X + 0.03], [1, 1], color=style, alpha=0.2, lw=6,
+                             solid_capstyle="butt")
+            art.set_transform(tr)
+            art.set_clip_on(False)
+            ax.add_artist(art)
+            x_text = _KEY_X + 0.04
+            ax.text(x_text, 1, label, color="k", transform=tr, ha="left", va="center",
+                    clip_on=False)
+        y += step
+
+
+def _draw_phot_key(ax, kinds):
+    """The photometry kinds drawn, in one row in the top left corner: black
+    markers (filled for the observed points) and their names."""
+    from matplotlib.lines import Line2D
+    handles = [Line2D([], [], marker=m, ms=np.sqrt(area), ls="none", mec="k",
+                      mfc="k" if filled else "none", label=label)
+               for kind, (m, area, filled, label) in _PHOT_STYLE.items() if kind in kinds]
+    if handles:
+        ax.add_artist(ax.legend(handles=handles, loc="upper left", ncol=len(handles),
+                                frameon=False, handletextpad=0.1, columnspacing=1.2,
+                                borderaxespad=0.6))
+
+
+def _key_entries(view, dustfree):
+    entries = []
+    if view.total is not None:
+        entries.append(("text", view.total.label, "k"))
+        entries += [("text", c.label, c.color) for c in view.components]
+    style = []
+    if dustfree:
+        style += [("line", "Dusty", dict(color="k", lw=0.5)),
+                  ("line", "Dust-free", dict(color="k", lw=0.5, dashes=_DUSTFREE_DASHES))]
+    if view.total is not None and view.total.low is not None:
+        style.append(("band", view.band_label, "0.3"))
+    if view.draws:
+        style.append(("line", "Draws", dict(color="0.5", lw=0.5)))
+    if entries and style:
+        entries.append(None)
+    return entries + style
+
+
+def _render(view, *, ax=None, residual_ax=None, bandpass_ax=None, show_filters=True,
+            photometry=None, show_dustfree=None, show_component_phot=False, wave_range=None,
+            xscale="linear", ymin=None, ymax=None, show_lines=False, show_key=True):
+    """Draw ``view`` in the common style; returns ``fig, ax, residual_ax,
+    bandpass_ax`` (None for panels not drawn)."""
+    if xscale not in ("linear", "log"):
+        raise ValueError("xscale must be 'linear' or 'log'")
+    available = ({"obs"} if view.obs is not None else set()) | set(view.phot)
+    if photometry is None:
+        kinds = available
+    else:
+        kinds = {photometry} if isinstance(photometry, str) else set(photometry)
+        unknown = kinds - set(_PHOT_KINDS)
+        if unknown:
+            raise ValueError(f"unknown photometry {sorted(unknown)}; choose from {_PHOT_KINDS}")
+        missing = kinds - available
+        if missing:
+            raise ValueError(f"this SED has no {sorted(missing)} photometry "
+                             f"(available: {sorted(available)})")
+    has_dustfree = view.total is not None and view.total.dustfree is not None
+    if show_dustfree and not has_dustfree:
+        raise ValueError("no dust-free spectra: predict with include_dustfree=True")
+    dustfree = has_dustfree if show_dustfree is None else bool(show_dustfree)
+    chi = _chi(view) if {"obs", "model"} <= kinds else None
+    strip_wanted = show_filters and bool(view.filters)
+
+    created = ax is None
+    if created:
+        fig, ax, residual_ax, bandpass_ax = _sed_figure(chi is not None, strip_wanted)
+    else:
+        fig = ax.figure
+        for extra, wanted in ((residual_ax, chi is not None), (bandpass_ax, strip_wanted)):
+            if extra is not None and not wanted:
+                extra.set_visible(False)
+        residual_ax = residual_ax if chi is not None else None
+        bandpass_ax = bandpass_ax if strip_wanted else None
+    ax.set_xscale(xscale)
+    xlim = _xlim(view, wave_range, xscale == "log")
+
+    sel = inside = None
+    if view.wave is not None:
+        inside = np.ones(view.wave.shape, bool) if xlim is None else (
+            (view.wave >= xlim[0]) & (view.wave <= xlim[1]))
+        # one more sample each side, so the curves reach the axes' edges
+        sel = np.convolve(inside, np.ones(3), mode="same") > 0
+        view.total.color = "k" if view.total.color is None else view.total.color
+        view.components = _component_colors(view.components, inside)
+        if view.draws:
+            from matplotlib.collections import LineCollection
+            ax.add_collection(LineCollection(
+                [np.column_stack((view.wave[sel], d[sel])) for d in view.draws],
+                colors=["0.5"], linewidths=0.5,
+                alpha=float(np.clip(3 / len(view.draws), 0.08, 0.35)), zorder=1))
+        _draw_curve(ax, view.wave, view.total, sel, 1.0, 0.2, dustfree, 2)
+        for curve in view.components[::-1]:          # faintest first
+            _draw_curve(ax, view.wave, curve, sel, 0.5, 0.2, dustfree, 2)
+
+    colors = _band_colors(view.fwave.size) if view.fwave is not None else []
+    _draw_photometry(ax, view, colors, kinds)
+    if show_component_phot:
+        _draw_component_phot(ax, view)
+    if chi is not None:
+        _draw_residuals(residual_ax, view, chi, colors)
+    if bandpass_ax is not None:
+        _draw_strip(bandpass_ax, view)
+
+    ax.set_yscale("log")
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+    limits = _ylim(view, inside, dustfree) or (None, None)
+    bottom, top = (limits[0] if ymin is None else ymin), (limits[1] if ymax is None else ymax)
+    if bottom is not None or top is not None:
+        ax.set_ylim(bottom=bottom, top=top)
+    _report_hidden(view, inside, kinds, ax.get_ylim())
+    if show_lines and xlim is not None:
+        _draw_lines(ax, view, xlim)
+    if show_key:
+        _draw_key(ax, _key_entries(view, dustfree))
+        _draw_phot_key(ax, kinds)
+    _finish_axes(fig, ax, residual_ax, bandpass_ax, view, xscale, created)
+    return fig, ax, residual_ax, bandpass_ax
+
+
+def _plain_log_ticks(axis):
+    """Plain numbers (0.3, 1, 2) on a log wavelength axis, minor ticks
+    labelled when the axis spans few decades."""
+    from matplotlib.ticker import LogFormatter
+
+    class _Plain(LogFormatter):
+        def _num_to_string(self, x, vmin, vmax):
+            return f"{x:g}"
+
+    axis.set_major_formatter(_Plain(labelOnlyBase=False))
+    axis.set_minor_formatter(_Plain(labelOnlyBase=False, minor_thresholds=(2, 0.5)))
+
+
+def _finish_axes(fig, ax, rax, sax, view, xscale, created):
+    bottom = rax if rax is not None else ax
+    if rax is not None:
+        ax.spines["bottom"].set_visible(False)
+        ax.tick_params(which="both", bottom=False, labelbottom=False)
+    if xscale == "log":
+        _plain_log_ticks(bottom.xaxis)
+    ax.set_ylabel(r"Flux [$\mu$Jy]")
+    bottom.set_xlabel(rf"{view.frame}-frame wavelength [$\mu$m]")
+    if created:
+        for a in (ax, rax):
+            if a is not None:
+                a.yaxis.set_label_coords(_LABEL_X, 0.5)
+    if view.title:
+        (sax if sax is not None else ax).set_title(view.title, fontsize=10)
+
+
+# ---------------------------------------------------------------------------
+# Scene SEDs (ScenePrediction.pixel_sed / aperture_sed and draws of them)
+# ---------------------------------------------------------------------------
 
 def _filter_objects(base, filters):
     if filters is None:
@@ -308,28 +621,14 @@ def _filter_objects(base, filters):
     if filters and isinstance(filters[0], str):
         from sedpy.observate import load_filters
         filters = load_filters(filters)
-    return filters
+    return [f for f in filters if getattr(f, "wave_effective", None) is not None]
 
 
-def _plot_bandpasses(ax, base, filters, upside_down=False):
-    """Filter curves in the bandpass strip ``ax``, in the band colours."""
-    filters = [f for f in _filter_objects(base, filters)
-               if getattr(f, "wave_effective", None) is not None]
-    _bandpass_strip(ax, filters, _band_colors([f.wave_effective for f in filters]),
-                    _AA_TO_UM, upside_down=upside_down)
-
-
-def _plot_lines(ax, zred, xlim):
-    """Diagnostic emission lines at redshift ``zred`` within ``xlim`` [µm]."""
-    if zred is None or not np.isfinite(zred):
-        return
-    observed = [(name, rest * (1 + zred) * _AA_TO_UM) for name, rest in _DIAGNOSTIC_LINES]
-    visible = [(name, w) for name, w in observed if xlim[0] <= w <= xlim[1]]
-    for i, (name, observed) in enumerate(visible):
-        ax.axvline(observed, color="0.45", alpha=0.3, lw=0.6, zorder=0)
-        ax.text(observed, 0.98 - 0.09 * (i % 3), name, rotation=90,
-                fontsize=6, color="0.4", va="top", ha="right",
-                transform=ax.get_xaxis_transform(), clip_on=True)
+def _band_names(filters, names):
+    names = list(names) if names is not None else []
+    if len(names) != len(filters):
+        names = [getattr(f, "name", f"band {i}") for i, f in enumerate(filters)]
+    return [str(n).replace("_", " ") for n in names]
 
 
 def _title(base):
@@ -340,370 +639,115 @@ def _title(base):
     return None
 
 
-def _wave_range(base, filters, wave, wave_range):
-    """``wave_range`` [µm], or by default the range where the filters transmit,
-    10% wider at each end (the whole spectrum without filters)."""
-    if wave_range is not None:
-        return tuple(float(v) for v in wave_range)
-    lo, hi = _filter_span(_filter_objects(base, filters), _AA_TO_UM)
-    if np.isfinite(lo) and np.isfinite(hi) and hi > lo > 0:
-        return 0.9 * lo, 1.1 * hi
-    wave = np.asarray(wave, dtype=float)
-    wave = wave[np.isfinite(wave) & (wave > 0)]
-    return float(wave.min()), float(wave.max())
+def _summary(center_sed, samples, best_fit, weights, get):
+    """``(center, low, high)`` of ``get(sed)``: the SED's own value without
+    draws; with draws the weighted 16/84 percentiles and the median (or
+    ``best_fit``) as center. None if any SED lacks the quantity."""
+    if not samples:
+        v = get(center_sed)
+        return None if v is None else (v, None, None)
+    values = [get(s) for s in samples]
+    if any(v is None for v in values):
+        return None
+    low, median, high = weighted_quantile(np.stack(values), [0.16, 0.5, 0.84], weights, axis=0)
+    if best_fit is not None:
+        median = get(best_fit)
+        if median is None:
+            return None
+    return median, low, high
 
 
-def _set_ylim(ax, wave, spectrum, xlim, dynamic_range, points=()):
-    """Log flux limits from the center spectrum and photometry.
-
-    The floor is the spectrum's peak over ``dynamic_range``, lowered if
-    needed to keep photometry visible.
-    """
-    def positive(values):
-        arr = np.asarray(values, dtype=float).ravel()
-        return arr[np.isfinite(arr) & (arr > 0)]
-
-    in_range = (wave >= xlim[0]) & (wave <= xlim[1])
-    spec = positive(np.asarray(spectrum, dtype=float)[..., in_range])
-    phot = [positive(p) for p in points if p is not None]
-    phot = np.concatenate(phot) if phot else np.array([])
-    if not spec.size and not phot.size:
-        return
-    spec_peak = spec.max() if spec.size else phot.max()
-    ymax = 3 * max(spec_peak, phot.max() if phot.size else 0.0)
-    ymin = spec_peak / dynamic_range
-    if phot.size:
-        ymin = min(ymin, 0.5 * phot.min())
-    ax.set_ylim(ymin, ymax)
+def _spectrum_getter(key, wave_aa, dustfree=False):
+    """µJy spectrum ``key`` of an SED (its dust-free version) on ``wave_aa``."""
+    def get(s):
+        src = s.get("dustfree", {}) if dustfree else s
+        if key not in src:
+            return None
+        v = np.asarray(src[key], dtype=float) * MAGGIE_TO_UJY
+        w = np.asarray(s["wavelength"], dtype=float)
+        if w.shape == wave_aa.shape and np.array_equal(w, wave_aa):
+            return v
+        return np.interp(wave_aa, w, v, left=np.nan, right=np.nan)
+    return get
 
 
-def _warn_inconsistent():
-    warnings.warn(
-        "Observed photometry and the intrinsic, PSF-uncorrected model "
-        "photometry use different spatial responses; comparison is "
-        "inconsistent.", UserWarning, stacklevel=3)
+def _phot_getter(kind):
+    """µJy model photometry: ``"model"`` (``phot_model``, comparable with the
+    data; a bare dict's ``phot``) or ``"intrinsic"`` (``phot_intrinsic``)."""
+    def get(s):
+        if kind == "model":
+            v = s.get("phot_model")
+            if v is None and "phot_intrinsic" not in s:
+                v = s.get("phot")
+        else:
+            v = s.get("phot_intrinsic")
+        return None if v is None else np.asarray(v, dtype=float) * MAGGIE_TO_UJY
+    return get
 
 
-def plot_sed(sed=None, samples=None, ax=None, residual_ax=None,
-             wave_range=None, label=None, *, weights=None, best_fit=None,
-             N_samples=None, seed=None, psf_uncorrected=False, apply_psf=None,
-             filters=None, show_filters=True, bandpass_position="top", bandpass_ax=None,
-             zred=None, show_lines=True, dynamic_range=1e3):
-    """Plot a pixel or aperture SED with model and observed photometry.
-
-    The figure follows :func:`spased.plotting.reports.plot_observed_sed`:
-    observed-frame wavelength in µm, flux density in µJy, one colour per band
-    (bandpass, observed point and model box), band names, and the bandpasses
-    in a strip (by default above the SED, hanging from the top); the
-    wavelength axis is logarithmic. The observed photometry is the SED's own
-    (an aperture SED has it, a pixel SED does not); the residual panel is
-    drawn only when it is there.
-
-    The model is drawn as a single spectrum over the full wavelength range:
-    the best fit, or the pointwise posterior median, with a shaded 16–84%
-    band and ``N_samples`` randomly chosen draws. This is always the
-    physical pixel or aperture sum (no PSF), with no wavelength-dependent
-    correction to force it through photometry.
-    The aperture is assumed to contain the PSF spread; ``apply_psf`` selects
-    only the photometry and residuals. Filter integration of a best-fit
-    spectrum gives its intrinsic model photometry. A pointwise posterior
-    median need not integrate to the median photometry, because medians do
-    not commute with integration.
-
-    Parameters
-    ----------
-    sed : dict, optional
-        Scene SED (:meth:`~spased.models.ScenePrediction.pixel_sed` or
-        :meth:`~spased.models.ScenePrediction.aperture_sed`), or a
-        dictionary supplying observations and display metadata. With samples,
-        this does not imply a best fit.
-    samples : sequence of dict, optional
-        SEDs evaluated at posterior draws. All draws determine the 16/50/84
-        percentiles of the spectrum and photometry, with ``weights``.
-    weights : array, optional
-        Posterior weight of each draw (unequal after combining regions);
-        None: equal weights. Percentiles are weighted and displayed draws
-        are chosen in proportion to their weights.
-    ax, residual_ax : matplotlib Axes, optional
-        Existing axes. All needed are created when ``ax`` is None; the
-        residual panel is drawn only with observed photometry.
-    wave_range : pair of float, optional
-        Observed-frame wavelength limits in µm. Default: where the filters
-        transmit, 10% wider at each end.
-    label : str, optional
-        Plot title, defaulting to the pixel and aperture radius.
-    best_fit : dict, optional
-        SED to draw as the center instead of the sample median.
-    N_samples : int or None
-        Number of randomly chosen draw spectra to display; None displays all
-        and 0 none. The percentiles always use all samples.
-    seed : int, optional
-        Seed for choosing the displayed draws.
-    apply_psf : bool or None
-        Draw PSF-matched (True) or intrinsic (False) model photometry.
-        The spectrum always retains its physical aperture sum.
-        None follows the SED's ``apply_psf`` entry, else uses
-        ``phot_model`` when present. Intrinsic photometry compared with
-        observed aperture data triggers a warning.
-    psf_uncorrected : bool
-        Legacy alias for ``apply_psf=False``.
-    filters : sequence of sedpy filters or names, optional
-        Throughput curves; defaults to ``filters`` or ``filter_names`` in sed.
-    show_filters : bool
-        Draw the filter curves in a strip (when ``ax`` is given: in
-        ``bandpass_ax``, if given).
-    bandpass_position : {"top", "bottom"}
-        The strip above the SED (upside down) or below everything.
-    bandpass_ax : matplotlib Axes, optional
-        Existing axes for the filter curves, used with ``ax``.
-    zred : float, optional
-        Redshift for emission-line markers; defaults to sed's ``zred``.
-    show_lines : bool
-        Whether to mark diagnostic emission lines.
-    dynamic_range : float
-        Lower flux limit is the spectrum peak divided by this value (lowered
-        further if needed to show all photometry).
-
-    Returns
-    -------
-    ax, residual_ax : matplotlib Axes
-        ``residual_ax`` is None when observed photometry is unavailable.
-    """
-    samples = list(samples) if samples is not None else []
-    if sed is None and best_fit is None and not samples:
-        raise ValueError("provide sed, samples, or best_fit")
-    base = sed if sed is not None else best_fit if best_fit is not None else samples[0]
-    model = best_fit if best_fit is not None else samples[0] if samples else base
-    display_base = {**model, **base}
-    wave = _source_wave(model, "spectrum")
-    fwave = np.asarray(display_base.get("filter_wavelength", []), dtype=float) * _AA_TO_UM
-    xlim = _wave_range(display_base, filters, wave, wave_range)
-    apply_psf = _resolve_apply_psf(model, base, apply_psf, psf_uncorrected)
-    has_obs = ("phot_obs" in display_base and "phot_unc" in display_base and
-               fwave.size > 0)
-    if has_obs and not apply_psf:
-        _warn_inconsistent()
-    if ax is None:
-        _, ax, panels, bandpass_ax = _sed_figure(int(has_obs), bandpasses=show_filters,
-                                                 bandpass_position=bandpass_position)
-        residual_ax = panels[0] if has_obs else None
-    panels = [residual_ax] if has_obs and residual_ax is not None else []
-    ax.set_xscale("log")
-
-    center_name = "best fit" if best_fit is not None else (
-        "posterior median" if samples else "model")
-    kind = (" (aperture sum)" if display_base.get("sed_kind") == "aperture"
-            else "")
-    if weights is not None and len(np.asarray(weights)) != len(samples):
-        raise ValueError(f"{len(np.asarray(weights))} weights for {len(samples)} draws")
-    _draw_curves(ax, samples, _draw_indices(samples, N_samples, seed, weights),
-                 "spectrum", "0.5", "posterior draws")
-    spectrum, spec_low, spec_high = _spectrum_summary(
-        model, samples, best_fit, "spectrum", wave, weights)
-    if spec_low is not None:
-        ax.fill_between(wave, spec_low, spec_high, color="k", alpha=0.25,
-                        lw=0, label="16–84%")
-    ax.plot(wave, spectrum, color="k", lw=1.0,
-            label=f"{center_name} spectrum{kind}")
-
-    limits = []
-    phot = None
-    band_colors = _band_colors(fwave)
-    if fwave.size:
-        phot, phot_low, phot_high = _phot_summary(
-            model, samples, best_fit, lambda s: _model_phot(s, apply_psf), weights)
-        _plot_band_phot(ax, fwave, phot, phot_low, phot_high, band_colors,
-                        f"{center_name} photometry"
-                        + (" (PSF-matched)" if apply_psf else ""))
-        limits += [phot, phot_low, phot_high]
-    if has_obs:
-        observed, uncertainty, good = _observed(display_base, fwave)
-        _plot_observed(ax, fwave, observed, uncertainty, good, band_colors,
-                       _band_names(display_base, fwave.size))
-        limits += [observed[good], (observed + uncertainty)[good]]
-        if residual_ax is not None:
-            _plot_residuals(residual_ax, fwave, observed, uncertainty, good,
-                            phot, band_colors, phot_low, phot_high)
-    elif residual_ax is not None:
-        residual_ax.set_visible(False)
-
-    ax.set_yscale("log")
-    ax.set_xlim(*xlim)
-    _set_ylim(ax, wave, spectrum, xlim, dynamic_range, limits)
-    if show_filters and bandpass_ax is not None:
-        _plot_bandpasses(bandpass_ax, display_base, filters,
-                         upside_down=bandpass_position == "top")
-    if show_lines:
-        _plot_lines(ax, display_base.get("zred") if zred is None else zred, xlim)
-    _finish_sed_axes(ax, panels, bandpass_ax if show_filters else None,
-                     bandpass_position=bandpass_position)
-    title = _title(display_base) if label is None else label
-    if title is not None:
-        ax.set_title(title)
-    ax.legend(fontsize=8)
-    return ax, residual_ax if has_obs else None
+def _component_phot_getter(key):
+    def get(s):
+        v = (s.get("component_phot") or {}).get(key)
+        return None if v is None else np.asarray(v, dtype=float) * MAGGIE_TO_UJY
+    return get
 
 
-# ModelComponents emitter class -> color, linestyle, linewidth
-_EMITTER_STYLES = {
-    "SSPStars": ("C1", "-", 1.0),
-    "SpeculatorContinuum": ("C1", "-", 1.0),
-    "YoungStars": ("C0", "-", 0.8),
-    "NebularContinuum": ("C4", "--", 0.8),
-    "NebularLines": ("C4", "-", 0.6),
-    "AGNDisk": ("C2", "-", 1.0),
-    "QSOGenAGN": ("C2", "-", 1.0),
-    "AGNLines": ("C2", ":", 0.8),
-    "AGNTorus": ("darkgreen", "--", 1.0),
-    "DustEmission": ("darkred", "--", 1.2),
-}
-_FALLBACK_COLORS = ("C3", "C5", "C6", "C8", "C9", "C7", "C0")
-_TOTAL_STYLE = ("total", "k", "-", 1.2, "total")
+def _per_component(values, what, names, chosen, matches):
+    """``{name: value}`` from a dict keyed like ``components`` (names or
+    classes), or from a sequence with one value per plotted component (in the
+    order of ``components``) or per component of the SED (in model order)."""
+    if values is None:
+        return {}
+    if isinstance(values, dict):
+        return {n: v for n in chosen for sel, v in values.items() if matches(sel, n)}
+    if isinstance(values, str):
+        raise TypeError(f"{what} must be a dict or a sequence, not a string")
+    values = list(values)
+    if len(values) == len(chosen):
+        return dict(zip(chosen, values))
+    if len(values) == len(names):
+        return dict(zip(names, values))
+    raise ValueError(f"{len(values)} {what} for {len(chosen)} plotted components "
+                     f"({len(names)} in the SED: {names})")
 
 
-def _component_styles(sed, components, component_colors):
-    """``(key, color, ls, lw, label)`` of the total and each component to draw.
-
-    The SED lists its emitting components in ``components``. ``components``
-    selects by name or emitter class, given as a name or the class itself;
-    None selects every component.
-    """
+def _select_components(sed, components, component_labels, component_colors):
+    """``[(key, label, color)]`` of the components to draw (color None: by
+    brightness). ``components`` selects by name or emitter class (a name or
+    the class itself), in its order; None: all, in model order."""
     types = dict(sed.get("component_types", {}))
     names = list(sed.get("components", []))
     counts = {}
     for name in names:
-        cls = types.get(name, name)
-        counts[cls] = counts.get(cls, 0) + 1
-    fallback = iter(_FALLBACK_COLORS * max(len(names), 1))
-    styled, styles = set(), []
-    for name in names:
-        cls = types.get(name, name)
-        if cls in _EMITTER_STYLES and cls not in styled:
-            color, ls, lw = _EMITTER_STYLES[cls]
-        else:
-            color, ls, lw = next(fallback), "-", 1.0
-        styled.add(cls)
-        label = cls if counts[cls] == 1 else f"{cls} ({name})"
-        styles.append((name, color, ls, lw, label))
+        counts[types.get(name, name)] = counts.get(types.get(name, name), 0) + 1
 
     def matches(selector, key):
         if isinstance(selector, type):
             selector = selector.__name__
         return selector == key or selector == types.get(key)
 
+    chosen = names
     if components is not None:
-        selectors = ([components] if isinstance(components, (str, type))
-                     else list(components))
-        missing = [sel for sel in selectors
-                   if not any(matches(sel, style[0]) for style in styles)]
+        selectors = [components] if isinstance(components, (str, type)) else list(components)
+        missing = [s for s in selectors if not any(matches(s, n) for n in names)]
         if missing:
-            available = [f"{key} ({types[key]})" if key in types else key
-                         for key, *_ in styles]
-            raise ValueError(f"components {missing} are not in this SED; "
-                             f"available: {available}")
-        styles = [style for style in styles
-                  if any(matches(sel, style[0]) for sel in selectors)]
-    if component_colors:
-        styles = [
-            (key, next((c for sel, c in component_colors.items()
-                        if matches(sel, key)), color), ls, lw, label)
-            for key, color, ls, lw, label in styles]
-    return [_TOTAL_STYLE, *styles]
+            available = [f"{n} ({types[n]})" if n in types else n for n in names]
+            raise ValueError(f"components {missing} are not in this SED; available: {available}")
+        chosen = list(dict.fromkeys(n for s in selectors for n in names if matches(s, n)))
+    labels = _per_component(component_labels, "component_labels", names, chosen, matches)
+    colors = _per_component(component_colors, "component_colors", names, chosen, matches)
+    out = []
+    for name in chosen:
+        cls = types.get(name, name)
+        default = cls if counts[cls] == 1 else f"{cls} ({name})"
+        out.append((name, labels.get(name, default), colors.get(name)))
+    return out
 
 
-def plot_sed_breakdown(sed=None, ax=None, residual_ax=None,
-                       wave_range=None, dynamic_range=1e4,
-                       label=None, *, components=None,
-                       component_colors=None, samples=None, weights=None,
-                       best_fit=None, N_samples=None, seed=None,
-                       psf_uncorrected=False, apply_psf=None,
-                       show_component_phot=False, filters=None,
-                       show_filters=True, bandpass_position="top", bandpass_ax=None,
-                       zred=None, show_lines=True, show_dustfree=None):
-    """Plot a pixel or aperture SED split into its emitting components.
-
-    The layout and units follow :func:`plot_sed` (µm, µJy, band colours and
-    names, the bandpass strip; residuals only with observed photometry).
-
-    The components are the spectral model's emitters (``SSPStars``,
-    ``NebularLines``, ``QSOGenAGN``, ``DustEmission``, ...), each after all
-    stages (dust attenuation, IGM); they sum to the total. Every curve is a
-    single spectrum: the best fit or the pointwise posterior median, with its
-    16–84% band in the component's colour; ``N_samples`` randomly chosen
-    draws of the total are also shown. Spectra are the physical pixel or
-    aperture sums (no PSF); ``apply_psf`` selects only the photometry.
-    Observed photometry, model photometry of the total and the residual
-    panel follow :func:`plot_sed`.
-
-    Parameters
-    ----------
-    sed : dict or list of dict, optional
-        :meth:`~spased.models.ScenePrediction.pixel_sed` or
-        :meth:`~spased.models.ScenePrediction.aperture_sed` output; with
-        samples it is not treated as a best fit. A list is taken as
-        ``samples``.
-    ax, residual_ax : matplotlib Axes, optional
-        Existing axes; all needed are created when ``ax`` is None.
-        ``residual_ax`` shows chi residuals of the total photometry when
-        observed photometry is present (with samples, each with the model's
-        16-84% range in chi units as an error bar in its band colour).
-    wave_range : pair of float, optional
-        Observed-frame wavelength limits in µm. Default: where the filters
-        transmit, 10% wider at each end.
-    dynamic_range : float
-        Lower flux limit is the total spectrum peak divided by this value.
-    label : str, optional
-        Plot title; defaults to pixel and aperture radius.
-    components : str, type or sequence of them, optional
-        Components to draw besides the total: component names
-        (``"agn_disk"``, ``"stellar"``) or emitter classes, by name
-        (``"AGNDisk"``, ``"SSPStars"``) or as the class itself. A class
-        selects every emitter of that class. None (default) draws all; an
-        empty list draws none.
-    component_colors : dict, optional
-        Colours overriding the defaults, keyed like ``components``.
-    samples : sequence of dict, optional
-        SEDs at posterior draws, used for the 16/50/84 percentiles of every
-        component and of the photometry.
-    weights : array, optional
-        Posterior weight of each draw (None: equal weights).
-    best_fit : dict, optional
-        Explicit center instead of the posterior median.
-    N_samples : int or None
-        Number of randomly chosen draws of the total to display; None
-        displays all. Percentiles always use all samples.
-    seed : int, optional
-        Seed for choosing the displayed draws.
-    apply_psf : bool or None
-        Draw PSF-matched (True) or intrinsic (False) model photometry.
-        None follows the SED's ``apply_psf`` entry.
-    psf_uncorrected : bool
-        Legacy alias for ``apply_psf=False``.
-    show_component_phot : bool
-        Also mark the model photometry of each component.
-    filters : sequence of sedpy filters or names, optional
-        Throughput curves; defaults to the SED's filters.
-    show_filters : bool
-        Draw the filter curves in a strip (when ``ax`` is given: in
-        ``bandpass_ax``, if given).
-    bandpass_position : {"top", "bottom"}
-        The strip above the SED (upside down) or below everything.
-    bandpass_ax : matplotlib Axes, optional
-        Existing axes for the filter curves, used with ``ax``.
-    zred : float, optional
-        Redshift for emission-line markers; defaults to the SED's zred.
-    show_lines : bool
-        Whether to mark diagnostic emission lines.
-    show_dustfree : bool or None
-        Draw each component's spectrum without dust attenuation as a dashed
-        line in its colour (from ``predict_scene(..., include_dustfree=True)``;
-        the center only, no band). None: when the SED has them.
-
-    Returns
-    -------
-    ax, residual_ax : matplotlib Axes
-        ``residual_ax`` is None without observed photometry.
-    """
+def _scene_view(sed, samples, best_fit, weights, *, components, component_labels,
+                component_colors, show_component_phot, rest_frame, zred, filters,
+                N_samples, seed, label):
+    """The figure content of a scene SED (or of draws of it)."""
     if isinstance(sed, (list, tuple)):
         if samples is not None:
             raise ValueError("pass the draws either as sed or as samples")
@@ -713,111 +757,243 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None,
         raise ValueError("provide sed, samples, or best_fit")
     if weights is not None and len(np.asarray(weights)) != len(samples):
         raise ValueError(f"{len(np.asarray(weights))} weights for {len(samples)} draws")
+    w = normalize_weights(weights, len(samples)) if samples else None
     base = sed if sed is not None else best_fit if best_fit is not None else samples[0]
-    model = best_fit if best_fit is not None else samples[0] if samples else base
-    display_base = {**model, **base}
-    wave = _source_wave(model)
-    fwave = np.asarray(display_base.get("filter_wavelength", []), dtype=float) * _AA_TO_UM
-    wave_range = _wave_range(display_base, filters, wave, wave_range)
-    apply_psf = _resolve_apply_psf(model, base, apply_psf, psf_uncorrected)
-    has_obs = ("phot_obs" in display_base and "phot_unc" in display_base and
-               fwave.size > 0)
-    if has_obs and not apply_psf:
-        _warn_inconsistent()
-    if ax is None:
-        # wider and taller than the observed SED: many curves and a long legend
-        _, ax, panels, bandpass_ax = _sed_figure(int(has_obs), bandpasses=show_filters,
-                                                 width=9.0, main_height=3.6,
-                                                 bandpass_position=bandpass_position)
-        residual_ax = panels[0] if has_obs else None
-    panels = [residual_ax] if has_obs and residual_ax is not None else []
-    ax.set_xscale("log")
+    center = best_fit if best_fit is not None else samples[0] if samples else base
+    meta = {**center, **base}
+    seds = [center, *samples]
 
-    center_name = "best fit" if best_fit is not None else (
-        "posterior median" if samples else "model")
-    seds = [model, *samples]
-    _draw_curves(ax, samples, _draw_indices(samples, N_samples, seed, weights),
-                 "total", "0.5", "posterior draws (total)")
-    limits = []
-    total = None
-    drew_dustfree = False
-    for key, color, ls, lw, name in _component_styles(
-            display_base, components, component_colors):
-        if not all(key in s for s in seds):
-            continue
-        center, low, high = _spectrum_summary(model, samples, best_fit, key, wave,
-                                              weights)
-        if low is not None:
-            ax.fill_between(wave, low, high, color=color, lw=0,
-                            alpha=0.25 if key == "total" else 0.15)
-        total_label = (f"{center_name} total"
-                       + (" (aperture sum)"
-                          if display_base.get("sed_kind") == "aperture" else ""))
-        ax.plot(wave, center, color=color, ls=ls, lw=lw,
-                label=total_label if key == "total" else name)
-        dustfree = [s.get("dustfree", {}) for s in seds]
-        draw_df = (all(key in d for d in dustfree) if show_dustfree is None
-                   else bool(show_dustfree))
-        if draw_df:
-            if not all(key in d for d in dustfree):
-                raise ValueError(f"no dust-free spectrum of {key!r}: predict with "
-                                 "include_dustfree=True")
-            df_center, _, _ = _spectrum_summary(
-                {"wavelength": model["wavelength"], key: dustfree[0][key]},
-                [{"wavelength": s["wavelength"], key: d[key]} for s, d in zip(samples, dustfree[1:])],
-                None if best_fit is None else {"wavelength": model["wavelength"],
-                                               key: dustfree[0][key]},
-                key, wave, weights)
-            ax.plot(wave, df_center, color=color, ls="--", lw=0.8, alpha=0.8)
-            drew_dustfree = True
-        if key == "total":
-            total = center
-        elif show_component_phot and fwave.size:
-            point, low, high = _phot_summary(
-                model, samples, best_fit,
-                lambda s, key=key: _component_phot(s, key, apply_psf), weights)
-            if point is not None:
-                _plot_model_phot(ax, fwave, point, low, high, color,
-                                 f"{name} photometry", ".")
+    z_src = zred if zred is not None else meta.get("zred")
+    if rest_frame:
+        if z_src is None:
+            raise ValueError("a rest-frame plot needs a redshift: pass zred, or rest_frame=False")
+        if zred is None and len({float(s["zred"]) for s in seds if "zred" in s}) > 1:
+            raise ValueError("the draws have different redshifts: pass zred (the frame to "
+                             "show) or rest_frame=False")
+    z_frame = float(z_src) if rest_frame else 0.0
+    view = _View(frame="Rest" if rest_frame else "Observed", z_frame=z_frame,
+                 zred=None if z_src is None else float(z_src),
+                 title=_title(meta) if label is None else label)
 
-    if drew_dustfree:
-        ax.plot([], [], color="0.3", ls="--", lw=0.8, label="without dust attenuation")
-    phot = phot_low = phot_high = None
-    band_colors = _band_colors(fwave)
-    if fwave.size:
-        phot, phot_low, phot_high = _phot_summary(
-            model, samples, best_fit,
-            lambda s: _component_phot(s, "total", apply_psf), weights)
-        if phot is not None:
-            _plot_band_phot(ax, fwave, phot, phot_low, phot_high,
-                            band_colors, f"{center_name} photometry"
-                            + (" (PSF-matched)" if apply_psf else ""))
-            limits += [phot, phot_low, phot_high]
-    if has_obs:
-        observed, uncertainty, good = _observed(display_base, fwave)
-        _plot_observed(ax, fwave, observed, uncertainty, good, band_colors,
-                       _band_names(display_base, fwave.size))
-        limits += [observed[good], (observed + uncertainty)[good]]
-        if residual_ax is not None and phot is not None:
-            _plot_residuals(residual_ax, fwave, observed, uncertainty, good,
-                            phot, band_colors, phot_low, phot_high)
-    elif residual_ax is not None:
-        residual_ax.set_visible(False)
+    if "wavelength" in center:
+        wave_aa = np.asarray(center["wavelength"], dtype=float)
+        view.wave = wave_aa * _AA_TO_UM / (1 + z_frame)
+        chosen = _select_components(meta, components, component_labels, component_colors)
+        centre_name = (" (best fit)" if best_fit is not None else
+                       " (median)" if samples else "")
+        total = ("Total" if chosen else "Model") + centre_name
+        for key, name, color in [("total", total, "k"), *chosen]:
+            get = _spectrum_getter(key, wave_aa)
+            s = _summary(center, samples, best_fit, w, get)
+            if s is None:
+                if key == "total":
+                    raise ValueError("the SED has no total spectrum")
+                continue
+            df = _summary(center, samples, best_fit, w, _spectrum_getter(key, wave_aa, True))
+            curve = _Curve(name, *s, dustfree=None if df is None else df[0], color=color)
+            if key == "total":
+                view.total = curve
+                continue
+            if show_component_phot:
+                curve.phot = _summary(center, samples, best_fit, w, _component_phot_getter(key))
+            view.components.append(curve)
+        get_total = _spectrum_getter("total", wave_aa)
+        view.draws = [get_total(samples[i]) for i in _draw_indices(samples, N_samples, seed, w)]
 
-    ax.set_yscale("log")
-    ax.set_xlim(*wave_range)
-    if total is not None:
-        _set_ylim(ax, wave, total, wave_range, dynamic_range, limits)
-    if show_filters and bandpass_ax is not None:
-        _plot_bandpasses(bandpass_ax, display_base, filters,
-                         upside_down=bandpass_position == "top")
-    if show_lines:
-        _plot_lines(ax, display_base.get("zred") if zred is None else zred,
-                    wave_range)
-    _finish_sed_axes(ax, panels, bandpass_ax if show_filters else None,
-                     bandpass_position=bandpass_position)
-    title = _title(display_base) if label is None else label
-    if title is not None:
-        ax.set_title(title)
-    ax.legend(fontsize=7, ncol=2, loc="lower right", framealpha=0.8)
-    return ax, residual_ax if has_obs else None
+    fwave = meta.get("filter_wavelength")
+    if fwave is not None and len(fwave):
+        view.fwave = np.asarray(fwave, dtype=float) * _AA_TO_UM / (1 + z_frame)
+        for kind in ("model", "intrinsic"):
+            s = _summary(center, samples, best_fit, w, _phot_getter(kind))
+            if s is not None:
+                view.phot[kind] = s
+        if "phot_obs" in meta and "phot_unc" in meta:
+            view.obs = (np.asarray(meta["phot_obs"], dtype=float) * MAGGIE_TO_UJY,
+                        np.asarray(meta["phot_unc"], dtype=float) * MAGGIE_TO_UJY)
+    view.filters = _filter_objects(meta, filters)
+    view.names = _band_names(view.filters, None if filters is not None
+                             else meta.get("filter_names"))
+    return view
+
+
+def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, label=None, *,
+                       components=None, component_labels=None, component_colors=None,
+                       samples=None, weights=None, best_fit=None, N_samples=0, seed=None,
+                       photometry=None, show_component_phot=False, rest_frame=True, zred=None,
+                       filters=None, show_filters=True, bandpass_ax=None, show_dustfree=None,
+                       xscale="linear", ymin=None, ymax=None, show_lines=False,
+                       show_key=True):
+    """Plot a pixel or aperture SED split into its emitting components.
+
+    The style is described in the module docstring. The components are the
+    spectral model's emitters (``SSPStars``, ``NebularLines``,
+    ``QSOGenAGN``, ``DustEmission``, ...), each after all stages (dust
+    attenuation, IGM); they sum to the total. Spectra are the physical pixel
+    or aperture sums (no PSF). With draws, every curve is the pointwise
+    median (or ``best_fit``) with its 16–84% band; a pointwise median is not
+    the spectrum of one parameter vector, and it need not integrate to the
+    median photometry.
+
+    Parameters
+    ----------
+    sed : dict or list of dict, optional
+        :meth:`~spased.models.ScenePrediction.pixel_sed` or
+        :meth:`~spased.models.ScenePrediction.aperture_sed` output (with
+        samples it gives the observations and labels, not the center). A list
+        is taken as ``samples``.
+    ax, residual_ax : matplotlib Axes, optional
+        Existing axes; a figure with every panel needed is created when
+        ``ax`` is None.
+    wave_range : pair of float, optional
+        Wavelength limits in µm, in the plotted frame. Default: where the
+        filters transmit, widened by 3% of that span at each end.
+    label : str, optional
+        Title; default the aperture or pixel.
+    components : str, type or sequence of them, optional
+        Components to draw besides the total: component names
+        (``"agn_disk"``, ``"stellar"``) or emitter classes, by name
+        (``"AGNDisk"``, ``"SSPStars"``) or as the class itself (every emitter
+        of that class). None: all; ``[]``: none (as :func:`plot_sed`).
+    component_labels, component_colors : dict or sequence, optional
+        Key labels and colours replacing the defaults (class names; colours
+        ranked by brightness): a dict keyed like ``components`` (only those
+        listed change), or a sequence with one entry per plotted component
+        (in the order of ``components``) or per component of the SED (in
+        model order, ``sed["components"]``).
+    samples : sequence of dict, optional
+        The SED at posterior draws: medians and 16–84% bands of every curve
+        and of the model photometry.
+    weights : array, optional
+        Posterior weight of each draw (None: equal).
+    best_fit : dict, optional
+        SED drawn as the center instead of the median.
+    N_samples : int or None
+        Number of randomly chosen draws of the total to draw as thin lines
+        (None: all). The percentiles always use every draw.
+    seed : int, optional
+        Seed for choosing those draws.
+    photometry : str or sequence of str, optional
+        Photometry to show among ``"obs"`` (observed), ``"model"``
+        (``phot_model``: PSF-matched, comparable with the data) and
+        ``"intrinsic"`` (``phot_intrinsic``: no PSF). None: all the SED has.
+        Residuals need ``"obs"`` and ``"model"``.
+    show_component_phot : bool
+        Also mark each component's model photometry (small dots in its
+        colour).
+    rest_frame : bool
+        Rest-frame wavelengths (default; at the SED's ``zred``, or ``zred``).
+        Fluxes are the observed ones either way.
+    zred : float, optional
+        Redshift of the rest frame and of the line markers; default the
+        SED's.
+    filters : sequence of sedpy filters or names, optional
+        Bandpasses for the strip; default the SED's.
+    show_filters : bool
+        Draw the bandpass strip (in ``bandpass_ax`` when ``ax`` is given).
+    bandpass_ax : matplotlib Axes, optional
+        Existing axes for the bandpasses, with ``ax``.
+    show_dustfree : bool or None
+        Draw each curve without dust attenuation, dashed (from
+        ``predict_scene(..., include_dustfree=True)``; the center only).
+        None: when the SED has them.
+    xscale : {"linear", "log"}
+        Wavelength axis scale.
+    ymin, ymax : float, optional
+        Flux limits [µJy], replacing the default ones: from the attenuated
+        total in range, ``lo dy^0.11 .. hi dy^0.09`` (``dy = hi / lo``;
+        ``lo`` at least 0.1% of ``hi``). Curves and photometry left outside
+        are listed in a printed note.
+    show_lines : bool
+        Mark diagnostic emission lines.
+    show_key : bool
+        Draw the keys: curves to the right of the axes, photometry in the top
+        left corner.
+
+    Returns
+    -------
+    ax, residual_ax : matplotlib Axes
+        ``residual_ax`` is None without residuals; the figure is
+        ``ax.figure``.
+    """
+    view = _scene_view(sed, samples, best_fit, weights, components=components,
+                       component_labels=component_labels, component_colors=component_colors,
+                       show_component_phot=show_component_phot, rest_frame=rest_frame,
+                       zred=zred, filters=filters, N_samples=N_samples, seed=seed, label=label)
+    _, ax, residual_ax, _ = _render(
+        view, ax=ax, residual_ax=residual_ax, bandpass_ax=bandpass_ax,
+        show_filters=show_filters, photometry=photometry, show_dustfree=show_dustfree,
+        show_component_phot=show_component_phot, wave_range=wave_range, xscale=xscale,
+        ymin=ymin, ymax=ymax, show_lines=show_lines, show_key=show_key)
+    return ax, residual_ax
+
+
+def plot_sed(sed=None, samples=None, ax=None, residual_ax=None, wave_range=None, label=None,
+             *, weights=None, best_fit=None, N_samples=0, seed=None, photometry=None,
+             rest_frame=True, zred=None, filters=None, show_filters=True, bandpass_ax=None,
+             show_dustfree=None, xscale="linear", ymin=None, ymax=None, show_lines=False,
+             show_key=True):
+    """Plot a pixel or aperture SED: the total spectrum (with its 16–84% band
+    when ``samples`` are given), the photometry and the residuals, in the
+    style of the module docstring. :func:`plot_sed_breakdown` with no
+    components; the parameters are the same.
+
+    Returns
+    -------
+    ax, residual_ax : matplotlib Axes
+        ``residual_ax`` is None without residuals.
+    """
+    return plot_sed_breakdown(
+        sed, ax=ax, residual_ax=residual_ax, wave_range=wave_range,
+        label=label, components=[], samples=samples,
+        weights=weights, best_fit=best_fit, N_samples=N_samples, seed=seed,
+        photometry=photometry, rest_frame=rest_frame, zred=zred, filters=filters,
+        show_filters=show_filters, bandpass_ax=bandpass_ax, show_dustfree=show_dustfree,
+        xscale=xscale, ymin=ymin, ymax=ymax, show_lines=show_lines, show_key=show_key)
+
+
+# ---------------------------------------------------------------------------
+# Array inputs: observed photometry and the pipeline's summaries
+# ---------------------------------------------------------------------------
+
+def _array_view(wave_aa, filters, names, zred, title):
+    z = 0.0 if zred is None else float(zred)
+    filters = list(filters)
+    return _View(frame="Observed" if zred is None else "Rest", z_frame=z, zred=zred,
+                 fwave=np.asarray(wave_aa, dtype=float) * _AA_TO_UM / (1 + z),
+                 filters=filters, names=_band_names(filters, names), title=title)
+
+
+def plot_observed_sed(wave_aa, flux, sigma, filters, names, zred=None, title=None,
+                      xscale="linear", ymin=None, ymax=None):
+    """Observed photometry (maggies; µJy on the plot, 1σ error bars) at the
+    bands' effective wavelengths ``wave_aa`` [Å], with the bandpasses on top;
+    observed frame, or rest frame at ``zred``. No model. Returns the figure."""
+    view = _array_view(wave_aa, filters, names, zred, title)
+    view.obs = (np.asarray(flux, dtype=float) * MAGGIE_TO_UJY,
+                np.asarray(sigma, dtype=float) * MAGGIE_TO_UJY)
+    return _render(view, xscale=xscale, ymin=ymin, ymax=ymax)[0]
+
+
+def plot_sed_fit(wave_aa, filters, names, obs_flux, obs_sigma, spectrum_wave=None,
+                 spectrum_q=None, phot_q=None, title=None, center_label="posterior median",
+                 band_label="16–84%", zred=None, xscale="linear", ymin=None, ymax=None):
+    """An SED fit from summaries: observed photometry, the model spectrum
+    (``spectrum_q``: 16/50/84 rows, or one row for a point model, maggies on
+    ``spectrum_wave`` [Å]), the model photometry (``phot_q`` likewise; open
+    squares) and the residuals of its median (or point) values. Observed
+    frame, or rest frame at ``zred``. A pointwise median spectrum is not the
+    spectrum of one parameter vector; model photometry comes from each draw,
+    not from the median spectrum. Returns the figure."""
+    view = _array_view(wave_aa, filters, names, zred, title)
+    view.obs = (np.asarray(obs_flux, dtype=float) * MAGGIE_TO_UJY,
+                np.asarray(obs_sigma, dtype=float) * MAGGIE_TO_UJY)
+    if spectrum_q is not None:
+        sq = np.atleast_2d(np.asarray(spectrum_q, dtype=float)) * MAGGIE_TO_UJY
+        view.wave = np.asarray(spectrum_wave, dtype=float) * _AA_TO_UM / (1 + view.z_frame)
+        q = (sq[1], sq[0], sq[2]) if len(sq) == 3 else (sq[0], None, None)
+        view.total = _Curve(center_label[:1].upper() + center_label[1:], *q)
+        view.band_label = band_label
+    if phot_q is not None:
+        pq = np.atleast_2d(np.asarray(phot_q, dtype=float)) * MAGGIE_TO_UJY
+        view.phot["model"] = (pq[1], pq[0], pq[2]) if len(pq) == 3 else (pq[0], None, None)
+    return _render(view, xscale=xscale, ymin=ymin, ymax=ymax)[0]
