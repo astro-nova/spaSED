@@ -1,0 +1,76 @@
+Kriek & Conroy (2013)
+=====================
+
+The Calzetti curve tilted by a power law, with a 2175 Å bump whose strength
+follows the tilt. The Prospector-α curve (FSPS ``dust_type=4``).
+
+Create
+------
+
+.. code-block:: python
+
+   DustAttenuation("kc13")
+
+Curve shape
+-----------
+
+The :doc:`screens` set the optical depth and which light crosses it.
+These parameters change the wavelength dependence of the diffuse screen.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 12 22 7 19 9 14 17
+
+   * - Parameter
+     - Meaning
+     - Default
+     - Suggested prior
+     - Suggested start
+     - Usually
+     - Prospector-α
+   * - ``dust_index``
+     - power-law tilt :math:`\delta`
+     - 0
+     - ``TopHat(mini=-1, maxi=0.4)`` (the Prospector-α range)
+     - −0.3
+     - shared, or fixed at 0
+     - free, ``TopHat(mini=-1, maxi=0.4)``
+
+Physics
+-------
+
+.. math::
+
+   k(\lambda) = \left[k_{\rm Cal}(\lambda) + \frac{E_b\,D(\lambda)}{4.05}\right]
+       \left(\frac{\lambda}{5500\,\text{Å}}\right)^{\delta},
+   \qquad E_b = 0.85 - 1.9\,\delta ,
+
+with :math:`k_{\rm Cal}` the `Calzetti et al. (2000)`_ curve and :math:`D` a
+Drude profile at 2175 Å of width 350 Å. A more negative :math:`\delta`
+steepens the UV attenuation and strengthens the bump; `Kriek & Conroy (2013)`_
+found this correlation in stacked SEDs of galaxies at :math:`0.5 < z < 2`.
+At :math:`\delta = 0` it is the Calzetti curve plus a bump. Values far outside
+the suggested range give curves the relation was not calibrated for.
+
+Original set-up and screens
+---------------------------
+
+Kriek & Conroy measured the curve as the average attenuation of the
+*integrated* light of galaxies, one curve in front of all the stars.
+Prospector-α (`Leja et al. 2017 <Leja et al. (2017)_>`_) uses it as the
+*diffuse* screen of the two-screen model: stars younger than 10 Myr and their
+nebular emission are also behind a birth-cloud screen, a power law of index
+−1 with :math:`\tau_V` = ``dust_ratio * dust2`` (FSPS ``dust_type=4``).
+
+This is the spaSED default, so ``DustAttenuation("kc13")`` is the Prospector-α
+set-up. Fit ``dust_ratio`` with the Prospector-α prior
+``ClippedNormal(mean=1, sigma=0.3, mini=0, maxi=2)``, shared, or fix it at 1
+(:doc:`birth_cloud`). For the curve as Kriek & Conroy measured it, a single
+screen, fix ``dust_ratio`` at 0:
+
+.. code-block:: python
+
+   DustAttenuation("kc13")
+   # in scene_configs: "dust_ratio": {"init": 0.0}   (fixed: no birth-cloud screen)
+
+References: `Kriek & Conroy (2013)`_; `Noll et al. (2009)`_ for the functional form.

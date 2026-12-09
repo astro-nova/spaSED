@@ -1,0 +1,66 @@
+Fitzpatrick (1999)
+==================
+
+The Milky Way extinction curve as a function of :math:`R_V`, in Fitzpatrick's
+spline-based form.
+
+Create
+------
+
+.. code-block:: python
+
+   DustAttenuation("f99")
+
+Curve shape
+-----------
+
+The :doc:`screens` set the optical depth and which light crosses it.
+These parameters change the wavelength dependence of the diffuse screen.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 12 22 7 19 9 14 17
+
+   * - Parameter
+     - Meaning
+     - Default
+     - Suggested prior
+     - Suggested start
+     - Usually
+     - foreground screen
+   * - ``dust_R_V``
+     - :math:`R_V`
+     - 3.1
+     - illustrative ``TopHat(mini=2, maxi=6)``
+     - 3.1
+     - fixed
+     - 3.1 (Milky Way)
+
+Physics
+-------
+
+`Fitzpatrick (1999)`_ built the curve from the `Fitzpatrick & Massa (1990)`_ UV
+parameterisation joined to a cubic spline through optical and infrared anchor
+points, all depending on :math:`R_V`. Like :doc:`ccm89`, it is an extinction
+curve. It is valid from about 1000 Å to 3.3 µm and clamped outside;
+renormalised so that :math:`\tau(5500\,\text{Å})` equals ``dust2``. The
+coefficients were cross-checked against the ``dust_extinction`` package.
+
+Original set-up and screens
+---------------------------
+
+This is an *extinction* curve, measured towards individual stars in the
+Milky Way: a screen of dust in front of a point source, with the light
+scattered out of the beam counted as lost. It suits dust in front of the
+light, rather than mixed with it.
+
+By default spaSED uses it as the diffuse screen, with the birth-cloud
+screen in front of young stars (:doc:`index`). For a pure foreground
+screen in front of all the light:
+
+.. code-block:: python
+
+   DustAttenuation("f99")
+   # in scene_configs: "dust_ratio": {"init": 0.0}   (fixed: no birth-cloud screen)
+
+Reference: `Fitzpatrick (1999)`_.

@@ -20,7 +20,7 @@ def diagnose_log_posterior(log_posterior_fn, theta_init, model,
         The log posterior function returned by build_log_posterior_fn.
     theta_init : jnp.ndarray
         Initial parameter vector.
-    model : JaxSceneModel
+    model : Model
         The model (used for theta_index to label parameters).
     inverse_mass_matrix : ndarray, optional
         Adapted inverse mass matrix from warmup. If provided, also
@@ -95,13 +95,3 @@ def diagnose_log_posterior(log_posterior_fn, theta_init, model,
         print(f"\nLeapfrog energy conservation (adapted mass matrix):")
         for eps in [0.01, 0.001, 0.0001]:
             _leapfrog_check(eps, inv_mass, "adapted")
-
-    # 5. Check speculator transforms specifically
-    print(f"\nSpeculator transform checks:")
-    for name in ["dust2", "fagn", "agn_tau"]:
-        if name in model.theta_index:
-            vals = theta[model.theta_index[name]]
-            vmin = float(jnp.min(vals))
-            print(f"  {name}: min={vmin:.6e}"
-                  f"{'  *** NEAR ZERO - sqrt gradient singular' if name == 'dust2' and vmin < 0.01 else ''}"
-                  f"{'  *** NEGATIVE - sqrt produces NaN' if name == 'dust2' and vmin < 0 else ''}")

@@ -1,0 +1,498 @@
+"""NRPT with the shared physical kernel (spased.dev.nrpt_physical; design todo/nrpt_shared_kernel.md).
+
+CPU checks: DEO swap acceptance and bookkeeping; round-trip counting on a synthetic index sequence; a known answer on
+the linear-Gaussian grid target of test_scalable_metric (cold-rung means and sds; the box is +-5 sd, so the Gaussian
+moments are exact); exact stop / resume. Tolerances and run lengths are test parameters, not method settings.
+"""
+import numpy as np
+import pytest
+
+from spased.dev.jax_smc2 import SMCStop
+
+from spased.dev import nrpt_physical as nr
+from test_scalable_metric import _linear_grid_target
+
+
+def test_deo_swap_acceptance_and_bookkeeping():
+    betas = np.array([0.0, 0.2, 0.5, 1.0])
+    V = np.array([-1.0, -5.0, -2.0, -3.0])
+    theta = np.arange(8, dtype=np.float32).reshape(4, 2)
+    rep = np.arange(4)
+    rng = np.random.default_rng(0)
+    u = np.random.default_rng(0).uniform(size=3)
+    a = nr._swap(theta.copy(), V.copy(), rep.copy(), betas, 0, rng)
+    # even parity: pairs (0, 1) and (2, 3); acceptance min(1, exp((b_{k+1} - b_k)(V_k - V_{k+1})))
+    p01 = min(1.0, np.exp((0.2 - 0.0) * (-1.0 + 5.0)))
+    p23 = min(1.0, np.exp((1.0 - 0.5) * (-2.0 + 3.0)))
+    np.testing.assert_allclose(a[[0, 2]], [p01, p23])
+    assert np.isnan(a[1])
+    th, Vv, rp = theta.copy(), V.copy(), rep.copy()
+    nr._swap(th, Vv, rp, betas, 0, np.random.default_rng(0))
+    for k, p in ((0, p01), (2, p23)):
+        swapped = u[k] < p
+        assert (rp[k] == k + 1) == swapped and (Vv[k] == V[k + 1]) == swapped
+        np.testing.assert_array_equal(th[k], theta[k + 1] if swapped else theta[k])
+    # a pair that strongly prefers to stay: tiny acceptance
+    a2 = nr._swap(theta.copy(), np.array([0.0, 100.0, 0.0, 0.0]), rep.copy(), betas, 0, np.random.default_rng(1))
+    assert a2[0] < 1e-6
+
+
+def test_round_trip_counting():
+    # 3 rungs (rows: the replica at rung 0, 1, 2 per sweep); replica 0 completes three trips, replica 1 one
+    hist = np.array([[0, 1, 2], [1, 0, 2], [1, 2, 0], [0, 2, 1], [2, 1, 0], [0, 1, 2], [1, 2, 0], [0, 1, 2]])
+    total, per = nr.round_trips(hist, 3)
+    # replica 0: bottom (t0), top (t2), bottom (t3) -> 1; top (t4), bottom (t5) -> 2; top (t6), bottom (t7) -> 3
+    assert per[0] == 3 and per[1] == 1
+    assert total == per.sum()
+
+
+def _small_settings(**kw):
+    base = dict(n_rounds=5, n_chains_initial=5, n_production=300, n_reference=256, batch_size=8, max_collisions=None,
+                keep_every=5, checkpoint_every=10, seed=3)
+    base.update(kw)
+    return nr.NRPTSettings(**base)
+
+
+def test_known_answer_on_the_linear_grid_target():
+    t = _linear_grid_target(tag="lin_nrpt")
+    tr = t["truth"]
+    st = nr.run_nrpt(t, _small_settings(), init_theta=tr["mean"], verbose=0, progress=False)
+    assert st["status"] == "done", st["status"]
+    P = st["prod"]
+    cold = np.stack(P["cold"]).astype(np.float64)                   # every keep_every-th cold state
+    # all production cold states from the summaries would be correlated; the stored ones are thinned
+    m, sd = cold.mean(0), cold.std(0)
+    z = (m - tr["mean"]) / tr["sd"]
+    assert np.all(np.abs(z) < 0.5), z
+    assert np.all((sd / tr["sd"] > 0.6) & (sd / tr["sd"] < 1.5)), sd / tr["sd"]
+    rep = nr.nrpt_report(st, t, verbose=False)
+    assert rep["production_sweeps"] == 300 and np.isfinite(rep["Lambda"])
+    assert len(st["rounds"]) == 5 and st["rounds"][-1]["N_next"] == len(st["betas"])
+    assert st["betas"][0] == 0.0 and st["betas"][-1] == 1.0 and np.all(np.diff(st["betas"]) > 0)
+    # the report's new records: three tau estimators, movement / E[eps L] per rung, timing by phase
+    c = rep["cold"]["V"]
+    assert all(k in c for k in ("geyer", "tukey_hanning", "batch_means", "ess"))
+    assert np.all(np.isfinite(rep["acc_prob"][1:])) and np.all(rep["movement"][1:] >= 0)
+    assert np.all(np.isfinite(rep["mean_T"][1:]))
+    tp = rep["production_time"]
+    assert tp["n"] == 300 and tp["calls"] == 300 * -(-(len(st["betas"]) - 1) // 8) and tp["kernel"] > 0
+    full, last = st["rounds"][:-1], st["rounds"][-1]
+    assert all(r_["time"]["tuned"]["n"] == 2 ** r_["round"] // 2 for r_ in full)
+    assert last["pilot_only"] and last["time"]["pilot"]["n"] == 2 ** 5 // 2 and last["time"]["tuned"]["n"] == 0
+    assert 0 < rep["warmup_hours"] < rep["total_hours"]
+    # lockstep filling (default since 2026-11-25a): transitions per rung and sweep recorded, acceptance as fractions,
+    # leapfrog steps counted per transition
+    ntr = np.stack(P["ntr"])
+    assert ntr.shape == (300, len(st["betas"])) and np.all(ntr >= 1) and np.any(ntr[:, 1:] > 1)
+    acc = np.stack(P["acc"]).astype(float)
+    assert np.all((acc >= 0) & (acc <= 1))
+    assert tp["steps"] >= 300 * (len(st["betas"]) - 1)
+
+
+def test_step_limit_and_fill_settings_and_the_earlier_rule_still_runs():
+    """step_limit / fill: validated; the defaults are "none" / True (user 2026-11-25); the earlier rule
+    ("pilot_divergence", one transition per sweep) still runs to a finite result on the known-answer target."""
+    s = nr.NRPTSettings()
+    assert s.step_limit == "none" and s.fill is True
+    with pytest.raises(ValueError):
+        nr.NRPTSettings(step_limit="x")
+    t = _linear_grid_target(tag="lin_nrpt_old_rule")
+    tr = t["truth"]
+    st = nr.run_nrpt(t, _small_settings(n_rounds=4, n_production=100, step_limit="pilot_divergence", fill=False),
+                     init_theta=tr["mean"], verbose=0, progress=False)
+    assert st["status"] == "done"
+    assert np.all(np.stack(st["prod"]["ntr"]) == 1)
+    assert np.stack(st["prod"]["acc"]).dtype == bool
+    assert np.all(np.isfinite(np.stack(st["prod"]["V"])))
+
+
+def test_production_starts_at_the_last_pilot_with_everything_frozen(tmp_path):
+    """Review 2026-11-23: production runs the (eps, L) distributions with the ladder and metrics they were calibrated
+    under, from the end of the last round's pilot half (n_production counted from there). Stop exactly at the freeze,
+    snapshot, finish: nothing is rebuilt, respaced or retuned, and the result equals an uninterrupted run."""
+    t = _linear_grid_target(tag="lin_nrpt_freeze")
+    s = _small_settings(n_rounds=3, n_production=12)                # rounds 1-2: 2 + 4 sweeps; round 3: pilot 4
+    ref = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    ck = str(tmp_path / "freeze.pkl")
+    mid = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
+                      stop_after_sweeps=10)
+    assert mid["phase"] == "production" and mid["sweep"] == 0 and mid["rounds"][-1]["pilot_only"]
+    snap = nr.load_checkpoint(ck)                                   # an independent copy of the frozen state
+    end = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False)
+    assert end["status"] == "done" and len(end["prod"]["V"]) == 12
+    assert [r_["sweeps"] for r_ in end["rounds"]] == [2, 4, 4]
+    last = end["rounds"][-1]
+    assert last["round"] == 3 and last["frozen"] and last["N_next"] == last["N"] == len(end["betas"])
+    np.testing.assert_array_equal(end["betas"], snap["betas"])
+    np.testing.assert_array_equal(end["betas"], last["betas"])
+    np.testing.assert_array_equal(np.asarray(end["slot_of"]), np.asarray(snap["slot_of"]))
+    for (k1, x1), (k2, x2) in zip(end["sources"], snap["sources"]):
+        assert k1 == k2
+        for a, b in zip(x1, x2):
+            np.testing.assert_array_equal(a, b)
+    for d1, d2 in zip(end["dist"], snap["dist"]):
+        assert (d1 is None) == (d2 is None)
+        if d1 is not None:
+            for kk in d2:
+                np.testing.assert_array_equal(d1[kk], d2[kk])
+    # exact across the boundary: stopping at the freeze changes nothing
+    np.testing.assert_allclose(end["theta"], ref["theta"], atol=1e-6)
+    np.testing.assert_allclose(np.stack(end["prod"]["V"]), np.stack(ref["prod"]["V"]), rtol=1e-6, atol=1e-6)
+
+
+def test_swap_parity_continues_across_the_freeze():
+    """n_rounds 1: one pilot sweep (parity 0), then production must start with parity 1 (DEO alternation kept)."""
+    t = _linear_grid_target(tag="lin_nrpt_parity")
+    st = nr.run_nrpt(t, _small_settings(n_rounds=1, n_production=4), init_theta=t["truth"]["mean"], verbose=0,
+                     progress=False)
+    assert st["parity0"] == 1 and len(st["betas"]) >= 3
+    a0, a1 = st["prod"]["swap"][0], st["prod"]["swap"][1]
+    assert np.isnan(a0[0]) and np.isfinite(a0[1])                    # odd pairs first
+    assert np.isfinite(a1[0]) and np.isnan(a1[1])
+
+
+def test_tau_estimators_on_ar1_known_answers():
+    """AR(1) x_t = phi x_{t-1} + sqrt(1 - phi^2) e_t: integrated time (1 + phi) / (1 - phi), i.e. tau = that / 2 in
+    this convention (an uncorrelated chain has 1/2). Batch means and Tukey-Hanning (nonreversible-valid) and Geyer."""
+    from spased.dev.smc_mutation import tau_geyer_ims, tau_tukey_hanning
+    rng = np.random.default_rng(11)
+    n = 200_000
+    for phi in (0.0, 0.8):
+        e = rng.standard_normal(n)
+        x = np.empty(n)
+        x[0] = e[0]
+        c = np.sqrt(1.0 - phi ** 2)
+        for i in range(1, n):
+            x[i] = phi * x[i - 1] + c * e[i]
+        tau = 0.5 * (1.0 + phi) / (1.0 - phi)
+        for est in (nr.tau_batch_means(x), tau_tukey_hanning(x[None, :]), tau_geyer_ims(x[None, :])):
+            assert abs(est / tau - 1.0) < 0.25, (phi, est, tau)
+    assert np.isnan(nr.tau_batch_means(np.ones(100))) and np.isnan(nr.tau_batch_means(np.zeros(1)))
+
+
+def test_exact_stop_and_resume(tmp_path):
+    t = _linear_grid_target(tag="lin_nrpt_resume")
+    s = _small_settings(n_rounds=3, n_production=20)
+    ref = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    ck = str(tmp_path / "nrpt.pkl")
+    st = None
+    for _ in range(100):
+        st = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
+                         stop_after_sweeps=7)
+        if st["status"] == "done":
+            break
+    assert st["status"] == "done"
+    np.testing.assert_allclose(st["theta"], ref["theta"], atol=1e-6)
+    np.testing.assert_allclose(np.stack(st["prod"]["V"]), np.stack(ref["prod"]["V"]), rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(np.stack(st["prod"]["origin"]), np.stack(ref["prod"]["origin"]))
+    np.testing.assert_array_equal(np.stack(st["prod"]["birth"]), np.stack(ref["prod"]["birth"]))
+    assert [w["round"] for w in st["warm"]] == [w["round"] for w in ref["warm"]]
+    with pytest.raises(ValueError):
+        nr.NRPTSettings(kind="x")
+
+
+def test_resume_may_change_the_storage_settings_only(tmp_path):
+    """keep_every / snapshot_every may change on resume (user 2026-11-25): the sampling is unchanged, the cold states
+    carry their production sweeps (back-filled for older checkpoints), the change is logged; other settings refused."""
+    t = _linear_grid_target(tag="lin_nrpt_keep")
+    s = _small_settings(n_rounds=3, n_production=40, keep_every=10)
+    ref = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    ck = str(tmp_path / "nrpt.pkl")
+    kw = dict(init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False)
+    st = None
+    for _ in range(100):                                            # into production under keep_every 10
+        st = nr.run_nrpt(t, s, stop_after_sweeps=7, **kw)
+        if st["prod"] is not None and len(st["prod"]["V"]) >= 12:
+            break
+    n_before = len(st["prod"]["V"])
+    old = nr.load_checkpoint(ck)                                    # a checkpoint from before the sweep record
+    old["prod"].pop("cold_sweep")
+    nr._save(ck, old)
+    with pytest.raises(SMCStop, match="settings or version differ"):
+        nr.run_nrpt(t, _small_settings(n_rounds=3, n_production=40, keep_every=10, seed=4), **kw)
+    s2 = _small_settings(n_rounds=3, n_production=40, keep_every=1, snapshot_every=8)
+    end = nr.run_nrpt(t, s2, **kw)
+    assert end["status"] == "done"
+    np.testing.assert_allclose(np.stack(end["prod"]["V"]), np.stack(ref["prod"]["V"]), rtol=1e-6, atol=1e-6)
+    expect = [j for j in range(n_before) if j % 10 == 0] + list(range(n_before, 40))
+    assert end["prod"]["cold_sweep"] == expect
+    assert len(end["prod"]["cold"]) == len(expect)
+    assert end["settings"]["keep_every"] == 1 and end["settings"]["snapshot_every"] == 8
+    assert {c["setting"] for c in end["recording_changes"]} == {"keep_every", "snapshot_every"}
+    assert all(c["production_sweep"] == n_before for c in end["recording_changes"])
+
+
+def test_resume_refuses_a_different_target(tmp_path):
+    """A resumed run must use the posterior it was started with (2026-11-24/25). Combined fingerprint only: a
+    different one is accepted when V at the checkpoint's states recomputes the same (a rebuilt [S0] target), refused
+    when V differs. Per-part records: a different preconditioner part is ignored, any other part refused. A
+    checkpoint without the record adopts the resuming target."""
+    import jax.numpy as jnp
+    t = _linear_grid_target(tag="lin_nrpt_fp")
+    t["fingerprint"] = "A"
+    s = _small_settings(n_rounds=3, n_production=20)
+    ck = str(tmp_path / "nrpt.pkl")
+    kw = dict(init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False, stop_after_sweeps=5)
+    st = nr.run_nrpt(t, s, **kw)
+    assert st["target_fingerprint"] == "A" and st["target_parts"] is None
+    st = nr.run_nrpt(dict(t, fingerprint="B", _nrpt_compiled={}), s, **kw)   # same V: a rebuilt target
+    assert st["target_fingerprint"] == "A"
+    V0 = t["V_theta"]
+    t_other = dict(t, fingerprint="C", V_theta=lambda x: V0(x) + 5.0 * jnp.sum(x), _nrpt_compiled={})
+    with pytest.raises(SMCStop, match="target differs"):
+        nr.run_nrpt(t_other, s, **kw)
+    old = nr.load_checkpoint(ck)                                    # a checkpoint from before the record
+    old.pop("target_fingerprint")
+    nr._save(ck, old)
+    st = nr.run_nrpt(dict(t, fingerprint="B", _nrpt_compiled={}), s, **kw)
+    assert st["target_fingerprint"] == "B"
+    # per-part records (scene targets from 2026-11-25)
+    parts = {"model": "m", "observations": "o", "preconditioners": "p1"}
+    ck2 = str(tmp_path / "nrpt_parts.pkl")
+    kw2 = dict(kw, checkpoint_path=ck2)
+    st = nr.run_nrpt(dict(t, fingerprint_parts=parts, _nrpt_compiled={}), s, **kw2)
+    assert st["target_parts"] == parts
+    nr.run_nrpt(dict(t, fingerprint="B", fingerprint_parts=dict(parts, preconditioners="p2"), _nrpt_compiled={}),
+                s, **kw2)
+    with pytest.raises(SMCStop, match=r"\['model'\]"):
+        nr.run_nrpt(dict(t, fingerprint_parts=dict(parts, model="m2"), _nrpt_compiled={}), s, **kw2)
+
+
+def test_metric_slots_per_rung_and_bands():
+    slot_of, slot_rung = nr._assign_slots(6, None)
+    assert slot_of.tolist() == [-1, 0, 1, 2, 3, 4] and slot_rung.tolist() == [1, 2, 3, 4, 5]
+    slot_of, slot_rung = nr._assign_slots(8, 3)                      # rungs 1..7 in 3 adjacent groups
+    assert slot_of.tolist() == [-1, 0, 0, 0, 1, 1, 2, 2]
+    assert all(slot_of[r] == j for j, r in enumerate(slot_rung))     # each slot built at one of its own rungs
+    assert nr._assign_slots(4, 10)[0].tolist() == [-1, 0, 1, 2]       # more bands than rungs: one per rung
+
+
+def test_banded_metrics_run_and_resume_consistently(tmp_path):
+    t = _linear_grid_target(tag="lin_nrpt_bands")
+    s = _small_settings(n_rounds=3, n_production=20, metric_bands=2)
+    ref = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    assert ref["status"] == "done" and len(ref["sources"]) == min(2, len(ref["betas"]) - 1)
+    ck = str(tmp_path / "nrpt_bands.pkl")
+    st = None
+    for _ in range(100):
+        st = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
+                         stop_after_sweeps=7)
+        if st["status"] == "done":
+            break
+    np.testing.assert_allclose(st["theta"], ref["theta"], atol=1e-6)
+
+
+def test_rungs_per_band_settings():
+    s = nr.NRPTSettings(rungs_per_band=3)
+    assert s.bands(11) == 4 and s.bands(4) == 1                     # ceil(10 / 3), ceil(3 / 3)
+    assert nr.NRPTSettings().bands(11) is None
+    with pytest.raises(ValueError):
+        nr.NRPTSettings(rungs_per_band=3, metric_bands=4)
+
+
+def test_dual_averaging_settings():
+    with pytest.raises(ValueError):
+        nr.NRPTSettings(step_rule="dual_averaging")                 # no default target: the user's choice
+    with pytest.raises(ValueError):
+        nr.NRPTSettings(target_accept=0.9)                          # a target only with dual averaging
+    with pytest.raises(ValueError):
+        nr.NRPTSettings(step_rule="x")
+    assert nr.NRPTSettings(step_rule="dual_averaging", target_accept=0.9).dual_averaging
+
+
+def test_dual_averaging_keeps_the_pilot_L_distribution_and_freezes_eps(tmp_path):
+    """Stage 2 (review 2026-11-23): DA calibrates eps only; L keeps the last pilot's distribution (values and
+    probabilities); the full last round runs, then ladder / metrics / steps freeze; production eps per rung is the
+    averaged iterate; production acceptance probability near the target on a Gaussian (test tolerance 0.1)."""
+    t = _linear_grid_target(tag="lin_nrpt_da")
+    s = _small_settings(n_rounds=7, n_production=200, step_rule="dual_averaging", target_accept=0.9)
+    ck = str(tmp_path / "da.pkl")
+    n_pilot_end = sum(2 ** r for r in range(1, 7)) + 2 ** 7 // 2   # rounds 1-6 in full + round 7's pilot half
+    mid = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
+                      stop_after_sweeps=n_pilot_end)
+    assert mid["round"] == 7 and mid["sweep"] == 2 ** 7 // 2 and mid["da"] is not None and mid["da"]["m"] == 0
+    pilot_dist = [None if d_ is None else {kk: np.array(v, copy=True) for kk, v in d_.items()}
+                  for d_ in nr.load_checkpoint(ck)["dist"]]
+    st = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False)
+    assert st["status"] == "done" and len(st["prod"]["V"]) == 200
+    last = st["rounds"][-1]
+    assert last["frozen"] and not last["pilot_only"] and last["sweeps"] == 2 ** 7 and last["da_steps"] == 2 ** 6
+    for k in range(1, len(st["betas"])):
+        d1, d0 = st["dist"][k], pilot_dist[k]
+        np.testing.assert_array_equal(d1["L"], d0["L"])
+        np.testing.assert_array_equal(d1["p"], d0["p"])
+        np.testing.assert_allclose(d1["eps"], last["da_eps"][k], rtol=1e-12)
+    rep = nr.nrpt_report(st, t, verbose=False)
+    assert abs(np.nanmedian(rep["acc_prob"][1:]) - 0.9) < 0.1, rep["acc_prob"]
+    cold = np.stack(st["prod"]["cold"]).astype(np.float64)
+    z = (cold.mean(0) - t["truth"]["mean"]) / t["truth"]["sd"]
+    assert np.all(np.abs(z) < 0.5), z
+
+
+def test_dual_averaging_exact_stop_and_resume(tmp_path):
+    t = _linear_grid_target(tag="lin_nrpt_da_resume")
+    s = _small_settings(n_rounds=4, n_production=20, step_rule="dual_averaging", target_accept=0.85)
+    ref = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    ck = str(tmp_path / "da_resume.pkl")
+    st = None
+    for _ in range(100):
+        st = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
+                         stop_after_sweeps=5)
+        if st["status"] == "done":
+            break
+    assert st["status"] == "done"
+    np.testing.assert_allclose(st["theta"], ref["theta"], atol=1e-6)
+    np.testing.assert_allclose(np.stack(st["prod"]["V"]), np.stack(ref["prod"]["V"]), rtol=1e-6, atol=1e-6)
+
+
+def test_transition_target_is_the_analytic_mixture():
+    """The stage-2 transition target: V(theta) minus the analytic beta = 1 mixture log density is one constant at
+    points from both components (float32 V: tolerance relative to |V|); the s classifier labels them correctly;
+    occupancy_at(1) = p2 and the transition lies near the cold end."""
+    from scipy.stats import multivariate_normal
+    import jax
+    import jax.numpy as jnp
+    from nrpt_targets import transition_target, component_two
+    t = transition_target(p2=0.3)
+    tr = t["truth"]
+    rng = np.random.default_rng(0)
+    X = np.concatenate([rng.multivariate_normal(m, C, size=20)
+                        for m, C in zip(tr["component_means"], tr["component_covs"])])
+    lab = np.repeat([0, 1], 20)
+    Vx = np.asarray(jax.vmap(t["V_theta"])(jnp.asarray(X, jnp.float32)), np.float64)
+    logp = np.array([np.logaddexp(*[np.log(w) + multivariate_normal(m, C).logpdf(x) for w, m, C in
+                                    zip([1 - tr["p2"], tr["p2"]], tr["component_means"], tr["component_covs"])])
+                     for x in X])
+    diff = Vx - logp
+    assert np.ptp(diff) < 1e-5 * np.abs(Vx).max() + 1e-2, (np.ptp(diff), np.abs(Vx).max())
+    assert np.array_equal(component_two(X, tr), lab == 1)
+    assert abs(tr["occupancy_at"](1.0) - 0.3) < 1e-9
+    occ = [tr["occupancy_at"](b) for b in (0.25, 0.5, 0.75, 1.0)]
+    assert np.all(np.diff(occ) > 0) and occ[1] < 0.5 * occ[-1], occ   # rises steeply toward the cold end
+
+
+def _typed_ladder(T=2000, N=12, p=0.8, seed=5):
+    """A ladder with a known front: replicas 0-5 (type H) may sit only at rungs <= 7, replicas 6-11 (type C) only at
+    rungs >= 4; a DEO swap is accepted with probability p if both replicas stay allowed, else 0. No replica can cross
+    the band [3, 8] (H never reaches 8, C never reaches 3), while the pairs inside it still swap often."""
+    rng = np.random.default_rng(seed)
+    typ = np.array([0] * 6 + [1] * 6)
+    lo, hi = np.array([0, 4]), np.array([7, N - 1])
+    rep = np.arange(N)
+    reps, swaps = [], []
+    for t in range(T):
+        a = np.full(N - 1, np.nan)
+        for k in range(t % 2, N - 1, 2):
+            i, j = rep[k], rep[k + 1]                                   # i moves up to k + 1, j down to k
+            ok = lo[typ[i]] <= k + 1 <= hi[typ[i]] and lo[typ[j]] <= k <= hi[typ[j]]
+            a[k] = p if ok else 0.0
+            if rng.uniform() < a[k]:
+                rep[k], rep[k + 1] = j, i
+        reps.append(rep.copy())
+        swaps.append(a)
+    return np.stack(reps), np.stack(swaps), typ
+
+
+def test_ladder_split_finds_a_known_front_and_its_lineages():
+    rep, swap, typ = _typed_ladder()
+    out = nr.ladder_split(rep, swap, n_null=4, seed=1)
+    top = out["bands"][0]
+    assert (top["a"], top["b"]) == (3, 8), out["bands"][:3]
+    assert top["p0"] < 1e-6 and out["null"][3, 8] > 10
+    assert top["p_rel"] < 1e-6 and 0.1 < out["baseline"][5] < 3.0        # elsewhere transport ~ the null
+    assert out["obs"][4, 8] > 0 and out["obs"][3, 7] > 0                # the immediate sub-bands are traversed
+    by_rung, by_rep = nr.lineage_sides(rep, 3, 8)
+    seen = by_rep[-1] != 0
+    assert seen.sum() >= 10
+    np.testing.assert_array_equal(by_rep[-1][seen], np.where(typ[seen] == 0, -1, 1))
+    assert by_rung.shape == rep.shape
+
+
+def test_ladder_split_null_traverses_an_unblocked_ladder():
+    rng = np.random.default_rng(2)
+    T, N = 1500, 8
+    rep, reps, swaps = np.arange(N), [], []
+    for t in range(T):
+        a = np.full(N - 1, np.nan)
+        for k in range(t % 2, N - 1, 2):
+            a[k] = 0.7
+            if rng.uniform() < 0.7:
+                rep[[k, k + 1]] = rep[[k + 1, k]]
+        reps.append(rep.copy())
+        swaps.append(a)
+    out = nr.ladder_split(np.stack(reps), np.stack(swaps), n_null=4, seed=1)
+    assert out["obs"][0, N - 1] > 0                                    # the whole ladder is traversed
+    assert all(b["p0"] > 1e-3 and b["p_rel"] > 1e-3 for b in out["bands"])   # no front
+
+
+def test_fixed_beta_chains_use_the_frozen_kernel_and_resume_exactly(tmp_path):
+    t = _linear_grid_target(tag="lin_nrpt_fixed")
+    tr = t["truth"]
+    st = nr.run_nrpt(t, _small_settings(n_production=50), init_theta=tr["mean"], verbose=0, progress=False)
+    N = len(st["betas"])
+    rungs = np.full(8, N - 1)
+    th0 = np.repeat(st["theta"][-1:], 8, axis=0)
+    ref = nr.run_fixed_beta(t, st, rungs, th0, 300, seed=4, verbose=0, progress=False)
+    assert ref["status"] == "done" and np.stack(ref["rec"]["V"]).shape == (300, 8)
+    X = np.stack(ref["rec"]["S"])                                       # summaries of the chains
+    assert X.shape[:2] == (300, 8)
+    assert np.mean(np.stack(ref["rec"]["accp"])) > 0.3                 # the frozen cold kernel moves
+    # the recorded V is the target's V of the recorded states
+    import jax
+    import jax.numpy as jnp
+    Vf = jax.jit(jax.vmap(t["V_theta"]))
+    np.testing.assert_allclose(np.asarray(Vf(jnp.asarray(ref["theta"]))), ref["V"], rtol=1e-5, atol=1e-4)
+    ck = str(tmp_path / "fixed.pkl")
+    for _ in range(100):                                                # stop / resume every 37 sweeps
+        part = nr.run_fixed_beta(t, st, rungs, th0, 300, seed=4, checkpoint_path=ck, verbose=0, progress=False,
+                                 stop_after_sweeps=37)
+        if part["status"] == "done":
+            break
+    assert part["status"] == "done" and part["sweep"] == 300
+    end = nr.run_fixed_beta(t, st, rungs, th0, 300, seed=4, checkpoint_path=ck, verbose=0, progress=False)
+    np.testing.assert_allclose(end["theta"], ref["theta"], atol=1e-6)
+    with pytest.raises(Exception):
+        nr.run_fixed_beta(t, st, rungs, th0, 301, seed=4, checkpoint_path=ck, verbose=0, progress=False)
+
+
+def test_lineage_origins_warmup_records_and_snapshots():
+    """2026-11-23 recording: every state carries its origin (0 start copy, 1 initial reference draw, 2 rung-0 draw
+    during the run) through kernel steps, swaps (a permutation) and respacing; per-sweep warmup records; snapshots at
+    round ends, the freeze, every snapshot_every production sweeps and the end."""
+    t = _linear_grid_target(tag="lin_nrpt_origin")
+    s = _small_settings(n_rounds=3, n_production=12, snapshot_every=4)
+    st = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    P = st["prod"]
+    O = np.stack(P["origin"]).astype(int)
+    assert O.shape == (12, len(st["betas"])) and set(np.unique(O)) <= {0, 1, 2}
+    # records are taken AFTER the sweep's swaps: rung 0's fresh draw (origin 2) may have been swapped up to rung 1,
+    # so rung 0 itself can show any origin; the check is that one sweep = rung 0 reset to 2, then a permutation
+    assert np.all(np.any(O == 2, axis=1))                               # the sweep's fresh draw is somewhere
+    for i in range(1, len(O)):
+        prev = O[i - 1].copy()
+        prev[0] = 2
+        assert sorted(prev) == sorted(O[i])
+    Bt = np.stack(P["birth"])
+    assert np.all(Bt[O == 2] >= 0) and np.all(Bt[O != 2] == -1)
+    # warmup records: rounds 1-2 in full (2 + 4 sweeps), round 3's pilot half (4 sweeps)
+    assert [len(w["V"]) for w in st["warm"]] == [2, 4, 4]
+    assert np.stack(st["warm"][0]["S"]).shape[0] == 2
+    first = np.asarray(st["warm"][0]["origin"][0], int)
+    if st["n_hot_initial"] < len(st["warm"][0]["betas"]) - 1:
+        assert np.any(first == 0)                                       # copies of the start at the cold end
+    labels = [sn["label"] for sn in st["snaps"]]
+    assert labels == ["round 1 end", "round 2 end", "freeze (round 3)", "production sweep 4", "production sweep 8",
+                      "production sweep 12"], labels
+    assert st["snaps"][-1]["theta"].shape == st["theta"].shape
+    prof = nr.origin_profile(st)
+    np.testing.assert_allclose(prof.sum(axis=1), 1.0)
+
+
+def test_swap_carries_per_state_records():
+    betas = np.array([0.0, 0.5, 1.0])
+    theta = np.arange(6, dtype=np.float32).reshape(3, 2)
+    V = np.array([0.0, 10.0, -10.0])                                    # pair (1, 2) at parity 1 always swaps
+    rep, org = np.arange(3), np.array([2, 0, 1], np.int8)
+    nr._swap(theta, V, rep, betas, 1, np.random.default_rng(0), carry=(org,))
+    np.testing.assert_array_equal(rep, [0, 2, 1])
+    np.testing.assert_array_equal(org, [2, 1, 0])

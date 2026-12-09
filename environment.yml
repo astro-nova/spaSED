@@ -1,0 +1,18 @@
+# The default spaSED environment: the newest JAX, blackjax and numpy, without
+# speculator or TensorFlow (fitting with the stock networks needs neither).
+#
+#   conda env create -f environment.yml
+#
+# For the speculator-compatible versions, the CUDA build of JAX or python-fsps,
+# use conda_install.sh instead (bash conda_install.sh --help).
+name: spased
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - ipython
+  - jupyter
+  - pip:
+    # spaSED in editable mode, with everything listed in pyproject.toml
+    - -e .

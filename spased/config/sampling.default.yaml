@@ -1,0 +1,201 @@
+# spaSED detailed sampling configuration (schema version 1).
+#
+# Every numerical choice of the six pipeline stages lives here: the integrated
+# nested sampling, initialization, the replica-exchange kernel and ladder,
+# warmup, exploration and the rules that keep or combine candidate solutions,
+# the restricted calculations of their probabilities, uncertainty estimates,
+# storage and reporting. Scientific choices (data, model, priors, error floors,
+# what to report) stay in the notebook (BasicConfig and the model setup).
+#
+# Most users never edit this file. To change something, copy it
+#   SamplingConfig.write_default("sampling.yaml")
+# edit the copy, and load it with SamplingConfig.load("sampling.yaml"): values
+# not given there keep these defaults; unknown keys or wrong types are refused
+# before any computation. The resolved settings are saved with every stage
+# result (sampling.resolved.yaml).
+#
+# These defaults are the current measured baseline of the global sampler. They
+# remain experimental until the validation gates of todo/new_plan.md pass.
+
+schema_version: 1
+
+# ---------------------------------------------------------------------------
+# Stage 1: photometry emulator (prepare_model, emulator="build")
+# ---------------------------------------------------------------------------
+emulator:
+  build:
+    n_nodes: 32                  # nodes per cubic table axis (reduced per term, >= 12, to fit max_table_mb)
+    z_subdiv: 4                  # subdivisions between breakpoints on linear-in-flux axes
+    batch_size: 8192             # pixels per exact forward-photometry call while building
+    max_table_mb: 512            # largest table of one term [MB]
+    n_probe: 4                   # random points to decide which parameters each term depends on
+    dependence_tol: 1.0e-5       # relative flux change counted as a dependence (5% prior-box steps)
+    stellar: auto                # auto | basis | axes: how stellar light is tabulated
+    max_auto_axes: 4             # "auto": one table if stellar light depends on <= this many parameters
+    max_pixel_axes: 3            # per-pixel axes of a conditional (shared-parameter) term
+    n_nodes_conditional: 24      # nodes per cubic axis of conditional terms
+    z_subdiv_conditional: 2
+    target_error: 2.0e-3         # 99th-percentile |d ln F| the conditional grids are refined to
+    max_conditional_points: 2048
+  validation:
+    n_random: 20000              # independent validation states, uniform over the prior box
+    # Accuracy requirement shown on the stage-1 histograms and used for the
+    # pass/fail decision (per band): 95th percentile of |emulated/reference - 1|
+    # where the reference flux is >= 1 sigma of the band's noise, and of
+    # |emulated - reference| / sigma where it is below 10 sigma.
+    max_p95_relative: 0.005
+    max_p95_noise_scaled: 0.1
+    n_posterior_states: 16       # stage 6: posterior states re-checked against the full model
+    max_posterior_dlnL: 1.0      # stage 6: largest |ln L(emulator) - ln L(full)| [nats] accepted
+                                 # on those states
+
+# ---------------------------------------------------------------------------
+# Stage 2: integrated (one-zone) nested sampling (fit_integrated)
+# ---------------------------------------------------------------------------
+integrated:
+  nlive: 500                     # dynesty live points
+  dlogz: 0.1                     # stopping requirement: remaining evidence [nats]
+  maxcall: null                  # likelihood-call limit (null: none)
+  bound: multi                   # dynesty bounding method
+  sample: rwalk                  # dynesty sampling method
+  n_report_draws: 200            # posterior draws with predicted spectra/photometry for the report
+
+# ---------------------------------------------------------------------------
+# Stage 3: spatial initialization (initialize_model)
+# ---------------------------------------------------------------------------
+initialization:
+  n_seeds: 8                     # only for method="dynesty_dispersed"; the default best fit uses 1
+  seed_selection: posterior_representatives   # k-means on standardized weighted draws, nearest draw per centre
+  lift_maxiter: 300              # L-BFGS iterations of the amplitude refinement (per start)
+  lift_tol: 1.0e-6               # relative objective tolerance of the amplitude refinement
+  bound_margin: 1.0e-4           # values exactly on a prior bound are moved this fraction of the
+                                 # prior width inside (sampling coordinates are open); reported
+  optimize_maxiter: 500          # optional full-model optimization (optimize_model) only
+  optimize_tol: 1.0e-4
+
+# ---------------------------------------------------------------------------
+# Replica-exchange kernel and ladder (stages 4-6)
+# ---------------------------------------------------------------------------
+kernel:
+  reference: auto                # auto: exact joint prior draws (else prior without unsampleable spatial priors)
+  n_replicas: auto               # auto: ceil(Lambda / target_rejection) + 1 after each warmup round
+  initial_replicas: 16
+  min_replicas: 4
+  max_replicas: 256
+  target_rejection: 0.3          # swap rejection per neighbouring pair the ladder aims at
+  n_reference_draws: 1024        # reference draws placing the hot rungs
+  min_reference_ess: 64
+  independence: true             # independence proposals from the reference at hot slots
+  independence_min_acceptance: 0.02
+  local_kernel: hmc              # fixed-length HMC (NUTS-calibrated lengths); fixed in this configuration
+  n_local: 1
+  initial_step_size: 0.05
+  target_acceptance: 0.8
+  max_tree_depth: 10             # NUTS calibration sweeps; HMC length cap 2**depth - 1
+  hmc_length_scale: 0.25         # HMC length = scale x NUTS-measured integration time
+  hmc_length_quantile: 0.75
+  hmc_jitter: 0.5
+  hmc_calibration_fraction: 0.25
+  hmc_calibration_min: 4
+  metric: lowrank                # fixed | diag | lowrank, per temperature slot
+  metric_rank: 16
+  metric_window: 32
+  metric_cutoff: 2.0
+  metric_max_stretch: 30.0
+  metric_shrinkage: 5.0
+  slice_moves: auto              # collective spatial slice moves (auto: with free spatial parameters)
+  slice_patterns_per_sweep: 5
+  slice_width: 0.1
+  slice_max_steps: 8
+  batch_size: 16                 # replicas per kernel call (GPU memory)
+  shared_kernel: true
+  min_round_trips: 10            # fewer production round trips mark exploration unresolved
+
+preconditioners:
+  betas: [1.0, 0.1, 0.01, 0.001] # temperatures of the preconditioner bands
+  patch: 5                       # coarse-correction patch size [model pixels]
+  shared_block: auto
+  amplitude: auto                # flux-level coordinates of the amplitude maps
+  curvature: gauss-newton
+
+# ---------------------------------------------------------------------------
+# Stage 4: warmup (warmup)
+# ---------------------------------------------------------------------------
+warmup:
+  rounds: [16, 32, 64, 128]      # sweeps per ladder-adaptation round
+  step_adapt_sweeps: 64          # step-size adaptation on the final ladder
+  failure_fraction_max: 0.01     # numerical failures allowed in the final adaptation interval
+
+# ---------------------------------------------------------------------------
+# Stage 5: exploration (explore)
+# ---------------------------------------------------------------------------
+exploration:
+  n_explore: 1000                # production sweeps of the exploration ladder
+  disc_fractions: [0.25, 0.5, 0.75]   # discovery rungs at these fractions of the ladder's communication barrier
+  n_disc_lanes: 16               # fixed-temperature discovery lanes per rung
+  n_disc: 400                    # sweeps of discovery, heating and confirmation lanes
+  disc_burn: 150                 # lane sweeps discarded before classification
+  n_heat_lanes: 8                # heating lanes per beta = 1 candidate and hotter rung
+  pool_stride: 25                # lane states taken every this many sweeps as candidate pools and
+                                 # restart starts (the store keeps every sweep)
+  min_candidate_lanes: 4         # beta = 1 lanes per candidate for held-out validation
+  splitting:                     # when candidate solutions are kept separate or combined
+    msm_lag: 10                  # Markov-state-model lag [sweeps]
+    tica_lag: 10
+    n_micro: 60                  # microstates
+    gap_min: 10.0                # spectral gap (timescale ratio) needed to split kinetic sets
+    min_component_share: 0.05
+    n_cross: 20                  # committed crossings that merge candidates in the tree
+    dwell: 5                     # sweeps a crossing must stay to count
+    acc_min: 0.98                # held-out (by lane) accuracy required to keep a split;
+                                 # a split that cannot be tested stays unresolved
+
+# ---------------------------------------------------------------------------
+# Stage 6: sampling and region probabilities (sample)
+# ---------------------------------------------------------------------------
+sampling:
+  chunk: 100                     # sweeps per round of the concurrent loop
+  min_settle: 300                # minimum settling sweeps of restricted runs
+  max_settle: 3000
+  n_prod: 600                    # fresh production sweeps per settled part
+  ladder_min_frames: 100
+  ladder_patience: 1000
+  overlap_min: 0.03
+  anchor_tol: 2.0                # agreement of the two halves of an anchor [nats]
+  ladder_tol: 2.0                # agreement of the two restricted ladders [nats]
+  min_tours: 2
+  n_anchor_lanes: 32
+  dominance_tol: 0.003           # combined weight bound below which leaves stop being sampled
+  dominance_alpha: 0.00135
+  dominance_boot: 100
+  futility_checks: 5
+  futility_nats: 10.0
+  futility_ratio: 0.75
+
+# ---------------------------------------------------------------------------
+# Finite-sampling uncertainty (stage 6 reports)
+# ---------------------------------------------------------------------------
+uncertainty:
+  block: 50                      # moving-block length [sweeps] of the time-ordered bootstraps
+  n_boot: 200                    # bootstrap replicates of the whole probability calculation
+  n_windows: 4                   # consecutive eligible windows in the stability plot
+  ess_min_samples: 100           # fewer eligible samples: ESS reported as "not yet measurable"
+
+# ---------------------------------------------------------------------------
+# Storage and restart
+# ---------------------------------------------------------------------------
+storage:
+  save_every_step: true          # every completed sweep, all temperatures (cannot be turned off)
+  compression: lossless          # gzip (shuffle) in HDF5; values keep the sampler's precision
+  checkpoint_every: 50           # sweeps between restart checkpoints (I/O cadence only)
+  flush_every: 16                # sweeps buffered before writing
+  min_free_gb: 2.0               # pause (resumably) below this much free disk space
+
+# ---------------------------------------------------------------------------
+# Reports
+# ---------------------------------------------------------------------------
+reporting:
+  residual_range: 5.0            # residual panels show (data - model) / sigma on [-r, r]
+  n_prediction_draws: 32         # posterior draws whose predicted images are averaged
+  n_sed_draws: 100               # posterior draws of the SED bands
+  max_corner_points: 20000       # plotted subset of weighted samples (storage keeps all)

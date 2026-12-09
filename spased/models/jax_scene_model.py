@@ -1,0 +1,2226 @@
+import warnings
+import hashlib
+import numpy as np
+from dataclasses import dataclass
+
+import jax
+import jax.numpy as jnp
+
+from .parameter_layout import (ParameterLayout, pixel_block_indices,
+                               free_shared_indices)
+from ..likelihood.image_noise import image_noise
+from ..priors import SpatialPriorSet
+from .image_geometry import (overlap_matrix_1d as _physical_overlap_matrix_1d,
+                             covering_size, resample_flux, resample_psf)
+from ..utils.jax_dtype import float_dtype as _float_dtype
+from ..spectral.base import pixel_param, is_model_components
+from ..spectral.dust_emission import _nu_weights
+from ..sources.constants import to_cgs_at_10pc, ckms, LN_MAGGIES_10PC_OFFSET
+from ..utils.observations import image_observations
+from ..utils.cosmology import luminosity_distance_mpc
+
+# ln(Lsun / (4 pi (10 pc)^2)): line luminosity [Lsun] -> flux [erg/s/cm^2] at 10 pc
+_LN_TO_CGS = float(np.log(to_cgs_at_10pc))
+
+# FWHM (km/s) -> Gaussian sigma, for ChannelInfo.width (see spectral/base.py).
+_FWHM_TO_SIGMA = 1.0 / (2.0 * np.sqrt(2.0 * np.log(2.0)))
+
+# ~12-point Gauss-Hermite quadrature nodes/weights (physicist's convention,
+# weight function exp(-x^2)); normalized so they sum to 1, i.e. approximate
+# the standard Gaussian density under x -> x0 + sqrt(2) sigma * node.
+_GH_NODES_NP, _GH_WEIGHTS_NP = np.polynomial.hermite.hermgauss(12)
+_GH_NORM_NP = _GH_WEIGHTS_NP / np.sqrt(np.pi)
+
+
+__all__ = ["Model", "rebin_to_pixel_scale", "coarse_patch_basis"]
+
+
+def array_fingerprint(a):
+    """Short content hash of an array (float32 bytes), for transform checks."""
+    if a is None:
+        return None
+    data = np.ascontiguousarray(np.asarray(a, dtype=np.float32))
+    return hashlib.sha1(data.tobytes()).hexdigest()[:16]
+
+
+def coarse_patch_basis(block_indices, grid_shape, patch):
+    """Piecewise-constant coarse basis ``V`` of the coarse-grid correction.
+
+    One basis vector per (block slot, patch): constant over the pixels of a
+    ``patch x patch`` cell of the model grid in that slot, normalized by the
+    cell's actual pixel count (edge cells may be smaller), so ``V^T V = I``.
+
+    Parameters
+    ----------
+    block_indices : ndarray of shape ``(n_pix, n_block)``
+        Sampling-vector index of each pixel's block entries (the
+        ``mass_chol`` block layout).
+    grid_shape : tuple ``(n_y, n_x)``
+    patch : int
+        Cell size in model pixels.
+
+    Returns
+    -------
+    rows : ndarray ``(n_pix * n_block,)``
+        Sampling-vector indices covered by ``V`` (slot-major).
+    dof : ndarray ``(n_pix * n_block,)``
+        Coarse unknown of each entry: ``slot * n_cell + cell``.
+    scale : ndarray ``(n_pix * n_block,)``
+        ``1 / sqrt(cell pixel count)``.
+    n_coarse : int
+        ``n_block * n_cell``.
+    """
+    idx = np.asarray(block_indices)
+    n_pix, n_block = idx.shape
+    n_y, n_x = grid_shape
+    patch = int(patch)
+    if patch < 1:
+        raise ValueError("coarse correction: patch must be a positive integer")
+    yy, xx = np.divmod(np.arange(n_pix), n_x)
+    n_xc = -(-n_x // patch)
+    n_cell = -(-n_y // patch) * n_xc
+    cell = (yy // patch) * n_xc + (xx // patch)
+    count = np.bincount(cell, minlength=n_cell)
+    rows = idx.T.reshape(-1)
+    dof = (np.arange(n_block)[:, None] * n_cell + cell[None, :]).reshape(-1)
+    scale = np.tile(1.0 / np.sqrt(count[cell]), n_block)
+    return rows, dof, scale, n_block * n_cell
+
+
+# --- Pure JAX functions for the forward model ---
+
+def _overlap_matrix_1d(n_in, n_out, input_scale=1.0, output_scale=None,
+                       input_center=0.0, output_center=0.0):
+    """1D flux-conserving area-overlap weights of shape ``(n_out, n_in)``.
+
+    Grid edges are defined in physical coordinates by their pixel scales and
+    centres. ``W[j, i]`` is physical overlap divided by ``input_scale``;
+    covered input columns sum to one.  Omitting ``output_scale`` retains the
+    legacy equal-footprint shape-only behavior.  Pure NumPy: prepare this
+    matrix outside traced code and bake it into the compiled graph.
+    """
+    return _physical_overlap_matrix_1d(
+        n_in, n_out, input_scale, output_scale,
+        input_center, output_center)
+
+
+def _rebin(model_image, wy, wx):
+    """Flux-conserving exact area-overlap resampling: ``Wy @ image @ Wx.T``.
+
+    For axis-aligned grids the 2D pixel-area overlap separates into a product
+    of two 1D overlaps, so resampling reduces to two matmuls with the per-axis
+    overlap matrices. This matches an exact reprojection and conserves total
+    flux exactly, unlike interpolation (``jax.image.resize``) which redistributes
+    flux at compact/high-frequency features.
+
+    ``wy`` (``(ny_out, ny)``) and ``wx`` (``(nx_out, nx)``) depend only on the
+    grid shapes and are precomputed once per observation in
+    :meth:`Model.prepare_obs` (see :func:`_overlap_matrix_1d`).
+
+    Parameters
+    ----------
+    model_image : jnp.ndarray of shape ``(ny, nx)``
+    wy, wx : jnp.ndarray
+        Per-axis overlap matrices.
+
+    Returns
+    -------
+    rebinned : jnp.ndarray of shape ``(ny_out, nx_out)``
+    """
+    # Precision.HIGHEST: keep true fp32 (TF32 tensor cores add ~1e-3 relative
+    # error that would poison the chi2/NUTS energy in float32 runs).
+    p = jax.lax.Precision.HIGHEST
+    return jnp.matmul(jnp.matmul(wy, model_image, precision=p), wx.T,
+                      precision=p)
+
+
+def rebin_to_pixel_scale(image, psf, new_pixel_scale, pixel_scale,
+                         renormalize_psf=True, psf_odd=True):
+    """Flux-conservingly rebin an image *and* its PSF to a new pixel scale.
+
+    The science image uses exact area overlaps, while the PSF is interpolated
+    at physical pixel centres to preserve its width.  This is a host-side
+    preprocessing utility returning NumPy arrays, not a JIT-traced operation.
+    Works in either direction.
+
+    Output pixels have exactly ``new_pixel_scale``.  The centred output
+    footprint is padded to the smallest whole-pixel shape that contains the
+    input footprint.  The PSF uses the same physical scale and odd support,
+    preventing the half-pixel shift caused by even convolution kernels.
+
+    Parameters
+    ----------
+    image : array of shape ``(ny, nx)``
+        Image to rebin, in flux (maggies) units.
+    psf : array of shape ``(ky, kx)``
+        PSF on the *same* ``pixel_scale`` as ``image``.
+    new_pixel_scale : float
+        Target pixel scale (same units as ``pixel_scale``, e.g. arcsec/pix).
+    pixel_scale : float
+        Current pixel scale shared by ``image`` and ``psf``.
+    renormalize_psf : bool, optional
+        Renormalise the rebinned PSF to sum to 1 (default True).
+    psf_odd : bool, optional
+        Force the rebinned PSF to odd dimensions (default True). A centered
+        PSF has its peak at the footprint midpoint, which maps to a pixel
+        *center* only when the output size is odd; an even output puts the
+        peak on a pixel boundary and ``fftconvolve(mode='same')`` then shifts
+        the convolved image by half an output pixel. Keep this on whenever the
+        PSF will be convolved (the half-pixel error is largest at big
+        downsample factors, where the PSF lands on a small grid).
+
+    Returns
+    -------
+    image_out : np.ndarray
+        Rebinned image (flux conserved).
+    psf_out : np.ndarray
+        Rebinned PSF (renormalised by default).
+    output_pixel_scale : float
+        Exactly ``new_pixel_scale`` for both returned arrays.
+    """
+    image = np.asarray(image, dtype=float)
+    psf = np.asarray(psf, dtype=float)
+    if image.ndim != 2 or psf.ndim != 2:
+        raise ValueError("image and psf must both be 2D arrays")
+    if new_pixel_scale <= 0 or pixel_scale <= 0:
+        raise ValueError("pixel scales must be positive")
+
+    out_shape = tuple(covering_size(n, pixel_scale, new_pixel_scale)
+                      for n in image.shape)
+    image_out = resample_flux(image, pixel_scale, new_pixel_scale, out_shape)
+    if psf_odd:
+        psf_out = resample_psf(psf, pixel_scale, new_pixel_scale,
+                               normalize=renormalize_psf)
+    else:
+        psf_shape = tuple(covering_size(n, pixel_scale, new_pixel_scale)
+                          for n in psf.shape)
+        psf_out = resample_flux(psf, pixel_scale, new_pixel_scale, psf_shape)
+        if renormalize_psf:
+            s = psf_out.sum()
+            if not np.isfinite(s) or s <= 0:
+                raise ValueError("PSF must have a finite positive sum")
+            psf_out = psf_out / s
+
+    out_ky, out_kx = psf_out.shape
+    if min(out_ky, out_kx) < 5:
+        warnings.warn(
+            f"Rebinned PSF is only {out_ky}x{out_kx} pixels: at this "
+            f"downsample factor it is likely undersampled (FWHM approaching "
+            f"the pixel scale), so the convolution kernel is coarse. This is a "
+            f"resolution limit of the data, not a bug.",
+            stacklevel=2)
+
+    return np.asarray(image_out), np.asarray(psf_out), float(new_pixel_scale)
+
+
+def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
+    """Photon-counting (dlambda/lambda) filter weights, NOT yet normalized.
+
+    Weights encode ``T(lambda) * dw / lambda`` for the trapezoidal rule,
+    appropriate for AB photon-counting filter averaging of a spectrum
+    already in maggies (per Msun, at 10 pc, rest-frame).
+
+    Parameters
+    ----------
+    filt_wavelength : array
+        Filter transmission curve wavelengths.
+    filt_transmission : array
+        Filter transmission values.
+    obs_wave : jnp.ndarray of shape ``(n_wave,)``
+        Observed-frame wavelengths.
+
+    Returns
+    -------
+    weights : jnp.ndarray of shape ``(n_wave,)``
+        Integration weights: T * dw / lambda. Caller should normalize by
+        the sum to get a true filter average.
+    """
+    trans = jnp.interp(obs_wave,
+                       jnp.array(filt_wavelength, dtype=_float_dtype()),
+                       jnp.array(filt_transmission, dtype=_float_dtype()),
+                       left=0.0, right=0.0)
+    dw = jnp.zeros_like(obs_wave)
+    dx = jnp.diff(obs_wave)
+    dw = dw.at[:-1].add(dx / 2)
+    dw = dw.at[1:].add(dx / 2)
+    return trans * dw / obs_wave
+
+
+@dataclass(frozen=True)
+class PreparedFilterProjection:
+    """Immutable filter constants captured by a compiled scene prediction.
+
+    Free-redshift projections keep the rest-frame grid and recompute the
+    weights at the current redshift; fixed-redshift ones store the matrix.
+    """
+
+    matrix: object
+    rest_wave: object
+    filters: tuple
+    free_redshift: bool = False
+    luminosity_distance: object = None
+    ab_zero_counts: tuple = ()
+    fit_sps: object = None          # ModelComponents on a trimmed grid, if any
+    full_rest_wave: object = None   # the untrimmed grid (SED photometry)
+    emulator: object = None         # PhotometryEmulator replacing the SED step
+
+    def weights_at(self, zred, full=False):
+        """Filter weights at ``zred``; ``full`` for the untrimmed grid."""
+        if not self.free_redshift:
+            return self.matrix
+        rest = (self.full_rest_wave if full and self.full_rest_wave is not None
+                else self.rest_wave)
+        obs_wave = rest * (1.0 + zred)
+        columns = []
+        for wave, transmission in self.filters:
+            weights = _compute_filter_weights(wave, transmission, obs_wave)
+            total = jnp.sum(weights)
+            # An unsupported passband must not silently predict zero flux.
+            columns.append(jnp.where(total > 0,
+                                      weights / jnp.maximum(total, 1e-30),
+                                      jnp.nan))
+        return jnp.stack(columns, axis=1)
+
+
+def _unpack_scene_params(theta, layout, xp=None):
+    """Split theta into the per-pixel parameter dicts of the spectral model.
+
+    The spectral model evaluates a batch of pixels, so the spatial fields
+    are flattened here (a free reshape of the ``(n_y, n_x[, N])`` field, in
+    pixel-major order).
+
+    Parameters
+    ----------
+    theta : array of shape ``(ndim,)``
+    layout : ParameterLayout
+    xp : module, optional
+        ``numpy`` or (default) ``jax.numpy``; see ``ParameterLayout.unpack``.
+
+    Returns
+    -------
+    params : dict
+        Every parameter (free from ``theta``, fixed from its ``init``):
+        shared ones as ``(N,)`` arrays, spatial ones as flat
+        ``(n_pix * N,)`` arrays.
+    """
+    fields = layout.unpack(theta, xp=xp)
+    return {name: fields[name].reshape(-1) for name in layout.names}
+
+
+def _scene_zred(params):
+    """Scalar redshift from a parameter dict (0 when absent)."""
+    zred_val = params.get("zred", jnp.array([0.0], dtype=_float_dtype()))
+    return jnp.where(zred_val.size > 0, zred_val[0], 0.0)
+
+
+def _line_filter_matrix(line_wave_obs, filters, ab_zero_counts, sigma_wave_obs=None):
+    """``(n_lines, n_filters)`` weights: line flux [erg/s/cm^2] -> maggies.
+
+    Delta-function line (``sigma_wave_obs=None``): sedpy's photon-counting
+    convention, ``F T(lambda_obs) lambda_obs / ab_zero_counts``. This is the
+    fast path used whenever no line in the model declares a width; it is
+    unconditionally cheap, and at fixed ``zred`` is a compile-time constant.
+
+    Finite Gaussian width (``sigma_wave_obs``, observed-frame Angstrom, one
+    per line): the same photon-counting weight, convolved with a Gaussian of
+    that sigma centered on ``line_wave_obs``, evaluated by ~12-point
+    Gauss-Hermite quadrature. The quadrature weights sum to 1, so
+    ``sigma_wave_obs = 0`` reproduces the delta-function result exactly.
+    """
+    if sigma_wave_obs is None:
+        cols = [jnp.interp(line_wave_obs, wave, trans, left=0.0, right=0.0)
+                * line_wave_obs / abc
+                for (wave, trans), abc in zip(filters, ab_zero_counts)]
+        return jnp.stack(cols, axis=1)
+
+    nodes = jnp.asarray(_GH_NODES_NP * np.sqrt(2.0), dtype=_float_dtype())
+    gh_norm = jnp.asarray(_GH_NORM_NP, dtype=_float_dtype())
+    # (n_lines, n_nodes) quadrature abscissae around each line center.
+    lam = line_wave_obs[:, None] + sigma_wave_obs[:, None] * nodes[None, :]
+    cols = []
+    for (wave, trans), abc in zip(filters, ab_zero_counts):
+        t = jnp.interp(lam, wave, trans, left=0.0, right=0.0)   # (n_lines, n_nodes)
+        weight = (t * lam / abc) * gh_norm[None, :]
+        cols.append(jnp.sum(weight, axis=1))
+    return jnp.stack(cols, axis=1)
+
+
+def _line_sigma_wave_obs(sm, params, line_wave_obs):
+    """Per-union-line Gaussian sigma in observed-frame Angstrom, or ``None``.
+
+    ``None`` when every line in the model is a delta function
+    (``ChannelInfo.width`` all ``None``), so callers can take the cheap path.
+    Otherwise returns a ``(n_lines,)`` array built from ``sm.line_width``:
+    ``None`` entries get sigma 0 (still exact, see :func:`_line_filter_matrix`),
+    a float entry is a fixed FWHM (km/s), and a str entry is read from
+    ``params`` inside the trace (a shared parameter, enforced by
+    :class:`~spased.spectral.base.ModelComponents`), so gradients w.r.t. it
+    work. FWHM -> sigma in wavelength is rest/observed-frame invariant
+    (Delta lambda / lambda = FWHM_kms / c), so the observed-frame sigma is
+    ``line_wave_obs * FWHM_kms / c / (2 sqrt(2 ln2))``.
+    """
+    widths = sm.line_width
+    if not any(w is not None for w in widths):
+        return None
+    dtype = _float_dtype()
+    fwhm_kms = jnp.stack([
+        pixel_param(params, sm.parameters[w], 1, jnp).astype(dtype) if isinstance(w, str)
+        else jnp.asarray(0.0 if w is None else float(w), dtype=dtype)
+        for w in widths])
+    return line_wave_obs * (fwhm_kms * (_FWHM_TO_SIGMA / ckms))
+
+
+def _spectral_distance_terms(zred, lumdist=None):
+    """ln continuum and ln line normalizations.
+
+    Continuum: ``F_nu [maggies] = L_nu [Lsun/Hz] e^LN_MAGGIES_10PC (1+z) / (d_L/10pc)^2``.
+    Lines: ``F [erg/s/cm^2] = L [Lsun] Lsun / (4 pi d_L^2)`` (no 1+z).
+    """
+    if lumdist is None:
+        lumdist = luminosity_distance_mpc(zred, xp=jnp)
+    lumdist = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
+    ln_dfactor = 2.0 * jnp.log(lumdist * 1e5)
+    return (LN_MAGGIES_10PC_OFFSET + jnp.log1p(zred) - ln_dfactor,
+            _LN_TO_CGS - ln_dfactor)
+
+
+def _line_band_matrix(line_wave, sm, params, zred, projection):
+    """The fit's line-to-band projection: ``(lmat, ln_line)`` with ``lmat``
+    ``(n_lines, n_filters)`` (:func:`_line_filter_matrix`: delta functions, or
+    each channel's Gaussian width integrated against the transmission) and
+    ``ln_line`` the line distance term, so that band flux [maggies] =
+    ``(line_lum @ lmat) * exp(ln_line)``. Shared by the likelihood and
+    :meth:`Model.predict_scene`, so both give the same line photometry."""
+    _, ln_line = _spectral_distance_terms(zred, projection.luminosity_distance)
+    line_obs = jnp.asarray(line_wave, dtype=_float_dtype()) * (1.0 + zred)
+    sigma_obs = _line_sigma_wave_obs(sm, params, line_obs)
+    return (_line_filter_matrix(line_obs, projection.filters, projection.ab_zero_counts,
+                                sigma_obs), ln_line)
+
+
+def _spectral_model_fluxes(params, sm, projection, n_pix):
+    """Filter fluxes ``(n_pix, n_filters)`` in maggies from a ModelComponents.
+
+    The spectral model returns absolute rest-frame ``L_nu`` (mass applied)
+    and line luminosities. The continuum is projected with the normalized
+    photon-counting weights and scaled afterwards, so the matmul stays in
+    float32-safe magnitudes. Lines are delta functions in each filter unless
+    a channel declares a width (``ChannelInfo.width``), in which case those
+    lines are Gauss-Hermite quadrature-integrated against a Gaussian of that
+    width (see :func:`_line_filter_matrix`); ``sm.line_width`` is static, so
+    this adds no cost when no line in the model has a width.
+    """
+    # A photometry emulator (model.emulator) replaces the whole SED step.
+    emulator = getattr(projection, "emulator", None)
+    if emulator is not None:
+        return emulator.photometry(params, n_pix, sm=sm, projection=projection)
+    # The fit may run on a copy restricted to the filters' wavelength range
+    # (prepare_obs); the projection matrix is built on that grid.
+    if getattr(projection, "fit_sps", None) is not None:
+        sm = projection.fit_sps
+    out = sm.evaluate(params, n_pix=n_pix, xp=jnp)
+    zred = _scene_zred(params)
+    ln_cont, _ = _spectral_distance_terms(zred, projection.luminosity_distance)
+    p = jax.lax.Precision.HIGHEST
+    all_phot = jnp.matmul(out.lnu, projection.weights_at(zred),
+                          precision=p) * jnp.exp(ln_cont)
+    if out.line_lum is not None:
+        lmat, ln_line = _line_band_matrix(out.line_wave, sm, params, zred, projection)
+        all_phot = all_phot + jnp.matmul(out.line_lum, lmat,
+                                         precision=p) * jnp.exp(ln_line)
+    return all_phot
+
+
+def _compute_filter_fluxes(theta, sps, layout, combined_filter_matrix,
+                           n_pix=None):
+    """Evaluate SEDs and project through filters for all pixels.
+
+    This is the shared first half of the forward model: theta unpacking,
+    spectral model evaluation, flux normalization and filter projection.
+
+    Parameters
+    ----------
+    theta : jnp.ndarray of shape ``(ndim,)``
+    sps : ModelComponents
+    layout : ParameterLayout
+    combined_filter_matrix : PreparedFilterProjection
+    n_pix : int, optional
+        Number of model pixels (default ``layout.n_pix``).
+
+    Returns
+    -------
+    all_phot : jnp.ndarray of shape ``(n_pix, n_filters)``
+        Photometric flux for every pixel in every filter, in maggies.
+    """
+    params = _unpack_scene_params(theta, layout)
+    if n_pix is None:
+        n_pix = layout.n_pix
+    return _spectral_model_fluxes(params, sps, combined_filter_matrix, n_pix)
+
+
+def _fast_len(n):
+    """Smallest 2-3-5-7-smooth integer >= ``n`` (a fast FFT length)."""
+    m = max(int(n), 1)
+    while True:
+        k = m
+        for p in (2, 3, 5, 7):
+            while k % p == 0:
+                k //= p
+        if k == 1:
+            return m
+        m += 1
+
+
+def _fft_shape(image_shape, psf_shape):
+    """FFT grid for a linear convolution: at least the full output size (no
+    wrap-around), rounded up to fast lengths."""
+    return tuple(_fast_len(a + b - 1) for a, b in zip(image_shape, psf_shape))
+
+
+def psf_spectrum(psf, image_shape):
+    """``rfft2`` of ``psf`` on the FFT grid used for images of ``image_shape``
+    (precomputed once per band in ``prepare_obs``)."""
+    return jnp.fft.rfft2(psf, s=_fft_shape(image_shape, psf.shape))
+
+
+def _fftconvolve_same(image, psf, psf_rfft=None):
+    """``fftconvolve(image, psf, mode="same")`` on fast FFT lengths.
+
+    Zero padding to at least the full linear-convolution size keeps it an
+    exact linear convolution; the crop is ``mode="same"``'s (centred on the
+    full output, offset ``(k - 1) // 2`` for a kernel of size ``k``). With
+    ``psf_rfft`` (from :func:`psf_spectrum`) the PSF transform is reused.
+    """
+    shape = _fft_shape(image.shape, psf.shape)
+    if psf_rfft is None:
+        psf_rfft = jnp.fft.rfft2(psf, s=shape)
+    full = jnp.fft.irfft2(jnp.fft.rfft2(image, s=shape) * psf_rfft, s=shape)
+    y0, x0 = (psf.shape[0] - 1) // 2, (psf.shape[1] - 1) // 2
+    return full[y0:y0 + image.shape[0], x0:x0 + image.shape[1]]
+
+
+def _convolve_all(images, obs_data_list):
+    """Every band's PSF convolution; bands whose PSFs share a shape (and so an
+    FFT grid) go through one batched transform."""
+    out = [None] * len(images)
+    groups = {}
+    for i, od in enumerate(obs_data_list):
+        if od.get("psf_rfft") is None:
+            out[i] = _fftconvolve_same(images[i], od["psf"])
+        else:
+            groups.setdefault(tuple(od["psf"].shape), []).append(i)
+    for kshape, idx in groups.items():
+        imgs = jnp.stack([images[i] for i in idx])
+        shape = _fft_shape(imgs.shape[1:], kshape)
+        spec = jnp.stack([obs_data_list[i]["psf_rfft"] for i in idx])
+        full = jnp.fft.irfft2(jnp.fft.rfft2(imgs, s=shape) * spec, s=shape)
+        y0, x0 = (kshape[0] - 1) // 2, (kshape[1] - 1) // 2
+        conv = full[:, y0:y0 + imgs.shape[1], x0:x0 + imgs.shape[2]]
+        for j, i in enumerate(idx):
+            out[i] = conv[j]
+    return out
+
+
+def _integrate_pixels(convolved, obs_data):
+    """The band's physical pixel integration of a convolved model image."""
+    block_shape = obs_data.get("block_shape")
+    if block_shape is not None:
+        return convolved.reshape(block_shape).sum(axis=(1, 3))
+    if obs_data["rebin_wy"] is not None:
+        return _rebin(convolved, obs_data["rebin_wy"], obs_data["rebin_wx"])
+    return convolved
+
+
+def _project_image(model_image, obs_data):
+    """Apply the band's linear convolution and physical pixel integration."""
+    return _integrate_pixels(
+        _fftconvolve_same(model_image, obs_data["psf"], obs_data.get("psf_rfft")), obs_data)
+
+
+def jax_predict(theta, sps, obs_data_list, layout,
+                combined_filter_matrix=None):
+    """Pure-JAX forward model: theta -> list of predicted images.
+
+    This function is designed to be wrapped with ``jax.jit`` and
+    differentiated with ``jax.grad`` for use in HMC sampling.
+
+    Parameters
+    ----------
+    theta : jnp.ndarray of shape ``(ndim,)``
+        Free parameter vector.
+
+    sps : ModelComponents
+        Per-pixel spectral model.
+
+    obs_data_list : list of dict
+        Precomputed observation metadata. Each dict contains JAX arrays for
+        ``psf``, ``filter_weights``, ``output_shape``.
+
+    layout : ParameterLayout
+        The scene's parameters (``Model.layout``).
+
+    combined_filter_matrix : PreparedFilterProjection or jnp.ndarray
+
+    Returns
+    -------
+    predictions : list of jnp.ndarray
+        One predicted image per observation.
+    """
+    n_y, n_x = layout.grid_shape
+    all_phot = _compute_filter_fluxes(theta, sps, layout,
+                                      combined_filter_matrix)
+
+    # PSF convolution (batched over bands with equal PSF shapes) and rebinning
+    images = [all_phot[:, i].reshape(n_y, n_x) for i in range(len(obs_data_list))]
+    convolved = _convolve_all(images, obs_data_list)
+    return [_integrate_pixels(c, od) for c, od in zip(convolved, obs_data_list)]
+
+
+def jax_predict_on_grid(theta, sps, n_filters, layout,
+                        combined_filter_matrix):
+    """Pure-JAX forward model on the fine model grid (no PSF or rebinning).
+
+    Same as ``jax_predict`` but skips PSF convolution and resampling,
+    returning flux images at the native model pixel scale.
+
+    Parameters
+    ----------
+    theta : jnp.ndarray of shape ``(ndim,)``
+    sps : ModelComponents
+    n_filters : int
+        Number of filters/observations.
+    layout : ParameterLayout
+    combined_filter_matrix : PreparedFilterProjection or jnp.ndarray
+
+    Returns
+    -------
+    predictions : list of jnp.ndarray
+        One ``(n_y, n_x)`` image per filter, in maggies on the model grid.
+    """
+    n_y, n_x = layout.grid_shape
+    all_phot = _compute_filter_fluxes(theta, sps, layout,
+                                      combined_filter_matrix)
+    return [all_phot[:, i].reshape(n_y, n_x) for i in range(n_filters)]
+
+
+# The per-pixel block and shared-axis index tables live with the parameter
+# layout (their single source of truth); these names are kept for importers.
+_build_pixel_block_indices = pixel_block_indices
+_free_shared_indices = free_shared_indices
+
+
+_PARAM_SECTIONS = ("shared", "spatial", "parametric")
+
+
+def _scene_param_sections(components, params):
+    """``(flat, sources, shared_entries)`` from a model's params: the flat ``scene_configs`` settings, the
+    parametric sources and their parameters' shared-config entries. Takes the sectioned form
+    ``{"shared", "spatial", "parametric"}`` or the former flat form ``{name: {"spatial", ...}}``."""
+    if not isinstance(params, dict):
+        raise TypeError("Model: params must be a dict {'shared': ..., 'spatial': ..., 'parametric': ...}")
+    sectioned = bool(params) and set(params) <= set(_PARAM_SECTIONS) and all(
+        isinstance(v, dict) for v in params.values())
+    if not sectioned:
+        return dict(params), [], {}
+    flat = {}
+    for section, spatial in (("shared", False), ("spatial", True)):
+        for name, st in (params.get(section) or {}).items():
+            if not isinstance(st, dict):
+                raise TypeError(f"params[{section!r}][{name!r}] must be a dict with keys free, init, prior")
+            if "spatial" in st and bool(st["spatial"]) != spatial:
+                other = "spatial" if st["spatial"] else "shared"
+                raise ValueError(f"params[{section!r}][{name!r}]: 'spatial' {st['spatial']} contradicts its "
+                                 f"section; move it to params[{other!r}]")
+            if name in flat:
+                raise ValueError(f"{name!r} is in both params['shared'] and params['spatial']")
+            flat[name] = {**{k: v for k, v in st.items() if k != "spatial"}, "spatial": spatial}
+    sources, extra = [], {}
+    if params.get("parametric"):
+        from .source_profiles import parametric_configs
+        sources, extra = parametric_configs(params["parametric"])
+        sm_params = getattr(components, "parameters", {}) or {}
+        for src in sources:
+            if src.field in flat:
+                raise ValueError(f"{src.field!r} is generated by a parametric source; remove it from "
+                                 "params['shared'] / params['spatial']")
+            if src.field not in sm_params:
+                raise KeyError(f"params['parametric']: {src.field!r} is not a parameter of the spectral model")
+            clash = sorted(n for n in src.input_names() if n in flat or n in sm_params)
+            if clash:
+                raise ValueError(f"params['parametric'][{src.field!r}]: its parameter names {clash} are "
+                                 "spectral-model parameters")
+            flat[src.field] = {"spatial": True, "free": False, "init": 0.0}     # generated; init unused
+    return flat, sources, extra
+
+
+class Model:
+    """The scene model: spectral components, parameters, grid and spatial priors.
+
+    A JAX-differentiable, spatially resolved SED model. Parameters are stored
+    in their field shapes by a
+    :class:`~spased.models.parameter_layout.ParameterLayout` (``model.layout``):
+    shared ones as ``(N,)`` vectors, spatial ones as ``(n_y, n_x)`` maps
+    (``(n_y, n_x, N)`` with ``N`` components per pixel). Flattening happens
+    only at the numerical boundary, the free-parameter vector ``theta`` that
+    the samplers and optimizers work on.
+
+    Parameters
+    ----------
+    components : ModelComponents
+        The per-pixel spectral model (emitters, stages and ties).
+
+    params : dict
+        ``{"shared": {...}, "spatial": {...}, "parametric": {...}}`` (each
+        section optional):
+
+        - ``shared`` / ``spatial``: ``{name: {"free", "init", "prior"}}`` per
+          spectral-model parameter, one value for the scene / one per pixel
+          (settings as in :meth:`ModelComponents.scene_configs`, without the
+          ``spatial`` key). Fixed ``init`` values are the model's actual values;
+          free ``init`` values are provisional starting values (finite and
+          inside the prior) until initialization replaces them. ``init`` of a
+          spatial parameter may be an ``(n_y, n_x[, N])`` array.
+        - ``parametric``: ``{field: {"model": ..., "model_params": {...}}}``, a
+          per-pixel field generated by a parametric source
+          (:mod:`spased.models.source_profiles`; ``"model"``: ``"point"``, a
+          profile class or instance), with the source's parameters as
+          ``{parameter: {"free", "init", "prior"}}`` (e.g. ``total``, ``yc``,
+          ``xc``). They become shared scene parameters named
+          ``<field>_<parameter>``; the field itself is never sampled.
+
+        The former flat form ``{name: {"spatial", "free", "init", "prior"}}``
+        is still accepted.
+
+    pixel_grid : PixelGrid
+        Model pixel grid (shape, pixel scale, sky footprint).
+
+    spatial_priors : SpatialPrior, list or SpatialPriorSet, optional
+        Priors over the parameter maps (:class:`~spased.priors.ContinuityPrior`,
+        :class:`~spased.priors.RadialDecayPrior`, ...). Checked against the
+        parameters here: at most one spatial prior per parameter, each on a
+        free spatial map.
+
+    emulator : PhotometryEmulator, optional
+        An already-built per-run photometry emulator replacing the spectral
+        calculation in the forward model (``prepare_model`` builds, loads or
+        validates one; None: the full spectral model).
+
+    extra_shared : dict, optional
+        Additional shared-config entries outside the spectral model (e.g.
+        :func:`~spased.priors.radial_center_config`, or the luminosity and
+        centre of a parametric source).
+
+
+    verbose : int or bool, optional
+        Default output level of the fitting functions this model is passed
+        to (their ``verbose=None``): 0 / False silent, 1 / True (default)
+        progress bars and short summaries, 2 / ``"debug"`` full diagnostics.
+
+    trim_wavelengths : bool, optional
+        Fit the spectral model on the rest-frame range the filters can see
+        (default); displayed spectra keep the full grid.
+
+    Attributes
+    ----------
+    layout : ParameterLayout
+    params : dict of str -> ndarray
+        Current parameter values, field-shaped. :meth:`set_parameters` writes
+        the free ones; :attr:`theta` packs them. Fixed parameters always
+        enter the model at their configured ``init``.
+    components : ModelComponents
+    spatial_priors : SpatialPriorSet or None
+    """
+
+    def __init__(self, components, params, pixel_grid, spatial_priors=None,
+                 emulator=None, extra_shared=None, verbose=True, trim_wavelengths=True):
+        if not hasattr(components, "scene_configs"):
+            raise TypeError("Model: components must be a ModelComponents (spectral "
+                            "components and their ties); for prepared shared/spatial "
+                            "configs use Model.from_configs")
+        if not isinstance(params, dict):
+            raise TypeError("Model: params must be a dict {name: settings}")
+        flat, derived_fields, extra = _scene_param_sections(components, params)
+        clash = sorted(set(extra) & set(extra_shared or {}))
+        if clash:
+            raise ValueError(f"Model: {clash} given both by a parametric source and in extra_shared")
+        shared, spatial = components.scene_configs(flat, extra_shared={**dict(extra_shared or {}), **extra})
+        self._setup(shared, spatial, pixel_grid, components, spatial_priors, emulator,
+                    verbose, trim_wavelengths, derived_fields)
+        self.param_settings = {k: dict(v) for k, v in params.items()}
+
+    @classmethod
+    def from_configs(cls, shared_config, spatial_config, pixel_grid, components=None,
+                     spatial_priors=None, emulator=None, verbose=True,
+                     trim_wavelengths=True, derived_fields=None):
+        """A model from prepared ``(shared_config, spatial_config)``
+        (e.g. from :meth:`ModelComponents.scene_configs`). ``components``
+        may be omitted when the spectral model is passed to every call.
+        ``derived_fields``: bound parametric sources
+        (:mod:`spased.models.source_profiles`) whose parameters are already in
+        ``shared_config`` and whose fields are fixed spatial entries."""
+        self = cls.__new__(cls)
+        self._setup(shared_config, spatial_config, pixel_grid, components, spatial_priors,
+                    emulator, verbose, trim_wavelengths, derived_fields)
+        self.param_settings = None
+        return self
+
+    def _setup(self, shared, spatial, pixel_grid, components, spatial_priors, emulator,
+               verbose, trim_wavelengths, derived_fields=None):
+        from ..priors.base import SpatialPriorSet
+        self.pixel_grid = pixel_grid
+        self.verbose = verbose
+        self.trim_wavelengths = trim_wavelengths
+        self.components = components
+        # Optional PhotometryEmulator (build_photometry_emulator) replacing
+        # the spectral model in the forward model; None = full model.
+        self.emulator = emulator
+        self.layout = ParameterLayout(shared, spatial,
+                                      (pixel_grid.n_y, pixel_grid.n_x),
+                                      derived=derived_fields)
+        self.params = self.layout.initial_params()
+        self.initial_theta = self.theta.copy()
+        if spatial_priors is not None and not isinstance(spatial_priors, SpatialPriorSet):
+            spatial_priors = SpatialPriorSet(spatial_priors)
+        if spatial_priors is not None:
+            spatial_priors.validate(self.layout)
+        self.spatial_priors = spatial_priors
+
+        # Cache for precomputed observation data (populated by prepare_obs)
+        self._obs_data_cache = None
+        self._combined_filter_matrix = None
+        self._obs_cache_key = None
+        # bands that see a component outside its valid_wave (set by prepare_obs)
+        self.wave_support = []
+
+    # ------------------------------------------------------------------
+    # Parameter state
+    # ------------------------------------------------------------------
+
+    @property
+    def ndim(self):
+        """Number of free parameters (length of ``theta``)."""
+        return self.layout.ndim
+
+    @property
+    def theta_index(self):
+        """``{name: slice}`` of the free parameters in ``theta``."""
+        return self.layout.theta_index
+
+    @property
+    def theta(self):
+        """Current free parameters as the flat vector (see ``ParameterLayout``)."""
+        return self.layout.pack(self.params)
+
+    def set_parameters(self, theta):
+        """Write the free parameters in ``theta`` into :attr:`params` (and the
+        derived fields generated from them).
+
+        Parameters
+        ----------
+        theta : array of shape ``(ndim,)``
+        """
+        fields = self.layout.unpack(np.asarray(theta, dtype=float), xp=np)
+        for name in self.layout.free_names + self.layout.derived_names:
+            self.params[name] = fields[name]
+
+    @property
+    def free_params(self):
+        return list(self.layout.free_names)
+
+    @property
+    def fixed_params(self):
+        return [n for n in self.layout.names if not self.layout.is_free(n)]
+
+    def theta_labels(self):
+        """One label per ``theta`` entry (``name[iy,ix]`` for maps)."""
+        return self.layout.labels()
+
+    @property
+    def _shared_param_names(self):
+        return list(self.layout.shared_names)
+
+    @property
+    def _spatial_param_names(self):
+        return list(self.layout.spatial_names)
+
+    @property
+    def _spatial_n_per_pixel(self):
+        return self.layout.n_per_pixel
+
+    @property
+    def _n_pix(self):
+        return self.layout.n_pix
+
+    def __repr__(self):
+        return f"Model\n{self.layout.describe()}"
+
+    _CACHES = ("_obs_data_cache", "_combined_filter_matrix", "_obs_cache_key", "_sps_ref",
+               "_full_filter_matrix")
+
+    def __getstate__(self):
+        # prepared observation constants are rebuilt on demand (prepare_obs)
+        state = dict(self.__dict__)
+        for k in self._CACHES:
+            state.pop(k, None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._obs_data_cache = None
+        self._combined_filter_matrix = None
+        self._obs_cache_key = None
+
+    def fingerprint(self):
+        """Content hash of everything that defines the model's posterior
+        apart from the data: parameter layout (names, shapes, fixed values,
+        free/fixed, priors), current free values, grid, spectral components,
+        spatial priors and the emulator. Used for stage compatibility and
+        compiled-target reuse (an in-place change gives a new value)."""
+        from ..utils.fingerprint import model_fingerprint
+        return model_fingerprint(self)
+
+    def prepare_obs(self, observations, sps):
+        """Validate physical grids and cache immutable projection constants.
+
+        Grids share their midpoint unless ``spatial_offset`` is specified.
+        Different footprints require ``allow_partial_overlap=True``; this
+        explicitly permits a model halo or a cropped observation. There is
+        zero emission outside the model footprint, including for convolution.
+        Content-based cache keys detect changed filters, PSFs, scales, shapes,
+        and SPS wavelength grids on every public prediction call.
+        """
+        observations = image_observations(observations, self.pixel_grid)
+        if not observations:
+            raise ValueError("At least one image observation is required")
+        if sps is None:
+            sps = self.components
+        if sps is None:
+            raise ValueError("A spectral model is required to prepare observations")
+        if not is_model_components(sps):
+            raise TypeError(f"sps must be a ModelComponents, not {type(sps).__name__}")
+        layout = self.layout
+        if "zred" in layout.spatial_names:
+            raise ValueError("zred must be a shared scalar parameter")
+        zred_init = (float(layout.spec("zred").init[0]) if "zred" in layout
+                     else 0.0)
+        if not np.isfinite(zred_init) or zred_init < 0:
+            raise ValueError("zred must be finite and nonnegative")
+        free_zred = layout.is_free("zred")
+        rest_wave = np.asarray(sps.wave)
+        if (rest_wave.ndim != 1 or rest_wave.size < 2
+                or not np.all(np.isfinite(rest_wave))
+                or rest_wave[0] <= 0 or np.any(np.diff(rest_wave) <= 0)):
+            raise ValueError("SPS wavelengths must be finite, positive and increasing")
+        grid = self.pixel_grid
+        n_y, n_x = grid.n_y, grid.n_x
+        center = getattr(grid, "center", (0.0, 0.0))
+        digest = hashlib.sha256()
+
+        def hash_array(value):
+            array = np.ascontiguousarray(value)
+            digest.update(str((array.shape, array.dtype.str)).encode())
+            digest.update(array.tobytes())
+
+        hash_array(rest_wave)
+        hash_array([n_y, n_x, grid.pixel_scale, *center, zred_init, free_zred])
+        digest.update(str((id(sps), str(_float_dtype()),
+                           bool(getattr(self, "trim_wavelengths", False)),
+                           id(getattr(self, "emulator", None)))).encode())
+        for obs in observations:
+            obs.rectify()
+            if not np.isclose(obs.model_pixel_scale, grid.pixel_scale,
+                              rtol=1e-8, atol=0):
+                raise ValueError("Observation model_pixel_scale differs from PixelGrid")
+            if obs.pixel_scale < grid.pixel_scale * (1.0 - 1e-8):
+                raise ValueError("The model grid must be at least as fine as each observation")
+            offset = getattr(obs, "spatial_offset", (0.0, 0.0))
+            if len(offset) != 2 or not np.all(np.isfinite(offset)):
+                raise ValueError("spatial_offset must be a finite (y, x) pair")
+            hash_array([*obs.flux.shape, obs.pixel_scale, obs.model_pixel_scale,
+                        *offset, getattr(obs, "allow_partial_overlap", False)])
+            hash_array(obs.psf)
+            hash_array(obs._filter.wavelength)
+            hash_array(obs._filter.transmission)
+        key = digest.digest()
+        if key == self._obs_cache_key:
+            self._sps_ref = sps
+            return
+
+        ref_wave = jnp.asarray(rest_wave, dtype=_float_dtype()) * (1 + zred_init)
+        self.wave_support = self._check_wave_support(sps, observations, zred_init,
+                                                     free_zred)
+        fit_sps = None
+        if getattr(self, "trim_wavelengths", False):
+            fit_sps = self._trimmed_spectral_model(sps, observations, zred_init,
+                                                   free_zred)
+        fit_wave = rest_wave if fit_sps is None else np.asarray(fit_sps.wave)
+        ref_wave_fit = jnp.asarray(fit_wave, dtype=_float_dtype()) * (1 + zred_init)
+        obs_data_list = []
+        combined_cols = []
+        combined_fit_cols = []
+        filters = []
+        ab_zero_counts = []
+        for obs in observations:
+            filt = obs._filter
+            ab_zero_counts.append(float(filt.ab_zero_counts))
+            filter_wave = np.asarray(filt.wavelength)
+            transmission = np.asarray(filt.transmission)
+            if (filter_wave.ndim != 1 or filter_wave.size < 2
+                    or transmission.shape != filter_wave.shape
+                    or not np.all(np.isfinite(filter_wave))
+                    or not np.all(np.isfinite(transmission))
+                    or np.any(np.diff(filter_wave) <= 0)
+                    or np.any(transmission < 0)):
+                raise ValueError("Filter wavelengths/transmission must be finite and ordered")
+            filters.append((jnp.asarray(filter_wave, dtype=_float_dtype()),
+                            jnp.asarray(transmission, dtype=_float_dtype())))
+            weights = _compute_filter_weights(
+                filter_wave, transmission, ref_wave)
+            wsum = float(jnp.sum(weights))
+            if not np.isfinite(wsum) or wsum <= 0:
+                raise ValueError(f"Filter {obs.filter_name!r} has no SPS wavelength coverage")
+            norm_weights = weights / wsum
+            norm_fit = norm_weights
+            if fit_sps is not None:
+                weights_fit = _compute_filter_weights(
+                    filter_wave, transmission, ref_wave_fit)
+                wsum_fit = float(jnp.sum(weights_fit))
+                if not np.isfinite(wsum_fit) or wsum_fit <= 0:
+                    raise ValueError(f"Filter {obs.filter_name!r} has no coverage "
+                                     "on the trimmed fit grid")
+                norm_fit = weights_fit / wsum_fit
+            out_shape = tuple(obs.flux.shape)
+            offset = getattr(obs, "spatial_offset", (0.0, 0.0))
+            wy = _overlap_matrix_1d(n_y, out_shape[0], grid.pixel_scale,
+                                    obs.pixel_scale, center[0], center[0] + offset[0])
+            wx = _overlap_matrix_1d(n_x, out_shape[1], grid.pixel_scale,
+                                    obs.pixel_scale, center[1], center[1] + offset[1])
+            if not getattr(obs, "allow_partial_overlap", False):
+                ratio = obs.pixel_scale / grid.pixel_scale
+                equal_footprints = all(
+                    np.allclose(w.sum(axis=0), 1, rtol=1e-8, atol=1e-8)
+                    and np.allclose(w.sum(axis=1), ratio, rtol=1e-8, atol=1e-8)
+                    for w in (wy, wx))
+                if not equal_footprints:
+                    raise ValueError(
+                        "Model and observation footprints differ. Check shapes, "
+                        "pixel scales and spatial_offset, or explicitly set "
+                        "allow_partial_overlap=True for a halo/crop.")
+            if not np.any(wy) or not np.any(wx):
+                raise ValueError("Model and observation footprints do not overlap")
+            identity = (wy.shape[0] == wy.shape[1] and wx.shape[0] == wx.shape[1]
+                        and np.allclose(wy, np.eye(n_y), rtol=0, atol=1e-12)
+                        and np.allclose(wx, np.eye(n_x), rtol=0, atol=1e-12))
+            if identity:
+                rebin_wy = rebin_wx = None
+            else:
+                rebin_wy = jnp.asarray(wy, dtype=_float_dtype())
+                rebin_wx = jnp.asarray(wx, dtype=_float_dtype())
+            block_shape = None
+            if n_y % out_shape[0] == 0 and n_x % out_shape[1] == 0:
+                fy, fx = n_y // out_shape[0], n_x // out_shape[1]
+                if (np.allclose(wy, np.repeat(np.eye(out_shape[0]), fy, axis=1), rtol=0, atol=1e-12)
+                        and np.allclose(wx, np.repeat(np.eye(out_shape[1]), fx, axis=1), rtol=0, atol=1e-12)):
+                    block_shape = (out_shape[0], fy, out_shape[1], fx)
+            psf_j = jnp.array(obs.psf, dtype=_float_dtype())
+            obs_data_list.append({
+                "psf": psf_j,
+                "psf_rfft": psf_spectrum(psf_j, (n_y, n_x)),
+                "filter_weights": norm_fit,
+                "output_shape": out_shape,
+                "rebin_wy": rebin_wy,
+                "rebin_wx": rebin_wx,
+                "block_shape": block_shape,
+            })
+            combined_cols.append(norm_weights)
+            combined_fit_cols.append(norm_fit)
+
+        # (n_wave, n_filters) — one matmul replaces N per-filter projections.
+        # Cast to the working dtype so the projection matmul keeps the big
+        # (n_pix, n_wave) spectrum array in float32 (no float64 promotion).
+        matrix = jnp.stack(combined_cols, axis=1).astype(_float_dtype())
+        # Retain full-grid weights for extracting SED photometry. The fit may
+        # use a wavelength subset, but displayed spectra use the full grid.
+        self._full_filter_matrix = matrix
+        if fit_sps is not None:
+            matrix = jnp.stack(combined_fit_cols, axis=1).astype(_float_dtype())
+        self._combined_filter_matrix = PreparedFilterProjection(
+            matrix, jnp.asarray(fit_wave, dtype=_float_dtype()), tuple(filters),
+            free_zred,
+            None if free_zred else luminosity_distance_mpc(zred_init, xp=jnp),
+            tuple(ab_zero_counts), fit_sps=fit_sps,
+            full_rest_wave=(None if fit_sps is None
+                            else jnp.asarray(rest_wave, dtype=_float_dtype())),
+            emulator=self._checked_emulator(observations, zred_init, free_zred))
+        self._obs_data_cache = tuple(obs_data_list)
+        self._obs_cache_key = key
+        self._sps_ref = sps
+
+    def predict(self, theta, observations, sps=None, **extras):
+        """Generate 2D model image predictions using JAX.
+
+        This host-side adapter validates/caches observations and updates the
+        parameter state (:attr:`params`). For JIT/autodiff use
+        ``jax_predict`` with prepared constants, or ``build_log_posterior_fn``
+        for inference.
+
+        Parameters
+        ----------
+        theta : ndarray or jnp.ndarray of shape ``(ndim,)``
+        observations : ObservationSet or list of ImageObservation
+        sps : ModelComponents
+
+        Returns
+        -------
+        predictions : list of jnp.ndarray
+        mfrac : float
+        """
+        observations = image_observations(observations, self.pixel_grid)
+        if sps is None:
+            sps = getattr(self, "_sps_ref", None)
+            sps = self.components if sps is None else sps
+
+        self.prepare_obs(observations, sps)
+
+        self.set_parameters(np.asarray(theta))
+
+        theta_jax = jnp.array(theta, dtype=_float_dtype())
+
+        predictions = jax_predict(theta_jax, sps, self._obs_data_cache,
+                                  self.layout, self._combined_filter_matrix)
+
+        return predictions, 1.0
+
+    def predict_model_grid(self, theta, observations, sps=None, **extras):
+        """Predict flux images on the fine model grid (no PSF or rebinning).
+
+        Parameters
+        ----------
+        theta : ndarray or jnp.ndarray of shape ``(ndim,)``
+        observations : ObservationSet or list of ImageObservation
+        sps : ModelComponents
+
+        Returns
+        -------
+        predictions : list of jnp.ndarray
+            One ``(n_y, n_x)`` image per observation, in maggies.
+        mfrac : float
+        """
+        observations = image_observations(observations, self.pixel_grid)
+        if sps is None:
+            sps = getattr(self, "_sps_ref", None)
+            sps = self.components if sps is None else sps
+
+        self.prepare_obs(observations, sps)
+
+        self.set_parameters(np.asarray(theta))
+
+        theta_jax = jnp.array(theta, dtype=_float_dtype())
+
+        predictions = jax_predict_on_grid(
+            theta_jax, sps, len(observations), self.layout,
+            self._combined_filter_matrix)
+
+        return predictions, 1.0
+
+    def build_log_posterior_fn(self, observations, sps, spatial_priors=None,
+                               barrier_k=None,
+                               mass_chol=None,
+                               shared_coupling=None,
+                               coarse_correction=None,
+                               u_ref=None,
+                               include_transform_jacobian=True,
+                               amplitude_map=None):
+        """Build a pure JAX log-posterior function for HMC sampling.
+
+        The returned log-posterior operates in **unconstrained space** via
+        smooth bijections (sigmoid for doubly-bounded, exp/neg-exp for
+        one-sided bounds). NUTS samples over all of R^n; the transform
+        and its log-Jacobian are applied internally.
+
+        Optional reparameterizations can be layered on top of the bijection
+        to improve HMC geometry on correlated posteriors:
+
+        - ``mass_chol`` applies a per-pixel block-diagonal linear transform
+          ``u = L^{-T} w`` to the spatial parameter axis. With ``L`` chosen
+          as the Cholesky of an estimated per-pixel mass matrix, this makes
+          NUTS effectively use a block-diagonal IMM while it still sees
+          identity. Two block layouts are accepted and auto-detected from
+          ``mass_chol.shape[1]``: the single-component block (one row per
+          ``n_per_pixel == 1`` spatial param) or the **full** per-pixel block
+          (``sum(n_per_pixel)`` rows, including multi-component params such as
+          ``logsfr_ratios``), as produced by ``estimate_gn_block_diag_imm``.
+
+        - ``shared_coupling`` (experimental; requires ``mass_chol``) extends
+          the block transform to the free shared parameters and their
+          coupling to every pixel:
+
+              ``u_s = L_S^{-T} w_s``,  ``u_i = L_i^{-T} w_i - K_i u_s``.
+
+          ``K_i`` is the change in pixel ``i``'s parameters that compensates
+          a unit change of the shared parameters at the photometry level, so
+          moving ``w_s`` moves along the shared-population/pixel degeneracy
+          (e.g. a global mass-to-light shift) instead of across it. ``L_S`` is
+          the Cholesky factor of the curvature along those combined
+          directions. The transform is linear with a constant Jacobian (the
+          posterior is unchanged). Build it with
+          ``estimate_gn_block_diag_imm_fast(..., shared_coupling=True)``.
+
+        - ``coarse_correction`` applies a coarse-grid (two-level) correction
+          in the sampling coordinates, before ``mass_chol``:
+
+              ``z = T y``,  ``T = I + V (S^{-1/2} - I) V^T``,
+
+          with ``V`` piecewise constant over ``patch x patch`` cells of the
+          model grid, one column per (block slot, cell)
+          (:func:`coarse_patch_basis`), and ``S = V^T A V`` the coarse
+          curvature of the posterior in the ``mass_chol`` coordinates. It
+          gives span(V) unit curvature and leaves its complement unchanged.
+          Per-pixel blocks cannot see curvature that adds up coherently over
+          many pixels (through the PSF, or a GMRF holding smooth faint-region
+          modes); this targets those smooth, extended directions. ``T`` is
+          linear (constant Jacobian), so the posterior is unchanged. Build it
+          with :func:`~spased.fitting.jax_sampling.estimate_coarse_correction`
+          using the same ``mass_chol`` (and reference point).
+
+        - ``u_ref`` recenters everything on a reference point (typically the
+          MAP). This is a pure numerical-precision device — the posterior is
+          unchanged — but it is what makes **float32 sampling** viable:
+
+          * The sampling variable becomes the *offset* from ``u_ref``, so
+            leapfrog positions are O(posterior width) instead of
+            O(|u_map|) (or O(|L^T u_map|) under ``mass_chol``, which can
+            reach 1e3-1e4 where float32 position updates quantize badly).
+          * The data term is evaluated in **delta-chi2 form**: with
+            reference predictions ``pred_ref`` precomputed at ``u_ref``,
+            ``lnp_data = -sum[r_ref*(pred-pred_ref)/sigma^2
+            + 0.5*(pred-pred_ref)^2/sigma^2]``, which equals
+            ``-0.5*(chi2 - chi2_ref)`` exactly but never forms the O(1e4-1e6)
+            chi2 total, so every summand stays small in float32.
+          * The (constant) parameter-prior, jacobian, and spatial-prior values
+            at ``u_ref`` are subtracted, so the returned log-posterior is ~0
+            at the reference instead of O(1e4).
+
+          The dropped constant is exposed as ``log_posterior_fn.lnp_offset``
+          (raw lnp = returned lnp + offset).
+
+        Parameters
+        ----------
+        observations : ObservationSet or list of ImageObservation
+        sps : ModelComponents
+        spatial_priors : SpatialPriorSet, optional
+            Spatial priors (GMRF, radial AGN, etc.)
+        barrier_k : ignored, kept for backward compatibility
+        mass_chol : ndarray of shape ``(n_pix, n_block, n_block)``, optional
+            Lower-triangular Cholesky factors of per-pixel mass matrix
+            blocks. If supplied, the spatial axes of the sampling
+            variable are interpreted in ``w`` coordinates and converted via
+            ``u = L^{-T} w`` before the bijection.
+        shared_coupling : dict, optional
+            ``info["shared_coupling"]`` from
+            ``estimate_gn_block_diag_imm_fast(..., shared_coupling=True)``;
+            needs keys ``K`` ``(n_pix, n_block, n_shared)``, ``L_S``
+            ``(n_shared, n_shared)`` lower-triangular, ``shared_indices`` and
+            ``block_param_layout`` (validated against this model and
+            ``mass_chol``).
+        coarse_correction : dict, optional
+            From :func:`~spased.fitting.jax_sampling.estimate_coarse_correction`:
+            ``S`` ``(n_coarse, n_coarse)``, ``patch``, ``grid_shape``,
+            ``block_param_layout`` and optionally ``eig_floor`` (eigenvalues
+            of ``S`` below it are raised to it; default 1e-6) and
+            ``mass_chol_fingerprint`` (a warning is issued if it does not
+            match the supplied ``mass_chol``).
+        u_ref :ndarray of shape ``(ndim,)`` or ``"init"``, optional
+            Reference point in **bare-bijection** unconstrained space (e.g.
+            ``opt_result["u_map"]`` from :func:`run_jax_optimize`). The
+            string ``"init"`` uses the model's current ``theta``. Enables
+            the centering described above. Default None (no centering).
+        include_transform_jacobian : bool, optional
+            Include ``log|d theta / d u|`` in the returned density. Keep the
+            default ``True`` for sampling in unconstrained coordinates. Set
+            it to ``False`` to optimize the posterior density defined in
+            physical parameter space while retaining this parameterization.
+        amplitude_map : dict, optional
+            From :func:`~spased.models.amplitude_map.build_amplitude_map`:
+            amplitude parameters (``logmass``, ``log_lagn_5500``, ...) get a
+            flux-level bare coordinate, ``~`` their bijection coordinate below
+            the noise and linear in the amplitude above it (an exact,
+            triangular change of variables; the posterior is unchanged). It
+            becomes the bare ``u`` of those entries, so ``mass_chol``,
+            ``shared_coupling``, ``coarse_correction`` and ``u_ref`` must be
+            estimated with the same map.
+
+        Returns
+        -------
+        log_posterior_fn : callable
+            ``f(u) -> float`` where ``u`` lives in (sampling) unconstrained
+            space. When ``u_ref`` is set, carries an ``lnp_offset`` float
+            attribute (the dropped constant). Its ``physical`` callable
+            evaluates the posterior directly at ``theta``, without a
+            transform Jacobian. It carries its own ``lnp_offset`` and
+            ``bounds`` for bounded MAP optimization. Its ``log_prior`` and
+            ``log_likelihood`` callables take the same ``u`` and sum to it:
+            the priors plus the bijection log-Jacobian, and the data term
+            (both relative to the reference when centered).
+        constrain_fn : callable
+            ``f(u) -> theta`` maps unconstrained to physical parameters.
+        unconstrain_fn : callable
+            ``f(theta) -> u`` maps physical parameters to unconstrained.
+            For doubly bounded parameters, numerical endpoints are moved
+            inward by 1e-4 of the interval before conversion. Interior
+            values retain their inverse; the sampling transform is unchanged.
+        """
+        observations = image_observations(observations, self.pixel_grid)
+        self.prepare_obs(observations, sps)
+        layout = self.layout
+
+        # Independent Gaussian pixel noise is the only image noise model;
+        # image_noise rejects anything it cannot represent (covariance,
+        # outliers, parameter-dependent variance) rather than ignoring it.
+        # Masked pixels get zero flux (masked NaNs removed) and zero weight.
+        obs_flux_list, obs_w_list = [], []
+        for obs in observations:
+            noise = image_noise(obs, layout)
+            obs_flux_list.append(noise.flux_image(obs))
+            obs_w_list.append(noise.weight_image(obs))
+
+        # Prior bounds over all of theta (the layout is their one definition).
+        all_lo, all_hi = layout.bounds()
+
+        # ---- Bijection: unconstrained u <-> constrained theta ----
+        # One definition (models/bounds.py), shared with the Gauss-Newton
+        # curvature estimators and the amplitude map.
+        from .bounds import BoundTransform
+        bijection = BoundTransform(all_lo, all_hi)
+        ttype, widths = bijection.ttype, bijection.width
+        safe_lo, safe_hi = bijection.safe_lo, bijection.safe_hi
+        constrain, unconstrain, ldj_terms = bijection.jax_functions(_float_dtype())
+
+        def log_det_jacobian(u):
+            """Sum of log|d(theta_i)/d(u_i)| over all dimensions."""
+            return jnp.sum(ldj_terms(u))
+
+        # Capture references for the closure. The layout is immutable, so a
+        # posterior already built cannot change under it.
+        obs_data_list = self._obs_data_cache
+        combined_filter_matrix = self._combined_filter_matrix
+        spatial_names = layout.spatial_names
+        spatial_npp = layout.n_per_pixel
+        theta_index = layout.theta_index
+        parameter_log_prior = layout.build_log_prior()
+        n_pix = layout.n_pix
+        n_y, n_x = layout.grid_shape
+        if spatial_priors is not None and not isinstance(spatial_priors,
+                                                         SpatialPriorSet):
+            spatial_priors = SpatialPriorSet(spatial_priors)
+
+        def spatial_log_prior(theta):
+            return spatial_priors.log_prior(layout.unpack(theta), layout)
+
+        # ---- Band parameters ----
+        # The arrays that distinguish one preconditioner from another (the
+        # amplitude map's temperature, mass_chol, shared coupling, coarse
+        # correction, reference point and the log-Jacobian there) live in one
+        # pytree ``P_self``. The sampling functions take it as an argument
+        # (``*_p(..., P)``) and the usual closures bind this build's own, so
+        # builds that differ only in these arrays (replica-exchange bands)
+        # can run one function, compiled once, with each build's arrays as
+        # data (``log_posterior.parametric``).
+        P_self = {}
+        sig_parts = {"grid": tuple(int(g) for g in layout.grid_shape), "ndim": int(layout.ndim),
+                     "jacobian": bool(include_transform_jacobian)}
+        base_constrain, base_unconstrain = constrain, unconstrain
+        base_log_det_jacobian = log_det_jacobian
+
+        # ---- Flux-level coordinate for amplitude parameters ----
+        # Replaces the bare coordinate of each mapped entry (triangular in the
+        # pixel's other parameters; see models/amplitude_map.py). Everything
+        # below (reparameterizations, centering) sees it as the bare u.
+        if amplitude_map is not None:
+            from .amplitude_map import make_amplitude_transform
+            amp_constrain_ldj, amp_unconstrain, _ = make_amplitude_transform(
+                amplitude_map, layout, ttype, safe_lo, safe_hi, widths,
+                lambda th: _unpack_scene_params(th, layout),
+                lambda p, proj: _spectral_model_fluxes(p, sps, proj, n_pix),
+                combined_filter_matrix, sps, len(observations))
+            P_self["ln_beta"] = jnp.asarray(np.log(float(amplitude_map["beta"])),
+                                            dtype=_float_dtype())
+            sig_parts["amplitude_map"] = (
+                tuple(amplitude_map["names"]), amplitude_map.get("shared", "reference"),
+                tuple(sorted((k, float(v)) for k, v in amplitude_map["x_d"].items())),
+                array_fingerprint(amplitude_map["sqrt_w"]),
+                tuple(sorted((k, array_fingerprint(v))
+                             for k, v in amplitude_map.get("shared_values", {}).items())))
+
+            def constrain_ldj_p(u, P):
+                # (theta, ldj, projection or None): a projection whose emulator
+                # tables the map already evaluated, for the likelihood to reuse
+                return amp_constrain_ldj(u, base_constrain, ldj_terms, ln_beta=P["ln_beta"])
+
+            def constrain_p(u, P):
+                return constrain_ldj_p(u, P)[0]
+
+            def unconstrain_p(theta, P):
+                return amp_unconstrain(theta, base_unconstrain, ln_beta=P["ln_beta"])
+        else:
+            def constrain_ldj_p(u, P):
+                return base_constrain(u), base_log_det_jacobian(u), None
+
+            def constrain_p(u, P):
+                return base_constrain(u)
+
+            def unconstrain_p(theta, P):
+                return base_unconstrain(theta)
+
+        def constrain_ldj(u):
+            return constrain_ldj_p(u, P_self)
+
+        def constrain(u):
+            return constrain_p(u, P_self)
+
+        def unconstrain(theta):
+            return unconstrain_p(theta, P_self)
+
+        def log_det_jacobian(u):
+            return constrain_ldj(u)[1]
+
+        # ---- Block-diagonal mass-matrix transform (per-pixel) ----
+        # Two layouts supported, auto-detected from mass_chol.shape[1]:
+        #   - "full":   all spatial params (the _build_pixel_block_indices
+        #               layout, including multi-component params)
+        #   - "single": only the n_per_pixel==1 columns of that layout
+        if mass_chol is not None:
+            mass_chol = jnp.asarray(mass_chol, dtype=_float_dtype())
+            n_block_received = int(mass_chol.shape[1])
+            indices_full, layout_full = layout.pixel_blocks()
+            single_cols = [k for k, (name, _c) in enumerate(layout_full)
+                           if spatial_npp[name] == 1]
+            n_block_full = len(layout_full)
+            n_block_single = len(single_cols)
+
+            if n_block_received == n_block_full:
+                pixel_block_indices = indices_full
+                n_block = n_block_full
+                block_layout = list(layout_full)
+            elif n_block_received == n_block_single:
+                if n_block_single == 0:
+                    raise ValueError(
+                        "mass_chol provided but no n_per_pixel==1 spatial "
+                        "params exist; nothing to transform")
+                pixel_block_indices = indices_full[:, single_cols]
+                n_block = n_block_single
+                block_layout = [layout_full[k] for k in single_cols]
+            else:
+                raise ValueError(
+                    f"mass_chol shape {tuple(mass_chol.shape)}: second axis "
+                    f"({n_block_received}) does not match number of "
+                    f"single-component spatial params ({n_block_single}) or "
+                    f"the full per-pixel block size including multi-component "
+                    f"params ({n_block_full}).")
+
+            if mass_chol.shape != (n_pix, n_block, n_block):
+                raise ValueError(
+                    f"mass_chol shape {tuple(mass_chol.shape)} does not match "
+                    f"expected ({n_pix}, {n_block}, {n_block}).")
+            pixel_block_indices_j = jnp.asarray(pixel_block_indices)
+            P_self["mass_chol"] = mass_chol
+            sig_parts["mass_chol"] = (int(n_block), tuple(tuple(x) for x in block_layout))
+        else:
+            pixel_block_indices_j = None
+            n_block = 0
+
+        # ---- Shared-spatial coupling (extends the block transform) ----
+        coupled = shared_coupling is not None
+        if coupled:
+            if mass_chol is None:
+                raise ValueError("shared_coupling requires mass_chol (the "
+                                 "per-pixel factors it extends)")
+            sc_indices, _ = layout.shared_indices()
+            given = np.asarray(shared_coupling["shared_indices"])
+            if given.shape != sc_indices.shape or not np.array_equal(
+                    given, sc_indices):
+                raise ValueError(
+                    "shared_coupling: shared_indices do not match this "
+                    "model's free shared parameters (estimated for a "
+                    "different configuration?)")
+            given_layout = [tuple(x) for x in
+                            shared_coupling["block_param_layout"]]
+            if given_layout != [tuple(x) for x in block_layout]:
+                raise ValueError(
+                    "shared_coupling: block_param_layout "
+                    f"{given_layout} does not match the mass_chol block "
+                    f"layout {block_layout}")
+            n_shared = sc_indices.size
+            sc_K = np.asarray(shared_coupling["K"])
+            sc_L = np.asarray(shared_coupling["L_S"])
+            if sc_K.shape != (n_pix, n_block, n_shared):
+                raise ValueError(
+                    f"shared_coupling: K shape {sc_K.shape} does not match "
+                    f"expected ({n_pix}, {n_block}, {n_shared})")
+            if (sc_L.shape != (n_shared, n_shared)
+                    or not np.all(np.isfinite(sc_L))
+                    or not np.all(np.isfinite(sc_K))
+                    or np.any(np.triu(sc_L, 1) != 0)
+                    or np.any(np.diag(sc_L) <= 0)):
+                raise ValueError(
+                    "shared_coupling: L_S must be a finite lower-triangular "
+                    f"({n_shared}, {n_shared}) matrix with positive diagonal")
+            sc_indices_j = jnp.asarray(sc_indices)
+            P_self["sc_K"] = jnp.asarray(sc_K, dtype=_float_dtype())
+            P_self["sc_L"] = jnp.asarray(sc_L, dtype=_float_dtype())
+            sig_parts["shared_coupling"] = tuple(int(i) for i in sc_indices)
+
+        # ---- Coarse-grid correction (sampling space, before mass_chol) ----
+        # Its basis spans the same per-pixel block entries mass_chol acts on
+        # (all spatial entries when there is no mass_chol).
+        if mass_chol is not None:
+            coarse_blocks = (np.asarray(pixel_block_indices), list(block_layout))
+        else:
+            _idx, _lay = layout.pixel_blocks()
+            coarse_blocks = (np.asarray(_idx), list(_lay))
+        coarse = coarse_correction is not None
+        if coarse:
+            cc = coarse_correction
+            cc_patch = int(cc["patch"])
+            if tuple(cc.get("grid_shape", (n_y, n_x))) != (n_y, n_x):
+                raise ValueError(
+                    f"coarse_correction: grid_shape {tuple(cc['grid_shape'])} "
+                    f"does not match the model grid {(n_y, n_x)}")
+            if "block_param_layout" in cc and (
+                    [tuple(x) for x in cc["block_param_layout"]]
+                    != [tuple(x) for x in coarse_blocks[1]]):
+                raise ValueError(
+                    "coarse_correction: block_param_layout "
+                    f"{[tuple(x) for x in cc['block_param_layout']]} does not "
+                    f"match this model's block layout "
+                    f"{[tuple(x) for x in coarse_blocks[1]]}")
+            fp = cc.get("mass_chol_fingerprint")
+            if fp is not None and fp != array_fingerprint(mass_chol):
+                warnings.warn(
+                    "coarse_correction was estimated with a different "
+                    "mass_chol than the one supplied; the posterior is "
+                    "unchanged but the correction may precondition poorly. "
+                    "Re-estimate it with this mass_chol.", stacklevel=2)
+            cc_rows, cc_dof, cc_scale, n_coarse = coarse_patch_basis(
+                coarse_blocks[0], (n_y, n_x), cc_patch)
+            S_c = np.asarray(cc["S"], dtype=np.float64)
+            if S_c.shape != (n_coarse, n_coarse) or not np.all(np.isfinite(S_c)):
+                raise ValueError(
+                    f"coarse_correction: S must be a finite ({n_coarse}, "
+                    f"{n_coarse}) matrix for patch={cc_patch}; got shape "
+                    f"{S_c.shape}")
+            ev_c, U_c = np.linalg.eigh(0.5 * (S_c + S_c.T))
+            ev_c = np.maximum(ev_c, float(cc.get("eig_floor", 1e-6)))
+            eye_c = np.eye(n_coarse)
+            P_self["cc_C"] = jnp.asarray((U_c * ev_c ** -0.5) @ U_c.T - eye_c,
+                                         dtype=_float_dtype())
+            P_self["cc_Ci"] = jnp.asarray((U_c * ev_c ** 0.5) @ U_c.T - eye_c,
+                                          dtype=_float_dtype())
+            sig_parts["coarse"] = (cc_patch, int(n_coarse),
+                                   tuple(tuple(x) for x in coarse_blocks[1]))
+            cc_rows_j = jnp.asarray(cc_rows)
+            cc_dof_j = jnp.asarray(cc_dof)
+            cc_scale_j = jnp.asarray(cc_scale, dtype=_float_dtype())
+
+        def _coarse_apply(y, M):
+            """y + V M V^T y."""
+            vt_y = jax.ops.segment_sum(y[cc_rows_j] * cc_scale_j, cc_dof_j,
+                                       num_segments=n_coarse)
+            c = jnp.matmul(M, vt_y, precision=jax.lax.Precision.HIGHEST)
+            return y.at[cc_rows_j].add(c[cc_dof_j] * cc_scale_j)
+
+        def apply_coarse(y, P):
+            """Sampling y -> z = T y (identity without a coarse correction)."""
+            return _coarse_apply(y, P["cc_C"]) if coarse else y
+
+        def apply_inverse_coarse(z, P):
+            """z -> y = T^{-1} z; exact since V^T V = I."""
+            return _coarse_apply(z, P["cc_Ci"]) if coarse else z
+
+        def apply_mass_transform(u, P):
+            """Apply per-pixel u_spatial = L^{-T} w_spatial (sampling -> existing u)."""
+            if mass_chol is None:
+                return u
+            # Gather the block-eligible spatial entries into (n_pix, n_block).
+            w_pix = u[pixel_block_indices_j]
+            # u_pix = L^{-T} w_pix  per pixel; vmap over pixels.
+            u_pix = jax.vmap(
+                lambda L, w: jax.scipy.linalg.solve_triangular(
+                    L, w, lower=True, trans="T"))(P["mass_chol"], w_pix)
+            if coupled:
+                # u_s = L_S^{-T} w_s; each pixel then moves by -K_i u_s so a
+                # shared step follows the compensating per-pixel change.
+                u_s = jax.scipy.linalg.solve_triangular(
+                    P["sc_L"], u[sc_indices_j], lower=True, trans="T")
+                u_pix = u_pix - jnp.einsum(
+                    "pbs,s->pb", P["sc_K"], u_s,
+                    precision=jax.lax.Precision.HIGHEST)
+                u = u.at[sc_indices_j].set(u_s)
+            return u.at[pixel_block_indices_j].set(u_pix)
+
+        def apply_inverse_mass_transform(u, P):
+            """Apply per-pixel w_spatial = L^T u_spatial (existing u -> sampling)."""
+            if mass_chol is None:
+                return u
+            u_pix = u[pixel_block_indices_j]
+            if coupled:
+                u_s = u[sc_indices_j]
+                u_pix = u_pix + jnp.einsum(
+                    "pbs,s->pb", P["sc_K"], u_s,
+                    precision=jax.lax.Precision.HIGHEST)
+                u = u.at[sc_indices_j].set(P["sc_L"].T @ u_s)
+            w_pix = jax.vmap(lambda L, x: L.T @ x)(P["mass_chol"], u_pix)
+            return u.at[pixel_block_indices_j].set(w_pix)
+
+        # ---- Reference-point centering (u_ref) ----
+        # Everything here is a constant shift / change of origin: the
+        # posterior is identical, but float32 arithmetic sees small numbers.
+        if isinstance(u_ref, str):
+            if u_ref != "init":
+                raise ValueError(
+                    f"u_ref must be an array, 'init', or None; got {u_ref!r}")
+            u_ref = unconstrain(jnp.array(self.theta, dtype=_float_dtype()))
+        centered = u_ref is not None
+
+        chi2_ref = 0.0
+        ldj_ref = 0.0
+        lnp_spatial_ref = 0.0
+        lnp_parameter_ref = 0.0
+        u_ref_j = None
+        preds_ref = None
+        a_ref_list = None
+        if centered:
+            u_ref_j = jnp.asarray(u_ref, dtype=_float_dtype())
+            theta_ref = constrain(u_ref_j)
+            preds_ref = jax_predict(theta_ref, sps, obs_data_list, layout,
+                                    combined_filter_matrix)
+            ldj_ref = float(log_det_jacobian(u_ref_j))
+            P_self["u_ref"] = u_ref_j
+            lnp_parameter_ref = float(parameter_log_prior(theta_ref))
+            if spatial_priors is not None:
+                lnp_spatial_ref = float(spatial_log_prior(theta_ref))
+            # a_ref = w * (pred_ref - flux): linear coefficient of the
+            # delta-chi2 expansion. chi2_ref is the dropped constant.
+            a_ref_list = []
+            for pred_r, flux, w in zip(preds_ref, obs_flux_list, obs_w_list):
+                r = pred_r - flux
+                a_ref_list.append(w * r)
+                chi2_ref += float(jnp.sum(w * r * r))
+        P_self["ldj_ref"] = jnp.asarray(ldj_ref, dtype=_float_dtype())
+        sig_parts["centered"] = bool(centered)
+
+        def physical_log_likelihood(theta, projection=None):
+            # --- Forward model (operates on physical theta) ---
+            predictions = jax_predict(theta, sps, obs_data_list, layout,
+                                      combined_filter_matrix if projection is None
+                                      else projection)
+
+            # --- Chi-squared likelihood ---
+            # The Gaussian normalization terms -- n_data*log(2*pi) and
+            # sum(log(var)) -- are theta-INDEPENDENT constants in this 2D path
+            # (the uncertainties are fixed; there is no jitter/outlier noise
+            # parameter). They are intentionally omitted: dropping a constant
+            # leaves the posterior shape, gradients, and samples unchanged, but
+            # keeps |log p| small (~0.5*dof) instead of ~1e6 for maggie-scale
+            # fluxes. If a theta-DEPENDENT noise parameter is ever added,
+            # the log(var) term becomes informative and must be restored here.
+            #
+            # When centered, the data term is the delta-chi2 expansion around
+            # the reference predictions:
+            #   chi2 - chi2_ref = sum[ 2*w*r_ref*delta + w*delta^2 ],
+            #   delta = pred - pred_ref,  r_ref = pred_ref - flux.
+            # Algebraically identical to -0.5*(chi2 - chi2_ref) but never
+            # forms the O(dof) chi2 total, so each summand stays O(1) and
+            # float32 retains the information NUTS needs.
+            lnp_data = 0.0
+            if centered:
+                for pred, pred_r, a_ref, w in zip(predictions, preds_ref,
+                                                  a_ref_list, obs_w_list):
+                    delta = pred - pred_r
+                    lnp_data = lnp_data - jnp.sum((a_ref + 0.5 * w * delta)
+                                                  * delta)
+            else:
+                for pred, flux, w in zip(predictions, obs_flux_list,
+                                         obs_w_list):
+                    residual = pred - flux
+                    lnp_data = lnp_data - 0.5 * jnp.sum(w * residual**2)
+            return lnp_data
+
+        def physical_log_prior(theta):
+            lnp = parameter_log_prior(theta) - lnp_parameter_ref
+            # --- Spatial priors (operate on physical theta) ---
+            if spatial_priors is not None:
+                lnp = lnp + spatial_log_prior(theta) - lnp_spatial_ref
+            return lnp
+
+        def physical_log_posterior(theta, projection=None):
+            # Direct evaluation avoids saturated sigmoid derivatives during
+            # MAP optimization, including at an exact physical boundary.
+            return physical_log_prior(theta) + physical_log_likelihood(theta, projection)
+
+        def _sampler_point_p(u, P):
+            # Coarse correction, mass transform, reference shift.
+            u_eff = apply_mass_transform(apply_coarse(u, P), P)
+            if centered:
+                u_eff = P["u_ref"] + u_eff
+            if not include_transform_jacobian:
+                return constrain_p(u_eff, P), 0.0, None
+            theta, ldj, projection = constrain_ldj_p(u_eff, P)
+            return theta, ldj - P["ldj_ref"], projection
+
+        def _sampler_point(u):
+            return _sampler_point_p(u, P_self)
+
+        def log_posterior_p(u, P):
+            theta, lnp_jacobian, projection = _sampler_point_p(u, P)
+            return physical_log_posterior(theta, projection) + lnp_jacobian
+
+        def sampler_log_prior_p(u, P):
+            theta, lnp_jacobian, _ = _sampler_point_p(u, P)
+            return physical_log_prior(theta) + lnp_jacobian
+
+        def sampler_log_likelihood_p(u, P):
+            theta, _, projection = _sampler_point_p(u, P)
+            return physical_log_likelihood(theta, projection)
+
+        def sampler_log_prior_and_likelihood_p(u, P):
+            theta, lnp_jacobian, projection = _sampler_point_p(u, P)
+            return (physical_log_prior(theta) + lnp_jacobian,
+                    physical_log_likelihood(theta, projection))
+
+        def log_posterior(u):
+            return log_posterior_p(u, P_self)
+
+        def sampler_log_prior(u):
+            """Prior part of ``log_posterior(u)``: parameter + spatial
+            priors + bijection log-Jacobian, relative to the reference."""
+            return sampler_log_prior_p(u, P_self)
+
+        def sampler_log_likelihood(u):
+            """Data part of ``log_posterior(u)`` (-0.5 chi2, in delta-chi2
+            form when centered). ``log_prior(u) + log_likelihood(u)`` equals
+            ``log_posterior(u)``; tempered samplers use the split."""
+            return sampler_log_likelihood_p(u, P_self)
+
+        def sampler_log_prior_and_likelihood(u):
+            """``(log_prior(u), log_likelihood(u))`` from one evaluation of the
+            sampling transform (tempered targets ``a + beta * b``)."""
+            return sampler_log_prior_and_likelihood_p(u, P_self)
+
+        obs_sqrt_w = [jnp.sqrt(jnp.asarray(w, dtype=_float_dtype())) for w in obs_w_list]
+
+        def sampler_weighted_predictions(u):
+            """``sqrt(w) * prediction`` per observation at sampler point ``u``:
+            the Gauss-Newton likelihood curvature is ``J^T J`` of this map
+            (preconditioner estimation away from a mode)."""
+            theta, _, projection = _sampler_point(u)
+            preds = jax_predict(theta, sps, obs_data_list, layout,
+                                combined_filter_matrix if projection is None else projection)
+            return [p * s for p, s in zip(preds, obs_sqrt_w)]
+
+        log_posterior.log_prior = sampler_log_prior
+        log_posterior.log_likelihood = sampler_log_likelihood
+        log_posterior.log_prior_and_likelihood = sampler_log_prior_and_likelihood
+        log_posterior.weighted_predictions = sampler_weighted_predictions
+
+        physical_log_posterior.lnp_offset = (
+            -0.5 * chi2_ref + lnp_parameter_ref + lnp_spatial_ref
+            if centered else 0.0)
+        physical_log_posterior.bounds = (all_lo.copy(), all_hi.copy())
+        # The same split in physical coordinates (tempered moves in theta).
+        physical_log_posterior.log_prior = physical_log_prior
+        physical_log_posterior.log_likelihood = physical_log_likelihood
+        log_posterior.physical = physical_log_posterior
+
+        # Constant dropped by the centering: raw lnp = returned lnp + offset.
+        log_posterior.lnp_offset = (
+            (-0.5 * chi2_ref + lnp_parameter_ref + lnp_spatial_ref
+             + (ldj_ref if include_transform_jacobian else 0.0))
+            if centered else 0.0)
+        log_posterior.chi2_ref = chi2_ref
+        log_posterior.u_ref = (np.asarray(u_ref_j) if centered else None)
+        # Block entries a coarse correction spans in these coordinates
+        # (estimate_coarse_correction builds V from them).
+        log_posterior.coarse_blocks = coarse_blocks
+
+        def log_prior_u(u):
+            """Parameter + spatial log-prior + bijection log-Jacobian.
+
+            Evaluated at a **bare-bijection** ``u`` (no reparameterization,
+            no centering); the log-Jacobian is always included. Lets the
+            curvature estimators differentiate exactly the prior the sampler
+            sees, without the data term.
+            """
+            theta, ldj, _ = constrain_ldj(u)
+            lnp = parameter_log_prior(theta) + ldj
+            if spatial_priors is not None:
+                lnp = lnp + spatial_log_prior(theta)
+            return lnp
+
+        log_posterior.log_prior_u = log_prior_u
+        # Bare-coordinate bijection log-Jacobian (amplitude map included).
+        log_posterior.log_det_jacobian_u = log_det_jacobian
+        log_posterior.amplitude_map = amplitude_map
+
+        # Wrap the elementwise bijection so callers convert in/out of the
+        # sampling space (coarse + per-pixel-w + u_ref offset) rather than
+        # the bare-bijection u.
+        has_reparam = (mass_chol is not None) or centered or coarse
+
+        def constrain_with_reparam_p(u, P):
+            u_eff = apply_mass_transform(apply_coarse(u, P), P)
+            if centered:
+                u_eff = P["u_ref"] + u_eff
+            return constrain_p(u_eff, P)
+
+        def unconstrain_with_reparam_p(theta, P):
+            u_eff = unconstrain_p(theta, P)
+            if centered:
+                u_eff = u_eff - P["u_ref"]
+            u_eff = apply_inverse_mass_transform(u_eff, P)
+            return apply_inverse_coarse(u_eff, P)
+
+        log_posterior.parametric = {
+            "params": dict(P_self),
+            "signature": tuple(sorted(sig_parts.items())),
+            "log_posterior": log_posterior_p,
+            "log_prior": sampler_log_prior_p,
+            "log_likelihood": sampler_log_likelihood_p,
+            "log_prior_and_likelihood": sampler_log_prior_and_likelihood_p,
+            "to_theta": constrain_with_reparam_p if has_reparam else constrain_p,
+            "to_u": unconstrain_with_reparam_p if has_reparam else unconstrain_p}
+
+        if has_reparam:
+            def constrain_with_reparam(u):
+                return constrain_with_reparam_p(u, P_self)
+
+            def unconstrain_with_reparam(theta):
+                return unconstrain_with_reparam_p(theta, P_self)
+
+            def u_to_z(u):
+                """Map bare-bijection u-space to sampler-space z (forward reparam).
+
+                Use this to transform an unconstrained-space point (e.g. a u_map
+                from MAP optimization run without reparam) into the coordinates
+                that the reparam-enabled log_posterior actually consumes.
+                """
+                if centered:
+                    u = u - u_ref_j
+                z = apply_inverse_mass_transform(u, P_self)
+                return apply_inverse_coarse(z, P_self)
+
+            def z_to_u(z):
+                """Map sampler-space z to bare-bijection u-space (inverse reparam)."""
+                u = apply_mass_transform(apply_coarse(z, P_self), P_self)
+                if centered:
+                    u = u_ref_j + u
+                return u
+
+            unconstrain_with_reparam.u_to_z = u_to_z
+            unconstrain_with_reparam.z_to_u = z_to_u
+            constrain_with_reparam.u_to_z = u_to_z
+            constrain_with_reparam.z_to_u = z_to_u
+
+            return log_posterior, constrain_with_reparam, unconstrain_with_reparam
+
+        identity = lambda x: x
+        unconstrain.u_to_z = identity
+        unconstrain.z_to_u = identity
+        constrain.u_to_z = identity
+        constrain.z_to_u = identity
+        return log_posterior, constrain, unconstrain
+
+    def _checked_emulator(self, observations, zred_init, free_zred):
+        """``self.emulator`` if it matches these observations and parameters."""
+        emu = getattr(self, "emulator", None)
+        if emu is None:
+            return None
+        names = [getattr(o, "filter_name", f"band{k}") for k, o in enumerate(observations)]
+        if list(emu.band_names) != names:
+            raise ValueError(f"emulator bands {emu.band_names} differ from the "
+                             f"observations {names}; rebuild it")
+        if free_zred or not np.isclose(emu.zred, zred_init, rtol=1e-6, atol=1e-7):
+            raise ValueError(f"emulator built at z = {emu.zred:g}; the model has "
+                             f"{'a free zred' if free_zred else f'z = {zred_init:g}'}")
+        # a model evaluated with another model's tables (the integrated fit's one-zone model) needs its boxes
+        # inside the built ones, not equal to them
+        emu.check_model(self.layout, self.theta_index, within=bool(getattr(self, "emulator_within", False)))
+        return emu
+
+    def _check_wave_support(self, sm, observations, zred_init, free_zred):
+        """Warn for every band that sees a component outside its ``valid_wave``.
+
+        A component may declare ``valid_wave = (lo, hi)`` (rest frame, AA): it
+        emits nothing outside. Convention: a band is affected when any of its
+        nonzero transmission falls outside ``[lo, hi]`` after dividing by
+        ``1 + z``, for ``z`` at the ends of the redshift range (the fixed ``zred``
+        or the prior bounds of a free one). The reported fraction is the band's
+        photon-weighted response (transmission x wavelength) outside, the larger
+        of the two ends. Returns one record per affected (component, band).
+        """
+        comps = [c for c in getattr(sm, "components", ())
+                 if getattr(c, "valid_wave", None) is not None]
+        if not comps:
+            return []
+        zs = [float(zred_init)]
+        if free_zred:
+            ends = [float(np.ravel(b)[0]) for b in self.layout.field_bounds("zred")]
+            if all(np.isfinite(ends)):
+                zs = sorted({max(z, 0.0) for z in ends})
+        trapz = getattr(np, "trapezoid", None) or np.trapz
+        records = []
+        for c in comps:
+            lo, hi = (float(v) for v in c.valid_wave)
+            for k, obs in enumerate(observations):
+                w = np.asarray(obs._filter.wavelength, dtype=float)
+                t = np.asarray(obs._filter.transmission, dtype=float)
+                resp = t * w
+                total = float(trapz(resp, w))
+                name = getattr(obs, "filter_name", f"band{k}")
+                on = t > 0
+                worst, rest = 0.0, None
+                for z in zs:
+                    r = w / (1.0 + z)
+                    out = (r < lo) | (r > hi)
+                    if np.any(on & out):
+                        frac = float(trapz(resp * out, w)) / total if total > 0 else 1.0
+                        if rest is None or frac >= worst:
+                            worst, rest = frac, (float(r[on].min()), float(r[on].max()), z)
+                if rest is None:
+                    continue
+                rec = {"component": c.name, "band": name, "valid_wave": (lo, hi),
+                       "band_rest_wave": rest[:2], "zred": rest[2],
+                       "response_outside": worst}
+                records.append(rec)
+                warnings.warn(
+                    f"{c.name}: band '{name}' responds at rest {rest[0]:.0f}-{rest[1]:.0f} AA "
+                    f"(z = {rest[2]:g}); the component contributes 0 outside "
+                    f"{lo:.1f}-{hi:.0f} AA ({100 * worst:.3g}% of the band's "
+                    f"photon-weighted response outside)")
+        return records
+
+    def _trimmed_spectral_model(self, sm, observations, zred_init, free_zred,
+                                margin=1.1):
+        """``sm`` restricted to the rest-frame range the filters can see, or None.
+
+        The range spans the filters' transmission (above 1e-3 of the peak)
+        divided by ``1 + z`` over the redshift range (the prior bounds of a
+        free ``zred``), widened by ``margin`` on each side. With energy
+        balance (a component requires ``L_absorbed*``) the blue end stays at
+        the grid's start (all absorbed UV and ionizing light) and the red end
+        reaches at least 5 micron. Returns None when that keeps > 95% of the
+        grid or the model cannot be restricted (components that integrate
+        over the full grid refuse; a message says so).
+        """
+        lo_obs, hi_obs = np.inf, 0.0
+        for obs in observations:
+            w = np.asarray(obs._filter.wavelength, dtype=float)
+            t = np.asarray(obs._filter.transmission, dtype=float)
+            on = w[t > 1e-3 * t.max()]
+            lo_obs, hi_obs = min(lo_obs, on.min()), max(hi_obs, on.max())
+        if free_zred:
+            zlo, zhi = (float(np.ravel(b)[0]) for b in self.layout.field_bounds("zred"))
+            if not (np.isfinite(zlo) and np.isfinite(zhi)):
+                return None
+            zlo = max(zlo, 0.0)
+        else:
+            zlo = zhi = float(zred_init)
+        lo = lo_obs / (1.0 + zhi) / margin
+        hi = hi_obs / (1.0 + zlo) * margin
+        energy = any(str(r).startswith("L_absorbed")
+                     for c in sm.components for r in (getattr(c, "requires", None) or []))
+        if energy:
+            lo = min(lo, float(sm.wave.min()))
+            hi = max(hi, 5e4)
+        n_keep = int(np.count_nonzero((sm.wave >= min(lo, 5000.0))
+                                      & (sm.wave <= max(hi, 6000.0))))
+        if n_keep > 0.95 * len(sm.wave):
+            return None
+        try:
+            fit = sm.restrict_wave(lo, hi)
+        except (NotImplementedError, ValueError) as err:
+            if self.verbose:
+                print(f"[scene] full wavelength grid kept for the fit: {err}")
+            return None
+        if self.verbose:
+            print(f"[scene] fit wavelength grid {fit.wave.min():.0f}-"
+                  f"{fit.wave.max():.0f} AA rest: {len(fit.wave)} of "
+                  f"{len(sm.wave)} points (trim_wavelengths=False keeps all)")
+        return fit
+
+    def get_pixel_map(self, param_name):
+        """Current map of a spatial parameter, ``(n_y, n_x[, N])`` (a copy)."""
+        if param_name not in self.layout.spatial_names:
+            raise ValueError(f"{param_name} is not a spatial parameter")
+        return np.array(self.params[param_name], dtype=float).reshape(
+            self.layout.field_shape(param_name))
+
+    # ------------------------------------------------------------------
+    # SED extraction
+    # ------------------------------------------------------------------
+
+    def _weighted_spectrum(self, theta, sps, flat_indices, weights,
+                           chunk_size=1024):
+        """Weighted sum of observed-frame model-pixel spectra.
+
+        Uses the full SPS wavelength grid (the fit itself may evaluate only
+        the in-filter subset) and the same unpacking and flux normalization
+        as the forward model.
+
+        Returns
+        -------
+        wave : ndarray of shape ``(n_wave,)``
+            Observed-frame wavelength in Angstroms.
+        spectrum : ndarray of shape ``(n_wave,)`` or ``(n_rows, n_wave)``
+            ``sum_k weights[..., k] * f_nu[k]`` in maggies; ``weights`` may
+            be ``(n_sel,)`` or ``(n_rows, n_sel)``. Chunk reductions happen
+            on device; only the summed spectrum is copied to NumPy.
+        """
+        theta_jax = jnp.asarray(theta, dtype=_float_dtype())
+        params = _unpack_scene_params(theta_jax, self.layout)
+        return self._weighted_spectral_model_spectrum(
+            params, sps, flat_indices, weights, chunk_size)
+
+    def _pixel_subset_params(self, params, idx):
+        """Parameters restricted to the model pixels ``idx`` (shared ones kept)."""
+        sub = {}
+        for name, value in params.items():
+            if name in self._spatial_n_per_pixel:
+                npp = self._spatial_n_per_pixel[name]
+                sub[name] = value.reshape(self._n_pix, npp)[idx].reshape(-1)
+            else:
+                sub[name] = value
+        return sub
+
+    @staticmethod
+    def _line_render_matrix(sm):
+        """``(n_lines, n_wave)``: line L [Lsun] -> L_nu [Lsun/Hz] in its grid bin.
+
+        Each line is spread over the single rest-frame bin that contains it
+        (dividing by the bin's width in frequency), so a filter projection of
+        the rendered spectrum matches the delta-function line photometry of
+        the fit whenever the transmission is smooth over one bin.
+        """
+        wave = np.asarray(sm.wave, dtype=float)
+        dnu = _nu_weights(wave)
+        render = np.zeros((len(sm.line_wave), len(wave)))
+        inside = (sm.line_wave >= wave[0]) & (sm.line_wave <= wave[-1])
+        idx = np.abs(wave[None, :] - sm.line_wave[inside, None]).argmin(axis=1)
+        render[np.flatnonzero(inside), idx] = 1.0 / dnu[idx]
+        return jnp.asarray(render, dtype=_float_dtype())
+
+    def _weighted_spectral_model_spectrum(self, params, sm, flat_indices,
+                                          weights, chunk_size):
+        """:meth:`_weighted_spectrum` for a ModelComponents (lines included)."""
+        zred = _scene_zred(params)
+        ln_cont, _ = _spectral_distance_terms(zred)
+        norm = jnp.exp(ln_cont)
+        render = self._line_render_matrix(sm) if sm.has_lines else None
+        flat_indices = np.asarray(flat_indices, dtype=int)
+        weights = np.asarray(weights, dtype=float)
+        p = jax.lax.Precision.HIGHEST
+        spectrum = None
+        for start in range(0, flat_indices.size, chunk_size):
+            idx = flat_indices[start:start + chunk_size]
+            out = sm.evaluate(self._pixel_subset_params(params, idx),
+                              n_pix=idx.size, xp=jnp)
+            lnu = out.lnu
+            if render is not None and out.line_lum is not None:
+                lnu = lnu + jnp.matmul(out.line_lum, render, precision=p)
+            chunk_weights = jnp.asarray(
+                weights[..., start:start + chunk_size], dtype=_float_dtype())
+            chunk_spectrum = jnp.matmul(chunk_weights, lnu * norm, precision=p)
+            spectrum = (chunk_spectrum if spectrum is None
+                        else spectrum + chunk_spectrum)
+        wave = np.asarray(sm.wave, dtype=float) * (1.0 + float(zred))
+        return wave, np.asarray(spectrum, dtype=float)
+
+    def _spectrum_photometry(self, spectrum, zred):
+        """Project a full-grid observed-frame spectrum with fit filter weights."""
+        projection = self._combined_filter_matrix
+        matrix = (projection.weights_at(jnp.asarray(zred, dtype=_float_dtype()),
+                                        full=True)
+                  if projection.free_redshift else self._full_filter_matrix)
+        return np.asarray(spectrum) @ np.asarray(matrix)
+
+    # ------------------------------------------------------------------
+    # The prediction at one parameter state (spectra, fine and coarse images)
+    # ------------------------------------------------------------------
+
+    def predict_scene(self, theta, observations, sps=None, component_breakdown=False,
+                      include_dustfree=False, chunk_size=256):
+        """Everything the model predicts at ``theta``, computed once.
+
+        The full spectral model (never the photometry emulator) is evaluated
+        at every model pixel on its full wavelength grid. Each pixel's
+        observed-frame spectrum is kept per emitting component; its filter
+        projection gives each band's fine image (model pixels, before the
+        PSF); each fine image through the band's PSF and resampling gives the
+        coarse image on the observed pixels. :class:`ScenePrediction` then
+        returns the SED of any pixel or aperture from these arrays.
+
+        For many states (posterior draws), extract what is needed from each
+        prediction and drop it: one prediction holds
+        ``n_pix x n_wave`` float32 values per component.
+
+        Parameters
+        ----------
+        theta : ndarray of shape ``(ndim,)``
+        observations : ObservationSet or list of ImageObservation
+            Bands, PSFs and geometry of the images (and the data for observed
+            aperture photometry). An ObservationSet is prepared on the
+            model's grid (``observations.prepare(model.pixel_grid)``).
+        sps : ModelComponents, optional
+            Default: the model's own components.
+        component_breakdown : bool
+            Keep each emitting component's spectra and images; default
+            False: only the totals (less memory).
+        include_dustfree : bool
+            Also keep every spectrum without dust attenuation
+            (``spectra_dustfree``; spectra only, no images): all other stages
+            (IGM, ...) applied, dust emission unchanged, and a channel
+            attenuated by its own emitter stays attenuated. Doubles the
+            memory of the spectra.
+        chunk_size : int
+            Model pixels evaluated together (device memory).
+
+        Returns
+        -------
+        ScenePrediction
+
+        Notes
+        -----
+        Updates the model's parameter state to ``theta`` (as :meth:`predict`
+        does). In the spectra, lines are drawn into their wavelength bins (for
+        display); the band fluxes and images project the lines exactly as the
+        fit does (delta functions, or a channel's Gaussian width integrated
+        against the transmission), so the fine images equal
+        :meth:`predict_model_grid`'s to numerical precision when no emulator is
+        set. A broad line near a filter edge therefore gives band fluxes that
+        differ from the filter projection of the plotted spectrum.
+        """
+        from .scene_prediction import ScenePrediction
+        if sps is None:
+            sps = getattr(self, "_sps_ref", None)
+            sps = self.components if sps is None else sps
+        theta = np.asarray(theta, dtype=float)
+        if theta.shape != (self.ndim,):
+            raise ValueError(f"theta must have shape ({self.ndim},), not {theta.shape}; "
+                             "predict draws one at a time")
+        observations = image_observations(observations, self.pixel_grid)
+        self.prepare_obs(observations, sps)
+        self.set_parameters(theta)
+        params = _unpack_scene_params(jnp.asarray(theta, dtype=_float_dtype()), self.layout)
+        zred = float(_scene_zred(params))
+        projection = self._combined_filter_matrix
+        matrix = (projection.weights_at(jnp.asarray(zred, dtype=_float_dtype()), full=True)
+                  if projection.free_redshift else self._full_filter_matrix)
+        matrix = jnp.asarray(matrix, dtype=_float_dtype())
+        wave, spectra, phot, names, types, dustfree = self._pixel_spectra(
+            params, sps, matrix, int(chunk_size), bool(component_breakdown),
+            bool(include_dustfree))
+
+        n_y, n_x = self.pixel_grid.n_y, self.pixel_grid.n_x
+        fine = {key: phot[key].T.reshape(-1, n_y, n_x) for key in phot}
+        if names:
+            fine = {"total": sum(fine[name] for name in names), **fine}
+        images = {}
+        for key, bands in fine.items():
+            conv = _convolve_all([jnp.asarray(band, dtype=_float_dtype()) for band in bands],
+                                 self._obs_data_cache)
+            images[key] = [np.asarray(_integrate_pixels(c, od), dtype=float)
+                           for c, od in zip(conv, self._obs_data_cache)]
+        return ScenePrediction(theta=theta, zred=zred, wavelength=wave, components=names,
+                               component_types=types, spectra=spectra, fine_images=fine,
+                               images=images, observations=observations,
+                               pixel_grid=self.pixel_grid, spectra_dustfree=dustfree)
+
+    def _pixel_spectra(self, params, sps, matrix, chunk_size, breakdown=True,
+                       dustfree=False):
+        """Every model pixel's observed-frame spectrum (maggies) per emitting
+        component (or only ``"total"`` without ``breakdown``), and its band
+        fluxes (``spectrum @ matrix``).
+
+        Returns ``wave`` [AA], ``spectra`` (name -> ``(n_pix, n_wave)``
+        float32), ``phot`` (name -> ``(n_pix, n_band)``: the continuum's filter
+        projection plus the lines through the fit's line-to-band projection,
+        :func:`_line_band_matrix`), the component names
+        in model order (empty without ``breakdown``, whose single entry is
+        ``"total"``), their class names, and the
+        dust-free spectra (same keys as ``spectra``; None unless
+        ``dustfree``).
+        """
+        n = self._n_pix
+        p = jax.lax.Precision.HIGHEST
+        zred = _scene_zred(params)
+        spectra, phot, spectra_df = {}, {}, {}
+
+        def store(target, name, idx, spec, band=None):
+            """Keep ``spec``; with ``band`` (its band fluxes, or True to
+            project ``spec``) also the band fluxes."""
+            spec = jnp.broadcast_to(spec, (idx.size, spec.shape[-1]))
+            if name not in target:
+                target[name] = np.empty((n, spec.shape[-1]), dtype=np.float32)
+                if band is not None:
+                    phot[name] = np.empty((n, matrix.shape[1]), dtype=float)
+            target[name][idx] = np.asarray(spec, dtype=np.float32)
+            if band is True:
+                band = jnp.matmul(spec, matrix, precision=p)
+            if band is not None:
+                band = jnp.broadcast_to(band, (idx.size, band.shape[-1]))
+                phot[name][idx] = np.asarray(band, dtype=float)
+
+        sm = sps
+        projection = self._combined_filter_matrix
+        ln_cont, _ = _spectral_distance_terms(zred, projection.luminosity_distance)
+        norm = jnp.exp(ln_cont)
+        render = self._line_render_matrix(sm) if sm.has_lines else None
+        if render is not None:
+            # lines enter the band fluxes as in the fit (finite widths
+            # integrated against the transmission), not through their
+            # one-bin rendering in the spectra
+            line_mat, ln_line = _line_band_matrix(sm.line_wave, sm, params, zred, projection)
+            line_scale = jnp.exp(ln_line)
+
+        def by_owner(channels, linear, with_phot):
+            """Observed-frame f_nu per emitting component (or total), and
+            (``with_phot``) its band fluxes."""
+            sums, bands = {}, {}
+            for ch, value in channels.items():
+                owner, info = sm.channels.get(ch, (ch, None))
+                if info is not None and info.kind == "lines":
+                    if render is None:
+                        continue
+                    lum = jnp.matmul(value, sm.const_line_map(ch, jnp), precision=p)
+                    spec = jnp.matmul(lum, render, precision=p) * norm
+                    band = (jnp.matmul(lum, line_mat, precision=p) * line_scale
+                            if with_phot else None)
+                else:
+                    spec = (value if linear else jnp.exp(value)) * norm
+                    band = jnp.matmul(spec, matrix, precision=p) if with_phot else None
+                key = owner if breakdown else "total"
+                sums[key] = spec if key not in sums else sums[key] + spec
+                if with_phot:
+                    bands[key] = band if key not in bands else bands[key] + band
+            return sums, bands
+
+        for start in range(0, n, chunk_size):
+            idx = np.arange(start, min(start + chunk_size, n))
+            out = sm.evaluate(self._pixel_subset_params(params, idx), n_pix=idx.size,
+                              xp=jnp, return_channels=True, dustfree=dustfree)
+            sums, bands = by_owner(out.channels, linear=False, with_phot=True)
+            for owner, spec in sums.items():
+                store(spectra, owner, idx, spec, band=bands[owner])
+            if dustfree:
+                for owner, spec in by_owner(out.dustfree_channels, linear=True,
+                                            with_phot=False)[0].items():
+                    store(spectra_df, owner, idx, spec)
+        if breakdown:
+            names = [c.name for c in sm.components if c.name in spectra]
+            names += [name for name in spectra if name not in names]
+        else:
+            names = []
+        types = {name: type(sm._by_name[name]).__name__ if name in sm._by_name else name
+                 for name in names}
+        wave = np.asarray(sm.wave, dtype=float) * (1.0 + float(zred))
+        return wave, spectra, phot, names, types, (spectra_df if dustfree else None)

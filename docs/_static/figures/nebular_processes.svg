@@ -1,0 +1,201 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="572.4pt" height="314.718125pt" viewBox="0 0 572.4 314.718125" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.10.3, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 314.718125 
+L 572.4 314.718125 
+L 572.4 0 
+L 0 0 
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 18.36 105.264792 
+L 185.76 105.264792 
+Q 189.108 105.264792 189.108 102.184792 
+L 189.108 55.984792 
+Q 189.108 52.904792 185.76 52.904792 
+L 18.36 52.904792 
+Q 15.012 52.904792 15.012 55.984792 
+L 15.012 102.184792 
+Q 15.012 105.264792 18.36 105.264792 
+z
+" clip-path="url(#p50bc640f06)" style="fill: #ffffff; stroke: #2369a1; stroke-width: 1.5; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_3">
+    <path d="M 280.62 105.264792 
+L 492.66 105.264792 
+Q 496.008 105.264792 496.008 102.184792 
+L 496.008 55.984792 
+Q 496.008 52.904792 492.66 52.904792 
+L 280.62 52.904792 
+Q 277.272 52.904792 277.272 55.984792 
+L 277.272 102.184792 
+Q 277.272 105.264792 280.62 105.264792 
+z
+" clip-path="url(#p50bc640f06)" style="fill: #ffffff; stroke: #147c64; stroke-width: 1.5; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 32.31 205.364792 
+L 266.67 205.364792 
+Q 270.018 205.364792 270.018 202.284792 
+L 270.018 145.818125 
+Q 270.018 142.738125 266.67 142.738125 
+L 32.31 142.738125 
+Q 28.962 142.738125 28.962 145.818125 
+L 28.962 202.284792 
+Q 28.962 205.364792 32.31 205.364792 
+z
+" clip-path="url(#p50bc640f06)" style="fill: #ffffff; stroke: #147c64; stroke-width: 1.5; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 314.1 205.364792 
+L 537.3 205.364792 
+Q 540.648 205.364792 540.648 202.284792 
+L 540.648 145.818125 
+Q 540.648 142.738125 537.3 142.738125 
+L 314.1 142.738125 
+Q 310.752 142.738125 310.752 145.818125 
+L 310.752 202.284792 
+Q 310.752 205.364792 314.1 205.364792 
+z
+" clip-path="url(#p50bc640f06)" style="fill: #ffffff; stroke: #8054a5; stroke-width: 1.5; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 32.31 295.198125 
+L 266.67 295.198125 
+Q 270.018 295.198125 270.018 292.118125 
+L 270.018 245.918125 
+Q 270.018 242.838125 266.67 242.838125 
+L 32.31 242.838125 
+Q 28.962 242.838125 28.962 245.918125 
+L 28.962 292.118125 
+Q 28.962 295.198125 32.31 295.198125 
+z
+" clip-path="url(#p50bc640f06)" style="fill: #ffffff; stroke: #147c64; stroke-width: 1.5; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_7">
+    <path d="M 314.1 295.198125 
+L 537.3 295.198125 
+Q 540.648 295.198125 540.648 292.118125 
+L 540.648 245.918125 
+Q 540.648 242.838125 537.3 242.838125 
+L 314.1 242.838125 
+Q 310.752 242.838125 310.752 245.918125 
+L 310.752 292.118125 
+Q 310.752 295.198125 314.1 295.198125 
+z
+" clip-path="url(#p50bc640f06)" style="fill: #ffffff; stroke: #8054a5; stroke-width: 1.5; stroke-linejoin: miter"/>
+   </g>
+   <g id="text_1">
+    <text style="font-size: 11px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #2369a1" transform="translate(58.304922 75.961307)">Hot young stars</text>
+    <text style="font-size: 11px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #2369a1" transform="translate(56.798437 88.278901)">ionizing photons</text>
+   </g>
+   <g id="text_2">
+    <text style="font-size: 11px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #147c64" transform="translate(355.400859 75.961307)">Ionized gas</text>
+    <text style="font-size: 11px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #147c64" transform="translate(329.37125 88.278901)">ions + free electrons</text>
+   </g>
+   <g id="patch_8">
+    <path d="M 191.10708 79.084792 
+Q 233.188998 79.084792 273.593866 79.084792 
+" style="fill: none; stroke: #526071; stroke-width: 1.5; stroke-linecap: round"/>
+    <path d="M 269.193866 76.884792 
+L 273.593866 79.084792 
+L 269.193866 81.284792 
+" style="fill: none; stroke: #526071; stroke-width: 1.5; stroke-linecap: round"/>
+   </g>
+   <g id="text_3">
+    <g id="patch_9">
+     <path d="M 180.64625 52.057188 
+L 285.73375 52.057188 
+L 285.73375 39.379063 
+L 180.64625 39.379063 
+z
+" style="fill: #ffffff"/>
+    </g>
+    <text style="font-size: 10px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: middle" x="233.19" y="48.4775" transform="rotate(-0 233.19 48.4775)">H: energy &gt; 13.6 eV</text>
+   </g>
+   <g id="text_4">
+    <text style="font-size: 11px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #147c64" transform="translate(95.96125 164.769177)">Discrete transitions</text>
+    <text style="font-size: 11px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #147c64" transform="translate(82.667578 177.086771)">recombination cascades</text>
+    <text style="font-size: 11px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #147c64" transform="translate(74.916016 189.404365)">+ collisionally excited lines</text>
+   </g>
+   <g id="text_5">
+    <text style="font-size: 11px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #8054a5" transform="translate(366.379922 164.769177)">Continuum processes</text>
+    <text style="font-size: 11px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #8054a5" transform="translate(366.642031 177.086771)">free-bound, free-free,</text>
+    <text style="font-size: 11px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #8054a5" transform="translate(394.243438 189.404365)">two-photon</text>
+   </g>
+   <g id="patch_10">
+    <path d="M 320.550428 105.837733 
+Q 259.691644 124.00246 200.439858 141.687541 
+" style="fill: none; stroke: #526071; stroke-width: 1.5; stroke-linecap: round"/>
+    <path d="M 205.285273 142.537218 
+L 200.439858 141.687541 
+L 204.026849 138.321015 
+" style="fill: none; stroke: #526071; stroke-width: 1.5; stroke-linecap: round"/>
+   </g>
+   <g id="patch_11">
+    <path d="M 425.7 107.263796 
+Q 425.7 124.002812 425.7 139.064777 
+" style="fill: none; stroke: #526071; stroke-width: 1.5; stroke-linecap: round"/>
+    <path d="M 427.9 134.664777 
+L 425.7 139.064777 
+L 423.5 134.664777 
+" style="fill: none; stroke: #526071; stroke-width: 1.5; stroke-linecap: round"/>
+   </g>
+   <g id="text_6">
+    <text style="font-size: 11px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #147c64" transform="translate(113.526875 265.894641)">NebularLines</text>
+    <text style="font-size: 11px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #147c64" transform="translate(75.724688 278.212234)">e.g. H alpha, H beta, [O III]</text>
+   </g>
+   <g id="text_7">
+    <text style="font-size: 11px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #8054a5" transform="translate(373.874531 265.894641)">NebularContinuum</text>
+    <text style="font-size: 11px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #8054a5" transform="translate(325.019063 278.212234)">smooth light + recombination edges</text>
+   </g>
+   <g id="patch_12">
+    <path d="M 149.49 207.363796 
+Q 149.49 224.102812 149.49 239.164777 
+" style="fill: none; stroke: #526071; stroke-width: 1.5; stroke-linecap: round"/>
+    <path d="M 151.69 234.764777 
+L 149.49 239.164777 
+L 147.29 234.764777 
+" style="fill: none; stroke: #526071; stroke-width: 1.5; stroke-linecap: round"/>
+   </g>
+   <g id="patch_13">
+    <path d="M 425.7 207.363796 
+Q 425.7 224.102812 425.7 239.164777 
+" style="fill: none; stroke: #526071; stroke-width: 1.5; stroke-linecap: round"/>
+    <path d="M 427.9 234.764777 
+L 425.7 239.164777 
+L 423.5 234.764777 
+" style="fill: none; stroke: #526071; stroke-width: 1.5; stroke-linecap: round"/>
+   </g>
+   <g id="text_8">
+    <text style="font-size: 12px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: middle" x="286.2" y="16.318125" transform="rotate(-0 286.2 16.318125)">Why ionized gas produces both lines and continuum (schematic)</text>
+   </g>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="p50bc640f06">
+   <rect x="7.2" y="30.318125" width="558" height="277.2"/>
+  </clipPath>
+ </defs>
+</svg>

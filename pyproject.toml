@@ -1,0 +1,79 @@
+[build-system]
+requires = ["setuptools>=77", "setuptools_scm>=8", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spased"
+description = "Spatially resolved SED fitting: fit all pixels of multi-band galaxy images at once"
+authors = [
+    { name="Liza Sazonova", email="sazonova.astro@gmail.com" },
+    { name="Ben Johnson", email="benjamin.johnson@cfa.harvard.edu" },  # Prospector, from which spaSED was originally developed
+]
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE", "LICENSE-prospector"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Natural Language :: English",
+    "Topic :: Scientific/Engineering :: Astronomy"
+]
+dynamic = ["version"]
+# Lower bounds are the oldest versions the code has been used with (an
+# environment of numpy 1.24.3, jax 0.4.30, blackjax 1.2.5); there are no
+# upper bounds.
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "astropy>=6.0",
+    "matplotlib>=3.8.4",    # plotting helpers (spased.plotting)
+    "astro-sedpy>=0.4.1",   # filter curves; imports as sedpy
+    "photutils",            # exact circular-aperture pixel weights (aperture SEDs)
+    "jax>=0.4.30",          # for a GPU, install jax[cuda12] or jax[cuda13] (see conda_install.sh)
+    "blackjax>=1.2",
+    "tqdm",                 # sampling progress bars
+    "dynesty>=2.1",         # stage 2: integrated (one-zone) nested sampling
+    "h5py>=3.8",            # stage outputs: every sampling step, appendable HDF5
+    "pyyaml>=6.0",          # the packaged sampling configuration (sampling.default.yaml)
+]
+
+[project.optional-dependencies]
+# SSPStars table builds and the FSPS-based tests. Also needs $SPS_HOME.
+fsps = ["fsps"]
+test = [
+    "pytest",
+    "pytest-xdist",
+    "dust_extinction",      # cross-checks of the attenuation curves (skipped if missing)
+]
+
+[project.urls]
+"Source" = "https://github.com/astro-nova/spaSED"
+"Bug Tracker" = "https://github.com/astro-nova/spaSED/issues"
+"Prospector" = "https://github.com/bd-j/prospector"
+
+[tool.setuptools_scm]
+write_to = "spased/_version.py"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["spased*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"spased.priors.prior_data" = ["*.txt"]
+"spased.sources.agn_data" = ["*.txt", "*.npz"]
+"spased.spectral" = ["data/*.npz"]
+"spased.config" = ["*.yaml"]
+
+[tool.pytest.ini_options]
+addopts = "--durations=0 --maxfail=1 -W ignore::DeprecationWarning -vs"
+testpaths = ["tests"]
+norecursedirs = ["tests/misc"]

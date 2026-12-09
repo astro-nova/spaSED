@@ -1,0 +1,82 @@
+Draine & Li (2007)
+==================
+
+The dust emission of the Prospector-α model: `Draine & Li (2007)`_ templates of
+silicate and graphite grains and PAHs heated by starlight, as in FSPS.
+
+Create
+------
+
+.. code-block:: python
+
+   DustEmission(table=None, channel="dust_emission", name="dust_emission")
+
+``table`` replaces the shipped DL07 table (``wave``, ``qpah``, ``umin`` and
+templates ``S`` of shape ``(n_qpah, n_umin, 2, n_wave)``). It needs
+``L_absorbed`` and ``tau_diffuse`` from the dust attenuation stage.
+
+Parameters
+----------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 25 10 20 15 15
+
+   * - Parameter
+     - Meaning
+     - Default
+     - Suggested prior
+     - Suggested start
+     - Usually
+   * - ``duste_umin``
+     - minimum starlight intensity, in units of the local interstellar
+       radiation field
+     - 1
+     - ``TopHat(mini=0.1, maxi=25)`` (table grid)
+     - 1
+     - fixed; shared when freed
+   * - ``duste_qpah``
+     - PAH mass fraction, **per cent**
+     - 4
+     - ``TopHat(mini=0.47, maxi=4.58)`` (table grid)
+     - 2
+     - fixed; the first to free, as shared, with W3-like bands
+   * - ``duste_gamma``
+     - fraction of dust heated by the power-law distribution of intensities
+     - 0.001
+     - ``TopHat(mini=0, maxi=1)``
+     - 0.01
+     - fixed
+
+``duste_umin`` and ``duste_qpah`` are clamped at the table edges;
+``duste_gamma`` is clipped to [0, 1].
+
+Physics
+-------
+
+A large grain reaches thermal equilibrium: absorbed power balances emitted
+power, and stronger illumination makes it hotter. A very small grain or PAH
+molecule is instead heated by single photons and cools before the next
+arrives, so its emission has no single temperature; PAHs produce the
+mid-infrared features at 3.3–17 µm. Most dust sees a single radiation field
+:math:`U_{\rm min}`; a fraction :math:`\gamma` sees a power-law distribution of
+intensities from :math:`U_{\rm min}` to :math:`10^6`, representing dust near
+young stars. ``duste_umin`` moves the far-infrared peak, ``duste_gamma`` adds
+warm emission, and ``duste_qpah`` changes the PAH features.
+
+The emitted spectrum is normalised to the absorbed luminosity, with
+self-absorption by the diffuse screen:
+
+.. math::
+
+   L_\nu^{\rm dust} = L_{\rm absorbed}
+       \frac{S_\nu e^{-\tau_{\rm diffuse}}}{\int S_\nu e^{-\tau_{\rm diffuse}}\,d\nu} .
+
+It also provides ``log_dust_mass`` (log10 M☉, FSPS normalisation with a
+dust-to-hydrogen mass ratio of 0.01), a derived quantity rather than a fitted
+one.
+
+The templates start at 1 µm. The normalisation uses the full template grid,
+while the returned spectrum covers only the model grid.
+
+References: `Draine & Li (2007)`_; `Leja et al. (2017)`_ for its use in Prospector.

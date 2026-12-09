@@ -1,0 +1,55 @@
+Gordon et al. (2003): SMC and LMC
+=================================
+
+The average extinction curves of the Small Magellanic Cloud bar and the Large
+Magellanic Cloud, with fixed shapes.
+
+Create
+------
+
+.. code-block:: python
+
+   DustAttenuation("g03_smc")
+   DustAttenuation("g03_lmc")
+
+Curve shape
+-----------
+
+The wavelength dependence is fixed. Set the diffuse optical depth with
+``dust2`` (see :doc:`screens`).
+
+Physics
+-------
+
+The SMC bar curve is steep in the UV and has no 2175 Å bump; it is often used
+for low-metallicity and high-redshift galaxies. The LMC average curve has a
+weaker bump than the Milky Way's. Both are extinction curves, built in the
+same Fitzpatrick & Massa form as :doc:`f99`, and renormalised so that
+:math:`\tau(5500\,\text{Å})` equals ``dust2``.
+
+Original set-up and screens
+---------------------------
+
+These are *extinction* curves, measured towards individual stars in the
+Magellanic Clouds. The SMC curve is often adopted for the reddening of
+quasars and for young, metal-poor galaxies at high redshift.
+
+By default spaSED uses it as the diffuse screen, with the birth-cloud
+screen in front of young stars (:doc:`index`). For a pure foreground
+screen in front of all the light:
+
+.. code-block:: python
+
+   DustAttenuation("g03_smc")
+   # in scene_configs: "dust_ratio": {"init": 0.0}   (fixed: no birth-cloud screen)
+
+For an SMC-like reddening of the AGN alone, replace the AGN screen
+(:doc:`agn_screen`) instead:
+
+.. code-block:: python
+
+   from spased.spectral import Screen
+
+   DustAttenuation("kc13", screens={"agn": Screen("dust4", "g03_smc")})
+
+Reference: `Gordon et al. (2003)`_.
