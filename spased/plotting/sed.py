@@ -64,7 +64,7 @@ _RESID_H = 0.17 * 4.5
 _KEY_X = 1.01                    # key column, axes fraction
 _KEY_STEP = 1.36                 # key line spacing in font sizes (0.06 of the SED axes)
 _LABEL_X = -0.075                # y-label position, axes fraction
-_YMIN_FRACTION = 1e-3            # flux floor: 0.1% of the total's peak (user, 2026-12-09)
+_YMIN_FRACTION = 1e-3            # ymin: 0.1% of the attenuated total's peak (user, 2026-12-09)
 
 # photometry kind -> marker, marker area [pt^2], filled, key label; drawn in this order
 _PHOT_STYLE = {"obs": (".", 60, True, "Observed"),
@@ -233,25 +233,24 @@ def _xlim(view, wave_range, log):
 
 
 def _ylim(view, inside, dustfree):
-    """Flux limits of the reference figure from the attenuated total spectrum
-    in range: ``lo dy^0.11 .. hi dy^0.09``, ``dy = hi / lo``, with ``hi`` its
-    maximum (the dust-free total's when drawn, for the top) and ``lo`` its
-    minimum, at least 0.1% of ``hi`` (so deep absorption, e.g. by the IGM,
-    does not set it). None (autoscale) without a spectrum."""
+    """Flux limits from the attenuated total spectrum in range, peak ``hi``:
+    the bottom at 0.1% of ``hi``; the top at ``top dy^0.09`` as in the
+    reference figure, ``top`` the peak of the drawn totals (the dust-free one
+    too when shown) and ``dy = hi / lo``, ``lo`` the attenuated total's
+    minimum (at least the bottom, so deep absorption, e.g. by the IGM, does
+    not set it). None (autoscale) without a spectrum."""
     if view.total is None or inside is None:
         return None
     total = _positive(view.total.center[inside])
     if not total.size:
         return None
     hi = total.max()
-    lo = max(total.min(), _YMIN_FRACTION * hi)
-    dy = hi / lo
-    if dy <= 1:
-        return None
+    bottom = _YMIN_FRACTION * hi
+    dy = hi / max(total.min(), bottom)
     top = hi
     if dustfree and view.total.dustfree is not None:
         top = max(top, _positive(view.total.dustfree[inside]).max(initial=hi))
-    return lo * dy ** 0.11, top * dy ** 0.09
+    return bottom, top * dy ** 0.09
 
 
 def _report_hidden(view, inside, kinds, ylim):
@@ -899,10 +898,11 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, lab
     xscale : {"linear", "log"}
         Wavelength axis scale.
     ymin, ymax : float, optional
-        Flux limits [µJy], replacing the default ones: from the attenuated
-        total in range, ``lo dy^0.11 .. hi dy^0.09`` (``dy = hi / lo``;
-        ``lo`` at least 0.1% of ``hi``). Curves and photometry left outside
-        are listed in a printed note.
+        Flux limits [µJy], replacing the default ones: the bottom at 0.1% of
+        the attenuated total's peak in range, the top at the peak (of the
+        dust-free total when shown) times ``dy^0.09``, ``dy`` the attenuated
+        total's max / min. Curves and photometry left outside are listed in
+        a printed note.
     show_lines : bool
         Mark diagnostic emission lines.
     show_key : bool

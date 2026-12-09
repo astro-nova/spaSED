@@ -16,9 +16,9 @@ default), 16–84% bands shaded in each curve's colour, observed / model
 (PSF-matched) / intrinsic photometry as dots / squares / diamonds with their
 key in the top left corner, a key of the curves to the right and residuals
 with the ±1σ, ±3σ ranges shaded. Panels appear only with their content. The flux
-limits come from the attenuated total spectrum in range (its minimum, at
-least 0.1% of its peak, to its peak, widened by the reference figure's
-factors); ``ymin`` / ``ymax`` replace either, and a printed note lists the
+limits come from the attenuated total spectrum in range: the bottom at 0.1%
+of its peak, the top a little above the highest total drawn;
+``ymin`` / ``ymax`` replace either, and a printed note lists the
 curves and photometry left outside.
 
 .. py:function:: plot_sed(sed=None, samples=None, ax=None, residual_ax=None, wave_range=None, label=None, *, weights=None, best_fit=None, N_samples=0, seed=None, photometry=None, rest_frame=True, zred=None, filters=None, show_filters=True, bandpass_ax=None, show_dustfree=None, xscale="linear", ymin=None, ymax=None, show_lines=False, show_key=True)
