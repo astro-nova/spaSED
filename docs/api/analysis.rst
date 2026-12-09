@@ -21,7 +21,7 @@ of its 10th percentile, the top a little above the highest total drawn;
 ``ymin`` / ``ymax`` replace either, and a printed note lists the
 curves and photometry left outside.
 
-.. py:function:: plot_sed(sed=None, samples=None, ax=None, residual_ax=None, wave_range=None, *, weights=None, best_fit=None, N_samples=0, seed=None, photometry=None, rest_frame=True, zred=None, filters=None, show_filters=True, bandpass_ax=None, show_dustfree=None, xscale="linear", ymin=None, ymax=None, show_lines=False, show_legend=True)
+.. py:function:: plot_sed(sed=None, samples=None, ax=None, residual_ax=None, wave_range=None, *, weights=None, best_fit=None, N_samples=0, seed=None, photometry=None, rest_frame=True, zred=None, filters=None, show_filters=True, bandpass_ax=None, show_dustfree=None, xscale="linear", ymin=None, ymax=None, show_lines=False, show_legend=True, show_residuals=True)
 
    A pixel or aperture SED (from
    :py:meth:`~spased.models.ScenePrediction.pixel_sed` or
@@ -33,7 +33,7 @@ curves and photometry left outside.
    :returns: ``(ax, residual_ax)``; ``residual_ax`` is None without
       residuals.
 
-.. py:function:: plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, *, components=None, component_labels=None, component_colors=None, samples=None, weights=None, best_fit=None, N_samples=0, seed=None, photometry=None, show_component_phot=False, rest_frame=True, zred=None, filters=None, show_filters=True, bandpass_ax=None, show_dustfree=None, xscale="linear", ymin=None, ymax=None, show_lines=False, show_legend=True)
+.. py:function:: plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, *, components=None, component_labels=None, component_colors=None, samples=None, weights=None, best_fit=None, N_samples=0, seed=None, photometry=None, show_component_phot=False, rest_frame=True, zred=None, filters=None, show_filters=True, bandpass_ax=None, show_dustfree=None, xscale="linear", ymin=None, ymax=None, show_lines=False, show_legend=True, show_residuals=True)
 
    The SED split into the spectral model's emitters (``SSPStars``,
    ``NebularLines``, ``QSOGenAGN``, ...), which add up to the total; each
@@ -68,6 +68,8 @@ curves and photometry left outside.
    :param ymin, ymax: Flux limits [µJy] replacing the default ones.
    :param bool show_legend: Draw the curve labels (right) and photometry labels
       (top left); False: neither.
+   :param bool show_residuals: Draw the residual panel (when the SED has observed
+      and model photometry); False: SED and bandpasses only.
    :returns: ``(ax, residual_ax)``; ``residual_ax`` is None without
       residuals.
 
@@ -76,7 +78,7 @@ curves and photometry left outside.
    Observed photometry only (used by ``ObservationSet.plot_sed``); rest
    frame at ``zred``. Returns the figure.
 
-.. py:function:: plot_sed_fit(wave_aa, filters, names, obs_flux, obs_sigma, spectrum_wave=None, spectrum_q=None, phot_q=None, title=None, center_label="posterior median", zred=None, xscale="linear", ymin=None, ymax=None, show_legend=True)
+.. py:function:: plot_sed_fit(wave_aa, filters, names, obs_flux, obs_sigma, spectrum_wave=None, spectrum_q=None, phot_q=None, title=None, center_label="posterior median", zred=None, xscale="linear", ymin=None, ymax=None, show_legend=True, show_residuals=True)
 
    An SED fit from summaries (16/50/84 rows, or one row for a point model):
    spectrum with its band, model photometry, observed photometry and

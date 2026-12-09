@@ -270,6 +270,15 @@ def test_plots_run(scene):
                  s["phot_unc"], spectrum_wave=s["wavelength"],
                  spectrum_q=np.stack([d["total"] for d in (seds[0], seds[0], seds[1])]),
                  phot_q=np.stack([d["phot_model"] for d in (seds[0], seds[0], seds[1])]))
+    fig = plt.figure()                                 # your own axes, not sharing x
+    gs = fig.add_gridspec(3, 1, height_ratios=[0.13, 0.70, 0.17], hspace=0)
+    sax, ax, rax = (fig.add_subplot(gs[i]) for i in range(3))
+    plot_sed_breakdown(seds[0], ax=ax, residual_ax=rax, bandpass_ax=sax)
+    assert sax.get_xlim() == ax.get_xlim() == rax.get_xlim()
+    ax, rax = plot_sed(seds[0], ax=plt.figure().add_subplot())   # SED panel only
+    assert rax is None
+    with pytest.raises(ValueError, match="pass ax"):
+        plot_sed(seds[0], residual_ax=sax)
     plt.close("all")
 
 

@@ -488,7 +488,8 @@ def _key_entries(view, dustfree):
 
 def _render(view, *, ax=None, residual_ax=None, bandpass_ax=None, show_filters=True,
             photometry=None, show_dustfree=None, show_component_phot=False, wave_range=None,
-            xscale="linear", ymin=None, ymax=None, show_lines=False, show_legend=True):
+            xscale="linear", ymin=None, ymax=None, show_lines=False, show_legend=True,
+            show_residuals=True):
     """Draw ``view`` in the common style; returns ``fig, ax, residual_ax,
     bandpass_ax`` (None for panels not drawn)."""
     if xscale not in ("linear", "log"):
@@ -509,10 +510,12 @@ def _render(view, *, ax=None, residual_ax=None, bandpass_ax=None, show_filters=T
     if show_dustfree and not has_dustfree:
         raise ValueError("no dust-free spectra: predict with include_dustfree=True")
     dustfree = has_dustfree if show_dustfree is None else bool(show_dustfree)
-    chi = _chi(view) if {"obs", "model"} <= kinds else None
+    chi = _chi(view) if show_residuals and {"obs", "model"} <= kinds else None
     strip_wanted = show_filters and bool(view.filters)
 
     created = ax is None
+    if created and (residual_ax is not None or bandpass_ax is not None):
+        raise ValueError("pass ax (the SED axes) with residual_ax / bandpass_ax")
     if created:
         fig, ax, residual_ax, bandpass_ax = _sed_figure(chi is not None, strip_wanted)
     else:
@@ -522,7 +525,9 @@ def _render(view, *, ax=None, residual_ax=None, bandpass_ax=None, show_filters=T
                 extra.set_visible(False)
         residual_ax = residual_ax if chi is not None else None
         bandpass_ax = bandpass_ax if strip_wanted else None
-    ax.set_xscale(xscale)
+    panels = [a for a in (ax, residual_ax, bandpass_ax) if a is not None]
+    for a in panels:          # your own panels need not share x with ax
+        a.set_xscale(xscale)
     xlim = _xlim(view, wave_range, xscale == "log")
 
     sel = inside = None
@@ -547,14 +552,15 @@ def _render(view, *, ax=None, residual_ax=None, bandpass_ax=None, show_filters=T
     _draw_photometry(ax, view, colors, kinds)
     if show_component_phot:
         _draw_component_phot(ax, view)
-    if chi is not None:
+    if residual_ax is not None:
         _draw_residuals(residual_ax, view, chi, colors)
     if bandpass_ax is not None:
         _draw_strip(bandpass_ax, view)
 
     ax.set_yscale("log")
     if xlim is not None:
-        ax.set_xlim(*xlim)
+        for a in panels:
+            a.set_xlim(*xlim)
     limits = _ylim(view, inside, dustfree) or (None, None)
     bottom, top = (limits[0] if ymin is None else ymin), (limits[1] if ymax is None else ymax)
     if bottom is not None or top is not None:
@@ -806,7 +812,7 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, *,
                        photometry=None, show_component_phot=False, rest_frame=True, zred=None,
                        filters=None, show_filters=True, bandpass_ax=None, show_dustfree=None,
                        xscale="linear", ymin=None, ymax=None, show_lines=False,
-                       show_legend=True):
+                       show_legend=True, show_residuals=True):
     """Plot a pixel or aperture SED split into its emitting components.
 
     The style is described in the module docstring. The components are the
@@ -826,8 +832,11 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, *,
         samples it gives the observations and labels, not the center). A list
         is taken as ``samples``.
     ax, residual_ax : matplotlib Axes, optional
-        Existing axes; a figure with every panel needed is created when
-        ``ax`` is None.
+        Your own axes for the SED and the residuals (e.g. one panel of a
+        larger figure); with ``bandpass_ax``, the strip. Panels without axes
+        are left out (pass only ``ax`` for the SED alone); x scale and limits
+        are set on every axes given, so they need not share x. None (default):
+        a new figure with every panel the SED has.
     wave_range : pair of float, optional
         Wavelength limits in µm, in the plotted frame. Default: where the
         filters transmit, widened by 3% of that span at each end.
@@ -891,6 +900,9 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, *,
     show_legend : bool
         Draw the legends: the curve labels to the right of the axes and the
         photometry labels in the top left corner. False: neither.
+    show_residuals : bool
+        Draw the residual panel when the SED has observed and model
+        photometry (default). False: the SED and bandpasses only.
 
     Returns
     -------
@@ -906,7 +918,8 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, *,
         view, ax=ax, residual_ax=residual_ax, bandpass_ax=bandpass_ax,
         show_filters=show_filters, photometry=photometry, show_dustfree=show_dustfree,
         show_component_phot=show_component_phot, wave_range=wave_range, xscale=xscale,
-        ymin=ymin, ymax=ymax, show_lines=show_lines, show_legend=show_legend)
+        ymin=ymin, ymax=ymax, show_lines=show_lines, show_legend=show_legend,
+        show_residuals=show_residuals)
     return ax, residual_ax
 
 
@@ -914,7 +927,7 @@ def plot_sed(sed=None, samples=None, ax=None, residual_ax=None, wave_range=None,
              weights=None, best_fit=None, N_samples=0, seed=None, photometry=None,
              rest_frame=True, zred=None, filters=None, show_filters=True, bandpass_ax=None,
              show_dustfree=None, xscale="linear", ymin=None, ymax=None, show_lines=False,
-             show_legend=True):
+             show_legend=True, show_residuals=True):
     """Plot a pixel or aperture SED: the total spectrum (with its 16–84% band
     when ``samples`` are given), the photometry and the residuals, in the
     style of the module docstring. :func:`plot_sed_breakdown` with no
@@ -931,7 +944,8 @@ def plot_sed(sed=None, samples=None, ax=None, residual_ax=None, wave_range=None,
         weights=weights, best_fit=best_fit, N_samples=N_samples, seed=seed,
         photometry=photometry, rest_frame=rest_frame, zred=zred, filters=filters,
         show_filters=show_filters, bandpass_ax=bandpass_ax, show_dustfree=show_dustfree,
-        xscale=xscale, ymin=ymin, ymax=ymax, show_lines=show_lines, show_legend=show_legend)
+        xscale=xscale, ymin=ymin, ymax=ymax, show_lines=show_lines, show_legend=show_legend,
+        show_residuals=show_residuals)
 
 
 # ---------------------------------------------------------------------------
@@ -959,7 +973,8 @@ def plot_observed_sed(wave_aa, flux, sigma, filters, names, zred=None, title=Non
 
 def plot_sed_fit(wave_aa, filters, names, obs_flux, obs_sigma, spectrum_wave=None,
                  spectrum_q=None, phot_q=None, title=None, center_label="posterior median",
-                 zred=None, xscale="linear", ymin=None, ymax=None, show_legend=True):
+                 zred=None, xscale="linear", ymin=None, ymax=None, show_legend=True,
+                 show_residuals=True):
     """An SED fit from summaries: observed photometry, the model spectrum
     (``spectrum_q``: 16/50/84 rows, or one row for a point model, maggies on
     ``spectrum_wave`` [Å]), the model photometry (``phot_q`` likewise; open
@@ -978,4 +993,5 @@ def plot_sed_fit(wave_aa, filters, names, obs_flux, obs_sigma, spectrum_wave=Non
     if phot_q is not None:
         pq = np.atleast_2d(np.asarray(phot_q, dtype=float)) * MAGGIE_TO_UJY
         view.phot["model"] = (pq[1], pq[0], pq[2]) if len(pq) == 3 else (pq[0], None, None)
-    return _render(view, xscale=xscale, ymin=ymin, ymax=ymax, show_legend=show_legend)[0]
+    return _render(view, xscale=xscale, ymin=ymin, ymax=ymax, show_legend=show_legend,
+                   show_residuals=show_residuals)[0]
