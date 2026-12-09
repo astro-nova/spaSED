@@ -69,7 +69,7 @@ MODEL_SCALE = 0.1               # arcsec / px
 # falling off the grid is lost (spaSED models zero emission outside the footprint).
 SOURCES = {
     "source1": dict(log_mass=10.0, dyx_kpc=(0.0, 0.0), n=1.0, re_kpc=2.5, q=0.3, pa_deg=30.0),
-    "source2": dict(log_mass=10.0, dyx_kpc=(8.0, 2.5), n=3.0, re_kpc=3.0, q=0.5, pa_deg=115.0),
+    "source2": dict(log_mass=10.0, dyx_kpc=(4.0, 1.3), n=3.0, re_kpc=3.0, q=0.5, pa_deg=115.0),
 }
 
 # Stellar population, both galaxies: delayed tau SFR ~ t exp(-t/tau), t since the start tage ago (Gyr), solar
