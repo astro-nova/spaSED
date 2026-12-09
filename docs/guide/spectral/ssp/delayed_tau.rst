@@ -42,7 +42,7 @@ Parameters
      - 1
      - spatial
 
-``t_univ = age_of_universe_yr(zred) / 1e9`` (from ``spased.spectral``).
+``t_univ = age_of_universe_yr(zred) / 1e9`` (from ``spased.utils.cosmology``).
 
 Physics
 -------

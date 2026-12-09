@@ -26,11 +26,6 @@ Stellar populations and star formation
   <https://arxiv.org/abs/1604.08592>`_. The stellar evolutionary tracks
   underlying the shipped population tables.
 
-* Alsing, J., Peiris, H. V., Leja, J., et al. (2020), *ApJS*,
-  249, 5. `SPECULATOR: Emulating Stellar Population Synthesis for Fast and
-  Accurate Galaxy Spectra and Photometry <https://arxiv.org/abs/1911.11778>`_.
-  Explains the emulator, rather than a new source of stellar radiation.
-
 * Leja, J., Carnall, A. C., Johnson, B. D., Conroy, C., &
   Speagle, J. S. (2019), *ApJ*, 876, 3. `How to Measure Galaxy Star Formation
   Histories. II: Nonparametric Models <https://arxiv.org/abs/1811.03637>`_.

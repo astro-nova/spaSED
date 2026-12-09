@@ -124,7 +124,7 @@ def test_aperture_is_reused_and_masked(scene):
     assert 0 < small["n_pixels"] < 36
     ell = pred.aperture_sed(EllipticalAperture((2.5, 2.5), a=2.5, b=1.2, theta=0.5))
     assert 0 < ell["n_pixels"] < 36
-    obs[0].mask[1, 1] = False                    # ImageObservation stores True = good
+    obs[0].mask[1, 1] = True                     # ImageObservation.mask: True = excluded
     pred = model.predict_scene(np.asarray(model.theta), obs, sm)
     ap = pred.aperture_sed(_circle(2.5, 2.5, 2.9))          # 0.29" on the 0.1" model grid
     assert ap["masked_fraction"][0] > 0 and ap["masked_fraction"][1] == 0
@@ -255,6 +255,10 @@ def test_plots_run(scene):
     assert rax is not None
     ax, rax = plot_sed(seds[0], photometry=("obs", "intrinsic"))   # no model photometry: no residuals
     assert rax is None
+    ax, rax = plot_sed(seds[0], show_residuals=False)
+    assert rax is None and len(ax.figure.axes) == 2                # SED and bandpasses
+    ax, rax = plot_sed(seds[0], show_bandpasses=False)
+    assert rax is not None and len(ax.figure.axes) == 2            # SED and residuals
     ax, rax = plot_sed_breakdown(samples=seds, show_component_phot=True, N_samples=1)
     assert rax is not None
     ax, rax = plot_sed_breakdown(model.predict_scene(theta, obs, sm, component_breakdown=True)

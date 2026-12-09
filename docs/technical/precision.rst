@@ -25,7 +25,7 @@ Full-precision matrix products
 
 On NVIDIA GPUs from the Ampere generation onwards, JAX by default runs float32
 matrix products on TF32 tensor cores, which keep only a 10-bit mantissa, a
-relative error of about :math:`10^{-3}`. The emulator, the filter projection,
+relative error of about :math:`10^{-3}`. The stellar sums, the filter projection,
 the SFH windows, the line maps and the resampling are all matrix products, so
 every predicted flux carried a relative error of order :math:`10^{-3}`. For a
 pixel with signal-to-noise :math:`S` that is an error of :math:`10^{-3}S`
@@ -95,7 +95,7 @@ is below a few hundred. For signal-to-noise in the thousands the accumulated
 error approaches one and float32 sampling degrades.
 
 The error floor bounds this. Data with a signal-to-noise above 100 per pixel
-already exceed the accuracy of the emulator (a few per cent), so they should
+already exceed the accuracy of the spectral model (a few per cent), so they should
 carry a fractional error floor of 0.01–0.02 on statistical grounds
 (:doc:`/technical/observations/likelihood`), and the floor caps the signal-to-noise at 50–100,
 comfortably within the float32 budget.
@@ -142,10 +142,9 @@ estimators use it to compute their Hessian products in float32 even in a
 float64 run (``estimation_dtype="float32"``), since a preconditioner does not
 need more precision, and it halves their memory. (The override applies to the
 arrays created through ``float_dtype()``; the spectral components' constants
-keep JAX's default type.) Two deliberate float32 edges
-remain in double-precision runs: the emulator's weights are stored in float32,
-so x64 gives float64 accumulation but not more accurate weights, and the
-estimated mass matrices are computed in float32 as just described.
+keep JAX's default type.) One deliberate float32 edge
+remains in double-precision runs: the estimated mass matrices are computed in
+float32 as just described.
 
 When float32 is not enough
 --------------------------

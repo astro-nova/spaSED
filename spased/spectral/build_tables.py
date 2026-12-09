@@ -37,7 +37,7 @@ except ImportError:
 __all__ = ["read_cloudy_grid", "ssp_ionizing_rates", "build_nebular_table"]
 
 # FSPS' own constants (sps_vars.f90), so Q is computed exactly as FSPS does
-_LSUN_FSPS = 3.839e33
+from ..sources.constants import lsun as _LSUN_FSPS      # FSPS's L_sun (3.839e33 erg/s)
 _HPLANCK_FSPS = 6.6261e-27
 
 
@@ -219,52 +219,8 @@ def _line_names(sps_home, line_wave):
 
 
 # ---------------------------------------------------------------------------
-# Young stars, dust emission, AGN torus, compressed nebular continuum
+# Dust emission, AGN torus, compressed nebular continuum
 # ---------------------------------------------------------------------------
-
-def build_young_star_table(out_path, logzsol_grid=None, window_yr=(0.0, 1e7),
-                           imf_type=1, n_sub=40):
-    """Stellar L_nu of the young (< 10 Myr) population per unit SFR.
-
-    ``Y(lambda; Z*) = int_window L_ssp(lambda, t; Z*) dt``  [Lsun/Hz per Msun/yr],
-    no nebular emission and no dust.  SSP spectra are interpolated linearly in
-    log(age) between FSPS ages (as FSPS weights tabular SFHs), and ages below
-    the first SSP age use the first SSP.  Used to split an emulated *total*
-    stellar spectrum into young and old parts (for birth-cloud dust), or as a
-    stand-alone emitter next to an emulator trained on the old population.
-    """
-    import fsps
-    if logzsol_grid is None:
-        logzsol_grid = np.round(np.arange(-2.0, 0.51, 0.25), 3)
-    sp = fsps.StellarPopulation(zcontinuous=1, sfh=0, imf_type=imf_type,
-                                add_neb_emission=False, add_dust_emission=False)
-    t0, t1 = window_yr
-    tabs = []
-    for z in logzsol_grid:
-        sp.params["logzsol"] = float(z)
-        wave, spec = sp.get_spectrum(peraa=False)            # (n_age, n_wave)
-        la = np.asarray(sp.ssp_ages, dtype=float)
-        # fine time grid, linear-in-L interpolation in log(age)
-        lt = np.linspace(la[0], np.log10(t1), int((np.log10(t1) - la[0]) / 0.05) * n_sub + 1)
-        t = 10**lt
-        idx = np.clip(np.searchsorted(la, lt, side="right") - 1, 0, len(la) - 2)
-        x = np.clip((lt - la[idx]) / (la[idx + 1] - la[idx]), 0.0, 1.0)
-        L = (1 - x)[:, None] * spec[idx] + x[:, None] * spec[idx + 1]
-        sel = (t >= max(t0, t[0])) & (t <= t1)
-        integ = trapezoid(L[sel], t[sel], axis=0)
-        if t0 < t[0]:                                         # [t0, first SSP age]
-            integ = integ + spec[0] * (t[0] - t0)
-        tabs.append(integ)
-    tab = dict(wave=np.asarray(wave, dtype=float), logzsol=np.asarray(logzsol_grid, float),
-               window_yr=np.asarray(window_yr, float),
-               ln_lnu=np.log(np.array(tabs) + 1e-70).astype(np.float32),
-               meta=np.array(json.dumps({"units": "Lsun/Hz per (Msun/yr)",
-                                         "libraries": [l.decode() if isinstance(l, bytes) else str(l)
-                                                       for l in sp.libraries],
-                                         "imf_type": imf_type})))
-    np.savez_compressed(out_path, **tab)
-    return tab
-
 
 def build_dust_emission_table(out_path, sps_home=None, model="DL07"):
     """Draine & Li (2007) dust emission templates as used by FSPS.

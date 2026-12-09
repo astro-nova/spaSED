@@ -1,6 +1,6 @@
 """Mock observations of a quasar in a post-merger pair of galaxies (tests/mock_quasar/description.md).
 
-The scene: two Sersic galaxies at z = 2 with the same young delayed-tau stellar population (so their overlapping
+The scene: two Sersic galaxies at z = 2 with the same double-power-law stellar population (so their overlapping
 light is one per-pixel SED with the summed mass), and a QSOGen quasar at the image centre (spaSED PointSource),
 imaged by Rubin LSST (ugrizy) and Euclid (VIS + NISP Y, J, H).
 
@@ -49,12 +49,13 @@ DATA = HERE / "data"
 # =====================================================================================================================
 
 ZRED = 2.0
-# Angular scale: from spaSED's own cosmology (WMAP9, spased.spectral.cosmology, the one behind the forward model's
+# Angular scale: from spaSED's own cosmology (WMAP9, spased.utils.cosmology, the one behind the forward model's
 # luminosity distances), so geometry and fluxes use one cosmology (user, 2026-11-26): 8.55 kpc/" at z = 2
 # (description.md's first draft had 8.4).
 
 # Model grid: 60 x 60 at 0.1"/px = 6.0", so that the LSST (0.2") and NISP (0.3") footprints are whole pixels
-# (30 and 20 px) and source 2 (offset (15, 15) kpc) lies ~12 px inside the edges (user, 2026-11-26).
+# (30 and 20 px) (user, 2026-11-26). Source 2's centre (offset (8, 2.5) kpc) lies ~20 px inside the nearest edge;
+# its n = 3 wings put ~6% of its light off the grid.
 GRID_N = 60
 MODEL_SCALE = 0.1               # arcsec / px
 
@@ -71,15 +72,18 @@ SOURCES = {
     "source2": dict(log_mass=10.0, dyx_kpc=(8.0, 2.5), n=3.0, re_kpc=6.0, q=0.5, pa_deg=115.0),
 }
 
-# Stellar population, both galaxies: delayed tau (Gyr), solar metallicity, Calzetti tau_V = 0.3, no birth-cloud dust
-STELLAR = dict(tage=0.1, tau=2.0, logzsol=0.0, dust2=0.3, dust_ratio=0.0)
+# Stellar population, both galaxies: double power law SFR ~ 1 / ((t/tau)^alpha + (t/tau)^-beta), t since the Big
+# Bang (Bagpipes form, DoublePowerLawSFH; tau in Gyr, alpha falling, beta rising slope), solar metallicity, Calzetti
+# tau_V = 0.3, no birth-cloud dust. With tau = 3 Gyr the SFR peaks ~0.6 Gyr before z = 2 (age 3.33 Gyr) and is
+# still ~77% of the peak at z = 2; mass-weighted age ~0.9 Gyr.
+STELLAR = dict(dpl_tau=3.0, dpl_alpha=5.0, dpl_beta=2.5, logzsol=0.0, dust2=0.3, dust_ratio=0.0)
 
 # Nebular emission: FSPS/Cloudy tables shipped with spaSED, gas_logz tied to logzsol, gas_logu at its default.
 # Ly-alpha (observed 3647 A, in LSST u) is kept as in FSPS/Prospector; list it here to drop it.
 NEBULAR_EXCLUDE = []            # e.g. ["Ly-alpha 1215"]
 GAS_LOGU = -2.0                 # NebularLines / NebularContinuum default
 
-# Quasar: QSOGen with its defaults, log10 lambda L_lambda(5500 A) / Lsun of the pre-line continuum = 12, at the
+# Quasar: QSOGen with its defaults, log10 lambda L_lambda(5500 A) / Lsun of the pre-line continuum = 13, at the
 # image centre; dust4 = 1.0 on QSOGen's quasar curve (user, 2026-11-26), on top of the host's dust2 (spaSED default
 # screens for the "agn" channel: diffuse + agn).
 QUASAR = dict(log_lagn_5500=13.0, dyx_kpc=(0.0, 0.0), dust4=1.0)
@@ -130,7 +134,7 @@ EUCLID = {
 # changes by more than SERSIC_RTOL (relative) -- far below the noise and the emulator's ~1% accuracy.
 SERSIC_RTOL = 1e-4
 SERSIC_MIN_FRACTION = 1e-8
-SERSIC_MAX_SUB = 256            # source 2's n = 2 cusp converges at 128 (checked 2026-11-26)
+SERSIC_MAX_SUB = 256            # source 2's n = 3 cusp converges at 128 (checked 2026-12-09)
 
 # Component images: the other component's amplitude set to this (log10; spaSED's "off" value for log_lagn_5500)
 OFF_LOG = -10.0
@@ -362,10 +366,10 @@ def build_model(zred, stellar, quasar, gas_logu, nebular_exclude, grid_n, pixel_
     ``quasar_centre_px`` (y, x model pixels) fixed. ``model.theta`` is the truth."""
     from spased import priors
     from spased.models import Model, PixelGrid
-    from spased.spectral import (ModelComponents, SSPStars, DelayedTauSFH, NebularLines, NebularContinuum,
+    from spased.spectral import (ModelComponents, SSPStars, DoublePowerLawSFH, NebularLines, NebularContinuum,
                                  DustAttenuation, Screen, QSOGenAGN, IGMAbsorption)
     sm = ModelComponents(
-        [SSPStars(basis="ssp", sfh=DelayedTauSFH()),                   # full table resolution
+        [SSPStars(basis="ssp", sfh=DoublePowerLawSFH()),               # full table resolution
          NebularLines(exclude=list(nebular_exclude) or None),
          NebularContinuum(),
          QSOGenAGN(),
@@ -376,8 +380,9 @@ def build_model(zred, stellar, quasar, gas_logu, nebular_exclude, grid_n, pixel_
     params = {
         "shared": {
             "zred": {"init": zred},
-            "tage": {"init": stellar["tage"]},
-            "tau": {"init": stellar["tau"]},
+            "dpl_tau": {"init": stellar["dpl_tau"]},
+            "dpl_alpha": {"init": stellar["dpl_alpha"]},
+            "dpl_beta": {"init": stellar["dpl_beta"]},
             "logzsol": {"init": stellar["logzsol"]},
             "dust2": {"init": stellar["dust2"]},
             "dust_ratio": {"init": stellar["dust_ratio"]},
@@ -468,7 +473,7 @@ def main():
     from astropy.io import fits
     from sedpy.observate import Filter
     from spased.observation import ObservationSet
-    from spased.spectral import luminosity_distance_mpc, age_of_universe_yr
+    from spased.utils.cosmology import luminosity_distance_mpc, age_of_universe_yr
 
     args.outdir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(args.seed)
@@ -479,8 +484,6 @@ def main():
     kpc_per_arcsec = d_l / (1 + ZRED) ** 2 * 1e3 * math.pi / 648000.0      # angular-diameter distance
     print(f"z = {ZRED} (spaSED WMAP9): d_L = {d_l:.1f} Mpc, {kpc_per_arcsec:.3f} kpc/\", "
           f"age of the universe {age_of_universe_yr(ZRED) / 1e9:.2f} Gyr")
-    if STELLAR["tage"] > age_of_universe_yr(ZRED) / 1e9:
-        raise ValueError("tage exceeds the age of the universe")
     kpc_per_px = kpc_per_arcsec * MODEL_SCALE
     c0 = 0.5 * (GRID_N - 1)
 
@@ -606,14 +609,14 @@ def main():
           "(description.md proposed 1000 per band).")
 
     # ---------------------------------------------------------------- write
-    config = dict(zred=ZRED, cosmology="WMAP9 (spased.spectral.cosmology)", luminosity_distance_mpc=d_l,
+    config = dict(zred=ZRED, cosmology="WMAP9 (spased.utils.cosmology)", luminosity_distance_mpc=d_l,
                   kpc_per_arcsec=kpc_per_arcsec, grid=dict(n=GRID_N, pixel_scale=MODEL_SCALE),
                   sources=SOURCES, sersic=sersic_info, stellar=STELLAR, quasar=QUASAR,
                   quasar_centre_px=[qso_yc, qso_xc], nebular_exclude=NEBULAR_EXCLUDE, gas_logu=GAS_LOGU,
                   moffat=dict(fwhm=MOFFAT_FWHM, beta=MOFFAT_BETA, truncation=MOFFAT_TRUNCATION),
                   vis_zeropoint=dict(value=vis_zp, **vis_zp_info), psfs=psf_info, seed=args.seed,
                   x64=bool(args.x64), off_log=OFF_LOG,
-                  components=("SSPStars(ssp, DelayedTauSFH, full resolution), NebularLines, NebularContinuum, "
+                  components=("SSPStars(ssp, DoublePowerLawSFH, full resolution), NebularLines, NebularContinuum, "
                               "QSOGenAGN(defaults), DustAttenuation(calzetti, birth=ratio, "
                               "agn=Screen(dust4, temple21_qso)), IGMAbsorption; gas_logz tied to logzsol"),
                   coordinates=("model pixels, centres at integers, grid centre (N-1)/2; PA counter-clockwise "
@@ -643,7 +646,7 @@ def main():
     hdr = fits.Header()
     hdr["BUNIT"] = "maggies per model pixel (images)"
     hdr["PIXSCALE"] = (MODEL_SCALE, "arcsec/pixel of the model grid")
-    for key in ("zred", "tage", "tau", "logzsol", "dust2", "dust_ratio", "dust4"):
+    for key in ("zred", "dpl_tau", "dpl_alpha", "dpl_beta", "logzsol", "dust2", "dust_ratio", "dust4"):
         hdr[key.upper()[:8]] = float(np.ravel(model.params[key])[0])
     hdr["LAGNTOT"] = (QUASAR["log_lagn_5500"], "log_lagn_5500_total")
     hdr["LAGN_YC"], hdr["LAGN_XC"] = (qso_yc, "quasar centre, model px"), (qso_xc, "quasar centre, model px")

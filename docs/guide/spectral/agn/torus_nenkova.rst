@@ -85,10 +85,9 @@ selects the template; it is not the host's ``dust2``.
    \qquad \int f_\nu\,d\nu = 1 .
 
 Use rest-frame infrared coverage to distinguish torus light from host dust
-emission; in an optical-only fit the torus is unconstrained. The stellar
-emulator's grid ends at 30 µm, and adding a torus does not extend it. Do not
-add this component to the emulator as trained, which includes the torus
-already. By default, torus light absorbed by the host's diffuse dust counts in
+emission; in an optical-only fit the torus is unconstrained. The model's
+wavelength grid is set by the stellar component, and adding a torus does not
+extend it. By default, torus light absorbed by the host's diffuse dust counts in
 ``L_absorbed``.
 
 References: `Nenkova et al. (2008a)`_; `Nenkova et al. (2008b)`_;

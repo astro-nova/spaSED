@@ -90,10 +90,10 @@ regions_ = ("core", "ring", "outer")
 reg_ = []
 for o in obs_:
     r = radius_map(o, yc0, xc0)
-    good = np.asarray(o.mask, bool)
+    good = np.asarray(o.good, bool)
     reg_.append({"core": good & (r <= R_CORE), "ring": good & (r > R_CORE) & (r <= R_RING), "outer": good & (r > R_RING)})
 # sanity: the images' chi2 difference against the run's recorded V (V = ln L up to a constant: dV = -dchi2 / 2)
-chi_tot = {lab: sum(float(np.sum(((np.asarray(o.flux) - m) / np.asarray(o.uncertainty))[np.asarray(o.mask, bool)] ** 2))
+chi_tot = {lab: sum(float(np.sum(((np.asarray(o.flux) - m) / np.asarray(o.uncertainty))[np.asarray(o.good, bool)] ** 2))
                     for o, m in zip(obs_, img_[lab]["full"])) for lab in states_}
 for lab in states_:                                        # V_: recorded by the run ([H0])
     if lab != "young":
@@ -196,7 +196,7 @@ print(f"[H4] centroid (dy, dx) [\"] within {R_AP}\" of the quasar (the young sta
       "then data - model per state (in data sigma)")
 for b, o in enumerate(obs_):
     Y, X = offset_maps(o, yc0, xc0)
-    m_ = np.asarray(o.mask, bool) & (np.hypot(Y, X) <= R_AP)
+    m_ = np.asarray(o.good, bool) & (np.hypot(Y, X) <= R_AP)
     dy, dx, sy, sx = centroid(np.asarray(o.flux), Y, X, m_, o.uncertainty)
     parts = []
     for lab in states_:
@@ -219,7 +219,7 @@ img5_, A5_ = {}, {}
 for lab in states_:
     full5, A5 = [], []
     for b, o in enumerate(obs_):
-        good = np.asarray(o.mask, bool)
+        good = np.asarray(o.good, bool)
         w = np.where(good, 1.0 / np.asarray(o.uncertainty) ** 2, 0.0)
         agn, host = img_[lab]["agn"][b], img_[lab]["host"][b]
         res_h = np.where(good, np.asarray(o.flux) - host, 0.0)
@@ -273,7 +273,7 @@ try:
         ims = pred_(th_o)
         opt_[lab] = {"theta": th_o, "lnp": float(res["physical_log_posterior"]), "images": ims,
                      "chi2_start": chi_tot[lab],
-                     "chi2": sum(float(np.sum(((np.asarray(o.flux) - m) / np.asarray(o.uncertainty))[np.asarray(o.mask, bool)] ** 2))
+                     "chi2": sum(float(np.sum(((np.asarray(o.flux) - m) / np.asarray(o.uncertainty))[np.asarray(o.good, bool)] ** 2))
                                  for o, m in zip(obs_, ims)),
                      "success": res.get("success"), "n_iter": res.get("n_iter")}
         print(f"[H6] {lab}: chi2 {opt_[lab]['chi2_start']:.1f} -> {opt_[lab]['chi2']:.1f} "
@@ -355,7 +355,7 @@ def _shared(th):
 
 
 def _chi2(images):
-    return sum(float(np.sum(((np.asarray(o.flux) - m) / np.asarray(o.uncertainty))[np.asarray(o.mask, bool)] ** 2))
+    return sum(float(np.sum(((np.asarray(o.flux) - m) / np.asarray(o.uncertainty))[np.asarray(o.good, bool)] ** 2))
                for o, m in zip(obs_, images))
 
 

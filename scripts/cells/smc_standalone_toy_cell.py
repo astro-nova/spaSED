@@ -290,7 +290,7 @@ for name in ("logmass", "dust2"):
         print(f"{name:>8s} {k:>6s}: truth inside 16-84% in {np.mean((t >= P_[0]) & (t <= P_[2])):.2f} of the "
               f"pixels; pixel z mean {zp.mean():+.2f}, sd {zp.std():.2f}")
 obs_p = prepared.observations
-good = [np.asarray(o_.mask, bool) for o_ in obs_p]
+good = [np.asarray(o_.good, bool) for o_ in obs_p]
 chi2 = lambda imgs: float(sum(np.sum((((np.asarray(m_, float) - o_.flux) / o_.uncertainty) ** 2)[g_])
                               for m_, o_, g_ in zip(imgs, obs_p, good)))
 current = model.theta.copy()

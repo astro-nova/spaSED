@@ -46,7 +46,7 @@ Glossary
    continuity SFH
       The non-parametric star formation history of Prospector-α: seven bins in
       lookback time, parameterised by the log10 ratios of the SFRs of
-      adjacent bins (``logsfr_ratios``). See :doc:`/technical/model/stellar_emulator`.
+      adjacent bins (``logsfr_ratios``). See :doc:`/technical/model/stellar_population`.
 
    data directory
       ``$SPASED_DATA`` (``~/.spased`` by default): the precomputed tables,
@@ -94,11 +94,6 @@ Glossary
       with random :math:`\pm1` vectors, :math:`\mathbb{E}[v \odot Hv] =
       \operatorname{diag}(H)`.
 
-   intrinsic mode
-      Using the stellar emulator for the dust-free stars only, with dust, dust
-      emission and the AGN from separate modules. See
-      :doc:`/technical/model/stellar_emulator`.
-
    logmass
       :math:`\log_{10}` of the stellar mass formed in a model pixel, in M☉.
 
@@ -130,8 +125,8 @@ Glossary
       spectral model and the scene configuration together.
 
    Prospector-α
-      The physical model of Leja et al. (2017, 2019) that the stock emulator
-      was trained on: FSPS with MIST and C3K, a Chabrier IMF, the continuity
+      The physical model of Leja et al. (2017, 2019): FSPS with MIST and
+      C3K, a Chabrier IMF, the continuity
       SFH, KC13 dust with a birth cloud, DL07 dust emission and a Nenkova
       torus.
 
@@ -151,10 +146,6 @@ Glossary
       :py:class:`~spased.priors.SpatialPrior`. See
       :doc:`/guide/spatial_priors/index`.
 
-   speculator
-      The neural-network emulator of Alsing et al. (2020); its stock networks
-      emulate Prospector-α.
-
    SSP table
       A table of every FSPS single stellar population (one age, one
       metallicity, no dust) used by :py:class:`~spased.spectral.SSPStars`
@@ -170,8 +161,3 @@ Glossary
       A change of variables, here by the 2D discrete cosine transform, under
       which the GMRF prior becomes a unit Gaussian. See
       :doc:`/technical/fitting/preconditioning`.
-
-   young/old split
-      The division of the emulator's dust-free spectrum at 10 Myr, using exact
-      FSPS tables for the young stars, so that birth-cloud dust applies to the
-      young stars only. See :doc:`/technical/model/stellar_emulator`.

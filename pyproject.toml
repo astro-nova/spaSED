@@ -27,8 +27,9 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Astronomy"
 ]
 dynamic = ["version"]
-# Lower bounds are the oldest versions the code is used with (the
-# speculator-compatible set below); there are no upper bounds.
+# Lower bounds are the oldest versions the code has been used with (an
+# environment of numpy 1.24.3, jax 0.4.30, blackjax 1.2.5); there are no
+# upper bounds.
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
@@ -47,21 +48,6 @@ dependencies = [
 [project.optional-dependencies]
 # SSPStars table builds and the FSPS-based tests. Also needs $SPS_HOME.
 fsps = ["fsps"]
-# Training new speculator networks in the same environment, on Python 3.10.
-# The speculator package itself is installed from a clone
-# (conda_install.sh --speculator). TensorFlow 2.13 needs numpy <= 1.24.3,
-# which pins the JAX stack; these are the versions of a tested environment.
-# Fitting with the stock networks needs none of this: the weights are read
-# without TensorFlow or speculator.
-speculator = [
-    "tensorflow==2.13.1",
-    "tensorflow-probability==0.21.0",   # the release paired with TF 2.13
-    "scikit-learn",                     # speculator imports sklearn
-    "numpy==1.24.3",
-    "jax==0.4.30",
-    "jaxlib==0.4.30",
-    "blackjax==1.2.5",
-]
 test = [
     "pytest",
     "pytest-xdist",

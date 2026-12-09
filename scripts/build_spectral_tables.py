@@ -10,7 +10,6 @@ torus templates, python-fsps.  Example::
 Tables (MIST isochrones, Chabrier IMF unless --imf-type is changed):
   nebular_lines_fsps_mist.npz      Cloudy lines per unit SFR   (NebularLines)
   nebular_cont_fsps_mist_svd.npz   Cloudy continuum, SVD       (NebularContinuum)
-  young_stars_fsps_mist.npz        <10 Myr stars per unit SFR  (YoungStars, young split)
   dust_emission_dl07.npz           Draine & Li 2007            (DustEmission)
   agn_torus_nenkova08.npz          Nenkova+08 clumpy torus     (AGNTorus)
 """
@@ -22,7 +21,7 @@ import tempfile
 from spased.spectral import build_tables as bt
 
 DATA = os.path.join(os.path.dirname(__file__), "..", "spased", "spectral", "data")
-ALL = ("nebular", "young", "dust", "torus")
+ALL = ("nebular", "dust", "torus")
 
 
 if __name__ == "__main__":
@@ -48,9 +47,6 @@ if __name__ == "__main__":
             err = bt.compress_nebular_continuum(raw, out(f"nebular_cont_fsps_{iso}_svd.npz"),
                                                 n_components=args.svd_components)
             print(f"nebular: lines {tab['ln_line'].shape}, continuum SVD max |d ln L| = {err:.4f}")
-    if "young" in args.only:
-        tab = bt.build_young_star_table(out(f"young_stars_fsps_{iso}.npz"), imf_type=args.imf_type)
-        print(f"young stars: {tab['ln_lnu'].shape}")
     if "dust" in args.only:
         bt.build_dust_emission_table(out("dust_emission_dl07.npz"))
         print("dust emission: DL07")

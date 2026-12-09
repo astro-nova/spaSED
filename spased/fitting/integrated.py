@@ -80,7 +80,7 @@ def integrated_photometry(observations, model, error_floor=0.02):
     nominal = float(np.sqrt(height * width))
     out, bands = [], []
     for obs in observations:
-        good = np.asarray(obs.mask, dtype=bool)
+        good = np.asarray(obs.good, dtype=bool)
         d = np.where(good, np.asarray(obs.flux, float), 0.0)
         u0 = np.where(good, obs.input_uncertainty(), 0.0)
         f = footprint_weights(obs, model)

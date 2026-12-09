@@ -262,8 +262,6 @@ class AGNTorus(Emitter):
         ``disk``: ``L_torus = agn_cf * agn_lbol_disk`` (covering factor times the
         disk luminosity from :class:`AGNDisk`).
 
-    Do not combine with a stellar emitter that already contains the torus
-    (the stock speculator networks in their default, non-intrinsic mode).
     """
 
     def __init__(self, normalization="absolute", table=None, channel="agn_torus",

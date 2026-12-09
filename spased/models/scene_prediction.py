@@ -366,7 +366,7 @@ class ScenePrediction:
             band_center = (self._center[0] + offset[0], self._center[1] + offset[1])
             band_aperture = on_sky.to_pixel(_grid_wcs(band_shape, obs.pixel_scale, band_center))
             w = _aperture_weights(band_aperture, band_shape, f"{obs.filter_name} image")
-            good = np.asarray(obs.mask, dtype=bool)
+            good = np.asarray(obs.good, dtype=bool)
             w_good = np.where(good, w, 0.0)
             phot_obs.append(float(np.sum(w_good * np.where(good, obs.flux, 0.0))))
             phot_unc.append(float(np.sqrt(np.sum(

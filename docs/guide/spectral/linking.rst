@@ -40,8 +40,8 @@ parameter of its own:
 
    from spased.spectral import param_quantity
 
-   sm = ModelComponents([SpeculatorContinuum(MODEL_DIR, intrinsic=True, max_resolution=500),
-                       NebularLines(), DustAttenuation("kc13"),
+   sm = ModelComponents([SSPStars(basis="ssp", sfh=DelayedTauSFH()),
+                       NebularLines(), NebularContinuum(), DustAttenuation("kc13"),
                        param_quantity("sfr_young", "log_sfr_young", log=True)],
                       ties={"sfr_young": "from:log_sfr_young"},
                       param_ties={"gas_logz": "logzsol"})
@@ -50,8 +50,8 @@ parameter of its own:
 spatial and free. A tie can also be scoped to one consumer, for example
 ``ties={"nebular_lines.logzsol": "param:logzsol_neb"}`` gives the nebular lines
 their own stellar-metallicity parameter while the stars keep ``logzsol``.
-In intrinsic mode the emulator's young/old split uses its own ``sfr_young``,
-so untying the nebular SFR affects the lines only. If two components provide
+The stars keep their own SFH (including the split at 10 Myr for birth-cloud
+dust), so untying the nebular SFR affects the nebular emission only. If two components provide
 the same quantity, ``ties`` also chooses which one is used.
 
 Two copies of a component

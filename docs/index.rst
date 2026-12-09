@@ -24,8 +24,7 @@ How this documentation is organised
    read the sections as you need them.
 
 :doc:`tutorials/index`
-   Worked use cases in notebook form: AGN hosts, mid-infrared data, fits with
-   the emulator, and more.
+   Worked use cases in notebook form: AGN hosts, mid-infrared data, and more.
 
 :doc:`technical/index`
    How every part of the library works, in the same order as the guide: the

@@ -57,7 +57,7 @@ Observations
 
    :param flux: 2D image, in maggies (or in counts, with ``zeropoint``).
    :param uncertainty: 2D 1σ uncertainty in the same units.
-   :param mask: 2D boolean, ``True`` = bad pixel. Stored inverted. The
+   :param mask: 2D boolean, ``True`` = excluded pixel. The
       uncertainty before the error floor is kept as ``uncertainty_input``
       (``input_uncertainty()``) so that the floor is applied once.
    :param filter_name: A sedpy filter name, or a ``sedpy.observate.Filter``.
@@ -87,7 +87,12 @@ Observations
 
    .. py:attribute:: mask
 
-      ``True`` = good pixel (the inverse of the input).
+      ``True`` = excluded pixel, as passed (plus the pixels
+      :py:meth:`rectify` excludes).
+
+   .. py:property:: good
+
+      ``~mask``: the pixels that enter the likelihood.
 
    .. py:attribute:: psf
 
@@ -121,6 +126,3 @@ Observations
    .. py:property:: kind
 
       ``"image"``.
-
-   The object also supports dictionary-style access (``obs["flux"]``,
-   ``obs.get(...)``) for compatibility with Prospector's 1D observations.

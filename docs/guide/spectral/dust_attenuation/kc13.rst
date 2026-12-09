@@ -31,7 +31,7 @@ These parameters change the wavelength dependence of the diffuse screen.
    * - ``dust_index``
      - power-law tilt :math:`\delta`
      - 0
-     - ``TopHat(mini=-1, maxi=0.4)`` (emulator training range)
+     - ``TopHat(mini=-1, maxi=0.4)`` (the Prospector-α range)
      - −0.3
      - shared, or fixed at 0
      - free, ``TopHat(mini=-1, maxi=0.4)``
@@ -72,9 +72,5 @@ screen, fix ``dust_ratio`` at 0:
 
    DustAttenuation("kc13")
    # in scene_configs: "dust_ratio": {"init": 0.0}   (fixed: no birth-cloud screen)
-
-This is also the curve of the stock emulator: with the emulator
-:doc:`as trained </guide/spectral/emulator/as_trained>` the dust is already in
-the network, and this stage is not added.
 
 References: `Kriek & Conroy (2013)`_; `Noll et al. (2009)`_ for the functional form.

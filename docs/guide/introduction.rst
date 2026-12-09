@@ -79,8 +79,8 @@ A few conventions hold everywhere in the library:
 * **Fluxes are in maggies** (1 maggie = 3631 Jy, so that
   :math:`m_{\rm AB} = -2.5 \log_{10} f`). Images in counts are converted with
   a ``zeropoint``.
-* **Masks use** ``True`` **for bad pixels** when you pass them in. Internally
-  the mask is inverted, so ``obs.mask`` is ``True`` for good pixels.
+* **Masks use** ``True`` **for excluded pixels**, everywhere: when you pass
+  them in and in ``obs.mask``; ``obs.good`` is the complement.
 * **Pixel scales and offsets are in arcseconds**, and positions are ``(y, x)``
   pairs.
 * **Logarithmic parameters are base 10** unless their name says otherwise:
@@ -101,15 +101,12 @@ The examples in this guide assume these imports and helpers:
    from spased.priors import TopHat, ClippedNormal, ContinuityPrior, RadialDecayPrior
    from spased.models import Model, PixelGrid, initialize_logmass_from_image
    from spased.observation import ImageObservation
-   from spased.spectral import (ModelComponents, SSPStars, DelayedTauSFH, age_of_universe_yr,
-                                SpeculatorContinuum, presets,
+   from spased.spectral import (ModelComponents, SSPStars, DelayedTauSFH, presets,
                                 NebularLines, NebularContinuum, DustAttenuation,
                                 DustEmission, AGNTorus, AGNDisk, AGNLines, AGNBroadLines)
    from spased.fitting import (run_multistart_optimize, prepare_sampling, run_jax_nuts,
                                compare_chains, profile_forward_model, diagnose_posterior)
-
-   MODEL_DIR = "/path/to/speculator/trained_models/prospector_alpha"   # emulator only
+   from spased.utils.cosmology import age_of_universe_yr
 
 Most suggested priors are top-hats (``TopHat(mini=..., maxi=...)``), which
-suit the many parameters that have physical limits, training ranges or table
-edges.
+suit the many parameters that have physical limits or table edges.

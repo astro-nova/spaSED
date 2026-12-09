@@ -55,7 +55,7 @@ __all__ = ["PROSPECTOR_ALPHA_FSPS", "fsps_kwargs", "make_sps", "node_logzsol",
            "build_all_prospector_alpha", "verify_bin_basis",
            "check_node_equivalence", "tabular_sfh"]
 
-#: FSPS settings of Prospector-alpha (and the stock speculator networks):
+#: FSPS settings of Prospector-alpha:
 #: Chabrier IMF, everything else FSPS defaults (MIST + the compiled spectra).
 PROSPECTOR_ALPHA_FSPS = {"imf_type": 1}
 

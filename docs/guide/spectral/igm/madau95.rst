@@ -16,9 +16,8 @@ Create
 
    IGMAbsorption(channels=None, name="igm")
 
-``channels=None`` absorbs every channel its emitter marks as intrinsic (so
-the emulator as trained, already attenuated, is skipped); pass a list to
-choose, or an empty list for none.
+``channels=None`` absorbs every channel its emitter marks as intrinsic (not
+yet attenuated); pass a list to choose, or an empty list for none.
 
 Parameters
 ----------
@@ -54,8 +53,7 @@ mean, not a model of a particular sightline, of Lyα radiative transfer, or of
 ionising-photon escape from the galaxy, and the absorbed energy does not heat
 the galaxy's dust.
 
-Adding IGM absorption does not extend the emulator's redshift range
-(0.5–2.5). Whether the nebular model emits Lyα at all is a separate choice
+Whether the nebular model emits Lyα at all is a separate choice
 (:doc:`/guide/spectral/nebular/lines`).
 
 Reference: `Madau (1995)`_.

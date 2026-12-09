@@ -53,10 +53,11 @@ The error floor
 
 An optional fractional error floor is added to the uncertainties when the
 observation is built, :math:`\sigma^2 \to \sigma^2 + (f\,|d|)^2`. It
-represents the systematic accuracy of the model itself: the emulator
-reproduces FSPS to a few per cent, so without a floor pixels with a
-signal-to-noise above 50–100 constrain the model more tightly than it deserves,
-and the posterior is shaped by emulator errors. A floor of 1–2% also bounds the
+represents the systematic accuracy of the model itself: stellar libraries,
+isochrones and the emission templates reproduce real spectra to a few per
+cent, so without a floor pixels with a signal-to-noise above 50–100 constrain
+the model more tightly than it deserves, and the posterior is shaped by
+template errors. A floor of 1–2% also bounds the
 signal-to-noise of every pixel, which is part of what keeps single-precision
 sampling accurate (:doc:`/technical/precision`). The floor uses the observed flux, so it
 does not depend on the parameters.

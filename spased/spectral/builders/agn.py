@@ -40,7 +40,7 @@ from ..dust_emission import _nu_weights
 __all__ = ["build_feii_template", "build_skirtor_table", "broaden_loglam",
            "build_qsogen_table"]
 
-_C_KMS = 2.99792458e5
+from ...sources.constants import ckms as _C_KMS
 
 
 def broaden_loglam(wave, lnu, fwhm_kms, dv_kms=20.0):

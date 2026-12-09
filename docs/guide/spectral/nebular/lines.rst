@@ -101,8 +101,8 @@ Prospector; exclude it if that is not wanted. The model does not fit gas
 density, ionising-photon escape, shocks or AGN excitation (see
 :doc:`/guide/spectral/agn/narrow_lines` for the latter).
 
-With the stock emulator, the first SFH bin spans 0–30 Myr, so the two windows
-have the same SFR; two line channels do not mean that the fitted history
-resolves those times.
+With the Prospector-α bins, the first SFH bin spans 0–30 Myr, so the two
+windows have the same SFR; two line channels do not mean that the fitted
+history resolves those times.
 
 References: `Byler et al. (2017)`_; `Ferland et al. (2013)`_ for Cloudy.

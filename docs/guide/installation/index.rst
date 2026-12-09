@@ -25,20 +25,11 @@ What you need depends on how the stars are modelled:
      - ``pip install -e ".[fsps]"`` on a machine with ``$SPS_HOME``
      - tables built once with python-fsps (:doc:`data`), then copied to the
        fitting machine
-   * - Fit with the **emulator** (fastest; Prospector-α physics only)
-     - ``pip install -e .`` (:doc:`base`)
-     - the trained networks from the speculator repository
-       (:doc:`emulator`); no TensorFlow
-   * - **Train new emulator networks**
-     - ``conda_install.sh --speculator`` (:doc:`training`)
-     - —
 
 .. toctree::
    :maxdepth: 1
 
    base
    data
-   emulator
-   training
    check
    building_docs

@@ -2,7 +2,7 @@ Emission and absorption mechanisms
 ==================================
 
 This page describes the physics modules that complete the stellar spectrum of
-:doc:`stellar_emulator`: young stars, nebular lines and continuum, dust
+:doc:`stellar_population`: nebular lines and continuum, dust
 attenuation, dust emission, the AGN torus, disk and narrow lines, and
 absorption by the intergalactic medium. Each module reproduces the
 corresponding part of FSPS or Prospector, and most are driven by small tables
@@ -10,7 +10,7 @@ computed once from FSPS, which ship with the package. The comparison of the
 modules with FSPS is summarised in :doc:`/technical/design/validation`.
 
 For settings and fitting choices, use the individual references:
-:doc:`/guide/spectral/emulator/young_stars`, :doc:`/guide/spectral/nebular/lines`, :doc:`/guide/spectral/nebular/continuum`,
+:doc:`/guide/spectral/nebular/lines`, :doc:`/guide/spectral/nebular/continuum`,
 :doc:`/guide/spectral/dust_attenuation/index`, :doc:`/guide/spectral/dust_emission/index`, :doc:`/guide/spectral/agn/torus_nenkova`,
 :doc:`/guide/spectral/agn/disk_temple21`, :doc:`/guide/spectral/agn/narrow_lines` and :doc:`/guide/spectral/igm/madau95`.
 
@@ -18,31 +18,6 @@ All modules follow the conventions of :doc:`spectral_model`: continuum
 channels are rest-frame :math:`L_\nu` in L☉/Hz, lines are luminosities in L☉,
 and interpolation in every table is clamped at the grid edges, as in FSPS, so
 the model stops changing (and its gradient vanishes) outside a table.
-
-Young stars
------------
-
-:py:class:`~spased.spectral.YoungStars` provides the light of stars younger
-than 10 Myr,
-
-.. math::
-
-   L_\nu^{\rm young}(\lambda) = \mathrm{SFR}_{[0,10)}\,Y(\lambda;\,Z_*),
-   \qquad
-   Y(\lambda; Z_*) = \int_0^{10\,{\rm Myr}} L_\nu^{\rm SSP}(\lambda;\,t, Z_*)\,dt ,
-
-per unit SFR. Within the first SFH bin the SFR is constant, so this depends
-only on the stellar metallicity. The table (``young_stars_fsps_mist.npz``) holds
-:math:`Y` for 11 metallicities from −2 to 0.5, on the FSPS wavelength grid from
-100 Å, computed from FSPS SSPs (MIST, C3K, Chabrier). It is interpolated onto
-the model grid in :math:`\ln\lambda` and linearly in :math:`L_\nu` between
-metallicity nodes, like FSPS's continuous-metallicity interpolation. The
-bolometric luminosity per unit SFR, and the part of it blueward of the model
-grid, are tabulated at the same time; the latter completes the stellar
-bolometric luminosity used by the torus (:doc:`stellar_emulator`).
-
-The same table is used in two ways: inside the emulator's young/old split, and
-as a stand-alone emitter next to a network trained on old stars only.
 
 Nebular emission lines
 ----------------------
@@ -103,10 +78,7 @@ grid), so it is stored as a truncated SVD of :math:`\ln L_\nu` with 16
 components per window; the reconstruction error is at most 0.005 in
 :math:`\ln L_\nu`. At run time the SVD coefficients are interpolated
 trilinearly and multiplied into the basis, which has been put on the model
-grid when the model was built. The stock emulator already includes the
-nebular continuum, so this module is only needed next to emitters that do
-not; the young-window table is, however, used by the emulator's young/old
-split.
+grid when the model was built.
 
 Dust attenuation
 ----------------
@@ -255,11 +227,9 @@ from 5 to 150 and normalised so that :math:`\int f_\nu\,d\nu = 1`. They are
 interpolated onto the model grid in :math:`\log\lambda` and
 :math:`\log f_\nu`, and linearly in ``agn_tau`` (clamped to 5–150), as in FSPS.
 The luminosity is either FSPS's, :math:`L_{\rm torus} = f_{\rm agn}\,
-L_{\rm bol,*}` with the stellar bolometric luminosity of
-:doc:`stellar_emulator` (``normalization="fagn"``), or absolute,
-``log_ltorus`` (``"absolute"``). The torus is seen through the diffuse dust,
-as in FSPS. It should not be combined with the emulator in its as-trained
-mode, whose output already contains a torus.
+L_{\rm bol,*}` with the bolometric luminosity of the dust-free stars
+(``normalization="fagn"``), or absolute, ``log_ltorus`` (``"absolute"``). The
+torus is seen through the diffuse dust, as in FSPS.
 
 AGN accretion disk
 ------------------
@@ -302,10 +272,8 @@ intergalactic absorption of Madau (1995), as in FSPS and Prospector's
 
 plus Madau's approximation to photoelectric absorption blueward of the Lyman
 limit. ``igm_factor`` scales the optical depth. By default every channel that
-is not flagged as pre-attenuated is absorbed, which includes the emulator's
-channels in intrinsic mode but not its single channel in the as-trained mode;
-``channels=[...]`` chooses explicitly. Whether the stock emulator's training
-spectra include IGM absorption blueward of 1216 Å has not been checked.
+is not flagged as pre-attenuated is absorbed; ``channels=[...]`` chooses
+explicitly.
 
 The data tables
 ---------------
@@ -330,10 +298,6 @@ FSPS's own physical constants, and ship with the package in
      - nebular continuum on the same axes, SVD with 16 components,
        900 Å–100 µm
      - 0.3 MB
-   * - ``young_stars_fsps_mist.npz``
-     - :math:`\int_0^{10\,\rm Myr} L_\nu^{\rm SSP}\,dt` per unit SFR, 11
-       :math:`Z_*`
-     - 0.1 MB
    * - ``dust_emission_dl07.npz``
      - DL07 (MW3.1), 7 :math:`q_{\rm PAH}` × 22 :math:`U_{\rm min}` × (δ,
        power law)
@@ -343,4 +307,4 @@ FSPS's own physical constants, and ship with the package in
      - 9 kB
 
 A different IMF or isochrone set therefore means one rebuild of the tables
-(``--imf-type``, ``--isochrone``), with the emulator retrained to match.
+(``--imf-type``, ``--isochrone``).

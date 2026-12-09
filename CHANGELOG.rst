@@ -4,6 +4,44 @@ Unreleased (six-stage pipeline rework, 2026-10-21)
 ++++++++++++++++++++++++++++++++++++++++++++++++++
 Implements ``todo/pipeline_rework.md``. Not run on a GPU yet.
 
+- **Departures from Prospector (2026-12-09), breaking.** Compatibility with
+  Prospector is no longer a goal; no aliases or re-exports.
+
+  - **Speculator removed:** ``SpeculatorContinuum``, the legacy
+    ``JaxSpeculatorBasis`` and its scene-model path, ``as_spectral_model``,
+    ``YoungStars`` (and its shipped table and builder), ``ContinuitySFH`` /
+    ``continuity_sfr_young``, the preset's ``backend``/``speculator_dir``
+    arguments (``prospector_alpha`` is the FSPS bin basis), the ``speculator``
+    extra and ``conda_install.sh --speculator``. Stars come from ``SSPStars``.
+    ``LN_MAGGIES_10PC_OFFSET`` moved to ``spased.sources.constants``.
+    ``_unpack_scene_params`` returns only the parameter dict.
+  - **Cosmology** moved to ``spased.utils.cosmology``: ``COSMOLOGY``
+    (astropy's WMAP9) is the one definition; ``luminosity_distance_mpc`` and
+    ``age_of_universe_yr`` (numpy/JAX, for a traced redshift) read H0 and Om0
+    from it. The scene model's own copy of the distance is gone.
+  - **Masks:** ``ImageObservation.mask`` is stored as given, ``True`` =
+    excluded (it was inverted); ``ImageObservation.good`` is ``~mask``.
+    Observations pickled earlier are converted on load. ``fit_sersic_2d(mask=)``
+    also takes ``True`` = excluded. Fingerprints of observations are unchanged.
+  - **Solar luminosity:** ``constants.lsun`` is FSPS's 3.839e33 erg/s (the unit
+    of the FSPS-built tables), not Prospector's 3.846e33. **Predicted fluxes
+    are 0.18% fainter** (``LN_MAGGIES_10PC_OFFSET`` 29.8117 → 29.8099; lines
+    likewise): do not resume a run started before this change.
+  - **Exact cosmology:** ``luminosity_distance_mpc`` and ``age_of_universe_yr``
+    now include radiation (photons and massless neutrinos) and agree with
+    astropy's WMAP9 to < 3e-7 at z ≤ 20 (201 Simpson points); before, matter
+    + Λ only (age 0.1% high at z = 1.2, 0.3% at z = 6). The Prospector-α age
+    bins at a given ``zred`` move with the age, so **bin-basis tables built
+    for zred-derived bins must be rebuilt** (``build_spased_data.py bins
+    --zred z``; built automatically where FSPS is installed). ``tage`` prior
+    bounds computed from ``age_of_universe_yr`` shift accordingly.
+  - **Exact speed of light:** ``lightspeed`` = 2.99792458e18 Å/s and ``ckms``
+    (Prospector rounded to 2.998); the table builders use the same constants.
+  - ``ImageObservation`` no longer supports dictionary-style access
+    (``obs["flux"]``, ``obs.get``); ``spased/models/transforms.py`` (an unused
+    copy of Prospector's transforms) and the stale root ``diagnostics.py`` are
+    removed.
+
 - **SEDs of pixels and apertures (2026-12-07), breaking:** ``Model.predict_scene(theta,
   obs_set, component_breakdown=True, include_dustfree=False)`` runs the forward model
   once (full spectral model, no emulator) and returns a ``ScenePrediction``

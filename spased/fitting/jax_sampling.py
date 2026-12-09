@@ -1914,7 +1914,7 @@ def estimate_gn_block_diag_imm(observations, model, sps,
 
 
 def _obs_weight_image(obs, dtype):
-    """Noise weights ``mask / sigma^2`` of one observation (0 where masked)."""
+    """Noise weights ``1 / sigma^2`` of one observation (0 where masked)."""
     return image_noise(obs).weight_image(obs, dtype)
 
 
@@ -2301,7 +2301,7 @@ def estimate_gn_block_diag_imm_fast(observations, model, sps,
 
     the noise-weighted squared spatial response of pixel ``p`` in filter ``f``.
     ``w`` is **parameter-independent** and is precomputed once with cheap
-    conv+rebin probes (no speculator). ``G`` is obtained with ``n_filters``
+    conv+rebin probes (no spectral model). ``G`` is obtained with ``n_filters``
     reverse-mode passes (jacrev of the per-pixel-summed photometry), since the
     per-pixel block-diagonal structure means
     ``d(sum_p phot[p,f])/d u_{p,k} = d phot[p,f]/d u_{p,k}``. So the cost is
@@ -3544,7 +3544,7 @@ def run_jax_nuts(observations, model, sps,
     model : Model
         The JAX-differentiable 2D scene model.
 
-    sps : ModelComponents or JaxSpeculatorBasis
+    sps : ModelComponents
         JAX spectral source.
 
     spatial_priors : SpatialPriorSet or list, optional

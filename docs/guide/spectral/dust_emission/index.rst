@@ -49,10 +49,6 @@ and it only costs time. Even with them, fix the shape parameters at first, and
 fit them as *shared* parameters when you free them: mid-IR images have large
 PSFs and cover the galaxy with a handful of pixels.
 
-The emulator's wavelength grid ends at 30 µm in the rest frame; bands beyond
-that need :doc:`/guide/spectral/ssp/index`, whose FSPS grid extends much
-further.
-
 Which absorbed energy is re-emitted
 -----------------------------------
 

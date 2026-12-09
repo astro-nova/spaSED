@@ -55,7 +55,7 @@ def run_jax_chees(observations, model, sps,
     ----------
     observations : list of ImageObservation
     model : Model
-    sps : JaxSpeculatorBasis
+    sps : ModelComponents
     spatial_priors : SpatialPriorSet or list, optional
 
     num_chains : int, optional

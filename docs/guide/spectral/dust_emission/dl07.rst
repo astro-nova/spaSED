@@ -77,7 +77,6 @@ dust-to-hydrogen mass ratio of 0.01), a derived quantity rather than a fitted
 one.
 
 The templates start at 1 µm. The normalisation uses the full template grid,
-while the returned spectrum covers only the model grid, so adding this
-component to the emulator does not extend its 30 µm limit.
+while the returned spectrum covers only the model grid.
 
 References: `Draine & Li (2007)`_; `Leja et al. (2017)`_ for its use in Prospector.

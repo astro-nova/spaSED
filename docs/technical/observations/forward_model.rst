@@ -28,8 +28,8 @@ pixels at once,
   vacuum wavelengths :math:`\lambda_\ell`, shape
   :math:`(n_{\rm pix}, n_{\rm lines})`.
 
-All pixels are evaluated in one batched pass: the emulator's matrix products
-and every module's arithmetic broadcast over the pixel axis.
+All pixels are evaluated in one batched pass: the stellar sums and every
+module's arithmetic broadcast over the pixel axis.
 
 From luminosity to flux
 -----------------------
@@ -50,23 +50,23 @@ evaluated in logarithmic form as
    \ln F_\nu = \ln L_\nu + \ln\!\left(\frac{L_\odot}{4\pi(10\,{\rm pc})^2\,3631\,{\rm Jy}}\right)
    + \ln(1+z) - 2\ln\!\left(\frac{d_L}{10\,{\rm pc}}\right) ,
 
-where the constant (``LN_MAGGIES_10PC_OFFSET``) is 29.8117. An emission line of
+where the constant (``LN_MAGGIES_10PC_OFFSET``) is 29.8099, with FSPS's
+:math:`L_\odot = 3.839\times10^{33}` erg/s, the unit of the FSPS-built tables.
+An emission line of
 luminosity :math:`L` has an integrated flux
 
 .. math::
 
    F_{\rm line} = \frac{L\,L_\odot}{4\pi d_L^2} \quad [{\rm erg\,s^{-1}\,cm^{-2}}] ,
 
-without a factor :math:`(1+z)`, since it is integrated over wavelength. These
-are the conventions of Prospector's ``flux_norm``, and the conversion between
-the network output and :math:`L_\nu` was verified against python-fsps
-(:doc:`/technical/model/stellar_emulator`).
+without a factor :math:`(1+z)`, since it is integrated over wavelength.
 
-The luminosity distance is computed in JAX for a flat ΛCDM cosmology with the
-WMAP9 parameters (:math:`H_0 = 69.32` km/s/Mpc, :math:`\Omega_m = 0.2865`,
-radiation neglected), with Simpson's rule on 101 points, and agrees with
-``astropy.cosmology.WMAP9`` to better than :math:`4\times10^{-4}`. Being written
-in JAX, it is differentiable with respect to a free redshift. For a fixed
+The luminosity distance
+(:py:func:`~spased.utils.cosmology.luminosity_distance_mpc`) is computed in
+JAX for spaSED's cosmology, astropy's WMAP9 (flat; matter, radiation
+including massless neutrinos, and Λ), with Simpson's rule on 201 points, and
+agrees with astropy's value to better than :math:`3\times10^{-7}` up to
+:math:`z = 20`. Being written in JAX, it is differentiable with respect to a free redshift. For a fixed
 redshift it is computed once and stored. A floor of 10 pc avoids a division by
 zero at :math:`z = 0`.
 
@@ -279,10 +279,9 @@ changed input rebuilds it. The log-posterior closure also takes snapshots of
 the parameter layout and configuration, so reconfiguring the model object
 later does not alter a posterior that has already been built.
 
-For the legacy emulator basis at a fixed redshift, only the wavelengths with
-non-zero weight in some filter are evaluated by the network. The modular
-spectral model always evaluates its full grid, because dust energy balance
-and the young/old split integrate over it.
+The spectral model is evaluated on the rest-frame range the filters can see
+(``Model(trim_wavelengths=True)``, the default), widened when dust energy
+balance needs the absorbed luminosity from the whole grid.
 
 Cost
 ----
@@ -291,9 +290,9 @@ For one evaluation of the log-posterior and its gradient, the cost is
 dominated by:
 
 1. the spectral model, :math:`\mathcal{O}(n_{\rm pix}\,n_\lambda)` per
-   continuum channel plus the emulator's matrix products
-   (:math:`\mathcal{O}(n_{\rm pix}\,n_{\rm hidden}^2)` and
-   :math:`\mathcal{O}(n_{\rm pix}\,n_{\rm PCA}\,n_\lambda)`);
+   continuum channel plus the stellar sums, matrix products of the
+   per-pixel SFH weights with the tables
+   (:math:`\mathcal{O}(n_{\rm pix}\,n_{\rm age}\,n_\lambda)`);
 2. the filter projection, :math:`\mathcal{O}(n_{\rm pix}\,n_\lambda\,N_b)`, one
    matrix product;
 3. the convolutions, :math:`\mathcal{O}(N_b\,n_{\rm pix}\log n_{\rm pix})` with

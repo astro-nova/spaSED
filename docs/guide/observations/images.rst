@@ -107,8 +107,8 @@ pixel, in quadrature,
    \sigma_i^2 \;\to\; \sigma_i^2 + (f_{\rm floor}\,|d_i|)^2 ,
 
 where :math:`d_i` is the observed flux of the pixel. A floor of 0.01–0.02 is
-recommended for two reasons. The spectral models reproduce real spectra, and
-the emulator reproduces FSPS, only to a few per cent, so a bright pixel with a
+recommended for two reasons. The spectral models reproduce real spectra only
+to a few per cent, so a bright pixel with a
 signal-to-noise far above 50–100 would otherwise be fitted more tightly than
 the model itself can support. The floor also caps the signal-to-noise of each
 pixel, which keeps single-precision sampling accurate
@@ -118,8 +118,9 @@ The mask
 --------
 
 Pass ``True`` for pixels that should be ignored: bad pixels, other sources,
-or regions outside the detector. Internally the mask is inverted, so that
-``obs.mask`` is ``True`` for the pixels that enter the likelihood. Pixels with
+or regions outside the detector. The prepared observation keeps the same
+convention (``obs.mask``); ``obs.good`` is the set of pixels that enter the
+likelihood. Pixels with
 a non-finite flux or uncertainty, or a non-positive uncertainty, are masked
 automatically when the scene model first sees the observations, so NaNs in a
 masked region do no harm.

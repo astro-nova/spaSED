@@ -102,7 +102,7 @@ def pixel_information(model, observations, sps):
     n_y, n_x = model.layout.grid_shape
     out = []
     for obs, od in zip(observations, model._obs_data_cache):
-        good = np.asarray(obs.mask, dtype=bool)
+        good = np.asarray(obs.good, dtype=bool)
         sig = np.asarray(obs.uncertainty, dtype=float)
         ok = good & np.isfinite(sig) & (sig > 0)
         ivar = np.where(ok, 1.0 / np.where(ok, sig, 1.0)**2, 0.0)

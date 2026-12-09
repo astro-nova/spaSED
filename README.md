@@ -2,7 +2,7 @@
 
 Spatially-resolved spectral energy distribution (SED) fitting.
 
-spaSED is a JAX-based framework for spatially-resolved spectral energy distribution fitting. It fits all pixels in multi-wavelength images simultaneously, recovering maps of stellar population properties (stellar mass, star formation history, dust, metallicity, AGN) across a galaxy. Originally developed from [Prospector](https://github.com/bd-j/prospector) (Johnson et al., 2021), it now combines a modular spectral model with joint image fitting, spatial priors, and gradient-based inference. It retains Prospector-derived code and conventions and supports Prospector-α model configurations.
+spaSED is a JAX-based framework for spatially-resolved spectral energy distribution fitting. It fits all pixels in multi-wavelength images simultaneously, recovering maps of stellar population properties (stellar mass, star formation history, dust, metallicity, AGN) across a galaxy. Originally developed from [Prospector](https://github.com/bd-j/prospector) (Johnson et al., 2021), it now combines a modular spectral model with joint image fitting, spatial priors, and gradient-based inference. It still contains Prospector-derived code and conventions and supports Prospector-α model configurations, but compatibility with Prospector is not a goal: spaSED departs from it wherever another choice is more correct or more convenient.
 
 For step-by-step set-ups of common cases, see [EXAMPLES.md](EXAMPLES.md). The per-pixel spectral model (components, unit conventions, validation against FSPS) is described in [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md), and everything is covered in the Sphinx documentation under [docs/](docs/index.rst), which has three parts: a [user guide](docs/guide/index.rst) that walks through a fit, a [technical summary](docs/technical/index.rst) of how each part works, and an [API reference](docs/api/index.rst).
 
@@ -38,7 +38,7 @@ A single fit therefore handles multi-resolution data (e.g. HST at 0.1"/pix along
 
 ## Architecture
 
-spaSED has its own scene model (`Model`), field-shaped parameter handling (`ParameterLayout`), image noise model (`IndependentGaussian`), and modular spectral model (`ModelComponents`). The forward model and log-posterior are written in JAX so that the whole posterior is differentiable. Prospector-derived prior distributions live in `spased.priors` alongside spaSED's spatial priors; the original 1D models were retired (2026-10-16; `archive/legacy_1d/`). Prospector itself is not an installation dependency. The stellar spectrum comes from precomputed FSPS tables with a star formation history of your choice (`SSPStars`, the default), or from the speculator emulator of Prospector-α (`SpeculatorContinuum`). Differentiability is what makes gradient-based optimisation and sampling of thousands of parameters practical. The 2D model is JAX-only; the old numpy scene model was removed.
+spaSED has its own scene model (`Model`), field-shaped parameter handling (`ParameterLayout`), image noise model (`IndependentGaussian`), and modular spectral model (`ModelComponents`). The forward model and log-posterior are written in JAX so that the whole posterior is differentiable. Prospector-derived prior distributions live in `spased.priors` alongside spaSED's spatial priors; the original 1D models were retired (2026-10-16; `archive/legacy_1d/`). Prospector itself is not an installation dependency. The stellar spectrum comes from precomputed FSPS tables with a star formation history of your choice (`SSPStars`). Differentiability is what makes gradient-based optimisation and sampling of thousands of parameters practical. The 2D model is JAX-only; the old numpy scene model was removed.
 
 ### Main components
 
@@ -46,7 +46,7 @@ spaSED has its own scene model (`Model`), field-shaped parameter handling (`Para
 |--------|-------|---------|
 | `spased.models.pixel_grid` | `PixelGrid` | The model's spatial grid (size, pixel scale, centre) |
 | `spased.observation` | `ObservationSet`, `ImageObservation` | The native bands (flux, 1-sigma, mask, PSF, filter, units); model-grid observations prepared from them |
-| `spased.spectral` | `ModelComponents` and its components | The per-pixel spectrum: stars (FSPS tables with a chosen SFH, or the emulator), nebular emission, dust, AGN |
+| `spased.spectral` | `ModelComponents` and its components | The per-pixel spectrum: stars (FSPS tables with a chosen SFH), nebular emission, dust, AGN |
 | `spased.spectral.data`, `.builders`, `.presets` | `load_table`, `resolve_*`, `prospector_alpha` | The `$SPASED_DATA` table index and its builders; named model configurations |
 | `spased.models.jax_scene_model` | `Model` | Parameters → model images, the log-posterior, SED extraction |
 | `spased.models.initialization` | `initialize_logmass_from_image`, `fit_sersic_2d` | Starting `logmass` maps from a reference image |
@@ -61,14 +61,14 @@ spaSED has its own scene model (`Model`), field-shaped parameter handling (`Para
 
 - **Shared and spatial parameters.** Every parameter is either shared (one value for the galaxy, e.g. redshift) or spatial (one value per model pixel, e.g. stellar mass). The parameter vector is `[shared..., spatial...]`, with each spatial parameter stored pixel by pixel.
 - **All pixels at once.** The spectral model evaluates every pixel in one batched pass through the stellar component and the modules.
-- **A modular spectrum.** The stellar component (FSPS tables, or the emulator) provides only the dust-free stellar spectrum; dust attenuation and emission, nebular lines and AGN emission are separate modules that share parameters and physical quantities (for example, the nebular lines follow the stars' recent SFR). See [The spectral model](#the-spectral-model).
+- **A modular spectrum.** The stellar component (FSPS tables) provides only the dust-free stellar spectrum; dust attenuation and emission, nebular lines and AGN emission are separate modules that share parameters and physical quantities (for example, the nebular lines follow the stars' recent SFR). See [The spectral model](#the-spectral-model).
 - **Mass in log space.** `logmass` (log10 M⊙ formed per pixel) enters the model directly, which keeps gradients well scaled.
 - **Unconstrained sampling.** The sampler and optimiser work in an unconstrained space: bounded parameters go through smooth bijections, and the full prior densities are evaluated in JAX (see [Priors](#priors)).
 - **float32 by default.** The fit runs in single precision, which is what fits on a GPU; the log-posterior is centred on a reference point to keep float32 arithmetic accurate (see [Precision](#precision)).
 
 ## Quick Start
 
-A fit of optical to near-IR images with exact FSPS stars and a delayed-τ star formation history in every pixel, through the six pipeline stages: model and data, integrated SED, initialization, warmup, exploration, sampling and results. [EXAMPLES.md](EXAMPLES.md) walks through this in more detail and covers mid-IR data, AGN, other star formation histories, the emulator, and working with the results.
+A fit of optical to near-IR images with exact FSPS stars and a delayed-τ star formation history in every pixel, through the six pipeline stages: model and data, integrated SED, initialization, warmup, exploration, sampling and results. [EXAMPLES.md](EXAMPLES.md) walks through this in more detail and covers mid-IR data, AGN, other star formation histories, and working with the results.
 
 The FSPS tables are built once, on a machine with python-fsps and `$SPS_HOME` (they are also built automatically on first use when python-fsps is importable); the fit itself only reads them:
 
@@ -83,7 +83,8 @@ from spased.models import Model, PixelGrid
 from spased.priors import ContinuityPrior
 from spased.observation import ObservationSet
 from spased.spectral import (ModelComponents, SSPStars, DelayedTauSFH, NebularLines,
-                             NebularContinuum, DustAttenuation, age_of_universe_yr)
+                             NebularContinuum, DustAttenuation)
+from spased.utils.cosmology import age_of_universe_yr
 from spased.fitting import (BasicConfig, SamplingConfig, PipelineConfig, prepare_model,
                             fit_integrated, initialize_model, warmup, explore, sample)
 
@@ -154,16 +155,15 @@ samples = fit.export(quantities=["log_mass_formed"])   # theta, weights, derived
 
 The spectrum at each model pixel comes from a `ModelComponents` (`spased.spectral`), built from components. The stellar component is one of two:
 
-- **Exact FSPS stars**, `SSPStars` (the default): a weighted sum of precomputed FSPS spectra for the pixel's star formation history and metallicity, with no emulator error, no training ranges, FSPS's full wavelength grid, and a star formation history of your choice. See [Stars from FSPS tables](#stars-from-fsps-tables-sspstars) below.
-- **The stellar emulator**, `SpeculatorContinuum`: the speculator networks trained on the Prospector-α model, with its continuity star formation history. See [Stars from the emulator](#stars-from-the-emulator-speculatorcontinuum).
+- **Exact FSPS stars**, `SSPStars`: a weighted sum of precomputed FSPS spectra for the pixel's star formation history and metallicity, on FSPS's full wavelength grid, with a star formation history of your choice. See [Stars from FSPS tables](#stars-from-fsps-tables-sspstars) below.
 
 The other components work with either:
 
-- **Nebular emission**, `NebularLines` and `NebularContinuum`: FSPS/Cloudy line and continuum luminosities per unit SFR, scaled by the stars' SFR over the last 20 Myr. `SSPStars` needs both; the emulator already contains the nebular continuum and only needs the lines.
+- **Nebular emission**, `NebularLines` and `NebularContinuum`: FSPS/Cloudy line and continuum luminosities per unit SFR, scaled by the stars' SFR over the last 20 Myr. `SSPStars` needs both.
 - **Dust**, `DustAttenuation` (birth cloud plus diffuse dust; KC13, Calzetti, Salim+18/Noll+09 with a free UV bump, CCM89, F99, G03 SMC/LMC; partly unobscured screens; the absorbed energy split into birth-cloud, diffuse and AGN parts) and dust emission with energy balance: `DustEmission` (Draine & Li 2007), `Casey12`, `ModifiedBlackbody`, `TwoComponentDust` (MAGPHYS-like warm + cold) or any template grid.
 - **AGN**, `AGNDisk` (Temple+21, power law or broken power law), `AGNLines` (narrow), `AGNBroadLines` (Vanden Berk+01, with a common width, obscured with the disk), `AGNBalmerContinuum`, `AGNFeII`, and a torus (`AGNTorus`, Nenkova et al. 2008, or `AGNTorusTable`, e.g. SKIRTOR) normalised to the stars or to the disk.
 - **IGM absorption**, `IGMAbsorption` (Madau 1995).
-- **Presets**, `presets.prospector_alpha(zred)`: the spectral model and scene configuration of Prospector-α, on FSPS tables (the default, `backend="fsps_bins"`) or on the emulator (`backend="speculator"`).
+- **Presets**, `presets.prospector_alpha(zred)`: the spectral model and scene configuration of Prospector-α, on FSPS tables.
 
 `print(sm.describe())` shows how the components are linked, which table `SSPStars` read, and every parameter with its default. [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md) covers the design, the unit conventions and their verification against python-fsps, the validation of each module, and how to add new components.
 
@@ -175,7 +175,7 @@ The other components work with either:
 L_nu(pixel, lambda) = M(pixel) * sum_{Z, a}  w_Z(logzsol) * f_a(SFH) * S[Z, a, lambda]
 ```
 
-where `S` is a table of FSPS spectra (per solar mass formed) at each of FSPS's metallicities `Z` and ages `a`, `w_Z` are the metallicity weights, `f_a` the fraction of the mass formed in each age, and `M = 10**logmass` the total mass formed. The table is built once from python-fsps; in the fit the whole sum is one dense matrix product per channel, `(n_pix, n_Z × n_age) @ (n_Z × n_age, n_wave)`, differentiable in every parameter. Because the spectra are FSPS's own, there is no emulator error and no training range, only the edges of the FSPS grids, and the spectrum covers FSPS's full wavelength grid, from the extreme UV into the far-IR (the emulator stops at 30 µm).
+where `S` is a table of FSPS spectra (per solar mass formed) at each of FSPS's metallicities `Z` and ages `a`, `w_Z` are the metallicity weights, `f_a` the fraction of the mass formed in each age, and `M = 10**logmass` the total mass formed. The table is built once from python-fsps; in the fit the whole sum is one dense matrix product per channel, `(n_pix, n_Z × n_age) @ (n_Z × n_age, n_wave)`, differentiable in every parameter. Because the spectra are FSPS's own, the only limits are the edges of the FSPS grids, and the spectrum covers FSPS's full wavelength grid, from the extreme UV into the far-IR.
 
 ```python
 from spased.spectral import SSPStars, DelayedTauSFH, BinnedSFH, DirichletBins
@@ -214,7 +214,7 @@ SSPStars(basis="ssp", sfh=DelayedTauSFH(), sps_kwargs={"imf_type": 2})   # Kroup
 | `ContinuityBins(nbins)` | `logsfr_ratios` (`nbins − 1`) | `bins`, or inside `BinnedSFH` | log10 SFR ratios of adjacent bins, youngest first (Leja et al. 2019) |
 | `DirichletBins(nbins)` | `z_fraction` (`nbins − 1`) | `bins`, or inside `BinnedSFH` | stick-breaking mass fractions (Leja et al. 2017) |
 
-The delayed-τ SFH is the default because it suits gradient-based fitting best among the parametric forms. It starts from zero SFR, so the spectrum changes smoothly with `tage`. The exponential and constant SFHs switch on at full strength, so the start of star formation moves in small steps on the internal time grid (`n_t` points) and the gradient with respect to `tage` is zero between the steps. With broadband images `tage` and `tau` are strongly degenerate within a pixel; the per-pixel block mass matrix (see [Fitting](#fitting)) takes care of that for NUTS. Keep the `tage` prior below the age of the universe at `zred` (`spased.spectral.age_of_universe_yr(zred) / 1e9`): beyond it the SFH is cut and the model stops changing.
+The delayed-τ SFH is the default because it suits gradient-based fitting best among the parametric forms. It starts from zero SFR, so the spectrum changes smoothly with `tage`. The exponential and constant SFHs switch on at full strength, so the start of star formation moves in small steps on the internal time grid (`n_t` points) and the gradient with respect to `tage` is zero between the steps. With broadband images `tage` and `tau` are strongly degenerate within a pixel; the per-pixel block mass matrix (see [Fitting](#fitting)) takes care of that for NUTS. Keep the `tage` prior below the age of the universe at `zred` (`spased.utils.cosmology.age_of_universe_yr(zred) / 1e9`): beyond it the SFH is cut and the model stops changing.
 
 Parametric SFHs are integrated on a fine lookback-time grid (trapezoids, `n_t = 3000` points), and each time's mass is shared between the two nearest SSP ages, linearly in log age, as FSPS does for tabular SFHs. `BinnedSFH` integrates each bin exactly through a precomputed cumulative table, so its bin edges are exact and differentiable.
 
@@ -243,26 +243,14 @@ The SSP table depends only on the FSPS set-up (isochrones, spectral library, IMF
 
 **Options.** `basis` (`"ssp"` or `"bins"`); `sfh`; `max_resolution`; `zinterp` (`"reference"` or `"mdf"`); `sps_kwargs`; `table` (a registry name or a path, instead of the lookup); `zred` and `agebins` (for `basis="bins"` without `table`); `t_esc_yr` (10 Myr; for `bins` it must equal the table's split); `mass_param` (`"auto"`, `"logmass"` or `"mass"`); `expect` (table meta the fit requires, e.g. `{"imf_type": 1}`, checked on load); `n_t` (time-grid size for parametric SFHs); `auto_build`; `name` (default `"stellar"`).
 
-### Stars from the emulator (`SpeculatorContinuum`)
-
-`SpeculatorContinuum` uses the [speculator](https://arxiv.org/abs/1911.11778) networks (Alsing et al., 2020) trained on the Prospector-α model: a 7-bin continuity SFH with bins set by `zred`, covering 1000 Å to 30 µm in three stitched sub-networks. The networks are read from their pickles without TensorFlow, and the forward pass runs in JAX. The emulator is accurate to a few per cent, and its inputs must stay inside the training ranges (see [the parameter table](#stars-speculatorcontinuum)). It remains available, for example to compare with earlier emulator-based fits:
-
-```python
-SpeculatorContinuum("/path/to/speculator/trained_models/prospector_alpha",
-                    intrinsic=True, max_resolution=500)
-```
-
-With `intrinsic=True` (recommended) the network provides only the dust-free stars, split into stars younger and older than 10 Myr (using an exact FSPS table for the young stars) so that birth-cloud dust can be applied to the young ones, as in FSPS. The stock networks were trained on FSPS spectra that include dust attenuation, dust emission, the AGN torus and the nebular *continuum*, but not nebular emission lines. `SpeculatorContinuum(model_dir)` without `intrinsic` uses the network as trained (dust, dust emission and torus included), in which case `NebularLines` and `DustAttenuation` only add the attenuated lines. A legacy `JaxSpeculatorBasis` passed as `sps` still works, through the original emulator-only path (no emission lines).
-
 ## Model Parameters
 
 These are all the parameters the spectral modules in `spased.spectral` can take. A parameter is only fitted if you make it free (`"free": True` with a `"prior"` in its `scene_configs` entry, or `isfree=True` in a hand-written config); everything else stays fixed at its default, so a longer list here does not mean more free parameters. `print(sm.describe())` lists the parameters of the model you actually built, with the defaults it will use.
 
-The *range* column means one of three things:
+The *range* column means one of two things:
 
 - **grid**: the range of a data table (an FSPS table in `$SPASED_DATA` or a table shipped with the package). Interpolation is clamped at the edges, so the model stops changing (and the gradient is zero) outside it. The stellar metallicity of `SSPStars` is the exception: beyond FSPS's outer metallicity nodes it extrapolates linearly, as FSPS does, which is no more reliable, so keep the prior inside the nodes too.
-- **training**: the range the stock `prospector_alpha` emulator was trained on (only for `SpeculatorContinuum`). Outside it the network extrapolates, so keep the prior inside it. These ranges are read from the networks' input normalisation (midpoint ± 3σ of each input), and they match the Prospector-α priors. The exception is `logzsol`, which was drawn from a mass–metallicity prior: its normalisation is centred at −0.37 with σ = 0.36, so most of its training spectra lie near there, and the range given is the Prospector-α bound.
-- **prior**: a reasonable prior when neither of the above applies.
+- **prior**: a reasonable prior when the above does not apply.
 
 In the suggestion column, *spatial* means one value per pixel, *shared* means one value for the whole galaxy, and *fixed* means leave it at its default.
 
@@ -287,21 +275,6 @@ Plus the parameters of the star formation history passed as `sfh=`:
 | `burst_logage` | `BurstSFH` | log10 yr | 8 | grid: the SSP ages | free |
 | `dpl_tau`, `dpl_alpha`, `dpl_beta` | `DoublePowerLawSFH` | Gyr, slopes | 3, 2, 2 | prior | free; the slopes often shared |
 | `lognorm_t0`, `lognorm_tau` | `LogNormalSFH` | ln Gyr, width | 1.5, 0.5 | prior | free |
-
-### Stars (`SpeculatorContinuum`)
-
-| Parameter | Units | Default | Range | Suggestion |
-|---|---|---|---|---|
-| `logmass` (or `mass`) | log10 M⊙ formed | required | no limit (a pure scale factor) | free, spatial. Initialise with `initialize_logmass_from_image` |
-| `logzsol` | log10 Z*/Z⊙ | required | training −1.98 to 0.19 | free, spatial; smooth it with the continuity prior |
-| `logsfr_ratios` (6 values) | log10 SFR_j/SFR_j+1, youngest first | 0 (constant SFH) | training −5 to 5 | free, spatial, with a continuity prior and a bounded prior, `TopHat(-5, 5)` (the training range) |
-| `gas_logz` | log10 Zgas/Z⊙ | 0 | training −2 to 0.5; nebular grid −1.98 to 0.2 | tie to `logzsol` (see [Tying parameters](#tying-parameters)) |
-| `gas_logu` | log10 U | −2 | nebular grid −4 to −1 | fixed. Used by the young/old split and by the nebular modules |
-| `zred` | | 0 | training 0.5 to 2.5 | fixed, shared (always shared). See the note below |
-
-In the recommended `intrinsic=True` mode the network's dust and torus inputs are pinned (`dust2 = 0`, torus at its floor), and the parameters below come from the other modules. Without `intrinsic`, the stock network reads `dust2`, `dust_index`, `dust_ratio`, `fagn` and `agn_tau` itself, and then their training ranges are hard limits: `dust2` 0 to 4, `dust_index` −1 to 0.4, `dust_ratio` 0 to 2, `fagn` 1e-5 to 3, `agn_tau` 5 to 150.
-
-A note on `zred`: in these networks redshift only sets the SFH age bins (the age of the universe), and the training normalisation puts the training set at 0.5 < z < 2.5. An earlier comparison with FSPS at z = 0.05 looked fine, but below z = 0.5 the oldest bin reaches ages the network never saw, so low-redshift fits deserve a check. `zred` can be free: the filter weights are then recomputed inside the model as it moves.
 
 ### Dust attenuation (`DustAttenuation`)
 
@@ -372,7 +345,7 @@ sm = ModelComponents([...], param_ties={"gas_logz": "logzsol"})                 
 sm = ModelComponents([...], param_ties={"gas_logz": lambda p, xp: p["logzsol"] - 0.2})  # any function
 ```
 
-A tied parameter stops being a parameter of the model. It disappears from `scene_configs`, `describe()` lists it under "Tied parameters", every module that reads it (here the nebular lines and continuum; with the emulator also the network and its young/old split) sees the tied value, and putting it in a config raises an error. Prospector's own `depends_on` config entry is not supported by `Model`, which refuses it, because its compiled forward model would ignore it.
+A tied parameter stops being a parameter of the model. It disappears from `scene_configs`, `describe()` lists it under "Tied parameters", every module that reads it (here the nebular lines and continuum) sees the tied value, and putting it in a config raises an error. Prospector's own `depends_on` config entry is not supported by `Model`, which refuses it, because its compiled forward model would ignore it.
 
 ## Priors
 
@@ -382,7 +355,7 @@ Priors are given in the usual Prospector form (`from spased import priors`, then
 
 The optimiser and the sampler work in an unconstrained space. A parameter with two finite bounds is mapped through a sigmoid, one with a single bound through an exponential, and an unbounded one is left as it is; the Jacobian of the transform is included when sampling. Samples and the MAP are returned in physical units.
 
-Bounded priors are the natural choice for parameters with physical or training limits (the emulator inputs, `dust2`, the table-grid parameters).
+Bounded priors are the natural choice for parameters with physical limits (`dust2`, the table-grid parameters).
 
 ### Spatial priors
 
@@ -464,7 +437,7 @@ Collective slice moves are on by default (`slice_moves="auto"`): every iteration
 
 ### Precision
 
-The fit runs in float32, which is what fits in GPU memory for realistic grids. Three things keep float32 accurate enough for NUTS: the matrix products in the forward model use full float32 precision (not the TF32 mode of recent GPUs), the log-posterior is evaluated relative to a reference point (the model's parameters when sampling starts, i.e. the reference from `prepare_sampling`, via `center_at_init`), and an `error_floor` of 1–2% on the images caps the signal-to-noise of each pixel near the accuracy of the stellar population models themselves (and of the emulator, when it is used). float64 is available through `jax.config.update("jax_enable_x64", True)` before importing the model, at twice the memory.
+The fit runs in float32, which is what fits in GPU memory for realistic grids. Three things keep float32 accurate enough for NUTS: the matrix products in the forward model use full float32 precision (not the TF32 mode of recent GPUs), the log-posterior is evaluated relative to a reference point (the model's parameters when sampling starts, i.e. the reference from `prepare_sampling`, via `center_at_init`), and an `error_floor` of 1–2% on the images caps the signal-to-noise of each pixel near the accuracy of the stellar population models themselves. float64 is available through `jax.config.update("jax_enable_x64", True)` before importing the model, at twice the memory.
 
 ### Diagnostics
 
@@ -485,7 +458,7 @@ Two tools help find performance bottlenecks and problems with the posterior. Run
   full_forward_model                  ...
 ```
 
-Each NUTS sample needs many gradient evaluations of the full model, so even small per-call costs add up. The spectral model is usually cheapest with `max_resolution=500` on the stellar component, `SSPStars` or the emulator (see [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md#speed)).
+Each NUTS sample needs many gradient evaluations of the full model, so even small per-call costs add up. The spectral model is usually cheapest with `max_resolution=500` on the stellar component, `SSPStars` (see [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md#speed)).
 
 `diagnose_posterior(model, obs, sm, spatial_priors=spatial_priors, theta=...)` evaluates the log-posterior and its gradient at a point (by default `model.theta`; the MAP is a good second check) and prints the prior, likelihood and spatial-prior terms, gradient norms per parameter group, and the χ² of each image:
 
@@ -518,11 +491,9 @@ From the repository root: `pip install -e .`. This installs everything a fit nee
 - `dynesty` (integrated fit), `h5py` (stage outputs), `pyyaml` (the sampling configuration)
 - `jax` and `blackjax`. For a GPU, add the CUDA build of the same JAX version (`pip install "jax[cuda12]==<version>"`).
 
-Optional extras: `fsps` (python-fsps), `test` (pytest, `dust_extinction`) and `speculator` (see below). `conda_install.sh` creates a conda environment with any of them: `bash conda_install.sh [--speculator] [--gpu cuda12|cuda13] [--fsps]`.
+Optional extras: `fsps` (python-fsps) and `test` (pytest, `dust_extinction`). `conda_install.sh` creates a conda environment: `bash conda_install.sh [--gpu cuda12|cuda13] [--fsps]`.
 
-Training new emulator networks needs the speculator package and TensorFlow 2.13, which requires `numpy` <= 1.24.3 and so fixes the JAX stack. The `speculator` extra (`bash conda_install.sh --speculator`) installs a tested set on Python 3.10: TensorFlow 2.13.1, TensorFlow Probability 0.21.0, `numpy` 1.24.3, `jax` 0.4.30, `blackjax` 1.2.5. Fitting works the same without it.
-
-The FSPS tables for `SSPStars`, the default stellar source, are built once into `$SPASED_DATA` (default `~/.spased`) on a machine with python-fsps (the `fsps` extra) and `$SPS_HOME` (`python scripts/build_spased_data.py ssp`, `bins --zred z` for `basis="bins"`, and `nebular` for a non-default IMF; `list` shows what is there); fits only read them, so the GPU machine needs neither FSPS nor `$SPS_HOME` once the tables are copied there. The stock emulator networks, needed only for `SpeculatorContinuum`, live in `trained_models/prospector_alpha/` of the [speculator](https://github.com/justinalsing/speculator) repository, cloned separately (for example to `~/software/speculator`), and are read without TensorFlow or the speculator package. The spectral data tables ship with the package in `spased/spectral/data/`; rebuilding them (for another IMF or isochrone set) needs python-fsps and `$SPS_HOME`, through `scripts/build_spectral_tables.py`.
+The FSPS tables for `SSPStars` are built once into `$SPASED_DATA` (default `~/.spased`) on a machine with python-fsps (the `fsps` extra) and `$SPS_HOME` (`python scripts/build_spased_data.py ssp`, `bins --zred z` for `basis="bins"`, and `nebular` for a non-default IMF; `list` shows what is there); fits only read them, so the GPU machine needs neither FSPS nor `$SPS_HOME` once the tables are copied there. The spectral data tables ship with the package in `spased/spectral/data/`; rebuilding them (for another IMF or isochrone set) needs python-fsps and `$SPS_HOME`, through `scripts/build_spectral_tables.py`.
 
 ## Testing
 
@@ -555,9 +526,7 @@ spased/
   spectral/                 # per-pixel spectral model
     base.py                 # ModelComponents, components, links, ties, scene_configs
     ssp.py                  # SSPStars (exact FSPS tables, any SFH; the default stellar source)
-    speculator.py           # SpeculatorContinuum (stock networks, intrinsic mode)
     sfh.py                  # SFH families: ContinuityBins, DirichletBins, BinnedSFH, parametric
-    young.py                # YoungStars (< 10 Myr stars, FSPS table)
     nebular.py              # NebularLines, NebularContinuum
     attenuation.py          # DustAttenuation and its curves
     dust_emission.py        # DustEmission, ModifiedBlackbody, Casey12, TwoComponentDust, NDTemplateDust
@@ -565,10 +534,10 @@ spased/
     presets.py              # named configurations (prospector_alpha)
     data.py                 # $SPASED_DATA registry: tables, .json records, index.json
     builders/               # FSPS, FeII and SKIRTOR table builders
-    igm.py, cosmology.py
-    data/                   # shipped tables (nebular, young stars, DL07, torus)
+    igm.py
+    data/                   # shipped tables (nebular, DL07, torus)
   sources/
-    jax_speculator_basis.py   # legacy emulator-only source (still accepted as sps)
+    constants.py            # physical constants; agn_data/: AGN template tables
   config/
     sampling.default.yaml   # every numerical choice of the pipeline, documented
   fitting/
@@ -587,6 +556,7 @@ spased/
   dev/                      # experimental code: the hook-carrying driver copy, SMC, NRST, umbrella, transport, ChEES, ...
   plotting/                 # SED plots, stage-report figures (reports.py)
   utils/jax_dtype.py        # float32/float64 switch for the JAX path
+  utils/cosmology.py        # COSMOLOGY (astropy WMAP9); d_L and age of the universe for numpy/JAX
 scripts/
   build_spectral_tables.py     # the shipped tables
   build_spased_data.py         # the $SPASED_DATA tables (FSPS grids, nebular, FeII, SKIRTOR)
@@ -607,7 +577,6 @@ MODULAR_SPECTRAL_MODEL.md   # the spectral model in detail
 ## References
 
 - Johnson, B. D., Leja, J., Conroy, C., & Speagle, J. S. (2021). Stellar Population Inference with Prospector. *ApJS*, 254, 22. [arXiv:2012.01426](https://arxiv.org/abs/2012.01426)
-- Alsing, J., Peiris, H., Leja, J., et al. (2020). SPECULATOR: Emulating Stellar Population Synthesis for Fast and Accurate Galaxy Spectra and Photometry. *ApJS*, 249, 5. [arXiv:1911.11778](https://arxiv.org/abs/1911.11778)
 - Leja, J., Johnson, B. D., Conroy, C., van Dokkum, P. G., & Byler, N. (2017). Deriving Physical Properties from Broadband Photometry with Prospector. *ApJ*, 837, 170.
 - Leja, J., Carnall, A. C., Johnson, B. D., Conroy, C., & Speagle, J. S. (2019). How to Measure Galaxy Star Formation Histories. II. Nonparametric Models. *ApJ*, 876, 3.
 - Carnall, A. C., McLure, R. J., Dunlop, J. S., & Davé, R. (2018). Inferring the star formation histories of massive quiescent galaxies with BAGPIPES. *MNRAS*, 480, 4379.

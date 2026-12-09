@@ -14,13 +14,11 @@ import jax
 import jax.numpy as jnp
 
 from ..models.jax_scene_model import (
-    jax_predict, _filter_project_all, _unpack_scene_params,
-    _rebin, _luminosity_distance_mpc, PreparedFilterProjection,
+    jax_predict, _unpack_scene_params, _rebin,
     _spectral_model_fluxes, _fftconvolve_same,
 )
 from ..likelihood.image_noise import image_noise
 from ..priors import SpatialPriorSet
-from ..spectral.base import ModelComponents, is_model_components
 from ..utils.jax_dtype import float_dtype as _float_dtype
 from ..utils.verbosity import verbosity
 from ..utils.observations import image_observations
@@ -43,7 +41,7 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
         Configured model (with observations prepared).
     observations : ObservationSet or list of ImageObservation
         The observed bands.
-    sps : ModelComponents or JaxSpeculatorBasis
+    sps : ModelComponents
         The JAX spectral source.
     theta : ndarray, optional
         Parameter vector. If None, uses ``model.theta``.
@@ -69,7 +67,7 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
     n_y, n_x = layout.grid_shape
 
     # --- Unpack parameters ---
-    params, pixel_params = _unpack_scene_params(theta_jax, layout)
+    params = _unpack_scene_params(theta_jax, layout)
 
     timings = {}
 
@@ -101,50 +99,14 @@ def profile_forward_model(model, observations, sps, theta=None, n_repeat=3):
         return result
 
     projection = model._combined_filter_matrix
-    zred_val = params.get("zred", jnp.array([0.0], dtype=_float_dtype()))
-    zred = jnp.reshape(zred_val, (-1,))[0]
+    # 1. Spectral model: every component (stars, lines, dust, AGN) per pixel
+    fit_sm = getattr(projection, "fit_sps", None) or sps   # trimmed fit grid
+    evaluate = jax.jit(lambda prm: fit_sm.evaluate(prm, n_pix=n_pix, xp=jnp).lnu)
+    _time("spectral_model_evaluate (jit)", lambda: evaluate(params))
 
-    if is_model_components(sps):
-        # 1. Spectral model: every component (emulator, lines, dust, AGN) per pixel
-        fit_sm = getattr(projection, "fit_sps", None) or sps   # trimmed fit grid
-        evaluate = jax.jit(lambda prm: fit_sm.evaluate(prm, n_pix=n_pix, xp=jnp).lnu)
-        _time("spectral_model_evaluate (jit)", lambda: evaluate(params))
-
-        # 2. Normalization and filter projection (continuum and lines)
-        project = jax.jit(lambda prm: _spectral_model_fluxes(prm, sps, projection, n_pix))
-        all_phot = _time("spectral_model_to_photometry (jit)", lambda: project(params))
-    else:
-        # 1. Speculator: build theta batch
-        theta_batch = _time("speculator_build_theta",
-                            lambda: sps.build_theta_batch(pixel_params))
-
-        # 2. Speculator: evaluate neural net
-        spectrum_fn = (projection.spectrum_fn
-                       if isinstance(projection, PreparedFilterProjection) else None)
-        log_spec_batch = _time("speculator_nn_forward",
-                               lambda: (spectrum_fn or sps.log_spectrum_batch)(theta_batch))
-
-        # 3. Flux normalization (log-space), mirroring _compute_filter_fluxes
-        def _normalize():
-            lumdist = _luminosity_distance_mpc(zred)
-            lumdist_safe = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
-            if "logmass" in params:
-                log_mass = params["logmass"] * jnp.log(10.0)
-            else:
-                log_mass = jnp.log(params["mass"])
-            log_norms = (log_mass
-                         + jnp.log1p(zred)
-                         - 2.0 * jnp.log(lumdist_safe * 1e5))
-            return log_spec_batch + log_norms[:, None]
-
-        log_fnu = _time("flux_normalization", _normalize)
-
-        # 4. Batched filter projection (all filters in one matmul)
-        weights = (projection.weights_at(zred)
-                   if isinstance(projection, PreparedFilterProjection)
-                   else projection)
-        all_phot = _time("filter_project_all",
-                         lambda: _filter_project_all(log_fnu, weights))
+    # 2. Normalization and filter projection (continuum and lines)
+    project = jax.jit(lambda prm: _spectral_model_fluxes(prm, sps, projection, n_pix))
+    all_phot = _time("spectral_model_to_photometry (jit)", lambda: project(params))
     combined_filter_matrix = projection
 
     # 5-6. Per-observation: PSF convolution, rebinning
@@ -212,7 +174,7 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
     ----------
     model : Model
     observations : ObservationSet or list of ImageObservation
-    sps : ModelComponents or JaxSpeculatorBasis
+    sps : ModelComponents
     spatial_priors : SpatialPriorSet or list, optional
     theta : ndarray, optional
         Point to evaluate at. Default: ``model.theta``.
@@ -408,7 +370,7 @@ def diagnose_posterior(model, observations, sps, spatial_priors=None,
     for i, (pred, flux, w, obs) in enumerate(
             zip(predictions, obs_flux_list, obs_w_list, observations)):
         chi2 = float(np.sum(np.asarray(w) * np.asarray(pred - flux)**2))
-        n_data = int(np.sum(np.asarray(obs.mask)))
+        n_data = int(np.sum(obs.good))
         reduced_chi2 = chi2 / max(n_data, 1)
         pred_range = (float(np.array(pred).min()), float(np.array(pred).max()))
         flux_range = (float(np.array(flux).min()), float(np.array(flux).max()))

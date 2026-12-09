@@ -31,7 +31,7 @@ Terms:
   amplitude): the components
   normalized to it (an AGN disk and the torus or lines normalized to the
   disk, ...).
-- Without an ``SSPStars`` emitter (e.g. the speculator emulator): one stellar
+- Without an ``SSPStars`` emitter: one stellar
   term with amplitude ``logmass``/``mass`` and every parameter the stellar
   light depends on as an axis (feasible for a few parameters only).
 
@@ -127,7 +127,7 @@ def _band_noise(observations):
     out = []
     for o in observations:
         sig = np.asarray(getattr(o, "uncertainty", np.nan), dtype=float)
-        good = np.asarray(getattr(o, "mask", np.ones(np.shape(sig), bool)), dtype=bool)
+        good = ~np.asarray(getattr(o, "mask", np.zeros(np.shape(sig), bool)), dtype=bool)
         v = sig[good & np.isfinite(sig) & (sig > 0)] if sig.ndim else np.zeros(0)
         out.append(float(v.min()) if v.size else np.nan)
     return np.asarray(out)
@@ -763,7 +763,7 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
                        else float(np.max(v)) if np.max(v) > 0 else 1.0)
             offs[n] = refs[n] * 1e-30
     # number of basis elements and windows from one evaluation of the weights
-    base, _ = _unpack_scene_params(jnp.asarray(model.theta, dtype=dtype), layout)
+    base = _unpack_scene_params(jnp.asarray(model.theta, dtype=dtype), layout)
     n_x = n_win = 1
     z_name = None
     if basis_possible:
@@ -1396,7 +1396,7 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
         model.prepare_obs(observations, sm)
         projection = model._combined_filter_matrix
         layout = model.layout
-        base, _ = _unpack_scene_params(jnp.asarray(model.theta, dtype=_float_dtype()), layout)
+        base = _unpack_scene_params(jnp.asarray(model.theta, dtype=_float_dtype()), layout)
         n = int(n_random)
         sigma_b = _band_noise(observations)
         rng = np.random.default_rng(int(seed))
@@ -1534,7 +1534,7 @@ def validate_photometry_emulator(emu, model, observations, sm, thetas=None,
             dsig, dlnl_b, chi2_b, n_good = [], [], [], 0
             for o, a, b in zip(observations, full_img, emu_img):
                 a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
-                good = np.asarray(getattr(o, "mask", np.ones_like(a, bool)), dtype=bool)
+                good = ~np.asarray(getattr(o, "mask", np.zeros_like(a, bool)), dtype=bool)
                 sig = np.asarray(o.uncertainty, dtype=float)
                 flux = np.asarray(o.flux, dtype=float)
                 if not np.all(np.isfinite(b[good])):

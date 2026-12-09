@@ -16,10 +16,6 @@ build one and print its description:
                        DustAttenuation("calzetti")])
    print(sm.describe())
 
-For the emulator, replace the stellar component by
-``SpeculatorContinuum(MODEL_DIR, intrinsic=True)`` and drop
-``NebularContinuum`` (the emulator includes it).
-
 The test suite
 --------------
 

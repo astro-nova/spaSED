@@ -33,9 +33,8 @@ Create
      - ``("nebc_young", "nebc_old")``
      - the 0–10 and 10–20 Myr continua
 
-Use it only with a stellar component that does not already include the
-nebular continuum: :doc:`/guide/spectral/ssp/index`, or a custom emulator of
-old stars. The stock emulator includes it in both modes.
+Use it with :doc:`/guide/spectral/ssp/index`, which does not include the
+nebular continuum itself.
 
 Parameters
 ----------

@@ -7,7 +7,6 @@ Links go to the DOI, or to ADS where the paper has none.
 """
 
 REFERENCES = {
-    "Alsing et al. (2020)": "https://doi.org/10.3847/1538-4365/ab917f",
     "Baldwin (1977)": "https://doi.org/10.1086/155294",
     "Behroozi et al. (2013)": "https://doi.org/10.1088/0004-637x/770/1/57",
     "Bell et al. (2003)": "https://doi.org/10.1086/378847",

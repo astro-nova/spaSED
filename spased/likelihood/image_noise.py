@@ -34,17 +34,17 @@ class IndependentGaussian:
         """
         import jax.numpy as jnp
         dtype = _dtype(dtype)
-        mask = jnp.asarray(obs.mask, dtype=bool)
-        return jnp.where(mask, jnp.asarray(obs.flux, dtype=dtype), 0.0)
+        good = jnp.asarray(obs.good, dtype=bool)
+        return jnp.where(good, jnp.asarray(obs.flux, dtype=dtype), 0.0)
 
     def weight_image(self, obs, dtype=None):
-        """Inverse variance ``mask / sigma^2`` (0 on masked pixels)."""
+        """Inverse variance ``1 / sigma^2`` on good pixels (0 on masked ones)."""
         import jax.numpy as jnp
         dtype = _dtype(dtype)
-        mask = jnp.asarray(obs.mask, dtype=bool)
+        good = jnp.asarray(obs.good, dtype=bool)
         unc = jnp.asarray(obs.uncertainty, dtype=dtype)
-        safe_var = jnp.where(mask, unc**2, 1.0)
-        return jnp.where(mask, 1.0 / safe_var, 0.0)
+        safe_var = jnp.where(good, unc**2, 1.0)
+        return jnp.where(good, 1.0 / safe_var, 0.0)
 
     def __repr__(self):
         return "IndependentGaussian()"

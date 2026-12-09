@@ -28,9 +28,8 @@ class ImageObservation:
         Per-pixel uncertainty in maggies.
 
     mask : ndarray of shape ``(n_y, n_x)``
-        Boolean mask. ``True`` = bad/masked pixel, ``False`` = good pixel.
-        Stored internally as the inverse (``True`` = good) for consistency
-        with the rest of prospector.
+        Boolean mask, ``True`` = excluded pixel, stored as given
+        (``obs.mask``); :attr:`good` is its complement.
 
     filter_name : str or ``sedpy.observate.Filter``
         Either a sedpy filter name string (e.g. ``'wfc3_ir_f160w'``) or a
@@ -65,10 +64,11 @@ class ImageObservation:
         Fractional systematic error floor. If provided, the per-pixel
         uncertainty becomes ``sqrt(unc^2 + (error_floor * |flux|)^2)``
         (applied after any zeropoint conversion). Recommended ~0.01-0.02
-        to encode the SED emulator's accuracy: speculator is only ~1%
-        accurate, so pixels with SNR >> 100 are otherwise fit below the
-        model's own systematic floor (overconfident posteriors shaped by
-        emulator artifacts). Capping SNR at ~1/error_floor also keeps
+        to encode the spectral model's own systematic accuracy (stellar
+        libraries, isochrones, emission-line and dust templates are not
+        better than a few per cent), so that pixels with SNR >> 100 are not
+        fit below it (overconfident posteriors shaped by template
+        artifacts). Capping SNR at ~1/error_floor also keeps
         float32 sampling inside its precision budget. Default None
         (no floor).
 
@@ -118,7 +118,8 @@ class ImageObservation:
 
         self.flux = flux
         self.uncertainty = uncertainty
-        self.mask = ~np.asarray(mask, dtype=bool)
+        self.mask = np.asarray(mask, dtype=bool).copy()
+        self._mask_excluded = True   # the mask convention, for __setstate__
         if isinstance(filter_name, Filter):
             self._filter = filter_name
             self.filter_name = filter_name.name
@@ -172,15 +173,18 @@ class ImageObservation:
     def __str__(self):
         return f"image ({self.name})"
 
-    def __getitem__(self, item):
-        """Dict-like interface for backwards compatibility."""
-        return getattr(self, item)
+    def __setstate__(self, state):
+        # Observations pickled before 2026-12-09 stored the mask inverted
+        # (True = good); convert them on load.
+        if "_mask_excluded" not in state:
+            state["mask"] = ~np.asarray(state["mask"], dtype=bool)
+        self.__dict__.update(state)
+        self._mask_excluded = True
 
-    def get(self, item, default=None):
-        try:
-            return self[item]
-        except AttributeError:
-            return default
+    @property
+    def good(self):
+        """Pixels used by the likelihood (``~mask``)."""
+        return ~self.mask
 
     @property
     def kind(self):
@@ -194,7 +198,7 @@ class ImageObservation:
     @property
     def ndof(self):
         """Number of unmasked pixels."""
-        return int(self.mask.sum())
+        return int(self.good.sum())
 
     @property
     def wavelength(self):
@@ -217,7 +221,7 @@ class ImageObservation:
         good = (np.isfinite(self.flux)
                 & np.isfinite(self.uncertainty)
                 & (self.uncertainty > 0))
-        self.mask = self.mask & good
+        self.mask = self.mask | ~good
 
         # Validate PSF
         assert self.psf.ndim == 2, "PSF must be 2D"

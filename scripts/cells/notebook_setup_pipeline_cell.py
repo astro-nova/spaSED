@@ -28,7 +28,8 @@ from spased.observation import ObservationSet
 from spased.priors import ContinuityPrior, RadialDecayPrior
 from spased.spectral import (ModelComponents, SSPStars, DelayedTauSFH, NebularLines, NebularContinuum,
                              DustAttenuation, Screen, AGNDisk, AGNLines, AGNBroadLines, AGNFeII,
-                             AGNBalmerContinuum, QSOGenAGN, IGMAbsorption, age_of_universe_yr)
+                             AGNBalmerContinuum, QSOGenAGN, IGMAbsorption)
+from spased.utils.cosmology import age_of_universe_yr
 
 AGN_MODEL = globals().get("AGN_MODEL", "modular")
 
@@ -43,7 +44,7 @@ def observation_set_from_image_observations(image_obs):
     out = ObservationSet()
     for o in image_obs:
         out.add_band(name=o._filter.name, image=o.flux,
-                     uncertainty=o.input_uncertainty(), mask=~o.mask, psf=o.psf, filter=o._filter,
+                     uncertainty=o.input_uncertainty(), mask=o.mask, psf=o.psf, filter=o._filter,
                      pixel_scale=o.pixel_scale, psf_supersampling=o.pixel_scale / o.model_pixel_scale,
                      flux_unit="maggies", error_floor=o.error_floor,
                      spatial_offset=getattr(o, "spatial_offset", (0.0, 0.0)),

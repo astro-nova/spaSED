@@ -265,7 +265,7 @@ def cold_setup():
         p_ = np.asarray(p_, float).reshape(o.flux.shape)
         o2 = copy.deepcopy(o)
         o2.flux = p_ + rngm.standard_normal(p_.shape) * o.uncertainty
-        good = o.mask
+        good = o.good
         c_real = np.mean(((p_ - o.flux) / o.uncertainty)[good] ** 2)
         c_mock = np.mean(((p_ - o2.flux) / o.uncertainty)[good] ** 2)
         print(f"   {o.filter_name:>12s}: {c_real:7.2f} / {c_mock:5.2f}")

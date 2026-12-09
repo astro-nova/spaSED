@@ -148,7 +148,7 @@ def _chi2(observations, images):
     """Total image chi^2 over the used pixels and their number."""
     c, n = 0.0, 0
     for o, m in zip(observations, images):
-        good = np.asarray(o.mask, bool)
+        good = np.asarray(o.good, bool)
         r = (np.asarray(o.flux) - m) / np.asarray(o.uncertainty)
         c += float(np.sum(r[good] ** 2))
         n += int(good.sum())
@@ -162,7 +162,7 @@ def _footprint_phot(model, observations, images):
     out = []
     for o, img in zip(observations, images):
         f = footprint_weights(o, model)
-        out.append(float(np.sum(f * np.where(np.asarray(o.mask, bool), img, 0.0))))
+        out.append(float(np.sum(f * np.where(np.asarray(o.good, bool), img, 0.0))))
     return np.asarray(out)
 
 
@@ -452,7 +452,7 @@ class Result:
         return plot_image_mosaic([getattr(obs[b], "name", obs[b].filter_name) for b in sel],
                                  [obs[b].flux for b in sel], [model_imgs[b] for b in sel],
                                  [obs[b].uncertainty for b in sel],
-                                 [~np.asarray(obs[b].mask, bool) for b in sel],
+                                 [np.asarray(obs[b].mask, bool) for b in sel],
                                  [obs[b].pixel_scale for b in sel],
                                  [tuple(getattr(obs[b], "spatial_offset", (0, 0))) for b in sel],
                                  residual_range=rr,
@@ -649,7 +649,7 @@ class ModelResult(Result):
                 b.attrs["name"] = str(getattr(o, "name", o.filter_name))
                 for key, arr in (("flux_maggies", o.flux), ("uncertainty_maggies", o.uncertainty),
                                  ("uncertainty_before_floor", o.input_uncertainty()),
-                                 ("excluded", ~np.asarray(o.mask, bool)),
+                                 ("excluded", np.asarray(o.mask, bool)),
                                  ("psf_model_grid", o.psf),
                                  ("filter_wavelength", o._filter.wavelength),
                                  ("filter_transmission", o._filter.transmission)):

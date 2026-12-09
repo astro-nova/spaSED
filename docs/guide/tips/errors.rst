@@ -23,8 +23,8 @@ Common errors
 ``... tied through param_ties; they follow other parameters and cannot be set``
    A tied parameter appears in the parameter configuration; remove it.
 ``No default for required parameters [...]; pass them in init=``
-   A parameter without a default (such as ``logzsol``, or ``dust2`` for the
-   emulator as trained) was neither fixed nor freed.
+   A parameter without a default (such as ``logzsol``) was neither fixed nor
+   freed.
 ``Component '...' requires quantity '...'``
    A component needs a physical quantity that no other component provides, for
    example ``AGNTorus("fagn")`` without an intrinsic stellar component. Add a

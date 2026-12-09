@@ -486,7 +486,7 @@ def _key_entries(view, dustfree):
     return entries + style
 
 
-def _render(view, *, ax=None, residual_ax=None, bandpass_ax=None, show_filters=True,
+def _render(view, *, ax=None, residual_ax=None, bandpass_ax=None, show_bandpasses=True,
             photometry=None, show_dustfree=None, show_component_phot=False, wave_range=None,
             xscale="linear", ymin=None, ymax=None, show_lines=False, show_legend=True,
             show_residuals=True):
@@ -511,7 +511,7 @@ def _render(view, *, ax=None, residual_ax=None, bandpass_ax=None, show_filters=T
         raise ValueError("no dust-free spectra: predict with include_dustfree=True")
     dustfree = has_dustfree if show_dustfree is None else bool(show_dustfree)
     chi = _chi(view) if show_residuals and {"obs", "model"} <= kinds else None
-    strip_wanted = show_filters and bool(view.filters)
+    strip_wanted = show_bandpasses and bool(view.filters)
 
     created = ax is None
     if created and (residual_ax is not None or bandpass_ax is not None):
@@ -810,7 +810,7 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, *,
                        components=None, component_labels=None, component_colors=None,
                        samples=None, weights=None, best_fit=None, N_samples=0, seed=None,
                        photometry=None, show_component_phot=False, rest_frame=True, zred=None,
-                       filters=None, show_filters=True, bandpass_ax=None, show_dustfree=None,
+                       filters=None, show_bandpasses=True, bandpass_ax=None, show_dustfree=None,
                        xscale="linear", ymin=None, ymax=None, show_lines=False,
                        show_legend=True, show_residuals=True):
     """Plot a pixel or aperture SED split into its emitting components.
@@ -879,7 +879,7 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, *,
         SED's.
     filters : sequence of sedpy filters or names, optional
         Bandpasses for the strip; default the SED's.
-    show_filters : bool
+    show_bandpasses : bool
         Draw the bandpass strip (in ``bandpass_ax`` when ``ax`` is given).
     bandpass_ax : matplotlib Axes, optional
         Existing axes for the bandpasses, with ``ax``.
@@ -916,7 +916,7 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, *,
                        zred=zred, filters=filters, N_samples=N_samples, seed=seed)
     _, ax, residual_ax, _ = _render(
         view, ax=ax, residual_ax=residual_ax, bandpass_ax=bandpass_ax,
-        show_filters=show_filters, photometry=photometry, show_dustfree=show_dustfree,
+        show_bandpasses=show_bandpasses, photometry=photometry, show_dustfree=show_dustfree,
         show_component_phot=show_component_phot, wave_range=wave_range, xscale=xscale,
         ymin=ymin, ymax=ymax, show_lines=show_lines, show_legend=show_legend,
         show_residuals=show_residuals)
@@ -925,7 +925,7 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, *,
 
 def plot_sed(sed=None, samples=None, ax=None, residual_ax=None, wave_range=None, *,
              weights=None, best_fit=None, N_samples=0, seed=None, photometry=None,
-             rest_frame=True, zred=None, filters=None, show_filters=True, bandpass_ax=None,
+             rest_frame=True, zred=None, filters=None, show_bandpasses=True, bandpass_ax=None,
              show_dustfree=None, xscale="linear", ymin=None, ymax=None, show_lines=False,
              show_legend=True, show_residuals=True):
     """Plot a pixel or aperture SED: the total spectrum (with its 16–84% band
@@ -943,7 +943,7 @@ def plot_sed(sed=None, samples=None, ax=None, residual_ax=None, wave_range=None,
         components=[], samples=samples,
         weights=weights, best_fit=best_fit, N_samples=N_samples, seed=seed,
         photometry=photometry, rest_frame=rest_frame, zred=zred, filters=filters,
-        show_filters=show_filters, bandpass_ax=bandpass_ax, show_dustfree=show_dustfree,
+        show_bandpasses=show_bandpasses, bandpass_ax=bandpass_ax, show_dustfree=show_dustfree,
         xscale=xscale, ymin=ymin, ymax=ymax, show_lines=show_lines, show_legend=show_legend,
         show_residuals=show_residuals)
 
@@ -961,20 +961,22 @@ def _array_view(wave_aa, filters, names, zred, title):
 
 
 def plot_observed_sed(wave_aa, flux, sigma, filters, names, zred=None, title=None,
-                      xscale="linear", ymin=None, ymax=None, show_legend=True):
+                      xscale="linear", ymin=None, ymax=None, show_legend=True,
+                      show_bandpasses=True):
     """Observed photometry (maggies; µJy on the plot, 1σ error bars) at the
     bands' effective wavelengths ``wave_aa`` [Å], with the bandpasses on top;
     observed frame, or rest frame at ``zred``. No model. Returns the figure."""
     view = _array_view(wave_aa, filters, names, zred, title)
     view.obs = (np.asarray(flux, dtype=float) * MAGGIE_TO_UJY,
                 np.asarray(sigma, dtype=float) * MAGGIE_TO_UJY)
-    return _render(view, xscale=xscale, ymin=ymin, ymax=ymax, show_legend=show_legend)[0]
+    return _render(view, xscale=xscale, ymin=ymin, ymax=ymax, show_legend=show_legend,
+                   show_bandpasses=show_bandpasses)[0]
 
 
 def plot_sed_fit(wave_aa, filters, names, obs_flux, obs_sigma, spectrum_wave=None,
                  spectrum_q=None, phot_q=None, title=None, center_label="posterior median",
                  zred=None, xscale="linear", ymin=None, ymax=None, show_legend=True,
-                 show_residuals=True):
+                 show_residuals=True, show_bandpasses=True):
     """An SED fit from summaries: observed photometry, the model spectrum
     (``spectrum_q``: 16/50/84 rows, or one row for a point model, maggies on
     ``spectrum_wave`` [Å]), the model photometry (``phot_q`` likewise; open
@@ -994,4 +996,4 @@ def plot_sed_fit(wave_aa, filters, names, obs_flux, obs_sigma, spectrum_wave=Non
         pq = np.atleast_2d(np.asarray(phot_q, dtype=float)) * MAGGIE_TO_UJY
         view.phot["model"] = (pq[1], pq[0], pq[2]) if len(pq) == 3 else (pq[0], None, None)
     return _render(view, xscale=xscale, ymin=ymin, ymax=ymax, show_legend=show_legend,
-                   show_residuals=show_residuals)[0]
+                   show_residuals=show_residuals, show_bandpasses=show_bandpasses)[0]

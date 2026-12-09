@@ -87,7 +87,7 @@ import copy
 obs_raw = []
 for obs in obs_list:
     o = copy.deepcopy(obs)
-    o.mask = np.ones_like(np.asarray(obs.mask, bool))                   # internal convention: True = good
+    o.mask = np.zeros_like(np.asarray(obs.mask, bool))                  # True = excluded: none
     o.uncertainty = np.ones_like(np.asarray(obs.uncertainty, float))
     o.flux = np.nan_to_num(np.asarray(obs.flux, float))
     obs_raw.append(o)

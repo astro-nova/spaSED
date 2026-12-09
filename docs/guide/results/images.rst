@@ -42,7 +42,7 @@ scale:
 
    b = 0
    o, prediction = bands[b], np.asarray(model_images[b])
-   good = o.mask                               # True = good pixel on the prepared band
+   good = o.good                               # the pixels used on the prepared band
    vmin, vmax = np.percentile(o.flux[good], [1, 99])
    chi = np.where(good, (o.flux - prediction) / o.uncertainty, np.nan)
    fig, axes = plt.subplots(1, 3, figsize=(10, 3), layout="constrained")

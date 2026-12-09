@@ -32,8 +32,8 @@ The maps themselves
 * **Maps against the prior strength.** Refitting with the GMRF :math:`\lambda`
   a few times larger and smaller shows how much of the structure comes from
   the data (:doc:`/guide/spatial_priors/gmrf`).
-* **Parameters near their prior bounds**, especially the emulator's training
-  limits and the table grid edges, deserve a look: the posterior there may be
+* **Parameters near their prior bounds**, especially the table grid edges,
+  deserve a look: the posterior there may be
   shaped by the bound rather than by the data.
 * **Residual images** without coherent structure in every band
   (:doc:`images`).

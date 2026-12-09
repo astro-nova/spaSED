@@ -44,8 +44,8 @@ Parameters
      - spatial, with a continuity prior
 
 Keep this prior bounded. Prospector-α's own ``StudentT(0, 0.3, df=2)`` is
-unbounded, and with the emulator the ratios must stay inside its training
-range of ±5.
+unbounded, which lets the sampler wander into histories with negligible mass
+in some bins where the ratios no longer change the spectrum.
 
 Physics
 -------

@@ -60,7 +60,7 @@ for o, od in zip(OBS, model_p._obs_data_cache):
     sig2 = (fwhm / 2.3548) ** 2
     conv0 = np.asarray(jsm._fftconvolve_same(jnp.asarray(delta, dt), od["psf"], od.get("psf_rfft")), float)
     flux, unc = np.asarray(o.flux, float), np.asarray(o.uncertainty, float)
-    good = np.asarray(o.mask, bool) & np.isfinite(unc) & (unc > 0)
+    good = np.asarray(o.good, bool) & np.isfinite(unc) & (unc > 0)
     cells, ring, snr = [], 0.0, np.nan
     for dy, dx in OFFSETS_P:
         conv = _fourier_shift(conv0, dy, dx)

@@ -82,7 +82,7 @@ The most used names are re-exported by their packages:
    from spased.priors import ContinuityPrior, RadialDecayPrior
    from spased.models import Model, PixelGrid, initialize_logmass_from_image
    from spased.observation import ImageObservation
-   from spased.spectral import ModelComponents, SSPStars, SpeculatorContinuum, presets  # ...
+   from spased.spectral import ModelComponents, SSPStars, presets  # ...
    from spased.fitting import (run_multistart_optimize, prepare_sampling, run_jax_nuts,
                                compare_chains, profile_forward_model, diagnose_posterior)
 

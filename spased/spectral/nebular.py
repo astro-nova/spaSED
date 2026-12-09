@@ -7,7 +7,7 @@ the young-age windows ``w`` ([0,10) and [10,20) Myr).  At runtime::
     L_w = sfr_young[:, w] * exp(trilinear interp of ln Lambda_w)
 
 ``sfr_young`` and ``logzsol`` are *quantities*: by default they come from the
-stellar emitter (e.g. the speculator SFH), so the nebular emission follows the
+stellar emitter (e.g. ``SSPStars``' SFH), so the nebular emission follows the
 star formation that the stellar templates imply.  Tie them elsewhere with
 ``ModelComponents(ties=...)`` (e.g. a free ``log_sfr_young`` parameter).
 
@@ -178,8 +178,7 @@ class NebularLines(_NebularBase):
 class NebularContinuum(_NebularBase):
     """Nebular continuum (free-free, free-bound, 2-photon) tied to SFR_young.
 
-    Only for emitters that do *not* already include it (the stock speculator
-    Prospector-alpha networks do).  The default table (shipped) is the FSPS
+    The default table (shipped) is the FSPS
     Cloudy continuum stored as an SVD (16 components, max |d ln L| = 0.005);
     a raw table from ``build_tables.build_nebular_table(continuum=True)`` is
     compressed at setup with ``n_components``.  Per-pixel cost is

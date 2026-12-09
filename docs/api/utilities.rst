@@ -1,8 +1,8 @@
 Utilities and inherited classes
 ===============================
 
-The precision switch, the legacy emulator basis, and the classes the scene
-model inherits from Prospector.
+The precision switch, the cosmology, and the classes the scene model
+inherits from Prospector.
 
 ``spased.utils.jax_dtype``
 ----------------------------
@@ -22,34 +22,25 @@ model inherits from Prospector.
    defers to the global setting). The mass-matrix estimators use it to
    compute in float32.
 
-``spased.sources.jax_speculator_basis``
------------------------------------------
+``spased.utils.cosmology``
+----------------------------
 
-.. py:module:: spased.sources.jax_speculator_basis
+.. py:module:: spased.utils.cosmology
 
-.. py:class:: JaxSpeculatorBasis(model_dir=None, param_map=None, n_params=14, **kwargs)
+.. py:data:: COSMOLOGY
 
-   The original emulator-only source: the three stock networks, stitched,
-   evaluated in JAX, with the network's own dust, dust emission and torus and
-   no emission lines. Still accepted as ``sps`` by the scene model, which then
-   uses the emulator-only path (evaluating only the wavelengths inside the
-   filters at a fixed redshift). Its parameter map follows the verified
-   conventions (metallicities in log10); note that it names the birth-cloud
-   ratio ``dust1_fraction``, where the modular model uses ``dust_ratio``. New
-   fits should use :py:class:`~spased.spectral.SpeculatorContinuum`.
+   The cosmology of spaSED, astropy's ``WMAP9``. Code at a fixed redshift
+   (initial values, plots) calls its astropy methods directly.
 
-   .. py:method:: build_theta_batch(params)
+.. py:function:: luminosity_distance_mpc(z, xp=numpy, n_steps=201)
+                 age_of_universe_yr(z, xp=numpy, n_steps=201)
 
-      The ``(n_pix, 14)`` network inputs from a parameter dictionary, without
-      side effects.
-
-   .. py:method:: log_spectrum_batch(theta_batch)
-
-      The network output for a batch of inputs, on the stitched grid.
-
-   .. py:property:: wavelengths
-
-      The stitched rest-frame grid (Å).
+   Luminosity distance [Mpc] and age of the universe [yr] for numpy or JAX,
+   so that the forward model can evaluate them at a traced (free) redshift,
+   which astropy cannot. The same model astropy evaluates for ``COSMOLOGY``
+   (flat; matter, radiation including massless neutrinos, and Λ), by
+   Simpson's rule: within 3e-7 of astropy's values at 0 < z ≤ 20. The SFH is cut at this age, so use
+   ``age_of_universe_yr`` for the upper bound of a ``tage`` prior.
 
 Inherited from Prospector
 -------------------------

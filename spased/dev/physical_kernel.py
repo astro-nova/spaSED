@@ -194,7 +194,7 @@ def scene_shear(observations, model, sps):
     ln_ln10 = float(np.log10(np.log(10.0)))
 
     def g(theta):
-        params = dict(jsm._unpack_scene_params(theta, layout)[0])
+        params = dict(jsm._unpack_scene_params(theta, layout))
         out = []
         for n in names:
             def f(xn, n=n):

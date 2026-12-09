@@ -13,5 +13,5 @@ the definitions, the conventions and their verification.
 
    spatial_model
    spectral_model
-   stellar_emulator
+   stellar_population
    emission

@@ -20,11 +20,10 @@ The transmission is in sedpy's photon-counting convention.
 Wavelength coverage
 -------------------
 
-The filter curve must lie within the model's wavelength grid once redshifted.
-The stellar emulator covers 1000 Å to 30 µm in the rest frame, so a band whose
-curve falls entirely outside :math:`(1+z)` times that range raises an error
-when the observations are prepared. The FSPS tables of ``SSPStars`` extend
-well beyond 30 µm.
+The filter curve must lie within the model's wavelength grid once redshifted:
+a band whose curve falls entirely outside :math:`(1+z)` times the rest-frame
+grid raises an error when the observations are prepared. The FSPS tables of
+``SSPStars`` cover the far UV to the far infrared.
 
 That check detects no overlap, not necessarily incomplete overlap. Inspect
 the full transmission curve at the fixed redshift, or across the entire

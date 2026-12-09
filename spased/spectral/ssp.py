@@ -27,7 +27,7 @@ import numpy as np
 
 from . import data
 from .base import Emitter, Parameter, ChannelInfo, Output, OPTIONAL, LN10, matmul, safe_log
-from .cosmology import age_of_universe_yr
+from ..utils.cosmology import age_of_universe_yr
 from .sfh import (BinSFH, ContinuityBins, ParametricSFH, age_grid_weights,
                   window_sfrs_linear, zred_to_agebins)
 
@@ -64,8 +64,21 @@ def mdf_weights(logzsol, sigma, nodes, xp):
 
 def _bin_average_matrix(w, R):
     """dlambda-weighted averaging matrix (n_fine, n_coarse), bins >= lambda/R (linear L_nu)."""
-    from .speculator import SpeculatorContinuum
-    return SpeculatorContinuum._bin_matrix(np.asarray(w, dtype=float), float(R))
+    w = np.asarray(w, dtype=float)
+    n = len(w)
+    dl = np.gradient(w) if n > 1 else np.ones(1)
+    starts, i = [], 0
+    while i < n:
+        starts.append(i)
+        j = i + 1
+        while j < n and (w[j] - w[i]) < w[i] / R:
+            j += 1
+        i = j
+    seg = np.repeat(np.arange(len(starts)), np.diff(np.append(starts, n)))
+    B = np.zeros((n, len(starts)))
+    B[np.arange(n), seg] = dl
+    B /= B.sum(axis=0, keepdims=True)
+    return B
 
 
 class SSPStars(Emitter):
@@ -119,7 +132,8 @@ class SSPStars(Emitter):
     t_esc_yr : float
         Birth-cloud escape time.  ``bins``: must equal the table's split.
     mass_param : {"auto", "logmass", "mass"}
-        As :class:`~spased.spectral.speculator.SpeculatorContinuum`.
+        The mass parameter: ``logmass`` (log10 Msun formed), ``mass`` (Msun
+        formed), or ``auto`` (whichever the configuration provides).
     expect : dict, optional
         Meta fields the table must have (e.g. ``{"imf_type": 1}``); see
         :func:`spased.spectral.data.load_table`.

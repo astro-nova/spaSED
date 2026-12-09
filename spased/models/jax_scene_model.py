@@ -14,10 +14,10 @@ from .image_geometry import (overlap_matrix_1d as _physical_overlap_matrix_1d,
                              covering_size, resample_flux, resample_psf)
 from ..utils.jax_dtype import float_dtype as _float_dtype
 from ..spectral.base import pixel_param, is_model_components
-from ..spectral.speculator import LN_MAGGIES_10PC_OFFSET
 from ..spectral.dust_emission import _nu_weights
-from ..sources.constants import to_cgs_at_10pc, ckms
+from ..sources.constants import to_cgs_at_10pc, ckms, LN_MAGGIES_10PC_OFFSET
 from ..utils.observations import image_observations
+from ..utils.cosmology import luminosity_distance_mpc
 
 # ln(Lsun / (4 pi (10 pc)^2)): line luminosity [Lsun] -> flux [erg/s/cm^2] at 10 pc
 _LN_TO_CGS = float(np.log(to_cgs_at_10pc))
@@ -30,50 +30,6 @@ _FWHM_TO_SIGMA = 1.0 / (2.0 * np.sqrt(2.0 * np.log(2.0)))
 # the standard Gaussian density under x -> x0 + sqrt(2) sigma * node.
 _GH_NODES_NP, _GH_WEIGHTS_NP = np.polynomial.hermite.hermgauss(12)
 _GH_NORM_NP = _GH_WEIGHTS_NP / np.sqrt(np.pi)
-
-
-# WMAP9 cosmology parameters for JAX-compatible luminosity distance
-_H0 = 69.32  # km/s/Mpc
-_Om0 = 0.2865
-_c_km_s = 299792.458  # speed of light in km/s
-
-
-def _luminosity_distance_mpc(z):
-    """JAX-compatible luminosity distance for flat LCDM (WMAP9 parameters).
-
-    Uses Simpson's rule integration for the comoving distance.
-
-    Parameters
-    ----------
-    z : float or jnp.ndarray
-        Redshift.
-
-    Returns
-    -------
-    d_L : same type as z
-        Luminosity distance in Mpc.
-    """
-    # Comoving distance via numerical integration of 1/E(z)
-    # d_c = (c/H0) * integral_0^z dz' / sqrt(Om0*(1+z')^3 + (1-Om0))
-    n_steps = 101  # Simpson's rule requires an even number of intervals.
-    # Force the working dtype: jnp.linspace always returns the default float
-    # (float64 under jax_enable_x64) regardless of `z`'s dtype, which would
-    # make d_L a strong float64 scalar and promote the whole spectrum array to
-    # float64 downstream (doubling memory). _float_dtype() keeps it float32
-    # when sampling/estimating in single precision.
-    z_grid = jnp.linspace(0.0, z, n_steps, dtype=_float_dtype())
-    dz = z / (n_steps - 1)
-
-    def e_inv(zp):
-        return 1.0 / jnp.sqrt(_Om0 * (1 + zp)**3 + (1 - _Om0))
-
-    # Simpson's rule
-    y = e_inv(z_grid)
-    integral = (dz / 3.0) * (y[0] + y[-1] + 4 * jnp.sum(y[1:-1:2]) + 2 * jnp.sum(y[2:-1:2]))
-
-    d_c = (_c_km_s / _H0) * integral  # comoving distance in Mpc
-    d_L = (1 + z) * d_c
-    return d_L
 
 
 __all__ = ["Model", "rebin_to_pixel_scale", "coarse_patch_basis"]
@@ -294,15 +250,14 @@ def _compute_filter_weights(filt_wavelength, filt_transmission, obs_wave):
 class PreparedFilterProjection:
     """Immutable filter constants captured by a compiled scene prediction.
 
-    Free-redshift projections retain the full wavelength grid. Fixed-redshift
-    projections may reconstruct only wavelengths with nonzero filter weights.
+    Free-redshift projections keep the rest-frame grid and recompute the
+    weights at the current redshift; fixed-redshift ones store the matrix.
     """
 
     matrix: object
     rest_wave: object
     filters: tuple
     free_redshift: bool = False
-    spectrum_fn: object = None
     luminosity_distance: object = None
     ab_zero_counts: tuple = ()
     fit_sps: object = None          # ModelComponents on a trimmed grid, if any
@@ -327,35 +282,6 @@ class PreparedFilterProjection:
         return jnp.stack(columns, axis=1)
 
 
-def _filter_project_all(log_spec_normed, combined_filter_matrix):
-    """Project all pixel spectra through ALL filters in one matmul.
-
-    Works in log-space to avoid float32 overflow: exponentiates the
-    log spectrum once, then dots with normalized photon-counting filter
-    weights to get observed maggies.
-
-    Parameters
-    ----------
-    log_spec_normed : jnp.ndarray of shape ``(n_pix, n_wave)``
-        ln of per-pixel observed-frame maggies (rest-frame sampled),
-        already scaled by mass * (1+z) / (d_L/10pc)^2.
-    combined_filter_matrix : jnp.ndarray of shape ``(n_wave, n_filters)``
-        Stacked photon-counting filter weights T*dw/lambda, normalized
-        per filter so the matmul gives filter-averaged maggies.
-
-    Returns
-    -------
-    all_phot : jnp.ndarray of shape ``(n_pix, n_filters)``
-        Photometric flux for every pixel in every filter, in maggies.
-    """
-    spec_batch = jnp.exp(jnp.clip(log_spec_normed, -87.0, 87.0))
-    # Precision.HIGHEST: keep true fp32 here — the default lets Ampere+ GPUs
-    # run this in TF32 (~1e-3 relative error), which is larger than sigma for
-    # high-SNR pixels and poisons the chi2 / NUTS energy in float32 runs.
-    return jnp.matmul(spec_batch, combined_filter_matrix,
-                      precision=jax.lax.Precision.HIGHEST)
-
-
 def _unpack_scene_params(theta, layout, xp=None):
     """Split theta into the per-pixel parameter dicts of the spectral model.
 
@@ -376,49 +302,15 @@ def _unpack_scene_params(theta, layout, xp=None):
         Every parameter (free from ``theta``, fixed from its ``init``):
         shared ones as ``(N,)`` arrays, spatial ones as flat
         ``(n_pix * N,)`` arrays.
-    pixel_params : dict
-        The same, with single-valued shared parameters as scalars, ready for
-        a legacy ``sps.build_theta_batch``.
     """
     fields = layout.unpack(theta, xp=xp)
-    params, pixel_params = {}, {}
-    for name in layout.names:
-        value = fields[name].reshape(-1)
-        params[name] = value
-        pixel_params[name] = (value[0] if name in layout.shared_names
-                              and value.size == 1 else value)
-    return params, pixel_params
+    return {name: fields[name].reshape(-1) for name in layout.names}
 
 
 def _scene_zred(params):
     """Scalar redshift from a parameter dict (0 when absent)."""
     zred_val = params.get("zred", jnp.array([0.0], dtype=_float_dtype()))
     return jnp.where(zred_val.size > 0, zred_val[0], 0.0)
-
-
-def _log_flux_normalization(params, zred, lumdist=None):
-    """Per-pixel ln normalization from speculator units to observed maggies.
-
-    Converts rest-frame maggies-at-10pc per Msun to observed-frame maggies:
-    ``maggies_obs = spec * mass * (1+z) / (d_L/10pc)^2``. The ``(1+z)`` is
-    the L_nu -> F_nu redshift factor.
-
-    Returns
-    -------
-    log_norms : jnp.ndarray of shape ``(n_pix,)``
-    """
-    if lumdist is None:
-        lumdist = _luminosity_distance_mpc(zred)
-    # Floor at 1e-5 Mpc (= 10 pc) to avoid div by zero at z=0.
-    lumdist = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
-
-    # Prefer logmass (log10 Msun) to avoid exp->log round-trip.
-    if "logmass" in params:
-        log_mass = params["logmass"] * jnp.log(10.0)   # log10 -> ln
-    else:
-        log_mass = jnp.log(params["mass"])
-
-    return log_mass + jnp.log1p(zred) - 2.0 * jnp.log(lumdist * 1e5)
 
 
 def _line_filter_matrix(line_wave_obs, filters, ab_zero_counts, sigma_wave_obs=None):
@@ -479,13 +371,13 @@ def _line_sigma_wave_obs(sm, params, line_wave_obs):
 
 
 def _spectral_distance_terms(zred, lumdist=None):
-    """ln continuum and ln line normalizations for a ModelComponents.
+    """ln continuum and ln line normalizations.
 
     Continuum: ``F_nu [maggies] = L_nu [Lsun/Hz] e^LN_MAGGIES_10PC (1+z) / (d_L/10pc)^2``.
     Lines: ``F [erg/s/cm^2] = L [Lsun] Lsun / (4 pi d_L^2)`` (no 1+z).
     """
     if lumdist is None:
-        lumdist = _luminosity_distance_mpc(zred)
+        lumdist = luminosity_distance_mpc(zred, xp=jnp)
     lumdist = jnp.where(lumdist > 1e-5, lumdist, 1e-5)
     ln_dfactor = 2.0 * jnp.log(lumdist * 1e5)
     return (LN_MAGGIES_10PC_OFFSET + jnp.log1p(zred) - ln_dfactor,
@@ -544,15 +436,14 @@ def _compute_filter_fluxes(theta, sps, layout, combined_filter_matrix,
     """Evaluate SEDs and project through filters for all pixels.
 
     This is the shared first half of the forward model: theta unpacking,
-    spectral model (or legacy speculator) evaluation, flux normalization,
-    and filter projection.
+    spectral model evaluation, flux normalization and filter projection.
 
     Parameters
     ----------
     theta : jnp.ndarray of shape ``(ndim,)``
-    sps : ModelComponents or JaxSpeculatorBasis
+    sps : ModelComponents
     layout : ParameterLayout
-    combined_filter_matrix : PreparedFilterProjection or jnp.ndarray
+    combined_filter_matrix : PreparedFilterProjection
     n_pix : int, optional
         Number of model pixels (default ``layout.n_pix``).
 
@@ -561,38 +452,10 @@ def _compute_filter_fluxes(theta, sps, layout, combined_filter_matrix,
     all_phot : jnp.ndarray of shape ``(n_pix, n_filters)``
         Photometric flux for every pixel in every filter, in maggies.
     """
-    params, pixel_params = _unpack_scene_params(theta, layout)
+    params = _unpack_scene_params(theta, layout)
     if n_pix is None:
         n_pix = layout.n_pix
-
-    if is_model_components(sps):
-        return _spectral_model_fluxes(params, sps, combined_filter_matrix, n_pix)
-
-    # Pure call: build_theta_batch reads only its argument, so no traced
-    # values leak into sps.params during jit tracing.
-    theta_batch = sps.build_theta_batch(pixel_params)
-    # Speculator returns ln of (rest-frame maggies at 10pc per Msun) at each
-    # rest-frame wavelength.
-    projection = combined_filter_matrix
-    spectrum_fn = (projection.spectrum_fn
-                   if isinstance(projection, PreparedFilterProjection) else None)
-    log_spec_batch = (spectrum_fn or sps.log_spectrum_batch)(theta_batch)
-
-    zred = _scene_zred(params)
-    if isinstance(projection, PreparedFilterProjection):
-        combined_filter_matrix = projection.weights_at(zred)
-        lumdist = projection.luminosity_distance
-    else:
-        lumdist = None
-    log_norms = _log_flux_normalization(params, zred, lumdist)
-    log_spec_normed = log_spec_batch + log_norms[:, None]
-
-    # Batched filter projection: one matmul for all filters.
-    # combined_filter_matrix has photon-counting weights T*dw/lambda,
-    # normalized so the matmul gives filter-averaged maggies directly.
-    all_phot = _filter_project_all(log_spec_normed, combined_filter_matrix)
-
-    return all_phot
+    return _spectral_model_fluxes(params, sps, combined_filter_matrix, n_pix)
 
 
 def _fast_len(n):
@@ -686,8 +549,8 @@ def jax_predict(theta, sps, obs_data_list, layout,
     theta : jnp.ndarray of shape ``(ndim,)``
         Free parameter vector.
 
-    sps : ModelComponents or JaxSpeculatorBasis
-        Per-pixel spectral model (or a legacy emulator basis).
+    sps : ModelComponents
+        Per-pixel spectral model.
 
     obs_data_list : list of dict
         Precomputed observation metadata. Each dict contains JAX arrays for
@@ -723,7 +586,7 @@ def jax_predict_on_grid(theta, sps, n_filters, layout,
     Parameters
     ----------
     theta : jnp.ndarray of shape ``(ndim,)``
-    sps : ModelComponents or JaxSpeculatorBasis
+    sps : ModelComponents
     n_filters : int
         Number of filters/observations.
     layout : ParameterLayout
@@ -890,10 +753,9 @@ class Model:
                      spatial_priors=None, emulator=None, verbose=True,
                      trim_wavelengths=True, derived_fields=None):
         """A model from prepared ``(shared_config, spatial_config)``
-        (Prospector-style specs, e.g. from
-        :meth:`ModelComponents.scene_configs`). ``components`` may be omitted
-        when the spectral source is passed to every call (legacy emulator
-        bases). ``derived_fields``: bound parametric sources
+        (e.g. from :meth:`ModelComponents.scene_configs`). ``components``
+        may be omitted when the spectral model is passed to every call.
+        ``derived_fields``: bound parametric sources
         (:mod:`spased.models.source_profiles`) whose parameters are already in
         ``shared_config`` and whose fields are fixed spatial entries."""
         self = cls.__new__(cls)
@@ -1033,7 +895,9 @@ class Model:
         if sps is None:
             sps = self.components
         if sps is None:
-            raise ValueError("A spectral source is required to prepare observations")
+            raise ValueError("A spectral model is required to prepare observations")
+        if not is_model_components(sps):
+            raise TypeError(f"sps must be a ModelComponents, not {type(sps).__name__}")
         layout = self.layout
         if "zred" in layout.spatial_names:
             raise ValueError("zred must be a shared scalar parameter")
@@ -1042,8 +906,7 @@ class Model:
         if not np.isfinite(zred_init) or zred_init < 0:
             raise ValueError("zred must be finite and nonnegative")
         free_zred = layout.is_free("zred")
-        spectral = is_model_components(sps)
-        rest_wave = np.asarray(sps.wave if spectral else sps.wavelengths)
+        rest_wave = np.asarray(sps.wave)
         if (rest_wave.ndim != 1 or rest_wave.size < 2
                 or not np.all(np.isfinite(rest_wave))
                 or rest_wave[0] <= 0 or np.any(np.diff(rest_wave) <= 0)):
@@ -1084,11 +947,10 @@ class Model:
             return
 
         ref_wave = jnp.asarray(rest_wave, dtype=_float_dtype()) * (1 + zred_init)
-        if spectral:
-            self.wave_support = self._check_wave_support(sps, observations, zred_init,
-                                                         free_zred)
+        self.wave_support = self._check_wave_support(sps, observations, zred_init,
+                                                     free_zred)
         fit_sps = None
-        if spectral and getattr(self, "trim_wavelengths", False):
+        if getattr(self, "trim_wavelengths", False):
             fit_sps = self._trimmed_spectral_model(sps, observations, zred_init,
                                                    free_zred)
         fit_wave = rest_wave if fit_sps is None else np.asarray(fit_sps.wave)
@@ -1182,18 +1044,10 @@ class Model:
         self._full_filter_matrix = matrix
         if fit_sps is not None:
             matrix = jnp.stack(combined_fit_cols, axis=1).astype(_float_dtype())
-        spectrum_fn = None
-        # Legacy emulator bases can evaluate only the in-filter wavelengths.
-        # A ModelComponents needs its full grid (energy balance, young split).
-        if (not free_zred and not spectral
-                and hasattr(sps, "prepare_wavelength_subset")):
-            indices = np.flatnonzero(np.any(np.asarray(matrix) != 0, axis=1))
-            spectrum_fn = sps.prepare_wavelength_subset(indices)
-            matrix = matrix[indices]
         self._combined_filter_matrix = PreparedFilterProjection(
             matrix, jnp.asarray(fit_wave, dtype=_float_dtype()), tuple(filters),
-            free_zred, spectrum_fn,
-            None if free_zred else _luminosity_distance_mpc(zred_init),
+            free_zred,
+            None if free_zred else luminosity_distance_mpc(zred_init, xp=jnp),
             tuple(ab_zero_counts), fit_sps=fit_sps,
             full_rest_wave=(None if fit_sps is None
                             else jnp.asarray(rest_wave, dtype=_float_dtype())),
@@ -1214,7 +1068,7 @@ class Model:
         ----------
         theta : ndarray or jnp.ndarray of shape ``(ndim,)``
         observations : ObservationSet or list of ImageObservation
-        sps : ModelComponents or JaxSpeculatorBasis
+        sps : ModelComponents
 
         Returns
         -------
@@ -1244,7 +1098,7 @@ class Model:
         ----------
         theta : ndarray or jnp.ndarray of shape ``(ndim,)``
         observations : ObservationSet or list of ImageObservation
-        sps : ModelComponents or JaxSpeculatorBasis
+        sps : ModelComponents
 
         Returns
         -------
@@ -1353,7 +1207,7 @@ class Model:
         Parameters
         ----------
         observations : ObservationSet or list of ImageObservation
-        sps : ModelComponents or JaxSpeculatorBasis
+        sps : ModelComponents
         spatial_priors : SpatialPriorSet, optional
             Spatial priors (GMRF, radial AGN, etc.)
         barrier_k : ignored, kept for backward compatibility
@@ -1483,13 +1337,10 @@ class Model:
         # pixel's other parameters; see models/amplitude_map.py). Everything
         # below (reparameterizations, centering) sees it as the bare u.
         if amplitude_map is not None:
-            if not is_model_components(sps):
-                raise NotImplementedError(
-                    "amplitude_map needs a ModelComponents (not a legacy basis)")
             from .amplitude_map import make_amplitude_transform
             amp_constrain_ldj, amp_unconstrain, _ = make_amplitude_transform(
                 amplitude_map, layout, ttype, safe_lo, safe_hi, widths,
-                lambda th: _unpack_scene_params(th, layout)[0],
+                lambda th: _unpack_scene_params(th, layout),
                 lambda p, proj: _spectral_model_fluxes(p, sps, proj, n_pix),
                 combined_filter_matrix, sps, len(observations))
             P_self["ln_beta"] = jnp.asarray(np.log(float(amplitude_map["beta"])),
@@ -2126,34 +1977,9 @@ class Model:
             on device; only the summed spectrum is copied to NumPy.
         """
         theta_jax = jnp.asarray(theta, dtype=_float_dtype())
-        params, pixel_params = _unpack_scene_params(theta_jax, self.layout)
-        if is_model_components(sps):
-            return self._weighted_spectral_model_spectrum(
-                params, sps, flat_indices, weights, chunk_size)
-        theta_batch = sps.build_theta_batch(pixel_params)
-        if theta_batch.shape[0] == 1:
-            theta_batch = jnp.broadcast_to(
-                theta_batch, (self._n_pix, theta_batch.shape[1]))
-        zred = _scene_zred(params)
-        log_norms = jnp.broadcast_to(
-            _log_flux_normalization(params, zred), (self._n_pix,))
-
-        flat_indices = np.asarray(flat_indices, dtype=int)
-        weights = np.asarray(weights, dtype=float)
-        spectrum = None
-        for start in range(0, flat_indices.size, chunk_size):
-            idx = flat_indices[start:start + chunk_size]
-            log_spec = (sps.log_spectrum_batch(theta_batch[idx])
-                        + log_norms[idx][:, None])
-            spec = jnp.exp(jnp.clip(log_spec, -87.0, 87.0))
-            chunk_weights = jnp.asarray(
-                weights[..., start:start + chunk_size], dtype=_float_dtype())
-            chunk_spectrum = jnp.matmul(
-                chunk_weights, spec, precision=jax.lax.Precision.HIGHEST)
-            spectrum = (chunk_spectrum if spectrum is None
-                        else spectrum + chunk_spectrum)
-        wave = np.asarray(sps.wavelengths, dtype=float) * (1.0 + float(zred))
-        return wave, np.asarray(spectrum, dtype=float)
+        params = _unpack_scene_params(theta_jax, self.layout)
+        return self._weighted_spectral_model_spectrum(
+            params, sps, flat_indices, weights, chunk_size)
 
     def _pixel_subset_params(self, params, idx):
         """Parameters restricted to the model pixels ``idx`` (shared ones kept)."""
@@ -2244,9 +2070,8 @@ class Model:
             Bands, PSFs and geometry of the images (and the data for observed
             aperture photometry). An ObservationSet is prepared on the
             model's grid (``observations.prepare(model.pixel_grid)``).
-        sps : ModelComponents or JaxSpeculatorBasis, optional
-            Default: the model's own components. A legacy emulator basis
-            gives the total only (no components).
+        sps : ModelComponents, optional
+            Default: the model's own components.
         component_breakdown : bool
             Keep each emitting component's spectra and images; default
             False: only the totals (less memory).
@@ -2254,8 +2079,8 @@ class Model:
             Also keep every spectrum without dust attenuation
             (``spectra_dustfree``; spectra only, no images): all other stages
             (IGM, ...) applied, dust emission unchanged, and a channel
-            attenuated by its own emitter stays attenuated. Needs a
-            ModelComponents; doubles the memory of the spectra.
+            attenuated by its own emitter stays attenuated. Doubles the
+            memory of the spectra.
         chunk_size : int
             Model pixels evaluated together (device memory).
 
@@ -2285,18 +2110,14 @@ class Model:
         observations = image_observations(observations, self.pixel_grid)
         self.prepare_obs(observations, sps)
         self.set_parameters(theta)
-        params, pixel_params = _unpack_scene_params(
-            jnp.asarray(theta, dtype=_float_dtype()), self.layout)
+        params = _unpack_scene_params(jnp.asarray(theta, dtype=_float_dtype()), self.layout)
         zred = float(_scene_zred(params))
         projection = self._combined_filter_matrix
         matrix = (projection.weights_at(jnp.asarray(zred, dtype=_float_dtype()), full=True)
                   if projection.free_redshift else self._full_filter_matrix)
         matrix = jnp.asarray(matrix, dtype=_float_dtype())
-        if include_dustfree and not is_model_components(sps):
-            raise ValueError("include_dustfree needs a ModelComponents (a legacy emulator "
-                             "basis has no dust stage to leave out)")
         wave, spectra, phot, names, types, dustfree = self._pixel_spectra(
-            params, pixel_params, sps, matrix, int(chunk_size), bool(component_breakdown),
+            params, sps, matrix, int(chunk_size), bool(component_breakdown),
             bool(include_dustfree))
 
         n_y, n_x = self.pixel_grid.n_y, self.pixel_grid.n_x
@@ -2314,7 +2135,7 @@ class Model:
                                images=images, observations=observations,
                                pixel_grid=self.pixel_grid, spectra_dustfree=dustfree)
 
-    def _pixel_spectra(self, params, pixel_params, sps, matrix, chunk_size, breakdown=True,
+    def _pixel_spectra(self, params, sps, matrix, chunk_size, breakdown=True,
                        dustfree=False):
         """Every model pixel's observed-frame spectrum (maggies) per emitting
         component (or only ``"total"`` without ``breakdown``), and its band
@@ -2324,8 +2145,8 @@ class Model:
         float32), ``phot`` (name -> ``(n_pix, n_band)``: the continuum's filter
         projection plus the lines through the fit's line-to-band projection,
         :func:`_line_band_matrix`), the component names
-        in model order (empty for a legacy basis or without ``breakdown``,
-        whose single entry is ``"total"``), their class names, and the
+        in model order (empty without ``breakdown``, whose single entry is
+        ``"total"``), their class names, and the
         dust-free spectra (same keys as ``spectra``; None unless
         ``dustfree``).
         """
@@ -2348,18 +2169,6 @@ class Model:
             if band is not None:
                 band = jnp.broadcast_to(band, (idx.size, band.shape[-1]))
                 phot[name][idx] = np.asarray(band, dtype=float)
-
-        if not is_model_components(sps):
-            theta_batch = sps.build_theta_batch(pixel_params)
-            if theta_batch.shape[0] == 1:
-                theta_batch = jnp.broadcast_to(theta_batch, (n, theta_batch.shape[1]))
-            log_norms = jnp.broadcast_to(_log_flux_normalization(params, zred), (n,))
-            for start in range(0, n, chunk_size):
-                idx = np.arange(start, min(start + chunk_size, n))
-                log_spec = sps.log_spectrum_batch(theta_batch[idx]) + log_norms[idx][:, None]
-                store(spectra, "total", idx, jnp.exp(jnp.clip(log_spec, -87.0, 87.0)), band=True)
-            wave = np.asarray(sps.wavelengths, dtype=float) * (1.0 + float(zred))
-            return wave, spectra, phot, [], {}, None
 
         sm = sps
         projection = self._combined_filter_matrix

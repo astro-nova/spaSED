@@ -36,9 +36,6 @@ same FSPS set-up:
    neb = resolve_nebular()                                  # sps_kwargs=... for another IMF
    NebularLines(table=neb["lines"]), NebularContinuum(table=neb["cont"])
 
-With the emulator, use ``NebularLines()`` alone: the shipped tables match the
-emulator's set-up, and the emulator already includes the nebular continuum.
-
 Broadband images constrain the gas metallicity only weakly, so it is usually
 tied to the stellar metallicity, ``param_ties={"gas_logz": "logzsol"}``
 (:doc:`/guide/spectral/linking`). To fit the nebular SFR separately from the

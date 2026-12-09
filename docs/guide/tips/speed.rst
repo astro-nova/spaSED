@@ -4,9 +4,8 @@ Making a fit faster
 A few settings make most of the difference:
 
 * **Binned spectra** (``max_resolution=500`` on the stellar component).
-  Without it the emulator's optical network samples the spectrum at 0.9 Å, far
-  finer than photometry needs, and every downstream component works on about
-  four times as many wavelengths.
+  The native FSPS grid is far finer than photometry needs, and every
+  downstream component works on every wavelength of it.
 * **A model grid no finer than about half the PSF FWHM.** Cost and the number
   of parameters both scale with the number of model pixels.
 * **Only the components the data can see.** Every continuum channel (young and
@@ -24,47 +23,8 @@ A few settings make most of the difference:
   run one long chain per posterior region, extending it with
   ``continue_from`` instead of starting new chains with new warm-ups.
 
-For orientation, these are measured costs of one evaluation of the full
-log-posterior and its gradient on a CPU (4 cores, 8 filters from FUV to MIPS
-24 µm), with the emulator. On a GPU, where most of the work is bandwidth-bound
-elementwise arithmetic, the relative overheads are smaller.
-
-.. list-table::
-   :header-rows: 1
-   :widths: 44 14 10 16 16
-
-   * - Model
-     - ``max_resolution``
-     - n_wave
-     - 10 × 10 value + grad
-     - 20 × 20 value + grad
-   * - emulator as trained + nebular lines + dust stage
-     - native
-     - 5232
-     - 7.4 ms
-     - 30.5 ms
-   * - emulator as trained + nebular lines + dust stage
-     - 500
-     - 1354
-     - 4.5 ms
-     - 11.7 ms
-   * - intrinsic emulator + split + lines + dust + dust emission + torus
-     - native
-     - 5232
-     - 29.5 ms
-     - 101.8 ms
-   * - same
-     - 1000
-     - 1670
-     - 8.0 ms
-     - 39.0 ms
-   * - same
-     - 500
-     - 1354
-     - 7.5 ms
-     - 37.4 ms
-
 .. note::
 
-   To add: the same measurements for ``SSPStars`` with a delayed-τ history,
-   and GPU timings for the :doc:`/guide/quickstart` fit.
+   To add: measured costs of one log-posterior and gradient evaluation for
+   ``SSPStars`` with a delayed-τ history at native and binned resolution, and
+   GPU timings for the :doc:`/guide/quickstart` fit.

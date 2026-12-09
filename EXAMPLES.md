@@ -10,15 +10,15 @@ from spased import priors
 from spased.models import Model, PixelGrid
 from spased.priors import ContinuityPrior, RadialDecayPrior
 from spased.observation import ObservationSet
-from spased.spectral import (ModelComponents, SSPStars, DelayedTauSFH, SpeculatorContinuum, presets,
+from spased.spectral import (ModelComponents, SSPStars, DelayedTauSFH, presets,
                              NebularLines, NebularContinuum, DustAttenuation, DustEmission,
-                             AGNTorus, AGNDisk, AGNLines, AGNBroadLines, age_of_universe_yr)
+                             AGNTorus, AGNDisk, AGNLines, AGNBroadLines)
+from spased.utils.cosmology import age_of_universe_yr
 from spased.fitting import (BasicConfig, SamplingConfig, PipelineConfig, prepare_model,
                             fit_integrated, initialize_model, warmup, explore, sample,
                             profile_forward_model, diagnose_posterior)
 
 T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
-MODEL_DIR = "/path/to/speculator/trained_models/prospector_alpha"   # only for the emulator (section 6)
 ```
 
 `T` is only a short name for a top-hat prior, which suits parameters with physical or grid limits. Other prior shapes (`Normal`, `StudentT`, `ClippedNormal`, `LogUniform`, `LogNormal`, `Beta`) work as well; the README's [priors section](README.md#priors) explains how they are handled. All priors, the per-parameter distributions and the spatial priors, live in the `spased.priors` package.
@@ -46,7 +46,7 @@ obs.add_band(name="f160w", image=f160w_sci, uncertainty=f160w_err,
              error_floor=0.02)                     # 2% systematic floor on the uncertainties
 ```
 
-`flux_unit` is one of `"counts"`, `"counts/s"` (both need the AB `zeropoint` of those units), `"maggies"`, `"nanomaggies"`, `"Jy"`, `"mJy"`, `"uJy"`, `"nJy"`; flux and uncertainty are converted exactly once. Surface-brightness images must be converted to flux per pixel first. The error floor adds 2% of each pixel's flux to its uncertainty in quadrature, once, when the model-grid observations are prepared (the original uncertainty is kept). Stellar population models, filter curves and flux calibrations are not better than a few per cent, so pixels with a signal-to-noise far above 50 would otherwise be fitted more tightly than the model can support (with an emulator, its own error adds to this). The floor also keeps float32 sampling comfortable. It does not describe correlated noise or a band-wide calibration error.
+`flux_unit` is one of `"counts"`, `"counts/s"` (both need the AB `zeropoint` of those units), `"maggies"`, `"nanomaggies"`, `"Jy"`, `"mJy"`, `"uJy"`, `"nJy"`; flux and uncertainty are converted exactly once. Surface-brightness images must be converted to flux per pixel first. The error floor adds 2% of each pixel's flux to its uncertainty in quadrature, once, when the model-grid observations are prepared (the original uncertainty is kept). Stellar population models, filter curves and flux calibrations are not better than a few per cent, so pixels with a signal-to-noise far above 50 would otherwise be fitted more tightly than the model can support. The floor also keeps float32 sampling comfortable. It does not describe correlated noise or a band-wide calibration error.
 
 When a filter is not in sedpy's library, build a sedpy `Filter` from its transmission curve and pass that instead of a name:
 
@@ -194,7 +194,7 @@ Every call saves its outputs (`01_model.h5` … `06_sampling.h5`, every sampling
 
 The local tools (`run_multistart_optimize`, `prepare_sampling`, `run_jax_nuts`, `compare_chains`) remain for diagnostics. NUTS does not move between separate posterior regions and gives no relative probabilities, so they do not replace the stages above.
 
-[Section 10](#10-working-with-the-results) shows what to do with the samples.
+[Section 9](#9-working-with-the-results) shows what to do with the samples.
 
 ## 3. Adding mid-IR bands
 
@@ -216,7 +216,7 @@ model = Model(sm, params_ir, grid, spatial_priors=spatial_priors)
 
 `duste_qpah` is the first `duste_*` parameter worth freeing, because the PAH features dominate bands such as W3. With only one or two mid-IR bands, keep `duste_umin` and `duste_gamma` fixed; the mid-IR images have large PSFs and cover the galaxy with a handful of pixels, so they constrain galaxy-wide values rather than maps.
 
-`SSPStars` covers FSPS's full wavelength grid, so bands far into the IR still see the model. The emulator of section 6 does not: its grid ends at 30 µm in the rest frame.
+`SSPStars` covers FSPS's full wavelength grid, so bands far into the IR still see the model.
 
 `DustEmission` can be swapped for another energy-balanced model: `Casey12()` (a modified blackbody plus a mid-IR power law, with `dust_temp`, `dust_beta`, `alpha_mir`; no PAH features), or `TwoComponentDust()`, where the energy absorbed in birth clouds heats warm dust and the energy absorbed in the diffuse ISM heats cold dust, so the warm-to-cold balance follows the attenuation.
 
@@ -249,9 +249,9 @@ spatial_priors = [
 model = Model(sm, params_agn, grid, spatial_priors=spatial_priors)
 ```
 
-The AGN parameters are spatial so that the fit can place the AGN light, and the radial prior keeps them near the grid centre: at a distance r (in model pixels) it acts as a Gaussian of width `r_scale / r` on each amplitude, pulling it towards its explicit off value (zero here). It says where AGN light may appear; it is not a surface-brightness profile. If the nucleus is not at the centre of the grid, give its position in model pixels, e.g. `RadialDecayPrior(..., center=observation_to_model_pixel(peak_yx, obs[0], grid))`, or pass `extra_shared=radial_center_config(yx)` to `Model` and `center=("center_y", "center_x")` (with `half_width=` to fit the position as well). Choose `r_scale` near the PSF's half-width in model pixels, since the AGN is a point source smeared only by the PSF. The prior suits linear amplitudes where zero means "no AGN"; that is why `fagn_bbb` is used rather than a log parameter, and why the bounds start at 0 here (the torus and disk modules accept 0, unlike the stock emulator's `fagn` input). `agn_tau` stays shared and fixed at 20; with good mid-IR coverage it can be freed as a shared parameter within 5–150.
+The AGN parameters are spatial so that the fit can place the AGN light, and the radial prior keeps them near the grid centre: at a distance r (in model pixels) it acts as a Gaussian of width `r_scale / r` on each amplitude, pulling it towards its explicit off value (zero here). It says where AGN light may appear; it is not a surface-brightness profile. If the nucleus is not at the centre of the grid, give its position in model pixels, e.g. `RadialDecayPrior(..., center=observation_to_model_pixel(peak_yx, obs[0], grid))`, or pass `extra_shared=radial_center_config(yx)` to `Model` and `center=("center_y", "center_x")` (with `half_width=` to fit the position as well). Choose `r_scale` near the PSF's half-width in model pixels, since the AGN is a point source smeared only by the PSF. The prior suits linear amplitudes where zero means "no AGN"; that is why `fagn_bbb` is used rather than a log parameter, and why the bounds start at 0 here. `agn_tau` stays shared and fixed at 20; with good mid-IR coverage it can be freed as a shared parameter within 5–150.
 
-For a galaxy without an AGN, leave the AGN modules out altogether: every continuum channel costs time in each gradient. A type-1 nucleus with broad lines is in section 8.
+For a galaxy without an AGN, leave the AGN modules out altogether: every continuum channel costs time in each gradient. A type-1 nucleus with broad lines is in section 7.
 
 ## 5. Other star formation histories
 
@@ -323,54 +323,7 @@ nebular = [NebularLines(table=neb["lines"]), NebularContinuum(table=neb["cont"])
 
 `SSPStars(..., zinterp="mdf")` replaces the single metallicity of each pixel by a Gaussian distribution of metallicities of width `logzsol_sigma` (dex, default 0.2). It is a different physical model, not a smoothing trick; `logzsol_sigma` is best fixed or shared.
 
-## 6. The speculator emulator
-
-`SpeculatorContinuum` replaces the FSPS tables with the speculator networks trained on the Prospector-α model, with its 7-bin continuity SFH. It needs the networks from a clone of the speculator repository (`MODEL_DIR`), but no FSPS tables. The emulator is accurate to a few per cent, and its inputs must stay inside the training ranges (the README's [parameter table](README.md#stars-speculatorcontinuum)); in particular it was trained for 0.5 < z < 2.5.
-
-### Stars from the emulator, dust and nebular emission from the modules
-
-With `intrinsic=True` the network provides only the dust-free stars, split at 10 Myr so that birth-cloud dust applies to the young ones; everything else comes from the modules, as with `SSPStars`:
-
-```python
-sm = ModelComponents(
-    [SpeculatorContinuum(MODEL_DIR, intrinsic=True, max_resolution=500),
-     NebularLines(),
-     DustAttenuation("kc13")],
-    param_ties={"gas_logz": "logzsol"})
-
-params_emu = {
-    "logmass":       {"spatial": True, "free": True, "prior": T(4, 12), "init": 8.0},
-    "logzsol":       {"spatial": True, "free": True, "prior": T(-1.98, 0.19), "init": -0.5},
-    "logsfr_ratios": {"spatial": True, "free": True, "prior": T(-5, 5)},
-    "dust2":         {"spatial": True, "free": True, "prior": T(0, 4), "init": 0.3},
-    "dust_index":    {"free": True, "prior": T(-1, 0.4), "init": -0.3},
-    "zred":          {"init": zred},
-}
-spatial_priors = [ContinuityPrior(pixel_sigma={"logmass": 0.1, "logzsol": 0.05,
-                                               "logsfr_ratios": 0.14})]
-model = Model(sm, params_emu, grid, spatial_priors=spatial_priors)
-```
-
-The network already contains the nebular continuum, so only `NebularLines` is added. `max_resolution=500` bins the emulator output to R ≤ 500, which changes broadband photometry by less than 0.005 mag. The whole Prospector-α set-up on the emulator is `presets.prospector_alpha(zred, backend="speculator", speculator_dir=MODEL_DIR)`.
-
-The set-ups of sections 3, 4 and 8 work the same way with the emulator in place of `SSPStars` (and without `NebularContinuum`), with one caveat for the mid-IR: the emulator's wavelength grid ends at 30 µm in the rest frame, so a band redward of 30 µm × (1 + z) sees no model flux at all. Leave such bands out, or check that they fall inside the grid. The emulator's `wave_range` option, which trims the grid, should not be used together with `DustEmission`: the absorbed luminosity is integrated over the grid, and trimming the UV would lose most of it.
-
-### The emulator's own dust
-
-Earlier fits used the stock network with dust, dust emission and the torus built in. That set-up is still available, and with `NebularLines` it now has emission lines:
-
-```python
-sm = ModelComponents([SpeculatorContinuum(MODEL_DIR, max_resolution=500),
-                    NebularLines(),
-                    DustAttenuation("kc13")],
-                   param_ties={"gas_logz": "logzsol"})
-```
-
-Here `dust2` (which has no default in this mode, so it needs an `init` or a prior), `dust_index`, `dust_ratio`, `fagn` and `agn_tau` go into the network, and `DustAttenuation` applies the same values to the lines only. Their training ranges are then hard limits: `dust2` 0–4, `dust_index` −1–0.4, `dust_ratio` 0–2, `fagn` 1e-5–3, `agn_tau` 5–150. Starting values have to sit inside them, e.g. `fagn` at 1e-3 with `T(1e-5, 3)`. The IR spectrum is whatever the network learned; the intrinsic set-up above follows FSPS much more closely in the mid-IR.
-
-A legacy `JaxSpeculatorBasis` can still be passed as `sps`; it behaves like this set-up without `NebularLines`. Fits made with it before this version are not directly comparable to new ones: it used to multiply `logzsol` and `gas_logz` by ln 10 before they entered the network, so those fits used more extreme metallicities than their parameter values say. Older versions of the code also had the flux normalisation wrong (see [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md#behaviour-changes-for-existing-code)).
-
-## 7. Other ways to link parameters
+## 6. Other ways to link parameters
 
 A tie can be any function of the other parameters, for example a fixed offset between gas-phase and stellar metallicity:
 
@@ -395,7 +348,7 @@ sm = ModelComponents([SSPStars(basis="ssp", sfh=DelayedTauSFH(), max_resolution=
 
 `log_sfr_young` (log10 M⊙/yr) is then an ordinary parameter that can be spatial and free. See [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md#untying-a-link) for scoping such links to a single component.
 
-## 8. A type-1 AGN: broad lines and the broad-line region
+## 7. A type-1 AGN: broad lines and the broad-line region
 
 A nucleus with broad lines also shows the broad-line region's Balmer continuum and Fe II. Normalised absolutely to the disk, the disk luminosity is the one spatial AGN amplitude, and everything else scales with it:
 
@@ -429,7 +382,7 @@ The broad and narrow Hβ normalisations are separate shared parameters, so their
 
 Two copies of any component can have separate parameters with `rename_params`, e.g. separate UV and optical Fe II amplitudes: `AGNFeII("feii_opt", channel="agn_feii_opt", name="agn_feii_opt").rename_params({"log_lfeii_to_l5500": "log_lfeii_opt_to_l5500"})`.
 
-## 9. Your own spatial prior
+## 8. Your own spatial prior
 
 A spatial prior is a subclass of `spased.priors.SpatialPrior` with a `log_prior` method written in JAX. For example, a linear radial metallicity gradient with scatter:
 
@@ -458,7 +411,7 @@ model = Model(sm, params, grid, spatial_priors=spatial_priors)
 
 `parameter_names` lets the model check that no map has two spatial priors (here `logzsol` is left out of the continuity prior for that reason). A prior without an exact sampler is moved from the replica-exchange reference into the tempered part automatically. To add it to the library, put it in `spased/priors/<name>_prior.py` and export it from `spased/priors/__init__.py`, next to `continuity_prior.py` and `radial_prior.py`.
 
-## 10. Working with the results
+## 9. Working with the results
 
 ### Parameter maps from the samples
 
@@ -511,7 +464,7 @@ ssfr_100 = weighted_quantile(mean_sfr(0.1) / 10**logmass, [0.5], w)[0]
 
 This is the analytic integral (the built-in report quantity `delayed_tau_sfr(100)` sums it over the pixels); the model integrates the same SFH on a fine time grid, which agrees with it closely. The SFR the model itself uses for the nebular emission, the mean over 0–10 and 10–20 Myr, is the quantity `stellar.sfr_young` (see [below](#spectra-and-derived-quantities-of-the-pixels)).
 
-With a continuity SFH (section 5 or 6), the SFR in each age bin follows from `logmass` and `logsfr_ratios`, through the same functions the model uses:
+With a continuity SFH (section 5), the SFR in each age bin follows from `logmass` and `logsfr_ratios`, through the same functions the model uses:
 
 ```python
 from spased.spectral import zred_to_agebins, continuity_ln_sfrs
@@ -585,11 +538,11 @@ plot_sed_breakdown(ap, components=["SSPStars", "NebularLines", "NebularContinuum
 
 `ap["spectrum"]` (= `ap["total"]`) is the model spectrum summed over the model pixels in the circle, with no PSF, split into the model's emitters (which add up to the total); its filter projection is `ap["phot_intrinsic"]`. `ap["phot_model"]` is the same aperture on each band's model image on its observed pixels (PSF and pixel integration applied), so it compares directly with `phot_obs`; for an aperture that contains the PSF's spread the two model photometries agree closely. Emission lines are drawn into the wavelength bins of the model for display; the photometry projects them exactly as the fit does (a broad line near a filter edge is integrated against the transmission), so it agrees with the likelihood. For posterior draws, predict one draw at a time and keep only its SEDs (a prediction holds every pixel's spectrum).
 
-## 11. Speed
+## 10. Speed
 
 A few settings make most of the difference:
 
-- `max_resolution=500` on the stellar component, `SSPStars` or the emulator. The FSPS optical spectra and the emulator's optical network are sampled far more finely than photometry needs, and the cost of the stellar component grows with the number of wavelengths.
+- `max_resolution=500` on the stellar component, `SSPStars`. The FSPS optical spectra are sampled far more finely than photometry needs, and the cost of the stellar component grows with the number of wavelengths.
 - A model grid no finer than about half the PSF FWHM. Cost and the number of parameters both scale with the number of model pixels.
 - Only the modules the data can see. Every continuum channel (young and old stars, nebular continuum, dust emission, torus, disk) is a full `n_pix × n_wave` array in the forward and backward pass; emission lines are cheap.
 - Small image cutouts. The PSF convolutions grow with the image size, and the largest images often dominate `profile_forward_model`.
@@ -597,4 +550,4 @@ A few settings make most of the difference:
 - The fast mass-matrix estimator. `estimate_gn_block_diag_imm_fast` (called by `prepare_sampling`) needs one backward pass per filter; its one-time spatial-response step can be made to use less memory with a smaller `w_chunk` (`prepare_sampling(..., gn_kwargs={"w_chunk": 128})`).
 - The number of long chains. Each NUTS iteration costs about as many gradients as the trajectory has steps (around 130 with the coarse correction), and chains run one after another on a GPU. Warm up every start, then run one long chain in each region found.
 
-Measured costs of the emulator set-ups are in [MODULAR_SPECTRAL_MODEL.md](MODULAR_SPECTRAL_MODEL.md#speed); `profile_forward_model` measures your own.
+`profile_forward_model` measures the cost of your own set-up.

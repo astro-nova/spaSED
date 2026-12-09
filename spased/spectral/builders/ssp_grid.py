@@ -27,10 +27,9 @@ except ImportError:                               # numpy < 2.0
 
 from .. import data
 from ..build_tables import _LSUN_FSPS, _HPLANCK_FSPS
+from ...sources.constants import lightspeed as C_AA_S     # AA/s
 
 __all__ = ["save_ssp_grid"]
-
-C_AA_S = 2.99792458e18                            # speed of light, AA/s
 
 
 def save_ssp_grid(name, wave, Z, ages_yr, spec, mass_surviving, *, zsol, imf_type,

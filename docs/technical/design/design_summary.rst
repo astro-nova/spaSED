@@ -38,14 +38,9 @@ The spectral model
   (:doc:`/technical/model/spectral_model`)
 * **One code path for numpy and JAX**, with full-precision matrix products.
   (:doc:`/technical/model/spectral_model`)
-* **Emulator conventions verified against FSPS**: output
-  :math:`\ln L_\nu + 29.81` for 1 M☉ at 10 pc, metallicities in log10.
-  (:doc:`/technical/model/stellar_emulator`)
-* **An intrinsic mode with an exact split at 10 Myr**, so birth-cloud dust
-  reaches only the young stars, and network errors land in the old part.
-  (:doc:`/technical/model/stellar_emulator`)
-* **Output binning folded into the PCA basis** (``max_resolution``), a free
-  speed-up of several times for photometry. (:doc:`/technical/model/stellar_emulator`)
+* **Exact FSPS stellar spectra** from precomputed tables, with any star
+  formation history and the split at 10 Myr for birth-cloud dust.
+  (:doc:`/technical/model/stellar_population`)
 * **Nebular emission tied to the SFH** of the last 20 Myr and the stellar
   metallicity, through FSPS/Cloudy tables integrated per unit SFR.
   (:doc:`/technical/model/emission`)
@@ -56,7 +51,7 @@ The posterior
 ~~~~~~~~~~~~~
 
 * **An independent Gaussian likelihood** with an optional fractional error
-  floor representing the emulator's accuracy, and the constant normalisation
+  floor representing the model's systematic accuracy, and the constant normalisation
   omitted. (:doc:`/technical/observations/likelihood`)
 * **Full, normalised densities for an allow-list of priors**, with unknown
   priors refused rather than treated as flat. (:doc:`/technical/initialization/priors`)
@@ -113,9 +108,9 @@ A methods section can follow the path of the technical summary:
    flux normalisation, the photon-counting filter projection of continuum and
    lines, the PSF convolution on the model grid and the exact resampling to
    each band.
-3. **The spectral model.** The emulator (Alsing et al. 2020) of Prospector-α,
-   its intrinsic mode and the young/old split, and the modules used, with their
-   free and fixed parameters and their ties.
+3. **The spectral model.** The stellar population (FSPS tables, IMF,
+   isochrones, SFH), and the modules used, with their free and fixed
+   parameters and their ties.
 4. **Priors.** The parameter priors and their ranges, the GMRF strengths with
    the neighbour step each implies, and the radial AGN prior if used.
 5. **Inference.** Describe how the integrated fit supplied the starting
@@ -159,9 +154,6 @@ References
 The annotated :doc:`references` provides links to the original spectral
 physics papers and explains which parts of each model are implemented here.
 
-* Alsing, J., Peiris, H., Leja, J., et al. 2020, *ApJS*, 249, 5. SPECULATOR:
-  Emulating Stellar Population Synthesis for Fast and Accurate Galaxy Spectra
-  and Photometry.
 * Bell, E. F., McIntosh, D. H., Katz, N., & Weinberg, M. D. 2003, *ApJS*, 149,
   289. The Optical and Near-Infrared Properties of Galaxies. I.
 * Beskos, A., Pillai, N., Roberts, G., Sanz-Serna, J.-M., & Stuart, A. 2013,

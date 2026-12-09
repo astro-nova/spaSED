@@ -48,12 +48,12 @@ class NoiseModel:
         # Compute likelihood
         if (self.f_outlier == 0.0):
             # Let the noise model do it
-            lnp = self.lnlikelihood(pred[obs.mask], obs.flux[obs.mask])
+            lnp = self.lnlikelihood(pred[obs.good], obs.flux[obs.good])
             return lnp
         elif self.f_outlier > 0:
             # Use the noise model variance, but otherwise compute on our own
             assert self.Sigma.ndim == 1, "Outlier modeling only available for uncorrelated errors"
-            delta = obs.flux[obs.mask] - pred[obs.mask]
+            delta = obs.flux[obs.good] - pred[obs.good]
             var = self.Sigma
             lnp = -0.5*((delta**2 / var) + np.log(2*np.pi*var))
             var_bad = var * (self.n_sigma_outlier**2)
@@ -65,7 +65,7 @@ class NoiseModel:
 
     def populate_vectors(self, obs, vectors={}):
         # update vectors
-        vectors["mask"] = obs.mask
+        vectors["mask"] = obs.good
         vectors["wavelength"] = obs.wavelength
         vectors["uncertainty"] = obs.uncertainty
         vectors["flux"] = obs.flux

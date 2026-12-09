@@ -226,8 +226,7 @@ can supply a spatial field from shared source parameters.
          time.
       :param observations: The :py:class:`~spased.observation.ObservationSet`
          (prepared on the model grid here).
-      :param sps: Default the model's own components; a legacy emulator
-         basis gives the total only.
+      :param sps: Default the model's own components.
       :param bool component_breakdown: Keep each emitting component's spectra
          and images; default False: only the totals (less memory).
       :param bool include_dustfree: Also keep every spectrum without dust
@@ -313,7 +312,7 @@ can supply a spatial field from shared source parameters.
 
    Bounded least-squares fit of a 2D Sérsic profile.
 
-   :param mask: ``True`` = good pixel (the internal convention).
+   :param mask: ``True`` = excluded pixel.
    :returns: ``(params, model_image)``, with ``params`` holding ``I_e``,
       ``r_e``, ``n``, ``x0``, ``y0``, ``ellip`` and ``theta``.
 

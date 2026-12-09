@@ -52,8 +52,8 @@ table is built and registered on the spot; if it is not installed (say, on a
 GPU node), the error message gives the command to run elsewhere.
 ``auto_build=False`` forbids building.
 
-The small tables used by the other components (young stars, dust emission
-templates, the AGN torus, and the nebular tables matching the emulator) ship
+The small tables used by the other components (dust emission templates, the
+AGN torus, and the default nebular tables) ship
 with the package in ``spased/spectral/data/``. Rebuilding them, for example
 for another IMF, uses ``scripts/build_spectral_tables.py``
 (:doc:`/technical/model/emission`).

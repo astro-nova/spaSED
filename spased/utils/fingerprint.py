@@ -191,8 +191,10 @@ def observations_fingerprint(observations):
     PSFs, filters, scales and offsets."""
     parts = []
     for o in observations:
+        # "mask" hashes the good pixels, as before 2026-12-09 when ImageObservation.mask
+        # meant True = good, so that existing stage records keep their fingerprints
         parts.append({"flux": np.asarray(o.flux), "unc": np.asarray(o.uncertainty),
-                      "mask": np.asarray(o.mask), "psf": np.asarray(o.psf),
+                      "mask": np.asarray(o.good), "psf": np.asarray(o.psf),
                       "wave": np.asarray(o._filter.wavelength),
                       "trans": np.asarray(o._filter.transmission),
                       "scales": (o.pixel_scale, o.model_pixel_scale),

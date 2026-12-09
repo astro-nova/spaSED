@@ -6,25 +6,22 @@ The spectrum of each model pixel is computed by a
 :py:mod:`spased.spectral`). This page describes its design: the kinds of
 components, how they exchange information, how a model is assembled and
 evaluated, and the conventions that every component follows. The physics of
-the individual components is in :doc:`stellar_emulator` and :doc:`emission`.
+the individual components is in :doc:`stellar_population` and :doc:`emission`.
 
 Motivation
 ----------
 
-A neural emulator of a full stellar population synthesis model, such as the
-speculator networks of the Prospector-α model (Alsing et al. 2020), is fast and
-differentiable, but it fixes the physics it was trained on: the dust curve,
-the dust emission, the AGN model and the nebular treatment are all baked into
-the network, and anything that was left out (the stock networks have no
-emission lines) cannot be added. The parts of a galaxy spectrum that are hard
-to emulate, however, are the stellar templates; dust attenuation, dust
-emission, nebular emission and AGN templates are cheap to compute exactly
-from small tables and analytic curves.
+A full stellar population synthesis model with everything included (dust,
+dust emission, nebular emission, an AGN) fixes all of that physics at once.
+The expensive part of a galaxy spectrum, however, is the stellar population;
+dust attenuation, dust emission, nebular emission and AGN templates are cheap
+to compute exactly from small tables and analytic curves.
 
-The spectral model is built around that division. The emulator provides only
-the dust-free stellar spectrum, and everything else is computed by separate
+The spectral model is built around that division. The stellar component
+provides only the dust-free stellar spectrum, from precomputed FSPS tables,
+and everything else is computed by separate
 modules, each with its own parameters, that can be combined, replaced or
-extended without retraining a network. Modules are linked by physical
+extended independently. Modules are linked by physical
 quantities rather than by hard-coded dependencies, so that, for example, the
 nebular lines follow the star formation rate of whatever stellar population is
 in use, and the dust emission re-radiates whatever the dust stage absorbed.
@@ -39,7 +36,7 @@ rest-frame :math:`L_\nu` on the model's wavelength grid, shape
 :math:`(n_{\rm pix}, n_\lambda)`; a line channel holds line luminosities, shape
 :math:`(n_{\rm pix}, n_{\rm lines})`, on the emitter's own line list. Each
 channel carries a flag saying whether dust has already been applied by the
-emitter. Examples are the stellar emulator (channels ``stellar_young`` and
+emitter. Examples are the stars, ``SSPStars`` (channels ``stellar_young`` and
 ``stellar_old``), the nebular lines (``neb_young``, ``neb_old``), the torus
 (``agn_torus``) and the dust emission (``dust_emission``).
 
@@ -99,8 +96,8 @@ name (equality, pixel by pixel) or a function ``f(p, xp)``. Tied parameters are
 removed from the model's parameter list and computed from the others before
 any component runs, so every component that reads them sees the same tied
 value; setting a tied parameter raises an error. The usual tie is
-``gas_logz = logzsol``, which makes the emulator input, the young/old split
-and the nebular lines all use the stellar metallicity for the gas.
+``gas_logz = logzsol``, which makes the nebular lines and continuum use the
+stellar metallicity for the gas.
 
 Quantities and how they are resolved
 ------------------------------------
@@ -129,23 +126,23 @@ component and the quantity. The quantities used by the shipped components are:
      - Consumers
    * - ``sfr_young``
      - M☉/yr, :math:`(n_{\rm pix}, 2)`: mean SFR in [0, 10) and [10, 20) Myr
-     - the stellar emulator's SFH
-     - ``NebularLines``, ``NebularContinuum``, ``YoungStars``
+     - ``SSPStars`` (its SFH)
+     - ``NebularLines``, ``NebularContinuum``
    * - ``logzsol``
      - log10 Z\ :sub:`*`/Z☉
-     - the stellar emulator
-     - the nebular modules (through the ionising photon rate), ``YoungStars``
+     - ``SSPStars``
+     - the nebular modules (through the ionising photon rate)
    * - ``mass_formed``
      - M☉
-     - the stellar emulator
+     - ``SSPStars``
      - ``AGNLines("mass")``
    * - ``L_bol_star``
      - L☉, bolometric luminosity of the dust-free stars
-     - the intrinsic stellar emulator
+     - ``SSPStars``
      - ``AGNTorus("fagn")``
    * - ``ln_L5500``, ``ln_L5500_intrinsic``
      - ln L☉/Hz at 5500 Å, as emitted and de-reddened
-     - the stellar emulator
+     - ``SSPStars``
      - ``AGNDisk("galaxy_5500")``
    * - ``agn_log_l5500``
      - log10 λL\ :sub:`λ`\ (5500 Å)/L☉ of the disk
@@ -160,10 +157,6 @@ component and the quantity. The quantities used by the shipped components are:
        :math:`(n_{\rm pix}, n_\lambda)`
      - ``DustAttenuation``
      - ``DustEmission`` (self-absorption)
-   * - ``L_bol_young``
-     - L☉ of the stars younger than 10 Myr
-     - ``YoungStars``
-     - available for a user tie
    * - ``log_dust_mass``
      - log10 M☉
      - ``DustEmission``
@@ -173,8 +166,8 @@ Each provider is told which of its quantities are actually consumed, so that
 expensive ones, such as the absorbed luminosity, are only computed when some
 component needs them.
 
-The same mechanism is what makes the model adaptable. Replacing the emulator
-by a network trained on a different SFH only requires that it provide
+The same mechanism is what makes the model adaptable. Replacing the stellar
+component by one with a different SFH only requires that it provide
 ``sfr_young``; decoupling the nebular emission from the stellar SFH is a
 ``param_quantity`` and a tie; giving the nebular lines their own metallicity
 is a scoped tie. None of this touches the components themselves.
@@ -246,9 +239,6 @@ helpers make this safe:
 * ``matmul(a, b, xp)`` performs matrix products at full float32 precision on
   JAX (see :doc:`/technical/precision`).
 
-There is no dependency on TensorFlow: the emulator's weights are read from
-their pickles and the network is evaluated with ``xp`` operations.
-
 Describing a model
 ------------------
 
@@ -267,9 +257,8 @@ Extending the model
 A new mechanism is a component class (an example is given in
 :doc:`/guide/spectral/index`). The same interface covers larger changes.
 To use a population synthesis code other than FSPS, for example Bagpipes, one
-would train a network on its dust-free stellar spectra and load it with
-``SpeculatorContinuum(model_dir, inputs=[...], output_units=..., sfh=fn,
-attenuated=False)``, map Bagpipes' dust parameters to the attenuation stage
+would write a stellar emitter on its dust-free SSP tables (as
+:py:class:`~spased.spectral.SSPStars` does for FSPS), map Bagpipes' dust parameters to the attenuation stage
 with a :py:class:`~spased.spectral.Derived` component, add its dust curve to
 ``CURVES``, and give ``NebularLines`` a table in the same format built from
 Bagpipes' Cloudy grids.

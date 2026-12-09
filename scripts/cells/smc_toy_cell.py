@@ -89,7 +89,7 @@ qs = [q for q in resolve_quantities(model, None, verbose=False)
       if not (q.name.startswith("mw_") and q.name[3:] in TRUTH_SHARED)]   # the shared values again
 x_true = evaluate_quantities(model, qs, theta_true[None])[0]
 obs_p = prepared.observations
-good = [np.asarray(o.mask, bool) for o in obs_p]
+good = [np.asarray(o.good, bool) for o in obs_p]
 
 
 def chi2(images):

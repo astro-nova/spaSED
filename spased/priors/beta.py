@@ -49,7 +49,7 @@ except ImportError:
     from scipy.integrate import simps as simpson
 from scipy.interpolate import interp1d
 from scipy.stats import t
-from astropy.cosmology import WMAP9 as cosmo
+from ..utils.cosmology import COSMOLOGY as cosmo
 import astropy.units as u
 
 from . import distributions as priors

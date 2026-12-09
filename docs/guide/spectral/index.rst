@@ -62,9 +62,6 @@ constructor with parameter settings.
    * - :doc:`ssp/index`
      - stars from exact FSPS spectra, with a choice of nine star formation
        histories
-   * - :doc:`emulator/index`
-     - stars from the speculator neural-network emulator, with a continuity
-       star formation history
    * - :doc:`nebular/index`
      - emission lines and continuum of gas ionised by young stars
    * - :doc:`dust_attenuation/index`
@@ -91,8 +88,8 @@ of its parameters, the physics with references, and a figure.
    **The parameter tables.** *Default* is the value a parameter takes when it
    is neither fitted nor set; it is a starting point of the computation, not a
    prior. *Suggested prior* stays inside the range where the model is defined
-   (the emulator's training range, or the grid of a data table, outside which
-   the model stops changing and its gradient is zero); where neither applies
+   (the grid of a data table, outside which the model stops changing and its
+   gradient is zero); where neither applies
    it is marked *illustrative*, to be adapted to your data. Absolute
    luminosities are per model pixel and depend on the grid. *Usually* is the
    common choice: *spatial* (one value per pixel), *shared* (one value for the
@@ -102,7 +99,6 @@ of its parameters, the physics with references, and a figure.
    :hidden:
 
    ssp/index
-   emulator/index
    nebular/index
    dust_attenuation/index
    dust_emission/index
@@ -117,8 +113,8 @@ Reading ``describe()``
 
 :py:meth:`~spased.spectral.ModelComponents.describe` prints how the components
 are linked and lists every parameter with its default. It is worth reading
-once for every new set-up. For a model with the emulator it looks like this
-(abridged):
+once for every new set-up. For stars, nebular lines and dust it looks like
+this (abridged):
 
 .. code-block:: text
 
@@ -145,7 +141,7 @@ once for every new set-up. For a model with the emulator it looks like this
      ...
 
    Tied parameters (param_ties):
-     gas_logz         <- logzsol : stellar, nebular_lines
+     gas_logz         <- logzsol : nebular_lines
 
 *Channels* are the named pieces of the spectrum each emitter produces; dust
 screens are assigned per channel. Adding a component does not make its
@@ -166,7 +162,7 @@ emission you need to explain:
    * - Your data
      - Components
    * - Rest-frame UV to near-IR
-     - stars (:doc:`ssp/index` or :doc:`emulator/index`), :doc:`nebular/index`,
+     - stars (:doc:`ssp/index`), :doc:`nebular/index`,
        :doc:`dust_attenuation/index`
    * - Bands in the rest-frame mid- or far-IR (WISE W3/W4, MIPS 24 µm, ...)
      - add :doc:`dust_emission/index`
@@ -181,14 +177,10 @@ the residual images and aperture SEDs, and then add the infrared or nuclear
 components the data can constrain. Every continuum channel costs time in each
 gradient, so leave out components no band can see.
 
-Avoid counting the same emission twice:
-
-* The emulator includes the nebular continuum; do not add
-  ``NebularContinuum`` to it (``SSPStars`` needs it).
-* The emulator as trained also includes dust emission and the torus; do not
-  add ``DustEmission`` or ``AGNTorus`` to it.
-* Nebular lines and the AGN disk, lines and broad-line-region continua are
-  separate from every stellar component.
+Each kind of emission comes from one component only: ``SSPStars`` is the
+stars alone (add ``NebularLines`` and ``NebularContinuum`` for the gas they
+ionise), and the AGN disk, lines and broad-line-region continua are separate
+from the stars.
 
 Looking at a spectral model on its own
 --------------------------------------

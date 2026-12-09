@@ -50,9 +50,7 @@ Screen parameters
 For example, set ``dust2`` to 0.5 and leave ``dust_ratio`` at 1. Older
 stars see the diffuse layer alone. Young stars (normally younger than
 10 Myr) see an additional birth-cloud depth of 0.5 at V. To give both ages
-one common foreground screen, fix ``dust_ratio`` at zero. An intrinsic
-stellar emulator that supplies a single unsplit channel follows the diffuse
-path at all ages.
+one common foreground screen, fix ``dust_ratio`` at zero.
 
 Choosing a :doc:`diffuse curve <curves>` sets the shape of the diffuse layer.
 For example, ``dust_index`` tilts a KC13 diffuse curve. The birth cloud keeps

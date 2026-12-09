@@ -2,8 +2,8 @@ Stellar populations: SSP grid
 =============================
 
 :py:class:`~spased.spectral.SSPStars` computes the stellar continuum as a
-weighted sum of FSPS spectra stored in a table: one matrix product per pixel,
-with no emulator error and no training range. The weights come from the star
+weighted sum of FSPS spectra stored in a table: one matrix product per
+pixel. The weights come from the star
 formation history and the metallicity. Any of the histories below can be
 used, and all of their parameters can be spatial, shared or fixed like any
 other.
@@ -369,5 +369,5 @@ Presets
 Prospector-α model on this emitter (:doc:`/guide/spectral/presets`).
 
 How the tables are built and the sums are computed:
-:doc:`/technical/model/stellar_emulator` (populations and SFH) and
+:doc:`/technical/model/stellar_population` (populations and SFH) and
 :doc:`/technical/model/emission` (the data tables).

@@ -54,7 +54,7 @@ def _band_items(source):
         from ..observation.observation_set import _psf_moments
         for o in source:
             items.append({"name": getattr(o, "name", o.filter_name), "flux": np.asarray(o.flux),
-                          "sigma": np.asarray(o.uncertainty), "excluded": ~np.asarray(o.mask),
+                          "sigma": np.asarray(o.uncertainty), "excluded": np.asarray(o.mask),
                           "psf": np.asarray(o.psf), "psf_scale": o.model_pixel_scale,
                           "psf_shape": _psf_moments(o.psf, o.model_pixel_scale)[1],
                           "pixel_scale": o.pixel_scale,
@@ -146,8 +146,8 @@ def plot_thumbnails(obs: "ObservationSet", subplot_size=2, vmin_mags=24.1, vmax_
         axs[1,i].text(0.97, 0.01, f'{band["pixel_scale"]:0.2f} arcsec/px',
                       transform=axs[1,i].transAxes, color='k', size=12, ha='right', va='bottom')
         if obs.zred is not None:
-            from astropy.cosmology import WMAP9 as cosmo
-            kpc_arcsec = 1/cosmo.arcsec_per_kpc_proper(obs.zred).value
+            from ..utils.cosmology import COSMOLOGY
+            kpc_arcsec = 1/COSMOLOGY.arcsec_per_kpc_proper(obs.zred).value
             axs[1,i].text(0.97, 0.11, f'{kpc_arcsec*band["pixel_scale"]:0.2f} kpc/px',
                           transform=axs[1,i].transAxes, color='k', size=12, ha='right', va='bottom')
     for ax in axs.flatten():

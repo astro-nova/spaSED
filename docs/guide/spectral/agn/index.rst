@@ -88,8 +88,8 @@ following it through shared ratios:
 .. code-block:: python
 
    sm = ModelComponents(
-       [SpeculatorContinuum(MODEL_DIR, intrinsic=True, max_resolution=500),
-        NebularLines(),
+       [SSPStars(basis="ssp", sfh=DelayedTauSFH()),
+        NebularLines(), NebularContinuum(),
         AGNDisk(),                             # log_lagn_5500: lambda L_lambda(5500 A) [Lsun]
         AGNLines(normalization="disk"),        # narrow: log_hbeta_to_l5500
         AGNBroadLines(),                       # broad: log_lhbeta_broad_to_l5500, agn_blr_fwhm

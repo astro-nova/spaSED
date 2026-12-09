@@ -1,4 +1,4 @@
-"""Named model configurations ("use it like Prospector").
+"""Named model configurations.
 
 A preset returns ``(ModelComponents, shared_config, spatial_config)``, ready
 for ``Model.from_configs(shared, spatial, grid, components=sm)``.  Only what is listed in each
@@ -41,8 +41,7 @@ def _default_free():
             "dust_ratio": priors.ClippedNormal(mean=1.0, sigma=0.3, mini=0.0, maxi=2.0)}
 
 
-def prospector_alpha(zred, backend="fsps_bins", table=None, nebular="auto",
-                     speculator_dir=None, max_resolution=500, agn=True,
+def prospector_alpha(zred, table=None, nebular="auto", max_resolution=500, agn=True,
                      spatial=_DEFAULT_SPATIAL, free=None, init=None, expect=None,
                      sps_kwargs=None, auto_build=True):
     """Prospector-alpha (Leja et al. 2019) physics on the spaSED forward model.
@@ -57,12 +56,10 @@ def prospector_alpha(zred, backend="fsps_bins", table=None, nebular="auto",
     ----------
     zred : float
         Scene redshift (fixed; the bins depend on it).
-    backend : {"fsps_bins", "speculator"}
-        ``fsps_bins``: :class:`~spased.spectral.ssp.SSPStars` on the FSPS
-        bin basis for ``zred`` (built by
-        ``builders.fsps.build_all_prospector_alpha``) + FSPS nebular lines and
-        continuum.  ``speculator``: the stock networks in intrinsic mode
-        (they include the nebular continuum) + FSPS nebular lines.
+    The stars are :class:`~spased.spectral.ssp.SSPStars` on the FSPS bin
+    basis for ``zred`` (built by ``builders.fsps.build_all_prospector_alpha``),
+    with FSPS nebular lines and continuum.
+
     table : str, optional
         Bin-basis name; default: the basis for Prospector-alpha bins at ``zred``
         found in ``$SPASED_DATA/index.json`` (built on a miss if ``auto_build``).
@@ -75,8 +72,6 @@ def prospector_alpha(zred, backend="fsps_bins", table=None, nebular="auto",
         FSPS parameters of the tables (default Chabrier, ``imf_type=1``).
     auto_build : bool
         Build missing tables (needs python-fsps and ``$SPS_HOME``).
-    speculator_dir : str
-        Required for ``backend="speculator"``.
     max_resolution : float or None
         Spectral binning of the stellar model (photometry only).
     spatial, free, init
@@ -86,24 +81,13 @@ def prospector_alpha(zred, backend="fsps_bins", table=None, nebular="auto",
         Required table meta; default :data:`PROSPECTOR_ALPHA_EXPECT`.
     """
     neb_paths = _nebular_paths(nebular, sps_kwargs, auto_build)
-    if backend == "fsps_bins":
-        from .ssp import SSPStars
-        stars = SSPStars(table, basis="bins", zred=zred, sps_kwargs=sps_kwargs,
-                         auto_build=auto_build, max_resolution=max_resolution,
-                         expect=PROSPECTOR_ALPHA_EXPECT if expect is None else expect)
-        neb = [NebularLines(table=neb_paths["lines"]),
-               NebularContinuum(table=neb_paths["cont"])]
-    elif backend == "speculator":
-        from .speculator import SpeculatorContinuum
-        if speculator_dir is None:
-            raise ValueError("backend='speculator' needs speculator_dir")
-        stars = SpeculatorContinuum(speculator_dir, intrinsic=True,
-                                    max_resolution=max_resolution)
-        neb = [NebularLines(table=neb_paths["lines"])]
-    else:
-        raise ValueError("backend must be 'fsps_bins' or 'speculator'")
-
-    comps = [stars] + neb + [DustAttenuation("kc13"), DustEmission()]
+    from .ssp import SSPStars
+    stars = SSPStars(table, basis="bins", zred=zred, sps_kwargs=sps_kwargs,
+                     auto_build=auto_build, max_resolution=max_resolution,
+                     expect=PROSPECTOR_ALPHA_EXPECT if expect is None else expect)
+    comps = [stars, NebularLines(table=neb_paths["lines"]),
+             NebularContinuum(table=neb_paths["cont"]),
+             DustAttenuation("kc13"), DustEmission()]
     if agn:
         comps.append(AGNTorus("fagn"))
     sm = ModelComponents(comps, param_ties={"gas_logz": "logzsol"})

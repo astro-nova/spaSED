@@ -5,7 +5,7 @@ The spectral model
 
 Everything on this page is importable from ``spased.spectral``. The
 components are described in :doc:`/guide/spectral/index`, their physics
-in :doc:`/technical/model/stellar_emulator` and :doc:`/technical/model/emission`, and the
+in :doc:`/technical/model/stellar_population` and :doc:`/technical/model/emission`, and the
 framework in :doc:`/technical/model/spectral_model`.
 The :doc:`/guide/spectral/index` pages describe constructor options,
 parameter ranges and fitting choices for each component.
@@ -26,7 +26,7 @@ The model
       ``{name: other_name}`` or ``{name: f(p, xp)}``; tied parameters are
       removed from the model's parameters.
    :param wave: Rest-frame wavelength grid in Å; by default that of the first
-      component that defines one (the emulator).
+      component that defines one (the stars).
    :param backend: Default array backend of :py:meth:`evaluate`,
       ``"numpy"`` or ``"jax"``.
    :raises ValueError: for unresolvable quantities, inconsistent parameter
@@ -138,60 +138,6 @@ The model
    .. py:attribute:: quantities
 
       All provided quantities, keyed ``"<component>.<quantity>"``.
-
-.. py:function:: as_spectral_model(sps, backend=None)
-
-   Return ``sps`` if it is a :py:class:`ModelComponents`, or wrap a legacy
-   emulator basis in one.
-
-Stellar emission
-----------------
-
-.. py:class:: SpeculatorContinuum(model_dir=None, inputs=None, n_inputs=14, output_units="ln_maggies_10pc", submodels=SUBMODELS, wave_range=None, mass_param="auto", sfh="continuity_zred", baked_dust_curve="kc13", attenuated=True, channel="stellar", forward=None, wave=None, intrinsic=False, young_split=True, young_table=None, nebular_continuum_table=None, fixed_inputs=None, max_resolution=None, name="stellar")
-
-   The stellar continuum from speculator networks (emitter).
-
-   :param str model_dir: Directory containing the sub-network folders
-      (``100_400``, ``400_1100``, ``1100_30000``), each with ``model.pkl``.
-   :param inputs: A list of ``EmulatorInput`` mapping parameters to network
-      inputs; default ``PROSPECTOR_ALPHA_INPUTS``.
-   :param output_units: ``"ln_maggies_10pc"`` (the stock networks),
-      ``"ln_Lnu"`` or ``"ln_Llambda"``, per M☉ formed.
-   :param wave_range: Keep only rest wavelengths in ``(lo, hi)`` Å.
-   :param mass_param: ``"auto"`` (``logmass`` or ``mass``), ``"logmass"`` or
-      ``"mass"``.
-   :param sfh: ``"continuity_zred"``, a callable ``f(p, xp)`` returning
-      ``sfr_young``, or None.
-   :param bool attenuated: Whether the network output includes dust.
-   :param bool intrinsic: Pin the dust and torus inputs to zero and provide
-      the dust-free stars only.
-   :param bool young_split: With ``intrinsic``, split into ``stellar_young``
-      and ``stellar_old`` at 10 Myr.
-   :param dict fixed_inputs: Network inputs pinned to constants.
-   :param float max_resolution: Bin the output to bins no narrower than
-      :math:`\lambda/R`, folded into the PCA basis.
-
-   Channels: ``stellar``, or ``stellar_young`` and ``stellar_old`` (intrinsic
-   with split), or ``stellar_nosplit``. Provides ``mass_formed``,
-   ``ln_L5500``, ``ln_L5500_intrinsic``, ``logzsol``, ``sfr_young`` and, in
-   intrinsic mode, ``L_bol_star``.
-
-   .. py:method:: from_basis(basis, **kwargs)
-      :classmethod:
-
-      Wrap a legacy ``JaxSpeculatorBasis`` with its own forward pass.
-
-.. py:class:: YoungStars(table=None, channel="stellar_young", name="young_stars")
-
-   Stars younger than 10 Myr, :math:`\mathrm{SFR}_{[0,10)} \times Y(\lambda;
-   Z_*)`, from an FSPS table (emitter). Requires ``sfr_young`` and
-   ``logzsol``; provides ``L_bol_young``.
-
-.. py:class:: ContinuitySFH(nbins=7, agebins="zred", name="continuity_sfh")
-
-   A derived component providing ``sfr_young`` and ``mass_formed`` from
-   ``logmass``, ``logsfr_ratios`` and ``zred``, for emitters that do not
-   provide them.
 
 Stars from FSPS tables
 ----------------------
@@ -307,7 +253,7 @@ Nebular emission
    :param lines: Keep only these FSPS line names.
    :param exclude: Drop these line names, e.g. ``["Ly-alpha 1215"]``.
    :param str gas_logz: Name of the gas-metallicity parameter, which can be
-      changed to decouple the lines from the emulator's ``gas_logz``.
+      changed to give the lines their own gas metallicity.
    :param str gas_logu: Name of the ionisation-parameter parameter.
 
 .. py:class:: NebularContinuum(table=None, gas_logz="gas_logz", gas_logu="gas_logu", gas_logu_default=-2.0, n_components=12, channels=("nebc_young", "nebc_old"), name="nebular_continuum")
@@ -557,45 +503,10 @@ Star formation history and cosmology
 
    Mean SFR in each window from piecewise-constant bin SFRs.
 
-.. py:function:: continuity_sfr_young(logmass, logsfr_ratios, zred, xp=numpy, agebins="zred", first_bins=PROSPECTOR_ALPHA_AGEBINS)
-
-   ``sfr_young``, shape ``(n_pix, 2)``, for a continuity SFH.
-
 .. py:data:: YOUNG_WINDOWS_YR
              PROSPECTOR_ALPHA_AGEBINS
 
    The windows [0, 10) and [10, 20) Myr, and the first two Prospector-α bins.
-
-.. py:function:: luminosity_distance_mpc(z, xp=numpy, n_steps=101)
-                 age_of_universe_yr(z, xp=numpy)
-
-   Flat ΛCDM (WMAP9) luminosity distance and age, written for numpy or JAX.
-
-The emulator's building blocks
-------------------------------
-
-.. py:data:: PROSPECTOR_ALPHA_INPUTS
-
-   The 14-input map of the stock networks, as ``EmulatorInput(name, index,
-   transform, default, units, doc)`` entries.
-
-.. py:data:: INTRINSIC_FIXED_INPUTS
-
-   The inputs pinned in intrinsic mode: ``dust2 = 0``, ``dust_index = 0``,
-   ``dust_ratio = 0``, ``fagn = 1e-5``, ``agn_tau = 20``.
-
-.. py:data:: LN_MAGGIES_10PC_OFFSET
-
-   :math:`\ln(L_\odot/(4\pi(10\,{\rm pc})^2)/3631\,{\rm Jy}) = 29.8117`, the
-   offset between the stock networks' output and :math:`\ln L_\nu`.
-
-.. py:function:: load_speculator_weights(filename)
-
-   Read a speculator ``model.pkl`` without TensorFlow.
-
-.. py:function:: speculator_forward(theta, w, xp)
-
-   The network's forward pass for any backend.
 
 Writing components
 ------------------
@@ -743,10 +654,9 @@ Presets (``spased.spectral.presets``)
 
 .. py:module:: spased.spectral.presets
 
-.. py:function:: prospector_alpha(zred, backend="fsps_bins", table=None, nebular="auto", speculator_dir=None, max_resolution=500, agn=True, spatial=..., free=None, init=None, expect=None, sps_kwargs=None, auto_build=True)
+.. py:function:: prospector_alpha(zred, table=None, nebular="auto", max_resolution=500, agn=True, spatial=..., free=None, init=None, expect=None, sps_kwargs=None, auto_build=True)
 
-   The Prospector-α model: ``(ModelComponents, shared_config, spatial_config)``.
-   ``backend`` is ``"fsps_bins"`` (FSPS tables) or ``"speculator"``;
-   ``nebular`` is ``"auto"`` (FSPS tables for this IMF), ``"shipped"`` or a
+   The Prospector-α model on the FSPS bin basis:
+   ``(ModelComponents, shared_config, spatial_config)``. ``nebular`` is ``"auto"`` (FSPS tables for this IMF), ``"shipped"`` or a
    table stem.
 

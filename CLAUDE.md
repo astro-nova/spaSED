@@ -62,6 +62,12 @@ Persistent rules:
 - One GPU job at a time, bounded screens first. Follow the plan's gates (thresholds
   set by the user) and compare samplers at matched wall time; both images are
   required before adoption.
+- No Prospector compatibility (user, 2026-12-09). The collaboration is over: deviate from
+  Prospector conventions, code and API shapes wherever a choice is arguably more correct
+  or makes the library more readable or convenient, and add no shims or re-exports for
+  Prospector users. Changes to the forward model's numbers still need the user's call on
+  timing relative to running experiments. Speculator support was dropped as legacy
+  (user, 2026-12-09); stars come from FSPS tables (`SSPStars`).
 - Do not require cold-chain convergence or proof that cold NUTS fails before
   pursuing global exploration. This does not waive the comparative kernel gates.
 - Benchmark rule (user, 2026-10-15): the AGN L/H residual branches and L/M/M′/H
@@ -78,26 +84,26 @@ A JAX-based framework originally developed from [Prospector](https://github.com/
 
 ## Architecture
 
-spaSED has its own scene model and modular `ModelComponents`, parameter bookkeeping (`ParameterLayout`, field-shaped parameters), and image noise model (`IndependentGaussian`). It retains Prospector-derived prior distributions and conventions. The upstream 1D models (`SpecModel`, `ProspectorParams`, emcee/dynesty fitting, results I/O) were retired on 2026-10-16 to `archive/legacy_1d/` (not packaged); `NoiseModel` stays only so pickled observations load. Prospector itself is not an installation dependency. The 2D forward model and fitting are **JAX-only**:
+spaSED has its own scene model and modular `ModelComponents`, parameter bookkeeping (`ParameterLayout`, field-shaped parameters), and image noise model (`IndependentGaussian`). It retains Prospector-derived prior distributions and conventions, inherited from the fork rather than chosen. The upstream 1D models (`SpecModel`, `ProspectorParams`, emcee/dynesty fitting, results I/O) were retired on 2026-10-16 to `archive/legacy_1d/` (not packaged); `NoiseModel` stays only so pickled observations load. Prospector itself is not an installation dependency. The 2D forward model and fitting are **JAX-only**:
 
 - **JAX** (`Model` + `ModelComponents`): forward model is `jit`/`grad` compatible; sampling is BlackJAX NUTS via `run_jax_nuts`.
 
-The old numpy 2D backend (`SceneModel` + numpy `SpeculatorBasis`, for emcee/dynesty) was **removed** — it duplicated the forward model, only worked on small grids, and was never used in practice.
+The old numpy 2D backend (`SceneModel` + numpy `SpeculatorBasis`, for emcee/dynesty) was **removed** — it duplicated the forward model, only worked on small grids, and was never used in practice. The speculator emulator (`SpeculatorContinuum`, the legacy `JaxSpeculatorBasis` path, `YoungStars`, `ContinuitySFH`, the `speculator` extra) was removed on 2026-12-09.
 
 ### Precision (important for NUTS)
 
 The JAX path runs in **float32 by default** (fast on GPU). Three things make float32 NUTS viable; the first two are built in, the third is the default:
 
-1. **True-fp32 matmuls.** On **Ampere+ GPUs only**, JAX silently runs float32 matmuls on TF32 tensor cores (10-bit mantissa, ~1e-3 relative error). For high-SNR pixels that is O(1)·sigma of *prediction noise*, which makes the chi2/NUTS energy stochastic and collapses the step size. The speculator NN and the filter projection now pass `precision=jax.lax.Precision.HIGHEST` explicitly (negligible cost; these matmuls are small). Pre-Ampere GPUs (e.g. V100) were never affected — this fix changes nothing there.
+1. **True-fp32 matmuls.** On **Ampere+ GPUs only**, JAX silently runs float32 matmuls on TF32 tensor cores (10-bit mantissa, ~1e-3 relative error). For high-SNR pixels that is O(1)·sigma of *prediction noise*, which makes the chi2/NUTS energy stochastic and collapses the step size. The spectral model's matrix products (`spectral.base.matmul`) and the filter projection pass `precision=jax.lax.Precision.HIGHEST` explicitly (negligible cost; these matmuls are small). Pre-Ampere GPUs (e.g. V100) were never affected — this fix changes nothing there.
 2. **Reference centering** (`u_ref` in `build_log_posterior_fn`, `center_at_init=True` in `run_jax_nuts`/`run_jax_chees`): sampling coordinates become offsets from the reference (so leapfrog positions are O(1) instead of O(|L^T u_map|) ~ 1e3-1e4 where float32 updates quantize), and the data term is computed in delta-chi2 form (each summand O(1) instead of an O(1e4-1e6) total). Posterior unchanged; `result["log_posterior"]` is relative to the reference, with the constant in `result["lnp_offset"]`. `model.theta` must be the reference before sampling (`prepare_sampling` leaves it at the Jacobian-adjusted mode). When resuming from `warmup_result` / `continue_from`, the stored `u_ref` and transforms are reused automatically (the stored reference wins over `model.theta`).
-3. The intrinsic float32 floor: predicted fluxes carry ~1e-5 relative rounding (`exp` of the log-spectrum + fp32 accumulation over the wavelength grid), i.e. ~1e-5·SNR per pixel in chi units. With max-pixel SNR ≲ few hundred this contributes ≪1 to the energy error and float32 mixes; for SNR ≳ few thousand the accumulated energy noise approaches O(1). Before reaching for float64, note that SNR ≳ 100 per pixel already exceeds the **speculator emulator's ~1% accuracy** — such data should carry an `error_floor` (~0.01–0.02, see `ImageObservation`) on statistical grounds anyway, which as a side effect caps SNR and keeps float32 comfortably inside budget.
+3. The intrinsic float32 floor: predicted fluxes carry ~1e-5 relative rounding (`exp` of the log-spectrum + fp32 accumulation over the wavelength grid), i.e. ~1e-5·SNR per pixel in chi units. With max-pixel SNR ≲ few hundred this contributes ≪1 to the energy error and float32 mixes; for SNR ≳ few thousand the accumulated energy noise approaches O(1). Before reaching for float64, note that SNR ≳ 100 per pixel already exceeds the **spectral model's few-per-cent systematic accuracy** — such data should carry an `error_floor` (~0.01–0.02, see `ImageObservation`) on statistical grounds anyway, which as a side effect caps SNR and keeps float32 comfortably inside budget.
 
-For float64, enable at the top of your script **before importing the model**: `import jax; jax.config.update("jax_enable_x64", True)`. All dtype-sensitive arrays go through `_float_dtype()` (in `jax_scene_model.py`, `jax_speculator_basis.py`, `priors/continuity_prior.py`, `priors/radial_prior.py`, `jax_sampling.py`, `diagnostics.py`, the `spased.dev` modules), which returns float64 when x64 is enabled and float32 otherwise. `spased.spectral` does not use `_float_dtype()`: it builds its arrays at JAX's default float, which follows the same x64 switch (fine at float32; float64 runs of the full model don't fit on the GPU anyway). `run_jax_nuts` reports tree-depth saturation; if it's still high despite centering + `mass_chol`, check the geometry with `assess_inverse_mass_matrix` (Lanczos) and add a `coarse_correction` (below).
+For float64, enable at the top of your script **before importing the model**: `import jax; jax.config.update("jax_enable_x64", True)`. All dtype-sensitive arrays go through `_float_dtype()` (in `jax_scene_model.py`, `priors/continuity_prior.py`, `priors/radial_prior.py`, `jax_sampling.py`, `diagnostics.py`, the `spased.dev` modules), which returns float64 when x64 is enabled and float32 otherwise. `spased.spectral` does not use `_float_dtype()`: it builds its arrays at JAX's default float, which follows the same x64 switch (fine at float32; float64 runs of the full model don't fit on the GPU anyway). `run_jax_nuts` reports tree-depth saturation; if it's still high despite centering + `mass_chol`, check the geometry with `assess_inverse_mass_matrix` (Lanczos) and add a `coarse_correction` (below).
 
 ### Forward Model Pipeline (per likelihood call)
 
-1. Evaluate the per-pixel `ModelComponents` (`spased/spectral/`): emitters (speculator
-   continuum, nebular lines, AGN disk/lines, ...) -> stages (dust, IGM) -> rest-frame
+1. Evaluate the per-pixel `ModelComponents` (`spased/spectral/`): emitters (`SSPStars`,
+   nebular lines, AGN disk/lines, ...) -> stages (dust, IGM) -> rest-frame
    ln L_nu [Lsun/Hz] continuum + line luminosities [Lsun]
    The fit evaluates the spectral model only on the rest-frame range its filters can see
    (`Model(trim_wavelengths=True)`, default: filter transmission / (1+z) over the
@@ -115,10 +121,8 @@ For float64, enable at the top of your script **before importing the model**: `i
 3. Compare to observed images via chi-squared likelihood
 
 `Model` takes a `ModelComponents` as `sps` (shared/spatial configs unchanged; see
-`ModelComponents.scene_configs`); a legacy `JaxSpeculatorBasis` still works through the original
-emulator-only path (no lines, wavelength-subset evaluation at fixed z). Recommended for the stock networks: `SpeculatorContinuum(dir, intrinsic=True)` +
-`NebularLines`, `DustAttenuation`, `DustEmission`, `AGNTorus` (emulator for dust-free stars only). See `MODULAR_SPECTRAL_MODEL.md` for the component system,
-the parameter/quantity registry and the verified unit conventions.
+`ModelComponents.scene_configs`); anything else is refused. See `todo/archive/MODULAR_SPECTRAL_MODEL.md`
+for the component system, the parameter/quantity registry and the verified unit conventions.
 
 ### Key Modules
 
@@ -156,7 +160,6 @@ spased/
                             # recomputed from the exact model at the current shared values;
                             # build/validate/emulator_log_weights;
                             # model.emulator = emu replaces the SED step in the forward model
-    transforms.py           # Prospector parameter transforms (logsfr_ratios_to_masses, ...; reference for spectral/sfh.py, not imported)
     priors.py, priors_beta.py, jax_priors.py, spatial_priors.py   # shims for spased.priors
   priors/                   # own package (old spased.models.{priors,priors_beta,jax_priors,spatial_priors} are shims)
     distributions.py        # 1D prior distributions (TopHat, Normal, ClippedNormal, LogUniform, StudentT, ...)
@@ -173,12 +176,10 @@ spased/
     image_observation.py    # ImageObservation (one band on the model pixel scale)
   spectral/                 # modular per-pixel spectral model (xp-generic; used with JAX in the scene model)
     base.py                 # ModelComponents, Emitter/Stage/Derived, quantity resolution, ties, param_ties, scene_configs
-    speculator.py           # SpeculatorContinuum (stock networks; intrinsic mode + young split; max_resolution)
     ssp.py                  # SSPStars: exact FSPS stars from $SPASED_DATA tables (bins or SSP basis) + chosen SFH
-    presets.py              # named configurations, e.g. prospector_alpha(zred, backend="fsps_bins"|"speculator")
+    presets.py              # named configurations, e.g. prospector_alpha(zred) (FSPS bin basis)
     data.py                 # $SPASED_DATA registry (default ~/.spased): save/load/validate tables with meta pins
     builders/               # offline table builders: fsps.py (SSP grid, FastStepBasis-exact bin basis, nebular), agn.py (FeII, SKIRTOR)
-    young.py                # YoungStars (<10 Myr stars per unit SFR, FSPS table)
     nebular.py              # NebularLines / NebularContinuum (tied to sfr_young, logzsol)
     dust_emission.py        # DustEmission (DL07), ModifiedBlackbody, Casey12, TwoComponentDust (MAGPHYS-like), NDTemplateDust; energy balance
     agn.py                  # AGNDisk (Temple+21 continuum only, Wang+24, broken power law), AGNLines (Richardson+14),
@@ -193,11 +194,10 @@ spased/
                             # provides L_absorbed (+ _birth/_diffuse/_agn split), tau_diffuse
     sfh.py                  # continuity helpers; SFH families for SSPStars: ContinuityBins, DirichletBins,
                             # Exponential/DelayedTau/Constant/Burst/DoublePowerLaw/LogNormal SFH
-    igm.py, cosmology.py
+    igm.py
     build_tables.py         # builds all data tables from $SPS_HOME (needs python-fsps)
-    data/                   # shipped .npz tables (nebular, young stars, DL07, torus)
+    data/                   # shipped .npz tables (nebular, DL07, torus)
   sources/
-    jax_speculator_basis.py # JaxSpeculatorBasis (legacy emulator-only source, JAX)
     constants.py, agn_data/ # physical constants; AGN template tables (read by spectral/agn.py; incl. the
                             # QSOGen table agn_qsogen_t21.npz from builders/agn.build_qsogen_table)
   likelihood/
@@ -337,13 +337,11 @@ Converting the former dimensionless `lambda` (2026-09-26 to 2026-10-21; measured
 
 ## Conventions
 
-- **Mask convention in `ImageObservation`**: User passes `True` = bad pixel. Stored internally as inverted (`True` = good) for consistency with the rest of Prospector (`obs.mask` selects the good pixels).
+- **Mask convention**: `True` = excluded pixel everywhere (`ObservationSet.mask(name)`, `ImageObservation.mask`, `fit_sersic_2d(mask=)`); `ImageObservation.good` (= `~mask`) selects the pixels the likelihood uses. Until 2026-12-09 `ImageObservation.mask` was stored inverted (Prospector's convention); older pickles are converted on load (`__setstate__`).
 - **Flux units**: maggies throughout. `ObservationSet.add_band(flux_unit=...)` converts once (counts and counts/s need the AB `zeropoint`); `ImageObservation` keeps the pre-floor uncertainty (`input_uncertainty()`) so the error floor is applied once.
 - **Pipeline workdir**: `01_model.h5` … `06_sampling.h5` (stage records + every sampling step), `restart/` (pickled results, engine state, driver checkpoints, emulator), `revisions/`, `basic.resolved.yaml`, `sampling.resolved.yaml`.
 - **PSF**: Provided on observation pixel scale (optionally supersampled). Rescaled to model grid internally by `ImageObservation.__init__`.
 - **Resampling**: exact flux-conserving area-overlap matrices (`Wy @ image @ Wx.T`, built in `prepare_obs` from `image_geometry.py`), or a block sum when the ratio is an integer. Model and observation footprints must match unless `allow_partial_overlap=True`.
-- **Speculator input**: Parameters are transformed from Prospector conventions to speculator's native space (`PROSPECTOR_ALPHA_INPUTS` in `spectral/speculator.py`, legacy `DEFAULT_PARAM_MAP` in `jax_speculator_basis.py`). Verified against python-fsps: logzsol, logsfr_ratios, gas_logz in **log10**; sqrt(dust2); ln fagn, ln agn_tau.
-- **Speculator output**: ln(F_nu / maggies) of 1 Msun formed at 10 pc = ln L_nu[Lsun/Hz] + 29.8117 (`LN_MAGGIES_10PC_OFFSET`). Not L_lambda. No emission lines (add `NebularLines`).
 - **Spectral-model units**: continuum channels are ln L_nu [Lsun/Hz], absolute (mass applied); lines are L [Lsun]. F_nu = L_nu Lsun (1+z)/(4 pi d_L^2); line flux = L Lsun/(4 pi d_L^2). In `jax_scene_model.py` the continuum goes through the normalized photon-counting filter weights and lines through `_line_filter_matrix` (delta functions).
 
 ## Testing
@@ -358,4 +356,4 @@ The suite covers only the sampler code still under development: `test_pipeline.p
 
 ## Dependencies
 
-Core (`pip install -e .`): numpy, scipy, astropy, matplotlib, astro-sedpy, photutils, tqdm, jax, blackjax — newest versions by default. Extras: `fsps`, `test`, `speculator` (training only: TF 2.13.1 + TFP 0.21.0 pin Python 3.10, numpy 1.24.3, jax 0.4.30, blackjax 1.2.5 — a tested set). Fitting never needs TensorFlow or the speculator package. `conda_install.sh [--speculator] [--gpu cuda12|cuda13] [--fsps]` builds either environment.
+Core (`pip install -e .`): numpy, scipy, astropy, matplotlib, astro-sedpy, photutils, tqdm, jax, blackjax — newest versions by default. Extras: `fsps`, `test`. `conda_install.sh [--gpu cuda12|cuda13] [--fsps]` builds the environment.

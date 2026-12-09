@@ -10,12 +10,11 @@ parametric Bagpipes-style SFHs, a free parameter - just has to deliver this.
 
 import numpy as np
 
-from .base import LN10, Derived, Parameter, matmul
-from .cosmology import age_of_universe_yr
+from .base import LN10, Parameter, matmul
+from ..utils.cosmology import age_of_universe_yr
 
 __all__ = ["YOUNG_WINDOWS_YR", "PROSPECTOR_ALPHA_AGEBINS",
            "zred_to_agebins", "continuity_ln_sfrs", "window_sfrs", "window_sfrs_linear",
-           "continuity_sfr_young", "ContinuitySFH",
            "BinSFH", "ContinuityBins", "DirichletBins",
            "ParametricSFH", "ExponentialSFH", "DelayedTauSFH", "ConstantSFH",
            "BurstSFH", "DoublePowerLawSFH", "LogNormalSFH", "BinnedSFH",
@@ -29,7 +28,7 @@ PROSPECTOR_ALPHA_AGEBINS = np.array([[0.0, 7.4772], [7.4772, 8.0]])
 
 def zred_to_agebins(zred, nbins, xp=np, first_bins=PROSPECTOR_ALPHA_AGEBINS,
                     tbinmax_frac=0.85):
-    """xp port of :func:`spased.models.transforms.zred_to_agebins`.
+    """Prospector-alpha age bins at ``zred`` (log10 yr), for numpy or JAX.
 
     The first bin is kept, the upper edge of the second bin anchors a set of
     ``nbins - 2`` log-spaced edges up to ``0.85 t_univ(z)``, and the last bin
@@ -51,9 +50,7 @@ def zred_to_agebins(zred, nbins, xp=np, first_bins=PROSPECTOR_ALPHA_AGEBINS,
 def continuity_ln_sfrs(logmass, logsfr_ratios, agebins, xp=np, clip=10.0):
     """ln SFR (Msun/yr) in every bin of a continuity ("logsfr_ratios") SFH.
 
-    Equivalent to ``logsfr_ratios_to_masses(...) / dt`` in
-    :mod:`spased.models.transforms` but vectorised over pixels and
-    evaluated in log space.  With ``r_j = log10(SFR_j / SFR_{j+1})`` and
+    Vectorised over pixels and evaluated in log space.  With ``r_j = log10(SFR_j / SFR_{j+1})`` and
     ``c_i = sum_{j<i} r_j``: ``SFR_i = M 10^{-c_i} / sum_k dt_k 10^{-c_k}``.
 
     Parameters
@@ -101,48 +98,6 @@ def window_sfrs_linear(sfr_bins, agebins, xp=np, windows=YOUNG_WINDOWS_YR):
     return xp.stack(cols, axis=1)
 
 
-def continuity_sfr_young(logmass, logsfr_ratios, zred, xp=np, agebins="zred",
-                         first_bins=PROSPECTOR_ALPHA_AGEBINS):
-    """``sfr_young`` (n_pix, 2) for a continuity SFH.
-
-    ``agebins="zred"`` uses :func:`zred_to_agebins` (Prospector-alpha and
-    the stock speculator emulator); otherwise pass a fixed ``(nbins, 2)``
-    array of log10(yr) edges.
-    """
-    nbins = (logsfr_ratios.shape[-1] if logsfr_ratios.ndim == 2 else 1) + 1
-    if isinstance(agebins, str) and agebins == "zred":
-        ab = zred_to_agebins(zred, nbins, xp=xp, first_bins=first_bins)
-    else:
-        ab = xp.asarray(np.asarray(agebins, dtype=float))
-    ln_sfr = continuity_ln_sfrs(logmass, logsfr_ratios, ab, xp=xp)
-    return window_sfrs(ln_sfr, ab, xp=xp)
-
-
-class ContinuitySFH(Derived):
-    """Stand-alone provider of ``sfr_young``/``mass_formed`` from continuity parameters.
-
-    Useful when the stellar emitter does not provide ``sfr_young`` itself, or
-    to link a nebular component to a continuity SFH in a hand-built model.
-    """
-
-    def __init__(self, nbins=7, agebins="zred", name="continuity_sfh"):
-        self.nbins, self.agebins = nbins, agebins
-
-        def _f(p, q, xp):
-            return {"sfr_young": continuity_sfr_young(
-                        p["logmass"], p["logsfr_ratios"], p["zred"], xp=xp,
-                        agebins=self.agebins),
-                    "mass_formed": 10**p["logmass"]}
-
-        super().__init__(
-            _f, name=name,
-            parameters=[Parameter("logmass", None, "log10 Msun", "total mass formed",
-                                  amplitude="log10"),
-                        Parameter("logsfr_ratios", 0.0, "log10", "log10 SFR_j/SFR_j+1", n=nbins - 1),
-                        Parameter("zred", 0.0, "", "redshift", shared=True)],
-            outputs_quantities=["sfr_young", "mass_formed"])
-
-
 # ---------------------------------------------------------------------------
 # SFH families for SSPStars (plain helpers: SSPStars declares their parameters)
 # ---------------------------------------------------------------------------
@@ -182,7 +137,7 @@ class ContinuityBins(BinSFH):
 class DirichletBins(BinSFH):
     """Dirichlet SFH (Leja+17): ``z_fraction`` in (0, 1), stick-breaking of SFR fractions.
 
-    Same transform as :func:`spased.models.transforms.zfrac_to_masses`.
+    The stick-breaking transform of Leja et al. (2017).
     """
 
     def __init__(self, nbins=7):

@@ -58,7 +58,7 @@ floors = np.array([float(o.error_floor or 0.0) for o in qr_obs])
 sigma_b = []                       # smallest good-pixel uncertainty before the floor [maggies]
 for o in qr_obs:
     u = np.asarray(o.input_uncertainty(), dtype=float)
-    good = np.asarray(o.mask, dtype=bool) & np.isfinite(u) & (u > 0)
+    good = np.asarray(o.good, dtype=bool) & np.isfinite(u) & (u > 0)
     sigma_b.append(float(u[good].min()))
 sigma_b = np.array(sigma_b)
 # L_nu [Lsun/Hz] -> maggies: the scene's continuum distance term (default luminosity distance from zred)

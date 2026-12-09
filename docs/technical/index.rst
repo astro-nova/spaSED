@@ -85,7 +85,7 @@ How the pages fit together
   preparation and convolution, the exact resampling, and the error floor.
 * :doc:`model/index` defines the spatial model (the grid, the parameter
   layout and the assembled log-posterior) and the spectral model: the
-  component system, the stellar emulator and the emission mechanisms with the
+  component system, the stellar population and the emission mechanisms with the
   data tables behind them. The user-facing description of each component is
   in :doc:`/guide/spectral/index`.
 * :doc:`spatial_priors/index` describes the GMRF and radial AGN priors.

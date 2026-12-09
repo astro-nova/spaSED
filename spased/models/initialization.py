@@ -101,7 +101,7 @@ def fit_sersic_2d(image, mask=None, x0_init=None, y0_init=None):
     image : ndarray of shape ``(n_y, n_x)``
         The image to fit (flux units, should be positive where the galaxy is).
     mask : ndarray of shape ``(n_y, n_x)``, optional
-        Boolean mask where ``True`` = good pixel. If None, all pixels used.
+        Boolean mask, ``True`` = excluded pixel. If None, all pixels used.
     x0_init, y0_init : float, optional
         Initial center guess. Defaults to the flux-weighted centroid.
 
@@ -120,11 +120,11 @@ def fit_sersic_2d(image, mask=None, x0_init=None, y0_init=None):
     yy, xx = np.mgrid[:n_y, :n_x]
 
     if mask is None:
-        mask = np.ones_like(image, dtype=bool)
+        mask = np.zeros_like(image, dtype=bool)
     mask = np.asarray(mask, dtype=bool)
     if mask.shape != image.shape:
         raise ValueError("mask and image must have the same shape")
-    mask = mask & np.isfinite(image)
+    mask = ~mask & np.isfinite(image)          # from here on: the pixels used
     if not mask.any():
         raise ValueError("Sersic initialization needs at least one finite unmasked pixel")
 
@@ -193,7 +193,7 @@ def _flux_to_luminosity(flux_density_maggies, zred, pixel_scale_arcsec):
     luminosity : same shape as flux_density_maggies
         Luminosity in solar luminosities (Lsun).
     """
-    from ..sources.constants import cosmo
+    from ..utils.cosmology import COSMOLOGY
 
     # Pixel solid angle in steradians
     # 1 arcsec = 1/3600 degree = (1/3600) * pi/180 radians
@@ -210,7 +210,7 @@ def _flux_to_luminosity(flux_density_maggies, zred, pixel_scale_arcsec):
 
     # Luminosity distance
     if zred > 0:
-        d_L_cm = cosmo.luminosity_distance(zred).to("cm").value
+        d_L_cm = COSMOLOGY.luminosity_distance(zred).to("cm").value
     else:
         d_L_cm = 10.0 * 3.0857e18  # 10 pc in cm
 
@@ -253,9 +253,9 @@ def _reference_image(observation, image_band=None):
         rec = observation
         good = ~(rec["mask_user"] | rec["mask_nonfinite"] | rec["mask_uncertainty"])
     else:
-        # ImageObservation: .mask is already True = good
+        # ImageObservation
         return (np.asarray(observation.flux, dtype=float),
-                np.asarray(observation.mask, dtype=bool),
+                np.asarray(observation.good, dtype=bool),
                 float(observation.pixel_scale),
                 tuple(getattr(observation, "spatial_offset", (0.0, 0.0))))
     flux = np.asarray(rec["flux"], dtype=float)
@@ -336,7 +336,7 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
 
     # Fit Sersic on the observation grid to get morphology (good = True)
     flux, good, obs_scale, (offset_y, offset_x) = _reference_image(observation, image_band)
-    sersic_params, sersic_obs = fit_sersic_2d(flux, mask=good)
+    sersic_params, sersic_obs = fit_sersic_2d(flux, mask=~good)
 
     from ..utils.verbosity import verbosity
     lvl = verbosity(verbose)
@@ -388,9 +388,9 @@ def initialize_logmass_from_image(observation, pixel_grid, band, zred,
 
     # Convert apparent magnitude to absolute magnitude using luminosity distance
     # distance modulus: m - M = 5 * log10(d_L / 10 pc)
-    from ..sources.constants import cosmo
+    from ..utils.cosmology import COSMOLOGY
     if zred > 0:
-        d_L_mpc = cosmo.luminosity_distance(zred).to("Mpc").value
+        d_L_mpc = COSMOLOGY.luminosity_distance(zred).to("Mpc").value
         distance_modulus = 5.0 * np.log10(d_L_mpc * 1e5)  # convert Mpc to 10 pc
     else:
         distance_modulus = 0.0

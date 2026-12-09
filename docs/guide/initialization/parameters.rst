@@ -69,9 +69,8 @@ error rather than being treated as flat. The model pages of
 :doc:`/guide/spectral/index` suggest a prior for every parameter.
 
 * **Use bounded priors for parameters with hard limits**, which is most of
-  them: the emulator inputs have training ranges, and the data tables for
-  nebular emission, dust emission and the torus have grid edges beyond which
-  the model stops changing. Keep priors inside those ranges.
+  them: the data tables for the stars, nebular emission, dust emission and the
+  torus have grid edges beyond which the model stops changing. Keep priors inside those ranges.
 * **A prior is not copied per pixel**: a scalar prior applies to the whole
   map. To let it vary across the grid, give its parameters as maps, for
   example ``TopHat(mini=floor_map, maxi=12)``.
@@ -110,8 +109,7 @@ About the redshift
 
 ``zred`` is always shared. It is normally fixed at the known redshift of the
 galaxy. It can be free, in which case the filter weights are recomputed inside
-the model as it moves; ``SSPStars(basis="bins")`` needs it fixed, and the
-emulator was trained for :math:`0.5 < z < 2.5`.
+the model as it moves; ``SSPStars(basis="bins")`` needs it fixed.
 
 The parameter vector
 --------------------
