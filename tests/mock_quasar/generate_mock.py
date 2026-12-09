@@ -56,7 +56,7 @@ ZRED = 2.0
 # Model grid: 30 x 30 at 0.1"/px = 3.0", so that the LSST (0.2") and NISP (0.3") footprints are whole pixels
 # (15 and 10 px). Source 2's centre (offset (8, 2.5) kpc) lies ~5 px inside the nearest edge; ~9% of its light
 # falls off the grid.
-GRID_N = 51
+GRID_N = 48
 MODEL_SCALE = 0.1               # arcsec / px
 
 # Geometry conventions (model-grid pixel coordinates, pixel centres at integers, grid centre (N - 1) / 2 as for
