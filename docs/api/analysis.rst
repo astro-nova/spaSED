@@ -17,7 +17,7 @@ default), 16–84% bands shaded in each curve's colour, observed / model
 key in the top left corner, a key of the curves to the right and residuals
 with the ±1σ, ±3σ ranges shaded. Panels appear only with their content. The flux
 limits come from the attenuated total spectrum in range: the bottom at 0.1%
-of its peak, the top a little above the highest total drawn;
+of its minimum, the top a little above the highest total drawn;
 ``ymin`` / ``ymax`` replace either, and a printed note lists the
 curves and photometry left outside.
 

@@ -64,7 +64,7 @@ _RESID_H = 0.17 * 4.5
 _KEY_X = 1.01                    # key column, axes fraction
 _KEY_STEP = 1.36                 # key line spacing in font sizes (0.06 of the SED axes)
 _LABEL_X = -0.075                # y-label position, axes fraction
-_YMIN_FRACTION = 1e-3            # ymin: 0.1% of the attenuated total's peak (user, 2026-12-09)
+_YMIN_FRACTION = 1e-3            # ymin: 0.1% of the attenuated total's minimum (user, 2026-12-09)
 
 # photometry kind -> marker, marker area [pt^2], filled, key label; drawn in this order
 _PHOT_STYLE = {"obs": (".", 60, True, "Observed"),
@@ -233,20 +233,19 @@ def _xlim(view, wave_range, log):
 
 
 def _ylim(view, inside, dustfree):
-    """Flux limits from the attenuated total spectrum in range, peak ``hi``:
-    the bottom at 0.1% of ``hi``; the top at ``top dy^0.09`` as in the
-    reference figure, ``top`` the peak of the drawn totals (the dust-free one
-    too when shown) and ``dy = hi / lo``, ``lo`` the attenuated total's
-    minimum (at least the bottom, so deep absorption, e.g. by the IGM, does
-    not set it). None (autoscale) without a spectrum."""
+    """Flux limits from the attenuated total spectrum in range, minimum ``lo``
+    and peak ``hi`` (positive values): the bottom at 0.1% of ``lo``; the top
+    at ``top dy^0.09`` as in the reference figure, ``dy = hi / lo`` and
+    ``top`` the peak of the drawn totals (the dust-free one too when shown).
+    None (autoscale) without a spectrum."""
     if view.total is None or inside is None:
         return None
     total = _positive(view.total.center[inside])
     if not total.size:
         return None
-    hi = total.max()
-    bottom = _YMIN_FRACTION * hi
-    dy = hi / max(total.min(), bottom)
+    lo, hi = total.min(), total.max()
+    bottom = _YMIN_FRACTION * lo
+    dy = hi / lo
     top = hi
     if dustfree and view.total.dustfree is not None:
         top = max(top, _positive(view.total.dustfree[inside]).max(initial=hi))
@@ -899,7 +898,7 @@ def plot_sed_breakdown(sed=None, ax=None, residual_ax=None, wave_range=None, lab
         Wavelength axis scale.
     ymin, ymax : float, optional
         Flux limits [µJy], replacing the default ones: the bottom at 0.1% of
-        the attenuated total's peak in range, the top at the peak (of the
+        the attenuated total's minimum in range, the top at the peak (of the
         dust-free total when shown) times ``dy^0.09``, ``dy`` the attenuated
         total's max / min. Curves and photometry left outside are listed in
         a printed note.
