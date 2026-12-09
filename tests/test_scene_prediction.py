@@ -68,7 +68,7 @@ def test_prediction_matches_forward_model(scene):
     """Fine images = predict_model_grid, observed-pixel images = predict (no emulator in the toy)."""
     model, obs, sm = scene
     theta = np.asarray(model.theta)
-    pred = model.predict_scene(theta, obs, sm)
+    pred = model.predict_scene(theta, obs, sm, component_breakdown=True)
     fine, _ = model.predict_model_grid(theta, obs, sps=sm)
     coarse, _ = model.predict(theta, obs, sps=sm)
     assert pred.components and set(pred.fine_images) == {"total", *pred.components}
@@ -83,7 +83,7 @@ def test_prediction_matches_forward_model(scene):
 def test_pixel_sed(scene):
     """A pixel's band fluxes are its fine-image values and the filter projection of its spectrum."""
     model, obs, sm = scene
-    pred = model.predict_scene(np.asarray(model.theta), obs, sm)
+    pred = model.predict_scene(np.asarray(model.theta), obs, sm, component_breakdown=True)
     sed = pred.pixel_sed((2, 3))
     _close(sed["phot"], pred.fine_images["total"][:, 2, 3])
     _close(sed["phot"], model._spectrum_photometry(sed["spectrum"], sed["zred"]))
@@ -185,7 +185,7 @@ def test_breakdown_and_dustfree(scene):
     ordinary prediction with the dust optical depth set to zero."""
     model, obs, sm = scene
     theta = np.asarray(model.theta)
-    full = model.predict_scene(theta, obs, sm, include_dustfree=True)
+    full = model.predict_scene(theta, obs, sm, component_breakdown=True, include_dustfree=True)
     lean = model.predict_scene(theta, obs, sm, component_breakdown=False)
     assert lean.components == [] and set(lean.spectra) == {"total"}
     assert set(full.spectra_dustfree) == set(full.spectra)
@@ -194,7 +194,7 @@ def test_breakdown_and_dustfree(scene):
     _close(b["phot"], a["phot"])
     no_dust = theta.copy()
     no_dust[model.theta_index["dust2"]] = 0.0
-    ref = model.predict_scene(no_dust, obs, sm).pixel_sed((2, 3))
+    ref = model.predict_scene(no_dust, obs, sm, component_breakdown=True).pixel_sed((2, 3))
     _close(a["dustfree"]["total"], ref["total"])
     _close(a["dustfree"]["total"], sum(a["dustfree"][c] for c in full.components))
     for c in full.components:
@@ -247,7 +247,7 @@ def test_plots_run(scene):
     for shift in (0.0, 0.05):
         th = theta.copy()
         th[model.theta_index["dust2"]] += shift
-        seds.append(model.predict_scene(th, obs, sm, include_dustfree=True)
+        seds.append(model.predict_scene(th, obs, sm, component_breakdown=True, include_dustfree=True)
                     .aperture_sed(_circle(2.0, 2.0, 2.5)))
     import matplotlib.pyplot as plt
     from spased.plotting.reports import plot_observed_sed, plot_sed_fit
@@ -257,7 +257,8 @@ def test_plots_run(scene):
     assert rax is None
     ax, rax = plot_sed_breakdown(samples=seds, show_component_phot=True, N_samples=1)
     assert rax is not None
-    ax, rax = plot_sed_breakdown(model.predict_scene(theta, obs, sm).pixel_sed((1, 1)),
+    ax, rax = plot_sed_breakdown(model.predict_scene(theta, obs, sm, component_breakdown=True)
+                                 .pixel_sed((1, 1)),
                                  rest_frame=False, xscale="log", show_lines=True)
     assert rax is None
     with pytest.raises(ValueError, match="dust-free"):

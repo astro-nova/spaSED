@@ -214,7 +214,7 @@ can supply a spatial field from shared source parameters.
       The current values of a spatial parameter as ``(n_y, n_x)``, or
       ``(n_y, n_x, N)``.
 
-   .. py:method:: predict_scene(theta, observations, sps=None, component_breakdown=True, include_dustfree=False, chunk_size=256)
+   .. py:method:: predict_scene(theta, observations, sps=None, component_breakdown=False, include_dustfree=False, chunk_size=256)
 
       Everything the model predicts at ``theta``, computed once: the full
       spectral model (never the photometry emulator) at every model pixel,
@@ -229,7 +229,7 @@ can supply a spatial field from shared source parameters.
       :param sps: Default the model's own components; a legacy emulator
          basis gives the total only.
       :param bool component_breakdown: Keep each emitting component's spectra
-         and images (default); False keeps only the totals.
+         and images; default False: only the totals (less memory).
       :param bool include_dustfree: Also keep every spectrum without dust
          attenuation (``spectra_dustfree``, spectra only): other stages (IGM,
          ...) still applied, dust emission unchanged. Needs a

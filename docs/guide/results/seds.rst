@@ -14,7 +14,7 @@ The prediction
 .. code-block:: python
 
    theta = fit.export(equal_weight=True, n=1, seed=1)["theta"][0]
-   pred = model.predict_scene(theta, obs)
+   pred = model.predict_scene(theta, obs, component_breakdown=True)
 
 It evaluates the full spectral model (never the photometry emulator) at every
 model pixel, in the forward model's usual order, and keeps:
@@ -31,8 +31,9 @@ model pixel, in the forward model's usual order, and keeps:
 * ``pred.images``: those images through each band's PSF and pixels, i.e. the
   model images the likelihood compares with the data.
 
-Two options change what is kept: ``component_breakdown=False`` keeps only the
-totals (less memory), and ``include_dustfree=True`` also keeps every spectrum
+Two options change what is kept: ``component_breakdown=True`` also keeps
+each emitter's spectra and images (by default only the totals, which use less
+memory), and ``include_dustfree=True`` also keeps every spectrum
 without dust attenuation (``pred.spectra_dustfree``; spectra only, no images):
 the same model with the dust attenuation left out, every other stage (IGM, ...)
 still applied, dust emission unchanged, and a channel attenuated by its own

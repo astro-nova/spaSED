@@ -499,7 +499,7 @@ Each NUTS sample needs many gradient evaluations of the full model, so even smal
 
 ## SEDs from a Fit
 
-`model.predict_scene(theta, obs_set, component_breakdown=True, include_dustfree=False)` runs the forward model once at any parameter vector (the MAP or a posterior sample), with the full spectral model, and returns a `ScenePrediction`: every model pixel's spectrum split into the emitters of the `ModelComponents` (`SSPStars`, `NebularLines`, `NebularContinuum`, `AGNDisk`, `DustEmission`, ...), each after dust attenuation, each band's fine-grid image, and each band's image on its observed pixels. From it:
+`model.predict_scene(theta, obs_set, component_breakdown=False, include_dustfree=False)` runs the forward model once at any parameter vector (the MAP or a posterior sample), with the full spectral model, and returns a `ScenePrediction`: every model pixel's spectrum (with `component_breakdown=True` also split into the emitters of the `ModelComponents` (`SSPStars`, `NebularLines`, `NebularContinuum`, `AGNDisk`, `DustEmission`, ...), each after dust attenuation), each band's fine-grid image, and each band's image on its observed pixels. From it:
 
 - `pred.pixel_sed(pixel)`: the model pixel's own spectrum (total and per emitter) and band fluxes, before the PSF.
 - `pred.aperture_sed(aperture)`, with any photutils pixel aperture in model-grid pixel coordinates (e.g. `CircularAperture((ix, iy), r=...)`): the spectrum summed over the aperture (no PSF), the model photometry from each band's model image on its observed pixels, and the observed photometry in the same aperture, so the two are directly comparable.

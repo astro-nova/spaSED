@@ -2248,8 +2248,8 @@ class Model:
             Default: the model's own components. A legacy emulator basis
             gives the total only (no components).
         component_breakdown : bool
-            Keep each emitting component's spectra and images (default);
-            False keeps only the totals (less memory).
+            Keep each emitting component's spectra and images; default
+            False: only the totals (less memory).
         include_dustfree : bool
             Also keep every spectrum without dust attenuation
             (``spectra_dustfree``; spectra only, no images): all other stages

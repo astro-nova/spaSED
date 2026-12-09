@@ -572,7 +572,7 @@ wave, spec = sm.spectrum(model.params, n_pix=grid.n_pix)  # continuum + lines dr
 `model.predict_scene` runs the forward model once (the full spectral model, never the emulator) and keeps every pixel's spectrum per emitter, each band's fine-grid image and each band's image on its observed pixels; SEDs of any pixel or aperture are then read from it:
 
 ```python
-pred = model.predict_scene(theta, obs)
+pred = model.predict_scene(theta, obs, component_breakdown=True)   # default: totals only
 sed = pred.pixel_sed((20, 20))                      # the model pixel itself, before the PSF
 from photutils.aperture import CircularAperture   # any photutils pixel aperture, model-grid pixels (x, y)
 ap = pred.aperture_sed(CircularAperture((20, 20), r=0.3 / grid.pixel_scale))
