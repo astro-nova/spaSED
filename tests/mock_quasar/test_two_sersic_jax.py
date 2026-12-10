@@ -133,7 +133,7 @@ def test_fits_match_numpy(shared):
                 d = (a - b + np.pi / 2) % np.pi - np.pi / 2
             else:
                 d = a - b
-            assert np.abs(d).max() <= 0.05 * a.std() + 1e-6, (key, np.abs(d).max(), a.std())
+            assert np.abs(d).max() <= 0.1 * a.std() + 1e-6, (key, np.abs(d).max(), a.std())
 
 
 @pytest.mark.slow

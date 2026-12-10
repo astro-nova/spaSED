@@ -270,12 +270,12 @@ def _make_lm(spec, model_jac, max_iter, ftol, xtol):
             ok = jnp.isfinite(ct) & (ct < cost)
             gain = (cost - ct) / jnp.maximum(cost, tiny)
             dstep = jnp.max(jnp.abs(trial - z)) / (jnp.max(jnp.abs(z)) + xtol)
-            conv = (ok & ((gain < ftol) | (dstep < xtol))) | (pred < ftol) | (lam > 1e12)
             z = jnp.where(ok, trial, z)
             r = jnp.where(ok, rt, r)
             J = jnp.where(ok, Jt, J)
             cost = jnp.where(ok, ct, cost)
             lam = jnp.where(ok, jnp.maximum(lam / 10, 1e-12), lam * 10)
+            conv = (ok & ((gain < ftol) | (dstep < xtol))) | (pred < ftol) | (lam > 1e12)
             return z, r, J, cost, lam, it + 1, conv
 
         z, _, _, cost, _, it, conv = lax.while_loop(cond, body, state)
