@@ -38,8 +38,9 @@ def b_n(n):
     """b_n with P(2n, b_n) = 1/2 (exact to rounding): Ciotti & Bertin (1999) series
     (MacArthur et al. 2003 polynomial below n = 0.36) refined by Newton steps."""
     a = 2.0 * n
-    x_cb = (2 * n - 1 / 3 + 4 / (405 * n) + 46 / (25515 * n**2) + 131 / (1148175 * n**3)
-            - 2194697 / (30690717750 * n**4))
+    # float constants: a Python int > 2^31 times a traced array overflows JAX's int32
+    x_cb = (2.0 * n - 1.0 / 3.0 + 4.0 / (405.0 * n) + 46.0 / (25515.0 * n**2)
+            + 131.0 / (1148175.0 * n**3) - 2194697.0 / (30690717750.0 * n**4))
     x_ma = 0.01945 - 0.8902 * n + 10.95 * n**2 - 19.67 * n**3 + 13.43 * n**4
     x0 = jnp.where(n > 0.36, x_cb, jnp.maximum(x_ma, 1e-3))
 
