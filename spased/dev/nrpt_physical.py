@@ -35,6 +35,7 @@ al.'s algorithm).
 - **Stop / resume:** a wall budget per call, checked before every sweep; checkpoints at round ends, every
   ``checkpoint_every`` production sweeps and on stop. Random streams are counter-based (seed, round, sweep, purpose),
   so a resumed run continues exactly. Metrics are rebuilt from their sources on resume (not pickled: ~0.3 GB each).
+  ``n_production`` may change on resume, a finished run included (more sweeps continue the frozen chain exactly).
 """
 
 import dataclasses
@@ -91,7 +92,9 @@ class NRPTSettings:
     ``n_rounds`` 10 and ``n_chains_initial`` 10: the Pigeons.jl defaults (to be confirmed by the user); the ladder size
     adapts from the second round (D3). ``n_production``: frozen sweeps from the freeze after the last round's pilot
     half (None: 2^n_rounds; warmup is then rounds 1..n_rounds-1 in full plus the last round's pilot half; with
-    ``step_rule="dual_averaging"`` the last round runs in full, its second half being the step calibration).
+    ``step_rule="dual_averaging"`` the last round runs in full, its second half being the step calibration). It may
+    change when a run resumes, a finished run included: call ``run_nrpt`` again on the checkpoint with a larger
+    ``n_production`` to sample production further (logged in ``st["length_changes"]``; not below the sweeps done).
     ``n_reference``: exact prior draws for the first ladder (its hot rungs and their first metrics; initial schedule
     only). ``max_collisions``: the per-drift cap (D4; 7 proposed, about one gradient of reflections on
     TNG). ``kind`` / ``patch``: the scalable metric (M1; patch 2 the finest, larger only for memory). The pilot rule's
@@ -261,10 +264,36 @@ def load_checkpoint(path):
 
 # Storage-only settings (user 2026-11-25): a resume may change them; sampling and random streams do not depend on them.
 RECORDING_SETTINGS = ("keep_every", "snapshot_every")
+# The production length (user 2026-12-10): a resume may change it, a finished run included. Production is frozen and
+# its random streams depend only on (seed, sweep), so a run extended from P to P' sweeps is the run of P' sweeps.
+LENGTH_SETTINGS = ("n_production",)
 
 
 def _without_recording(d):
-    return {k: v for k, v in d.items() if k not in RECORDING_SETTINGS}
+    return {k: v for k, v in d.items() if k not in RECORDING_SETTINGS + LENGTH_SETTINGS}
+
+
+def _adopt_production_length(st, s, verbose):
+    """Resume with this call's ``n_production``. Refused below the production sweeps already done; a finished run asked
+    for more reopens and continues. Each change is logged in ``st["length_changes"]`` (production sweep or None
+    before production, old and new lengths)."""
+    old_s = NRPTSettings(**{k: v for k, v in st["settings"].items()
+                            if k in {f.name for f in dataclasses.fields(NRPTSettings)}})
+    old, new = old_s.production_sweeps, s.production_sweeps
+    if old == new:
+        st["settings"]["n_production"] = s.n_production
+        return
+    prod = st["phase"] == "production"
+    if prod and new < int(st["sweep"]):
+        raise ValueError(f"run_nrpt: n_production {new} is below the {int(st['sweep'])} production sweeps already done")
+    st.setdefault("length_changes", []).append(
+        {"old": old, "new": new, "production_sweep": int(st["sweep"]) if prod else None})
+    st["settings"]["n_production"] = s.n_production
+    if st["status"] == "done" and new > int(st["sweep"]):
+        st["status"] = "running"
+    if verbose:
+        print(f"[nrpt] production length {old} -> {new} sweeps"
+              + (f" ({int(st['sweep'])} done)" if prod else ""))
 
 
 def _adopt_recording_settings(st, s):
@@ -570,7 +599,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     ``V_theta``, ``sample_reference``, the physical box (``slice``), ``metric_parts`` with a scalable ``structure`` and
     ``collective`` directions). ``init_theta``: the physical start of the rungs the reference draws do not support
     (stage 3's reference on a scene). Resumes from ``checkpoint_path`` when it exists (settings and version must
-    match). ``time_budget`` seconds for this call; ``stop_after_sweeps`` (testing) stops after that many sweeps.
+    match, except the storage settings and ``n_production``: a larger one extends a finished run). ``time_budget``
+    seconds for this call; ``stop_after_sweeps`` (testing) stops after that many sweeps.
     Returns the state dict (``status`` "done" / "stopped", ``rounds``, ``prod``, ``betas`` ...)."""
     from tqdm.auto import tqdm
     from .smc_mutation import _space, pretune_update, pilot_step_limit, limit_step_distribution
@@ -602,6 +632,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 or st["version"] != VERSION):
             raise SMCStop("nrpt checkpoint: settings or version differ")
         _adopt_recording_settings(st, s)
+        _adopt_production_length(st, s, verbose)
         _check_resumed_target(target, st, V_fn, B, dtype, verbose)
         if st["status"] == "done":
             return st

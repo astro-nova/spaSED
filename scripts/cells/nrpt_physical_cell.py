@@ -17,7 +17,8 @@ assert N_PATCH is not None, "set N_PATCH from the patch probe (M1 at 2 / 3 / 4: 
 NS = nr.NRPTSettings(
     n_rounds=10,            # Pigeons.jl default (to confirm); warmup 2 + 4 + ... + 1024 = 2046 sweeps
     n_chains_initial=10,    # Pigeons.jl default; the ladder adapts to N = ceil(2 Lambda) + 1 from round 1 (D3)
-    n_production=None,      # None: 2^n_rounds = 1024 frozen sweeps
+    n_production=None,      # None: 2^n_rounds = 1024 frozen sweeps; raise it and rerun the cell on the same
+                            # N_PATH to extend a finished run (exact continuation of the frozen chain)
     max_collisions=7,       # D4 proposal (to confirm): ~one gradient of reflections per drift on TNG
     kind="m1", patch=N_PATCH,
     batch_size=16,          # rungs per kernel call (resident slots are gathered per call: memory B x one metric)
