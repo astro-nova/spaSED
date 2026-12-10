@@ -2170,7 +2170,7 @@ class Model:
 
     def predict_scenes(self, thetas, observations, sps=None, component_breakdown=False,
                        include_dustfree=False, batch_size=1, chunk_size=256,
-                       progress=False):
+                       progress=True):
         """:meth:`predict_scene` for many states, compiled and batched.
 
         The same prediction as :meth:`predict_scene` for each row of
@@ -2192,7 +2192,7 @@ class Model:
         chunk_size : int
             Model pixels per spectral-model call inside the compiled function.
         progress : bool
-            Show a progress bar over the batches (tqdm).
+            Show a progress bar over the batches (tqdm; default True).
 
         Returns
         -------

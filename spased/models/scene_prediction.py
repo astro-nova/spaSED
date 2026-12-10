@@ -25,7 +25,9 @@ mapped onto its own pixels (pixel scale and ``spatial_offset``), with photutils'
 exact pixel-overlap weights.
 """
 
+import hashlib
 import warnings
+from collections import OrderedDict
 
 import numpy as np
 
@@ -73,6 +75,41 @@ def _aperture_weights(aperture, shape, label):
                       "there.", UserWarning, stacklevel=4)
     return w
 
+
+
+# Aperture geometry (overlap weights on the model grid and every band, observed
+# photometry) depends only on the aperture, the grids and the data, not on the
+# model state: computed once and reused by every prediction (posterior draws).
+_GEOMETRY_CACHE = OrderedDict()
+_GEOMETRY_CACHE_SIZE = 64        # entries; each holds a few image-sized weight arrays
+
+
+def _aperture_key(aperture):
+    """Hashable description of a photutils aperture's geometry (type and every
+    defining parameter), or None when photutils does not list them."""
+    names = getattr(type(aperture), "_params", None)
+    if not names:
+        return None
+    parts = [type(aperture).__name__]
+    for name in names:
+        value = getattr(aperture, name)
+        parts.append((name, str(getattr(value, "unit", "")),
+                      np.asarray(getattr(value, "value", value), dtype=float).tobytes()))
+    return tuple(parts)
+
+
+def _observations_key(observations):
+    """Digest of what an aperture's band weights and observed photometry
+    depend on: each band's pixels, data, uncertainty, mask and geometry."""
+    h = hashlib.sha1()
+    for o in observations:
+        for arr in (o.flux, o.uncertainty, o.good):
+            a = np.ascontiguousarray(arr)
+            h.update(f"{a.shape}{a.dtype}".encode())
+            h.update(a.tobytes())
+        offset = tuple(float(v) for v in getattr(o, "spatial_offset", (0.0, 0.0)))
+        h.update(repr((float(o.pixel_scale), offset, o.filter_name)).encode())
+    return h.hexdigest()
 
 # per-draw model photometry summarized by summarize_seds (each when every draw has it)
 _MODEL_PHOT = ("phot_model", "phot_intrinsic", "phot")
@@ -245,11 +282,16 @@ class ScenePrediction:
             def summed(spectra):
                 return {name: np.asarray(arr[k], dtype=float) for name, arr in spectra.items()}
         else:
-            w = np.asarray(weights, dtype=float).ravel()
+            # float32 BLAS on the stored float32 spectra (no float64 copy of the
+            # (n_pix, n_wave) arrays): positive terms, so the float32 sum is
+            # accurate to ~1e-6, below the spectra's own rounding over the sum
+            w = np.asarray(weights, dtype=np.float32).ravel()
             idx = np.flatnonzero(w)
+            dense = 2 * idx.size > w.size          # most pixels: skip the gather
 
             def summed(spectra):
-                return {name: w[idx] @ np.asarray(arr[idx], dtype=float)
+                return {name: np.asarray((w @ arr) if dense else (w[idx] @ arr[idx]),
+                                         dtype=float)
                         for name, arr in spectra.items()}
 
         out = summed(self.spectra)
@@ -307,6 +349,59 @@ class ScenePrediction:
                    component_phot=phot, component_phot_intrinsic=phot)
         return out
 
+    def _aperture_geometry(self, aperture):
+        """The aperture's model-grid weights, centre and, per band, the weights
+        on its observed pixels (masked pixels zeroed) with the observed
+        photometry; cached across predictions on the same grid and data
+        (warnings are re-issued on every call)."""
+        g = self.pixel_grid
+        shape = (g.n_y, g.n_x)
+        ap_key = _aperture_key(aperture)
+        key = (None if ap_key is None else
+               (ap_key, shape, float(g.pixel_scale), self._center,
+                _observations_key(self.observations)))
+        geo = _GEOMETRY_CACHE.get(key) if key is not None else None
+        if geo is not None:
+            _GEOMETRY_CACHE.move_to_end(key)
+        else:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                w_model = _aperture_weights(aperture, shape, "model grid")
+                x, y = (float(v) for v in np.ravel(aperture.positions))
+                position = (self._center[0] + (y - 0.5 * (g.n_y - 1)) * g.pixel_scale,
+                            self._center[1] + (x - 0.5 * (g.n_x - 1)) * g.pixel_scale)
+                on_sky = aperture.to_sky(_grid_wcs(shape, g.pixel_scale, self._center))
+                w_goods, phot_obs, phot_unc, masked = [], [], [], []
+                for obs in self.observations:
+                    offset = getattr(obs, "spatial_offset", (0.0, 0.0))
+                    band_shape = np.shape(obs.flux)
+                    band_center = (self._center[0] + offset[0], self._center[1] + offset[1])
+                    band_aperture = on_sky.to_pixel(
+                        _grid_wcs(band_shape, obs.pixel_scale, band_center))
+                    w = _aperture_weights(band_aperture, band_shape,
+                                          f"{obs.filter_name} image")
+                    good = np.asarray(obs.good, dtype=bool)
+                    w_good = np.where(good, w, 0.0)
+                    w_good.flags.writeable = False
+                    w_goods.append(w_good)
+                    phot_obs.append(float(np.sum(w_good * np.where(good, obs.flux, 0.0))))
+                    phot_unc.append(float(np.sqrt(np.sum(
+                        w_good ** 2 * np.where(good, obs.uncertainty, 0.0) ** 2))))
+                    masked.append(1.0 - w_good.sum() / w.sum())
+            w_model.flags.writeable = False
+            geo = {"w_model": w_model, "position": position,
+                   "n_pixels": int(np.count_nonzero(w_model)), "w_good": w_goods,
+                   "phot_obs": np.asarray(phot_obs), "phot_unc": np.asarray(phot_unc),
+                   "masked_fraction": np.asarray(masked),
+                   "warnings": [(str(c.message), c.category) for c in caught]}
+            if key is not None:
+                _GEOMETRY_CACHE[key] = geo
+                while len(_GEOMETRY_CACHE) > _GEOMETRY_CACHE_SIZE:
+                    _GEOMETRY_CACHE.popitem(last=False)
+        for message, category in geo["warnings"]:
+            warnings.warn(message, category, stacklevel=3)
+        return geo
+
     def aperture_sed(self, aperture):
         """SED of a photutils pixel aperture (any shape: circular, elliptical,
         rectangular, annulus, ...) in model-grid pixel coordinates (``(x,
@@ -344,39 +439,21 @@ class ScenePrediction:
                             f"coordinates (e.g. CircularAperture), not {type(aperture).__name__}")
         if not aperture.isscalar:
             raise ValueError("the aperture must have a single position")
-        g = self.pixel_grid
-        shape = (g.n_y, g.n_x)
-        w_model = _aperture_weights(aperture, shape, "model grid")
+        geo = self._aperture_geometry(aperture)
+        w_model = geo["w_model"]
         out = self._base(w_model, "aperture")
         intrinsic = self._model_phot(w_model)
-        x, y = (float(v) for v in np.ravel(aperture.positions))
-        position = (self._center[0] + (y - 0.5 * (g.n_y - 1)) * g.pixel_scale,
-                    self._center[1] + (x - 0.5 * (g.n_x - 1)) * g.pixel_scale)
+        position = geo["position"]
         out.update(aperture=aperture, position=position,
                    aperture_label=(f'{type(aperture).__name__} at '
                                    f'({position[0]:.2f}", {position[1]:.2f}")'),
-                   n_pixels=int(np.count_nonzero(w_model)),
+                   n_pixels=geo["n_pixels"],
                    phot_intrinsic=intrinsic["total"], component_phot_intrinsic=intrinsic)
-
-        on_sky = aperture.to_sky(_grid_wcs(shape, g.pixel_scale, self._center))
-        phot_obs, phot_unc, masked, psf_phot = [], [], [], {k: [] for k in self.images}
-        for b, obs in enumerate(self.observations):
-            offset = getattr(obs, "spatial_offset", (0.0, 0.0))
-            band_shape = np.shape(obs.flux)
-            band_center = (self._center[0] + offset[0], self._center[1] + offset[1])
-            band_aperture = on_sky.to_pixel(_grid_wcs(band_shape, obs.pixel_scale, band_center))
-            w = _aperture_weights(band_aperture, band_shape, f"{obs.filter_name} image")
-            good = np.asarray(obs.good, dtype=bool)
-            w_good = np.where(good, w, 0.0)
-            phot_obs.append(float(np.sum(w_good * np.where(good, obs.flux, 0.0))))
-            phot_unc.append(float(np.sqrt(np.sum(
-                w_good ** 2 * np.where(good, obs.uncertainty, 0.0) ** 2))))
-            masked.append(1.0 - w_good.sum() / w.sum())
-            for key, imgs in self.images.items():
-                psf_phot[key].append(float(np.sum(w_good * imgs[b])))
-        psf_phot = {k: np.asarray(v) for k, v in psf_phot.items()}
-        out.update(phot_obs=np.asarray(phot_obs), phot_unc=np.asarray(phot_unc),
-                   masked_fraction=np.asarray(masked))
+        psf_phot = {key: np.array([float(np.sum(w_good * imgs[b]))
+                                   for b, w_good in enumerate(geo["w_good"])])
+                    for key, imgs in self.images.items()}
+        out.update(phot_obs=geo["phot_obs"].copy(), phot_unc=geo["phot_unc"].copy(),
+                   masked_fraction=geo["masked_fraction"].copy())
         unc = out["phot_unc"]
         with np.errstate(divide="ignore", invalid="ignore"):
             chi = np.where(unc > 0, (out["phot_obs"] - psf_phot["total"]) / unc, np.nan)
