@@ -4,6 +4,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.signal import fftconvolve
 from scipy.special import gammaincinv, gammaln
+from tqdm.auto import tqdm
 
 
 def _sersic_log_ie(flux, r_e, n, q):
@@ -95,7 +96,7 @@ def _moments(image, good):
 
 def fit_two_sersic(images, mask=None, sigma=None, psf=None, rtol=1e-6,
                    shared_center=True, warm_start=True, return_models=False,
-                   max_nfev=2000):
+                   max_nfev=2000, progress=True):
     """Fit two-component Sersic models to one image or a set of images.
 
     Each pixel holds the profile integrated over its area (adaptive subsampling,
@@ -115,6 +116,7 @@ def fit_two_sersic(images, mask=None, sigma=None, psf=None, rtol=1e-6,
     warm_start : also start each image from the previous image's best fit and
         keep the better optimum (both start from image moments otherwise)
     return_models : add the best-fit model images under ``"model"``
+    progress : show a tqdm progress bar over the images
 
     Returns
     -------
@@ -169,7 +171,8 @@ def fit_two_sersic(images, mask=None, sigma=None, psf=None, rtol=1e-6,
         out["model"] = []
 
     prev = None
-    for im, m, sg in zip(images, masks, sigmas):
+    for im, m, sg in tqdm(zip(images, masks, sigmas), total=n_img, desc="two-Sersic fits",
+                          disable=not progress):
         good = np.isfinite(im)
         if m is not None:
             good &= ~np.asarray(m, dtype=bool)
