@@ -487,8 +487,8 @@ sfr_100 = weighted_quantile((sfr[..., :2] * dt).sum(-1) / dt.sum(), [0.5], w)[0]
 ### Model images and residuals
 
 ```python
-fit.plot_thumbnails()                 # data, mean predicted image of posterior draws, residuals
-fit.plot_thumbnails(fine_grid=True)   # plus the PSF-convolved model on the model grid
+fit.plot_thumbnails()   # data, intrinsic model, median predicted image + one noise draw, chi
+                        # (sigma with the error floor and the spread over posterior draws)
 ```
 
 The model image of a vector of marginal medians is not the posterior-predicted image; for one state use an actual sample:

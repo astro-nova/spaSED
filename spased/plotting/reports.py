@@ -40,12 +40,17 @@ def show(obj):
 
 
 def _band_items(source):
-    """Per band: name, flux, sigma (maggies), excluded mask, psf, psf scale,
-    pixel scale, offset, filter."""
+    """Per band: name, flux, sigma (maggies; ``sigma_noise`` before the error floor,
+    ``sigma_fit`` the one the fit uses), excluded mask, psf, psf scale, pixel scale,
+    offset, filter."""
     items = []
     if hasattr(source, "bands"):
         for b in source.bands:
+            noise = np.asarray(b["uncertainty"], float)
+            fit = (np.hypot(noise, b["error_floor"] * np.abs(b["flux"])) if b["error_floor"]
+                   else noise)
             items.append({"name": b["name"], "flux": b["flux"], "sigma": b["uncertainty"],
+                          "sigma_noise": noise, "sigma_fit": fit,
                           "excluded": source.mask(b["name"]), "psf": b["psf"],
                           "psf_scale": b["pixel_scale"] / b["psf_supersampling"],
                           "psf_shape": b["psf_shape"], "pixel_scale": b["pixel_scale"],
@@ -54,7 +59,11 @@ def _band_items(source):
         from ..observation.observation_set import _psf_moments
         for o in source:
             items.append({"name": getattr(o, "name", o.filter_name), "flux": np.asarray(o.flux),
-                          "sigma": np.asarray(o.uncertainty), "excluded": np.asarray(o.mask),
+                          "sigma": np.asarray(o.uncertainty),
+                          "sigma_noise": np.asarray(getattr(o, "uncertainty_input",
+                                                            o.uncertainty)),
+                          "sigma_fit": np.asarray(o.uncertainty),
+                          "excluded": np.asarray(o.mask),
                           "psf": np.asarray(o.psf), "psf_scale": o.model_pixel_scale,
                           "psf_shape": _psf_moments(o.psf, o.model_pixel_scale)[1],
                           "pixel_scale": o.pixel_scale,
@@ -393,78 +402,120 @@ def plot_maps(maps, extent=None, title=None, ncols=4):
     return fig
 
 
-def plot_image_mosaic(names, data, model, sigma, excluded, pixel_scales, offsets=None,
-                      residual_range=5.0, fine=None, fine_scale=None, title=None,
-                      correlated_noise=False):
-    """Data / model / residual mosaic at each band's native pixel grid.
+def plot_image_mosaic(obs, preds, preds_fine, bands=None, subplot_size=1.5, vmin_mags=24.1,
+                      vmax_mags=30.9, residual_range=5.0, cmap="inferno_r", zred=None,
+                      seed=None, title=None):
+    """Data, intrinsic model, observed model and residuals of every band, one column each.
 
-    Data and model share a colour scale per band; the residual row is
-    ``(data - model) / sigma`` on ``[-residual_range, residual_range]``, with
-    out-of-range pixels marked by dots and excluded pixels grey. With
-    ``fine`` (one PSF-convolved model image per band on the model grid,
-    ``fine_scale`` arcsec/pixel), a fourth row shows it; data, fine-grid and
-    observed-grid model rows are then all in surface brightness (µJy /
-    arcsec²) so that grids of different pixel areas share a scale. The
-    residual is always computed on the observation grid.
+    Rows, in AB magnitude per pixel on a shared scale: the data; the median
+    intrinsic model on the model grid (before the PSF); the median model on
+    the band's observed pixels plus one draw of the observational noise
+    (``seed``). The last row is ``chi = (data - median model) / sigma`` on
+    ``[-residual_range, residual_range]``, with ``sigma`` the uncertainty the
+    fit used (error floor included) and the spread of the predicted images
+    over the draws added in quadrature; pixels beyond the range are marked
+    with dots, and the mean and standard deviation of ``chi`` over the used
+    pixels are printed. The noise draw uses the uncertainty before the error
+    floor (the floor is a model systematic, not noise). Masked pixels are grey.
+
+    Parameters
+    ----------
+    obs : ObservationSet or list of ImageObservation
+        The observations, in the order of ``preds``.
+    preds : list of arrays
+        Per band, the predicted images on its observed pixels (maggies) at
+        equally weighted draws, ``(n_draws, n_y, n_x)``; one ``(n_y, n_x)``
+        image is one draw.
+    preds_fine : list of arrays
+        Per band, the intrinsic images on the model grid (no PSF), maggies per
+        model pixel, the same shapes on the model grid.
+    bands : list of str, optional
+        Band or filter names to show (default: all).
+    zred : float, optional
+        Redshift for the kpc/pixel label (default ``obs.zred`` when set).
     """
-    nb = len(names)
-    offsets = offsets or [(0.0, 0.0)] * nb
-    rows = 4 if fine is not None else 3
-    ncols = min(nb, _MAX_COLS)
-    figs = []
-    for page in range(0, nb, ncols):
-        sel = list(range(page, min(nb, page + ncols)))
-        fig, axes = plt.subplots(rows, len(sel), figsize=(2.6 * len(sel), 2.5 * rows),
-                                 squeeze=False)
-        for c, b in enumerate(sel):
-            s = pixel_scales[b]
-            ext = _extent(np.shape(data[b]), s, offsets[b])
-            unit_scale = MAGGIE_TO_UJY / (s * s if fine is not None else 1.0)
-            unit = "µJy/arcsec²" if fine is not None else "µJy/pixel"
-            d = _masked(np.asarray(data[b]) * unit_scale, excluded[b])
-            m = _masked(np.asarray(model[b]) * unit_scale, excluded[b])
-            lo, hi = _image_limits(np.concatenate([d.compressed(), m.compressed()]))
-            norm = _asinh_norm(lo, hi)
-            panels = [("data", d), ("model (observed grid)", m)]
-            if fine is not None:
-                fsc = MAGGIE_TO_UJY / (fine_scale * fine_scale)
-                ext_f = _extent(np.shape(fine[b]), fine_scale)
-                panels.insert(1, ("model, PSF-convolved (model grid)",
-                                  np.asarray(fine[b]) * fsc))
-            for r, (lab, img) in enumerate(panels):
-                ax = axes[r, c]
-                im = ax.imshow(img, origin="lower", extent=ext_f if "model grid" in lab else ext,
-                               cmap=_cmap("magma"), norm=norm, interpolation="nearest")
-                if c == len(sel) - 1:
-                    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.02, label=unit)
-                ax.set_title(f"{names[b]}: {lab}" if r == 0 else lab, fontsize=7)
-                ax.tick_params(labelsize=6)
-            res = (np.asarray(data[b]) - np.asarray(model[b])) / np.where(
-                np.asarray(sigma[b]) > 0, sigma[b], np.nan)
-            ax = axes[rows - 1, c]
-            rm = _masked(res, excluded[b])
-            im = ax.imshow(np.clip(rm, -residual_range, residual_range), origin="lower",
-                           extent=ext, cmap=_cmap("RdBu_r"), vmin=-residual_range,
-                           vmax=residual_range, interpolation="nearest")
-            out = np.abs(res) > residual_range
-            out &= ~np.asarray(excluded[b], bool)
-            if out.any():
-                yy, xx = np.nonzero(out)
-                ax.plot(ext[0] + (xx + 0.5) * s, ext[2] + (yy + 0.5) * s, ".", ms=2, color="k")
-            if c == len(sel) - 1:
-                fig.colorbar(im, ax=ax, fraction=0.046, pad=0.02,
-                             label="per-pixel residual [σ]" if correlated_noise
-                             else "(data−model)/σ")
-            good = ~np.asarray(excluded[b], bool)
-            chi2 = float(np.nansum(res[good] ** 2)) / max(int(good.sum()), 1)
-            ax.set_title(f"residual; χ²/pixel {chi2:.2f}", fontsize=7)
-            ax.tick_params(labelsize=6)
-        if title:
-            fig.suptitle(title + f" (residuals clipped at ±{residual_range:g}σ; dots: beyond)",
-                         fontsize=9)
-        fig.tight_layout()
-        figs.append(fig)
-    return figs[0] if len(figs) == 1 else figs
+    items = _band_items(obs)
+    if not (len(preds) == len(preds_fine) == len(items)):
+        raise ValueError(f"{len(items)} bands but {len(preds)} predictions and "
+                         f"{len(preds_fine)} intrinsic predictions")
+    sel = [k for k, it in enumerate(items)
+           if bands is None or it["name"] in bands or it["filter"].name in bands]
+    if not sel:
+        raise ValueError(f"none of {bands} among the bands {[it['name'] for it in items]}")
+    zred = getattr(obs, "zred", None) if zred is None else zred
+    rng = np.random.default_rng(seed)
+
+    def mags(img, excluded=None):
+        m = -2.5 * np.log10(np.abs(np.asarray(img, float)))
+        return m if excluded is None else _masked(m, excluded)
+
+    n = len(sel)
+    fig, axs = plt.subplots(4, n, figsize=(n * subplot_size * 1.05, 4 * subplot_size),
+                            squeeze=False)
+    fig.subplots_adjust(wspace=0, hspace=0, left=0, right=0.95, top=1, bottom=0)
+    mag_cmap, chi_cmap = _cmap(cmap), _cmap("bwr")
+    for c, k in enumerate(sel):
+        it = items[k]
+        excluded = np.asarray(it["excluded"], bool)
+        good = ~excluded
+        P = np.asarray(preds[k], float)
+        P = P[None] if P.ndim == 2 else P
+        F = np.asarray(preds_fine[k], float)
+        F = F[None] if F.ndim == 2 else F
+        if P.shape[1:] != np.shape(it["flux"]):
+            raise ValueError(f"band {it['name']!r}: predictions {P.shape[1:]} do not match "
+                             f"the image {np.shape(it['flux'])}")
+        pred_med, pred_std = np.median(P, axis=0), np.std(P, axis=0)
+        pred_obs = pred_med + rng.normal(size=pred_med.shape) * it["sigma_noise"]
+
+        sigma = np.hypot(it["sigma_fit"], pred_std)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            chi = np.where(good & (sigma > 0), (it["flux"] - pred_med) / sigma, np.nan)
+
+        im_mag = axs[0, c].imshow(mags(it["flux"], excluded), cmap=mag_cmap, vmin=vmin_mags,
+                                  vmax=vmax_mags, interpolation="nearest")
+        axs[1, c].imshow(mags(np.median(F, axis=0)), cmap=mag_cmap, vmin=vmin_mags,
+                         vmax=vmax_mags, interpolation="nearest")
+        axs[2, c].imshow(mags(pred_obs, excluded), cmap=mag_cmap, vmin=vmin_mags,
+                         vmax=vmax_mags, interpolation="nearest")
+        im_chi = axs[3, c].imshow(np.ma.masked_invalid(np.clip(chi, -residual_range,
+                                                               residual_range)),
+                                  cmap=chi_cmap, vmin=-residual_range, vmax=residual_range,
+                                  interpolation="nearest")
+        yy, xx = np.nonzero(np.abs(np.nan_to_num(chi)) > residual_range)
+        if yy.size:
+            axs[3, c].plot(xx, yy, ".", ms=2, color="k")
+
+        _psf_ellipse(axs[0, c], it["psf_shape"], it["pixel_scale"], (0.1, 0.1),
+                     color="w", lw=1, fill=None)
+        axs[0, c].text(0.5, 1.02, it["name"], transform=axs[0, c].transAxes,
+                       color="k", size=12, ha="center", va="bottom")
+        used = chi[np.isfinite(chi)]
+        if used.size:
+            axs[3, c].text(0.03, 0.95, fr"$\langle \chi \rangle$={used.mean():0.2f}"
+                           fr"$\pm${used.std():0.2f}", transform=axs[3, c].transAxes,
+                           color="k", size=12, ha="left", va="top")
+        axs[3, c].text(0.03, -0.03, f'{it["pixel_scale"]:0.2f} arcsec/px',
+                       transform=axs[3, c].transAxes, color="k", size=12, ha="left", va="top")
+        if zred is not None:
+            from ..utils.cosmology import COSMOLOGY
+            kpc_arcsec = 1 / COSMOLOGY.arcsec_per_kpc_proper(zred).value
+            axs[3, c].text(0.03, -0.13, f'{kpc_arcsec * it["pixel_scale"]:0.2f} kpc/px',
+                           transform=axs[3, c].transAxes, color="k", size=12,
+                           ha="left", va="top")
+
+    cbar_mag = fig.colorbar(im_mag, cax=fig.add_axes([0.95, 0.25, 0.007, 0.75]))
+    cbar_chi = fig.colorbar(im_chi, cax=fig.add_axes([0.95, 0, 0.007, 0.25]))
+    cbar_mag.set_label("AB mag", labelpad=7)
+    cbar_chi.set_label(r"$\chi$", labelpad=7)
+    for ax in axs.flat:
+        ax.axis("off")
+    for r, label in enumerate(["Data", "Model\n[intrinsic]", "Model\n[observed]", r"$\chi$"]):
+        axs[r, 0].text(-0.04, 0.5, label, rotation=90, ha="right", va="center",
+                       transform=axs[r, 0].transAxes)
+    if title:
+        fig.suptitle(title, y=1 + 0.35 / (4 * subplot_size), va="bottom", fontsize=10)
+    return fig
 
 
 def plot_traces(x, values, labels, chi2_per_pixel=None, failures=None, marks=None,

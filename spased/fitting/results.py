@@ -119,22 +119,21 @@ def load_result(workdir, stage):
 # predictions shared by the reports
 # ---------------------------------------------------------------------------
 
-def _predictor(model, observations, sps, fine=False):
-    """A compiled ``theta -> [band images]`` on the observation grids (or
-    PSF-convolved images on the model grid with ``fine``)."""
+def _predictor(model, observations, sps, intrinsic=False):
+    """A compiled ``theta -> [band images]`` on the observation grids (or, with
+    ``intrinsic``, the band images on the model grid before the PSF)."""
     import jax
     import jax.numpy as jnp
-    from ..models.jax_scene_model import (jax_predict, _compute_filter_fluxes, _convolve_all)
+    from ..models.jax_scene_model import jax_predict, _compute_filter_fluxes
     from ..utils.jax_dtype import float_dtype
     model.prepare_obs(observations, sps)
     od, cfm, lay = model._obs_data_cache, model._combined_filter_matrix, model.layout
-    if fine:
+    if intrinsic:
         ny, nx = lay.grid_shape
 
         def g(th):
             phot = _compute_filter_fluxes(th, sps, lay, cfm)
-            imgs = [phot[:, i].reshape(ny, nx) for i in range(len(od))]
-            return tuple(_convolve_all(imgs, od))
+            return tuple(phot[:, i].reshape(ny, nx) for i in range(len(od)))
         f = jax.jit(g)
     else:
         f = jax.jit(lambda th: tuple(jax_predict(th, sps, od, lay, cfm)))
@@ -285,11 +284,12 @@ class Result:
     def spatial_priors(self):
         return self.model.spatial_priors
 
-    def _predict(self, fine=False):
+    def _predict(self, intrinsic=False):
         mr = self.model_result
-        key = "predict_fine" if fine else "predict"
+        key = "predict_intrinsic" if intrinsic else "predict"
         if key not in mr._cache:
-            mr._cache[key] = _predictor(self.model, self.observations, self.components, fine)
+            mr._cache[key] = _predictor(self.model, self.observations, self.components,
+                                        intrinsic)
         return mr._cache[key]
 
     # ---- persistence --------------------------------------------------------------
@@ -421,13 +421,13 @@ class Result:
                                  "cividis"))
         return plot_maps(maps, extent=_grid_extent(model), title=label)
 
-    def plot_thumbnails(self, filters=None, fine_grid=False, state=None):
-        """Data, model and ``(data - model) / sigma`` per band at its native
-        pixels; ``fine_grid=True`` adds the band's PSF-convolved model on the
-        model grid (all image rows then in µJy / arcsec²). Posterior and
-        exploratory results show the mean of the predicted images of draws
-        resampled by weight (``reporting.n_prediction_draws``; not the image of
-        marginal medians)."""
+    def plot_thumbnails(self, filters=None, state=None, seed=None):
+        """Per band: data, intrinsic model (model grid, before the PSF), model on
+        the observed pixels plus one noise draw (``seed``), and
+        ``(data - model) / sigma`` (:func:`spased.plotting.reports.plot_image_mosaic`).
+        Posterior and exploratory results use the median of the predicted images
+        of draws resampled by weight (``reporting.n_prediction_draws``; not the
+        image of marginal medians), and add their spread to ``sigma``."""
         from ..plotting.reports import plot_image_mosaic
         th, w, kind, label = self._need(("point", "posterior", "exploratory"), "plot_thumbnails")
         if state is not None and hasattr(self, "_states_named"):
@@ -435,31 +435,18 @@ class Result:
         obs = self.observations
         idx = self._draw_indices(len(th), w,
                                  self.config.sampling["reporting"]["n_prediction_draws"])
-        pred = self._predict()
+        # the draws are already resampled by weight: equally weighted
+        pred, pred_int = self._predict(), self._predict(intrinsic=True)
         imgs = [pred(th[i]) for i in idx]
-        # the draws are already resampled by weight: a plain mean (weighting
-        # again would count high-weight draws twice)
-        model_imgs = [sum(imgs[k][b] for k in range(len(idx))) / len(idx)
-                      for b in range(len(obs))]
-        fine = None
-        if fine_grid:
-            pf = self._predict(fine=True)
-            fi = [pf(th[i]) for i in idx]
-            fine = [sum(fi[k][b] for k in range(len(idx))) / len(idx) for b in range(len(obs))]
-        sel = [b for b, o in enumerate(obs) if filters is None or o.filter_name in filters
-               or getattr(o, "name", None) in filters]
-        rr = self.config.sampling["reporting"]["residual_range"]
-        return plot_image_mosaic([getattr(obs[b], "name", obs[b].filter_name) for b in sel],
-                                 [obs[b].flux for b in sel], [model_imgs[b] for b in sel],
-                                 [obs[b].uncertainty for b in sel],
-                                 [np.asarray(obs[b].mask, bool) for b in sel],
-                                 [obs[b].pixel_scale for b in sel],
-                                 [tuple(getattr(obs[b], "spatial_offset", (0, 0))) for b in sel],
-                                 residual_range=rr,
-                                 fine=None if fine is None else [fine[b] for b in sel],
-                                 fine_scale=self.model.pixel_grid.pixel_scale,
-                                 title=label + (" — mean of predicted images of "
-                                                f"{len(idx)} draws" if len(idx) > 1 else ""))
+        imgs_int = [pred_int(th[i]) for i in idx]
+        preds = [np.stack([im[b] for im in imgs]) for b in range(len(obs))]
+        preds_int = [np.stack([im[b] for im in imgs_int]) for b in range(len(obs))]
+        source = self.observation_set if self.observation_set is not None else obs
+        return plot_image_mosaic(source, preds, preds_int, bands=filters,
+                                 residual_range=self.config.sampling["reporting"]["residual_range"],
+                                 seed=self.config.basic.seed if seed is None else seed,
+                                 title=label + (f" — median of {len(idx)} draws"
+                                                if len(idx) > 1 else ""))
 
     def _draw_indices(self, n, w, k):
         """``min(k, n)`` draws with replacement, probability = weight (so the
@@ -777,7 +764,7 @@ class IntegratedResult(Result):
         raise ValueError("an integrated (one-zone) result has no spatial maps; use the "
                          "initialization (stage 3) or later results")
 
-    def plot_thumbnails(self, filters=None, fine_grid=False, state=None):
+    def plot_thumbnails(self, filters=None, state=None, seed=None):
         raise ValueError("an integrated (one-zone) result predicts integrated photometry, not "
                          "images; use the initialization (stage 3) or later results")
 

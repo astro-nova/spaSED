@@ -7,7 +7,8 @@ weights (unequal after combining regions); ``None`` means equal weights.
 
 import numpy as np
 
-__all__ = ["weighted_quantile", "weighted_mean", "kish_ess", "normalize_weights"]
+__all__ = ["weighted_quantile", "weighted_mean", "kish_ess", "normalize_weights",
+           "gt_significance_test"]
 
 
 def normalize_weights(weights, n):
@@ -75,3 +76,62 @@ def kish_ess(weights):
     A property of the weights only; it is not a time-correlation ESS."""
     w = normalize_weights(weights, len(np.asarray(weights)))
     return float(1.0 / np.sum(w ** 2))
+
+
+def gt_significance_test(values, truth, weights=None, axis=0):
+    """Posterior rank of a known true value: how far into its posterior the truth lies.
+
+    For each column (e.g. pixel), ``u = P(x < truth) + 0.5 P(x == truth)``:
+    the posterior weight below the truth, ties counted half (a truth on a prior
+    bound where many draws sit at that bound gives ``u`` near 0.5, not an
+    extreme). With equal weights this is the fraction of draws below the
+    truth. If the posterior is calibrated, ``u`` over truths drawn from the
+    prior is uniform on [0, 1].
+
+    The draws resolve ``u`` only down to about ``0.5 / ESS`` (Kish ESS of the
+    weights used in that column): a truth beyond every draw is only known to be
+    at least that far out. ``u`` is clipped to ``[0.5 / ESS, 1 - 0.5 / ESS]``
+    before the conversion to ``z`` and ``p``; ``at_limit`` marks the clipped
+    columns, whose ``z`` and ``p`` are bounds (correlated draws resolve less
+    than the Kish ESS suggests).
+
+    The columns of a spatial map are not independent (spatial priors, PSF):
+    do not combine the per-pixel ``p`` as independent tests.
+
+    Parameters
+    ----------
+    values : array, draws along ``axis``
+        Posterior draws, e.g. ``(n_draws, n_y, n_x)`` from
+        :func:`spased.fitting.quantities.batch_fields`. Non-finite draws are
+        ignored in their column.
+    truth : array broadcastable to ``values`` without ``axis``
+    weights : array of shape ``(n_draws,)``, optional
+        Non-negative posterior weights (normalized here); None: equal.
+
+    Returns
+    -------
+    dict of arrays, each of the shape of ``values`` without ``axis``
+        ``u`` (unclipped rank), ``z`` (signed sigma, ``Phi^-1(u)``; positive
+        when the truth lies above the bulk of the posterior), ``p`` (two-sided,
+        ``2 min(u, 1 - u)``), ``ess`` (Kish ESS per column), ``at_limit``.
+    """
+    from scipy.special import ndtri
+    x = np.moveaxis(np.asarray(values, dtype=float), axis, 0)
+    w = normalize_weights(weights, x.shape[0]).reshape((-1,) + (1,) * (x.ndim - 1))
+    t = np.broadcast_to(np.asarray(truth, dtype=float), x.shape[1:])
+    ok = np.isfinite(x)
+    wk = np.where(ok, w, 0.0)
+    total = wk.sum(axis=0)
+    safe = np.where(total > 0, total, 1.0)
+    below = np.sum(np.where(x < t, wk, 0.0), axis=0) / safe
+    tied = np.sum(np.where(x == t, wk, 0.0), axis=0) / safe
+    u = below + 0.5 * tied
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ess = total ** 2 / np.sum(wk ** 2, axis=0)
+    lim = 0.5 / np.where(ess > 0, ess, np.nan)
+    u_c = np.clip(u, lim, 1.0 - lim)
+    empty = (total <= 0) | ~np.isfinite(t)
+    u = np.where(empty, np.nan, u)
+    u_c = np.where(empty, np.nan, u_c)
+    return {"u": u, "z": ndtri(u_c), "p": 2.0 * np.minimum(u_c, 1.0 - u_c),
+            "ess": np.where(total > 0, ess, 0.0), "at_limit": ~empty & (u_c != u)}

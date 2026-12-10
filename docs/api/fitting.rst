@@ -101,7 +101,7 @@ Results
    (scientific), ``assessment`` (ready to continue / more work needed /
    cannot continue), ``report()``, ``save()``, and the shared plots
    ``plot_maps(fields=None, state=None)``, ``plot_thumbnails(filters=None,
-   fine_grid=False)``, ``plot_sed()``, ``plot_corner(parameters=None,
+   state=None, seed=None)``, ``plot_sed()``, ``plot_corner(parameters=None,
    pixel=None)``, ``plot_spatial_corner(parameter, pixel, neighbors)``. The
    plots check what the result holds: a point state has no corner plot or
    credible interval; a one-zone result has no spatial pixels.
