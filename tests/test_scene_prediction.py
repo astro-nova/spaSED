@@ -204,6 +204,45 @@ def test_breakdown_and_dustfree(scene):
     _close(lean_df.pixel_sed((2, 3))["dustfree"]["total"], ref["total"])
 
 
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("breakdown,dustfree", [(True, True), (False, False)])
+def test_predict_scenes_matches_predict_scene(scene, batch_size, breakdown, dustfree):
+    """The compiled, batched predictions equal predict_scene state by state (3 states: with
+    batch_size 2 the last batch is padded), and leave the model's parameter state alone."""
+    model, obs, sm = scene
+    theta = np.asarray(model.theta)
+    thetas = np.stack([theta, theta.copy(), theta.copy()])
+    thetas[1, model.theta_index["dust2"]] *= 1.5
+    thetas[2, model.theta_index["logmass"]] -= 0.3
+    keep = theta.copy()
+    preds = model.predict_scenes(thetas, obs, sm, component_breakdown=breakdown,
+                                 include_dustfree=dustfree, batch_size=batch_size)
+    np.testing.assert_array_equal(np.asarray(model.theta), keep)
+    assert len(preds) == 3
+    for t, got in zip(thetas, preds):
+        ref = model.predict_scene(t, obs, sm, component_breakdown=breakdown,
+                                  include_dustfree=dustfree)
+        np.testing.assert_array_equal(got.theta, ref.theta)
+        assert got.zred == pytest.approx(ref.zred)
+        np.testing.assert_allclose(got.wavelength, ref.wavelength)
+        assert got.components == ref.components and got.component_types == ref.component_types
+        assert list(got.spectra) == list(ref.spectra)
+        assert list(got.fine_images) == list(ref.fine_images)
+        for key in ref.spectra:
+            _close(got.spectra[key], ref.spectra[key])
+        for key in ref.fine_images:
+            _close(got.fine_images[key], ref.fine_images[key])
+            for a, b in zip(got.images[key], ref.images[key]):
+                _close(a, b)
+        if dustfree:
+            assert set(got.spectra_dustfree) == set(ref.spectra_dustfree)
+            for key in ref.spectra_dustfree:
+                _close(got.spectra_dustfree[key], ref.spectra_dustfree[key])
+        else:
+            assert got.spectra_dustfree is None
+        _close(got.pixel_sed((2, 3))["phot"], ref.pixel_sed((2, 3))["phot"])
+
 def test_summarize_seds(scene):
     """Draws give the model photometry spread; the observed phot_unc is carried unchanged; SEDs of
     different apertures are refused."""

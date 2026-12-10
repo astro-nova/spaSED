@@ -116,6 +116,8 @@ by brightness:
 
    draws = fit.export(equal_weight=True, n=100, seed=1)["theta"]
    seds = [model.predict_scene(t, obs).aperture_sed(aperture) for t in draws]
+   # or compiled and batched (same predictions; batch_size sets device memory):
+   # seds = [p.aperture_sed(aperture) for p in model.predict_scenes(draws, obs, batch_size=8)]
 
    ax, residual_ax = plot_sed(samples=seds)
    ax, residual_ax = plot_sed_breakdown(samples=seds, photometry=("obs", "model"))

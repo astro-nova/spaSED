@@ -152,7 +152,8 @@ spased/
                             # include_dustfree=)): the full spectral model once at one theta: per-pixel spectra
                             # per emitter (+ without dust: evaluate(dustfree=True)), fine-grid band images,
                             # PSF-convolved observed-pixel images; pixel_sed / aperture_sed(photutils pixel
-                            # aperture in model-grid pixels, mapped to each band by WCS) sum them
+                            # aperture in model-grid pixels, mapped to each band by WCS) sum them;
+                            # Model.predict_scenes(thetas, ..., batch_size=): the same for many states, jit + vmap
     photometry_emulator.py  # per-run photometry emulator: sum of terms, exact amplitude x table
                             # (stellar mass per SSP age/bin from the exact SFH, young-window SFRs,
                             # absolute AGN amplitudes); terms with many galaxy-wide (shared)

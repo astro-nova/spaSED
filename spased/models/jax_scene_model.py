@@ -398,6 +398,39 @@ def _line_band_matrix(line_wave, sm, params, zred, projection):
                                 sigma_obs), ln_line)
 
 
+
+def _owner_spectra(sm, channels, linear, with_phot, breakdown, norm, matrix,
+                   render=None, line_mat=None, line_scale=None):
+    """Observed-frame f_nu [maggies] of one pixel chunk per emitting component
+    (or ``"total"`` without ``breakdown``) and (``with_phot``) its band fluxes.
+
+    ``channels`` are the spectral model's channels (ln L_nu, or L_nu with
+    ``linear``; line luminosities for line channels). Lines are drawn into
+    their wavelength bins with ``render`` (display) and enter the band fluxes
+    through the fit's line-to-band projection ``line_mat`` x ``line_scale``
+    (:func:`_line_band_matrix`); without ``render`` they are skipped. Shared
+    by :meth:`Model.predict_scene` and :meth:`Model.predict_scenes`.
+    """
+    p = jax.lax.Precision.HIGHEST
+    sums, bands = {}, {}
+    for ch, value in channels.items():
+        owner, info = sm.channels.get(ch, (ch, None))
+        if info is not None and info.kind == "lines":
+            if render is None:
+                continue
+            lum = jnp.matmul(value, sm.const_line_map(ch, jnp), precision=p)
+            spec = jnp.matmul(lum, render, precision=p) * norm
+            band = (jnp.matmul(lum, line_mat, precision=p) * line_scale
+                    if with_phot else None)
+        else:
+            spec = (value if linear else jnp.exp(value)) * norm
+            band = jnp.matmul(spec, matrix, precision=p) if with_phot else None
+        key = owner if breakdown else "total"
+        sums[key] = spec if key not in sums else sums[key] + spec
+        if with_phot:
+            bands[key] = band if key not in bands else bands[key] + band
+    return sums, bands
+
 def _spectral_model_fluxes(params, sm, projection, n_pix):
     """Filter fluxes ``(n_pix, n_filters)`` in maggies from a ModelComponents.
 
@@ -2135,6 +2168,145 @@ class Model:
                                images=images, observations=observations,
                                pixel_grid=self.pixel_grid, spectra_dustfree=dustfree)
 
+    def predict_scenes(self, thetas, observations, sps=None, component_breakdown=False,
+                       include_dustfree=False, batch_size=1, chunk_size=256,
+                       progress=False):
+        """:meth:`predict_scene` for many states, compiled and batched.
+
+        The same prediction as :meth:`predict_scene` for each row of
+        ``thetas`` (to float32 rounding), from one compiled function
+        evaluated on ``batch_size`` states at a time (``jax.vmap``), so the
+        per-state cost is the device computation and the copy of its arrays
+        to the host, not Python dispatch. The first batch includes the
+        compilation; one call for all states compiles once.
+
+        Parameters
+        ----------
+        thetas : ndarray of shape ``(n_states, ndim)``
+        observations, sps, component_breakdown, include_dustfree :
+            As :meth:`predict_scene`.
+        batch_size : int
+            States evaluated together. Device memory grows with it (every
+            state's ``n_pix x n_wave`` spectra per component, plus the spectral
+            model's intermediates); 1 is the compiled single-state path.
+        chunk_size : int
+            Model pixels per spectral-model call inside the compiled function.
+        progress : bool
+            Show a progress bar over the batches (tqdm).
+
+        Returns
+        -------
+        list of ScenePrediction
+            One per row of ``thetas``. The model's parameter state is not
+            changed.
+        """
+        from .scene_prediction import ScenePrediction
+        if sps is None:
+            sps = getattr(self, "_sps_ref", None)
+            sps = self.components if sps is None else sps
+        thetas = np.atleast_2d(np.asarray(thetas, dtype=float))
+        if thetas.ndim != 2 or thetas.shape[1] != self.ndim:
+            raise ValueError(f"thetas must have shape (n_states, {self.ndim}), "
+                             f"not {thetas.shape}")
+        batch_size = int(batch_size)
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+        observations = image_observations(observations, self.pixel_grid)
+        self.prepare_obs(observations, sps)
+        breakdown, dustfree = bool(component_breakdown), bool(include_dustfree)
+        sm, layout, n, chunk_size = sps, self.layout, self._n_pix, int(chunk_size)
+        n_y, n_x = self.pixel_grid.n_y, self.pixel_grid.n_x
+        projection = self._combined_filter_matrix
+        full_matrix = (None if projection.free_redshift
+                       else jnp.asarray(self._full_filter_matrix, dtype=_float_dtype()))
+        obs_data = self._obs_data_cache
+        render = self._line_render_matrix(sm) if sm.has_lines else None
+        order = {}      # key insertion order seen while tracing (dict outputs come back sorted)
+
+        def one(theta):
+            params = _unpack_scene_params(theta, layout)
+            zred = _scene_zred(params)
+            matrix = (projection.weights_at(zred, full=True) if full_matrix is None
+                      else full_matrix)
+            ln_cont, _ = _spectral_distance_terms(zred, projection.luminosity_distance)
+            norm = jnp.exp(ln_cont)
+            line_mat = line_scale = None
+            if render is not None:
+                line_mat, ln_line = _line_band_matrix(sm.line_wave, sm, params, zred,
+                                                      projection)
+                line_scale = jnp.exp(ln_line)
+            spec_parts, phot_parts, df_parts = {}, {}, {}
+            for start in range(0, n, chunk_size):
+                idx = np.arange(start, min(start + chunk_size, n))
+                out = sm.evaluate(self._pixel_subset_params(params, idx), n_pix=idx.size,
+                                  xp=jnp, return_channels=True, dustfree=dustfree)
+                sums, bands = _owner_spectra(sm, out.channels, False, True, breakdown, norm,
+                                             matrix, render, line_mat, line_scale)
+                for key, spec in sums.items():
+                    spec_parts.setdefault(key, []).append(
+                        jnp.broadcast_to(spec, (idx.size, spec.shape[-1])))
+                    band = bands[key]
+                    phot_parts.setdefault(key, []).append(
+                        jnp.broadcast_to(band, (idx.size, band.shape[-1])))
+                if dustfree:
+                    for key, spec in _owner_spectra(sm, out.dustfree_channels, True, False,
+                                                    breakdown, norm, matrix, render)[0].items():
+                        df_parts.setdefault(key, []).append(
+                            jnp.broadcast_to(spec, (idx.size, spec.shape[-1])))
+            spectra = {k: jnp.concatenate(v) for k, v in spec_parts.items()}
+            phot = {k: jnp.concatenate(v) for k, v in phot_parts.items()}
+            spectra_df = {k: jnp.concatenate(v) for k, v in df_parts.items()}
+            fine = {k: v.T.reshape(-1, n_y, n_x) for k, v in phot.items()}
+            if breakdown:
+                fine["total"] = sum(fine[k] for k in spectra)
+            images = {k: [_integrate_pixels(c, od)
+                          for c, od in zip(_convolve_all(list(v), obs_data), obs_data)]
+                      for k, v in fine.items()}
+            order["spectra"] = list(spectra)
+            return zred, spectra, fine, images, spectra_df
+
+        fn = jax.jit(one if batch_size == 1 else jax.vmap(one))
+        wave_rest = np.asarray(sm.wave, dtype=float)
+        starts = range(0, len(thetas), batch_size)
+        if progress:
+            from tqdm.auto import tqdm
+            starts = tqdm(starts, total=len(starts), desc="predict_scenes")
+        results = []
+        for start in starts:
+            chunk = thetas[start:start + batch_size]
+            k = len(chunk)
+            if batch_size > 1 and k < batch_size:      # pad: one compiled shape
+                chunk = np.concatenate([chunk, np.repeat(chunk[-1:], batch_size - k, 0)])
+            arg = jnp.asarray(chunk if batch_size > 1 else chunk[0], dtype=_float_dtype())
+            zred, spectra, fine, images, spectra_df = jax.device_get(fn(arg))
+            if batch_size == 1:
+                zred, spectra, fine, images, spectra_df = jax.tree_util.tree_map(
+                    lambda a: np.asarray(a)[None], (zred, spectra, fine, images, spectra_df))
+            keys = order["spectra"]
+            if breakdown:
+                names = [c.name for c in sm.components if c.name in keys]
+                names += [key for key in keys if key not in names]
+            else:
+                names = []
+            types = {name: type(sm._by_name[name]).__name__ if name in sm._by_name else name
+                     for name in names}
+            fine_keys = (["total"] + keys) if breakdown else keys
+            for j in range(k):
+                z = float(zred[j])
+                results.append(ScenePrediction(
+                    theta=thetas[start + j], zred=z, wavelength=wave_rest * (1.0 + z),
+                    components=names, component_types=types,
+                    spectra={key: np.asarray(spectra[key][j], dtype=np.float32)
+                             for key in keys},
+                    fine_images={key: np.asarray(fine[key][j], dtype=float)
+                                 for key in fine_keys},
+                    images={key: [np.asarray(b[j], dtype=float) for b in images[key]]
+                            for key in fine_keys},
+                    observations=observations, pixel_grid=self.pixel_grid,
+                    spectra_dustfree=({key: np.asarray(spectra_df[key][j], dtype=np.float32)
+                                       for key in spectra_df} if dustfree else None)))
+        return results
+
     def _pixel_spectra(self, params, sps, matrix, chunk_size, breakdown=True,
                        dustfree=False):
         """Every model pixel's observed-frame spectrum (maggies) per emitting
@@ -2175,6 +2347,7 @@ class Model:
         ln_cont, _ = _spectral_distance_terms(zred, projection.luminosity_distance)
         norm = jnp.exp(ln_cont)
         render = self._line_render_matrix(sm) if sm.has_lines else None
+        line_mat = line_scale = None
         if render is not None:
             # lines enter the band fluxes as in the fit (finite widths
             # integrated against the transmission), not through their
@@ -2183,26 +2356,8 @@ class Model:
             line_scale = jnp.exp(ln_line)
 
         def by_owner(channels, linear, with_phot):
-            """Observed-frame f_nu per emitting component (or total), and
-            (``with_phot``) its band fluxes."""
-            sums, bands = {}, {}
-            for ch, value in channels.items():
-                owner, info = sm.channels.get(ch, (ch, None))
-                if info is not None and info.kind == "lines":
-                    if render is None:
-                        continue
-                    lum = jnp.matmul(value, sm.const_line_map(ch, jnp), precision=p)
-                    spec = jnp.matmul(lum, render, precision=p) * norm
-                    band = (jnp.matmul(lum, line_mat, precision=p) * line_scale
-                            if with_phot else None)
-                else:
-                    spec = (value if linear else jnp.exp(value)) * norm
-                    band = jnp.matmul(spec, matrix, precision=p) if with_phot else None
-                key = owner if breakdown else "total"
-                sums[key] = spec if key not in sums else sums[key] + spec
-                if with_phot:
-                    bands[key] = band if key not in bands else bands[key] + band
-            return sums, bands
+            return _owner_spectra(sm, channels, linear, with_phot, breakdown, norm, matrix,
+                                  render, line_mat, line_scale)
 
         for start in range(0, n, chunk_size):
             idx = np.arange(start, min(start + chunk_size, n))
