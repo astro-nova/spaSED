@@ -9,8 +9,8 @@ Precision follows JAX's default float: float32 unless ``jax_enable_x64`` is set
 before import. In float32, ``ftol``/``xtol`` below 10 x machine epsilon are raised
 to it (relative cost changes below ~1e-6 are rounding), and the normal-equation
 products use ``Precision.HIGHEST`` (no TF32 on Ampere+ GPUs).
-Compilation happens once per call of ``fit_two_sersic`` (shape, batch size,
-oversample, PSF and centre mode are compiled in).
+Compiled functions are cached per configuration (shape, centre mode, PSF,
+oversample, LM settings, float type); each new batch size compiles once more.
 """
 
 import warnings
@@ -284,6 +284,21 @@ def _make_lm(spec, model_jac, max_iter, ftol, xtol):
     return jax.jit(jax.vmap(lm))
 
 
+_CACHE = {}
+
+
+def _compiled(shape, shared_center, psf, oversample, dtype, max_iter, ftol, xtol):
+    """(spec, jit(vmap(model)), jit(vmap(lm))) for a configuration, built once."""
+    psf_key = None if psf is None else (np.asarray(psf, float).shape, np.asarray(psf, float).tobytes())
+    key = (tuple(shape), bool(shared_center), psf_key, int(oversample), str(dtype),
+           int(max_iter), float(ftol), float(xtol))
+    if key not in _CACHE:
+        spec = _Spec(shape, shared_center, psf, oversample, dtype)
+        model, model_jac = _make_model(spec)
+        _CACHE[key] = (spec, jax.jit(jax.vmap(model)), _make_lm(spec, model_jac, max_iter, ftol, xtol))
+    return _CACHE[key]
+
+
 # ---------------------------------------------------------------- starts (numpy, as two_sersic.py)
 
 def _moment_start(image, good, shared_center):
@@ -377,9 +392,7 @@ def fit_two_sersic(images, mask=None, sigma=None, psf=None, shared_center=False,
         raise ValueError("an image has no usable pixels")
     data = np.where(good, images, 0.0)
 
-    spec = _Spec(shape, shared_center, psf, oversample, dtype)
-    model, model_jac = _make_model(spec)
-    lm = _make_lm(spec, model_jac, max_iter, ftol, xtol)
+    spec, vmodel, lm = _compiled(shape, shared_center, psf, oversample, dtype, max_iter, ftol, xtol)
 
     # reference image and starts
     if isinstance(reference, str):
@@ -454,7 +467,6 @@ def fit_two_sersic(images, mask=None, sigma=None, psf=None, shared_center=False,
     out["success"] = [bool(x) for x in conv_all]
     out["n_iter"] = [int(x) for x in it_all]
     if return_models:
-        vmodel = jax.jit(jax.vmap(model))
         models = []
         for s0 in range(0, N_img, B):
             m = min(s0 + B, N_img) - s0
