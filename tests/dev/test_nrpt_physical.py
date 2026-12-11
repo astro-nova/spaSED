@@ -486,7 +486,14 @@ def test_rebuilt_rung_kernel_plumbing_and_pilot(tmp_path):
     c, Ca = kr["source"][1]
     np.testing.assert_allclose(c, cold.mean(0), rtol=1e-10, atol=1e-12)
     kr2 = nr.rebuild_rung_kernel(t, st, N - 1, cold, th0, seed=1, verbose=0, progress=False)
-    assert kr2["digest"] == kr["digest"]                              # deterministic
+    # reproducible: the same pilot draws and moments exactly; the kernel's outputs (and so the selection weights) to
+    # float32 rounding (the device is not bitwise reproducible; the digest, a hash of the bytes, may differ: the cell
+    # saves the kernel once and reloads it)
+    for kk in ("eps", "L"):
+        np.testing.assert_array_equal(kr2["pilot"][kk], kr["pilot"][kk])
+    np.testing.assert_array_equal(kr2["source"][1][1], kr["source"][1][1])
+    np.testing.assert_allclose(kr2["pilot"]["dH"], kr["pilot"]["dH"], rtol=1e-3, atol=1e-4)
+    np.testing.assert_allclose(kr2["dist"]["p"], kr["dist"]["p"], rtol=1e-3, atol=1e-6)
     run = nr.run_fixed_beta(t, st, rungs, th0, 100, seed=2, verbose=0, progress=False, kernel=kr)
     assert run["status"] == "done" and np.mean(np.stack(run["rec"]["accp"])) > 0.3
     # checkpoints carry the kernel: a different kernel does not resume another's record
