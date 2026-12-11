@@ -451,8 +451,19 @@ def test_fixed_beta_chains_use_the_frozen_kernel_and_resume_exactly(tmp_path):
     assert part["status"] == "done" and part["sweep"] == 300
     end = nr.run_fixed_beta(t, st, rungs, th0, 300, seed=4, checkpoint_path=ck, verbose=0, progress=False)
     np.testing.assert_allclose(end["theta"], ref["theta"], atol=1e-6)
-    with pytest.raises(Exception):
-        nr.run_fixed_beta(t, st, rungs, th0, 301, seed=4, checkpoint_path=ck, verbose=0, progress=False)
+    # extendable (user 2026-12-11): the finished 300-sweep record asked for 360 continues and equals a 360-sweep run
+    ref360 = nr.run_fixed_beta(t, st, rungs, th0, 360, seed=4, verbose=0, progress=False)
+    np.testing.assert_allclose(np.stack(ref360["rec"]["V"])[:300], np.stack(ref["rec"]["V"]), rtol=1e-5, atol=1e-4)
+    ext = nr.run_fixed_beta(t, st, rungs, th0, 360, seed=4, checkpoint_path=ck, verbose=0, progress=False)
+    assert ext["status"] == "done" and ext["sweep"] == 360 and len(ext["rec"]["V"]) == 360
+    assert ext["length_changes"] == [{"old": 300, "new": 360, "sweep": 300}]
+    np.testing.assert_allclose(ext["theta"], ref360["theta"], atol=1e-6)
+    same = nr.run_fixed_beta(t, st, rungs, th0, 360, seed=4, checkpoint_path=ck, verbose=0, progress=False)
+    assert same["sweep"] == 360 and len(same["rec"]["V"]) == 360     # asked again: nothing more runs
+    with pytest.raises(ValueError):                                     # below the sweeps done
+        nr.run_fixed_beta(t, st, rungs, th0, 200, seed=4, checkpoint_path=ck, verbose=0, progress=False)
+    with pytest.raises(Exception):                                      # another seed: another record
+        nr.run_fixed_beta(t, st, rungs, th0, 360, seed=5, checkpoint_path=ck, verbose=0, progress=False)
 
 
 def test_rebuilt_rung_kernel_plumbing_and_pilot(tmp_path):

@@ -39,7 +39,8 @@ from spased.dev import nrpt_physical as nr
 from spased.dev.smc_mutation import tau_tukey_hanning, _space
 
 # %% [X0] design and cost (CPU)
-X_SWEEPS = None                 # sweeps per chain, both arms; source to state (e.g. the run's production length)
+X_SWEEPS = None                 # sweeps per chain, both arms; source to state (e.g. the run's production length).
+                                # Extendable: rerun [X1] / [X2] with a larger X_SWEEPS to continue the same records
 P_n = st_n["prod"]
 N_n = len(st_n["betas"])
 T_n = len(P_n["S"])

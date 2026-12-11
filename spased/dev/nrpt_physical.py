@@ -1494,6 +1494,10 @@ def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=
     streams (seed, sweep): a stopped call resumes exactly from ``checkpoint_path``. Per sweep: V, summaries,
     acceptance probability, energy divergences, cap / boundary rejections, (eps, L) and transitions per chain.
     ``stop_after_sweeps`` (testing) stops this call after that many sweeps.
+    Extendable (user 2026-12-11: production must always be extendable): ``n_sweeps`` is not part of the checkpoint's
+    identity. A checkpoint (finished or not) asked for more sweeps continues; the streams depend only on (seed, sweep),
+    so a run extended from n to n' sweeps is the run of n' sweeps. Fewer than the sweeps already done is refused (read
+    the first n from the record instead). Each change is logged in ``fx["length_changes"]``.
     ``kernel`` (2026-12-10): a :func:`rebuild_rung_kernel` result used instead of the frozen kernel (every chain at
     its rung). The random streams do not depend on the kernel: the same seed gives both arms common random numbers.
     Returns the record dict (``status`` "done" / "stopped")."""
@@ -1516,20 +1520,37 @@ def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=
     B = int(s.batch_size)
     C = len(rungs)
     betas = np.asarray(st["betas"], np.float64)
-    sig = (rungs.tolist(), int(seed), int(n_sweeps), float(np.sum(theta0, dtype=np.float64)))
+    n_sweeps = int(n_sweeps)
+    # the checkpoint's identity: rungs, seed, starts (and the kernel); not the length (extendable, 2026-12-11)
+    sig = (rungs.tolist(), int(seed), float(np.sum(theta0, dtype=np.float64)))
     if kernel is not None:
         sig = sig + (kernel["digest"],)
     fx = None
     if checkpoint_path is not None and os.path.exists(checkpoint_path):
         fx = load_checkpoint(checkpoint_path)
-        if fx.get("signature") != sig:
-            raise SMCStop("run_fixed_beta checkpoint: rungs, seed, sweeps or starts differ")
-        if fx["status"] == "done":
+        old_sig = tuple(fx.get("signature") or ())
+        if "n_sweeps" not in fx and len(old_sig) >= 3:              # before 2026-12-11: the length was in the signature
+            fx["n_sweeps"] = int(old_sig[2])
+            old_sig = old_sig[:2] + old_sig[3:]
+            fx["signature"] = old_sig
+        if old_sig != sig:
+            raise SMCStop("run_fixed_beta checkpoint: rungs, seed, starts or kernel differ")
+        if n_sweeps < int(fx["sweep"]):
+            raise ValueError(f"run_fixed_beta: n_sweeps {n_sweeps} is below the {int(fx['sweep'])} sweeps already done "
+                             "(read the first sweeps from the record instead)")
+        if n_sweeps != int(fx["n_sweeps"]):
+            fx.setdefault("length_changes", []).append({"old": int(fx["n_sweeps"]), "new": n_sweeps,
+                                                        "sweep": int(fx["sweep"])})
+            if verbose:
+                print(f"[nrpt fixed-beta] length {fx['n_sweeps']} -> {n_sweeps} sweeps ({int(fx['sweep'])} done)")
+            fx["n_sweeps"] = n_sweeps
+        if int(fx["sweep"]) >= n_sweeps:
+            fx["status"] = "done"
             return fx
     if fx is None:
-        fx = {"version": VERSION, "signature": sig, "rungs": rungs, "betas": betas[rungs], "theta0": theta0.copy(),
-              "theta": theta0.copy(), "V": _V_batched(V_fn, theta0, B, dtype), "sweep": 0, "status": "running",
-              "seconds": 0.0, "rec": {"V": [], "S": [], "accp": [], "ediv": []}}
+        fx = {"version": VERSION, "signature": sig, "n_sweeps": n_sweeps, "rungs": rungs, "betas": betas[rungs],
+              "theta0": theta0.copy(), "theta": theta0.copy(), "V": _V_batched(V_fn, theta0, B, dtype), "sweep": 0,
+              "status": "running", "seconds": 0.0, "rec": {"V": [], "S": [], "accp": [], "ediv": []}}
     if kernel is None:
         for k in np.unique(rungs):
             if st["dist"][k] is None:
