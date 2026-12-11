@@ -467,12 +467,14 @@ def test_rebuilt_rung_kernel_plumbing_and_pilot(tmp_path):
     # the frozen cold slot and step distribution passed as a "rebuilt" kernel reproduce the frozen arm exactly
     slot = int(st["slot_of"][N - 1])
     assert int(st["slot_rung"][slot]) == N - 1                      # one slot per rung (metric_bands None)
-    own = {"rung": N - 1, "beta": float(st["betas"][-1]), "source": st["sources"][slot], "dist": st["dist"][N - 1]}
+    own = {"rung": N - 1, "beta": float(st["betas"][-1]), "build_rung": int(st["slot_rung"][slot]),
+           "source": st["sources"][slot], "dist": st["dist"][N - 1]}
     own["digest"] = nr._kernel_digest(own)
     ref = nr.run_fixed_beta(t, st, rungs, th0, 40, seed=2, verbose=0, progress=False)
     via = nr.run_fixed_beta(t, st, rungs, th0, 40, seed=2, verbose=0, progress=False, kernel=own)
-    # the same chains up to float32 rounding: the metric is rebuilt from the same float64 moments, but in a stack of one
-    # slot instead of all slots (different XLA shapes; ~1e-7 differences, still ~1e-6 after 40 sweeps)
+    # the same chains up to float32 rounding (observed 6e-7 after 40 sweeps): the metric is rebuilt from the same
+    # float64 moments, but the device is not bitwise reproducible (the resume test above also allows 1e-6) and the
+    # slot stack has another shape. A flipped accept / reject would show as a difference of order the step: a failure.
     np.testing.assert_allclose(via["theta"], ref["theta"], rtol=0, atol=1e-5)
     np.testing.assert_array_equal(np.stack(via["rec"]["L"]), np.stack(ref["rec"]["L"]))   # same (eps, L) draws
     assert all(len(ref["rec"][k]) == 40 for k in ("cap", "eps", "L", "ntr"))
@@ -482,6 +484,7 @@ def test_rebuilt_rung_kernel_plumbing_and_pilot(tmp_path):
     assert kr["n_pilot"] == 2 ** 5 // 2 and len(kr["pilot"]["eps"]) == kr["n_pilot"]
     assert np.all(kr["pilot"]["eps"] <= kr["eps_max"]) and np.all(kr["pilot"]["L"] <= kr["L_max"])
     assert kr["eps_max"] == st["eps_max"][N - 1] and kr["L_max"] == st["L_max"][N - 1]
+    assert kr["build_rung"] == int(st["slot_rung"][slot])             # built where the run built the slot
     np.testing.assert_allclose(np.sum(kr["dist"]["p"]), 1.0)
     c, Ca = kr["source"][1]
     np.testing.assert_allclose(c, cold.mean(0), rtol=1e-10, atol=1e-12)
@@ -504,6 +507,32 @@ def test_rebuilt_rung_kernel_plumbing_and_pilot(tmp_path):
         nr.run_fixed_beta(t, st, rungs, th0, 100, seed=2, checkpoint_path=ck, verbose=0, progress=False)
     with pytest.raises(ValueError):
         nr.run_fixed_beta(t, st, np.full(C, N - 2), th0, 10, verbose=0, progress=False, kernel=kr)
+
+
+def test_rebuilt_kernel_with_banded_slots_is_built_at_the_slot_beta():
+    """Banded metric slots (as in the QSO-mock run: the cold rung's slot built at the band's middle rung): a kernel
+    with the run's own slot moments and build rung reproduces the frozen arm; the rebuild uses the slot's build rung."""
+    t = _linear_grid_target(tag="lin_nrpt_rebuilt_bands")
+    # one band over all rungs: its slot is built at the middle rung, below the cold rung whenever N - 1 >= 3 (a band of
+    # two rungs is built at its upper rung, which would be the cold rung itself)
+    st = nr.run_nrpt(t, _small_settings(n_rounds=3, n_production=20, metric_bands=1), init_theta=t["truth"]["mean"],
+                     verbose=0, progress=False)
+    N = len(st["betas"])
+    slot = int(st["slot_of"][N - 1])
+    b_rung = int(st["slot_rung"][slot])
+    assert b_rung != N - 1, "the test needs the cold slot built at another rung"
+    C = 8
+    rungs = np.full(C, N - 1)
+    th0 = np.repeat(st["theta"][-1:], C, axis=0)
+    own = {"rung": N - 1, "beta": float(st["betas"][-1]), "build_rung": b_rung, "source": st["sources"][slot],
+           "dist": st["dist"][N - 1]}
+    own["digest"] = nr._kernel_digest(own)
+    ref = nr.run_fixed_beta(t, st, rungs, th0, 30, seed=2, verbose=0, progress=False)
+    via = nr.run_fixed_beta(t, st, rungs, th0, 30, seed=2, verbose=0, progress=False, kernel=own)
+    np.testing.assert_allclose(via["theta"], ref["theta"], rtol=0, atol=1e-5)   # float32 rounding, as above
+    cold = np.stack(st["prod"]["cold"]).astype(np.float64)
+    kr = nr.rebuild_rung_kernel(t, st, N - 1, cold, th0, seed=1, verbose=0, progress=False)
+    assert kr["build_rung"] == b_rung and kr["build_beta"] == float(st["betas"][b_rung])
 
 
 def test_lineage_origins_warmup_records_and_snapshots():

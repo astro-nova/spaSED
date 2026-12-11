@@ -5,8 +5,10 @@
 # Arms (same starts, same sweeps, the same random streams = common random numbers; no swaps):
 #   1 (control)  the run's frozen production kernel at rung N-1: its metric slot (rebuilt from the stored moments, as on
 #                resume) and its frozen (eps, L) distribution (nr.run_fixed_beta).
-#   2 (rebuilt)  the run's own construction with another metric source: M1 (the run's kind / patch) built at beta 1
-#                from the uniform moments of the production cold states (`samples`), then a fresh Buchholz pilot under
+#   2 (rebuilt)  the run's own construction with another metric source: M1 (the run's kind / patch) built at the beta
+#                the run built the cold rung's slot at (its band's middle rung; slot 21 at rung 65, beta 0.906 here), so
+#                the metric's centre and spread are the only difference, from the uniform moments of the production cold
+#                states (`samples`), then a fresh Buchholz pilot at beta 1 under
 #                the run's rules (its eps / L ranges for that rung, its pilot length 2**n_rounds / 2, pretune_update,
 #                step_limit) from the same starts (nr.rebuild_rung_kernel). A DIAGNOSTIC: it uses production states,
 #                so it is not a method; it tells whether a correctly centred metric would remove the slowness.
@@ -63,12 +65,22 @@ print(f"[X0] production: {T_n} sweeps; ~{s_call:.2f} s per kernel call (producti
 # %% [X1] arm 1: the frozen kernel (GPU; resumable; X1_CAP_H the wall cap of this call)
 X1_CAP_H = None
 assert X_SWEEPS is not None and X1_CAP_H is not None, "set X_SWEEPS and X1_CAP_H after reading [X0]"
-# the restarted stage 3 (2026-12-10): the target's V is centred on stage 3's reference, so a new reference shifts V by
-# a constant (same posterior; the kernels see no difference). Check at the starts: the spread must be ~0.
+# the restarted stage 3 (2026-12-10): is this `target` the run's target? V is centred on stage 3's reference, so a new
+# reference may shift V by a constant (same posterior; the kernels see no difference), nothing else. Check at the starts:
+# V(now) - V(run) the same constant to float32 recomputation, and the summaries (the PC1 scores' input) unchanged.
+# Tolerance: the driver's own float32 recomputation tolerance (nr._V_RECOMPUTE_TOL, its resume check), not a new number.
 _, V_fn_x = nr._compiled(target, nr._run_settings(st_n), _space(target, False))
-dV = nr._V_batched(V_fn_x, th0_x, B_n, nr._float_dtype()) - np.stack(P_n["V"])[idx_x, N_n - 1]
-print(f"[X1] V(now) - V(run) at the starts: mean {dV.mean():+.4g}, spread (max - min) {np.ptp(dV):.3g} "
-      "(spread ~0: same target up to the reference constant)")
+V_run = np.stack(P_n["V"])[idx_x, N_n - 1]
+dV = nr._V_batched(V_fn_x, th0_x, B_n, nr._float_dtype()) - V_run
+tol_V = 2 * nr._V_RECOMPUTE_TOL * (1.0 + np.max(np.abs(V_run)))
+dS = np.max(np.abs(nr._summaries(target, th0_x).astype(np.float64)
+                   - np.stack(P_n["S"])[idx_x, N_n - 1].astype(np.float64)))
+print(f"[X1] V(now) - V(run) at the starts: mean {dV.mean():+.4g}, spread (max - min) {np.ptp(dV):.3g} (tolerance "
+      f"{tol_V:.3g}); summaries max |difference| {dS:.3g}")
+tol_S = nr._V_RECOMPUTE_TOL * (1.0 + np.max(np.abs(np.stack(P_n["S"])[idx_x, N_n - 1])))   # the same tolerance
+if not (np.ptp(dV) <= tol_V and dS <= tol_S):
+    raise RuntimeError("[X1] this target is not the run's target up to a constant in V (or its summaries differ): "
+                       "stop and compare model / data / stage-3 reference before any GPU run")
 X1_PATH = os.path.join(WORKDIR, "qso_fixed_frozen.pkl")
 fx1 = nr.run_fixed_beta(target, st_n, rungs_x, th0_x, X_SWEEPS, seed=1, checkpoint_path=X1_PATH,
                         time_budget=3600 * X1_CAP_H)

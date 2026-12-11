@@ -1369,7 +1369,7 @@ def _kernel_digest(kernel):
     c, Ca = kernel["source"][1]
     for a in (c, Ca, kernel["dist"]["eps"], kernel["dist"]["L"], kernel["dist"]["p"]):
         h.update(np.ascontiguousarray(np.asarray(a, np.float64)).tobytes())
-    h.update(str(int(kernel["rung"])).encode())
+    h.update(f"{int(kernel['rung'])},{int(kernel['build_rung'])}".encode())
     return h.hexdigest()[:16]
 
 
@@ -1378,14 +1378,20 @@ def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, 
     patch, pilot rule and settings, step_limit) with a different metric source. A diagnostic arm for
     :func:`run_fixed_beta` (``kernel=``), not a sampler setting (todo/qso_mock_cold_slow_mode.md, 2026-12-10).
 
-    Metric: built at the rung's beta from the uniform-weight moments of ``states`` (n, d), as a round's tuned-half
-    moments are (e.g. the run's production states at that rung). Steps: a Buchholz pilot under the run's rules: eps ~
+    Metric: built at the beta the run built that rung's slot at (``st["slot_rung"]``: with banded slots the band's
+    middle rung, otherwise the rung itself), so that only the source differs from the frozen kernel, from the
+    uniform-weight moments of ``states`` (n, d), as a round's tuned-half moments are (e.g. the run's production states
+    at that rung). Steps: a Buchholz pilot under the run's rules: eps ~
     U(0, eps_max), L ~ U{1..L_max} with the run's frozen ranges for that rung (``st["eps_max"]``, ``st["L_max"]``: the
     ranges its last pilot handed on), then ``pretune_update`` with the run's pilot settings. ``n_pilot`` draws, pooled
     over chains started at ``theta0`` (C, d) and advancing as in the run's pilot; default the run's last pilot length
     (2**n_rounds / 2 draws, one chain per rung there). The pilot's chain states are discarded (the comparison restarts
     from ``theta0``). Dual-averaging runs are refused (their eps comes from the tuned half, not reproduced here).
-    Returns {"rung", "beta", "source": ("moments", (c, C_a)), "dist", "pilot": per-draw records, "eps_max",
+    Reproducibility: the pilot's (eps, L) draws and the metric moments are exact; the kernel outputs, and so the
+    selection weights, only to float32 rounding (the device is not bitwise reproducible), so a second call gives another
+    ``digest``. Save the kernel once and reuse it: a :func:`run_fixed_beta` checkpoint resumes only with its kernel.
+    Returns {"rung", "beta", "build_rung", "build_beta", "source": ("moments", (c, C_a)), "dist", "pilot": per-draw
+    records, "eps_max",
     "L_max", "eps_max_next", "L_max_next", "build_seconds", "pilot_seconds", "digest"}."""
     from tqdm.auto import tqdm
     from .smc_mutation import _space, pretune_update, pilot_step_limit, limit_step_distribution
@@ -1411,8 +1417,9 @@ def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, 
     B = int(s.batch_size)
     C = len(theta0)
     beta = float(st["betas"][rung])
+    build_rung = int(st["slot_rung"][int(st["slot_of"][rung])])          # as the run built this rung's slot
     t0 = time.perf_counter()
-    metrics = _Metrics(space, s, st["betas"], np.array([rung]), [("states", states)], verbose=bool(verbose))
+    metrics = _Metrics(space, s, st["betas"], np.array([build_rung]), [("states", states)], verbose=bool(verbose))
     build_seconds = time.perf_counter() - t0
     eps_max, L_max = float(st["eps_max"][rung]), int(st["L_max"][rung])
     rec = {k: [] for k in ("eps", "L", "dH", "acc", "j2", "ediv")}
@@ -1461,14 +1468,16 @@ def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, 
             eps_s = 0.5 * float(np.min(pil["eps"]))
         dk = limit_step_distribution(dk, eps_s)
     pilot_seconds = time.perf_counter() - t0
-    kernel = {"rung": rung, "beta": beta, "source": metrics.sources[0], "dist": dk, "pilot": pil,
+    kernel = {"rung": rung, "beta": beta, "build_rung": build_rung, "build_beta": float(st["betas"][build_rung]),
+              "source": metrics.sources[0], "dist": dk, "pilot": pil,
               "eps_max": eps_max, "L_max": L_max, "eps_max_next": float(info["eps_next"]),
               "L_max_next": int(info["L_max_next"]), "build_seconds": build_seconds, "pilot_seconds": pilot_seconds,
               "n_pilot": n_pil, "n_states": len(states)}
     kernel["digest"] = _kernel_digest(kernel)
     if verbose:
         p = np.asarray(dk["p"])
-        print(f"[nrpt rebuilt] rung {rung} (beta {beta:.4g}): metric from {len(states)} states ({build_seconds:.0f} s); "
+        print(f"[nrpt rebuilt] rung {rung} (beta {beta:.4g}): metric built at rung {build_rung} (beta "
+              f"{st['betas'][build_rung]:.4g}, as the run's slot) from {len(states)} states ({build_seconds:.0f} s); "
               f"pilot {n_pil} draws over {C} chains ({pilot_seconds:.0f} s), eps range {eps_max:.3g}, L range "
               f"{L_max}; selected E[eps] {p @ dk['eps']:.3g}, E[L] {p @ dk['L']:.1f}, E[eps L] "
               f"{p @ (dk['eps'] * dk['L']):.3g}; pilot acceptance {np.mean(np.clip(pil['acc'], 0, 1)):.2f}, "
@@ -1529,7 +1538,7 @@ def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=
         slots = np.asarray(st["slot_of"])[rungs]
         dists = st["dist"]
     else:
-        metrics = _Metrics(space, s, st["betas"], np.array([int(kernel["rung"])]), [kernel["source"]],
+        metrics = _Metrics(space, s, st["betas"], np.array([int(kernel["build_rung"])]), [kernel["source"]],
                            verbose=bool(verbose))
         slots = np.zeros(C, int)
         dists = {int(kernel["rung"]): kernel["dist"]}
