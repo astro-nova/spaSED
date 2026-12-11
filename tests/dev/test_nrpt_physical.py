@@ -471,7 +471,10 @@ def test_rebuilt_rung_kernel_plumbing_and_pilot(tmp_path):
     own["digest"] = nr._kernel_digest(own)
     ref = nr.run_fixed_beta(t, st, rungs, th0, 40, seed=2, verbose=0, progress=False)
     via = nr.run_fixed_beta(t, st, rungs, th0, 40, seed=2, verbose=0, progress=False, kernel=own)
-    np.testing.assert_array_equal(via["theta"], ref["theta"])
+    # the same chains up to float32 rounding: the metric is rebuilt from the same float64 moments, but in a stack of one
+    # slot instead of all slots (different XLA shapes; ~1e-7 differences, still ~1e-6 after 40 sweeps)
+    np.testing.assert_allclose(via["theta"], ref["theta"], rtol=0, atol=1e-5)
+    np.testing.assert_array_equal(np.stack(via["rec"]["L"]), np.stack(ref["rec"]["L"]))   # same (eps, L) draws
     assert all(len(ref["rec"][k]) == 40 for k in ("cap", "eps", "L", "ntr"))
     # a rebuilt kernel: metric from the production cold states, pilot under the run's rules (default length)
     cold = np.stack(st["prod"]["cold"]).astype(np.float64)
