@@ -83,6 +83,7 @@ def tau_batch_means(x):
     return float(b * np.var(m, ddof=1) / (2.0 * v))
 
 _R_REF, _R_INIT, _R_PILOT, _R_TUNED, _R_SWAP, _R_PROD, _R_FIXED, _R_NULL = range(8)
+_R_REBUILT_PILOT = 8          # rebuild_rung_kernel's pilot (2026-12-10)
 
 
 @dataclasses.dataclass
@@ -1356,25 +1357,150 @@ def lineage_sides(rep, a, b):
     return np.take_along_axis(last, rep, axis=1), last
 
 
+def _run_settings(st):
+    fields = {f.name for f in dataclasses.fields(NRPTSettings)}
+    return NRPTSettings(**{k: v for k, v in st["settings"].items() if k in fields})
+
+
+def _kernel_digest(kernel):
+    """A content hash of a rebuilt kernel (its metric moments and step distribution), for checkpoint signatures."""
+    import hashlib
+    h = hashlib.sha256()
+    c, Ca = kernel["source"][1]
+    for a in (c, Ca, kernel["dist"]["eps"], kernel["dist"]["L"], kernel["dist"]["p"]):
+        h.update(np.ascontiguousarray(np.asarray(a, np.float64)).tobytes())
+    h.update(str(int(kernel["rung"])).encode())
+    return h.hexdigest()[:16]
+
+
+def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, verbose=1, progress=True):
+    """A rebuilt production kernel for rung ``rung`` of a FINISHED run ``st``: the run's own construction (kind,
+    patch, pilot rule and settings, step_limit) with a different metric source. A diagnostic arm for
+    :func:`run_fixed_beta` (``kernel=``), not a sampler setting (todo/qso_mock_cold_slow_mode.md, 2026-12-10).
+
+    Metric: built at the rung's beta from the uniform-weight moments of ``states`` (n, d), as a round's tuned-half
+    moments are (e.g. the run's production states at that rung). Steps: a Buchholz pilot under the run's rules: eps ~
+    U(0, eps_max), L ~ U{1..L_max} with the run's frozen ranges for that rung (``st["eps_max"]``, ``st["L_max"]``: the
+    ranges its last pilot handed on), then ``pretune_update`` with the run's pilot settings. ``n_pilot`` draws, pooled
+    over chains started at ``theta0`` (C, d) and advancing as in the run's pilot; default the run's last pilot length
+    (2**n_rounds / 2 draws, one chain per rung there). The pilot's chain states are discarded (the comparison restarts
+    from ``theta0``). Dual-averaging runs are refused (their eps comes from the tuned half, not reproduced here).
+    Returns {"rung", "beta", "source": ("moments", (c, C_a)), "dist", "pilot": per-draw records, "eps_max",
+    "L_max", "eps_max_next", "L_max_next", "build_seconds", "pilot_seconds", "digest"}."""
+    from tqdm.auto import tqdm
+    from .smc_mutation import _space, pretune_update, pilot_step_limit, limit_step_distribution
+    s = _run_settings(st)
+    if st.get("status") != "done":
+        raise ValueError("rebuild_rung_kernel: needs a finished run")
+    if s.dual_averaging:
+        raise ValueError("rebuild_rung_kernel: Buchholz runs only (dual averaging calibrates eps in a tuned half)")
+    rung = int(rung)
+    if not 1 <= rung < len(st["betas"]):
+        raise ValueError("rebuild_rung_kernel: rung in 1..N-1")
+    states = np.asarray(states, np.float64)
+    theta0 = np.asarray(theta0, np.float32)
+    if states.ndim != 2 or len(states) < 2 or theta0.ndim != 2 or states.shape[1] != theta0.shape[1]:
+        raise ValueError("rebuild_rung_kernel: states (n >= 2, d) and theta0 (C, d)")
+    ps = _pilot_settings()
+    n_pil = int(n_pilot) if n_pilot is not None else 2 ** int(s.n_rounds) // 2
+    if n_pil < 1:
+        raise ValueError("rebuild_rung_kernel: n_pilot >= 1")
+    space = _space(target, False)
+    kern, _ = _compiled(target, s, space)
+    dtype = _float_dtype()
+    B = int(s.batch_size)
+    C = len(theta0)
+    beta = float(st["betas"][rung])
+    t0 = time.perf_counter()
+    metrics = _Metrics(space, s, st["betas"], np.array([rung]), [("states", states)], verbose=bool(verbose))
+    build_seconds = time.perf_counter() - t0
+    eps_max, L_max = float(st["eps_max"][rung]), int(st["L_max"][rung])
+    rec = {k: [] for k in ("eps", "L", "dH", "acc", "j2", "ediv")}
+    th = theta0.copy()
+    n_sw = -(-n_pil // C)
+    t0 = time.perf_counter()
+    bar = tqdm(total=n_sw, desc="[nrpt rebuilt pilot]") if progress else None
+    for j in range(n_sw):
+        rng = np.random.default_rng([int(s.seed), _R_REBUILT_PILOT, int(seed), j])
+        eps = rng.uniform(0.0, eps_max, C)
+        L = rng.integers(1, L_max + 1, C)
+        keys = _keys(s, (_R_REBUILT_PILOT, int(seed), j), C)
+        order = np.argsort(L, kind="stable")
+        out_all = None
+        for b0 in range(0, C, B):
+            ks = order[b0:b0 + B]
+            nb = len(ks)
+            pad = np.concatenate([ks, np.repeat(ks[-1:], B - nb)])
+            Md, cd = metrics.get(np.zeros(B, int))
+            out = kern(keys[pad], jnp.asarray(th[pad], dtype), jnp.asarray(eps[pad], dtype),
+                       jnp.asarray(L[pad], jnp.int32), jnp.int32(int(L[pad].max())), jnp.full(B, beta, dtype),
+                       Md, cd, jnp.zeros(1, dtype))
+            out = [np.asarray(o)[:nb] for o in out]
+            if out_all is None:
+                out_all = [np.zeros((C,) + o.shape[1:], o.dtype) for o in out]
+            for q, o in enumerate(out):
+                out_all[q][ks] = o
+        th = out_all[0].astype(np.float32)
+        for kk, v in (("eps", eps), ("L", L), ("dH", out_all[2]), ("acc", out_all[3]), ("j2", out_all[4]),
+                      ("ediv", _ediv(out_all, s))):
+            rec[kk].append(np.asarray(v))
+        if bar is not None:
+            bar.update(1)
+    if bar is not None:
+        bar.close()
+    pil = {kk: np.concatenate(v)[:n_pil] for kk, v in rec.items()}     # sweep-major: the first n_pil draws
+    try:
+        dk, info = pretune_update(pil["eps"], pil["L"], pil["dH"], pil["acc"], pil["j2"], L_max, ps)
+    except SMCStop:                                                     # as run_nrpt: every pilot score zero
+        dk = {"eps": pil["eps"], "L": pil["L"].astype(int), "p": np.full(n_pil, 1.0 / n_pil)}
+        info = {"eps_next": eps_max, "L_max_next": L_max}
+    if s.step_limit == "pilot_divergence":
+        try:
+            eps_s = pilot_step_limit(pil["eps"], pil["ediv"].astype(bool))
+        except SMCStop:
+            eps_s = 0.5 * float(np.min(pil["eps"]))
+        dk = limit_step_distribution(dk, eps_s)
+    pilot_seconds = time.perf_counter() - t0
+    kernel = {"rung": rung, "beta": beta, "source": metrics.sources[0], "dist": dk, "pilot": pil,
+              "eps_max": eps_max, "L_max": L_max, "eps_max_next": float(info["eps_next"]),
+              "L_max_next": int(info["L_max_next"]), "build_seconds": build_seconds, "pilot_seconds": pilot_seconds,
+              "n_pilot": n_pil, "n_states": len(states)}
+    kernel["digest"] = _kernel_digest(kernel)
+    if verbose:
+        p = np.asarray(dk["p"])
+        print(f"[nrpt rebuilt] rung {rung} (beta {beta:.4g}): metric from {len(states)} states ({build_seconds:.0f} s); "
+              f"pilot {n_pil} draws over {C} chains ({pilot_seconds:.0f} s), eps range {eps_max:.3g}, L range "
+              f"{L_max}; selected E[eps] {p @ dk['eps']:.3g}, E[L] {p @ dk['L']:.1f}, E[eps L] "
+              f"{p @ (dk['eps'] * dk['L']):.3g}; pilot acceptance {np.mean(np.clip(pil['acc'], 0, 1)):.2f}, "
+              f"divergences {int(np.sum(pil['ediv']))}")
+    return kernel
+
+
 def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=None, time_budget=None, verbose=1,
-                   progress=True, stop_after_sweeps=None):
+                   progress=True, stop_after_sweeps=None, kernel=None):
     """Chains at fixed rungs of a FINISHED NRPT run ``st``, each with exactly that rung's production kernel (its frozen
     metric slot, rebuilt from the stored moments as on resume, and its frozen (eps, L) distribution), without swaps.
     A diagnostic of the run's own kernel (e.g. does a state from one lineage persist or decay at a rung the other
     lineage holds), not a sampler. ``rungs`` (C,) rung indices >= 1, ``theta0`` (C, d) starts. Counter-based random
     streams (seed, sweep): a stopped call resumes exactly from ``checkpoint_path``. Per sweep: V, summaries,
-    acceptance probability, energy divergences. ``stop_after_sweeps`` (testing) stops this call after that many sweeps.
+    acceptance probability, energy divergences, cap / boundary rejections, (eps, L) and transitions per chain.
+    ``stop_after_sweeps`` (testing) stops this call after that many sweeps.
+    ``kernel`` (2026-12-10): a :func:`rebuild_rung_kernel` result used instead of the frozen kernel (every chain at
+    its rung). The random streams do not depend on the kernel: the same seed gives both arms common random numbers.
     Returns the record dict (``status`` "done" / "stopped")."""
     from tqdm.auto import tqdm
     from .smc_mutation import _space
-    fields = {f.name for f in dataclasses.fields(NRPTSettings)}
-    s = NRPTSettings(**{k: v for k, v in st["settings"].items() if k in fields})
+    s = _run_settings(st)
     if st.get("status") != "done":
         raise ValueError("run_fixed_beta: needs a finished run (frozen production kernel)")
     rungs = np.asarray(rungs, int)
     theta0 = np.asarray(theta0, np.float32)
     if rungs.ndim != 1 or len(rungs) != len(theta0) or rungs.min() < 1 or rungs.max() >= len(st["betas"]):
         raise ValueError("run_fixed_beta: rungs (C,) in 1..N-1 and theta0 (C, d)")
+    if kernel is not None and np.any(rungs != int(kernel["rung"])):
+        raise ValueError(f"run_fixed_beta: the rebuilt kernel is for rung {kernel['rung']} only")
+    if kernel is not None and _kernel_digest(kernel) != kernel["digest"]:
+        raise ValueError("run_fixed_beta: the kernel's contents differ from its digest")
     space = _space(target, False)
     kern, V_fn = _compiled(target, s, space)
     dtype = _float_dtype()
@@ -1382,6 +1508,8 @@ def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=
     C = len(rungs)
     betas = np.asarray(st["betas"], np.float64)
     sig = (rungs.tolist(), int(seed), int(n_sweeps), float(np.sum(theta0, dtype=np.float64)))
+    if kernel is not None:
+        sig = sig + (kernel["digest"],)
     fx = None
     if checkpoint_path is not None and os.path.exists(checkpoint_path):
         fx = load_checkpoint(checkpoint_path)
@@ -1393,11 +1521,20 @@ def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=
         fx = {"version": VERSION, "signature": sig, "rungs": rungs, "betas": betas[rungs], "theta0": theta0.copy(),
               "theta": theta0.copy(), "V": _V_batched(V_fn, theta0, B, dtype), "sweep": 0, "status": "running",
               "seconds": 0.0, "rec": {"V": [], "S": [], "accp": [], "ediv": []}}
-    for k in np.unique(rungs):
-        if st["dist"][k] is None:
-            raise ValueError(f"run_fixed_beta: rung {k} has no frozen step distribution")
-    metrics = _Metrics(space, s, st["betas"], st["slot_rung"], st["sources"], verbose=bool(verbose))
-    slots = np.asarray(st["slot_of"])[rungs]
+    if kernel is None:
+        for k in np.unique(rungs):
+            if st["dist"][k] is None:
+                raise ValueError(f"run_fixed_beta: rung {k} has no frozen step distribution")
+        metrics = _Metrics(space, s, st["betas"], st["slot_rung"], st["sources"], verbose=bool(verbose))
+        slots = np.asarray(st["slot_of"])[rungs]
+        dists = st["dist"]
+    else:
+        metrics = _Metrics(space, s, st["betas"], np.array([int(kernel["rung"])]), [kernel["source"]],
+                           verbose=bool(verbose))
+        slots = np.zeros(C, int)
+        dists = {int(kernel["rung"]): kernel["dist"]}
+    for kk in ("cap", "eps", "L", "ntr"):                              # added 2026-12-10 (older records lack them)
+        fx["rec"].setdefault(kk, [])
     t0 = time.time()
     deadline = None if time_budget is None else t0 + float(time_budget)
     bar = tqdm(total=int(n_sweeps), initial=fx["sweep"], desc="[nrpt fixed-beta]") if progress else None
@@ -1411,7 +1548,7 @@ def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=
         rng = np.random.default_rng([int(s.seed), _R_FIXED, int(seed), j])
         eps, L = np.zeros(C), np.ones(C, int)
         for c, k in enumerate(rungs):
-            dk = st["dist"][k]
+            dk = dists[k]
             i = rng.choice(len(dk["p"]), p=dk["p"])
             eps[c], L[c] = dk["eps"][i], dk["L"][i]
         keys = _keys(s, (_R_FIXED, int(seed), j), C)
@@ -1437,6 +1574,10 @@ def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=
         fx["rec"]["S"].append(_summaries(target, fx["theta"]).astype(np.float32))
         fx["rec"]["accp"].append(np.clip(out_all[3].astype(np.float32), 0.0, 1.0))
         fx["rec"]["ediv"].append(_ediv(out_all, s))
+        fx["rec"]["cap"].append(out_all[10].astype(bool))
+        fx["rec"]["eps"].append(eps.astype(np.float32))
+        fx["rec"]["L"].append(L.astype(np.int32))
+        fx["rec"]["ntr"].append(np.asarray(out_all[12], np.int32).copy() if s.fill else np.ones(C, np.int32))
         fx["sweep"] = j + 1
         if bar is not None:
             bar.update(1)

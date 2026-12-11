@@ -455,6 +455,47 @@ def test_fixed_beta_chains_use_the_frozen_kernel_and_resume_exactly(tmp_path):
         nr.run_fixed_beta(t, st, rungs, th0, 301, seed=4, checkpoint_path=ck, verbose=0, progress=False)
 
 
+def test_rebuilt_rung_kernel_plumbing_and_pilot(tmp_path):
+    t = _linear_grid_target(tag="lin_nrpt_rebuilt")
+    tr = t["truth"]
+    st = nr.run_nrpt(t, _small_settings(n_production=200, keep_every=2), init_theta=tr["mean"], verbose=0,
+                     progress=False)
+    N = len(st["betas"])
+    C = 8
+    rungs = np.full(C, N - 1)
+    th0 = np.repeat(st["theta"][-1:], C, axis=0)
+    # the frozen cold slot and step distribution passed as a "rebuilt" kernel reproduce the frozen arm exactly
+    slot = int(st["slot_of"][N - 1])
+    assert int(st["slot_rung"][slot]) == N - 1                      # one slot per rung (metric_bands None)
+    own = {"rung": N - 1, "beta": float(st["betas"][-1]), "source": st["sources"][slot], "dist": st["dist"][N - 1]}
+    own["digest"] = nr._kernel_digest(own)
+    ref = nr.run_fixed_beta(t, st, rungs, th0, 40, seed=2, verbose=0, progress=False)
+    via = nr.run_fixed_beta(t, st, rungs, th0, 40, seed=2, verbose=0, progress=False, kernel=own)
+    np.testing.assert_array_equal(via["theta"], ref["theta"])
+    assert all(len(ref["rec"][k]) == 40 for k in ("cap", "eps", "L", "ntr"))
+    # a rebuilt kernel: metric from the production cold states, pilot under the run's rules (default length)
+    cold = np.stack(st["prod"]["cold"]).astype(np.float64)
+    kr = nr.rebuild_rung_kernel(t, st, N - 1, cold, th0, seed=1, verbose=0, progress=False)
+    assert kr["n_pilot"] == 2 ** 5 // 2 and len(kr["pilot"]["eps"]) == kr["n_pilot"]
+    assert np.all(kr["pilot"]["eps"] <= kr["eps_max"]) and np.all(kr["pilot"]["L"] <= kr["L_max"])
+    assert kr["eps_max"] == st["eps_max"][N - 1] and kr["L_max"] == st["L_max"][N - 1]
+    np.testing.assert_allclose(np.sum(kr["dist"]["p"]), 1.0)
+    c, Ca = kr["source"][1]
+    np.testing.assert_allclose(c, cold.mean(0), rtol=1e-10, atol=1e-12)
+    kr2 = nr.rebuild_rung_kernel(t, st, N - 1, cold, th0, seed=1, verbose=0, progress=False)
+    assert kr2["digest"] == kr["digest"]                              # deterministic
+    run = nr.run_fixed_beta(t, st, rungs, th0, 100, seed=2, verbose=0, progress=False, kernel=kr)
+    assert run["status"] == "done" and np.mean(np.stack(run["rec"]["accp"])) > 0.3
+    # checkpoints carry the kernel: a different kernel does not resume another's record
+    ck = str(tmp_path / "rebuilt.pkl")
+    nr.run_fixed_beta(t, st, rungs, th0, 100, seed=2, checkpoint_path=ck, verbose=0, progress=False, kernel=kr,
+                      stop_after_sweeps=10)
+    with pytest.raises(Exception):
+        nr.run_fixed_beta(t, st, rungs, th0, 100, seed=2, checkpoint_path=ck, verbose=0, progress=False)
+    with pytest.raises(ValueError):
+        nr.run_fixed_beta(t, st, np.full(C, N - 2), th0, 10, verbose=0, progress=False, kernel=kr)
+
+
 def test_lineage_origins_warmup_records_and_snapshots():
     """2026-11-23 recording: every state carries its origin (0 start copy, 1 initial reference draw, 2 rung-0 draw
     during the run) through kernel steps, swaps (a permutation) and respacing; per-sweep warmup records; snapshots at
