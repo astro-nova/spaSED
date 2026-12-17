@@ -6664,3 +6664,43 @@ there; the scene's spatial parameters all have continuity priors).
   part, so a run started with built bands resumes with the identity band.
 - [user / Astra / Claude 2026-11-25] Per-band tempering path (Astra; Syed et al. 2021): agreed sequencing: hold until the Calzetti AGN fit and its second start. Λ is not a sufficient objective (TNG rungs 23-37: 0 traversals vs 66.8 under independent swaps, ~17 at the run's transport). Revised screen (Astra): endpoint per-band differences are neither necessary nor sufficient for a route; use per-band V on both lineages and intermediate snapshots, check the bands sum to the sampler's V; proportional movement -> park; benchmark labels evaluate only. Then a two-band toy with known weights, both / A first / B first at matched wall time, before any adaptive rule. Recorded as a parked plan row.
 - [code 2026-11-25, user] nrpt_physical: `keep_every` / `snapshot_every` may change on resume (other settings and VERSION must match; VERSION unchanged, so running checkpoints resume); cold states' production sweeps in `prod['cold_sweep']` (back-filled from the stored keep_every), changes in `st['recording_changes']`. Test: test_resume_may_change_the_storage_settings_only (tests/dev/test_nrpt_physical.py). Syntax-checked only.
+
+**Mock quasar: fixed-β comparison of the frozen and a rebuilt cold kernel, and the mass map along PC1 (2026-12-17;
+user-provided output, `scripts/cells/qso_mock_fixed_beta_cell.py` [X3]–[X5]; investigation and the 2026-12-10 checks
+in todo/qso_mock_cold_slow_mode.md).** Set-up: β = 1, no swaps, 16 chains from production cold states at stratified
+PC1 quantiles, common random numbers, 1,024 sweeps per arm. X1 = the run's frozen cold kernel (slot 21, shared by
+rungs 64–66, built at rung 65, β 0.906). X2 = M1 rebuilt at the same build β from the uniform moments of the 4,096
+production cold states, then a fresh Buchholz pilot under the run's rules (a diagnostic, not a method).
+- [observed] Cost and kernel: X1 0.27 h, 67 gradients per chain-sweep, acceptance 0.79, 530 energy divergences,
+  cap / boundary rejections 0.080; X2 0.20 h (+0.01 h build and pilot), 63, 0.87, 223, 0.049. Local tage step rms
+  per sweep 0.0064 (X1) vs 0.0284 (X2). Step distributions nearly equal: E[eps] 0.0208 / 0.0233, E[L] 53.7 / 51.6,
+  E[eps L] 1.1 / 1.2.
+- [observed] PC1 (production sd; starts' mean +0.01), pooled by eighth: X1 +0.12 +0.15 +0.13 +0.18 +0.27 +0.30
+  +0.35 +0.38; X2 +0.54 +0.84 +1.18 +1.32 +1.49 +1.48 +1.68 +1.70. V − mean production V within ±1.3 in every
+  eighth (production sd of V 7.9). The summary proxy matches the exact PC1 at the final states within ~0.05.
+- [observed] Final states, exact (production → X2; truth): tage 0.516 → 0.423 (0.5), log M_total 10.755 → 10.686
+  (10.78), dust2 0.311 → 0.330 (0.30), logzsol 0.008 → −0.010 (0), dust4 0.996 → 0.987 (1.0), log_lagn_5500_total
+  12.505 → 12.511 (12.5). X1's final states moved the same way, less far (PC1 mean +0.53).
+- [observed, X5] Logmass map, upper minus lower production PC1 quartile: uniform shift −0.079 dex, residual RMS
+  0.021 dex, residual share at DCT max(ky, kx) ≤ 1 / 2 / 3 of 0.01 / 0.01 / 0.08 (power at frequencies ~5–20);
+  the two production halves' residual patterns correlate +0.01 (halves −0.070 / −0.076 dex uniform). X2 final −
+  production: uniform −0.078 dex, residual RMS 0.052 vs 0.051 expected from 16 independent states. Room for a
+  uniform shift inside the logmass bounds (4–12): down median 1.06 dex (5%: 0.74, min 0.10), up > 2.6 dex.
+- [reading] The quartile crossings and τ / ESS of [X3] (ratios 1.85 / 1.61) are not speed measures: both arms
+  drift, and the levels come from a non-stationary production. Do not quote them.
+- [reading] The cold kernel's slowness along PC1 comes mainly from its metric (centre and scale, built during the
+  warmup's relaxation), not from step tuning: X1b (old metric, fresh pilot) is not needed.
+- [reading] Production had not reached stationarity along PC1: two valid kernels drift the same way from its states
+  at flat V. Its age / mass / dust intervals were biased by ~1.5–2 production sd and too narrow. The 2026-12-10
+  record shows the three rungs sharing slot 21 drift as a block (the mirrored local / swap curves are the DEO
+  alternation), so the stale shared metric, not a lagging neighbour, held the cold rung back.
+- [reading] Along PC1 the mass map moves uniformly: the slow direction is the shared parameters plus the map mean,
+  which M1's collective block already holds. By the 12_17 plan's rule (a mostly uniform shift → calibration first),
+  no case for the expanded metric (M3) on this scene; skip its section 1 step 3 here.
+- [hypothesis] The drift's direction (younger, dustier, metal-poorer, less mass) matches the offset of the November
+  15 × 15 toy's posterior from its truth (NRPT and SMC agreed, history 2026-11-17): a systematic volume effect along
+  the age–dust–mass ridge rather than noise. Testable on the new mock galaxy with several noise seeds.
+- [decisions, user 2026-12-17] X2 extended to 4,096 sweeps (running). A new mock galaxy (`tests/mock_galaxy`,
+  18 × 18, z = 1, single Sérsic n = 2, logmass / tage / dust2 maps with radial age and dust gradients and a dusty
+  clump, shared tau and logzsol, the mock quasar's bands and noise) replaces the lost 15 × 15 example. Next method
+  work: a warmup readiness check before the freeze (plan).

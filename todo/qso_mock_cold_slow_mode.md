@@ -2,7 +2,8 @@
 
 Labels as in [new_plan.md](new_plan.md): **[observed]** measured · **[reported]** user report, not yet in history ·
 **[hypothesis]** untested · **[proposed]** not authorized. Nothing below has been recorded in
-[history.md](history.md) yet; history's last entry is 2026-11-25.
+[history.md](history.md) yet; history's last entry is 2026-11-25. **Outcome of the fixed-β test (X1/X2) and the
+mass-map check: history 2026-12-17** (the cold metric frozen mid-relaxation; production not stationary along PC1).
 
 ## Question for the reviewer
 

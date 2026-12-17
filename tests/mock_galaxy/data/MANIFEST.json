@@ -1,0 +1,82 @@
+{
+ "description": "Inputs of generate_mock.py, paths relative to tests/mock_galaxy: the mock quasar's filter curves and PSF stamps (shared, same sha256) and the FSPS SSP table. `python generate_mock.py --verify` checks them; the generator refuses to run when one is missing or differs. Nothing is downloaded or built automatically.",
+ "files": [
+  {
+   "path": "../mock_quasar/data/filters/Euclid.H.dat",
+   "sha256": "e4cdedbc8d402ac021f11758315c68c60c1e69682d93e298167a48e2c105a516",
+   "source": "transmission curve, tracked in git"
+  },
+  {
+   "path": "../mock_quasar/data/filters/Euclid.J.dat",
+   "sha256": "7c68e6eb7976cc3328276e19e92068f98efb6ea6ec1cae07699912ce9b1e6306",
+   "source": "transmission curve, tracked in git"
+  },
+  {
+   "path": "../mock_quasar/data/filters/Euclid.VIS.dat",
+   "sha256": "a6dc66ddf5534d04989fc8fcf1ee29703983d86f568b4d646633fd59c88e81f7",
+   "source": "transmission curve, tracked in git"
+  },
+  {
+   "path": "../mock_quasar/data/filters/Euclid.Y.dat",
+   "sha256": "f5aa31d780b0ffcecf11709693b1cf532db311762102150a321b84acc4b36c1a",
+   "source": "transmission curve, tracked in git"
+  },
+  {
+   "path": "../mock_quasar/data/filters/LSST.g.dat",
+   "sha256": "6feea03bbed35dfc7f10665752a2209357b671819e06addfb18fac6f3351e7e3",
+   "source": "transmission curve, tracked in git"
+  },
+  {
+   "path": "../mock_quasar/data/filters/LSST.i.dat",
+   "sha256": "4270fd5cba63090545fcddb71a8b3f705d78b84303a92339d16c17239b6b92bb",
+   "source": "transmission curve, tracked in git"
+  },
+  {
+   "path": "../mock_quasar/data/filters/LSST.r.dat",
+   "sha256": "8f4d1a40a20c9162eb5bb8714a901241e94ada63e3cba38ad27e9cdce9352eea",
+   "source": "transmission curve, tracked in git"
+  },
+  {
+   "path": "../mock_quasar/data/filters/LSST.u.dat",
+   "sha256": "1e98bf7cc11017f80f0a6a606e572cd8d6dd2b8371f803b5326c2406f227b255",
+   "source": "transmission curve, tracked in git"
+  },
+  {
+   "path": "../mock_quasar/data/filters/LSST.y.dat",
+   "sha256": "c4bd8281993418a9b64c0e246f679480e0ebcd1d2de1e48c9e4d201eed1f44eb",
+   "source": "transmission curve, tracked in git"
+  },
+  {
+   "path": "../mock_quasar/data/filters/LSST.z.dat",
+   "sha256": "ca8d07bf54978190a7ca34bf2e0fb6c66c2812c3c45280ada92e49d3348d6df0",
+   "source": "transmission curve, tracked in git"
+  },
+  {
+   "path": "../mock_quasar/data/psfs/Euclid.H.PSF.fits",
+   "sha256": "adc5fd1509e33078a07a4e1c2e04fd93b1f9715aadb7cf5140081f1074632b8c",
+   "source": "empirical Euclid PSF stamp at 0.1\"/px (*.fits is git-ignored: copy it from the machine that has it; origin not recorded yet)"
+  },
+  {
+   "path": "../mock_quasar/data/psfs/Euclid.J.PSF.fits",
+   "sha256": "8fe8121bbd37898be7f68b49a66bd02266b309fdea8000319bedb70da14d215c",
+   "source": "empirical Euclid PSF stamp at 0.1\"/px (*.fits is git-ignored: copy it from the machine that has it; origin not recorded yet)"
+  },
+  {
+   "path": "../mock_quasar/data/psfs/Euclid.VIS.PSF.fits",
+   "sha256": "b45bab730d63866fb520e4c77beb42402d3beb809b9a06006c58f7412be61be2",
+   "source": "empirical Euclid PSF stamp at 0.1\"/px (*.fits is git-ignored: copy it from the machine that has it; origin not recorded yet)"
+  },
+  {
+   "path": "../mock_quasar/data/psfs/Euclid.Y.PSF.fits",
+   "sha256": "c157c9f43377ec9f86c471d551a3f6525bb0746159ac393dcef398104e83df77",
+   "source": "empirical Euclid PSF stamp at 0.1\"/px (*.fits is git-ignored: copy it from the machine that has it; origin not recorded yet)"
+  }
+ ],
+ "built": [
+  {
+   "name": "FSPS SSP table (SSPStars(basis='ssp'))",
+   "path": "$SPASED_DATA",
+   "build": "python scripts/build_spased_data.py ssp (needs python-fsps and $SPS_HOME; $SPASED_DATA defaults to ~/.spased)"
+  }
+ ]
+}

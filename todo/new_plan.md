@@ -1,12 +1,11 @@
 # Global sampler work order
 
 Updated **2026-12-17**. Physical-coordinate NRPT in [spased/dev](../spased/dev/nrpt_physical.py)
-is the leading candidate. **Start on the 15 × 15 galaxy with shared SFH**, then move to the mock
-quasar. The [implementation and test plan](12_17_plan.md) defines the comparisons and the checks
-before spending GPU time on a larger fit. The expanded metric remains experimental.
-The [proposed division of work](12_17_plan.md#proposed-division-of-work) covers the benchmark,
-mathematical design, implementation and independent review before moving to the mock quasar.
-See the [history](history.md), [cell index](../scripts/cells/README.md) and parallel
+is the leading candidate. The mock quasar's slow direction traced to a cold metric frozen during
+warmup relaxation (fixed-β X1/X2, history 2026-12-17). **Next: a warmup readiness check before the
+freeze**, developed on a new small mock galaxy with spatial SFH and dust, then replayed on the quasar.
+The [17 December plan](12_17_plan.md) holds the comparisons, division of work and the expanded
+metric (M3), now only for scenes whose maps carry the slow direction. See the [history](history.md), [cell index](../scripts/cells/README.md) and parallel
 [pipeline redesign](pipeline_redesign.md). Earlier designs are in [cleanup_review.md](cleanup_review.md)
 and [pipeline_rework.md](pipeline_rework.md).
 Labels: **[observed]** measured · **[reported]** user report, not yet recorded · **[hypothesis]** untested ·
@@ -52,30 +51,29 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
   the workflow (`warmup` / `fit`) runs a copy of the dev NRPT in `spased/inference` (same chain,
   records outside the checkpoint); the dev driver and metric stay in `spased/dev` unchanged for this
   experiment (user: copy, don't move). Port an adopted metric change to the copy afterwards. Share the
-  15 × 15 scene: the workflow's NRPT with ordinary M1 against direct dev NRPT is a like-for-like check.
+  mock galaxy: the workflow's NRPT with ordinary M1 against direct dev NRPT is a like-for-like check.
   Keep the experimental metric opt-in.
 
-### First benchmark — 15 × 15 galaxy without an AGN
+### Small benchmark — mock galaxy [in preparation, user 2026-12-17]
 
-- [November example](history.md?plain=1#L4879). Age, SFH timescale and metallicity are shared.
-  Mass and diffuse dust vary across pixels. The [earlier physical NRPT run](history.md?plain=1#L5600)
-  took 0.41 h. Re-establish the baseline on the current driver.
-- The original notebook is absent here. Recover the prepared scene or document a reconstruction
-  with a fresh baseline. Keep this 453-parameter benchmark distinct from the 3 × 3 test fixture.
+- The November 15 × 15 example is lost. `tests/mock_galaxy` (the mock quasar's pattern) makes an 18 × 18
+  single-Sérsic galaxy at z = 1 with logmass, tage and dust2 maps (radial age and dust gradients, one
+  dusty clump) and shared tau and logzsol: 974 parameters. Extra noise seeds test calibration.
 
-### Mock quasar [observed, 2026-12-10]
+### Mock quasar [observed, 2026-12-10 → 17; history 2026-12-17]
 
-- [Cold-chain investigation](qso_mock_cold_slow_mode.md). Eight shared parameters and 2,304 pixel
-  masses, 67 rungs and 4,096 production sweeps. The slowest combination (PC1) trades age and mass
-  against dust, metallicity and AGN luminosity. The effective sample count for age is about ten
-  by the existing report, with the correlation time still unresolved.
-- The metric source lay 8.2 production standard deviations away along PC1. Nearby rungs moved
-  together during late warmup. Large age changes mostly arrived via swaps. The initial lineage
-  occupied the cold rung 96% of the time. These observations leave the cause and degree of
-  remaining bias open. A second start reaching a similar state is reported, pending comparison
-  of distributions on a verified common target.
-- Keep this simulated benchmark separate from the observed AGN host below. Use the mock's saved
-  truth only for evaluation.
+- [Cold-chain investigation](qso_mock_cold_slow_mode.md): 8 shared parameters, 2,304 pixel masses, 67 rungs,
+  4,096 production sweeps. PC1 trades age and mass against dust, metallicity and AGN luminosity. The cold
+  metric slot (rungs 64–66) was built mid-relaxation, 8.2 production sd from where production sat.
+- **Fixed β = 1, no swaps, 16 stratified starts, 1,024 sweeps:** M1 rebuilt from production states with a
+  fresh pilot (X2) moves tage 4.4× further per sweep than the frozen kernel (X1), with fewer divergences
+  and at lower cost. The step distributions barely differ: the gain is the metric (centre and scale).
+- **Production was not stationary along PC1.** Both arms drift the same way at flat V (X2 +1.7 production
+  sd and still rising, X1 +0.4): younger (tage 0.52 → 0.42), less mass (10.76 → 10.69), dustier, brighter
+  AGN. The run's age, mass and dust intervals were biased and too narrow. X2 extended to 4,096 sweeps.
+- **The direction is uniform in the mass map** (−0.08 dex across the PC1 quartiles; the residual is noise,
+  halves r = 0.01). M1's collective block already holds it: no case for M3 on this scene.
+- Keep this simulated benchmark separate from the observed AGN host. Use the truth only for evaluation.
 
 ### TNG galaxy [observed, run 1 = stage-3 start; run 2 = young/dusty start, 2026-11-24]
 - **A front at β 0.004–0.019** (rungs 23–37) between a young/dusty state (hot side) and an old/clear state (cold
@@ -157,35 +155,29 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 
 ## Active decision
 
-**Does learning a few broad map changes together with the shared parameters improve on freshly
-calibrated M1?** Keep the full-resolution model and prior fixed. Estimate geometry using resolved
-images and warmup states. The [integrated covariance comparison](history.md?plain=1#L4970) found
-different degeneracies. Use the integrated fit for initialisation only in this experiment.
+**Does a warmup readiness check (collective drift and metric-centre displacement before the freeze,
+then a rebuild and recalibration) remove the stale-metric slowdown at little cost on clean runs?**
+Its thresholds need the user's confirmation. M3 (broad map changes learned with the shared parameters)
+stays a question only where the maps carry the slow direction (spatial dust or SFH): the mock galaxy.
 
 ## Next steps [proposed]
 
 The [17 December plan](12_17_plan.md) contains the implementation details, tests and decision rules.
 Keep a separate record of cold-chain precision and whether the ladder explores all relevant solutions.
 
-1. **Check the implementation cheaply.** Use analytic targets and the 3 × 3 fixture for geometry,
-   bounds, reflections, singular windows and restart tests. Use the 15 × 15 galaxy for the first
-   end-to-end test from preparation through physical NRPT and map recovery.
-2. **Establish the small-galaxy baseline.** Compare the frozen local sampler (X1) with freshly
-   calibrated M1 (X2). Inspect broad changes in both mass and dust after removing uniform shifts.
-   Test whether M1 already predicts these changes. Check for drift before freezing.
-3. **Test the extension on the small galaxy first.** Compare 5 versus 11 collective coordinates.
-   Keep the existing fine-scale correction and its coupling to global changes. Check that the
-   expanded block was used, the posterior agrees within sampling uncertainty and restart works.
-   Follow the [GPU checks](12_17_plan.md#gpu-memory-and-timing-checks) before scaling up. Verify the
-   additional storage per metric slot, peak device use and solve time on the 8.78 GB GPU. Keep
-   full dense matrices confined to small reference tests. Resolve discrepancies here first.
-4. **Transfer to the mock quasar.** Review the saved checkpoint and any [X1/X2 results](../scripts/cells/qso_mock_fixed_beta_cell.py)
-   before new GPU work. Repeat the calibration comparison on this target. If a broad mismatch
-   persists, compare 9 versus 12 coordinates at matched cost. The small galaxy need not reproduce
-   the AGN degeneracy. Never transfer its learned covariance.
-5. **Confirm generality.** Repeat successful changes on the corrected AGN host and TNG from
-   independent starts. Include all setup and warmup in the cost. Retain ordinary M1 if gains
-   fail to repeat.
+1. **Finish the quasar diagnostic [authorized, running].** Extended [X2](../scripts/cells/qso_mock_fixed_beta_cell.py):
+   do PC1's block means level off? Then sustained quartile journeys and PC1 τ on the stationary part.
+   Optional (~0.3 h): the frozen kernel from X2's final states should hold them, not return them.
+2. **Mock galaxy (CPU, then GPU).** Generator, generated description, manifest and loaders; then a first
+   end-to-end NRPT run with ordinary M1 (cost printed first). Section 1 of the plan on its maps.
+3. **Warmup readiness check (code, CPU tests).** Compare each cold slot's source moments with the latest
+   windows in the collective coordinates and named quantities over several batch lengths; if stale, a
+   bounded extra adaptation window, rebuild and recalibration, else a resumable "warmup unresolved".
+   Replay it on the saved quasar warmup records (rounds 8–10 should fail) and on the mock galaxy.
+4. **Clean rerun of the mock quasar with the check** against the frozen-rule run, at matched total wall
+   time including adaptation. Report age, mass, dust and AGN intervals against the truth.
+5. **M3 on the mock galaxy only if** section 1 finds a repeatable broad pattern along its slow direction.
+   **Confirm generality** of an adopted change on the corrected AGN host and TNG from independent starts.
 
 ### Separate question about global exploration
 
