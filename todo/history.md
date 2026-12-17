@@ -6944,3 +6944,8 @@ tests/mock_galaxy/nbs/02 Fitting.ipynb and 03 Results.ipynb, server)**
   below n). A truth-free signal a real fit could raise: the posterior-predictive misfit in u / g (⟨χ⟩ +0.4, ~3–4σ),
   prior–data tension in the blue. Recovery is still poor: a prior / model decision for the user; the A / B / C
   comparison can measure mixing on this well-defined posterior.
+- [decision + code, user 2026-12-17] The mock galaxy changes before arms B / C: r_e 3 → 2 kpc (2.45 px; 96.4% of the
+  light on the grid), an older population (tage centre 4 → 5, outer 1 → 2 Gyr: on the grid 2.00–4.24, mass-weighted
+  3.17 Gyr; SFR / peak 17% / 74%), the clump's offset scaled with r_e ((−2.4, 2.4) → (−1.6, 1.6) kpc, at (6.54,
+  10.46) px). The user widens the fit's tage prior. description.md regenerated; tests/mock_galaxy/test_mock_galaxy.py
+  passes locally. The data must be regenerated on the server; arm A's results belong to the first version.

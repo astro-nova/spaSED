@@ -163,9 +163,8 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 
 ## Active decision
 
-**First: the mock galaxy's continuity prior (user's science decision).** Its widths outweigh the data on the
-truth's central gradients (history 2026-12-17); keep them (the mock tests sampling, recovery prior-limited) or
-change the prior or the mock before arms B / C. **Then: does a warmup readiness check (collective drift and metric-centre displacement before the freeze,
+**First: the revised mock galaxy (user 2026-12-17: r_e 2 kpc, older population, wider tage prior).** Regenerate,
+rerun stages 1–3 and arm A; the like-for-like truth check decides whether recovery is still prior-limited. **Then: does a warmup readiness check (collective drift and metric-centre displacement before the freeze,
 then a rebuild and recalibration) remove the stale-metric slowdown at little cost on clean runs?**
 Its thresholds need the user's confirmation. With that same warmup policy, does M3 reach reliable
 physical estimates sooner than M1? Include M3 even when spatial diagnostics show no slow pattern.
@@ -178,8 +177,9 @@ Both designs await numerical checks and independent review. Assess precision and
 1. **Quasar fixed-β: closed [observed].** X7 round trip at float32 rounding; X6 chains keep their starts (0.89):
    slow mixing, no wrong kernel. Deferred: X9, the luminosity shear (TNG cold chains too, R-hat 2.7-4.7). [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83
    (flagged by any plausible scale); within-rung drift ambiguous at τ ~100. Thresholds: general, never from one image.
-2. **Mock galaxy recovery (before arms B / C).** Done on arm A (truth check, ridge, stages 2–3): the offset is
-   the target's. Waiting on the user's prior decision (above). Arm A's readiness scores: offline replay of round 10.
+2. **Mock galaxy v2 (before arms B / C).** v1 arm A: the offset was the target's (history). v2: regenerate on the
+   server (keep v1's data and fits), rerun stages 1–3 and arm A with readiness="diagnostic", then the results
+   notebook's truth check (start vs truth, like for like). Summaries and error targets for A / B / C: user to fix.
 3. **Warmup readiness check (code, CPU tests).** Diagnostic mode first (quasar replay, arm A replay),
    then thresholds with the user. Drift or mismatch in the cold band: rebuild from the latest
    half-window, retune, reassess within budget. Information-limited only: freeze with a warning.
