@@ -13,14 +13,14 @@ image. What acts instead (`spased.dev.readiness.check`, driver setting `readines
 | Test | Question | Statistic |
 |---|---|---|
 | Trend | Is the mean still drifting at the cold rung? | Spearman rank correlation of time and the batch means (batch length: the √n rule) of each collective coordinate; Bonferroni over coordinates |
-| Centre | Was the metric built where the chain now is? | Mahalanobis distance of the metric's centre from the build rung's window states (their own covariance), against χ² with k degrees of freedom |
+| Centre | Was the metric built where the chain now is? | Mahalanobis distance of the build rung's window mean from the metric's centre **in the metric's own covariance** (the widths the sampler uses), against χ² with k degrees of freedom; the distance in the window's own covariance is printed as a diagnostic |
 
 Both are reported with their p-value and the equivalent two-sided σ. **Beyond 2σ: a warning. Beyond 3σ: act**
 (user's levels): arm B rebuilds from the late half (trend) or the whole window (centre only), recalibrates and
 looks again within the budget; with the budget spent the run pauses as "warmup unresolved", and the user may resume
 with a larger budget or with `readiness_accept=True` to continue regardless (warnings kept). "diagnostic" mode
 reports and warns only. A long correlation time makes the trend test fire more readily than nominal (extra rebuilds,
-never a silently stale metric); the centre test uses the states' spread, not the mean's error, so it does not inflate.
+never a silently stale metric). The centre test compares a mean with a single-draw χ² reference: conservative, no correlation time needed; a too-narrow metric inflates it (caught), a too-wide one shrinks it. (Measured in the window's covariance it missed the quasar's round 10: 1.8σ, while the chain sat 13.5 metric widths away.)
 Replay on the quasar's round 10: [R3] of scripts/cells/qso_mock_readiness_replay_cell.py.
 
 ## What the check decides

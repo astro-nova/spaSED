@@ -181,7 +181,7 @@ class NRPTSettings:
     ``readiness`` (2026-12-17; design todo/nrpt_readiness.md): the warmup readiness check at the last pilot
     (Buchholz only), two tests reported with their p-value and sigma (:func:`spased.dev.readiness.check`): a trend in
     the collective coordinates at the cold rung (Spearman on batch means) and the metric's centre against the states
-    at its build rung (Mahalanobis, chi-square). Beyond ``readiness_warn_sigma`` the run warns, beyond
+    at its build rung (Mahalanobis in the metric's covariance, chi-square). Beyond ``readiness_warn_sigma`` the run warns, beyond
     ``readiness_sigma`` it acts (2 and 3: the user's levels, 2026-12-17). "off" (default): as before. "diagnostic": the tests (and the earlier seven scores) recorded in
     ``st["readiness"]`` and warnings printed; the same chain as "off". "active": a drift or an off-centre metric
     rebuilds the cold slot from the window's late half (drift) or whole window (centre only) at its build beta, the
@@ -774,7 +774,8 @@ def _readiness_look(st, s, target, collective, verbose):
     det["problems"] = problems + det["problems"]
     cold = rb["band"].index(len(st["betas"]) - 1)
     ib = rb["band"].index(rb["build"])
-    chk = rdm.check(A[:, cold, :], A[:, ib, :], ca, names_a, float(s.readiness_sigma), float(s.readiness_warn_sigma))
+    chk = rdm.check(A[:, cold, :], A[:, ib, :], ca, Ca, names_a, float(s.readiness_sigma),
+                    float(s.readiness_warn_sigma))
     if chk["invalid"]:
         dec = "invalid"
     elif chk["drift"]:
@@ -792,7 +793,7 @@ def _readiness_look(st, s, target, collective, verbose):
         print(f"[nrpt] readiness (round {rb['round']}, attempt {rb['attempt']}, {s.readiness}): trend p "
               f"{tr.get('p_overall', np.nan):.2g} ({tr.get('sigma_overall', np.nan):.1f} sigma, worst {tr.get('worst')}); "
               f"metric centre p {ce.get('p', np.nan):.2g} ({ce.get('sigma', np.nan):.1f} sigma, "
-              f"{ce.get('distance', np.nan):.1f} window sd); -> {dec}")
+              f"{ce.get('distance', np.nan):.1f} metric widths); -> {dec}")
         for w_ in chk["invalid"] + chk["warnings"]:
             print(f"[nrpt] readiness WARNING: {w_}")
     return dec

@@ -131,24 +131,37 @@ def test_trend_test_sees_a_drift_and_not_a_stationary_chain():
 def test_centre_test_distance_and_p():
     rng = np.random.default_rng(6)
     A = rng.standard_normal((4000, 2))
-    ce = rd.centre_test(A, A.mean(0))
+    C = np.cov(A.T)
+    ce = rd.centre_test(A, A.mean(0), C)
     assert ce["distance"] < 1e-9 and ce["p"] > 0.99
-    ce = rd.centre_test(A, A.mean(0) + np.array([3.0, 0.0]) * A.std(0))
+    ce = rd.centre_test(A, A.mean(0) - np.array([3.0, 0.0]) * A.std(0), C)
     assert abs(ce["distance"] - 3.0) < 0.1 and ce["sigma"] > 2.0 and abs(ce["offset_sd"][0] - 3.0) < 0.1
+
+
+def test_centre_test_in_the_metric_widths_catches_a_narrow_off_centre_metric():
+    """The quasar's case (user 2026-12-17): in the window's own spread the metric's centre looks plausible, in the
+    metric's own (too narrow) widths the chain is far away."""
+    rng = np.random.default_rng(8)
+    A = rng.standard_normal((512, 9)) + 1.0                          # the chain: spread 1, centred 1 sd from the metric
+    narrow = 0.05 * np.eye(9)                                        # the metric: centred at 0, sd 0.22
+    ce = rd.centre_test(A, np.zeros(9), narrow)
+    assert ce["sigma"] > 3.0 and ce["distance"] > 10.0
+    assert ce["distance_window_sd"] < 4.0                              # unremarkable in the window's covariance
+    assert rd.centre_test(A, A.mean(0), narrow)["sigma"] < 1e-6        # a centred metric is fine whatever its width
 
 
 def test_check_flags_and_warnings():
     # stationary windows: a false drift alarm at 2 sigma about as often as nominal (4.6%, Bonferroni: fewer)
-    flags = [rd.check(*(2 * [A]), A.mean(0))["drift"]
+    flags = [rd.check(A, A, A.mean(0), np.cov(A.T))["drift"]
              for A in (np.random.default_rng(1000 + i).standard_normal((512, 3)) for i in range(400))]
     assert np.mean(flags) < 0.07
     A = np.random.default_rng(7).standard_normal((512, 3))
-    assert not rd.check(A, A, A.mean(0))["off_centre"]
-    bad = rd.check(A + np.linspace(0, 5, 512)[:, None], A, A.mean(0) + 10.0, ["a", "b", "c"])
+    assert not rd.check(A, A, A.mean(0), np.cov(A.T))["off_centre"]
+    bad = rd.check(A + np.linspace(0, 5, 512)[:, None], A, A.mean(0) + 10.0, np.cov(A.T), ["a", "b", "c"])
     assert bad["drift"] and bad["off_centre"] and len(bad["warnings"]) == 2
     # between the levels (2 < sigma < 3): a warning, no action
     # (one coordinate: the Mahalanobis distance is the sigma; a seed without a trend warning)
     B = np.random.default_rng(100).standard_normal((512, 1))
-    near = rd.check(B, B, B.mean(0) + 2.5 * B.std(0))
+    near = rd.check(B, B, B.mean(0) + 2.5 * B.std(0), np.cov(B.T).reshape(1, 1))
     assert 2.0 < near["centre"]["sigma"] < 3.0 and not near["off_centre"] and not near["drift"]
     assert len(near["warnings"]) == 1 and "below the action level" in near["warnings"][0]

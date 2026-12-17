@@ -6852,3 +6852,17 @@ output, `scripts/cells/qso_mock_fixed_beta_cell.py` [X3], [X4], [X4b]; X1 and X2
   `readiness_scales` / `readiness_q` removed. Tests updated (numpy tests pass locally, incl. a ~2.5% false-drift rate
   at 2σ on stationary windows; driver tests: server pending). Replay cell [R3] added. todo/nrpt_readiness.md: the
   decision at the top, the earlier rule kept below as diagnostics.
+- [observed 2026-12-17, user-provided [R3], the two tests on the quasar's round-10 window] Trend at the cold rung
+  (Spearman on 32 batch means of 16 sweeps): overall p 6.5e-08 (**5.4σ**, worst tage); tage ρ −0.82, mean logmass
+  −0.80, logzsol −0.74, dust4 −0.79, dust2 +0.81, log L_AGN +0.82 (4.9-5.8σ each), tau and the AGN centre < 1σ. Centre
+  at the build rung: 3.9 window sd (Mahalanobis), p 0.076 (1.8σ), offsets tage +2.7, mean logmass +2.3, dust2 −2.1,
+  log L_AGN −2.2 window sd.
+- [reading] The trend test alone would have stopped the freeze at round 10 (drift along exactly the direction X2 later
+  moved). The centre test as defined (in the window's own covariance, χ² over 9 dimensions) does not fire: the drifting
+  window is wide and the frozen metric was too narrow, so the metric's centre looks like a plausible state of the
+  chain, while in the metric's own widths the chain sat 13.5 away (g). Proposed (awaiting the user): measure the
+  centre test in the metric's covariance (the question the sampler cares about; also catches a too-narrow metric).
+- [code, user 2026-12-17] The centre test measures the window mean's distance from the metric's centre in the metric's
+  own covariance (the source C_a), against χ²_k; the window-covariance distance is printed as a diagnostic.
+  `readiness.centre_test(A, centre, cov)` / `check(..., cov, ...)`; driver and replay cell pass the source C_a.
+  Test: a narrow off-centre metric is caught (> 10 metric widths) while unremarkable in the window's spread (< 4).

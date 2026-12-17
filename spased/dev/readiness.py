@@ -19,8 +19,8 @@ the band containing beta = 1 (time order, repeats included; whole pairs of sweep
 **The tests that act (user, 2026-12-17: simple statistical tests, reported with their p-value and sigma; warn beyond
 2 sigma; the user may continue):** :func:`trend_test` (is the mean still drifting? Spearman rank correlation between
 time and the batch means of each collective coordinate at the cold rung, Bonferroni over coordinates) and
-:func:`centre_test` (was the metric built where the chain now is? the Mahalanobis distance of the metric's centre from
-the window's states at the build rung, against chi-square), combined by :func:`check`. The seven scores below remain
+:func:`centre_test` (was the metric built where the chain now is? the Mahalanobis distance of the window's mean at the build
+rung from the metric's centre in the metric's covariance, against chi-square), combined by :func:`check`. The seven scores below remain
 as diagnostics.
 
 Decisions of the seven-score diagnostics: ``"invalid"`` (missing / non-finite traces, an immobile free coordinate, a rank failure, unresolved
@@ -307,45 +307,52 @@ def trend_test(A, names=None):
     return out
 
 
-def centre_test(A, centre, names=None):
-    """Was the metric built where the chain now is? The Mahalanobis distance of the metric's centre ``centre`` (k,)
-    (its collective coordinates) from the window's states ``A`` (W, k) at the build rung, using the window's mean and
-    covariance (the spread of the states, not the error of their mean, so a long correlation time does not inflate
-    it), against chi-square with k degrees of freedom; with the standardised per-coordinate offsets. A rank-deficient
-    window covariance is reported (the test is then not computed)."""
+def centre_test(A, centre, cov, names=None):
+    """Was the metric built where the chain now is? The Mahalanobis distance of the window's mean (states ``A`` (W, k)
+    at the build rung) from the metric's centre ``centre`` (k,), measured in the **metric's own covariance** ``cov``
+    (k, k) (its collective block C_a: the widths the sampler works in), against chi-square with k degrees of freedom
+    (user 2026-12-17; in the window's own covariance the drifting quasar window looked unremarkable, 1.8 sigma, while
+    the chain sat 13.5 metric widths away). Comparing a mean with a single-draw chi-square reference is conservative:
+    it flags clear mismatches only and needs no correlation time. A metric too narrow inflates the distance (caught); a
+    metric too wide shrinks it (not caught: a lesser problem for the kernel). Also reported: the per-coordinate offsets
+    in metric sd and, as a diagnostic, the distance in the window's own covariance."""
     from scipy.stats import chi2
     A = np.asarray(A, np.float64)
     W, k = A.shape
     names = list(names) if names is not None else [f"x{i}" for i in range(k)]
     mu = A.mean(axis=0)
-    C = np.atleast_2d(np.cov(A.T, ddof=1))
-    C = 0.5 * (C + C.T)
+    d = mu - np.asarray(centre, float)
+    C = 0.5 * (np.asarray(cov, np.float64) + np.asarray(cov, np.float64).T)
     ev = np.linalg.eigvalsh(C)
-    out = {"names": names, "offset_sd": (np.asarray(centre, float) - mu) / np.sqrt(np.maximum(np.diag(C), 1e-300))}
+    out = {"names": names, "offset_sd": d / np.sqrt(np.maximum(np.diag(C), 1e-300))}
+    Cw = np.atleast_2d(np.cov(A.T, ddof=1))
+    Cw = 0.5 * (Cw + Cw.T)
+    evw = np.linalg.eigvalsh(Cw)
+    out["distance_window_sd"] = (float(np.sqrt(d @ np.linalg.solve(Cw, d)))
+                                 if np.all(np.isfinite(evw)) and evw.min() > _RANK_TOL * evw.max() else np.nan)
     if not (np.all(np.isfinite(ev)) and ev.min() > _RANK_TOL * ev.max()):
-        out.update(D2=np.nan, p=np.nan, sigma=np.nan, rank_deficient=True)
+        out.update(D2=np.nan, distance=np.nan, p=np.nan, sigma=np.nan, rank_deficient=True)
         return out
-    d = np.asarray(centre, float) - mu
     D2 = float(d @ np.linalg.solve(C, d))
     p = float(chi2.sf(D2, k))
     out.update(D2=D2, distance=float(np.sqrt(D2)), p=p, sigma=sigma_from_p(p), rank_deficient=False)
     return out
 
 
-def check(A_cold, A_build, centre, names=None, sigma_level=3.0, warn_level=2.0):
+def check(A_cold, A_build, centre, cov, names=None, sigma_level=3.0, warn_level=2.0):
     """The two tests of one look (user 2026-12-17: warn beyond ``warn_level`` = 2 sigma, act beyond ``sigma_level`` =
     3 sigma).
-    ``A_cold`` (W, k): the collective coordinates at the cold rung (trend); ``A_build`` (W, k) and ``centre`` (k,): at
-    the rung the metric was built at, and the metric's centre (centre). Returns a dict with both tests, ``drift`` and
+    ``A_cold`` (W, k): the collective coordinates at the cold rung (trend); ``A_build`` (W, k), ``centre`` (k,) and
+    ``cov`` (k, k): the states at the rung the metric was built at, the metric's centre and its covariance (centre). Returns a dict with both tests, ``drift`` and
     ``off_centre`` (beyond the action level), ``invalid`` reasons (immobile coordinates, rank deficiency) and
     ``warnings`` (text: every test beyond the warning level, and a window too short to test)."""
     tr = trend_test(A_cold, names)
-    ce = centre_test(A_build, centre, names)
+    ce = centre_test(A_build, centre, cov, names)
     invalid = []
     if tr["immobile"]:
         invalid.append("immobile coordinates at the cold rung: " + ", ".join(tr["immobile"]))
     if ce.get("rank_deficient"):
-        invalid.append("the build rung's window covariance is rank deficient")
+        invalid.append("the metric's collective covariance is rank deficient")
     s_tr = tr["sigma_overall"] if np.isfinite(tr["sigma_overall"]) else -np.inf
     s_ce = ce["sigma"] if np.isfinite(ce["sigma"]) else -np.inf
     drift, off = bool(s_tr > sigma_level), bool(s_ce > sigma_level)
@@ -357,8 +364,8 @@ def check(A_cold, A_build, centre, names=None, sigma_level=3.0, warn_level=2.0):
                         f"({tr['sigma_overall']:.1f} sigma, Bonferroni over {len(tr['names'])} coordinates)"
                         + ("" if drift else f"; below the action level {sigma_level:g} sigma"))
     if s_ce > warn_level:
-        warnings.append(f"the metric was built away from the chain: centre {ce['distance']:.1f} window sd "
-                        f"(Mahalanobis), p {ce['p']:.2g} ({ce['sigma']:.1f} sigma)"
+        warnings.append(f"the metric was built away from the chain: the window's mean is {ce['distance']:.1f} metric "
+                        f"widths from its centre (Mahalanobis), p {ce['p']:.2g} ({ce['sigma']:.1f} sigma)"
                         + ("" if off else f"; below the action level {sigma_level:g} sigma"))
     return {"trend": tr, "centre": ce, "drift": drift, "off_centre": off, "invalid": invalid,
             "warnings": warnings, "sigma_level": float(sigma_level), "warn_level": float(warn_level)}

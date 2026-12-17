@@ -99,14 +99,15 @@ for w in warm:
               f"u {Tr['u']:.3g}; problems: {dr['problems'] or 'none'}")
 
 # %% [R3] the two tests that act (user 2026-12-17: report p and sigma; warn beyond 2 sigma, act beyond 3 sigma)
-chk = rdm.check(S10[:, N - 1, cols_a], S10[:, build, cols_a], a_c, list(lab_a), sigma_level=3.0, warn_level=2.0)
+chk = rdm.check(S10[:, N - 1, cols_a], S10[:, build, cols_a], a_c, Ca_src, list(lab_a), sigma_level=3.0, warn_level=2.0)
 tr, ce = chk["trend"], chk["centre"]
 print(f"[R3] trend at the cold rung (Spearman on {tr['batches']} batch means of {tr['b']} sweeps): overall p "
       f"{tr['p_overall']:.2g} ({tr['sigma_overall']:.1f} sigma, worst {tr['worst']})")
 print("  per coordinate: " + ", ".join(f"{n_} rho {r:+.2f} ({sg:.1f} sigma)" for n_, r, sg in
                                        zip(tr["names"], tr["rho"], tr["sigma"])))
-print(f"[R3] metric centre at the build rung: {ce['distance']:.1f} window sd (Mahalanobis), p {ce['p']:.2g} "
-      f"({ce['sigma']:.1f} sigma); standardised offsets: "
+print(f"[R3] metric centre at the build rung: the window's mean {ce['distance']:.1f} metric widths away (Mahalanobis "
+      f"in the metric's covariance), p {ce['p']:.2g} ({ce['sigma']:.1f} sigma); {ce['distance_window_sd']:.1f} in the "
+      f"window's own covariance; offsets in metric sd: "
       + ", ".join(f"{n_} {v:+.1f}" for n_, v in zip(ce["names"], ce["offset_sd"])))
 print(f"[R3] -> drift {chk['drift']}, off-centre {chk['off_centre']}, invalid {chk['invalid'] or 'no'}")
 for w_ in chk["warnings"]:
