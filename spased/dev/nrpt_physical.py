@@ -178,17 +178,18 @@ class NRPTSettings:
     per-sweep records then summarize them (``acc``: the accepted fraction; ``accp`` / ``j2``: means; ``ntr``: the
     number); the pilot rule scores each rung's (eps, L) by those means.
 
-    ``readiness`` (2026-12-17; design todo/nrpt_readiness.md, revised): the warmup readiness check at the last
-    pilot (Buchholz only). "off" (default): the freeze after the last pilot as before. "diagnostic": the statistics
-    of :mod:`spased.dev.readiness` on the last pilot's window at the rungs sharing the cold metric slot are recorded
-    in ``st["readiness"]``; nothing else changes (the same chain as "off"). "active": the decision acts:
-    ready / information-limited -> freeze (the latter with ``st["readiness_warning"]``); drift or a geometry mismatch
-    -> the cold slot is rebuilt from the window's late half (drift) or whole window (mismatch) at its build beta, the
-    ladder kept, a fresh pilot of the same length recalibrates every rung and is the next window (repeated within
-    ``readiness_extra_sweeps``); invalid, or the budget spent -> ``status`` "warmup unresolved" with no production
-    (resumable: a larger ``readiness_extra_sweeps`` on resume continues a pending rebuild). "active" needs
-    ``readiness_scales`` {score: s_j} and the joint cutoff ``readiness_q`` (a calibration, the user's choice). The
-    budget may change on resume, like ``n_production``."""
+    ``readiness`` (2026-12-17; design todo/nrpt_readiness.md): the warmup readiness check at the last pilot
+    (Buchholz only), two tests reported with their p-value and sigma (:func:`spased.dev.readiness.check`): a trend in
+    the collective coordinates at the cold rung (Spearman on batch means) and the metric's centre against the states
+    at its build rung (Mahalanobis, chi-square). Beyond ``readiness_warn_sigma`` the run warns, beyond
+    ``readiness_sigma`` it acts (2 and 3: the user's levels, 2026-12-17). "off" (default): as before. "diagnostic": the tests (and the earlier seven scores) recorded in
+    ``st["readiness"]`` and warnings printed; the same chain as "off". "active": a drift or an off-centre metric
+    rebuilds the cold slot from the window's late half (drift) or whole window (centre only) at its build beta, the
+    ladder kept, and a fresh pilot of the same length recalibrates every rung and is the next window (repeated within
+    ``readiness_extra_sweeps``); otherwise freeze. Invalid (immobile coordinates, rank deficiency) or still failing
+    with the budget spent: ``status`` "warmup unresolved", no production; resume with a larger
+    ``readiness_extra_sweeps`` to continue, or ``readiness_accept=True`` to freeze anyway with the warnings kept in
+    ``st["readiness_warning"]``. The budget and ``readiness_accept`` may change on resume."""
     n_rounds: int = 10
     n_chains_initial: int = 10
     n_production: Optional[int] = None
@@ -214,8 +215,9 @@ class NRPTSettings:
     step_limit: str = "none"
     fill: bool = True
     readiness: str = "off"
-    readiness_scales: Optional[dict] = None
-    readiness_q: Optional[float] = None
+    readiness_sigma: float = 3.0
+    readiness_warn_sigma: float = 2.0
+    readiness_accept: bool = False
     readiness_extra_sweeps: Optional[int] = None
 
     def __post_init__(self):
@@ -243,14 +245,8 @@ class NRPTSettings:
         if self.readiness != "off" and self.step_rule == "dual_averaging":
             raise ValueError("readiness: Buchholz runs only (dual averaging needs its own fixed-step validation window, "
                              "todo/nrpt_readiness.md; not implemented)")
-        if self.readiness == "active":
-            from .readiness import SCORE_NAMES
-            if not self.readiness_scales or self.readiness_q is None:
-                raise ValueError("readiness='active' needs readiness_scales and readiness_q (a calibration; the user's "
-                                 "choice). Use readiness='diagnostic' to record the scores without acting on them")
-            bad = set(self.readiness_scales) - set(SCORE_NAMES)
-            if bad:
-                raise ValueError(f"readiness_scales: unknown scores {sorted(bad)} (known: {SCORE_NAMES})")
+        if not (float(self.readiness_sigma) > 0 and float(self.readiness_warn_sigma) > 0):
+            raise ValueError("readiness_sigma / readiness_warn_sigma: positive numbers of sigma")
         if self.readiness_extra_sweeps is not None and int(self.readiness_extra_sweeps) < 0:
             raise ValueError("readiness_extra_sweeps: None or >= 0")
 
@@ -340,7 +336,7 @@ def load_checkpoint(path):
 RECORDING_SETTINGS = ("keep_every", "snapshot_every")
 # The production length (user 2026-12-10): a resume may change it, a finished run included. Production is frozen and
 # its random streams depend only on (seed, sweep), so a run extended from P to P' sweeps is the run of P' sweeps.
-LENGTH_SETTINGS = ("n_production", "readiness_extra_sweeps")
+LENGTH_SETTINGS = ("n_production", "readiness_extra_sweeps", "readiness_accept")
 READINESS_MODES = ("off", "diagnostic", "active")
 
 
@@ -378,14 +374,14 @@ def _adopt_production_length(st, s, verbose):
 
 
 def _adopt_readiness_budget(st, s, verbose):
-    """Resume with this call's readiness budget (it may change, like n_production; logged)."""
-    old = st["settings"].get("readiness_extra_sweeps")
-    if old != s.readiness_extra_sweeps:
-        st.setdefault("length_changes", []).append({"setting": "readiness_extra_sweeps", "old": old,
-                                                    "new": s.readiness_extra_sweeps})
-        st["settings"]["readiness_extra_sweeps"] = s.readiness_extra_sweeps
-        if verbose:
-            print(f"[nrpt] readiness budget {old} -> {s.readiness_extra_sweeps} extra sweeps")
+    """Resume with this call's readiness budget and acceptance (they may change, like n_production; logged)."""
+    for key in ("readiness_extra_sweeps", "readiness_accept"):
+        old, new = st["settings"].get(key), getattr(s, key)
+        if old != new:
+            st.setdefault("length_changes", []).append({"setting": key, "old": old, "new": new})
+            st["settings"][key] = new
+            if verbose:
+                print(f"[nrpt] {key}: {old} -> {new}")
 
 
 def _adopt_recording_settings(st, s):
@@ -774,20 +770,31 @@ def _readiness_look(st, s, target, collective, verbose):
                 problems.append(f"build rung: {e}")
         rungs.append(rdm.within_rung(np.concatenate(cols, axis=1), names=[f"rung {kr}: {n_}" for n_ in names],
                                      pair_cols=list(range(k)), product_cols=prod))
-    T, det = rdm.scores(rungs, build)
+    T, det = rdm.scores(rungs, build)                                # the seven scores: diagnostics only
     det["problems"] = problems + det["problems"]
-    if s.readiness == "active":
-        dec, reasons = rdm.decide(T, det, s.readiness_scales, s.readiness_q)
+    cold = rb["band"].index(len(st["betas"]) - 1)
+    ib = rb["band"].index(rb["build"])
+    chk = rdm.check(A[:, cold, :], A[:, ib, :], ca, names_a, float(s.readiness_sigma), float(s.readiness_warn_sigma))
+    if chk["invalid"]:
+        dec = "invalid"
+    elif chk["drift"]:
+        dec = "drift"
+    elif chk["off_centre"]:
+        dec = "mismatch"
     else:
-        dec, reasons = rdm.decide(T, det)
-    rec.update(decision=dec, reasons=reasons, T=T, responsible=det["responsible"],
-               short_record=det["short_record"],
+        dec = "ready"
+    tr, ce = chk["trend"], chk["centre"]
+    rec.update(decision=dec, reasons=chk["invalid"] + chk["warnings"], trend=tr, centre=ce,
+               warnings=chk["warnings"], T=T, responsible=det["responsible"], short_record=det["short_record"],
                g_direction=None if build is None else np.asarray(build["g_direction"]),
                h_direction=None if build is None or build["h_direction"] is None else np.asarray(build["h_direction"]))
     if verbose:
-        Ts = ", ".join(f"{kk} {v:.3g}" for kk, v in T.items() if np.isfinite(v))
-        print(f"[nrpt] readiness (round {rb['round']}, attempt {rb['attempt']}, {s.readiness}): {dec}; {Ts}"
-              + (f"; {'; '.join(reasons)}" if reasons and dec != "diagnostic" else ""))
+        print(f"[nrpt] readiness (round {rb['round']}, attempt {rb['attempt']}, {s.readiness}): trend p "
+              f"{tr.get('p_overall', np.nan):.2g} ({tr.get('sigma_overall', np.nan):.1f} sigma, worst {tr.get('worst')}); "
+              f"metric centre p {ce.get('p', np.nan):.2g} ({ce.get('sigma', np.nan):.1f} sigma, "
+              f"{ce.get('distance', np.nan):.1f} window sd); -> {dec}")
+        for w_ in chk["invalid"] + chk["warnings"]:
+            print(f"[nrpt] readiness WARNING: {w_}")
     return dec
 
 
@@ -795,20 +802,19 @@ def _readiness_apply(st, s, metrics, dec, n_pil, verbose):
     """Act on an active check's decision: "freeze", "rebuild" (the cold slot rebuilt; a recalibration pilot follows)
     or "unresolved" (invalid, a failed rebuild, or the budget spent: then ``st["readiness_pending"]`` keeps a pending
     rebuild for a resume with a larger budget)."""
-    if dec in ("ready", "information_limited"):
-        if dec == "information_limited":
-            st["readiness_warning"] = "information_limited"
+    if dec == "ready":
+        if st.get("readiness") and st["readiness"][-1].get("warnings"):
+            st["readiness_warning"] = list(st["readiness"][-1]["warnings"])
         return "freeze"
-    if dec not in ("drift", "mismatch"):
-        return "unresolved"
+    if dec not in ("drift", "mismatch"):                              # invalid
+        return _accept_or_stop(st, s, dec, verbose)
     budget = int(s.readiness_extra_sweeps or 0)
     used = int(st.get("readiness_extra_used", 0))
     if used + int(n_pil) > budget:
         st["readiness_pending"] = dec
         if verbose:
-            print(f"[nrpt] readiness: {dec}, but the budget is spent ({used} + {n_pil} > {budget} extra sweeps): "
-                  "warmup unresolved (resume with a larger readiness_extra_sweeps to continue)")
-        return "unresolved"
+            print(f"[nrpt] readiness: {dec}, the budget is spent ({used} + {n_pil} > {budget} extra sweeps)")
+        return _accept_or_stop(st, s, dec, verbose)
     rb = st["ready"]
     ib = rb["band"].index(rb["build"])
     A = np.stack(rb["a"])[:, ib, :]
@@ -835,6 +841,21 @@ def _readiness_apply(st, s, metrics, dec, n_pil, verbose):
               f"{'late half' if dec == 'drift' else 'whole window'} ({dt:.0f} s); a recalibration pilot of {n_pil} "
               f"sweeps follows ({st['readiness_extra_used']} of {budget} extra sweeps used)")
     return "rebuild"
+
+
+def _accept_or_stop(st, s, dec, verbose):
+    """A failing look with no rebuild left: freeze anyway when the user accepts (``readiness_accept``; the warnings
+    kept in ``st["readiness_warning"]``), otherwise stop as "warmup unresolved"."""
+    last = st["readiness"][-1] if st.get("readiness") else {}
+    if s.readiness_accept:
+        st["readiness_warning"] = [f"accepted by the user despite: {dec}"] + list(last.get("reasons", []))
+        if verbose:
+            print(f"[nrpt] readiness: {dec}; continuing to production as accepted (readiness_accept=True)")
+        return "freeze"
+    if verbose:
+        print("[nrpt] warmup unresolved: resume with a larger readiness_extra_sweeps to rebuild again, or with "
+              "readiness_accept=True to continue to production anyway")
+    return "unresolved"
 
 
 def _start_recalibration(st, n_pil, dec):
@@ -901,6 +922,9 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             if pend is not None and int(st.get("readiness_extra_used", 0)) + n_pil_ <= int(s.readiness_extra_sweeps or 0):
                 st["status"] = "running"                             # a pending rebuild within the larger budget
                 st["readiness_redo"] = pend
+            elif s.readiness_accept:                                 # the user continues to production anyway
+                st["status"] = "running"
+                st["readiness_redo"] = "accept"
             else:
                 if verbose:
                     print(f"[nrpt] warmup unresolved ({st['readiness'][-1].get('decision') if st.get('readiness') else ''}"
@@ -953,7 +977,13 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     metrics = _Metrics(space, s, st["betas"], st["slot_rung"], st["sources"], verbose=bool(verbose))
     st["sources"] = metrics.sources                                # exact moments (small; resumes rebuild from them)
     pend = st.pop("readiness_redo", None)
-    if pend is not None:                                           # a resumed pending rebuild (larger budget)
+    if pend == "accept":                                           # resumed with readiness_accept: freeze now
+        n_pil_ = 2 ** int(st["round"]) // 2
+        _accept_or_stop(st, s, st.get("readiness_pending") or st["readiness"][-1]["decision"], verbose)
+        st.pop("readiness_pending", None)
+        _freeze_for_production(st, n_pil_, verbose, s)
+        _save(checkpoint_path, st)
+    elif pend is not None:                                         # a resumed pending rebuild (larger budget)
         n_pil_ = 2 ** int(st["round"]) // 2
         if _readiness_apply(st, s, metrics, pend, n_pil_, verbose) == "rebuild":
             _start_recalibration(st, n_pil_, pend)

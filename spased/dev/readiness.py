@@ -16,7 +16,14 @@ the band containing beta = 1 (time order, repeats included; whole pairs of sweep
   and a joint cutoff ``q`` exist. Without them (the first implementation: diagnostic mode) it returns
   ``"diagnostic"`` with the scores, so nothing acts on an uncalibrated rule.
 
-Decisions: ``"invalid"`` (missing / non-finite traces, an immobile free coordinate, a rank failure, unresolved
+**The tests that act (user, 2026-12-17: simple statistical tests, reported with their p-value and sigma; warn beyond
+2 sigma; the user may continue):** :func:`trend_test` (is the mean still drifting? Spearman rank correlation between
+time and the batch means of each collective coordinate at the cold rung, Bonferroni over coordinates) and
+:func:`centre_test` (was the metric built where the chain now is? the Mahalanobis distance of the metric's centre from
+the window's states at the build rung, against chi-square), combined by :func:`check`. The seven scores below remain
+as diagnostics.
+
+Decisions of the seven-score diagnostics: ``"invalid"`` (missing / non-finite traces, an immobile free coordinate, a rank failure, unresolved
 periodicity: blocks the freeze), ``"drift"`` and ``"mismatch"`` (rebuild, recalibrate, reassess),
 ``"information_limited"`` (freeze with a warning), ``"ready"``. These are diagnostics on possibly drifting data,
 not stationary confidence statements.
@@ -25,9 +32,9 @@ not stationary confidence statements.
 import numpy as np
 
 __all__ = ["READINESS_VERSION", "block_lengths", "trailing_window", "within_rung", "whiten", "build_rung",
-           "scores", "decide", "SCORE_NAMES"]
+           "scores", "decide", "SCORE_NAMES", "sigma_from_p", "trend_test", "centre_test", "check"]
 
-READINESS_VERSION = "2026-12-17a"
+READINESS_VERSION = "2026-12-17b"     # b: trend and centre tests (user 2026-12-17)
 SCORE_NAMES = ("d_mean", "d_var", "d_corr", "g", "h", "u", "u_growth")
 _RANK_TOL = 1e-12          # as physical_kernel._RANK_TOL: eigenvalue <= tol x the largest counts as rank deficient
 _MIN_BLOCKS = 4            # the design's feasibility guard per scale and half (an experimental choice)
@@ -249,3 +256,109 @@ def decide(T, details, scales=None, q=None):
         return "information_limited", [f"{k}" + (f" {T[k]:.3g} > {q:g} x {scales[k]:.3g}" if k in T else "")
                                        for k in info]
     return "ready", []
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# the tests that act (user, 2026-12-17)
+# ---------------------------------------------------------------------------------------------------------------------
+
+def sigma_from_p(p):
+    """The two-sided Gaussian equivalent of a p-value (p 0.0455 -> 2 sigma, 0.0027 -> 3 sigma)."""
+    from scipy.stats import norm
+    p = float(np.clip(p, 1e-300, 1.0))
+    return float(norm.isf(p / 2.0))
+
+
+def trend_test(A, names=None):
+    """Is the mean still drifting? For each column of ``A`` (W, k) (the collective coordinates at one rung, one
+    post-swap observation per sweep, time order): the Spearman rank correlation between time and the batch means
+    (batch length b: the largest power of two <= sqrt(W), the driver's sqrt rule; batch means, not sweeps, because
+    successive sweeps are strongly correlated), with its two-sided p-value; overall p = Bonferroni over the columns
+    (k x the smallest). A long correlation time makes even batch means correlated, so the test then fires more readily
+    than its nominal rate (a rebuild, never a silently frozen stale metric). Columns constant over the window are
+    reported as immobile. Returns per-column rho, p, sigma and the overall p, sigma and worst column."""
+    from scipy.stats import spearmanr
+    A = np.asarray(A, np.float64)
+    W, k = A.shape
+    names = list(names) if names is not None else [f"x{i}" for i in range(k)]
+    b = 1
+    while (2 * b) * (2 * b) <= W:
+        b *= 2
+    m_ = W // b
+    out = {"b": b, "batches": m_, "names": names, "immobile": [], "rho": np.full(k, np.nan),
+           "p": np.ones(k), "sigma": np.zeros(k)}
+    if m_ < 4:
+        out.update(p_overall=np.nan, sigma_overall=np.nan, worst=None, too_short=True)
+        return out
+    bm = A[W - m_ * b:].reshape(m_, b, k).mean(axis=1)
+    t = np.arange(m_)
+    for j in range(k):
+        if np.ptp(A[:, j]) == 0:
+            out["immobile"].append(names[j])
+            continue
+        if np.ptp(bm[:, j]) == 0:
+            continue
+        rho, p = spearmanr(t, bm[:, j])
+        out["rho"][j], out["p"][j] = float(rho), float(p)
+        out["sigma"][j] = sigma_from_p(p)
+    j = int(np.argmin(out["p"]))
+    p_all = float(min(1.0, k * out["p"][j]))
+    out.update(p_overall=p_all, sigma_overall=sigma_from_p(p_all), worst=names[j], too_short=False)
+    return out
+
+
+def centre_test(A, centre, names=None):
+    """Was the metric built where the chain now is? The Mahalanobis distance of the metric's centre ``centre`` (k,)
+    (its collective coordinates) from the window's states ``A`` (W, k) at the build rung, using the window's mean and
+    covariance (the spread of the states, not the error of their mean, so a long correlation time does not inflate
+    it), against chi-square with k degrees of freedom; with the standardised per-coordinate offsets. A rank-deficient
+    window covariance is reported (the test is then not computed)."""
+    from scipy.stats import chi2
+    A = np.asarray(A, np.float64)
+    W, k = A.shape
+    names = list(names) if names is not None else [f"x{i}" for i in range(k)]
+    mu = A.mean(axis=0)
+    C = np.atleast_2d(np.cov(A.T, ddof=1))
+    C = 0.5 * (C + C.T)
+    ev = np.linalg.eigvalsh(C)
+    out = {"names": names, "offset_sd": (np.asarray(centre, float) - mu) / np.sqrt(np.maximum(np.diag(C), 1e-300))}
+    if not (np.all(np.isfinite(ev)) and ev.min() > _RANK_TOL * ev.max()):
+        out.update(D2=np.nan, p=np.nan, sigma=np.nan, rank_deficient=True)
+        return out
+    d = np.asarray(centre, float) - mu
+    D2 = float(d @ np.linalg.solve(C, d))
+    p = float(chi2.sf(D2, k))
+    out.update(D2=D2, distance=float(np.sqrt(D2)), p=p, sigma=sigma_from_p(p), rank_deficient=False)
+    return out
+
+
+def check(A_cold, A_build, centre, names=None, sigma_level=3.0, warn_level=2.0):
+    """The two tests of one look (user 2026-12-17: warn beyond ``warn_level`` = 2 sigma, act beyond ``sigma_level`` =
+    3 sigma).
+    ``A_cold`` (W, k): the collective coordinates at the cold rung (trend); ``A_build`` (W, k) and ``centre`` (k,): at
+    the rung the metric was built at, and the metric's centre (centre). Returns a dict with both tests, ``drift`` and
+    ``off_centre`` (beyond the action level), ``invalid`` reasons (immobile coordinates, rank deficiency) and
+    ``warnings`` (text: every test beyond the warning level, and a window too short to test)."""
+    tr = trend_test(A_cold, names)
+    ce = centre_test(A_build, centre, names)
+    invalid = []
+    if tr["immobile"]:
+        invalid.append("immobile coordinates at the cold rung: " + ", ".join(tr["immobile"]))
+    if ce.get("rank_deficient"):
+        invalid.append("the build rung's window covariance is rank deficient")
+    s_tr = tr["sigma_overall"] if np.isfinite(tr["sigma_overall"]) else -np.inf
+    s_ce = ce["sigma"] if np.isfinite(ce["sigma"]) else -np.inf
+    drift, off = bool(s_tr > sigma_level), bool(s_ce > sigma_level)
+    warnings = []
+    if tr.get("too_short"):
+        warnings.append(f"window too short for the trend test ({tr['batches']} batch means)")
+    if s_tr > warn_level:
+        warnings.append(f"the mean may still be drifting: {tr['worst']} trend p {tr['p_overall']:.2g} "
+                        f"({tr['sigma_overall']:.1f} sigma, Bonferroni over {len(tr['names'])} coordinates)"
+                        + ("" if drift else f"; below the action level {sigma_level:g} sigma"))
+    if s_ce > warn_level:
+        warnings.append(f"the metric was built away from the chain: centre {ce['distance']:.1f} window sd "
+                        f"(Mahalanobis), p {ce['p']:.2g} ({ce['sigma']:.1f} sigma)"
+                        + ("" if off else f"; below the action level {sigma_level:g} sigma"))
+    return {"trend": tr, "centre": ce, "drift": drift, "off_centre": off, "invalid": invalid,
+            "warnings": warnings, "sigma_level": float(sigma_level), "warn_level": float(warn_level)}

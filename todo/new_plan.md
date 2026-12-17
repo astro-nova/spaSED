@@ -163,9 +163,9 @@ physical estimates sooner than M1? Include M3 even when spatial diagnostics show
 The [17 December plan](12_17_plan.md) links the [warmup statistics](nrpt_readiness.md) and [M3 derivation](nrpt_m3.md).
 Both designs await numerical checks and independent review. Assess precision and global exploration separately.
 
-1. **Quasar [authorized: X6 running, X7].** Finish [X6](../scripts/cells/qso_mock_fixed_beta_cell.py) (exploratory)
-   and [X7] (round-trip check). **Deferred (review 2026-12-17):** a further standalone rebuild (X9) and the
-   luminosity shear: the target is end-to-end NRPT, not converged standalone HMC (cf. TNG cold chains, R-hat 2.7-4.7).
+1. **Quasar fixed-β: closed [observed].** X7 round trip at float32 rounding; X6 chains keep their starts (0.89):
+   slow mixing, no wrong kernel. Deferred: X9, the luminosity shear (TNG cold chains too, R-hat 2.7-4.7). [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83
+   (flagged by any plausible scale); within-rung drift ambiguous at τ ~100. Thresholds: general, never from one image.
 2. **Mock galaxy (CPU, then GPU).** Generator, generated description, manifest and loaders; then a first
    end-to-end NRPT run with ordinary M1 (cost printed first). Section 1 of the plan on its maps.
 3. **Warmup readiness check (code, CPU tests).** Diagnostic mode first (arm A, quasar replay, mock

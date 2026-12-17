@@ -6809,3 +6809,46 @@ output, `scripts/cells/qso_mock_fixed_beta_cell.py` [X3], [X4], [X4b]; X1 and X2
   summaries, G7 calibrated across repeats), PASS / FAIL / UNRESOLVED per gate, "it can change a decision" as the first
   entry rule, an exception for correctness concerns, phase order 1-5 (mocks, M1 vs M3, TNG / AGN host, gate outcomes,
   highest failure).
+- [observed 2026-12-17, user-provided [X6r], [X7]] **X6** (the frozen kernel from X2's 16 final states, PC1 mean
+  +1.75; seed 1, exploratory), 2,048 sweeps, 0.59 h: pooled PC1 per 256 sweeps +1.73 +1.72 +1.80 +1.72 +1.67 +1.57
+  +1.59 +1.57, sd 1.26-1.42, V flat; per-chain last-quarter means −0.45 … +4.22, corr with the chain's start 0.89
+  (mean change −0.18, rms 0.63). **X7** (round trip c + apply(solve(θ − c)), no sampling): relative error median
+  1e-7-6e-7 (max 1.1e-5, the frozen metric at X2's end states, ~10 of its widths from its centre); PC1 nudge at most
+  ~3e-6 production sd per transition (direction away from the centre), i.e. <= ~0.02 sd over 4,096 sweeps even if
+  every nudge added up.
+- [reading] X7: float32 rounding only; the round trip cannot explain a 1.2 sd gap (correctness concern closed). X6:
+  the frozen kernel neither holds nor returns the chains as a group; each stays near its start (memory 0.89): very
+  slow exploration, the review's fourth outcome. Together with [X8]: no evidence that the two kernels target
+  different distributions; X1's +0.3 was memory of its production starts. Where the β = 1 posterior lies along PC1
+  remains unresolved by standalone chains. **The fixed-β investigation is closed** (todo/sampler_gates.md § 4: its
+  question answered); the quasar's posterior is left to the end-to-end NRPT runs of phase 1.
+- [observed 2026-12-17, user-provided, scripts/cells/qso_mock_readiness_replay_cell.py] Readiness replay on the quasar's
+  saved warmup. [R0] cold band rungs 64-66 (slot 21, built at rung 65, β 0.906); all nine collective coordinates found
+  among the summaries. [R1] round 10's final pilot (512 sweeps): d_mean 1.63 (max; the collective coordinates
+  1.1-1.6 at all three rungs: logzsol, tage, dust2, dust4, log L_AGN, mean logmass; tau and the AGN centre < 0.35),
+  d_var 0.78, d_corr 0.47, **g 13.5**, **h 1.83** (a spread change of e^1.83 ≈ 6), u 0.29, u growth 0.09; g's
+  direction (standardised collective coordinates) dust2 +0.67, log L_AGN −0.49, dust4 +0.33, mean logmass −0.32, tau
+  −0.26. [R2] rounds 8 / 9 at the top rung, per half: d_mean 3.11 / 2.43 (round 8 pilot / tuned), 2.09 / 1.74 (round
+  9), d_corr up to 1.97 in round 8, u 0.29-0.56.
+- [reading] The check would have flagged the stale cold metric at round 10 through g and h by a wide margin (the
+  window's mean 13.5 source widths from the metric's centre, mostly along the stiff dust / AGN combination where the
+  frozen metric was narrowest), and called for a rebuild instead of a freeze. The within-rung drift score is ambiguous
+  on this target: with τ ~100 sweeps (X8) a stationary half-window of 256 gives d_mean ~ sqrt(4τ/n) ≈ 1.25, and u
+  (blocks <= 32 sweeps) cannot see τ beyond ~16, so it implies τ ≈ 11. For the first operating point (the user's):
+  g and h are the robust signals; drift scores need a settled reference (mock galaxy arm A, diagnostic mode) and a
+  reading against the window's correlation time; the information score shares the old τ ceiling.
+- [correction, user 2026-12-17] The readiness thresholds must not come from one example galaxy (no transfer of tuning
+  between images): mock galaxy arm A only evaluates a rule (does it misfire on a settled run), as the quasar replay
+  evaluates detection; neither sets the numbers. Proposed instead (awaiting the user): self-standardised scores
+  (drift as half-mean differences in their own batch-means standard errors, Geweke-type, joint over traces with a
+  family-wise correction; mismatch as g and h against their sampling error), leaving one general significance level.
+- [decision + code, user 2026-12-17] Readiness: two simple statistical tests act instead of the calibrated seven-score
+  rule (thresholds never from one image): a trend test (Spearman rank correlation of time and batch means of each
+  collective coordinate at the cold rung, √n batch length, Bonferroni) and a centre test (Mahalanobis distance of the
+  metric's centre from the build rung's window states, χ² with k dof), both reported with p and σ. Warn beyond 2σ, act
+  beyond 3σ (user). `spased/dev/readiness.py` (READINESS_VERSION 2026-12-17b): sigma_from_p, trend_test, centre_test,
+  check (the seven scores kept as diagnostics). Driver: `readiness_sigma` 3, `readiness_warn_sigma` 2,
+  `readiness_accept` (may change on resume: continue to production despite a failing look, warnings kept);
+  `readiness_scales` / `readiness_q` removed. Tests updated (numpy tests pass locally, incl. a ~2.5% false-drift rate
+  at 2σ on stationary windows; driver tests: server pending). Replay cell [R3] added. todo/nrpt_readiness.md: the
+  decision at the top, the earlier rule kept below as diagnostics.

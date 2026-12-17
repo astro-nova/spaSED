@@ -5,6 +5,24 @@
 Arm A retains the current driver. The [M3 construction](nrpt_m3.md) uses this same policy.
 No results from the extended X2 run are assumed here.
 
+## Decision (user, 2026-12-17): two simple tests act; the scores below are diagnostics
+
+The calibrated seven-score rule below was judged too complicated, and its thresholds must never come from one
+image. What acts instead (`spased.dev.readiness.check`, driver setting `readiness`):
+
+| Test | Question | Statistic |
+|---|---|---|
+| Trend | Is the mean still drifting at the cold rung? | Spearman rank correlation of time and the batch means (batch length: the √n rule) of each collective coordinate; Bonferroni over coordinates |
+| Centre | Was the metric built where the chain now is? | Mahalanobis distance of the metric's centre from the build rung's window states (their own covariance), against χ² with k degrees of freedom |
+
+Both are reported with their p-value and the equivalent two-sided σ. **Beyond 2σ: a warning. Beyond 3σ: act**
+(user's levels): arm B rebuilds from the late half (trend) or the whole window (centre only), recalibrates and
+looks again within the budget; with the budget spent the run pauses as "warmup unresolved", and the user may resume
+with a larger budget or with `readiness_accept=True` to continue regardless (warnings kept). "diagnostic" mode
+reports and warns only. A long correlation time makes the trend test fire more readily than nominal (extra rebuilds,
+never a silently stale metric); the centre test uses the states' spread, not the mean's error, so it does not inflate.
+Replay on the quasar's round 10: [R3] of scripts/cells/qso_mock_readiness_replay_cell.py.
+
 ## What the check decides
 
 Can we freeze this ladder, metric and step distribution together, or has the region visited

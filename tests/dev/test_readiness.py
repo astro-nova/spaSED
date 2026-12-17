@@ -108,3 +108,47 @@ def test_trailing_window_whole_pairs():
     assert len(w) == 28 and dropped == 2 and w[0, 0] == 2
     with pytest.raises(ValueError):
         rd.trailing_window(X, W=10)
+
+
+def test_sigma_from_p():
+    assert abs(rd.sigma_from_p(0.0455) - 2.0) < 0.01 and abs(rd.sigma_from_p(0.0027) - 3.0) < 0.01
+
+
+def test_trend_test_sees_a_drift_and_not_a_stationary_chain():
+    rng = np.random.default_rng(5)
+    W = 512
+    flat = rng.standard_normal((W, 3))
+    tr = rd.trend_test(flat, ["a", "b", "c"])
+    assert tr["b"] == 16 and tr["batches"] == 32 and tr["sigma_overall"] < 3.0
+    ramp = flat + np.linspace(0, 3, W)[:, None] * np.array([0.0, 1.0, 0.0])
+    tr = rd.trend_test(ramp, ["a", "b", "c"])
+    assert tr["worst"] == "b" and tr["sigma_overall"] > 4.0
+    stuck = flat.copy()
+    stuck[:, 2] = 1.0
+    assert rd.trend_test(stuck, ["a", "b", "c"])["immobile"] == ["c"]
+
+
+def test_centre_test_distance_and_p():
+    rng = np.random.default_rng(6)
+    A = rng.standard_normal((4000, 2))
+    ce = rd.centre_test(A, A.mean(0))
+    assert ce["distance"] < 1e-9 and ce["p"] > 0.99
+    ce = rd.centre_test(A, A.mean(0) + np.array([3.0, 0.0]) * A.std(0))
+    assert abs(ce["distance"] - 3.0) < 0.1 and ce["sigma"] > 2.0 and abs(ce["offset_sd"][0] - 3.0) < 0.1
+
+
+def test_check_flags_and_warnings():
+    # stationary windows: a false drift alarm at 2 sigma about as often as nominal (4.6%, Bonferroni: fewer)
+    flags = [rd.check(*(2 * [A]), A.mean(0))["drift"]
+             for A in (np.random.default_rng(1000 + i).standard_normal((512, 3)) for i in range(400))]
+    assert np.mean(flags) < 0.07
+    A = np.random.default_rng(7).standard_normal((512, 3))
+    assert not rd.check(A, A, A.mean(0))["off_centre"]
+    bad = rd.check(A + np.linspace(0, 5, 512)[:, None], A, A.mean(0) + 10.0, ["a", "b", "c"])
+    assert bad["drift"] and bad["off_centre"] and len(bad["warnings"]) == 2
+    # between the levels (2 < sigma < 3): a warning, no action
+    # (one coordinate: the Mahalanobis distance is the sigma; a seed without a trend warning)
+    B = np.random.default_rng(100).standard_normal((512, 1))
+    near = rd.check(B, B, B.mean(0) + 2.5 * B.std(0))
+    assert 2.0 < near["centre"]["sigma"] < 3.0 and not near["off_centre"] and not near["drift"]
+    assert len(near["warnings"]) == 1 and "below the action level" in near["warnings"][0]
