@@ -68,12 +68,12 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 - **Fixed β = 1, no swaps, 16 stratified starts, 1,024 sweeps:** M1 rebuilt from production states with a
   fresh pilot (X2) moves tage 4.4× further per sweep than the frozen kernel (X1), with fewer divergences
   and at lower cost. The step distributions barely differ: the gain is the metric (centre and scale).
-- **Production was not stationary along PC1.** Both arms drift the same way at flat V (X2 +1.7 production
-  sd and still rising, X1 +0.4): younger (tage 0.52 → 0.42), less mass (10.76 → 10.69), dustier, brighter
-  AGN. The run's age, mass and dust intervals were biased and too narrow. X2 extended to 4,096 sweeps.
-- **The mass map shifts nearly uniformly** (−0.08 dex across PC1 quartiles, residual halves r = 0.01).
-  M1 already represents that shift. This makes the quasar a useful check on M3's overhead.
-- Keep this simulated benchmark separate from the observed AGN host. Use the truth only for evaluation.
+- **Production was not stationary along PC1; at 4,096 fixed-β sweeps neither arm has converged** (flat V;
+  [X8]): X2 (rebuilt) pooled at about +1.5 production sd, R-hat 1.36; X1 (frozen) about +0.3, R-hat 2.04, each chain
+  ~29% of the pooled variance. τ still rises with batch length in both (≥ ~85 / ~110 sweeps): earlier ESS overstated.
+  The gap fits slow mixing, not a demonstrated bug. A well-centred M1 is still slow along PC1 (arm 3 condition met).
+- **The mass map shifts nearly uniformly** (−0.08 dex across PC1 quartiles, residual halves r = 0.01): M1 already
+  represents it, so the quasar checks M3's overhead. Separate from the observed AGN host; truth for evaluation only.
 
 ### TNG galaxy [observed, run 1 = stage-3 start; run 2 = young/dusty start, 2026-11-24]
 - **A front at β 0.004–0.019** (rungs 23–37) between a young/dusty state (hot side) and an old/clear state (cold
@@ -162,13 +162,12 @@ physical estimates sooner than M1? Include M3 even when spatial diagnostics show
 
 ## Next steps [proposed]
 
-The [17 December plan](12_17_plan.md) links the [warmup statistics](nrpt_readiness.md) and
-[M3 derivation](nrpt_m3.md). Both designs await numerical checks and independent review.
-Keep a separate record of cold-chain precision and whether the ladder explores all relevant solutions.
+The [17 December plan](12_17_plan.md) links the [warmup statistics](nrpt_readiness.md) and [M3 derivation](nrpt_m3.md).
+Both designs await numerical checks and independent review. Assess precision and global exploration separately.
 
-1. **Finish the quasar diagnostic [authorized, running].** Extended [X2](../scripts/cells/qso_mock_fixed_beta_cell.py):
-   do PC1's block means level off? Then sustained quartile journeys and PC1 τ on the stationary part.
-   Optional (~0.3 h): the frozen kernel from X2's final states should hold them, not return them.
+1. **Quasar [authorized: X6 running, X7].** Finish [X6](../scripts/cells/qso_mock_fixed_beta_cell.py) (exploratory)
+   and [X7] (round-trip check). **Deferred (review 2026-12-17):** a further standalone rebuild (X9) and the
+   luminosity shear: the target is end-to-end NRPT, not converged standalone HMC (cf. TNG cold chains, R-hat 2.7-4.7).
 2. **Mock galaxy (CPU, then GPU).** Generator, generated description, manifest and loaders; then a first
    end-to-end NRPT run with ordinary M1 (cost printed first). Section 1 of the plan on its maps.
 3. **Warmup readiness check (code, CPU tests).** Diagnostic mode first (arm A, quasar replay, mock
@@ -183,6 +182,14 @@ Keep a separate record of cold-chain precision and whether the ladder explores a
    memory, positive M3 weights, geometry-only slots and M1 fallbacks.
 6. **Test a common default** if C wins reproducibly. Repeat B versus C on the mock quasar, corrected
    AGN host and TNG from independent starts, each with its own calibration.
+
+Phases (review 2026-12-17): 1 calibrated baseline (readiness; full NRPT on the mock galaxy and the quasar; τ
+profiles) → 2 M3 against calibrated M1 → 3 the remaining bottleneck if any (geometry, trajectory scoring on the
+collective directions, temperature transport, multimodality) → 4 TNG and the corrected AGN host.
+
+**Sampling precision maps [proposed].** Show per-pixel effective sample size (ESS) for fitted and derived maps
+(including SFR and sSFR). Mark unreliable estimates **unresolved**. Report the fraction below ~100 ESS and
+suggest more sampling if those regions matter to the user. This warning alone should never extend a fit automatically.
 
 ### Separate question about global exploration
 
@@ -240,11 +247,8 @@ A fixed-temperature screen alone cannot justify changing defaults. Record inconc
 ## Records
 
 - [History](history.md): every result, number, correction and failed attempt.
-- Designs: [NRPT shared kernel](nrpt_shared_kernel.md), [global weights review](global_weights_review.md),
-  [scaling plan](scaling_plan.md), [physical kernel](physical_kernel.md), [standalone SMC](smc_standalone_design.md),
-  [QSOGen AGN model](qsogen_integration.md), [weight method](hierarchical_weights_design.md).
-- [Cell index](../scripts/cells/README.md): cells, inputs, outputs, run status (TNG front: `tng_origin_memory_cell.py`,
-  `nrpt_front_cell.py`).
-- Archived plans: [2026-11-23](archive/new_plan_snapshot_2026-11-23.md), [2026-11-16](archive/new_plan_snapshot_2026-11-16.md),
-  [2026-10-16](archive/new_plan_snapshot_2026-10-16.md), [2026-10-15b](archive/new_plan_snapshot_2026-10-15b.md),
-  [2026-10-15](archive/new_plan_snapshot_2026-10-15.md), [maps/exactness log](archive/new_plan_log_2026-10-07.md).
+- Designs: [NRPT shared kernel](nrpt_shared_kernel.md), [global weights review](global_weights_review.md), [scaling plan](scaling_plan.md), [physical kernel](physical_kernel.md),
+  [standalone SMC](smc_standalone_design.md), [QSOGen AGN model](qsogen_integration.md), [weight method](hierarchical_weights_design.md).
+- [Cell index](../scripts/cells/README.md) covers inputs, outputs and run status, including `tng_origin_memory_cell.py` and `nrpt_front_cell.py`.
+- Archived plans: [2026-11-23](archive/new_plan_snapshot_2026-11-23.md), [2026-11-16](archive/new_plan_snapshot_2026-11-16.md), [2026-10-16](archive/new_plan_snapshot_2026-10-16.md),
+  [2026-10-15b](archive/new_plan_snapshot_2026-10-15b.md), [2026-10-15](archive/new_plan_snapshot_2026-10-15.md), [maps/exactness log](archive/new_plan_log_2026-10-07.md).

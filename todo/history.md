@@ -6737,3 +6737,65 @@ production cold states, then a fresh Buchholz pilot under the run's rules (a dia
   (may change on resume). Checkpoints written before these settings resume with the defaults. VERSION unchanged
   ("off" is the old chain). Tests: test_readiness_* and test_checkpoint_without_the_readiness_settings_resumes
   (tests/dev/test_nrpt_physical.py; server). The mock galaxy's arm A notebook records readiness="diagnostic".
+
+**Mock quasar fixed-β arms at full length: the two kernels settle at different PC1 levels (2026-12-17; user-provided
+output, `scripts/cells/qso_mock_fixed_beta_cell.py` [X3], [X4], [X4b]; X1 and X2 both extended to 4,096 sweeps,
+16 chains each, β = 1, no swaps).**
+- [observed] X2 (rebuilt metric) pooled PC1 per 256 sweeps (production sd): +0.69 +1.25 +1.49 +1.69 +1.71 +1.68 +1.52
+  +1.11 +1.22 +1.39 +1.66 +1.47 +1.41 +1.83 +1.68 +1.67; pooled sd 1.2-1.7; V − V_prod −0.5 … +1.6 (flat). By eighth:
+  +0.97 +1.59 +1.69 +1.31 +1.31 +1.56 +1.62 +1.68. A level of about +1.5 from sweep ~1,000, with ±0.3 wandering of
+  the 16-chain mean.
+- [observed] X1 (frozen kernel) by eighth: +0.15 +0.32 +0.35 +0.37 +0.34 +0.31 +0.23 +0.40; pooled sd 0.7-1.1; V
+  flat. Its chains wander both ways (chain 5 to −1.7; chains 13 and 14 never cross the lower quartile).
+- [observed] Final states, exact (X1 / X2 / production / truth): tage 0.497 / 0.429 / 0.516 / 0.5, log M_total
+  10.740 / 10.689 / 10.755 / 10.78, dust2 0.314 / 0.328 / 0.311 / 0.30, logzsol 0.002 / −0.016 / 0.008 / 0,
+  log_lagn_5500_total 12.506 / 12.509 / 12.505 / 12.5. Exact and summary-proxy PC1 agree within ~0.07.
+- [observed] Cost and kernel over 4,096 sweeps: X1 0.98 h, 67 gradients per chain-sweep, acceptance 0.81, 1,886
+  energy divergences, cap / boundary 0.060; X2 0.80 h (+0.01 h setup), 63, 0.88, 795, 0.044. Local tage step rms
+  0.0060 vs 0.0272. PC1 τ (Tukey-Hanning pooled) 27.6 vs 23.9, batch means per chain 23.7 vs 22.5: both at the
+  estimator's cap (~32 at this length), so unresolved. [X3]'s ratios (crossings / h 1.53, ESS / h 1.41) are not speed
+  measures: the levels come from production and the arms sit at different levels.
+- [reading] Two correct kernels at the same β share one stationary distribution, so the 1.2 production-sd gap
+  between the levels means either X1 has not explored (its τ is unresolved and a flat mean of slowly wandering chains
+  does not establish equilibrium) or the kernels sample different distributions (they differ only in the metric:
+  the metric-dependent parts, e.g. the reflections' wall normals, would be the place to look). Undecided.
+- [reading] If X2's level is the posterior: tage ≈ 0.43 (truth 0.5, ~1σ), log M ≈ 10.69 (truth 10.78, ~2σ), dust2
+  ≈ 0.328 (truth 0.30, ~2σ): the direction of the November toy's offset, somewhat larger. X2 needed ~1,000 sweeps to
+  settle from production's states: a first measure for the readiness budget (the design's 2W = 1,024 is marginal).
+- [proposed → authorized] Reverse test [X6] (cell added): the frozen kernel from X2's 16 final states (mean +1.76),
+  2,048 sweeps (~0.5 h, extendable). Held near +1.5: X1 had not explored. Returned towards +0.3: the kernels disagree;
+  find the cause before any arm B / C run. Run before the mock galaxy's arm A.
+- [observed 2026-12-17, user-provided [X8] (review: start memory first)] Identity: both runs' starts equal [X0]'s,
+  X2's kernel digest matches the saved kernel, β = 1 (rules out a mismatched import / checkpoint for these records).
+  PC1, X1 / X2: start memory corr(start, window mean) by eighth +0.94 +0.88 +0.54 +0.34 +0.17 +0.10 −0.00 −0.08 /
+  +0.55 −0.29 −0.65 −0.20 −0.34 −0.24 −0.18 −0.19; second half: between-chain sd of chain means 0.79 vs pooled 0.92 /
+  0.89 vs 1.43; within-chain var / pooled 0.29 / 0.64; rank-normalised split R-hat 2.04 / 1.36 (whole record 1.67 /
+  1.23); chain means X1 −1.36 … +1.45, X2 +0.65 … +4.26 (one chain at +4.26; the rest average +1.36); τ by batch
+  length 16 / 32 / 64 / 128 / 256 / 512 (mean over chains): X1 5.0 9.0 16.7 31.4 58.7 111.6, X2 5.8 10.7 19.1 33.5
+  56.7 85.5.
+- [reading] Neither arm has converged; X1 far less than X2. τ still rises with the batch length in both (≥ ~110 / ~85
+  sweeps, unresolved): the ~25 reported by Tukey-Hanning / sqrt batch means was the estimators' ceiling, and the ESS
+  figures (~1,200-1,400) overstate the precision several times (as do the production run's). X1's flat pooled mean
+  is an average of slowly wandering chains, each covering ~29% of the pooled variance. The X1 / X2 gap is therefore
+  consistent with slow mixing and is not evidence of a kernel bug; nor is X2's +1.5 established as the posterior.
+  The rebuilt metric (well centred) is still slow along PC1: the fixed-β design's arm 3 condition ("if arm 2 is still
+  slow: the luminosity shear against arm 2") is met. [X6] (frozen kernel from X2's ends; seed 1, read as
+  exploratory) has little power now; [X7] (the factor's round trip, minutes) remains a cheap correctness check.
+- [proposed] Report every τ / ESS with its batch-length profile and an "unresolved" flag while it still rises
+  (nrpt_report, the fixed-β cells, the A / B / C statistics).
+- [observed 2026-12-17, user] Server: tests/dev/test_readiness.py, test_collective_basis.py and test_nrpt_physical.py
+  (with the readiness tests: diagnostic = off chain, passing look adds no sweep, forced drift -> rebuild /
+  recalibration / budget / resume, exact stop-resume mid-recalibration, old checkpoints resume) pass.
+- [code 2026-12-17] `nrpt_physical.tau_profile` (batch means at doubling lengths with >= 4 batches per chain;
+  "resolved" when the largest-length estimate lies within its relative sampling noise sqrt(2 / (m - 1)) of the
+  previous one; otherwise tau_max is a lower bound); `nrpt_report` adds it to the cold-rung table, takes the ESS from
+  the largest tau and lists unresolved quantities. `rebuild_rung_kernel(..., moments=(c, C_a))` in place of states.
+  Tests: test_tau_profile_on_ar1_and_a_random_walk, test_rebuilt_kernel_from_given_moments_equals_the_one_from_states
+  (server pending; tau_profile checked with numpy).
+- [decision, user / review 2026-12-17] The fixed-β investigation has answered its question (the frozen metric
+  contributes; standalone HMC with either metric does not converge along PC1, as TNG's cold chains did not in
+  November). Deferred: a further standalone rebuild (X9) and the luminosity shear (helped the shared-population toy,
+  hurt TNG). Next: phase 1, a calibrated baseline with full NRPT (readiness, τ profiles) on the mock galaxy and the
+  quasar; then M3 (phase 2); a remaining bottleneck only then (phase 3, e.g. pilot scoring on collective directions);
+  TNG and the corrected AGN host (phase 4). The review also proposes an explicit stopping rule for sampler
+  development (to be agreed).

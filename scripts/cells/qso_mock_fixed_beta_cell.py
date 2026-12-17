@@ -324,6 +324,9 @@ plt.tight_layout()
 # states (mean +1.76), the frozen kernel either holds them near X2's level (X1 had not explored: the posterior extends
 # there) or brings them back towards +0.3 at roughly the rate X1 relaxed (the kernels disagree: find the cause before
 # any arm B / C run). In between: extend (the run is extendable). Same seed as X1 (its random streams).
+# Review 2026-12-17: seed=1 replays the random streams of X1 / X2 from sweep 0 while starting from X2's final
+# states (which those streams helped produce); fresh randomness (another seed) would be cleaner. The run had
+# started with seed 1, so it is kept and read as exploratory; a rerun or a second reverse test uses seed=6.
 X6_SWEEPS = 2048                 # ~0.5 h at X1's 0.98 h per 4,096 sweeps; extendable
 X6_CAP_H = 1
 fx2 = nr.load_checkpoint(X2_PATH)
@@ -347,3 +350,118 @@ print("  PC1 mean   " + " ".join(f"{z6[b].mean():+6.2f}" for b in blk6))
 print("  PC1 sd     " + " ".join(f"{z6[b].std():6.2f}" for b in blk6))
 print("  V - V_prod " + " ".join(f"{V6[b].mean() - np.stack(P_n['V'])[:, N_n - 1].mean():+6.1f}" for b in blk6))
 print("  per chain, last quarter mean: " + " ".join(f"{v:+.2f}" for v in z6[-len(z6) // 4:].mean(axis=0)))
+
+# %% [X7] the factor's round trip theta -> z -> theta under both arms' metrics (no sampling; minutes; agent 2026-12-17)
+# Why: the kernel starts each transition from z0 = solve(theta - c) and evaluates the density at c + apply(z0), not at
+# theta; an accepted proposal becomes c + apply(zL), a rejection keeps theta. The chain is exact only if
+# apply(solve(x)) = x: any round-trip error is a deterministic nudge per transition that the accept test never sees.
+# It grows with |theta - c|, and X1's metric centre lies ~8 production sd from its states (X2's in their middle), so
+# a systematic error (e.g. a pull towards c) could leave X1 low. Here: the round trip's displacement under each arm's
+# metric, at production states and the arms' final states; its relative size, and its component along the scored
+# PC1 axis (production sd per transition, sign relative to the direction towards the metric's centre). Run in the
+# main notebook (the same device and float32 path as the runs) after [X1]-[X4]; needs qso_mock_cold_checks.py's
+# sh, log_mtot, mu_q, sd_q, e_q, pc_q.
+# Reading: a relative error at float32 rounding (~1e-6) and a PC1 nudge many orders below 1.2 sd / (transitions in a
+# correlation time) rules this out. A systematic nudge towards c of order 1e-3 sd per transition or more is a
+# candidate cause of the X1 / X2 gap: then fix the factor's inverse before any arm B / C run.
+import jax
+import jax.numpy as jnp
+from spased.dev import scalable_metric as smx
+
+space_x = _space(target, False)
+s_run = nr._run_settings(st_n)
+st_struct = space_x["metric_parts"]["structure"]
+slot_cold = int(st_n["slot_of"][N_n - 1])
+beta_b = float(st_n["betas"][int(st_n["slot_rung"][slot_cold])])
+srcs = {"X1 frozen": st_n["sources"][slot_cold][1], "X2 rebuilt": kr2["source"][1]}
+states = {"production": np.asarray(samples, np.float32)[::64],
+          "X1 end": np.asarray(nr.load_checkpoint(X1_PATH)["theta"], np.float32),
+          "X2 end": np.asarray(nr.load_checkpoint(X2_PATH)["theta"], np.float32)}
+
+
+def _pc1(X):
+    q = np.column_stack([np.asarray(X, np.float64)[:, sh], log_mtot(X)])
+    return ((((q - mu_q) / sd_q) @ e_q) - pc_q.mean()) / pc_q.std()
+
+
+ntr_mean = {lab: float(np.mean(np.stack(nr.load_checkpoint(p)["rec"]["ntr"]))) for lab, p in
+            (("X1 frozen", X1_PATH), ("X2 rebuilt", X2_PATH))}
+dt = nr._float_dtype()
+for lab, (c_, Ca_) in srcs.items():
+    (M_x, c_j, _), _info = smx.build_structured_metric(space_x, None, None, beta_b, kind=s_run.kind,
+                                                       patch=int(s_run.patch), moments=(c_, Ca_),
+                                                       map_batch=s_run.batch_size)
+    ops_x = smx.make_structured_ops(st_struct, s_run.kind, int(s_run.patch))(M_x)
+    rt = jax.jit(jax.vmap(lambda th: c_j + ops_x["apply"](ops_x["solve"](th - c_j))))
+    zc = float(_pc1(np.asarray(c_j, np.float64)[None])[0])
+    print(f"\n[X7] {lab} metric (centre at PC1 {zc:+.2f} production sd; {ntr_mean[lab]:.2f} transitions per sweep)")
+    for sl, X in states.items():
+        Xr = np.concatenate([np.asarray(rt(jnp.asarray(X[i:i + 16], dt)), np.float64) for i in range(0, len(X), 16)])
+        R = Xr - X.astype(np.float64)
+        D = X.astype(np.float64) - np.asarray(c_j, np.float64)
+        rel = np.linalg.norm(R, axis=1) / np.linalg.norm(D, axis=1)
+        dpc = _pc1(Xr) - _pc1(X)                                     # PC1 nudge per transition (production sd)
+        toward = np.sign(zc - _pc1(X))
+        print(f"  {sl:10s}: |round-trip error| / |theta - c| median {np.median(rel):.2e} (max {rel.max():.2e}); "
+              f"PC1 nudge mean {dpc.mean():+.2e}, mean towards the centre {np.mean(dpc * toward):+.2e}, "
+              f"rms {np.sqrt(np.mean(dpc ** 2)):.2e} production sd per transition")
+
+# %% [X8] start memory, chain agreement and correlation time at growing batch lengths (CPU; existing records;
+# review 2026-12-17: "how strongly each arm's 16 chains still remember their starting positions")
+# Per arm, PC1 (the summary proxy, as [X3]) over the whole record:
+#   * start memory: corr(chain's start PC1, chain's mean PC1) in eight successive windows (well explored: -> 0);
+#   * chain agreement over the second half: between-chain sd of the chain means against the pooled sd, the mean
+#     within-chain variance against the pooled variance, and the rank-normalised split R-hat (Vehtari et al. 2021,
+#     max of bulk and folded);
+#   * tau by batch means at growing batch lengths b on each chain's second half, averaged over chains
+#     (tau_b = b var(batch means) / (2 var)); still rising at the largest b: the correlation time is not resolved;
+#   * identity: the runs' stored starts equal [X0]'s, X2's kernel digest equals the saved kernel's, the rungs' betas.
+from scipy.stats import norm, rankdata
+
+
+def _rhat_rank(ch):
+    """Rank-normalised split R-hat of chains ``ch`` (m, n): the larger of bulk and folded."""
+    h = ch.shape[1] // 2
+    s = np.concatenate([ch[:, :h], ch[:, h:2 * h]])
+
+    def rhat(c):
+        m_, n_ = c.shape
+        W_ = c.var(axis=1, ddof=1).mean()
+        B_ = n_ * c.mean(axis=1).var(ddof=1)
+        return float(np.sqrt(((n_ - 1) / n_ * W_ + B_ / n_) / W_))
+
+    def zr(c):
+        r = rankdata(c, method="average").reshape(c.shape)
+        return norm.ppf((r - 0.375) / (c.size + 0.25))
+    return max(rhat(zr(s)), rhat(zr(np.abs(s - np.median(s)))))
+
+
+z_start8 = z_prod[idx_x]
+for lab, path in (("X1 frozen", X1_PATH), ("X2 rebuilt", X2_PATH)):
+    fx = nr.load_checkpoint(path)
+    Sx = np.stack(fx["rec"]["S"]).astype(np.float64)[..., cols]
+    zz = ((((Sx - mu_s) / sd_s) @ e_q) - m0) / s0                    # (n, C)
+    n_ = len(zz)
+    same_start = np.array_equal(np.asarray(fx["theta0"], np.float32), np.asarray(th0_x, np.float32))
+    ident = f"starts equal [X0]'s: {same_start}; betas {np.unique(fx['betas']).tolist()}"
+    if "X2" in lab:
+        ident += f"; kernel digest matches the saved kernel: {fx['signature'][-1] == kr2['digest']}"
+    print(f"\n[X8] {lab}: {n_} sweeps x {zz.shape[1]} chains; {ident}")
+    wins = np.array_split(np.arange(n_), 8)
+    print("  start memory corr(start, window mean) by eighth: "
+          + " ".join(f"{np.corrcoef(z_start8, zz[w].mean(0))[0, 1]:+.2f}" for w in wins))
+    sh2 = zz[n_ // 2:]
+    cm = sh2.mean(0)
+    print(f"  second half: between-chain sd of chain means {cm.std(ddof=1):.2f} vs pooled sd {sh2.std():.2f}; "
+          f"mean within-chain var / pooled var {sh2.var(axis=0, ddof=1).mean() / sh2.var():.2f}; "
+          f"rank-normalised split R-hat {_rhat_rank(sh2.T):.2f} (whole record {_rhat_rank(zz.T):.2f})")
+    print("  chain means (second half): " + " ".join(f"{v:+.2f}" for v in cm))
+    taus = []
+    for b in (16, 32, 64, 128, 256, 512):
+        m_b = len(sh2) // b
+        if m_b < 2:
+            break
+        bm = sh2[len(sh2) - m_b * b:].reshape(m_b, b, -1).mean(axis=1)                    # (m_b, C)
+        tau_b = b * bm.var(axis=0, ddof=1) / (2.0 * sh2.var(axis=0, ddof=1))
+        taus.append(f"b {b} ({m_b} batches): {np.mean(tau_b):.1f}")
+    print("  tau by batch length (mean over chains): " + "; ".join(taus))

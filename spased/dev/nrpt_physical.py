@@ -54,6 +54,7 @@ from . import physical_kernel as pk
 from .jax_smc2 import SMCStop
 
 __all__ = ["NRPTSettings", "run_nrpt", "load_checkpoint", "nrpt_report", "round_trips", "tau_batch_means",
+           "tau_profile",
            "ladder_split", "lineage_sides", "run_fixed_beta", "origin_profile", "VERSION"]
 
 VERSION = "2026-11-25a"     # lockstep filling (fill) and step_limit "none" by default (user 2026-11-25); 24a: the
@@ -81,6 +82,35 @@ def tau_batch_means(x):
         return np.nan
     m = x[:a * b].reshape(a, b).mean(axis=1)
     return float(b * np.var(m, ddof=1) / (2.0 * v))
+
+def tau_profile(x, min_batches=4):
+    """The autocorrelation time by batch means at doubling batch lengths b = 2, 4, ... while every chain keeps at least
+    ``min_batches`` batches (the readiness design's feasibility guard), for one chain ``x`` (P,) or several (C, P)
+    (tau_b = b var(batch means) / (2 var), averaged over chains; the driver's convention). A long correlation time
+    shows as tau_b still rising at the largest b (review 2026-12-17: the sqrt(P) bandwidth of the single estimators
+    caps them near sqrt(P) / 2). ``resolved``: the largest-b estimate is within its own relative sampling noise
+    sqrt(2 / (m - 1)) (m batches) of the estimate at half that length; otherwise ``tau_max`` is a lower bound.
+    Returns ``{"lengths", "batches", "tau", "tau_max", "resolved"}``."""
+    X = np.atleast_2d(np.asarray(x, np.float64))
+    P = X.shape[1]
+    v = np.var(X, axis=1, ddof=1)
+    lengths, batches, taus = [], [], []
+    b = 2
+    while P // b >= int(min_batches):
+        m_ = P // b
+        bm = X[:, P - m_ * b:].reshape(X.shape[0], m_, b).mean(axis=2)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t = b * np.var(bm, axis=1, ddof=1) / (2.0 * v)
+        lengths.append(b)
+        batches.append(m_)
+        taus.append(float(np.nanmean(np.where(v > 0, t, np.nan))))
+        b *= 2
+    ok = [t for t in taus if np.isfinite(t)]
+    resolved = (len(ok) >= 2 and np.isfinite(taus[-1]) and np.isfinite(taus[-2])
+                and taus[-1] <= taus[-2] * (1.0 + np.sqrt(2.0 / (batches[-1] - 1))))
+    return {"lengths": lengths, "batches": batches, "tau": taus, "tau_max": max(ok) if ok else np.nan,
+            "resolved": bool(resolved)}
+
 
 _R_REF, _R_INIT, _R_PILOT, _R_TUNED, _R_SWAP, _R_PROD, _R_FIXED, _R_NULL = range(8)
 _R_REBUILT_PILOT = 8          # rebuild_rung_kernel's pilot (2026-12-10)
@@ -1446,10 +1476,12 @@ def nrpt_report(st, target=None, verbose=True):
     for q, nm in enumerate(names):
         x = (Vc if q == 0 else S[:, -1, q - 1]).astype(np.float64)
         tg, tth, tbm = tau_geyer_ims(x[None, :]), tau_tukey_hanning(x[None, :]), tau_batch_means(x)
-        fin = [t for t in (tg, tth, tbm) if np.isfinite(t) and t > 0]
+        prof = tau_profile(x)                                       # batch-length profile (review 2026-12-17)
+        fin = [t for t in (tg, tth, tbm, prof["tau_max"]) if np.isfinite(t) and t > 0]
         tmax = max(fin) if fin else np.nan
         ess = n / (2 * tmax) if np.isfinite(tmax) else np.nan
-        taus[nm] = {"geyer": tg, "tukey_hanning": tth, "batch_means": tbm, "ess": ess, "ess_per_hour": ess / hrs,
+        taus[nm] = {"geyer": tg, "tukey_hanning": tth, "batch_means": tbm, "profile": prof,
+                    "resolved": prof["resolved"], "ess": ess, "ess_per_hour": ess / hrs,
                     "ess_per_production_hour": ess / hrs_p}
     acc_r = np.mean(np.stack(P["acc"]), axis=0)
     so, sr = np.asarray(st["slot_of"]), np.asarray(st["slot_rung"])
@@ -1502,11 +1534,19 @@ def nrpt_report(st, target=None, verbose=True):
             ba = out["band_acceptance"]
             print(f"metric bands: {ba['n_slots']} slots; local acceptance at band middles {ba['middle']:.3f}, at "
                   f"band edges {ba['edge']:.3f} (lower at the edges would mean the shared metric fits them worse)")
-        print(f"{'cold rung':22s} {'tau Geyer':>9s} {'tau TH':>7s} {'tau BM':>7s} {'ESS':>7s} {'ESS/h all':>10s} "
-              f"{'ESS/h prod':>11s}   (ESS from the largest tau; Geyer assumes reversibility)")
+        print(f"{'cold rung':22s} {'tau Geyer':>9s} {'tau TH':>7s} {'tau BM':>7s} {'tau prof':>8s} {'ESS':>7s} "
+              f"{'ESS/h all':>10s} {'ESS/h prod':>11s}   (ESS from the largest tau; Geyer assumes reversibility; "
+              f"'tau prof': the largest of the batch-length profile; '<' = still rising: tau a lower bound, ESS an "
+              f"upper bound)")
         for nm, t in taus.items():
-            print(f"{nm:22s} {t['geyer']:9.1f} {t['tukey_hanning']:7.1f} {t['batch_means']:7.1f} {t['ess']:7.0f} "
-                  f"{t['ess_per_hour']:10.2f} {t['ess_per_production_hour']:11.2f}")
+            pr = t["profile"]
+            flag = " " if t["resolved"] else "<"
+            print(f"{nm:22s} {t['geyer']:9.1f} {t['tukey_hanning']:7.1f} {t['batch_means']:7.1f} "
+                  f"{pr['tau_max']:7.1f}{flag} {t['ess']:7.0f} {t['ess_per_hour']:10.2f} "
+                  f"{t['ess_per_production_hour']:11.2f}")
+        unres = [nm for nm, t in taus.items() if not t["resolved"]]
+        if unres:
+            print(f"[report] correlation time unresolved (still rising with the batch length) for: {', '.join(unres)}")
     return out
 
 
@@ -1631,7 +1671,8 @@ def _kernel_digest(kernel):
     return h.hexdigest()[:16]
 
 
-def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, verbose=1, progress=True):
+def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, verbose=1, progress=True,
+                        moments=None):
     """A rebuilt production kernel for rung ``rung`` of a FINISHED run ``st``: the run's own construction (kind,
     patch, pilot rule and settings, step_limit) with a different metric source. A diagnostic arm for
     :func:`run_fixed_beta` (``kernel=``), not a sampler setting (todo/qso_mock_cold_slow_mode.md, 2026-12-10).
@@ -1647,7 +1688,8 @@ def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, 
     from ``theta0``). Dual-averaging runs are refused (their eps comes from the tuned half, not reproduced here).
     Reproducibility: the pilot's (eps, L) draws and the metric moments are exact; the kernel outputs, and so the
     selection weights, only to float32 rounding (the device is not bitwise reproducible), so a second call gives another
-    ``digest``. Save the kernel once and reuse it: a :func:`run_fixed_beta` checkpoint resumes only with its kernel.
+    ``digest``. ``moments`` (2026-12-17): ``(c, C_a)`` (full centre (d,), collective covariance (k, k)) in place of
+    ``states`` (then None), e.g. from a fixed-beta run's recorded summaries when its full states were not kept. Save the kernel once and reuse it: a :func:`run_fixed_beta` checkpoint resumes only with its kernel.
     Returns {"rung", "beta", "build_rung", "build_beta", "source": ("moments", (c, C_a)), "dist", "pilot": per-draw
     records, "eps_max",
     "L_max", "eps_max_next", "L_max_next", "build_seconds", "pilot_seconds", "digest"}."""
@@ -1661,10 +1703,21 @@ def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, 
     rung = int(rung)
     if not 1 <= rung < len(st["betas"]):
         raise ValueError("rebuild_rung_kernel: rung in 1..N-1")
-    states = np.asarray(states, np.float64)
     theta0 = np.asarray(theta0, np.float32)
-    if states.ndim != 2 or len(states) < 2 or theta0.ndim != 2 or states.shape[1] != theta0.shape[1]:
-        raise ValueError("rebuild_rung_kernel: states (n >= 2, d) and theta0 (C, d)")
+    if moments is not None:
+        if states is not None:
+            raise ValueError("rebuild_rung_kernel: states or moments, not both")
+        c_m, Ca_m = np.asarray(moments[0], np.float64).reshape(-1), np.asarray(moments[1], np.float64)
+        if theta0.ndim != 2 or c_m.shape[0] != theta0.shape[1] or Ca_m.ndim != 2 or Ca_m.shape[0] != Ca_m.shape[1]:
+            raise ValueError("rebuild_rung_kernel: moments (c (d,), C_a (k, k)) and theta0 (C, d)")
+        src = ("moments", (c_m, 0.5 * (Ca_m + Ca_m.T)))
+        n_states = None
+    else:
+        states = np.asarray(states, np.float64)
+        if states.ndim != 2 or len(states) < 2 or theta0.ndim != 2 or states.shape[1] != theta0.shape[1]:
+            raise ValueError("rebuild_rung_kernel: states (n >= 2, d) and theta0 (C, d)")
+        src = ("states", states)
+        n_states = len(states)
     ps = _pilot_settings()
     n_pil = int(n_pilot) if n_pilot is not None else 2 ** int(s.n_rounds) // 2
     if n_pil < 1:
@@ -1677,7 +1730,7 @@ def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, 
     beta = float(st["betas"][rung])
     build_rung = int(st["slot_rung"][int(st["slot_of"][rung])])          # as the run built this rung's slot
     t0 = time.perf_counter()
-    metrics = _Metrics(space, s, st["betas"], np.array([build_rung]), [("states", states)], verbose=bool(verbose))
+    metrics = _Metrics(space, s, st["betas"], np.array([build_rung]), [src], verbose=bool(verbose))
     build_seconds = time.perf_counter() - t0
     eps_max, L_max = float(st["eps_max"][rung]), int(st["L_max"][rung])
     rec = {k: [] for k in ("eps", "L", "dH", "acc", "j2", "ediv")}
@@ -1730,12 +1783,13 @@ def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, 
               "source": metrics.sources[0], "dist": dk, "pilot": pil,
               "eps_max": eps_max, "L_max": L_max, "eps_max_next": float(info["eps_next"]),
               "L_max_next": int(info["L_max_next"]), "build_seconds": build_seconds, "pilot_seconds": pilot_seconds,
-              "n_pilot": n_pil, "n_states": len(states)}
+              "n_pilot": n_pil, "n_states": n_states}
     kernel["digest"] = _kernel_digest(kernel)
     if verbose:
         p = np.asarray(dk["p"])
         print(f"[nrpt rebuilt] rung {rung} (beta {beta:.4g}): metric built at rung {build_rung} (beta "
-              f"{st['betas'][build_rung]:.4g}, as the run's slot) from {len(states)} states ({build_seconds:.0f} s); "
+              f"{st['betas'][build_rung]:.4g}, as the run's slot) from "
+              f"{'given moments' if n_states is None else f'{n_states} states'} ({build_seconds:.0f} s); "
               f"pilot {n_pil} draws over {C} chains ({pilot_seconds:.0f} s), eps range {eps_max:.3g}, L range "
               f"{L_max}; selected E[eps] {p @ dk['eps']:.3g}, E[L] {p @ dk['L']:.1f}, E[eps L] "
               f"{p @ (dk['eps'] * dk['L']):.3g}; pilot acceptance {np.mean(np.clip(pil['acc'], 0, 1)):.2f}, "

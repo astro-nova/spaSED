@@ -702,3 +702,41 @@ def test_checkpoint_without_the_readiness_settings_resumes(tmp_path):
     more = nr.run_nrpt(t, _small_settings(n_rounds=3, n_production=14), init_theta=t["truth"]["mean"],
                        checkpoint_path=ck, verbose=0, progress=False)
     assert more["status"] == "done" and len(more["prod"]["V"]) == 14
+
+
+def test_rebuilt_kernel_from_given_moments_equals_the_one_from_states():
+    """rebuild_rung_kernel(moments=(c, C_a)) (2026-12-17, for X9: the moments from a fixed-beta run's summaries): the
+    same source as from the states those moments describe, the same pilot draws, and a runnable kernel."""
+    t = _linear_grid_target(tag="lin_nrpt_rebuilt_mom")
+    st = nr.run_nrpt(t, _small_settings(n_production=100, keep_every=2), init_theta=t["truth"]["mean"], verbose=0,
+                     progress=False)
+    N = len(st["betas"])
+    th0 = np.repeat(st["theta"][-1:], 8, axis=0)
+    cold = np.stack(st["prod"]["cold"]).astype(np.float64)
+    k_s = nr.rebuild_rung_kernel(t, st, N - 1, cold, th0, seed=1, verbose=0, progress=False)
+    c, Ca = k_s["source"][1]
+    k_m = nr.rebuild_rung_kernel(t, st, N - 1, None, th0, seed=1, verbose=0, progress=False, moments=(c, Ca))
+    np.testing.assert_array_equal(k_m["source"][1][0], c)
+    np.testing.assert_allclose(k_m["source"][1][1], Ca, rtol=1e-12)
+    for kk in ("eps", "L"):
+        np.testing.assert_array_equal(k_m["pilot"][kk], k_s["pilot"][kk])
+    assert k_m["n_states"] is None and k_s["n_states"] == len(cold)
+    run = nr.run_fixed_beta(t, st, np.full(8, N - 1), th0, 30, seed=2, verbose=0, progress=False, kernel=k_m)
+    assert run["status"] == "done"
+    with pytest.raises(ValueError):
+        nr.rebuild_rung_kernel(t, st, N - 1, cold, th0, verbose=0, progress=False, moments=(c, Ca))
+
+
+def test_tau_profile_on_ar1_and_a_random_walk():
+    rng = np.random.default_rng(12)
+    n, C, phi = 8192, 8, 0.8
+    e = rng.standard_normal((C, n))
+    x = np.empty((C, n))
+    x[:, 0] = e[:, 0]
+    for i in range(1, n):
+        x[:, i] = phi * x[:, i - 1] + np.sqrt(1 - phi ** 2) * e[:, i]
+    pr = nr.tau_profile(x)
+    assert pr["resolved"] and abs(pr["tau"][-1] / (0.5 * (1 + phi) / (1 - phi)) - 1) < 0.35, pr
+    rw = np.cumsum(rng.standard_normal((C, 4096)), axis=1)         # no finite correlation time
+    pr = nr.tau_profile(rw)
+    assert not pr["resolved"] and pr["tau"][-1] > pr["tau"][0]
