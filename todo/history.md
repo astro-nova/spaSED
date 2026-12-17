@@ -6704,3 +6704,19 @@ production cold states, then a fresh Buchholz pilot under the run's rules (a dia
   18 × 18, z = 1, single Sérsic n = 2, logmass / tage / dust2 maps with radial age and dust gradients and a dusty
   clump, shared tau and logzsol, the mock quasar's bands and noise) replaces the lost 15 × 15 example. Next method
   work: a warmup readiness check before the freeze (plan).
+- [code 2026-12-17, review of todo/nrpt_m3.md § 5, user go-ahead] spased/dev/scalable_metric.py: the collective
+  decoupling's block PCG moved into `_block_pcg` and guarded. Before, a column with an exactly zero residual gave
+  0/0 = NaN; the NaN entered the accuracy indicator, so no later iterate counted as an improvement and the solve
+  silently returned its start (no decoupling) for every column. For M1 this needs an exact zero (β = 0); M3's odd
+  DCT modes can produce it. Now: exactly converged columns are masked (no division evaluated), the Ritz condition
+  uses each column's active iterations, non-positive search curvature restarts once from the recomputed residual and
+  otherwise stops the solve (`breakdown_columns`), and the best iterate's residual is recomputed before acceptance
+  (`accepted`, `mu_final`; a non-finite or worse result keeps the start). Healthy solves give the same iterate.
+  Tests: test_block_pcg_* (tests/dev/test_scalable_metric.py; checked with numpy in place of JAX, not yet on the
+  server). The `spased/inference` copy still has the unguarded solver (identical function; port pending).
+- [design 2026-12-17] todo/nrpt_readiness.md and todo/nrpt_m3.md (another agent), reviewed; revisions adopted
+  (user): rebuild during drift from the latest half-window (stability required for the freeze only), freeze with an
+  information-limited warning when only information is lacking, block on invalid / immobile, moments accumulated
+  during the final pilot, statistics in diagnostic mode before thresholds act (control-bank calibration deferred),
+  one float64 centred accumulator for M1 and M3, M3 weight selection repeated on every rebuild with the window's
+  drift scores stored beside it, DCT detail traces diagnostic only.

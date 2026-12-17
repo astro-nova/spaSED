@@ -4,8 +4,8 @@ Updated **2026-12-17**. Physical-coordinate NRPT in [spased/dev](../spased/dev/n
 is the leading candidate. The mock quasar's slow direction traced to a cold metric frozen during
 warmup relaxation (fixed-β X1/X2, history 2026-12-17). **Next: a warmup readiness check before the
 freeze**, developed on a new small mock galaxy with spatial SFH and dust, then replayed on the quasar.
-The [17 December plan](12_17_plan.md) holds the comparisons, division of work and the expanded
-metric (M3), now only for scenes whose maps carry the slow direction. See the [history](history.md), [cell index](../scripts/cells/README.md) and parallel
+The [17 December plan](12_17_plan.md) includes a required [three-way mock-galaxy comparison](12_17_plan.md#required-end-to-end-comparison-on-the-mock-galaxy)
+and the division of work. See the [history](history.md), [cell index](../scripts/cells/README.md) and parallel
 [pipeline redesign](pipeline_redesign.md). Earlier designs are in [cleanup_review.md](cleanup_review.md)
 and [pipeline_rework.md](pipeline_rework.md).
 Labels: **[observed]** measured · **[reported]** user report, not yet recorded · **[hypothesis]** untested ·
@@ -71,8 +71,8 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 - **Production was not stationary along PC1.** Both arms drift the same way at flat V (X2 +1.7 production
   sd and still rising, X1 +0.4): younger (tage 0.52 → 0.42), less mass (10.76 → 10.69), dustier, brighter
   AGN. The run's age, mass and dust intervals were biased and too narrow. X2 extended to 4,096 sweeps.
-- **The direction is uniform in the mass map** (−0.08 dex across the PC1 quartiles; the residual is noise,
-  halves r = 0.01). M1's collective block already holds it: no case for M3 on this scene.
+- **The mass map shifts nearly uniformly** (−0.08 dex across PC1 quartiles, residual halves r = 0.01).
+  M1 already represents that shift. This makes the quasar a useful check on M3's overhead.
 - Keep this simulated benchmark separate from the observed AGN host. Use the truth only for evaluation.
 
 ### TNG galaxy [observed, run 1 = stage-3 start; run 2 = young/dusty start, 2026-11-24]
@@ -157,12 +157,13 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 
 **Does a warmup readiness check (collective drift and metric-centre displacement before the freeze,
 then a rebuild and recalibration) remove the stale-metric slowdown at little cost on clean runs?**
-Its thresholds need the user's confirmation. M3 (broad map changes learned with the shared parameters)
-stays a question only where the maps carry the slow direction (spatial dust or SFH): the mock galaxy.
+Its thresholds need the user's confirmation. With that same warmup policy, does M3 reach reliable
+physical estimates sooner than M1? Include M3 even when spatial diagnostics show no slow pattern.
 
 ## Next steps [proposed]
 
-The [17 December plan](12_17_plan.md) contains the implementation details, tests and decision rules.
+The [17 December plan](12_17_plan.md) links the [warmup statistics](nrpt_readiness.md) and
+[M3 derivation](nrpt_m3.md). Both designs await numerical checks and independent review.
 Keep a separate record of cold-chain precision and whether the ladder explores all relevant solutions.
 
 1. **Finish the quasar diagnostic [authorized, running].** Extended [X2](../scripts/cells/qso_mock_fixed_beta_cell.py):
@@ -170,14 +171,18 @@ Keep a separate record of cold-chain precision and whether the ladder explores a
    Optional (~0.3 h): the frozen kernel from X2's final states should hold them, not return them.
 2. **Mock galaxy (CPU, then GPU).** Generator, generated description, manifest and loaders; then a first
    end-to-end NRPT run with ordinary M1 (cost printed first). Section 1 of the plan on its maps.
-3. **Warmup readiness check (code, CPU tests).** Compare each cold slot's source moments with the latest
-   windows in the collective coordinates and named quantities over several batch lengths; if stale, a
-   bounded extra adaptation window, rebuild and recalibration, else a resumable "warmup unresolved".
-   Replay it on the saved quasar warmup records (rounds 8–10 should fail) and on the mock galaxy.
+3. **Warmup readiness check (code, CPU tests).** Diagnostic mode first (arm A, quasar replay, mock
+   galaxy), then thresholds with the user. Drift or mismatch in the cold band: rebuild from the latest
+   half-window, retune, reassess within budget. Information-limited only: freeze with a warning.
+   Invalid or immobile: warmup unresolved. Replay quasar rounds 8–10 and report gaps.
 4. **Clean rerun of the mock quasar with the check** against the frozen-rule run, at matched total wall
    time including adaptation. Report age, mass, dust and AGN intervals against the truth.
-5. **M3 on the mock galaxy only if** section 1 finds a repeatable broad pattern along its slow direction.
-   **Confirm generality** of an adopted change on the corrected AGN host and TNG from independent starts.
+5. **Complete all three mock-galaxy fits.** Compare A (current M1), B (M1 with improved warmup) and
+   C (20-coordinate M3 with six DCT modes per map and the same improved warmup). Compare B and C
+   at equal time and equal precision, including setup and adaptation. Track radial contrasts,
+   memory, positive M3 weights, geometry-only slots and M1 fallbacks.
+6. **Test a common default** if C wins reproducibly. Repeat B versus C on the mock quasar, corrected
+   AGN host and TNG from independent starts, each with its own calibration.
 
 ### Separate question about global exploration
 
@@ -200,6 +205,7 @@ Keep a separate record of cold-chain precision and whether the ladder explores a
 Use the same comparison procedure on both real images, with the mock as a controlled recovery
 test. Require consistent physical results across starts, precision for the quantities being reported,
 known-answer checks and a reproducible benefit at matched total wall time within the hardware budget.
+Adopt M3 broadly if gains hold across scenes without loss of reliability. Retain M1 as a fallback.
 A fixed-temperature screen alone cannot justify changing defaults. Record inconclusive runs explicitly.
 
 ## To do (user 2026-11-25; remembered, not scheduled ahead of the queue)

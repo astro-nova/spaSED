@@ -694,3 +694,58 @@ def test_adaptive_strength_stage_replays_exactly_from_its_stored_strength(tmp_pa
         pickle.dump(rr, f)
     with pytest.raises(ValueError):                         # without the stored strength the stage cannot be rebuilt
         replay_stage(t, s, str(path))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# the guarded block PCG of the collective decoupling (todo/nrpt_m3.md § 5; review 2026-12-17: an exactly zero residual
+# column gave 0/0 = NaN and the solve silently returned its start for every column)
+# ---------------------------------------------------------------------------------------------------------------------
+
+def _pcg_problem(h):
+    H = jnp.asarray(np.diag(h), jnp.float32)
+    Dop = lambda X: H @ X
+    Mop = lambda X: X
+
+    def mu(R, Z):
+        return float(np.sqrt(max(float(np.sum(np.asarray(R * Z, np.float64))), 0.0)))
+    return H, Dop, Mop, mu
+
+
+def test_block_pcg_with_converged_and_zero_columns_solves_the_rest():
+    h = np.array([2.0, 4.0, 8.0, 16.0])                       # powers of two: one-step convergence is exact
+    H, Dop, Mop, mu = _pcg_problem(h)
+    B = np.zeros((4, 4))
+    B[0, 0] = 1.0                                              # converges exactly in one step
+    B[:, 1] = 1.0                                              # needs all four eigenvalues
+    # column 2: zero right-hand side and zero start (initially converged)
+    B[1, 3] = 1.0                                              # nonzero right-hand side, exact start (zero residual)
+    U0 = np.zeros((4, 4))
+    U0[1, 3] = 1.0 / 4.0
+    U, rep = sm._block_pcg(Dop, Mop, jnp.asarray(B, jnp.float32), jnp.asarray(U0, jnp.float32), mu, m=4)
+    U = np.asarray(U, np.float64)
+    assert np.all(np.isfinite(U)), rep
+    assert rep["accepted"] and not rep["breakdown_columns"], rep
+    assert rep["initially_converged_columns"] == [2, 3], rep
+    np.testing.assert_allclose(U, B / h[:, None], rtol=1e-5, atol=1e-7)
+    assert U[0, 0] == 0.5 and np.all(U[:, 2] == 0) and U[1, 3] == 0.25      # untouched / exact columns
+    assert np.isfinite(rep["kappa_ritz"]) and rep["mu_final"] <= 1e-5 * rep["mu_candidate_estimate"]
+
+
+def test_block_pcg_with_every_column_converged_returns_the_start_without_iterating():
+    h = np.array([2.0, 4.0, 8.0])
+    H, Dop, Mop, mu = _pcg_problem(h)
+    U0 = np.array([[0.5, 0.0], [0.0, 0.25], [0.0, 0.0]])
+    B = h[:, None] * U0
+    U, rep = sm._block_pcg(Dop, Mop, jnp.asarray(B, jnp.float32), jnp.asarray(U0, jnp.float32), mu, m=3)
+    assert rep["iterations"] == 0 and rep["accepted"] and rep["initially_converged_columns"] == [0, 1], rep
+    np.testing.assert_array_equal(np.asarray(U), U0)
+
+
+def test_block_pcg_stops_on_persistent_nonpositive_curvature_and_keeps_the_start():
+    h = np.array([1.0, -1.0])                                  # not positive definite: p^T H p = 0 along (1, 1)
+    H, Dop, Mop, mu = _pcg_problem(h)
+    B = jnp.asarray([[1.0], [1.0]], jnp.float32)
+    U0 = jnp.zeros((2, 1), jnp.float32)
+    U, rep = sm._block_pcg(Dop, Mop, B, U0, mu, m=2)
+    assert rep["restarted"] and rep["breakdown_columns"] == [0] and rep["iterations"] == 0, rep
+    np.testing.assert_array_equal(np.asarray(U), np.zeros((2, 1)))
