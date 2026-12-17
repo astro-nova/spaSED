@@ -204,6 +204,22 @@ for d_, lab in ((fz, "frozen"), (kr2["dist"], "rebuilt")):
     print(f"[X4] {lab} steps: E[eps] {p_ @ d_['eps']:.3g}, E[L] {p_ @ d_['L']:.1f}, E[eps L] "
           f"{p_ @ (d_['eps'] * d_['L']):.3g}")
 
+# %% [X4b] arm 2's whole record (CPU; agent 2026-12-17). [X3] / [X4] compare the arms at matched sweeps,
+# n_x = min(sweeps of X1, X2) = 1,024 while X1 is not extended, so they never show X2's extension. This reads the X2
+# checkpoint as it stands (written atomically, safe during the run): pooled PC1 and V per 256 sweeps. Needs the
+# namespace of [X0] (m0, s0, P_n, N_n) and qso_mock_cold_checks.py (cols, mu_s, sd_s, e_q); off_V from [X4] if set.
+fx2_all = nr.load_checkpoint(os.path.join(WORKDIR, "qso_fixed_rebuilt.pkl"))
+S_all = np.stack(fx2_all["rec"]["S"]).astype(np.float64)[..., cols]
+z_all = ((((S_all - mu_s) / sd_s) @ e_q) - m0) / s0
+V_all = np.stack(fx2_all["rec"]["V"]) - (off_V if "off_V" in globals() else 0.0)
+V_ref = np.stack(P_n["V"])[:, N_n - 1].mean()
+blk = np.array_split(np.arange(len(z_all)), max(1, len(z_all) // 256))
+print(f"[X4b] X2 at sweep {fx2_all['sweep']} of {fx2_all['n_sweeps']} ({fx2_all['status']}); per 256 sweeps, pooled "
+      f"over {z_all.shape[1]} chains:")
+print("  PC1 mean   " + " ".join(f"{z_all[b].mean():+6.2f}" for b in blk))
+print("  PC1 sd     " + " ".join(f"{z_all[b].std():6.2f}" for b in blk))
+print("  V - V_prod " + " ".join(f"{V_all[b].mean() - V_ref:+6.1f}" for b in blk))
+
 # %% [X5] logmass morphology along PC1 (CPU, numpy / scipy; plan todo/12_17_plan.md section 1 step 2; agent 2026-12-17)
 # Needs: model (the fit's layout), samples (production cold states), and todo/qso_mock_cold_checks.py's pix, sh,
 # shared_names, mu_q, sd_q, e_q, pc_q (the exact PC1). [X5c] also reads the current X2 checkpoint. Safe beside a GPU

@@ -59,3 +59,17 @@ def test_elliptical_radius_conventions():
     # PA 0: major axis along +y; a point one pixel along x lies 1 / q major-axis pixels out
     r = gm.elliptical_radius((5, 5), 2.0, 2.0, q=0.5, pa_deg=0.0)
     assert np.isclose(r[3, 2], 1.0) and np.isclose(r[2, 3], 2.0) and r[2, 2] == 0.0
+
+
+def test_fit_priors_contain_the_truth_and_cover_every_free_parameter():
+    _s = importlib.util.spec_from_file_location("mock_galaxy_fit_setup", gm.HERE / "fit_setup.py")
+    fs = importlib.util.module_from_spec(_s)
+    _s.loader.exec_module(fs)
+    b = fs.prior_bounds()
+    assert set(b) == set(fs.MAPS) | set(fs.SHARED_FREE) == set(fs.INIT)
+    assert set(fs.CONTINUITY) == set(fs.MAPS)
+    tm = gm.check_configuration()
+    for k in fs.MAPS:
+        assert b[k][0] < tm[k].min() and tm[k].max() < b[k][1], k
+    for k in fs.SHARED_FREE:
+        assert b[k][0] < gm.SHARED[k] < b[k][1], k

@@ -58,7 +58,7 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 
 - The November 15 × 15 example is lost. `tests/mock_galaxy` (the mock quasar's pattern) makes an 18 × 18
   single-Sérsic galaxy at z = 1 with logmass, tage and dust2 maps (radial age and dust gradients, one
-  dusty clump) and shared tau and logzsol: 974 parameters. Extra noise seeds test calibration.
+  dusty clump) and shared tau and logzsol: 974 parameters. Fit set-up in `fit_setup.py` (continuity 0.2731 / 0.3 / 0.3).
 
 ### Mock quasar [observed, 2026-12-10 → 17; history 2026-12-17]
 

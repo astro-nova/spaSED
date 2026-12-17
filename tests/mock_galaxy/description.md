@@ -85,5 +85,5 @@ As the mock quasar: model-grid pixel coordinates, pixel centres at integers, ima
 
 ## To do
 
-* Choose the fit's priors and continuity widths (a science choice, recorded with the fit, not here).
+* The fit's priors, continuity widths and error floor (user, 2026-12-17) are in `fit_setup.py`, not in the generator.
 * Generate the data on the GPU server and record the S/N per band.
