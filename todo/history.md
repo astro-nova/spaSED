@@ -6799,3 +6799,13 @@ output, `scripts/cells/qso_mock_fixed_beta_cell.py` [X3], [X4], [X4b]; X1 and X2
   quasar; then M3 (phase 2); a remaining bottleneck only then (phase 3, e.g. pilot scoring on collective directions);
   TNG and the corrected AGN host (phase 4). The review also proposes an explicit stopping rule for sampler
   development (to be agreed).
+- [observed 2026-12-17, user] Server: test_tau_profile_on_ar1_and_a_random_walk and
+  test_rebuilt_kernel_from_given_moments_equals_the_one_from_states pass.
+- [code 2026-12-17, review of todo/sampler_gates.md] `nrpt_physical.tau_resolved`: a profile is resolved when the
+  largest-length estimate is within its relative sampling noise of the estimate at a quarter of its length (the
+  one-doubling comparison passed X2's 56.7 -> 85.5 at 4 batches). Regression test test_tau_resolved_on_the_x8_profiles
+  (X1 and X2 unresolved, an AR(1) plateau resolved). Wording: a rising profile is evidence of unresolved sampling, not a
+  guaranteed bound. todo/sampler_gates.md revised: G1-G7 sharpened (G4 against Monte Carlo error, G5 on predefined
+  summaries, G7 calibrated across repeats), PASS / FAIL / UNRESOLVED per gate, "it can change a decision" as the first
+  entry rule, an exception for correctness concerns, phase order 1-5 (mocks, M1 vs M3, TNG / AGN host, gate outcomes,
+  highest failure).

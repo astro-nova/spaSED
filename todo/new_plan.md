@@ -150,8 +150,6 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
   Wang–Landau), a bias along a run-learned direction, computed weights between lineages. None prioritised.
 - **[open]** NRPT per-run weight precision on the transition target (write-up offered, deferred until real images
   show a persistent second configuration).
-- **[parked]** The ridge window on the toy at β 0.1–0.35. Dense-reference checks for the new
-  metric are part of the active experiment.
 
 ## Active decision
 
@@ -181,11 +179,8 @@ Both designs await numerical checks and independent review. Assess precision and
    at equal time and equal precision, including setup and adaptation. Track radial contrasts,
    memory, positive M3 weights, geometry-only slots and M1 fallbacks.
 6. **Test a common default** if C wins reproducibly. Repeat B versus C on the mock quasar, corrected
-   AGN host and TNG from independent starts, each with its own calibration.
-
-Phases (review 2026-12-17): 1 calibrated baseline (readiness; full NRPT on the mock galaxy and the quasar; τ
-profiles) → 2 M3 against calibrated M1 → 3 the remaining bottleneck if any (geometry, trajectory scoring on the
-collective directions, temperature transport, multimodality) → 4 TNG and the corrected AGN host.
+   AGN host and TNG from independent starts, each with its own calibration. **Phases ([gates](sampler_gates.md#5-phase-order)):** calibrated
+   M1 on both mocks → M1 vs M3 → TNG and AGN host → gate outcomes across the suite → highest-priority failure.
 
 **Sampling precision maps [proposed].** Show per-pixel effective sample size (ESS) for fitted and derived maps
 (including SFR and sSFR). Mark unreliable estimates **unresolved**. Report the fraction below ~100 ESS and
@@ -209,6 +204,7 @@ suggest more sampling if those regions matter to the user. This warning alone sh
 
 ## Adoption gates
 
+The stopping rule, evidence standards and entry criteria for new lines are in [sampler_gates.md](sampler_gates.md).
 Use the same comparison procedure on both real images, with the mock as a controlled recovery
 test. Require consistent physical results across starts, precision for the quantities being reported,
 known-answer checks and a reproducible benefit at matched total wall time within the hardware budget.

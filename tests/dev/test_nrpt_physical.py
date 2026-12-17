@@ -740,3 +740,13 @@ def test_tau_profile_on_ar1_and_a_random_walk():
     rw = np.cumsum(rng.standard_normal((C, 4096)), axis=1)         # no finite correlation time
     pr = nr.tau_profile(rw)
     assert not pr["resolved"] and pr["tau"][-1] > pr["tau"][0]
+
+
+def test_tau_resolved_on_the_x8_profiles():
+    """Review 2026-12-17: the quasar's fixed-beta profiles ([X8]) still rise; the one-doubling rule called X2's
+    56.7 -> 85.5 (4 batches) resolved. Both must be unresolved; a plateau is resolved."""
+    b = [128, 64, 32, 16, 8, 4]                                       # batches per chain at b = 16 ... 512 (2,048 sweeps)
+    assert not nr.tau_resolved([5.0, 9.0, 16.7, 31.4, 58.7, 111.6], b)        # X1
+    assert not nr.tau_resolved([5.8, 10.7, 19.1, 33.5, 56.7, 85.5], b)        # X2
+    assert nr.tau_resolved([2.45, 3.36, 4.0, 4.29, 4.27, 4.64], b)            # an AR(1) plateau
+    assert not nr.tau_resolved([4.0, 4.2], [8, 4])                            # too short to judge

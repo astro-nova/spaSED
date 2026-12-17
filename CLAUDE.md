@@ -17,6 +17,8 @@ gates.** [todo/history.md](todo/history.md) records the experiments;
 [scripts/cells/README.md](scripts/cells/README.md) indexes active tools and completed
 cells. Archived plans, investigations and the local-fitting recipe below are
 background, not competing next steps. **Avoid reading history entirely -- search for the terms that are relevant instead.**
+**Before proposing a new sampler experiment or method, read [todo/sampler_gates.md](todo/sampler_gates.md)**:
+when the sampler counts as done, what counts as evidence, and what a new line of investigation needs first.
 
 Keep exact prior draws, the emulator, amplitude-map coordinates, HMC with an adapted
 metric and collective slices as the baseline building blocks. The global sampler stays

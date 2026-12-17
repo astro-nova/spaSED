@@ -54,7 +54,7 @@ from . import physical_kernel as pk
 from .jax_smc2 import SMCStop
 
 __all__ = ["NRPTSettings", "run_nrpt", "load_checkpoint", "nrpt_report", "round_trips", "tau_batch_means",
-           "tau_profile",
+           "tau_profile", "tau_resolved",
            "ladder_split", "lineage_sides", "run_fixed_beta", "origin_profile", "VERSION"]
 
 VERSION = "2026-11-25a"     # lockstep filling (fill) and step_limit "none" by default (user 2026-11-25); 24a: the
@@ -83,13 +83,26 @@ def tau_batch_means(x):
     m = x[:a * b].reshape(a, b).mean(axis=1)
     return float(b * np.var(m, ddof=1) / (2.0 * v))
 
+def tau_resolved(taus, batches):
+    """Whether a batch-length profile (``taus`` at doubling lengths, ``batches`` per chain at each) has stopped
+    growing: the largest-length estimate is within its own relative sampling noise sqrt(2 / (m - 1)) (m its batches)
+    of the estimate at a quarter of its length, i.e. no growth beyond noise over a fourfold increase. The comparison
+    over one doubling alone is too permissive with few batches (82% at m = 4: it passed X2's 56.7 -> 85.5 after a
+    steady rise from 5.8; review 2026-12-17); estimates at short lengths are biased low, so they are not used.
+    False with fewer than three finite estimates. A profile judged resolved does not by itself certify convergence."""
+    t = [float(v) for v in taus]
+    if len(t) < 3 or not all(np.isfinite(t[-3:])):
+        return False
+    return bool(t[-1] <= t[-3] * (1.0 + np.sqrt(2.0 / (int(batches[-1]) - 1))))
+
+
 def tau_profile(x, min_batches=4):
     """The autocorrelation time by batch means at doubling batch lengths b = 2, 4, ... while every chain keeps at least
     ``min_batches`` batches (the readiness design's feasibility guard), for one chain ``x`` (P,) or several (C, P)
     (tau_b = b var(batch means) / (2 var), averaged over chains; the driver's convention). A long correlation time
     shows as tau_b still rising at the largest b (review 2026-12-17: the sqrt(P) bandwidth of the single estimators
-    caps them near sqrt(P) / 2). ``resolved``: the largest-b estimate is within its own relative sampling noise
-    sqrt(2 / (m - 1)) (m batches) of the estimate at half that length; otherwise ``tau_max`` is a lower bound.
+    caps them near sqrt(P) / 2). ``resolved``: :func:`tau_resolved`. A rising profile is evidence of unresolved
+    sampling (``tau_max`` then understates tau and the ESS from it overstates the precision; not a guaranteed bound).
     Returns ``{"lengths", "batches", "tau", "tau_max", "resolved"}``."""
     X = np.atleast_2d(np.asarray(x, np.float64))
     P = X.shape[1]
@@ -106,10 +119,8 @@ def tau_profile(x, min_batches=4):
         taus.append(float(np.nanmean(np.where(v > 0, t, np.nan))))
         b *= 2
     ok = [t for t in taus if np.isfinite(t)]
-    resolved = (len(ok) >= 2 and np.isfinite(taus[-1]) and np.isfinite(taus[-2])
-                and taus[-1] <= taus[-2] * (1.0 + np.sqrt(2.0 / (batches[-1] - 1))))
     return {"lengths": lengths, "batches": batches, "tau": taus, "tau_max": max(ok) if ok else np.nan,
-            "resolved": bool(resolved)}
+            "resolved": tau_resolved(taus, batches)}
 
 
 _R_REF, _R_INIT, _R_PILOT, _R_TUNED, _R_SWAP, _R_PROD, _R_FIXED, _R_NULL = range(8)
@@ -1536,8 +1547,8 @@ def nrpt_report(st, target=None, verbose=True):
                   f"band edges {ba['edge']:.3f} (lower at the edges would mean the shared metric fits them worse)")
         print(f"{'cold rung':22s} {'tau Geyer':>9s} {'tau TH':>7s} {'tau BM':>7s} {'tau prof':>8s} {'ESS':>7s} "
               f"{'ESS/h all':>10s} {'ESS/h prod':>11s}   (ESS from the largest tau; Geyer assumes reversibility; "
-              f"'tau prof': the largest of the batch-length profile; '<' = still rising: tau a lower bound, ESS an "
-              f"upper bound)")
+              f"'tau prof': the largest of the batch-length profile; '<' = still rising: sampling unresolved, the ESS "
+              f"overstates the precision)")
         for nm, t in taus.items():
             pr = t["profile"]
             flag = " " if t["resolved"] else "<"
