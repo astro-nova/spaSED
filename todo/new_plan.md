@@ -16,7 +16,7 @@ Labels: **[observed]** measured · **[reported]** user report, not yet recorded 
 One general, adaptive global sampler for scene fits, under 10 h per source (~80 × 80, user 2026-11-18), across
 images, models, filters and supported priors; no manual regional fits merged with unknown weights. Computed
 configuration weights are acceptable when the procedure discovers the configurations itself. Adoption needs
-evidence on both the AGN host and the TNG galaxy. Fixed hardware (8.78 GB GPU; a better GPU is out of the question).
+evidence on both the AGN host and the TNG galaxy. Fixed hardware (12 GB GPU, planned at 11 GB for leeway; user 2026-12-17; a better GPU is out of the question).
 One fit per image in practice: ±0.1 per-run weight tolerance, failures preferably none (user 2026-11-23).
 
 ## Essential rules

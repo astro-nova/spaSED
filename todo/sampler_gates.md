@@ -14,7 +14,7 @@ research, not a blocker.
 
 | # | Criterion | Status |
 |---|---|---|
-| G1 | Under 10 h per source at ~80 × 80 on this 12.78 GB GPU, all setup and adaptation included, **including reaching the precision of G5** | [confirmed 2026-11-18]; precision clause [proposed] |
+| G1 | Under 10 h per source at ~80 × 80 on this 11.00 GB GPU, all setup and adaptation included, **including reaching the precision of G5** | [confirmed 2026-11-18]; precision clause [proposed] |
 | G2 | One procedure and one set of settings for every image: no per-galaxy configuration, no tuning transferred between images. Automatic, data-driven adaptation within each fit is allowed | [confirmed 2026-11-17, 2026-10-14] |
 | G3 | Evidence on both real images (AGN host, TNG) and both mocks (galaxy, quasar) | [confirmed 2026-11-23] for the real images; mocks [proposed] |
 | G4 | Independent fits from substantially different starts recover consistent posterior distributions for the principal scientific quantities, judged against their Monte Carlo uncertainty as well as scientific significance (overlapping intervals are not enough when the medians differ by many Monte Carlo errors) | [proposed] |
