@@ -12,13 +12,16 @@ the procedure itself (e.g. by the sampler's own population or ladder, then the
 automatic rule), not by multistart optimization; precedent: per-mode evidences (MultiNest) and BAR/MBAR
 free-energy differences between metastable states.
 
-**Read [todo/new_plan.md](todo/new_plan.md) for the current work order, status and
-gates.** [todo/history.md](todo/history.md) records the experiments;
-[scripts/cells/README.md](scripts/cells/README.md) indexes active tools and completed
-cells. Archived plans, investigations and the local-fitting recipe below are
-background, not competing next steps. **Avoid reading history entirely -- search for the terms that are relevant instead.**
-**Before proposing a new sampler experiment or method, read [todo/sampler_gates.md](todo/sampler_gates.md)**:
-when the sampler counts as done, what counts as evidence, and what a new line of investigation needs first.
+**Before interpreting a sampler run, reviewing a proposal or suggesting another test or method,
+read [todo/sampler_gates.md](todo/sampler_gates.md)** for the evidence standards and stopping rules.
+Apply its [testing philosophy](todo/sampler_gates.md#testing-philosophy) even when diagnostics look good.
+Report mock recovery and sampler reliability separately. If a proposed test cannot distinguish the
+claimed outcomes, flag that in the work order and keep the cause unresolved.
+
+Read [todo/new_plan.md](todo/new_plan.md) for the current work order and status. Search
+[todo/history.md](todo/history.md) for relevant terms only. [scripts/cells/README.md](scripts/cells/README.md)
+indexes active tools and completed cells. Archived plans, investigations and the local-fitting
+recipe below are background.
 
 Keep exact prior draws, the emulator, amplitude-map coordinates, HMC with an adapted
 metric and collective slices as the baseline building blocks. The global sampler stays

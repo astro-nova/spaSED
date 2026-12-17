@@ -1,9 +1,11 @@
 # Global sampler work order
 
 Updated **2026-12-17**. Physical-coordinate NRPT in [spased/dev](../spased/dev/nrpt_physical.py)
-is the leading candidate. The mock quasar's slow direction traced to a cold metric frozen during
-warmup relaxation (fixed-β X1/X2, history 2026-12-17). **Next: a warmup readiness check before the
-freeze**, developed on a new small mock galaxy with spatial SFH and dust, then replayed on the quasar.
+is the leading candidate. **The mock galaxy's arm A passed every convergence diagnostic but does not
+recover the truth** (long tau with a flat age map instead of tau 1 with an age gradient; history
+2026-12-17): settle sampler vs posterior before arms B / C (run order 4 of the 17 December plan). The
+quasar's slow direction traced to a cold metric frozen during warmup relaxation; the warmup readiness
+check addresses that.
 The [17 December plan](12_17_plan.md) includes a required [three-way mock-galaxy comparison](12_17_plan.md#required-end-to-end-comparison-on-the-mock-galaxy)
 and the division of work. See the [history](history.md), [cell index](../scripts/cells/README.md) and parallel
 [pipeline redesign](pipeline_redesign.md). Earlier designs are in [cleanup_review.md](cleanup_review.md)
@@ -42,36 +44,41 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
   2026-11-25a defaults to filling batches and no pilot step limit. December additions include
   `rebuild_rung_kernel` and extendable fixed-temperature comparisons. Older results below used
   different versions. Check the recorded settings before comparing runs.
-- **Standalone waste-free SMC** (`smc_mutation.py`): toy passed (dense metric, 1.1 h); TNG reached β 1.4e-3 in
-  1.3 h. **Parked for scenes on this GPU [observed]:** ~104 stages on TNG (A1 from NRPT's per-rung V; √π Λ/√ln 2 =
-  103); throughput 1.13 ms per chain-gradient at batch 64 (128 out of memory; ≤ 1.3× gain over 16); M 512 / P 20
-  projects to 10–16 h kernel time at 69 × 69 (13–21 h at 80 × 80), M 2048 to 39–64 h. Revisit only with shallow
-  configuration bottlenecks or other hardware.
-- **[Pipeline redesign](pipeline_redesign.md) implemented 2026-12-17 [code; server tests pending]:**
-  the workflow (`warmup` / `fit`) runs a copy of the dev NRPT in `spased/inference` (same chain,
-  records outside the checkpoint); the dev driver and metric stay in `spased/dev` unchanged for this
-  experiment (user: copy, don't move). Port an adopted metric change to the copy afterwards. Share the
-  mock galaxy: the workflow's NRPT with ordinary M1 against direct dev NRPT is a like-for-like check.
-  Keep the experimental metric opt-in.
+- **Standalone waste-free SMC** (`smc_mutation.py`): toy passed; **parked for scenes on this GPU [observed]:**
+  ~104 stages on TNG, M 512 / P 20 projects to 13–21 h kernel time at 80 × 80 (history 2026-11-18 → 23).
+- **[Pipeline redesign](pipeline_redesign.md) implemented 2026-12-17 [code; server tests pending]:** the workflow
+  runs a copy of the dev NRPT in `spased/inference`; the dev driver and metric stay unchanged for this experiment
+  (copy, don't move). Port an adopted metric change afterwards; keep the experimental metric opt-in.
 
-### Small benchmark — mock galaxy [in preparation, user 2026-12-17]
+### Mock galaxy, arm A [observed 2026-12-17; history 2026-12-17]
 
-- The November 15 × 15 example is lost. `tests/mock_galaxy` (the mock quasar's pattern) makes an 18 × 18
-  single-Sérsic galaxy at z = 1 with logmass, tage and dust2 maps (radial age and dust gradients, one
-  dusty clump) and shared tau and logzsol: 974 parameters. Fit set-up in `fit_setup.py` (continuity 0.2731 / 0.3 / 0.3).
+- `tests/mock_galaxy`: 18 × 18, z = 1, logmass / tage / dust2 maps (radial age and dust gradients, a dusty clump),
+  shared tau and logzsol: 974 parameters; continuity 0.2731 / 0.3 / 0.3 (`fit_setup.py`). Arm A (M1, existing
+  warmup; readiness off by accident): 33 rungs, Λ 15.75, 21 round trips, 0.39 h; cold τ resolved (largest tau 15.8
+  sweeps), start forgotten. Data fitted at noise level except u / g (model too red, ~3–4σ).
+- **The truth is not recovered:** tau 6.7 ± 2.2 (truth 1), logzsol −0.195 ± 0.025 (−0.30); tage flat ≈ 2.85 (truth
+  1–2.8); dust2 +0.2 and rising outwards; radial centre contrasts absent (6–10σ); clump contrast 0.15 ± 0.15 (0.68).
+  The mock quasar was ~1–2σ from its truth. Same forward model (0.027σ at the truth).
+- **Truth check:** χ² truth 871 vs draws 928 (918 data); lnP 265 above the best draw, mostly the smooth maps'
+  continuity term (draws carry prior-typical roughness: a typical-set offset, not evidence). Truth maps with the
+  posterior's tau / logzsol: χ² 61k (tightly coupled configurations). **No ridge:** in the draws tau (1.9–10, flat
+  above ~3) is uncorrelated with the centre contrasts and lnL (|r| ≤ 0.07); the truth lies outside the explored region.
+- **Like for like, the procedure's own start (stage 3, smooth, long tau) beats the truth by 115 nats** (lnP −513 vs
+  −628): data favour the truth by 42, the continuity prior the flat maps by ~158; the one-zone fit leaves tau open
+  (1.3–9.8). **[reading] the offset is the target's (continuity widths vs this mock's central gradients, volume in
+  tau), not a missed solution**; not proven (the truth's basin optimum not computed). **[user concern]** the
+  procedure as it stands does not recover the truth and no diagnostic flagged it; u / g misfit (~3–4σ) is the
+  truth-free hint of prior–data tension.
 
 ### Mock quasar [observed, 2026-12-10 → 17; history 2026-12-17]
 
 - [Cold-chain investigation](qso_mock_cold_slow_mode.md): 8 shared parameters, 2,304 pixel masses, 67 rungs,
   4,096 production sweeps. PC1 trades age and mass against dust, metallicity and AGN luminosity. The cold
   metric slot (rungs 64–66) was built mid-relaxation, 8.2 production sd from where production sat.
-- **Fixed β = 1, no swaps, 16 stratified starts, 1,024 sweeps:** M1 rebuilt from production states with a
-  fresh pilot (X2) moves tage 4.4× further per sweep than the frozen kernel (X1), with fewer divergences
-  and at lower cost. The step distributions barely differ: the gain is the metric (centre and scale).
-- **Production was not stationary along PC1; at 4,096 fixed-β sweeps neither arm has converged** (flat V;
-  [X8]): X2 (rebuilt) pooled at about +1.5 production sd, R-hat 1.36; X1 (frozen) about +0.3, R-hat 2.04, each chain
-  ~29% of the pooled variance. τ still rises with batch length in both (≥ ~85 / ~110 sweeps): earlier ESS overstated.
-  The gap fits slow mixing, not a demonstrated bug. A well-centred M1 is still slow along PC1 (arm 3 condition met).
+- **Fixed β = 1 (X1 frozen vs X2 rebuilt M1, 16 starts):** X2 moves tage 4.4× further per sweep (the metric's centre
+  and scale). At 4,096 sweeps neither converged (R-hat 1.36 / 2.04; τ still rising, ≥ ~85 / ~110 sweeps): production
+  was not stationary along PC1; slow mixing, no demonstrated bug. If X2's level is the posterior, the shared quantities
+  sit ~1–2σ from the truth (tage ~1σ, log M and dust2 ~2σ).
 - **The mass map shifts nearly uniformly** (−0.08 dex across PC1 quartiles, residual halves r = 0.01): M1 already
   represents it, so the quasar checks M3's overhead. Separate from the observed AGN host; truth for evaluation only.
 
@@ -89,11 +96,9 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
   are optimistic by that factor.
 - Within the cold half the ladder works: cold τ 2.5–7.3 sweeps vs the untempered β = 1 control still relaxing after
   3 h (not a controlled comparison).
-- **Run 2 (young/dusty start, 5.60 h): β = 1 old/clear, matching run 1** (20 summaries within |d| ≤ 0.64
-  half-widths, young fraction 0). Its own lineage converted at the cold end in warmup rounds 8–10; young/dusty stays
-  metastable up to β ~0.12, so its front sits at β 0.12–0.14 vs run 1's 0.004–0.019 (**hysteresis**: intermediate-β
-  distributions are start-dependent; β = 1 is not). The freeze caught rungs 59–60 mid-conversion (acceptance → 0.01);
-  cold ESS 19–65 vs run 1's 70–205 (kernels tuned on still-relaxing states: hypothesis).
+- **Run 2 (young/dusty start, 5.60 h): β = 1 old/clear, matching run 1** (|d| ≤ 0.64 half-widths); front at β
+  0.12–0.14 (**hysteresis**: intermediate β start-dependent, β = 1 not). The freeze caught rungs 59–60
+  mid-conversion; cold ESS 19–65 vs run 1's 70–205.
 
 ### AGN host
 - **Old set-up (October, old sampler coordinates) [observed]:** dust1 narrow/broad basins (mixed at β 0.3–0.93,
@@ -119,7 +124,7 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
   14,000, 3/5). SMC: M512/P80 RMS 0.147 (4/5, one extinction), M2048/P20 0.087 (4/5, no extinction, 93 s); the
   adaptive P rule fails its budget there (τ grows with P from between-component spread).
 
-## Lessons recorded (2026-11-19 → 23; details in history)
+## Lessons recorded (2026-11-19 → 12-17; details in history)
 
 1. **Old "regions" were measured in the old coordinates.** On TNG a front exists in physical θ with the current
    metric, but only at intermediate β; β = 1 holds one state. Whether the AGN configurations survive the current
@@ -140,6 +145,9 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 10. **Failure-rate bounds:** the rule of three only for a pre-planned zero-failure campaign (~60 runs for ~5%).
 11. **Option 2's limits:** persistence can be the resident lineage's frozen metric; entering the envelope is
     relaxation evidence, not agreement of full distributions.
+12. **Passing convergence diagnostics is not recovery** (mock galaxy arm A): τ, round trips and lineage describe
+    the explored configuration only. On mocks compare the truth's terms (χ² per band, priors) with the draws', and
+    compare like with like: smooth points carry a ~d/2 typical-set lead over draws (the posterior mean is no mode).
 
 ## Open uncertainties
 
@@ -150,10 +158,14 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
   Wang–Landau), a bias along a run-learned direction, computed weights between lineages. None prioritised.
 - **[open]** NRPT per-run weight precision on the transition target (write-up offered, deferred until real images
   show a persistent second configuration).
+- **[mostly answered, mock galaxy]** Arm A's long-tau / flat-age result is the posterior's (prior + volume), not a
+  missed configuration, by a like-for-like density comparison; the truth basin's optimum was not computed.
 
 ## Active decision
 
-**Does a warmup readiness check (collective drift and metric-centre displacement before the freeze,
+**First: the mock galaxy's continuity prior (user's science decision).** Its widths outweigh the data on the
+truth's central gradients (history 2026-12-17); keep them (the mock tests sampling, recovery prior-limited) or
+change the prior or the mock before arms B / C. **Then: does a warmup readiness check (collective drift and metric-centre displacement before the freeze,
 then a rebuild and recalibration) remove the stale-metric slowdown at little cost on clean runs?**
 Its thresholds need the user's confirmation. With that same warmup policy, does M3 reach reliable
 physical estimates sooner than M1? Include M3 even when spatial diagnostics show no slow pattern.
@@ -166,15 +178,15 @@ Both designs await numerical checks and independent review. Assess precision and
 1. **Quasar fixed-β: closed [observed].** X7 round trip at float32 rounding; X6 chains keep their starts (0.89):
    slow mixing, no wrong kernel. Deferred: X9, the luminosity shear (TNG cold chains too, R-hat 2.7-4.7). [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83
    (flagged by any plausible scale); within-rung drift ambiguous at τ ~100. Thresholds: general, never from one image.
-2. **Mock galaxy (CPU, then GPU).** Generator, generated description, manifest and loaders; then a first
-   end-to-end NRPT run with ordinary M1 (cost printed first). Section 1 of the plan on its maps.
-3. **Warmup readiness check (code, CPU tests).** Diagnostic mode first (arm A, quasar replay, mock
-   galaxy), then thresholds with the user. Drift or mismatch in the cold band: rebuild from the latest
+2. **Mock galaxy recovery (before arms B / C).** Done on arm A (truth check, ridge, stages 2–3): the offset is
+   the target's. Waiting on the user's prior decision (above). Arm A's readiness scores: offline replay of round 10.
+3. **Warmup readiness check (code, CPU tests).** Diagnostic mode first (quasar replay, arm A replay),
+   then thresholds with the user. Drift or mismatch in the cold band: rebuild from the latest
    half-window, retune, reassess within budget. Information-limited only: freeze with a warning.
    Invalid or immobile: warmup unresolved. Replay quasar rounds 8–10 and report gaps.
 4. **Clean rerun of the mock quasar with the check** against the frozen-rule run, at matched total wall
    time including adaptation. Report age, mass, dust and AGN intervals against the truth.
-5. **Complete all three mock-galaxy fits.** Compare A (current M1), B (M1 with improved warmup) and
+5. **Complete all three mock-galaxy fits** (after 2). Compare A (current M1), B (M1 with improved warmup) and
    C (20-coordinate M3 with six DCT modes per map and the same improved warmup). Compare B and C
    at equal time and equal precision, including setup and adaptation. Track radial contrasts,
    memory, positive M3 weights, geometry-only slots and M1 fallbacks.
@@ -188,35 +200,21 @@ suggest more sampling if those regions matter to the user. This warning alone sh
 
 ### Separate question about global exploration
 
-- TNG's earlier two starts agreed at β = 1 despite different intermediate distributions. In the
-  [fixed-temperature checks](history.md), young/dusty states at β = 0.14 and 1 barely moved under
-  the resident kernels. At β = 0.0063, six of eight old/clear states persisted for 1,024 sweeps.
-  A poorly matched frozen kernel can make a foreign state appear persistent.
-- For both real scenes, use [front and lineage diagnostics](../scripts/cells/nrpt_front_cell.py)
-  and compare the states on either side of a flagged band. Distinguish poor transport from separate
-  physical solutions. Check the cold physical distributions across starts. A front alone does
-  not establish different answers at β = 1.
-- If different answers persist with healthy local sampling, revisit the parked crossing and
-  weighting options. Never combine unresolved solutions with arbitrary weights. Preserve the
-  historical run settings and compare only records available for both versions.
-- Pending diagnostic refinement for `ladder_split` is to exclude bands containing an already
-  detected front from the baseline at that width. A front contaminated the earlier TNG baseline.
+- A poorly matched frozen kernel can make a foreign state look persistent (TNG fixed-β checks). For both real scenes
+  use [front and lineage diagnostics](../scripts/cells/nrpt_front_cell.py); a front alone does not establish
+  different β = 1 answers. If different answers persist with healthy local sampling (or the mock galaxy's tau ≈ 1
+  configuration turns out missed), revisit the parked crossing and weighting options; never combine unresolved
+  solutions with arbitrary weights. Pending: `ladder_split` should exclude bands holding a detected front.
 
 ## Adoption gates
 
-The stopping rule, evidence standards and entry criteria for new lines are in [sampler_gates.md](sampler_gates.md).
-Use the same comparison procedure on both real images, with the mock as a controlled recovery
-test. Require consistent physical results across starts, precision for the quantities being reported,
-known-answer checks and a reproducible benefit at matched total wall time within the hardware budget.
-Adopt M3 broadly if gains hold across scenes without loss of reliability. Retain M1 as a fallback.
+Stopping rule, evidence standards and entry criteria: [sampler_gates.md](sampler_gates.md). Same procedure on both
+real images, mocks as controlled recovery tests; adopt M3 only if gains hold across scenes (M1 the fallback).
 A fixed-temperature screen alone cannot justify changing defaults. Record inconclusive runs explicitly.
 
 ## To do (user 2026-11-25; remembered, not scheduled ahead of the queue)
 
-- **WCS geometry per band:** offset and rotation of each band's pixel grid from its WCS, inside the forward model
-  (rotation needs a general area-overlap resampling matrix instead of the separable Wy · image · Wxᵀ). The DECam
-  bands were likely rotated onto the Euclid grid: their noise is then correlated along the rotated native lattice,
-  which the axis-aligned native binning cannot undo (phase and σ factor only approximate).
+- **WCS geometry per band** (offset and rotation inside the forward model; needs a general area-overlap matrix).
 - **Lockstep filling (NRPT): implemented 2026-11-25** (VERSION 2026-11-25a, `fill=True` default, with
   `step_limit="none"`); first used by the new model's run 1. Still open: automatic metric grouping of adjacent rungs
   (slots from memory, boundaries by least step loss) and a fixed metric set per rung for heterogeneous states.

@@ -6866,3 +6866,81 @@ output, `scripts/cells/qso_mock_fixed_beta_cell.py` [X3], [X4], [X4b]; X1 and X2
   own covariance (the source C_a), against χ²_k; the window-covariance distance is printed as a diagnostic.
   `readiness.centre_test(A, centre, cov)` / `check(..., cov, ...)`; driver and replay cell pass the source C_a.
   Test: a narrow off-centre metric is caught (> 10 metric widths) while unremarkable in the window's spread (< 4).
+
+**Mock galaxy arm A: every convergence diagnostic passes, the truth is not recovered (2026-12-17; user-provided,
+tests/mock_galaxy/nbs/02 Fitting.ipynb and 03 Results.ipynb, server)**
+
+- [observed, user-provided] Arm A: dev NRPT (VERSION 2026-11-25a), M1 (patch 2, `rungs_per_band` 3), 10 doubling
+  rounds from 10 chains, batch 16, 4,096 production sweeps all kept; checkpoint `tests/mock_galaxy/fitting/
+  nrpt_armA_seed0.pkl` (server). 33 rungs, Λ 15.75, 21 round trips, 0.39 h. Cold τ profiles resolved (largest:
+  tau 15.8 sweeps, ESS 130; mean tage 8.7; logmass[mid] 7.9); start lineage forgotten. Readiness was off (the run
+  started before the notebook's `readiness="diagnostic"` reached the server): no readiness record; round 10's scores
+  can be replayed offline from the warmup records. Rung count and Λ were flat from about round 6; the user declined
+  an early stop of the warmup (TNG settled late).
+- [observed] Data: χ per band 0 ± 1 except LSST u ⟨χ⟩ +0.43 (81 pixels, ≈ 3.9σ), g +0.37 (≈ 3.3σ), r −0.25; the
+  total-aperture SED u +4σ, g +2σ, r −2σ (the model too red in the blue).
+- [observed] Recovery (truth for evaluation only): log mass formed 10.30 (truth 10.255; τ 4.6, ESS 883). Shared tau
+  6.7 ± 2.2 Gyr (truth 1.0; box 0.1–10), logzsol −0.195 ± 0.025 (−0.30, 4σ). tage map flat ≈ 2.85 (16–84% ≈ 2.45–3.2;
+  truth 1.0–2.8, outskirts > 3σ; box midpoint 2.99). dust2 +0.2 everywhere and rising outwards to 0.5 (truth falls to
+  0.1). logmass too low along the major axis (+2–3σ) and too high in the corners (≈ −3σ). DCT radial "centre"
+  contrasts absent: logmass 5.3 ± 0.3 (truth 8.7), tage 0 ± 1 (6), dust2 0 ± 0.4 (1.3), τ ≈ 1.5 sweeps; the axis
+  contrasts recovered. Dusty clump: peak 0.55 ± 0.2 (0.95), clump − ring 0.15 ± 0.15 (0.68). For comparison the mock
+  quasar's shared quantities sat ~1–2σ from its truth (entries above).
+- [observed] Truth check (the fit's own terms; draws = every 8th state): fit vs generator model at the truth, max
+  0.027σ (no model mismatch). χ² truth 871.1 vs draws 928 (16–84% 914–942) for 918 data; the truth better in g (83 vs
+  106), z (66 vs 94), u (75 vs 88), Y (27 vs 32), worse in VIS (323 vs 311). Continuity log prior, truth / draws
+  median: logmass −99.5 / −187, tage −80.5 / −162, dust2 −12.8 / −148. lnP (same constant): truth −628, draws median
+  −961, max −894. Posterior mean θ̄: χ² 1,532, lnP −813 (not a state near the mode: the maps depend on tau, which spans
+  4.5–9). Truth maps with θ̄'s tau and logzsol: χ² 61,392.
+- [reading] The draws' continuity terms equal a free Gaussian field's typical value (≈ −(324 − 1)/2 ≈ −161 per map):
+  their pixel-scale structure is prior noise. The smooth truth's continuity advantage is the typical-set offset, not
+  evidence; truth 332 nats above the median draw is below d/2 ≈ 487, so point densities do not decide. The posterior
+  uses another configuration: long tau (a nearly linear-rising SFH when tau ≫ tage) with a flat tage map, instead of
+  tau 1 with an age gradient. Maps and shared parameters are tightly coupled (χ² 61k): passing between the two
+  changes tau, logzsol and all 324 tage pixels together.
+- [hypothesis] Undecided between (1) volume: with tau ≫ tage the colours barely depend on tage, so every tage pixel
+  is nearly free (prior-typical roughness, half-widths 0.4–0.5) and any tau of 4–10 gives a similar SFH; that volume
+  can carry more mass than the truth's pinned configuration despite a 265-nat higher peak density there, and NRPT is
+  right; (2) a missed region: the ladder never connected the tau ≈ 1 configuration (tau the slowest cold quantity).
+- [user concern 2026-12-17] On the surface the fit looks fine, yet it is much further from the truth than the mock
+  quasar: as it stands the sampler does not recover the ground truth.
+- [reading] Observed whatever the cause: the end-to-end procedure does not recover this mock's truth, and resolved τ,
+  21 round trips and a forgotten start did not flag it. Under (1) the remedy is a prior / model question for the user
+  (not a sampler change); under (2) a global-exploration failure on the smallest benchmark. Recovery across noise
+  seeds alone cannot separate them: with a truth not drawn from the prior, an exact posterior can be biased as well.
+- [proposed] Truth-free: tau against the tage / logmass centre contrasts and the log likelihood in arm A's draws (a
+  ridge reaching towards short tau, or none). Then an evaluation-only cold β = 1 chain started at the truth (the 12_17
+  plan says never initialise a fit from the truth: needs the user's OK): stays near tau 1 → two metastable
+  configurations the ladder did not connect; relaxes to long tau / flat tage → one basin, the offset is the posterior's.
+- [observed, user-provided] Truth-free ridge check (arm A's 4,096 draws): tau quantiles 0.1 / 2.5 / 50 / 97.5 / 99.9%
+  = 1.86 / 2.42 / 7.03 / 9.86 / 9.99 (roughly flat from ~3 to the bound at 10, cut off below ~2.4); corr(tau, tage
+  centre contrast) −0.05, corr(tau, logmass centre contrast) −0.07, corr(tau, lnL) −0.06. The shortest-tau draws keep
+  tage centre contrast 0 ± 1.5 and logmass 5–6 (truth 6.1 and 8.7 at tau 1). Draws' lnL −485 to −443; truth −435.6.
+- [reading] No ridge: within the explored region tau is nearly unconstrained above ~3 Gyr and does not move the age
+  gradient or the fit; the truth's configuration is not the end of a slowly sampled continuum but lies outside the
+  explored region in the maps (centre contrasts) as well as in tau. The data alone prefer the truth only slightly
+  (lnL 8 above the best of 512 draws, ~28 above their median); most of its lnP lead is the smooth maps' continuity
+  term (the typical-set offset). The two configurations look separate; volume (1) vs missed region (2) is still
+  undecided, and the truth-start chain is the deciding test.
+- [decision, user 2026-12-17] The evaluation-only chain from the truth is declined: a real fit has no truth, so the
+  question (how could tempering miss a far better solution?) must be answered with checks a real fit could run.
+  Proposed instead (CPU): what stages 2–3 found (one-zone tau / logzsol, the starts' tau and centre contrasts) and
+  whether arm A's cold lineage left a short-tau state; a local optimum from the posterior's best draw for a
+  like-for-like density comparison (the 265-nat lead compares a smooth point with rough draws; in likelihood the
+  truth leads the best draw by only ~8).
+- [observed, user-provided] Stages 2–3 (truth-free). One-zone posterior (stage 2), 2.5 / 16 / 50 / 84 / 97.5%: tau
+  1.34 / 2.30 / 5.67 / 8.69 / 9.84; logzsol −0.51 / −0.34 / −0.23 / −0.16 / −0.10; tage 2.81 / 3.62 / 4.76 / 5.62 /
+  5.88; dust2 0.02 / 0.12 / 0.19 / 0.27 / 0.33. Stage 3 has a single start (NRPT's): tau 6.11, logzsol −0.219, centre
+  contrasts tage 0.00, logmass 4.87; χ² 955, lnP −513.0 on the truth check's scale (truth −628.4: χ² 871, continuity
+  −193; the start's continuity ≈ −35).
+- [reading] Like for like (two smooth points, same terms), the procedure's own start beats the truth by 115 nats in the
+  fit's posterior: the data favour the truth by 42 (Δχ² 84), the continuity prior favours the flat configuration by
+  ~158 (the truth's central age and mass gradients cost −80 and −100 at widths 0.3 Gyr and 0.2731 dex). Integrated
+  light alone leaves tau nearly unconstrained (one-zone 1.3–9.8), so the long-tau preference is volume in tau, and the
+  scene posterior agrees with the one-zone one (tau, logzsol). **No sign that NRPT missed a better solution:** the
+  offset from the truth is the target's (continuity widths against this mock's central gradients at survey depth,
+  plus volume), not exploration. Not proven: the truth is not a mode and its basin's optimum was not computed (a
+  truth start, declined); climbing 115 nats while keeping the gradient looks unlikely (χ² at the truth is already
+  below n). A truth-free signal a real fit could raise: the posterior-predictive misfit in u / g (⟨χ⟩ +0.4, ~3–4σ),
+  prior–data tension in the blue. Recovery is still poor: a prior / model decision for the user; the A / B / C
+  comparison can measure mixing on this well-defined posterior.

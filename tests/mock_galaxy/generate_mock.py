@@ -63,18 +63,20 @@ MODEL_SCALE = 0.1               # arcsec / px
 # Geometry conventions as the mock quasar: model-grid pixel coordinates, centres at integers, grid centre (N - 1) / 2;
 # PA counter-clockwise from +y (axis 0) towards -x; r_e along the semi-major axis, q = b / a; offsets (dy, dx) in kpc.
 # log_mass: total stellar mass formed by the whole galaxy; the part falling off the grid is lost.
-GALAXY = dict(log_mass=10.3, n=2.0, re_kpc=3.0, q=0.6, pa_deg=40.0, dyx_kpc=(0.0, 0.0))
+GALAXY = dict(log_mass=10.3, n=2.0, re_kpc=2.0, q=0.6, pa_deg=40.0, dyx_kpc=(0.0, 0.0))
 
 # Galaxy-wide: delayed-tau timescale (Gyr), metallicity, no birth-cloud dust (Calzetti tau_V = dust2 only).
 SHARED = dict(tau=1.0, logzsol=-0.3, dust_ratio=0.0)
 
 # tage map (Gyr): tage(r) = outer + (centre - outer) exp(-r / r_e), r the elliptical radius of the Sersic profile at
-# the pixel centre. With tau = 1 Gyr the centre is past its SFR peak and the outskirts are near it.
-TAGE = dict(centre=4.0, outer=1.0)
+# the pixel centre. With tau = 1 Gyr the centre is well past its SFR peak and the outskirts still form stars.
+# 2026-12-17 (user): r_e 3 -> 2 kpc and an older population (+1 Gyr: centre 4 -> 5, outer 1 -> 2 Gyr); the clump's
+# offset scaled with r_e (-2.4, 2.4) -> (-1.6, 1.6) kpc so it keeps its place in the galaxy.
+TAGE = dict(centre=5.0, outer=2.0)
 
 # dust2 map (Calzetti tau_V): outer + (centre - outer) exp(-r / r_e), plus a circular Gaussian clump of peak
 # clump_amp at clump_dyx_kpc with sd clump_sigma_kpc (about one model pixel: a compact feature, resolved in VIS only).
-DUST2 = dict(centre=0.6, outer=0.1, clump_amp=0.8, clump_dyx_kpc=(-2.4, 2.4), clump_sigma_kpc=0.8)
+DUST2 = dict(centre=0.6, outer=0.1, clump_amp=0.8, clump_dyx_kpc=(-1.6, 1.6), clump_sigma_kpc=0.8)
 
 NEBULAR_EXCLUDE = []            # e.g. ["Ly-alpha 1215"]
 GAS_LOGU = -2.0                 # NebularLines / NebularContinuum default

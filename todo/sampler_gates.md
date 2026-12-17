@@ -1,10 +1,9 @@
 # Sampler development: when it is done, what counts, and when to start something new
 
-Standing guidance for the global sampler work (created 2026-12-17, revised after review the same day). Read it
-before proposing any new sampler experiment, method or review. Three documents, three purposes: this one says what
-success is and what justifies more research; [new_plan.md](new_plan.md) says what we are doing now and in which
-order; [history.md](history.md) says what was tried and learned. Detailed statistical procedures live in their own
-design notes. This page changes only when a rule changes.
+Standing guidance for the global sampler work (2026-12-17). Read before interpreting results, reviewing a
+proposal or suggesting another test or method. This page defines success and what justifies more research.
+[new_plan.md](new_plan.md) sets the work order. [history.md](history.md) records what was tried and learned.
+Detailed statistical procedures live in their own design notes. This page changes only when a rule changes.
 Labels: **[confirmed]** user decision (dated) · **[proposed]** awaiting the user's confirmation.
 
 ## 1. Done: the stopping rule
@@ -23,8 +22,9 @@ research, not a blocker.
 | G7 | Known-answer targets: per-run configuration weights within ±0.1, failures preferably none [confirmed 2026-11-23]; statistically calibrated recovery across repeated experiments, with no systematic bias and a failure rate fixed in advance | [proposed] for the second part |
 
 **Every gate has three outcomes:** PASS (enough evidence that it holds), FAIL (evidence that it is violated),
-UNRESOLVED (not enough evidence). An unresolved gate calls for the cheapest experiment that can decide it; only a
-failed gate can motivate new algorithmic development.
+UNRESOLVED (not enough evidence). Use the cheapest decisive check for an unresolved gate, preferably within
+the planned comparisons. If none is available within budget, record the gap and the evidence that would reopen
+it. Only a failed gate can motivate new algorithmic development. See § 3 for correctness concerns.
 
 Not required: complete temperature round trips on every image, fast-converging standalone HMC chains, or every
 intermediate diagnostic being perfect.
@@ -40,15 +40,47 @@ intermediate diagnostic being perfect.
   still rising with the batch length is evidence of unresolved sampling, and the ESS then overstates the precision
   (not a guaranteed bound either way). Single estimators with a √n bandwidth saturate near √n / 2 (2026-12-17: the
   quasar's ESS was overstated several times). A profile judged resolved does not by itself certify convergence.
-- **Truth for evaluation only.** A posterior may legitimately sit away from a mock's truth (noise, priors, volume).
-  Being closer to the truth does not make a sampler right.
+- **Truth for evaluation only.** Keep it out of initialisation, adaptation, stopping and sampler selection.
+  A posterior may sit away from a mock's truth because of noise, priors or the volume of competing solutions.
 - **Scope and labels.** Say which image and run each verdict covers; label observed / hypothesis / proposed /
   authorized. Agreement across starts does not prove completeness; disagreement does not by itself establish
   separate solutions.
 
+### Testing philosophy
+
+**Name the claim before choosing the test.** A mock gives us the generating parameters. We still have to
+estimate their posterior given the noisy images. Report the following questions separately.
+
+| Question | Evidence that bears on it |
+|---|---|
+| Did we implement the intended target? | Check parameter packing, support, predictions, noise weights and prior terms at common states against an independent calculation. Agreement at the truth checks that point only. |
+| Are estimates reproducible and accurate? | For G4, repeat the same procedure on the same data with substantially different starts and independent sampler seeds. For accuracy on known targets (G7), compare with reference probabilities or moments. |
+| Did we recover this galaxy? | Compare posterior intervals with the injected values for global quantities, radial contrasts and compact features. Report misses even when the photometry fits. Correlated pixels count as one scene. |
+| Are intervals calibrated across experiments? | For simulation-based calibration, draw new truths from the fitted joint prior and new data from its likelihood. Account for correlated draws when checking ranks. Varying only the noise measures recovery for that fixed scene. |
+
+Use **posterior intervals** to describe uncertainty about the galaxy and **Monte Carlo errors** to describe
+uncertainty in the estimated summaries. Warmup diagnostics assess adaptation. Production traces and round
+trips describe the states visited. A single fit to a hand-designed galaxy leaves G4 and G7 unresolved,
+however close to or far from the truth it lands.
+
+**When a mock misses badly**, record the affected quantities and check existing evidence for a concrete
+target or reporting error (§ 3). Otherwise use the planned independent repeats on predefined summaries.
+
+- **Disagreement beyond Monte Carlo error** calls for assessing G4 before ranking methods by speed.
+- **Insufficient precision** leaves the comparison unresolved.
+- **Agreement with a shared miss** warrants a scientific warning. Continue the planned comparison, keeping
+  any prior changes separate. Agreement alone cannot rule out a shared blind spot.
+
+**Defer tests whose outcomes all leave the decision unchanged.** For example, a single cold chain started at
+the truth could stay there because movement is slow, or leave without ever returning. Neither outcome measures
+the region's posterior mass. A high point density at the truth, weak correlations in the draws and successful
+round trips also leave that mass unknown. If a plan treats such a check as decisive, flag the unsupported
+inference, record what remains unresolved and return to the planned validation.
+
 ## 3. Before starting a new investigation
 
-All of these must hold, written in the plan before any code or GPU time:
+For a new investigation, record all of these in the plan before any code or GPU time.
+Planned validation can resolve an open gate without first declaring a failure.
 
 1. **It can change a decision.** State what development decision follows from each plausible outcome. If every
    outcome leads to the same next step, defer it. (Example: a further standalone metric rebuild, X9, led to "test

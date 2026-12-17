@@ -51,18 +51,18 @@ As the mock quasar: model-grid pixel coordinates, pixel centres at integers, ima
 
 | log M formed | n | r_e [kpc] | r_e [px] | q | PA [deg] | centre (y, x) [px] | light on the grid | log M on the grid |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 10.3 | 2 | 3 | 3.68 | 0.6 | 40 | (8.50, 8.50) | 90.38% | 10.256 |
+| 10.3 | 2 | 2 | 2.45 | 0.6 | 40 | (8.50, 8.50) | 96.35% | 10.284 |
 
 ### Stellar population and dust (generated)
 
 | Item | Value |
 | --- | --- |
 | SFH | delayed-tau, SFR ~ t exp(-t/tau), tau = 1 Gyr (galaxy-wide) |
-| tage map | 1 + (4 - 1) exp(-r / r_e); on the grid 1.01 .. 3.47 Gyr, mass-weighted 2.28 Gyr |
-| SFR / peak | 29% at the oldest pixel, 100% at the youngest |
+| tage map | 2 + (5 - 2) exp(-r / r_e); on the grid 2.00 .. 4.24 Gyr, mass-weighted 3.17 Gyr |
+| SFR / peak | 17% at the oldest pixel, 74% at the youngest |
 | Metallicity | log Z/Zsun = -0.3 (galaxy-wide) |
-| dust2 map (Calzetti tau_V) | 0.1 + (0.6 - 0.1) exp(-r / r_e) + clump; on the grid 0.102 .. 0.942, mass-weighted 0.344 |
-| Dust clump | peak +0.8 at (y, x) = (5.56, 11.44) px, sd 0.8 kpc = 0.98 px |
+| dust2 map (Calzetti tau_V) | 0.1 + (0.6 - 0.1) exp(-r / r_e) + clump; on the grid 0.100 .. 0.950, mass-weighted 0.364 |
+| Dust clump | peak +0.8 at (y, x) = (6.54, 10.46) px, sd 0.8 kpc = 0.98 px |
 | Birth-cloud dust | dust_ratio = 0 |
 | Nebular | gas_logu = -2, gas_logz tied to logzsol, excluded lines: none |
 
