@@ -32,7 +32,7 @@ try:                                            # old code (commit 6d0ddb8)
     from spased.fitting import pipeline as pl
 except ImportError:                             # after the six-stage rework: frozen copy
     from spased.dev import p2_pipeline_frozen as pl
-from spased.fitting import hierarchy as H
+from spased.dev.regional import hierarchy as H
 
 WD = WD if "WD" in globals() else "../data/manda-agn/obj800993163492677125/pipeline_test"
 REGIONS = (2, 1)                      # leaves with restricted segment ladders to test

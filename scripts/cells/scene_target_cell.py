@@ -7,7 +7,7 @@
 import time
 import numpy as np
 from spased.dev import smc_mutation as sm
-from spased.fitting.jax_pt import build_tempered_preconditioners
+from spased.dev.regional.jax_pt import build_tempered_preconditioners
 
 # %% [S0] scene target
 # BUILD_BANDS (2026-11-25): the tempered preconditioner bands (mass_chol + coarse correction at 4 betas, the slow part)

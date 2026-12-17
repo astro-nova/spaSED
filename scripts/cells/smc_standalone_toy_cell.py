@@ -17,7 +17,7 @@
 import json, os, time
 import numpy as np
 from spased.dev import smc_mutation as sm
-from spased.fitting.jax_pt import build_tempered_preconditioners
+from spased.dev.regional.jax_pt import build_tempered_preconditioners
 
 # VARIANT "baseline": the published baseline (run 2026-11-17: underdispersed along the galaxy-wide ridge, history).
 # VARIANT "slices": + collective slice moves after each HMC transition (extension; the composed kernel is

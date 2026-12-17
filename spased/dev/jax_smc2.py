@@ -787,7 +787,7 @@ def wastefree_terminal_samples(st, checkpoint_path=None):
 def _lane_runner(pilot, run_lanes, independence="pilot"):
     """The lane machinery shared by :func:`lane_mutator` and :func:`lane_chain_mutator`: ``(source_slot, beta_ind,
     run)``, ``run(theta, beta, k_sweeps, seed, deadline) -> (result, source slot)`` or ``None`` when stopped early."""
-    from ..fitting.jax_pt import fixed_temperature_start, _assign_bands
+    from .regional.jax_pt import fixed_temperature_start, _assign_bands
     betas_p = np.asarray(pilot["betas"], float)
     band_betas = np.asarray(pilot["band_betas"], float)
     band_p = _assign_bands(betas_p, band_betas)
@@ -857,8 +857,8 @@ def lane_mutator(pilot, run_lanes, record_sweeps=(2, 5, 10, 20), independence="p
     - Slot 0 (the driver's reference slot) is auxiliary: its states never enter the population.
 
     ``run_lanes(continue_from, num_sweeps, deadline) -> result`` runs the driver with ``exchange=False``,
-    ``region=None``, ``trace_every=1`` (e.g. :func:`spased.fitting.production.run_production_ladder` with the
-    scene arguments, or :func:`spased.fitting.jax_pt.replica_exchange` with a toy target); it should return a
+    ``region=None``, ``trace_every=1`` (e.g. :func:`spased.dev.regional.production.run_production_ladder` with the
+    scene arguments, or :func:`spased.dev.regional.jax_pt.replica_exchange` with a toy target); it should return a
     result with ``stopped_early`` when the deadline cut it short.
     """
     source_slot, beta_ind, run = _lane_runner(pilot, run_lanes, independence)
@@ -926,7 +926,7 @@ def lane_chain_mutator(pilot, run_lanes, independence="pilot"):
 def lane_evaluator(pilot, run_lanes):
     """``(theta) -> (V, S)`` by a zero-sweep lane call (the driver evaluates new states at the start of a call;
     V does not depend on the temperature). For the beta = 0 population."""
-    from ..fitting.jax_pt import fixed_temperature_start
+    from .regional.jax_pt import fixed_temperature_start
     s = int(np.argmax(np.asarray(pilot["betas"], float)))
 
     def evaluate(theta):

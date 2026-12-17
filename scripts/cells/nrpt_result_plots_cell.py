@@ -9,6 +9,7 @@
 import numpy as np
 from spased.dev import nrpt_physical as nr
 from spased.fitting.results import Result
+from spased.fitting.config import FitConfig
 
 # %% [R0] the run's states as a result
 RUNG = None                      # None: the cold rung's record; or a rung index (snapshots + final state)
@@ -39,7 +40,9 @@ class NRPTStates(Result):
         return self._th, None, "exploratory", self._label
 
 
-res_r = NRPTStates(WORKDIR, config, prepared, th_r, lab_r)
+# the workflow's results read FitConfig; a six-stage PipelineConfig (p3 cell) is converted
+cfg_r = config if isinstance(config, FitConfig) else FitConfig.from_legacy(config)
+res_r = NRPTStates(WORKDIR, cfg_r, prepared, th_r, lab_r)
 print(f"[R0] {lab_r}")
 
 # %% [R1] plots (each returns its figure; report_fields / report_quantities from the basic config by default)

@@ -13,7 +13,7 @@ The prediction
 
 .. code-block:: python
 
-   theta = fit.export(equal_weight=True, n=1, seed=1)["theta"][0]
+   theta = posterior.export()["theta"][-1]          # one posterior state
    pred = model.predict_scene(theta, obs, component_breakdown=True)
 
 It evaluates the full spectral model (never the photometry emulator) at every
@@ -114,7 +114,7 @@ by brightness:
 
    from spased.plotting.sed import plot_sed, plot_sed_breakdown
 
-   draws = fit.export(equal_weight=True, n=100, seed=1)["theta"]
+   draws = posterior.export()["theta"][-100:]       # 100 posterior states
    seds = [model.predict_scene(t, obs).aperture_sed(aperture) for t in draws]
    # or compiled and batched (same predictions; batch_size sets device memory):
    # seds = [p.aperture_sed(aperture) for p in model.predict_scenes(draws, obs, batch_size=8)]

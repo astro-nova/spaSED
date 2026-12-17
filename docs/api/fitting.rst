@@ -3,94 +3,104 @@ Fitting
 
 .. py:module:: spased.fitting
 
-The pipeline is six calls, all importable from :py:mod:`spased.fitting`
+The workflow is five calls, all importable from :py:mod:`spased.fitting`
 and described in :doc:`/guide/fitting/index`.
 
 .. code-block:: python
 
-   from spased.fitting import (BasicConfig, SamplingConfig, PipelineConfig, prepare_model,
-                               fit_integrated, initialize_model, warmup, explore, sample)
+   from spased.fitting import (FitConfig, ScienceConfig, InferenceConfig, ExecutionConfig,
+                               prepare_model, fit_integrated, initialize_model, warmup, fit)
 
-.. py:function:: prepare_model(observations, *, model, workdir, emulator, config=None, rerun=False)
+.. py:function:: prepare_model(observations, *, model, emulator, workdir=None, config=None, rerun=False)
 
    Stage 1: validate and save the data (an
-   :py:class:`~spased.observation.ObservationSet` or prepared observations),
-   the model and the emulator (``"build"``, a saved path checked against the
-   components, fixed values, bounds and filters, or ``"none"``); validate the
-   emulator per band; measure the integrated photometry. Returns a
-   :py:class:`ModelResult` (``01_model.h5``).
+   :py:class:`~spased.observation.ObservationSet`), the model and the
+   emulator (``"build"``, a saved path checked against the components, fixed
+   values, bounds and filters, or ``"none"``); validate the emulator per band;
+   measure the integrated photometry; check that the sampler's reference
+   (exact prior draws) exists for this prior structure. Returns a
+   :py:class:`ModelResult` (``01_model.h5``) whose report starts with
+   ``model_summary()``.
 
 .. py:function:: fit_integrated(model_result, *, source="fit", config=None, rerun=False, use_emulator=False)
 
    Stage 2: nested sampling (dynesty) of the one-zone model with each
    parameter's own prior; ``source`` a compatible saved result to load, or
-   ``None`` to skip explicitly. Returns an :py:class:`IntegratedResult` with
-   the original weighted samples, likelihoods, evidence and stopping
-   information (``02_integrated.h5``). The default evaluates the full spectral
-   model. Set ``use_emulator=True`` to use a compatible scene emulator.
+   ``None`` to skip explicitly. Returns an :py:class:`IntegratedResult`
+   (``02_integrated.h5``).
 
-.. py:function:: initialize_model(model_result, integrated_result=None, *, method="dynesty_best_fit", init_values=None, custom_init_map=None, refine_fields=None, config=None, rerun=False)
+.. py:function:: initialize_model(model_result, integrated_result=None, *, method="dynesty_best_fit", init_values=None, custom_init_map=None, refine="amplitudes", refine_fields=None, config=None, rerun=False)
 
-   Stage 3: starting state(s). ``"dynesty_best_fit"`` (the saved sample with
-   the highest likelihood, lifted, amplitude maps refined),
-   ``"dynesty_dispersed"``, ``"custom"`` (complete dict(s) of arrays) or
-   ``"configured"``. Returns an :py:class:`InitializationResult` with the
-   original and adjusted states and the optimizer outcomes. With an
-   integrated or configured start, ``custom_init_map`` overrides individual
-   free parameters before refinement. ``refine_fields`` selects which free
-   amplitude maps or parametric source parameters refinement can adjust.
+   Stage 3: starting state(s). ``"dynesty_best_fit"``, ``"dynesty_dispersed"``,
+   ``"custom"`` (complete dict(s) of arrays) or ``"configured"``; ``refine``
+   ``"amplitudes"`` (amplitude maps and parametric sources fitted to the
+   images), ``"joint"`` (also the galaxy-wide parameters) or ``False``.
+   Returns an :py:class:`InitializationResult` with every start
+   (``starts``, ordered by log posterior; ``best_start``; ``start(which)``),
+   before and after refinement, with the optimizer outcomes.
 
-.. py:function:: warmup(initialization_result, *, config=None, rerun=False)
+.. py:function:: warmup(initialization_result, *, start="best", run="main", config=None, rerun=False)
 
-   Stage 4: adapt and freeze the replica-exchange sampler; cost projection.
-   Returns a :py:class:`WarmupResult`; every sweep in ``04_warmup.h5``.
+   Stage 4: the sampler (``InferenceConfig`` ``sampler.method``) adapts from
+   one start and freezes. Returns a :py:class:`WarmupResult`: the rounds, the
+   ladder, the traces of the named quantities through the adaptation, the
+   state at the freeze, the measured cost. Runs live in ``workdir/runs/<run>``.
 
-.. py:function:: explore(warmup_result, *, config=None, rerun=False)
+.. py:function:: fit(warmup_result, *, n_production=None, config=None, rerun=False)
 
-   Stage 5: exploration, discovery, heating and confirmation lanes, merge
-   tree and frozen regions. Returns an :py:class:`ExplorationResult`.
-
-.. py:function:: sample(exploration_result, *, config=None, extend_prod=None, rerun=False)
-
-   Stage 6: region probabilities, the weighted posterior (or explicitly
-   conditional results), stability, finite-sampling errors, posterior
-   emulator check. ``extend_prod`` explicitly extends a finished
-   calculation. Returns a :py:class:`FitResult`.
+   Stage 5: production with the frozen settings. Returns a
+   :py:class:`FitResult`. More sweeps than a finished fit continue the same
+   chain; ``rerun=True`` restarts production from the freeze.
 
 .. py:function:: optimize_model(initialization_result, *, config=None, jacobian=False)
 
    Optional full-model optimization; returns an :py:class:`OptimizationResult`
    (a point estimate, never posterior samples).
 
-.. py:function:: load_result(workdir, stage)
+.. py:function:: load_result(workdir, stage, run="main")
 
-   The saved result of a stage (1-6).
+   The saved result of a stage (1-5; stages 4-5 of a run).
+
+.. py:function:: compare_runs(fits, quantities=None)
+
+   Independent runs side by side, quantity by quantity (medians, intervals,
+   ESS, the shift of each run's median in units of the first run's
+   half-width and its rough Monte Carlo spread); never pooled.
 
 Calling a finished stage with the same inputs reads its saved result;
-calling an unfinished one continues it; changed inputs start a new revision
-from that stage (superseded outputs move to ``revisions/``). Each numbered
-stage accepts ``rerun=True`` to start that stage again with matching inputs.
+calling an unfinished one continues it; changed science or inference inputs
+start a new revision from that stage (superseded outputs move to
+``revisions/``). Each stage accepts ``rerun=True``.
 
 Configuration
 -------------
 
-.. py:class:: BasicConfig(workdir="spased_fit", analysis="image", integrated_error_floor=0.02, integrated_prior_mapping=None, refine_amplitudes=True, max_call_minutes=None, max_total_hours=None, seed=0, report_quantities=None, report_fields=None)
+.. py:class:: ScienceConfig(analysis="image", integrated_error_floor=0.02, integrated_prior_mapping=None, report_quantities=None, report_fields=None)
 
-   The notebook choices: work directory, integrated error floor and one-zone
-   priors on totals, amplitude refinement, run allowances, seed, and the
-   quantities (:py:class:`Quantity`) and fields shown in reports.
+   What is fitted and reported: the analysis, the integrated photometry's
+   error floor and one-zone priors on totals, the quantities
+   (:py:class:`Quantity`) recorded by the sampler and shown in reports, and
+   the map fields.
 
-.. py:class:: SamplingConfig
+.. py:class:: InferenceConfig(data=None, seed=0, source="default")
 
-   Every numerical choice, from the packaged ``spased/config/sampling.default.yaml``.
-   ``load_default()``, ``load(path)`` (overrides the default; unknown keys
-   and wrong types raise), ``from_dict(d)``, ``write_default(path)``,
-   ``resolved()``, ``save(path)``, ``differences(other)``; ``config[section]``.
+   Every numerical choice of the methods, from the packaged
+   ``spased/config/inference.default.yaml`` (each value with its source), and
+   the seed. ``load_default(seed=0)``, ``load(path, seed=0)`` (overrides the
+   default; unknown keys and wrong types raise), ``from_dict(d, seed=0)``,
+   ``write_default(path)``, ``resolved()``, ``sampler_section()``,
+   ``differences(other)``; ``config[section]``.
 
-.. py:class:: PipelineConfig(basic, sampling=None)
+.. py:class:: ExecutionConfig(workdir="spased_fit", max_call_minutes=None, max_total_hours=None, checkpoint_every=50, keep_every=10, snapshot_every=None, record_warmup=True, resident=True)
 
-   Both layers; saved as ``basic.resolved.yaml`` and
-   ``sampling.resolved.yaml`` with every stage.
+   Where and with which resources; never part of a result's identity.
+
+.. py:class:: FitConfig(science=None, inference=None, execution=None)
+
+   The three layers; saved as ``science.resolved.yaml``,
+   ``inference.resolved.yaml`` and ``execution.resolved.yaml`` with every
+   stage. ``FitConfig.from_legacy(old)`` converts a configuration saved
+   before 2026-12-17.
 
 Results
 -------
@@ -111,120 +121,95 @@ Results
               InitializationResult
               OptimizationResult
               WarmupResult
-              ExplorationResult
               FitResult
 
-   The stage results. ``FitResult.samples()`` and ``FitResult.export(...)``
-   give the eligible weighted posterior samples (references into the
-   per-sweep store in ``06_sampling.h5``).
+   The stage results. ``WarmupResult``: ``rounds_table()``,
+   ``plot_traces()``, ``plot_ladder()``. ``FitResult``: ``samples()`` (a
+   :py:class:`~spased.inference.samples.SampleSet`), ``quantity_table()``,
+   ``export(quantities=None)``, ``plot_traces()``.
 
 .. py:class:: Quantity(name, label, units, definition, func, requires=())
 
-   A physical quantity for reports, with an explicit definition. Built-ins:
-   ``stellar_mass_formed()``, ``mass_weighted_mean(name)``,
+   A physical quantity with an explicit definition, used by the sampler's
+   records and the reports alike. Built-ins: ``stellar_mass_formed()``,
+   ``mass_weighted_mean(name)``, ``pixel_mean(name)``,
    ``shared_parameter(name)``, ``delayed_tau_sfr(average_myr)``,
    ``delayed_tau_mass_weighted_age()``, ``log_luminosity_sum(name)``.
 
-Physical-coordinate sampler
----------------------------
+.. py:module:: spased.fitting.assessment
 
-The development entry points live in ``spased.dev.nrpt_physical``. For a
-scene target built from stage 3, see :doc:`/guide/fitting/nrpt`.
+.. py:function:: quantity_assessment(sample_set, quantities, model=None, include_V=True)
 
-.. py:module:: spased.dev.nrpt_physical
+   Per quantity: median, 16-84%, autocorrelation times by three estimators,
+   the effective sample size from the largest, and whether the correlation
+   time is resolved (:py:data:`spased.inference.autocorr.RESOLUTION_RULE`).
 
-.. py:function:: run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_budget=None, verbose=1, progress=True, stop_after_sweeps=None)
+The sampler
+-----------
 
-   Run or resume a ladder with ``NRPTSettings``. The per-call budget is in
-   seconds. The returned state contains ``status``, ``betas``, warmup
-   ``rounds`` and the production record ``prod``.
+.. py:module:: spased.inference.nrpt
+
+.. py:function:: run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_budget=None, verbose=1, progress=True, stop_after_sweeps=None, stop_at_freeze=False)
+
+   Non-reversible parallel tempering with the physical kernel: run or resume
+   with :py:class:`NRPTSettings`. The checkpoint holds only what continues the
+   run; the per-sweep records go to ``records_path(checkpoint_path)``.
+   ``stop_at_freeze`` stops once ladder, metrics and steps are frozen.
+
+.. py:function:: load_checkpoint(path, records=True)
+
+   A run's state with its records attached (``st["prod"]["V"]``, ``["Q"]``,
+   ``["cold"]`` ...). Development-driver checkpoints are read as they are.
 
 .. py:function:: nrpt_report(st, target=None, verbose=True)
 
-   Summarise costs, swaps, round trips, local moves and cold-chain effective
-   sample sizes. Pass the original target to label the physical quantities.
+   Costs, swaps, round trips, local moves, lineage origins and cold-rung
+   autocorrelation times of V, every summary and every named quantity.
+
+.. py:function:: ladder_split(rep, swap, n_null=8, seed=0)
+
+   Fronts along the ladder from the run's own records (bands no replica
+   traverses though state-independent swaps would).
+
+.. py:function:: run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=None, time_budget=None, verbose=1, progress=True, stop_after_sweeps=None, kernel=None)
+
+   Chains at fixed rungs with the frozen production kernel (a diagnostic),
+   bound to the run, target and exact starts by content; extendable.
+
+.. py:module:: spased.inference.target
+
+.. py:function:: scene_target(model, observations, reference_theta, *, tempered_continuity=(), regions=None, quantities=None, verbose=1)
+
+   The tempered target of a scene: exact reference draws, the ratio V, the
+   move box, the galaxy-wide directions, the metric parts, the regional
+   summaries, the named quantities and the target's identity.
+
+.. py:module:: spased.inference.backends
+
+.. py:class:: SamplerBackend
+
+   The interface between the workflow and a sampler (settings, identity,
+   target, warmup to the freeze, production, state, sample set,
+   diagnostics); ``register_backend(backend)`` adds one. ``NRPTBackend`` is
+   the default.
 
 .. py:currentmodule:: spased.fitting
 
-Underneath: the production sampler and local tools
---------------------------------------------------
+Underneath: local tools
+-----------------------
 
-The production scene sampler (adaptive non-reversible replica exchange in
-one fixed configuration, below), then the local-fitting tools: the MAP
-optimiser (single and multi-start), the sampler preparation (reference
-point, mass-matrix estimators, coarse-grid correction, the preconditioning
-diagnostic), single-chain NUTS, and the diagnostics. Experimental samplers
-and moves are in ``spased.dev`` and are not documented here. The local tools
-do not compute relative probabilities of separate solutions. All functions
-take the same first three arguments: the list of
-:py:class:`~spased.observation.image_observation.ImageObservation`, the
-:py:class:`~spased.models.jax_scene_model.Model`, and the spectral
-model (``sps``). ``spatial_priors`` is a list of spatial priors or a
+The local-fitting tools: the MAP optimiser (single and multi-start), the
+sampler preparation (reference point, mass-matrix estimators, coarse-grid
+correction, the preconditioning diagnostic), single-chain NUTS, and the
+diagnostics. The old six-stage pipeline's regional replica exchange is
+frozen in ``spased.dev.regional``; experimental samplers and moves are in
+``spased.dev`` and are not documented here. All functions take the same
+first three arguments: the observations, the
+:py:class:`~spased.models.jax_scene_model.Model`, and the spectral model
+(``sps``). ``spatial_priors`` is a list of spatial priors or a
 :py:class:`~spased.priors.SpatialPriorSet`. ``verbose`` takes three levels:
 1 or ``True`` (progress bars and a short summary), 2 or ``"debug"`` (full
 diagnostics) and 0 or ``False`` (silent); None uses ``model.verbose``.
-
-``spased.fitting.production``
--------------------------------
-
-.. py:module:: spased.fitting.production
-
-.. py:data:: PRODUCTION_SETTINGS
-
-   The measured baseline configuration of the scene sampler, read from the
-   ``kernel``, ``warmup`` and ``preconditioners`` sections of
-   ``sampling.default.yaml`` (the single source): exact prior draws as the
-   reference, the adaptive ladder (``n_replicas="auto"``, target pair
-   rejection 0.3), independence proposals, fixed-length HMC with
-   NUTS-calibrated trajectory lengths (``hmc_length_scale=0.25``), a
-   per-temperature low-rank metric (rank 16), collective spatial slice moves
-   (5 patterns per sweep) and ``batch_size=16``.
-
-.. py:function:: run_production_ladder(observations, model, sps, spatial_priors=None, preconditioners=None, **kwargs)
-
-   :py:func:`~spased.fitting.jax_pt.run_replica_exchange` with
-   :py:data:`PRODUCTION_SETTINGS`; keyword arguments override them and are
-   recorded in the manifest (the local kernel stays HMC and the reference the
-   exact prior). Returns the replica-exchange result plus ``manifest``.
-
-.. py:function:: production_feasibility(observations, model, sps, spatial_priors=None, preconditioners=None, **kwargs)
-
-   :py:func:`~spased.fitting.jax_pt.pt_feasibility` (short ladder rounds and a
-   projected cost) in the production configuration.
-
-.. py:function:: sampler_manifest(result, model=None, overrides=None)
-
-   A compact description of a replica-exchange result: target, coordinate
-   stack per preconditioner band, warmup, frozen kernel, ladder and
-   diagnostics.
-
-``spased.fitting.jax_pt``
----------------------------
-
-.. py:module:: spased.fitting.jax_pt
-
-.. py:function:: run_replica_exchange(observations, model, sps, spatial_priors=None, preconditioners=None, precondition_betas=(1.0, 0.1, 0.01, 0.001), reference="auto", slice_moves="auto", slice_patterns_per_sweep=5, slice_width=0.1, slice_max_steps=8, regions=None, continue_from=None, reuse_kernels=True, verbose=None, **kwargs)
-
-   Adaptive non-reversible replica exchange for a scene model: reference
-   draws, per-temperature preconditioner bands, ladder adaptation in rounds,
-   step sizes, metric and trajectory lengths, then frozen production;
-   resumable (``continue_from``, ``checkpoint_path``, ``time_budget``).
-   ``**kwargs`` go to :py:func:`replica_exchange`.
-
-.. py:function:: build_tempered_preconditioners(observations, model, sps, spatial_priors=None, betas=(1.0, 0.1, 0.01, 0.001), patch=5, shared_block="auto", amplitude="auto", amplitude_kwargs=None, curvature="gauss-newton", gn_kwargs=None, verbose=None)
-
-   Per-temperature bands: amplitude map, per-pixel blocks, shared block and
-   coarse correction at ``model.theta``.
-
-.. py:function:: fixed_temperature_start(result, slots, theta, match_steps=True, burn_in=0, phase="production", keep_adaptation=False)
-
-   Fixed-temperature lanes from a production result (``exchange=False``),
-   e.g. anchors of the hierarchical weights.
-
-.. py:function:: region_constraint(model, kind, side)
-
-   One constraint of a frozen region (LDA/QDA on summaries and ``V``) for
-   ``replica_exchange(region={"constraints": [...]})``.
 
 ``spased.fitting.prior_draws``
 --------------------------------

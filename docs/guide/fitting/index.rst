@@ -2,11 +2,10 @@ Fitting
 =======
 
 Start by checking whether one spectrum can explain the total fluxes. Then use
-that fit to place the light on the grid and sample the resolved scene. The
-six calls below come from :py:mod:`spased.fitting`. Each saves a result in
-the work directory. Its ``report()`` shows what the stage found and whether
-it is ready to continue. If you are running the physical-coordinate NRPT
-workflow, follow the first three stages here, then turn to :doc:`nrpt`.
+that fit to place the light on the grid, let the sampler adapt to the
+resolved scene, inspect the adaptation, and sample. The five calls below come
+from :py:mod:`spased.fitting`. Each saves a result in the work directory. Its
+``report()`` shows what the stage found and whether it is ready to continue.
 
 .. list-table::
    :header-rows: 1
@@ -16,9 +15,10 @@ workflow, follow the first three stages here, then turn to :doc:`nrpt`.
      - Call
      - What it does
    * - 1
-     - ``prepare_model(obs, model=..., workdir=..., emulator=...)``
+     - ``prepare_model(obs, model=..., emulator=..., config=...)``
      - validates the data and model, builds and validates the photometry
-       emulator per band, measures the integrated photometry
+       emulator per band, measures the integrated photometry, and checks what
+       the sampler needs before any GPU time; shows the model at a glance
    * - 2
      - ``fit_integrated(prepared)``
      - nested sampling of the one-zone (integrated) model: a model check and
@@ -26,40 +26,45 @@ workflow, follow the first three stages here, then turn to :doc:`nrpt`.
    * - 3
      - ``initialize_model(prepared, integrated)``
      - the best integrated sample lifted to the grid, amplitude maps fitted to
-       the images (or ``method="custom"`` with arrays from the notebook)
+       the images (or ``method="custom"`` with arrays from the notebook);
+       every start is kept with its provenance
    * - 4
      - ``warmup(initial)``
-     - adapts and freezes the replica-exchange sampler, projects the cost
+     - the sampler adapts (ladder, metrics, step sizes) and freezes; inspect it
+       before production
    * - 5
-     - ``explore(adapted)``
-     - finds candidate solutions and freezes their regions (no probabilities
-       yet)
-   * - 6
-     - ``sample(discovery)``
-     - region probabilities, the weighted posterior and its checks
+     - ``fit(adapted)``
+     - production with the frozen settings: posterior samples and, quantity by
+       quantity, what they support
 
 .. code-block:: python
 
-   from spased.fitting import (BasicConfig, SamplingConfig, PipelineConfig, prepare_model,
-                               fit_integrated, initialize_model, warmup, explore, sample)
+   from spased.fitting import (FitConfig, ScienceConfig, InferenceConfig, ExecutionConfig,
+                               prepare_model, fit_integrated, initialize_model, warmup, fit)
 
-   config = PipelineConfig(BasicConfig(workdir="my_fit"),
-                           SamplingConfig.load_default())     # or .load("sampling.yaml")
-   prepared = prepare_model(obs, model=model, workdir="my_fit", emulator="build",
-                            config=config)
+   config = FitConfig(
+       science=ScienceConfig(report_quantities=["log_mass_formed", "mw_age"]),
+       inference=InferenceConfig.load_default(),        # or .load("inference.yaml")
+       execution=ExecutionConfig(workdir="my_fit", max_call_minutes=180))
+   prepared = prepare_model(obs, model=model, emulator="build", config=config)
    integrated = fit_integrated(prepared)
    initial = initialize_model(prepared, integrated)
    adapted = warmup(initial)
-   discovery = explore(adapted)
-   fit = sample(discovery)
-   fit.report()
+   adapted.report()                 # the adaptation, before spending time on production
+   posterior = fit(adapted)
+   posterior.report()
 
-Every completed sampling step of every temperature is stored, unthinned, in
-``04_warmup.h5`` … ``06_sampling.h5``. Basic choices live in
-:py:class:`~spased.fitting.BasicConfig`; every numerical choice in the
-packaged, commented ``sampling.default.yaml``
-(:py:class:`~spased.fitting.SamplingConfig`). If a stage's inputs change, its previous outputs and affected later stages
-go into ``revisions/``. :doc:`saving` explains how to pick up a run.
+The configuration has three layers. :py:class:`~spased.fitting.ScienceConfig`
+holds what is fitted and reported (the integrated photometry's error floor,
+one-zone priors, the named quantities and map fields).
+:py:class:`~spased.fitting.InferenceConfig` holds every numerical choice of the
+methods, from the packaged, commented ``inference.default.yaml``, and the seed;
+each value states its source. :py:class:`~spased.fitting.ExecutionConfig`
+holds the work directory, time allowances, checkpoint and storage cadence and
+device memory options. If a science or inference input of a stage changes,
+its previous outputs and the affected later stages go into ``revisions/``;
+execution settings never start a revision. :doc:`saving` explains how to pick
+up a fit.
 
 From total light to a starting scene
 ------------------------------------
@@ -96,12 +101,33 @@ representative joint draws.
 What to read after warmup
 -------------------------
 
-``adapted.report()`` shows the final ladder, numerical failures and a cost
-projection. During exploration, compare the candidate maps and residuals.
-Two plausible patterns of age and dust are a reason to carry both forward.
-Only stage 6 estimates their relative probabilities. Read ``fit.report()``
-before combining them. :doc:`/guide/results/index` shows how to use the
-weights or inspect a conditional result.
+``adapted.report()`` shows the adaptation rounds (rungs, the communication
+barrier Lambda, acceptance, numerical rejections, cost), the traces of the
+named quantities at full likelihood through every round, the ladder, and the
+maps, images and SED of the state the sampler held when it froze. A trend in
+the traces that continues into the last round means the frozen settings were
+learned from states still relaxing: that is worth knowing before production.
+:doc:`nrpt` explains the sampler and how to read its records.
+
+What a fit supports
+-------------------
+
+``posterior.report()`` starts with the overall status and one row per named
+quantity: the median and 16–84% interval, the effective sample size (ESS),
+and whether the quantity's correlation time is *resolved*. A fit can support
+some quantities and leave others unresolved: the position of a quasar can be
+well sampled while the stellar age is not. An unresolved quantity's ESS is an
+upper bound; how many effective samples a question needs is yours to decide.
+Then come the corner plot, median and uncertainty maps, posterior-predicted
+images, the SED, the production traces and the sampler's diagnostics.
+
+More sweeps continue the same chain, ``fit(adapted, n_production=4096)``;
+another start or seed runs alongside, ``warmup(initial, start=1,
+run="second")``, and :py:func:`~spased.fitting.compare_runs` compares the two
+fits quantity by quantity without pooling them. Agreement between runs does
+not prove that nothing was missed, and disagreement does not by itself
+establish separate solutions. :doc:`/guide/results/index` shows how to use the
+samples.
 
 .. toctree::
    :maxdepth: 1
@@ -112,8 +138,8 @@ Local fitting tools (diagnostics)
 ---------------------------------
 
 The local tools below remain for diagnostics and comparison. NUTS does not
-move between separate posterior regions and gives no relative probabilities,
-so they do not replace the pipeline:
+move between separate posterior regions, so they do not replace the
+workflow:
 
 .. list-table::
    :header-rows: 1

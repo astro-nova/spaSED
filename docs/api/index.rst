@@ -57,17 +57,19 @@ Where things live
    * - ``spased.spectral.presets``
      - Named model configurations (``prospector_alpha``)
    * - ``spased.fitting``
-     - Six-stage image fitting, result objects and physical quantities
-   * - ``spased.dev.nrpt_physical``
-     - Physical-coordinate replica exchange and ladder diagnostics
+     - The fitting workflow (five stages), its configuration, result objects, per-quantity assessments and
+       physical quantities
+   * - ``spased.inference``
+     - The samplers: NRPT with the physical kernel, the target, records, ladder diagnostics, autocorrelation
+       times, the backend interface
    * - ``spased.fitting.jax_sampling``
      - MAP optimisation, mass-matrix estimators, the preconditioning
        diagnostic, and NUTS
    * - ``spased.fitting.diagnostics``
      - :py:func:`~spased.fitting.diagnostics.profile_forward_model` and
        :py:func:`~spased.fitting.diagnostics.diagnose_posterior`
-   * - ``spased.plotting.sed``, ``spased.plotting.reports``
-     - SED plots and stage reports
+   * - ``spased.plotting``
+     - Figures and tables: ``observations``, ``images``, ``sed``, ``samples``, ``diagnostics``, ``tables``
    * - ``spased.utils.jax_dtype``
      - The float32/float64 switch
 
@@ -83,8 +85,9 @@ The most used names are re-exported by their packages:
    from spased.models import Model, PixelGrid, initialize_logmass_from_image
    from spased.observation import ImageObservation
    from spased.spectral import ModelComponents, SSPStars, presets  # ...
-   from spased.fitting import (run_multistart_optimize, prepare_sampling, run_jax_nuts,
-                               compare_chains, profile_forward_model, diagnose_posterior)
+   from spased.fitting import (FitConfig, ScienceConfig, InferenceConfig, ExecutionConfig,
+                               prepare_model, fit_integrated, initialize_model, warmup, fit,
+                               compare_runs, profile_forward_model, diagnose_posterior)
 
 The other mass-matrix estimators are imported from
 ``spased.fitting.jax_sampling``. The old prior modules

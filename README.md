@@ -53,7 +53,8 @@ spaSED has its own scene model (`Model`), field-shaped parameter handling (`Para
 | `spased.priors` | `TopHat`, `Normal`, ...; `SpatialPrior`, `ContinuityPrior`, `RadialDecayPrior`, `SpatialPriorSet` | All priors: the per-parameter distributions and the spatial priors (one module each: `continuity_prior`, `radial_prior`) |
 | `spased.priors.parameter_prior` | `build_parameter_log_prior` | JAX log-densities of the parameter priors |
 | `spased.models.image_geometry` | overlap matrices, `resample_flux`, `resample_psf` | Exact pixel geometry for resampling images and PSFs |
-| `spased.fitting` | `prepare_model`, `fit_integrated`, `initialize_model`, `warmup`, `explore`, `sample`; `BasicConfig`, `SamplingConfig` | The six-stage pipeline, its configuration (`spased/config/sampling.default.yaml`) and results |
+| `spased.fitting` | `prepare_model`, `fit_integrated`, `initialize_model`, `warmup`, `fit`; `FitConfig` (`ScienceConfig`, `InferenceConfig`, `ExecutionConfig`) | The fitting workflow, its configuration (`spased/config/inference.default.yaml`), results and per-quantity assessments |
+| `spased.inference` | `scene_target`, `run_nrpt`, `SampleSet`, `SamplerBackend` | The samplers and their machinery: NRPT with the physical kernel, the target, records, autocorrelation times, the backend interface |
 | `spased.fitting.jax_sampling` | `run_multistart_optimize`, `prepare_sampling`, `run_jax_nuts`, ... | Local MAP, sampler coordinates and NUTS (diagnostics) |
 | `spased.fitting.diagnostics` | `profile_forward_model`, `diagnose_posterior` | Timing and posterior checks before a long run |
 
@@ -68,7 +69,7 @@ spaSED has its own scene model (`Model`), field-shaped parameter handling (`Para
 
 ## Quick Start
 
-A fit of optical to near-IR images with exact FSPS stars and a delayed-τ star formation history in every pixel, through the six pipeline stages: model and data, integrated SED, initialization, warmup, exploration, sampling and results. [EXAMPLES.md](EXAMPLES.md) walks through this in more detail and covers mid-IR data, AGN, other star formation histories, and working with the results.
+A fit of optical to near-IR images with exact FSPS stars and a delayed-τ star formation history in every pixel, through the five stages of the workflow: model and data, integrated SED, initialization, warmup (the sampler adapts and freezes) and fit (posterior samples and what they support). [EXAMPLES.md](EXAMPLES.md) walks through this in more detail and covers mid-IR data, AGN, other star formation histories, and working with the results.
 
 The FSPS tables are built once, on a machine with python-fsps and `$SPS_HOME` (they are also built automatically on first use when python-fsps is importable); the fit itself only reads them:
 
@@ -85,8 +86,8 @@ from spased.observation import ObservationSet
 from spased.spectral import (ModelComponents, SSPStars, DelayedTauSFH, NebularLines,
                              NebularContinuum, DustAttenuation)
 from spased.utils.cosmology import age_of_universe_yr
-from spased.fitting import (BasicConfig, SamplingConfig, PipelineConfig, prepare_model,
-                            fit_integrated, initialize_model, warmup, explore, sample)
+from spased.fitting import (FitConfig, ScienceConfig, ExecutionConfig, prepare_model,
+                            fit_integrated, initialize_model, warmup, fit)
 
 # 1. The observed bands at their native resolution (flux per pixel, 1-sigma, PSF, filter)
 obs = ObservationSet()
@@ -128,20 +129,21 @@ spatial_priors = [ContinuityPrior(pixel_sigma={"logmass": 0.1,    # dex
                                                "tau": 0.5})]      # Gyr
 model = Model(components, params, grid, spatial_priors=spatial_priors)
 
-# 6. The six stages (each saves its outputs, reports, and resumes when called again)
-config = PipelineConfig(BasicConfig(workdir="my_fit", max_call_minutes=180, max_total_hours=10),
-                        SamplingConfig.load_default())
-prepared = prepare_model(obs, model=model, workdir="my_fit", emulator="build", config=config)
+# 6. The five stages (each saves its outputs, reports, and resumes when called again)
+config = FitConfig(science=ScienceConfig(report_quantities=["log_mass_formed", "mw_age"]),
+                   execution=ExecutionConfig(workdir="my_fit", max_call_minutes=180, max_total_hours=10))
+prepared = prepare_model(obs, model=model, emulator="build", config=config)
+prepared.report()                                   # the model at a glance, bands, emulator, pre-run checks
 integrated = fit_integrated(prepared)               # one-zone nested sampling (dynesty)
 initial = initialize_model(prepared, integrated)    # best integrated sample + amplitude maps
-adapted = warmup(initial)                           # adapted sampler and a cost projection
-discovery = explore(adapted)                        # candidate solutions
-fit = sample(discovery)                             # weighted posterior and checks
-fit.report()
-samples = fit.export(quantities=["log_mass_formed"])   # theta, weights, derived quantities
+adapted = warmup(initial)                           # the sampler adapts and freezes
+adapted.report()                                    # inspect the adaptation before production
+posterior = fit(adapted)                            # production; fit(adapted, n_production=...) extends it
+posterior.report()                                  # status, per-quantity table, maps, images, SED
+samples = posterior.export(quantities=["log_mass_formed"])   # theta, quantities, provenance
 ```
 
-[nbs/09 Pipeline example.ipynb](nbs/09%20Pipeline%20example.ipynb) runs these stages on a small synthetic image. Local MAP/NUTS fits (`run_multistart_optimize`, `prepare_sampling`, `run_jax_nuts`) remain available for diagnostics; they do not compute the relative probabilities of separate solutions.
+[nbs/09 Pipeline example.ipynb](nbs/09%20Pipeline%20example.ipynb) runs these stages on the mock quasar (`tests/mock_quasar`). Local MAP/NUTS fits (`run_multistart_optimize`, `prepare_sampling`, `run_jax_nuts`) remain available for diagnostics.
 
 ### Initializing mass from a reference image
 
@@ -149,7 +151,7 @@ samples = fit.export(quantities=["log_mass_formed"])   # theta, weights, derived
 
 ### Extracting parameter maps
 
-`fit.samples()` (or `fit.export()["theta"]`, with `"weight"`) has shape `(n_samples, ndim)` in physical units, with one weight per sample (use them: samples of different regions carry different weights); `model.theta_index` gives the slice of each parameter. A spatial parameter reshapes to `(n_samples, n_y, n_x)`, or `(n_samples, n_y, n_x, N)` when it has `N` values per pixel, such as `logsfr_ratios`. `model.get_pixel_map(name)` returns the map of the model's *current* parameters, e.g. after `model.set_parameters(theta)`; `fit.plot_maps(fields=[...])` draws weighted posterior median and uncertainty maps. [EXAMPLES.md](EXAMPLES.md) shows how to turn samples into SFR maps, model images and SEDs.
+`posterior.export()["theta"]` (or `posterior.samples().theta`) has shape `(n_samples, ndim)` in physical units, equally weighted; `model.theta_index` gives the slice of each parameter. A spatial parameter reshapes to `(n_samples, n_y, n_x)`, or `(n_samples, n_y, n_x, N)` when it has `N` values per pixel, such as `logsfr_ratios`. `model.get_pixel_map(name)` returns the map of the model's *current* parameters, e.g. after `model.set_parameters(theta)`; `posterior.plot_maps(fields=[...])` draws posterior median and uncertainty maps. [EXAMPLES.md](EXAMPLES.md) shows how to turn samples into SFR maps, model images and SEDs.
 
 ## The Spectral Model
 
@@ -420,16 +422,17 @@ A 7-bin continuity SFH in place of `tage` and `tau` has 6 `logsfr_ratios` per pi
 
 ## Fitting
 
-A fit is six calls, each saving its outputs in the work directory, returning a result with a `report()` (a few readable figures and one closing line: **ready to continue**, **more work needed** or **cannot continue**, with the reason and the next action), and resuming when called again:
+A fit is five calls, each saving its outputs in the work directory, returning a result with a `report()` (a few readable figures and one closing line: **ready to continue**, **more work needed** or **cannot continue**, with the reason and the next action), and resuming when called again:
 
-1. **`prepare_model(observations, model=..., workdir=..., emulator=...)`**: validates the bands, masks, PSFs and model, builds (or loads and checks) the per-run photometry emulator and validates it per band on independent states, and measures the integrated photometry over the model footprint. Saved in `01_model.h5`.
-2. **`fit_integrated(prepared, source="fit")`**: nested sampling (dynesty) of the one-zone model with each parameter's own prior; the original weighted samples, likelihoods, evidence and stopping information are kept. A model check and source of starting values, not a weight for spatial solutions. `source=None` skips it explicitly.
-3. **`initialize_model(prepared, integrated)`**: the saved integrated sample with the highest likelihood, lifted to the grid (amplitudes divided over the pixels), then its spatial amplitude maps fitted to the images with all priors. `method="dynesty_dispersed"`, `"custom"` (complete arrays from the notebook) and `"configured"` are explicit alternatives; `BasicConfig(refine_amplitudes=False)` keeps supplied maps exactly.
-4. **`warmup(initial)`**: the adaptive replica-exchange ladder (per-temperature preconditioners, fixed-length HMC calibrated by NUTS sweeps, low-rank metrics, collective slice moves) is adapted and frozen; the report shows physical traces, numerical failures and the projected cost of exploration.
-5. **`explore(adapted)`**: production of the ladder, fixed-temperature discovery lanes, candidate solutions (kinetic sets), heating and confirmation lanes, and frozen region definitions validated on held-out lanes. Relative probabilities are not determined here.
-6. **`sample(discovery)`**: the probability of each region (from the ladder or restricted calculations), weighted posterior samples (or explicitly conditional results when unresolved), stability across sampling windows, finite-sampling errors, ESS per quantity and a posterior emulator check.
+1. **`prepare_model(observations, model=..., emulator=..., config=...)`**: validates the bands, masks, PSFs and model, builds (or loads and checks) the per-run photometry emulator and validates it per band on independent states, measures the integrated photometry over the model footprint, and checks before any GPU time what the sampler needs (an exactly sampleable reference for the prior). The report starts with the model at a glance (`model_summary`: what is fitted, how it is represented, how many free values). Saved in `01_model.h5`.
+2. **`fit_integrated(prepared, source="fit")`**: nested sampling (dynesty) of the one-zone model with each parameter's own prior; a model check and source of starting values, not a weight for spatial solutions. `source=None` skips it explicitly.
+3. **`initialize_model(prepared, integrated)`**: the saved integrated sample with the highest likelihood, lifted to the grid, then its spatial amplitude maps fitted to the images with all priors (`refine="joint"` also fits the galaxy-wide parameters; `refine=False` keeps supplied maps exactly). `method="dynesty_dispersed"`, `"custom"` and `"configured"` are explicit alternatives. Every start is kept with its provenance (`initial.starts`, `initial.best_start`).
+4. **`warmup(initial)`**: the sampler (non-reversible parallel tempering with reflective HMC in physical coordinates and the scalable metric, `spased.inference.nrpt`) adapts its ladder, metrics and step distributions in doubling rounds and freezes them. The report shows the rounds, the traces of the named quantities at β = 1 through every round, the ladder, the β = 1 state at the freeze and the measured cost per sweep, so the adaptation can be inspected before production.
+5. **`fit(adapted)`**: production with the frozen settings. The report starts with the overall status and a table per named quantity: median and 16–84% interval, effective sample size, and whether its correlation time is *resolved* (a fit can support some quantities and not others), then the corner plot, median and uncertainty maps, posterior-predicted images and SED, and the sampler's diagnostics. `fit(adapted, n_production=...)` with more sweeps continues the same chain; `fit(adapted, rerun=True)` restarts production from the freeze.
 
-Every completed sampling step of every temperature is stored, unthinned, in the stage HDF5 files; plots may draw subsets. The basic choices live in `BasicConfig` (notebook) and every numerical choice in `SamplingConfig` (the commented, packaged `spased/config/sampling.default.yaml`; copy it with `SamplingConfig.write_default("sampling.yaml")` to change something). Changing an input starts a new revision from the affected stage; earlier outputs are moved to `revisions/`.
+Stages 4–5 belong to a *run*: `warmup(initial, start=k, run="second")` adapts another run from another start (or with another seed) alongside, and `compare_runs([posterior, posterior2])` compares them quantity by quantity without pooling them. The sampler is chosen by the configuration (`sampler.method`); another sampler joins the workflow through `spased.inference.SamplerBackend`.
+
+The configuration has three layers: `ScienceConfig` (what is fitted and reported: error floor of the integrated photometry, one-zone priors, the quantities recorded and reported, the map fields), `InferenceConfig` (every numerical choice of the methods, from the commented, packaged `spased/config/inference.default.yaml`; copy it with `InferenceConfig.write_default("inference.yaml")` to change something; the seed) and `ExecutionConfig` (work directory, time allowances, checkpoint and storage cadence, device memory). Changing a science or inference input starts a new revision from the affected stage (earlier outputs are moved to `revisions/`); changing execution settings never does.
 
 Local fitting remains available for diagnostics: `run_multistart_optimize` (MAP from dispersed starts), `prepare_sampling` (reference point, per-pixel blocks, coarse correction), and `run_jax_nuts` (single-chain NUTS). NUTS does not move between separate solutions and gives no relative probabilities.
 
@@ -488,7 +491,7 @@ From the repository root: `pip install -e .`. This installs everything a fit nee
 - `numpy`, `scipy`, `astropy`, `matplotlib`, `tqdm`
 - `photutils` (exact circular-aperture weights for aperture SEDs)
 - `astro-sedpy` for the filter curves (imported as `sedpy`; the package called `sedpy` on PyPI is a different one)
-- `dynesty` (integrated fit), `h5py` (stage outputs), `pyyaml` (the sampling configuration)
+- `dynesty` (integrated fit), `h5py` (stage outputs and sampler records), `pyyaml` (the inference configuration)
 - `jax` and `blackjax`. For a GPU, add the CUDA build of the same JAX version (`pip install "jax[cuda12]==<version>"`).
 
 Optional extras: `fsps` (python-fsps) and `test` (pytest, `dust_extinction`). `conda_install.sh` creates a conda environment: `bash conda_install.sh [--gpu cuda12|cuda13] [--fsps]`.
@@ -501,7 +504,7 @@ The FSPS tables for `SSPStars` are built once into `$SPASED_DATA` (default `~/.s
 python -m pytest tests/
 ```
 
-The suite covers the code still under development: `test_pipeline.py` (the six stages end to end on a toy scene, resume, storage, configuration), `test_replica_exchange.py` (non-reversible replica exchange, production configuration) and `test_slice_moves.py`, plus `tests/dev/` for the development modules; the JAX tests are skipped if JAX is missing. Tests of finished functionality (spectral modules, FSPS parity, emulator, scene contracts, upstream 1D Prospector) were retired on 2026-10-09 and remain in git history (commit `c7e99de`).
+The suite covers the code still under development: `test_pipeline.py` (the five stages end to end on a toy scene with resume, extension, reruns and a second run; configuration; revisions), `tests/inference/` (the workflow's NRPT against the development driver chain for chain, records, warmup as its own step, extension; the numpy pieces) and `test_slice_moves.py`, plus `tests/dev/` for the development modules and the frozen six-stage pipeline (`tests/dev/test_regional_pipeline.py`, `tests/dev/test_replica_exchange.py`); the JAX tests are skipped if JAX is missing. Tests of finished functionality (spectral modules, FSPS parity, emulator, scene contracts, upstream 1D Prospector) were retired on 2026-10-09 and remain in git history (commit `c7e99de`).
 
 ## Repository Structure
 
@@ -539,22 +542,30 @@ spased/
   sources/
     constants.py            # physical constants; agn_data/: AGN template tables
   config/
-    sampling.default.yaml   # every numerical choice of the pipeline, documented
+    inference.default.yaml  # every numerical choice of the methods, documented with its source
   fitting/
-    stages.py               # prepare_model, fit_integrated, initialize_model, warmup, explore, sample
-    config.py               # BasicConfig, SamplingConfig, PipelineConfig
-    results.py              # Result and the stage results (reports, saving, plots)
-    engine.py               # the global-sampling engine behind stages 4-6
-    integrated.py           # integrated photometry, one-zone nested sampling, lifting, amplitude fits
-    storage.py              # every sampling step in appendable HDF5
-    quantities.py           # physical quantities with explicit definitions
-    production.py           # PRODUCTION_SETTINGS, run_production_ladder, production_feasibility, sampler_manifest
-    jax_pt.py               # adaptive non-reversible replica exchange (the scene sampler)
-    prior_draws.py          # exact joint prior draws (the ladder's reference)
+    stages.py               # prepare_model, fit_integrated, initialize_model, warmup, fit
+    config.py               # ScienceConfig, InferenceConfig, ExecutionConfig, FitConfig
+    results.py              # Result and the stage results (reports, saving, plots), compare_runs
+    assessment.py           # per-quantity medians, intervals, effective sample sizes, resolved or not
+    integrated.py           # integrated photometry, one-zone nested sampling, lifting, refinement
+    storage.py              # HDF5 helpers
+    quantities.py           # physical quantities with explicit definitions (records and reports)
+    prior_draws.py          # exact joint prior draws (the sampler's reference)
     jax_sampling.py         # MAP (multi-start), prepare_sampling, mass-matrix estimators, run_jax_nuts
     diagnostics.py          # profile_forward_model, diagnose_posterior, summary_matrix
-  dev/                      # experimental code: the hook-carrying driver copy, SMC, NRST, umbrella, transport, ChEES, ...
-  plotting/                 # SED plots, stage-report figures (reports.py)
+  inference/                # the samplers and their machinery
+    target.py               # the tempered target of a scene (reference, ratio, box, metric parts, identity)
+    nrpt.py                 # non-reversible parallel tempering with the physical kernel
+    physical_kernel.py      # reflective HMC in physical coordinates
+    scalable_metric.py      # its exactly invertible structured metric (M1)
+    records.py              # per-sweep records outside the checkpoint (HDF5)
+    backends.py, samples.py # the workflow-sampler interface and the SampleSet
+    ladder.py, tuning.py, autocorr.py   # ladders and fronts, the pilot rule, autocorrelation times
+  dev/                      # experimental code: development copies of NRPT and its kernel, SMC, NRST, umbrella,
+                            # transport, ChEES, ...; regional/: the old six-stage pipeline (frozen)
+  plotting/                 # observations, images (maps, data / model / residuals), sed, samples (corner, traces),
+                            # diagnostics (emulator, ladder), tables (parameters, model summary)
   utils/jax_dtype.py        # float32/float64 switch for the JAX path
   utils/cosmology.py        # COSMOLOGY (astropy WMAP9); d_L and age of the universe for numpy/JAX
 scripts/

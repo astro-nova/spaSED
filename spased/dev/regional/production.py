@@ -7,7 +7,7 @@ checkpoints or the generic driver's defaults: the measured baseline
 
 - Reference: exact joint prior draws (the hot end of the ladder).
 - Coordinates, composed into one transform per preconditioner band
-  (:func:`~spased.fitting.jax_pt.build_tempered_preconditioners`):
+  (:func:`~spased.dev.regional.jax_pt.build_tempered_preconditioners`):
   amplitude map and bound transforms -> reference shift -> per-pixel and
   shared blocks -> coarse spatial correction -> per-temperature adapted
   metric (diagonal + low rank) -> HMC with identity mass.
@@ -20,7 +20,7 @@ checkpoints or the generic driver's defaults: the measured baseline
 Entry points:
 
 - :data:`PRODUCTION_SETTINGS`: the settings, passed to
-  :func:`~spased.fitting.jax_pt.run_replica_exchange`: the ``kernel``,
+  :func:`~spased.dev.regional.jax_pt.run_replica_exchange`: the ``kernel``,
   ``warmup`` and ``preconditioners`` sections of the packaged
   ``sampling.default.yaml`` (:meth:`SamplingConfig.production_settings`), the
   single source of these defaults.
@@ -35,7 +35,7 @@ Entry points:
 import numpy as np
 
 from .jax_pt import run_replica_exchange, pt_feasibility, pt_report, DRIVER_REVISION
-from ..utils.observations import image_observations
+from ...utils.observations import image_observations
 
 __all__ = ["PRODUCTION_SETTINGS", "run_production_ladder", "production_feasibility",
            "sampler_manifest"]
@@ -56,7 +56,7 @@ def run_production_ladder(observations, model, sps, spatial_priors=None,
                           preconditioners=None, **kwargs):
     """Replica exchange for a scene model in the production configuration.
 
-    :func:`~spased.fitting.jax_pt.run_replica_exchange` with
+    :func:`~spased.dev.regional.jax_pt.run_replica_exchange` with
     :data:`PRODUCTION_SETTINGS`. Keyword arguments override the settings
     (e.g. ``num_sweeps``, ``time_budget``, ``checkpoint_path``,
     ``continue_from``, ``metric="diag"``, ``batch_size``) and are recorded in
@@ -84,7 +84,7 @@ def run_production_ladder(observations, model, sps, spatial_priors=None,
 
 def production_feasibility(observations, model, sps, spatial_priors=None,
                            preconditioners=None, **kwargs):
-    """:func:`~spased.fitting.jax_pt.pt_feasibility` (short ladder rounds and
+    """:func:`~spased.dev.regional.jax_pt.pt_feasibility` (short ladder rounds and
     a projected cost) in the production configuration; keyword arguments as
     for :func:`run_production_ladder` and ``pt_feasibility`` (``rounds``,
     ``max_replicas``, ``time_budget``, ``continue_from``)."""

@@ -300,13 +300,13 @@ class ObservationSet:
     # ------------------------------------------------------------------
     def plot_thumbnails(self, **kwargs):
         """AB mag and S/N per pixel of every band; returns the axes (see
-        :func:`spased.plotting.reports.plot_thumbnails` for the options)."""
-        from ..plotting.reports import plot_thumbnails
-        return plot_thumbnails(self, **kwargs)
+        :func:`spased.plotting.observations.plot_observations` for the options)."""
+        from ..plotting.observations import plot_observations
+        return plot_observations(self, **kwargs)
 
     def plot_psfs(self, filters=None):
         """Each band's PSF (log scale) with its measured second-moment FWHM."""
-        from ..plotting.reports import plot_psfs
+        from ..plotting.observations import plot_psfs
         return plot_psfs(self, filters=filters)
 
     def plot_sed(self, rest_frame=True, zred=None, aperture=None):
@@ -315,7 +315,7 @@ class ObservationSet:
         with the bandpasses on top (the style of :mod:`spased.plotting.sed`);
         returns the figure. ``rest_frame`` plots
         rest-frame wavelengths at ``zred`` (default: this set's ``zred``)."""
-        from ..plotting.reports import plot_observed_sed
+        from ..plotting.sed import plot_observed_sed
         if not rest_frame:
             zred = None
         elif zred is None:

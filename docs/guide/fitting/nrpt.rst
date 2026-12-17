@@ -1,5 +1,5 @@
-Fitting with physical-coordinate NRPT
-=====================================
+The sampler: non-reversible parallel tempering
+==============================================
 
 Suppose two combinations of stellar age and dust give nearly the same
 colours. A chain can give very precise ages while staying in just one of
@@ -8,46 +8,30 @@ the scene at a series of temperatures. Hotter copies can move between
 solutions more easily. Exchanges with their neighbours can bring those
 solutions to the cold end, where the images have their full weight.
 
-The physical-coordinate sampler in ``spased.dev.nrpt_physical`` is a
-development workflow. Start with the same prepared images and spatial
-initialisation as the :doc:`six-stage fit <index>`. From there, this driver
-runs its own warmup and production. Use it when you want to inspect the
-cold chain and see how solutions travel along the ladder. For a fit with
-frozen regions and an estimate of their relative probabilities, continue
-with ``warmup(initial)``, ``explore(adapted)`` and ``sample(discovery)``.
+``warmup`` and ``fit`` run :py:mod:`spased.inference.nrpt` (the sampler
+chosen by ``sampler.method`` in the inference configuration). Each temperature
+moves by reflective HMC in physical coordinates with its own scalable metric;
+the hottest rung draws a fresh state from the reference distribution every
+sweep. That distribution is the joint prior and must support exact draws for
+your scene: ``prepared.report()`` says whether it does (see
+:doc:`/technical/fitting/replica_exchange` if drawing a bounded continuity map
+is slow, and ``sampler.nrpt.tempered_continuity`` in the configuration).
 
-From a starting map to a run
-----------------------------
+Warmup and production
+---------------------
 
-Here ``prepared`` and ``initial`` are your results from stages 1 and 3. The
-stage-3 reference gives the cold end a scene that already fits the overall
-brightness of the images. The hot end gets a fresh draw from the reference
-distribution every sweep. By default that distribution is the joint prior and
-must support exact draws for your scene. See :doc:`/technical/fitting/replica_exchange`
-if drawing a bounded continuity map is slow.
+Warmup runs rounds of doubling length. After each round the ladder is
+respaced to equal swap rejection between neighbours, the number of rungs
+follows the measured communication barrier, and each rung's metric is
+rebuilt from the states it held. In the first half of every round each rung
+tries random step sizes and trajectory lengths; their scores set the
+distribution it uses afterwards. After the last round's first half the
+ladder, the metrics and the step distributions are frozen together:
+``warmup`` stops there, so you can read ``adapted.report()`` first.
 
-.. code-block:: python
-
-   from pathlib import Path
-   from spased.dev import nrpt_physical as nr
-   from spased.dev.smc_mutation import scene_target
-
-   model = prepared.model
-   start = initial.starts[-1]
-   model.set_parameters(start)
-   target = scene_target(prepared.observations, model, model.components,
-                         model.spatial_priors, preconditioners="identity")
-   path = Path(prepared.workdir) / "nrpt_physical.pkl"
-   settings = nr.NRPTSettings()
-   state = nr.run_nrpt(target, settings, init_theta=start,
-                       checkpoint_path=str(path), time_budget=3600)
-
-``preconditioners="identity"`` skips building the coordinate transforms
-used by the six-stage sampler. NRPT builds its own metric for each
-temperature. The time budget is in seconds for this call. If
-``state["status"] == "stopped"``, repeat the call with the same scene,
-reference, settings and path to continue. You can change ``keep_every``
-and ``snapshot_every`` on resume to change how often states are saved.
+Production runs with everything frozen. Its random numbers depend only on the
+seed and the sweep, so stopping and resuming, or asking a finished fit for
+more sweeps, continues the same chain exactly.
 
 Reading the ladder
 ------------------
@@ -60,31 +44,33 @@ Reading the ladder
    moves one rung on an even sweep can move on to the next on the odd sweep.
 
 A *rung* has a fixed temperature during production. A *replica* moves
-between rungs as exchanges succeed. After production, start with the report::
+between rungs as exchanges succeed. The fit's report lists the round trips,
+the barrier, the acceptance and the numerical rejections, and how many rungs
+still descend from the starting scene at the end:
 
-   if state["status"] == "done":
-       report = nr.nrpt_report(state, target)
+* **Can a solution travel along the whole ladder?** Few round trips, or a
+  cold end still held only by descendants of the start, deserve a second
+  run from a different solution (``warmup(initial, start=k,
+  run="second")``), compared with :py:func:`~spased.fitting.compare_runs`.
+* **How precise is the quantity you care about?** Read its row of the
+  quantity table: the ESS comes from the largest of three autocorrelation
+  estimates over every production sweep, and "unresolved" means the
+  correlation outlasts what the estimators can measure.
+* **Which states make a map?** ``posterior.samples()`` holds the stored
+  :math:`\beta=1` states (one every ``ExecutionConfig.keep_every`` sweeps,
+  equal weights) and the per-sweep traces of the named quantities.
 
-* **Can a solution travel along the whole ladder?** Look at round trips and
-  rejection between neighbouring rungs. ``nr.origin_profile(state)`` shows
-  how often each rung holds descendants of the starting scene, the initial
-  reference draws and the continuing hot-end refreshes. A cold end populated
-  only by descendants of the start deserves a second run from a different
-  solution, even if its local acceptance looks good.
-* **How precise is the quantity you care about?** Look at the cold-rung
-  effective sample size (ESS) for that quantity. The batch-means estimate
-  accounts for correlation between successive sweeps. Compare, for example,
-  mean age and mean dust across independent starts as well as within each
-  run. Within-chain ESS measures precision in the part of the posterior
-  the chain visited.
-* **Which states make a map?** After production,
-  ``state["prod"]["cold"]`` contains the saved physical parameter vectors
-  at :math:`\beta=1`, with equal weights. The default is one vector per ten
-  sweeps. ``state["prod"]["cold_sweep"]`` gives their sweep numbers.
-  Warmer rungs and warmup snapshots help explain how the sampler got there.
-  The notebook cell ``scripts/cells/nrpt_result_plots_cell.py`` makes maps,
-  SEDs and image comparisons from the checkpoint.
+For the sampler's own records (every rung, every sweep, snapshots of the
+whole ladder), load its checkpoint::
 
-See :doc:`/technical/fitting/replica_exchange` for the metric choices, the
-step and collision limits, and how to place a broad continuity prior on the
-temperature ladder.
+   from spased.inference import nrpt
+   state = nrpt.load_checkpoint("my_fit/runs/main/nrpt.pkl")
+   nrpt.nrpt_report(state)
+   split = nrpt.ladder_split(state["prod"]["rep"], state["prod"]["swap"])   # fronts along the ladder
+
+``spased.dev.nrpt_physical`` is the development copy of the same sampler,
+where changes are tried first; its checkpoints can be read with
+``nrpt.load_checkpoint`` and continued with the development driver.
+
+See :doc:`/technical/fitting/replica_exchange` for the metric choices and the
+step and collision limits.

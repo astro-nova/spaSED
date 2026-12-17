@@ -1,0 +1,113 @@
+# spaSED inference configuration (schema version 2, 2026-12-17).
+#
+# Every numerical choice of the fitting methods: the photometry emulator, the integrated
+# nested sampling, the initialization and the sampler. Scientific choices (data, model,
+# priors, error floors, what to report) are in the notebook (ScienceConfig and the model
+# setup); resources (work directory, time, checkpoint cadence, device memory) in
+# ExecutionConfig, which never changes a result's identity. The seed is InferenceConfig(seed=).
+#
+# Most users never edit this file. To change something, copy it
+#   InferenceConfig.write_default("inference.yaml")
+# edit the copy, and load it with InferenceConfig.load("inference.yaml"): values not given
+# there keep these defaults; unknown keys or wrong types are refused before any computation.
+# The resolved settings are saved with every result (inference.resolved.yaml).
+#
+# Sources: every value below states where it comes from. "Unconfirmed" marks a value the user
+# has not confirmed as a general default (design rule: no arbitrary numbers); it is kept
+# because it is the value of the current runs, not because it is known to be right.
+
+schema_version: 2
+
+# ---------------------------------------------------------------------------
+# Stage 1: photometry emulator (prepare_model, emulator="build")
+# ---------------------------------------------------------------------------
+emulator:
+  build:
+    n_nodes: 32                  # nodes per cubic table axis (reduced per term, >= 12, to fit max_table_mb)
+    z_subdiv: 4                  # subdivisions between breakpoints on linear-in-flux axes
+    batch_size: 8192             # pixels per exact forward-photometry call while building
+    max_table_mb: 512            # largest table of one term [MB]
+    n_probe: 4                   # random points to decide which parameters each term depends on
+    dependence_tol: 1.0e-5       # relative flux change counted as a dependence (5% prior-box steps)
+    stellar: auto                # auto | basis | axes: how stellar light is tabulated
+    max_auto_axes: 4             # "auto": one table if stellar light depends on <= this many parameters
+    max_pixel_axes: 3            # per-pixel axes of a conditional (shared-parameter) term
+    n_nodes_conditional: 24      # nodes per cubic axis of conditional terms
+    z_subdiv_conditional: 2
+    target_error: 2.0e-3         # 99th-percentile |d ln F| the conditional grids are refined to
+    max_conditional_points: 2048
+  validation:
+    n_random: 20000              # independent validation states, uniform over the prior box
+    # Accuracy requirement shown on the stage-1 histograms and used for the
+    # pass/fail decision (per band): 95th percentile of |emulated/reference - 1|
+    # where the reference flux is >= 1 sigma of the band's noise, and of
+    # |emulated - reference| / sigma where it is below 10 sigma.
+    max_p95_relative: 0.005
+    max_p95_noise_scaled: 0.1
+    n_posterior_states: 16       # stage 6: posterior states re-checked against the full model
+    max_posterior_dlnL: 1.0      # stage 6: largest |ln L(emulator) - ln L(full)| [nats] accepted
+                                 # on those states
+
+# ---------------------------------------------------------------------------
+# Stage 2: integrated (one-zone) nested sampling (fit_integrated)
+# ---------------------------------------------------------------------------
+integrated:
+  nlive: 500                     # dynesty live points
+  dlogz: 0.1                     # stopping requirement: remaining evidence [nats]
+  maxcall: null                  # likelihood-call limit (null: none)
+  bound: multi                   # dynesty bounding method
+  sample: rwalk                  # dynesty sampling method
+  n_report_draws: 200            # posterior draws with predicted spectra/photometry for the report
+
+# ---------------------------------------------------------------------------
+# Stage 3: spatial initialization (initialize_model)
+# ---------------------------------------------------------------------------
+initialization:
+  n_seeds: 8                     # only for method="dynesty_dispersed"; the default best fit uses 1
+  seed_selection: posterior_representatives   # k-means on standardized weighted draws, nearest draw per centre
+  lift_maxiter: 300              # L-BFGS iterations of the amplitude refinement (per start)
+  lift_tol: 1.0e-6               # relative objective tolerance of the amplitude refinement
+  bound_margin: 1.0e-4           # values exactly on a prior bound are moved this fraction of the
+                                 # prior width inside (sampling coordinates are open); reported
+  optimize_maxiter: 500          # optional full-model optimization (optimize_model) only
+  optimize_tol: 1.0e-4
+
+# ---------------------------------------------------------------------------
+# Stages 4-5: the sampler (warmup, fit). `method` chooses the section used.
+# ---------------------------------------------------------------------------
+sampler:
+  method: nrpt                   # non-reversible parallel tempering with the physical kernel (spased.inference.nrpt)
+  nrpt:
+    # method (part of a run's identity; a change starts a new warmup)
+    n_rounds: 10                 # warmup rounds of 2^r sweeps: Pigeons.jl default (unconfirmed)
+    n_chains_initial: 10         # first ladder: Pigeons.jl default (unconfirmed); N adapts to ceil(2 Lambda) + 1
+    n_reference: 1024            # exact prior draws placing the first ladder's hot rungs (unconfirmed)
+    max_collisions: 7            # reflections per drift before a proposal is rejected: design D4 proposal (unconfirmed)
+    kind: m1                     # scalable metric: M1 (per-pixel blocks + exact coarse level)
+    patch: 2                     # coarse-level patch [model pixels]: 2 the finest; larger only for device memory,
+                                 # measured per image (scripts/cells/scalable_metric_tng_probe_cell.py)
+    batch_size: 16               # rungs per kernel call (device memory; with fill it also groups the lockstep)
+    metric_bands: null           # null: one metric per rung; K: K metrics shared by bands of adjacent rungs (memory)
+    rungs_per_band: null         # or: every n adjacent rungs share one metric (memory); at most one of the two
+    divergence_threshold: 1000.0 # energy error counted as a divergence (recorded only): BlackJAX convention
+    step_rule: buchholz          # Buchholz et al. (2021) pilot rule; or dual_averaging with the user's target_accept
+    target_accept: null          # dual averaging only (no default: the user's choice)
+    da_gamma: 0.05               # dual averaging: Hoffman & Gelman (2014) / Stan values
+    da_t0: 10.0
+    da_kappa: 0.75
+    step_limit: none             # "none" (user 2026-11-25) or the earlier "pilot_divergence" rescaling
+    fill: true                   # lockstep filling: floor(L_cap / L) transitions per rung and sweep (user 2026-11-25)
+    # target
+    tempered_continuity: []      # maps whose ContinuityPrior is tempered with the likelihood (q holds them uniform):
+                                 # only when their box-truncated prior draws cannot be made exactly
+    # length (not part of a run's identity: fit(warmup, n_production=...) extends a finished run)
+    n_production: null           # production sweeps after the freeze; null: 2^n_rounds
+
+# ---------------------------------------------------------------------------
+# Reports (never part of a result's identity)
+# ---------------------------------------------------------------------------
+reporting:
+  residual_range: 5.0            # residual panels show (data - model) / sigma on [-r, r]
+  n_prediction_draws: 32         # posterior draws whose predicted images are averaged
+  n_sed_draws: 100               # posterior draws of the SED bands
+  max_corner_points: 20000       # plotted subset of weighted samples (storage keeps all)

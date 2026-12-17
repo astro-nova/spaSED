@@ -104,8 +104,9 @@ The examples in this guide assume these imports and helpers:
    from spased.spectral import (ModelComponents, SSPStars, DelayedTauSFH, presets,
                                 NebularLines, NebularContinuum, DustAttenuation,
                                 DustEmission, AGNTorus, AGNDisk, AGNLines, AGNBroadLines)
-   from spased.fitting import (run_multistart_optimize, prepare_sampling, run_jax_nuts,
-                               compare_chains, profile_forward_model, diagnose_posterior)
+   from spased.fitting import (FitConfig, ScienceConfig, InferenceConfig, ExecutionConfig,
+                               prepare_model, fit_integrated, initialize_model, warmup, fit,
+                               profile_forward_model, diagnose_posterior)
    from spased.utils.cosmology import age_of_universe_yr
 
 Most suggested priors are top-hats (``TopHat(mini=..., maxi=...)``), which

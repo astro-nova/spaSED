@@ -2,7 +2,7 @@
 nrpt_physical.py -- non-reversible parallel tempering with the shared physical kernel (development).
 
 Design and decisions: ``todo/nrpt_shared_kernel.md`` (D1-D5 by the user 2026-11-19, reviewed). Its own driver: not the
-production replica exchange (``spased.fitting.jax_pt``) and none of its tuned settings or ladders; nothing from the SMC
+production replica exchange (``spased.dev.regional.jax_pt``) and none of its tuned settings or ladders; nothing from the SMC
 runs. Shared low-level pieces only: the target (``smc_mutation.scene_target`` / ``make_target``), the physical kernel
 (``physical_kernel.make_affine_kernel`` with per-chain metric and beta), the scalable metric
 (``scalable_metric.build_structured_metric``), Buchholz et al.'s pilot rule (``smc_mutation.pretune_update`` and the
@@ -605,7 +605,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     Returns the state dict (``status`` "done" / "stopped", ``rounds``, ``prod``, ``betas`` ...)."""
     from tqdm.auto import tqdm
     from .smc_mutation import _space, pretune_update, pilot_step_limit, limit_step_distribution
-    from ..fitting.jax_pt import _first_ladder, _respace_ladder, _nearest_slots
+    from .regional.jax_pt import _first_ladder, _respace_ladder, _nearest_slots
     s = settings or NRPTSettings()
     ps = _pilot_settings()
     t_call = time.time()

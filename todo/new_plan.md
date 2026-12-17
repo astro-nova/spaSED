@@ -1,10 +1,14 @@
-# Global sampler: current work order
+# Global sampler work order
 
-Updated **2026-11-24**: TNG second-start NRPT: **the same β = 1 state from a young/dusty start** (the start's lineage
-converted at cold β in warmup); the front moved (hysteresis). AGN host NRPT deferred (cap-bound reflections). Previous plan:
-[archive/new_plan_snapshot_2026-11-23.md](archive/new_plan_snapshot_2026-11-23.md).
-Details and numbers: [history.md](history.md); cells and how to run them: [cell index](../scripts/cells/README.md);
-pipeline spec: [cleanup_review.md](cleanup_review.md), [pipeline_rework.md](pipeline_rework.md).
+Updated **2026-12-17**. Physical-coordinate NRPT in [spased/dev](../spased/dev/nrpt_physical.py)
+is the leading candidate. **Start on the 15 × 15 galaxy with shared SFH**, then move to the mock
+quasar. The [implementation and test plan](12_17_plan.md) defines the comparisons and the checks
+before spending GPU time on a larger fit. The expanded metric remains experimental.
+The [proposed division of work](12_17_plan.md#proposed-division-of-work) covers the benchmark,
+mathematical design, implementation and independent review before moving to the mock quasar.
+See the [history](history.md), [cell index](../scripts/cells/README.md) and parallel
+[pipeline redesign](pipeline_redesign.md). Earlier designs are in [cleanup_review.md](cleanup_review.md)
+and [pipeline_rework.md](pipeline_rework.md).
 Labels: **[observed]** measured · **[reported]** user report, not yet recorded · **[hypothesis]** untested ·
 **[proposed]** not authorized · **[authorized]** cleared to run.
 
@@ -34,17 +38,44 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 ## Where things stand
 
 ### Samplers (development drivers in `spased/dev`)
-- **NRPT with the shared physical kernel** (`nrpt_physical.py`, [design](nrpt_shared_kernel.md)): toy passed;
-  TNG finished in 6.74 h (N 98, Λ 48.1). Version 2026-11-23c: production from the last pilot half with ladder,
-  metrics and steps frozen together (23b); lineage origins, warmup per-sweep records, snapshots (23c, recording
-  only). After-run tools: `ladder_split`, `lineage_sides`, `run_fixed_beta`, `origin_profile`.
+- **NRPT with the shared physical kernel** ([design](nrpt_shared_kernel.md)). The current driver
+  uses frozen production, supports extensions and records warmup, lineages and snapshots. Version
+  2026-11-25a defaults to filling batches and no pilot step limit. December additions include
+  `rebuild_rung_kernel` and extendable fixed-temperature comparisons. Older results below used
+  different versions. Check the recorded settings before comparing runs.
 - **Standalone waste-free SMC** (`smc_mutation.py`): toy passed (dense metric, 1.1 h); TNG reached β 1.4e-3 in
   1.3 h. **Parked for scenes on this GPU [observed]:** ~104 stages on TNG (A1 from NRPT's per-rung V; √π Λ/√ln 2 =
   103); throughput 1.13 ms per chain-gradient at batch 64 (128 out of memory; ≤ 1.3× gain over 16); M 512 / P 20
   projects to 10–16 h kernel time at 69 × 69 (13–21 h at 80 × 80), M 2048 to 39–64 h. Revisit only with shallow
   configuration bottlenecks or other hardware.
-- **Pipeline:** the six stages still run the production NRPT (`fitting/jax_pt.py`, several algorithms combined);
-  streamlining waits for the sampler decision.
+- **[Pipeline redesign](pipeline_redesign.md) implemented 2026-12-17 [code; server tests pending]:**
+  the workflow (`warmup` / `fit`) runs a copy of the dev NRPT in `spased/inference` (same chain,
+  records outside the checkpoint); the dev driver and metric stay in `spased/dev` unchanged for this
+  experiment (user: copy, don't move). Port an adopted metric change to the copy afterwards. Share the
+  15 × 15 scene: the workflow's NRPT with ordinary M1 against direct dev NRPT is a like-for-like check.
+  Keep the experimental metric opt-in.
+
+### First benchmark — 15 × 15 galaxy without an AGN
+
+- [November example](history.md?plain=1#L4879). Age, SFH timescale and metallicity are shared.
+  Mass and diffuse dust vary across pixels. The [earlier physical NRPT run](history.md?plain=1#L5600)
+  took 0.41 h. Re-establish the baseline on the current driver.
+- The original notebook is absent here. Recover the prepared scene or document a reconstruction
+  with a fresh baseline. Keep this 453-parameter benchmark distinct from the 3 × 3 test fixture.
+
+### Mock quasar [observed, 2026-12-10]
+
+- [Cold-chain investigation](qso_mock_cold_slow_mode.md). Eight shared parameters and 2,304 pixel
+  masses, 67 rungs and 4,096 production sweeps. The slowest combination (PC1) trades age and mass
+  against dust, metallicity and AGN luminosity. The effective sample count for age is about ten
+  by the existing report, with the correlation time still unresolved.
+- The metric source lay 8.2 production standard deviations away along PC1. Nearby rungs moved
+  together during late warmup. Large age changes mostly arrived via swaps. The initial lineage
+  occupied the cold rung 96% of the time. These observations leave the cause and degree of
+  remaining bias open. A second start reaching a similar state is reported, pending comparison
+  of distributions on a verified common target.
+- Keep this simulated benchmark separate from the observed AGN host below. Use the mock's saved
+  truth only for evaluation.
 
 ### TNG galaxy [observed, run 1 = stage-3 start; run 2 = young/dusty start, 2026-11-24]
 - **A front at β 0.004–0.019** (rungs 23–37) between a young/dusty state (hot side) and an old/clear state (cold
@@ -79,8 +110,9 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
   (run 2: tage 11 Myr, dust1 5.6, logmass +1.5 dex; |d| 3.6–41 vs MC sd ~0.2; each β = 1 held by its own start's
   lineage). Not established as separate modes. Cost: the pilot step limit rescaled L without bound on the front
   rungs (L up to 25,177; 104 s per sweep). Both runs used misplaced native bands (dropped `spatial_offset`).
-  **Next [user 2026-11-25]:** remake the native bands (shared phase per instrument, offsets applied), Calzetti +
-  AGN screen, rerun stages 1–3, then a new run 1 (step-limit fix pending the user's choice).
+  Check for a corrected run with the intended offsets, native-band phase and attenuation model
+  before using this scene to assess the new procedure. The old runs cannot serve as controls for
+  a corrected target.
 
 ### Known-answer targets [observed]
 - Linear grid (toy): NRPT and SMC pass; dual averaging ≈ Buchholz pilot rule.
@@ -103,7 +135,8 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
    configurations, not the connecting ones. A learned separating direction is a candidate, not a solution.
 5. **p0 / p_rel are diagnostic scores** (Poisson model, correlated traversals, many bands), not significances.
 6. **SMC's failure mode is extinction** ((1 − p)^M), visible and pushed back by M at a cost this GPU cannot pay.
-7. **The freeze mismatch was a minor contributor**; production now starts at the last pilot (23b).
+7. The earlier freeze change fixed the order of calibration and production. The mock exposes a
+   separate issue when the last calibration uses a metric built during ongoing relaxation.
 8. **τ:** Geyer assumes reversibility; use batch means / Tukey–Hanning for NRPT; ESS from the largest τ.
 9. **Timing on JAX:** block on results; `memory_stats` peak is the process high-water mark.
 10. **Failure-rate bounds:** the rule of three only for a pre-planned zero-failure campaign (~60 runs for ~5%).
@@ -119,94 +152,63 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
   Wang–Landau), a bias along a run-learned direction, computed weights between lineages. None prioritised.
 - **[open]** NRPT per-run weight precision on the transition target (write-up offered, deferred until real images
   show a persistent second configuration).
-- **[open, parked]** The ridge window (toy β 0.1–0.35); the scalable metric's accuracy against the dense one.
+- **[parked]** The ridge window on the toy at β 0.1–0.35. Dense-reference checks for the new
+  metric are part of the active experiment.
 
 ## Active decision
 
-**Does the current NRPT procedure need a crossing mechanism?** Decided by **start dependence of the whole
-procedure** on each image: NRPT from a start in the other lineage. **TNG: same β = 1 from both starts** (run 2).
-AGN host: open (its NRPT is blocked by cap-bound reflections). Same on both → pipeline = NRPT + front detection
-(+ the origin line), no weights. Different on either → a step-3 mechanism (user's choice).
+**Does learning a few broad map changes together with the shared parameters improve on freshly
+calibrated M1?** Keep the full-resolution model and prior fixed. Estimate geometry using resolved
+images and warmup states. The [integrated covariance comparison](history.md?plain=1#L4970) found
+different degeneracies. Use the integrated fit for initialisation only in this experiment.
 
-## Next steps
+## Next steps [proposed]
 
-### 1. TNG option 2 [observed 2026-11-23; history] (`nrpt_front_cell.py` [F3]–[F4])
-- Young/dusty states at β 0.019 / 0.14 / 1 under the frozen cold kernels: acceptance 0.30 / 0.06 / 0.01 (production
-  0.94–0.96); at β 0.14 and 1 the chains barely move. **Uninformative about the posterior** (the kernels fit the
-  resident state); β 0.019 impaired. V deficits (z down to −600) are not weights.
-- Old/clear states at β 0.0063 (inside the band), healthy kernel (0.84 vs 0.82): 6 of 8 persist over 1,024 sweeps,
-  1 converts, 1 partly: **slow decay; the front is a real bottleneck there.**
-- Lesson for both images: a fixed-β test of a foreign state needs a kernel adapted to it; the frozen production
-  kernel shows only why NRPT splits (a foreign state cannot relax at a rung tuned to the resident state).
-  [F4]'s reference fixed to the resident lineage (the envelope was inflated by other-lineage states).
+The [17 December plan](12_17_plan.md) contains the implementation details, tests and decision rules.
+Keep a separate record of cold-chain precision and whether the ladder explores all relevant solutions.
 
-### 2. AGN host, new model: NRPT [authorized 2026-11-23 with the preliminary metric fix; tests first]
-**Model change first (user 2026-11-24; [parametric_agn.md](parametric_agn.md)):** the per-pixel AGN map + radial
-prior (≈4,096 sampled coordinates near a wall: the 2026-11-23 reflections) is replaced by a parametric AGN: analytic
-profiles (point, Gaussian, Moffat, Sérsic) with a free centre, deposited on the model grid (quadrature points +
-quadratic B-spline weights) as derived per-pixel maps; only log L_total, centre and shape are sampled. **Code written
-2026-11-24 (point source; review fixes; tests passed; stage 1 rebuilt, stage 2 running on the emulator)**; next:
-stage 3 (the refinement now includes the source's total and centre: no `refine_fields=["logmass"]`), the PSF check
-[P0] (`psf_bspline_check_cell.py`), and the short [N1] below. Steps 1–5 below apply after it (the radial-prior metric fix unused).
-**Blocker [observed, probe]:** the metric's prior part has no curvature for `log_lagn_5500` (RadialDecayPrior
-is not in the metric parts; no continuity prior on that field): singular at β 0, near-singular at small β.
-Fixed (preliminary, 2026-11-23): the radial prior's diagonal precision r²/r_scale² in the metric parts and the
-scalable metric (`diag_prec`). Open: the probe must also perturb shared parameters (its populations hold them fixed).
-**Before the night call (short, in order):**
-1. Stages 1–3 on the new model (`initial`, `config`, WORKDIR); stage 3's single start is `init_theta`. Check the
-   QSOGen emulator (`emu_agn_qsogen.pkl`) is loaded: without it the full spectral model runs (far slower).
-2. [S0] `target` for the new model (`scene_target_cell.py`; split out of the parked SMC cell).
-3. Memory settings for this image: `scalable_metric_tng_probe_cell.py` (tens of minutes; GB and κ per patch) or
-   choose patch / `rungs_per_band` directly and let the driver's resident-memory check refuse what does not fit.
-   Memory settings are measured per image, not copied from TNG.
-4. `nrpt_physical_cell.py` [N0] with TNG's method settings (n_rounds 10, n_chains_initial 10, max_collisions 7,
-   Buchholz rule, batch 16) plus `snapshot_every=128`, `record_warmup=True`; a fresh N_PATH in the AGN WORKDIR.
-5. A short [N1] call (rounds 1–3, minutes) and its round lines; then resume with the night cap (~10–11 h).
-**Recorded by the run (23c):** per sweep in warmup and production: V, replica indices, every rung's summaries,
-lineage origin (start copy / initial reference draw / rung-0 draw) and founding sweep; production also swaps,
-acceptance (realised, probability), squared jump, ε L, divergences, caps, collisions, cold states every 10; all-rung
-snapshots at every round end, the freeze, every 128 production sweeps and the end; timing by phase; round records
-(ladder, Λ, rejection, acceptance, steps).
-**Analyses after the run (CPU first):**
-1. `nrpt_report`: cost by phase, Λ, acceptance, τ (three estimators), the origin line (rungs still descending
-   from the start).
-2. `nrpt_front_cell.py` [F0]–[F2] unchanged: fronts against the run's own baseline, lineages, V separation,
-   the option-2 design and cost. Warmup records: when each front formed; origins per round.
-3. Benchmark evaluation only (no method inputs): per-rung quantiles of dust1 and of the AGN / logzsol level
-   summaries, as [O1] did on TNG. The October configurations may not exist in the new model. **New candidate
-   pair (integrated fit 2026-11-23):** AGN-bright + ~0.9 Gyr host vs AGN-faint + ~70 Myr starburst (SFR ~10^3);
-   per rung: summed AGN luminosity and the age / SFR summaries; which mode stage 3's start is in.
-4. If a front is found: [F3]–[F4] only for the healthy-kernel arms (inside the band); the decisive test is a
-   second AGN run from a start in the other lineage (step 3). If none: the origin line says whether β = 1 still
-   descends from the start (then start dependence is untested: a second start likewise).
-**Caveat for the tandem comparison:** TNG ran driver version pre-23a (production after a final rebuild), AGN
-runs 23c; the sampler differs only by the freeze fix. **The TNG run has none of the 23c records** (no lineage
-origins, no warmup per-sweep records, no snapshots beyond its final states; also no timing records): on TNG,
-lineages come from `ladder_split` / `lineage_sides` on production `rep`, start dependence from the first-round
-ladder (`n_hot_initial`) and [O3b]. Compare the images only on records both runs have; origin-based answers exist
-for the AGN host alone unless TNG is rerun (not planned).
+1. **Check the implementation cheaply.** Use analytic targets and the 3 × 3 fixture for geometry,
+   bounds, reflections, singular windows and restart tests. Use the 15 × 15 galaxy for the first
+   end-to-end test from preparation through physical NRPT and map recovery.
+2. **Establish the small-galaxy baseline.** Compare the frozen local sampler (X1) with freshly
+   calibrated M1 (X2). Inspect broad changes in both mass and dust after removing uniform shifts.
+   Test whether M1 already predicts these changes. Check for drift before freezing.
+3. **Test the extension on the small galaxy first.** Compare 5 versus 11 collective coordinates.
+   Keep the existing fine-scale correction and its coupling to global changes. Check that the
+   expanded block was used, the posterior agrees within sampling uncertainty and restart works.
+   Follow the [GPU checks](12_17_plan.md#gpu-memory-and-timing-checks) before scaling up. Verify the
+   additional storage per metric slot, peak device use and solve time on the 8.78 GB GPU. Keep
+   full dense matrices confined to small reference tests. Resolve discrepancies here first.
+4. **Transfer to the mock quasar.** Review the saved checkpoint and any [X1/X2 results](../scripts/cells/qso_mock_fixed_beta_cell.py)
+   before new GPU work. Repeat the calibration comparison on this target. If a broad mismatch
+   persists, compare 9 versus 12 coordinates at matched cost. The small galaxy need not reproduce
+   the AGN degeneracy. Never transfer its learned covariance.
+5. **Confirm generality.** Repeat successful changes on the corrected AGN host and TNG from
+   independent starts. Include all setup and warmup in the cost. Retain ordinary M1 if gains
+   fail to repeat.
 
-### 3. Start dependence on both images [proposed; ~7 h GPU each, nights after step 2]
-- **TNG [observed 2026-11-24, [N2] + [N2s]; history]: same β = 1 answer.** From run 1's rung-33 young/dusty
-  state: 5.60 h, N 93, Λ 48.4, 0 round trips; front at β 0.12–0.14 (run 1: 0.004–0.019). [F0] ranks rungs 58–61
-  first (p_rel 6e-4); second, rungs 72–92 (p_rel 0.009) with no state change across it ([N2s]): slow cold-side
-  transport. **Front detection needs a state comparison across a flagged band** before the pipeline reads it as two
-  configurations (design item for the pipeline). **TNG settled (user 2026-11-24):** the β = 1 answer does not depend
-  on the start; no further TNG checks. Open there: start-dependent cold ESS (19–65 vs 70–205). A start-dependence diagnostic under the
-  benchmark rule, not a method input. Reading: β = 1 old/clear again → the procedure recovers the cold state
-  without the optimizer; young/dusty → the β = 1 answer rests on the start.
-- **AGN host:** the same, from a state of its run's other lineage if it shows a front (else from a second,
-  automatically chosen start: design after step 2).
-- Same answer on both images → the sampler stage = NRPT dev driver + `ladder_split` + the origin line; then
-  streamline the six stages to it (config classified: numerics / automatic / statistical threshold). Different on
-  either → step-3 mechanism (user's choice; cost bounded first).
-- `ladder_split`: compute the per-width baseline without bands containing an already-found front (at large widths
-  the median is contaminated: 0.00 at width 35 on TNG).
+### Separate question about global exploration
+
+- TNG's earlier two starts agreed at β = 1 despite different intermediate distributions. In the
+  [fixed-temperature checks](history.md), young/dusty states at β = 0.14 and 1 barely moved under
+  the resident kernels. At β = 0.0063, six of eight old/clear states persisted for 1,024 sweeps.
+  A poorly matched frozen kernel can make a foreign state appear persistent.
+- For both real scenes, use [front and lineage diagnostics](../scripts/cells/nrpt_front_cell.py)
+  and compare the states on either side of a flagged band. Distinguish poor transport from separate
+  physical solutions. Check the cold physical distributions across starts. A front alone does
+  not establish different answers at β = 1.
+- If different answers persist with healthy local sampling, revisit the parked crossing and
+  weighting options. Never combine unresolved solutions with arbitrary weights. Preserve the
+  historical run settings and compare only records available for both versions.
+- Pending diagnostic refinement for `ladder_split` is to exclude bands containing an already
+  detected front from the baseline at that width. A front contaminated the earlier TNG baseline.
 
 ## Adoption gates
 
-Both images before adoption; matched wall time when comparing samplers; a screen never waives the gates. Gate
-thresholds are the user's; restate them for the chosen sampler (the NRPT-era E1–E5 wording is in the archived plans).
+Use the same comparison procedure on both real images, with the mock as a controlled recovery
+test. Require consistent physical results across starts, precision for the quantities being reported,
+known-answer checks and a reproducible benefit at matched total wall time within the hardware budget.
+A fixed-temperature screen alone cannot justify changing defaults. Record inconclusive runs explicitly.
 
 ## To do (user 2026-11-25; remembered, not scheduled ahead of the queue)
 
@@ -228,7 +230,7 @@ thresholds are the user's; restate them for the chosen sampler (the NRPT-era E1�
 |---|---|
 | SMC for scenes (M ≥ 512) | Shallow configuration bottlenecks on real images, or other hardware |
 | NRPT weight-precision write-up (run-derived per-configuration uncertainty) | A real image shows a persistent second configuration at β = 1 |
-| Multicanonical / Wang–Landau in V; bias along a learned direction | Step 3 gives different β = 1 answers from the two starts (either image) |
+| Multicanonical / Wang–Landau in V or bias along a learned direction | Independent starts still give different β = 1 answers with healthy local sampling on either image |
 | Ridge-window fixed-β test (toy β 0.1–0.35) | A real-image run has ridge-limited stages |
 | Old AGN set-up (modular) runs | The user wants an old-set-up comparison |
 | Joint MBAR, restricted ladders, umbrella windows (October machinery) | A weight route needs them and the user agrees |

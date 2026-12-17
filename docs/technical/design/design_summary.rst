@@ -68,9 +68,10 @@ Inference
 * **An integrated fit seeds the spatial fit.** Project the best integrated
   sample onto the grid, then refine the amplitudes against the images.
   (:doc:`/guide/fitting/index`)
-* **Replica exchange connects the reference and the posterior.** The
-  six-stage fit estimates region weights after discovery. The development
-  NRPT driver records the cold chain and replica origins.
+* **Replica exchange connects the reference and the posterior.** NRPT with
+  reflective HMC in physical coordinates adapts in doubling rounds, freezes,
+  and records the cold chain, named quantities and replica origins; the fit
+  reports, quantity by quantity, whether the correlation time is resolved.
   (:doc:`/technical/fitting/replica_exchange`)
 
 Local optimisation and NUTS
@@ -116,8 +117,9 @@ A methods section can follow the path of the technical summary:
 5. **Inference.** Describe how the integrated fit supplied the starting
    scene, which amplitudes were refined and which sampler you used. For
    replica exchange, give the reference, metric, local moves, ladder size,
-   frozen production length and evidence of mixing. For a six-stage fit,
-   report how the region probabilities and their uncertainties were obtained.
+   frozen production length and evidence of mixing (round trips, the
+   per-quantity effective sample sizes and whether they are resolved, and the
+   agreement of independent runs).
 6. **Numerical precision.** A sentence on the float32 measures, which a
    referee familiar with HMC may otherwise ask about.
 

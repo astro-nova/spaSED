@@ -31,7 +31,7 @@ NS = nr.NRPTSettings(
     step_limit="none",      # 2026-11-25a (user): diverging transitions are rejected; "pilot_divergence" = the old
                             # rescaling (L unbounded: 104 s per sweep on the AGN host's front rungs)
     fill=True,              # 2026-11-25a (user): lockstep filling, floor(L_cap / L) transitions per rung and sweep
-    seed=int(config.basic.seed))
+    seed=int(config.seed if hasattr(config, "seed") else config.basic.seed))   # FitConfig or the six-stage config
 init_theta = np.asarray(initial.starts[-1], np.float32)          # stage 3's reference: the cold rungs' start
 print(f"[N0] settings {NS.to_dict()}; ndim {target['ndim']}")
 print("[N0] memory: N ~ 100 metric slots on TNG if Lambda ~ 50 (resident: N x the probe's GB per metric must fit "

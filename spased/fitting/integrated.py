@@ -496,7 +496,7 @@ def lift(model, model1, draw, sps=None, skip=()):
 
 def fit_amplitudes(model, observations, sps, thetas, spatial_priors=None, maxiter=300,
                    tol=1e-6, margin=1e-4, progress=True, desc="stage 3: amplitude refinement",
-                   fields=None):
+                   fields=None, shared=False):
     """Fit the free spatial amplitude fields of each state in ``thetas``
     alone (everything else held) through the resolved posterior with all
     configured priors, by bounded L-BFGS in prior-scaled coordinates. The
@@ -514,7 +514,9 @@ def fit_amplitudes(model, observations, sps, thetas, spatial_priors=None, maxite
     ``model`` at the last state. ``fields``: refine only these (default: every
     free spatial amplitude map and every free parameter of a parametric
     source, e.g. a point-source AGN's total and centre), e.g. ``["logmass"]``
-    to keep the AGN fixed.
+    to keep the AGN fixed. ``shared``: also refine every free shared
+    (galaxy-wide) parameter jointly with them (stage 3's ``refine="joint"``);
+    ``fields`` may then name them too.
     """
     observations = image_observations(observations, model.pixel_grid)
     import jax
@@ -527,6 +529,9 @@ def fit_amplitudes(model, observations, sps, thetas, spatial_priors=None, maxite
     amp = dict(amplitude_names(model, sps))
     for src in getattr(model.layout, "derived", ()):     # a parametric source: its total, centre and shape
         amp.update({n: "source" for n in src.input_names() if model.layout.is_free(n)})
+    if shared:                                            # joint refinement: the galaxy-wide parameters too
+        amp.update({n: "shared" for n in model.layout.shared_names
+                    if model.layout.is_free(n) and n not in amp})
     if fields is not None:
         unknown = [n for n in fields if n not in amp]
         if unknown:

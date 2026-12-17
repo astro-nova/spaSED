@@ -39,7 +39,7 @@ SHRINK = 0.1
 
 def lda_fit(X, y, shrink=SHRINK):
     """Shrinkage LDA: ``{mu, sd, w, thr}`` (class 1 where ``z . w > thr``),
-    the format :func:`~spased.fitting.jax_pt.region_constraint` reads."""
+    the format :func:`~spased.dev.regional.jax_pt.region_constraint` reads."""
     mu, sd = X.mean(0), X.std(0) + 1e-12
     Z = (X - mu) / sd
     m0, m1 = Z[y == 0].mean(0), Z[y == 1].mean(0)

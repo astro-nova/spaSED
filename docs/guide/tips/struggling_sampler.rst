@@ -1,13 +1,13 @@
 When the sampler struggles
 ==========================
 
-If you are running :doc:`physical-coordinate NRPT </guide/fitting/nrpt>`,
-start with ``nrpt_report``. A cold chain can move well within one solution
-while no replica crosses the whole ladder. Look at the round trips and
-origins at the cold end. If many *local* moves fail, look at energy errors
-and collision-cap rejections by rung. For the six-stage fit,
-``adapted.report()`` covers the warmup checks and ``fit.report()`` tells you
-whether relative region probabilities have been resolved.
+Start with ``adapted.report()`` (the adaptation) and ``posterior.report()``
+(which quantities are resolved). A cold chain can move well within one
+solution while no replica crosses the whole ladder: look at the round trips
+and at how many rungs still descend from the start, and compare a second run
+from another start (:doc:`/guide/fitting/nrpt`). If many *local* moves fail,
+look at energy errors and collision-cap rejections by rung
+(``spased.inference.nrpt.nrpt_report`` on the run's checkpoint).
 
 Local NUTS chains
 -----------------

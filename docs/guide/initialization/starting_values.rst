@@ -1,7 +1,7 @@
 Starting values
 ===============
 
-In the six-stage fit, ``init`` tells spaSED where a free parameter can
+In the fitting workflow, ``init`` tells spaSED where a free parameter can
 start. The default :doc:`initialisation </guide/fitting/index>` builds a
 scene from the integrated fit and refines its amplitudes against the
 images. Choose ``method="configured"`` to use the values you supplied, or

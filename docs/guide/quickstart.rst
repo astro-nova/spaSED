@@ -45,9 +45,8 @@ model. Five parameters vary from pixel to pixel: ``logmass``, ``logzsol``,
      - Checks: ``profile_forward_model``, ``diagnose_posterior``
      - :doc:`fitting/index`
    * - 7
-     - The six stages: ``prepare_model``, ``fit_integrated``,
-       ``initialize_model``, ``warmup``, ``explore``, ``sample``, each with
-       its ``report()``
+     - The five stages: ``prepare_model``, ``fit_integrated``,
+       ``initialize_model``, ``warmup``, ``fit``, each with its ``report()``
      - :doc:`fitting/index`
    * - 8
      - Compare the recovered maps with the TNG truth and inspect residual

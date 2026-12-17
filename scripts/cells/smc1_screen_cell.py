@@ -13,7 +13,7 @@
 import contextlib, io, json, os, pickle, time
 import numpy as np
 from spased.dev import jax_smc2 as smc
-from spased.fitting.production import run_production_ladder
+from spased.dev.regional.production import run_production_ladder
 try:                                            # reading P2's frozen regions (labels only)
     from spased.fitting import pipeline as pl
 except ImportError:
@@ -786,7 +786,7 @@ print(f"samples: {theta_s.shape[0]} stored states (ndim {theta_s.shape[1]}) from
 # ln(m2/m0)(1) <= -7 -> points to negligible; every variant >= -2 -> points to appreciable; otherwise inconclusive
 # (stratified allocation or a dedicated restricted run becomes the candidate experiment). Labels: the same frozen
 # partition P as S1's labeler.
-from spased.fitting import hierarchy as H
+from spased.dev.regional import hierarchy as H
 
 R6_REG, R6_ESS, R6_MINFR, R6_BLOCKS, R6_NBOOT = 2, 5.0, 50, (50, 200), 50
 rng6 = np.random.default_rng(6)

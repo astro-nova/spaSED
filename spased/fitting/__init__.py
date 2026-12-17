@@ -1,92 +1,63 @@
-"""Fitting: the six-stage pipeline and the sampler underneath it.
+"""Fitting: the workflow from images to posterior maps.
 
-The pipeline (import everything from here)::
+::
 
-    from spased.fitting import (BasicConfig, SamplingConfig, PipelineConfig,
-                                prepare_model, fit_integrated, initialize_model,
-                                warmup, explore, sample)
+    from spased.fitting import (FitConfig, ScienceConfig, InferenceConfig, ExecutionConfig,
+                                prepare_model, fit_integrated, initialize_model, warmup, fit)
 
-- Configuration: :class:`BasicConfig` (notebook choices),
-  :class:`SamplingConfig` (every numerical choice, from the packaged
-  ``sampling.default.yaml``), :class:`PipelineConfig` (both).
-- Stages: :func:`prepare_model` (1), :func:`fit_integrated` (2),
-  :func:`initialize_model` (3), :func:`warmup` (4), :func:`explore` (5),
-  :func:`sample` (6); optional :func:`optimize_model`; :func:`load_result`.
-- Results: :class:`Result` and its subclasses :class:`ModelResult`,
-  :class:`IntegratedResult`, :class:`InitializationResult`,
-  :class:`OptimizationResult`, :class:`WarmupResult`,
-  :class:`ExplorationResult`, :class:`FitResult`.
-- Physical quantities for reports: :class:`Quantity` and the built-ins in
-  :mod:`.quantities`.
+    config     = FitConfig(science=ScienceConfig(...), execution=ExecutionConfig(workdir="my_fit"))
+    prepared   = prepare_model(obs_set, model=model, emulator="build", config=config)
+    integrated = fit_integrated(prepared)
+    initial    = initialize_model(prepared, integrated)
+    adapted    = warmup(initial)          # inspect: adapted.report()
+    posterior  = fit(adapted)             # posterior.report(); posterior.export()
 
-Underneath (for development and diagnostics):
+- Configuration (:mod:`.config`): :class:`ScienceConfig` (what is fitted and reported), :class:`InferenceConfig`
+  (every numerical choice, from the packaged ``inference.default.yaml``; the sampler is ``sampler.method``),
+  :class:`ExecutionConfig` (work directory, time, cadence, memory: never part of a result's identity),
+  :class:`FitConfig` (the three).
+- Stages (:mod:`.stages`): :func:`prepare_model` (1), :func:`fit_integrated` (2), :func:`initialize_model` (3),
+  :func:`warmup` (4), :func:`fit` (5); optional :func:`optimize_model`; :func:`load_result`.
+- Results (:mod:`.results`): :class:`ModelResult`, :class:`IntegratedResult`, :class:`InitializationResult`,
+  :class:`OptimizationResult`, :class:`WarmupResult`, :class:`FitResult`; :func:`compare_runs` for independent
+  runs; per-quantity assessments (:mod:`.assessment`).
+- Physical quantities (:mod:`.quantities`): :class:`Quantity` and the built-ins, shared by the sampler's records and
+  the reports.
 
-- :mod:`.engine` (stages 4-6), :mod:`.integrated`, :mod:`.msm`,
-  :mod:`.hierarchy`, :mod:`.storage` (every sampling step, HDF5).
-- :func:`run_production_ladder` / :data:`PRODUCTION_SETTINGS`
-  (:mod:`.production`): adaptive non-reversible replica exchange in the
-  measured baseline configuration, with a run manifest.
-- :func:`build_tempered_preconditioners`, :func:`run_replica_exchange`,
-  :func:`replica_exchange` (:mod:`.jax_pt`): the driver and its target.
-- :func:`draw_exact_prior` (:mod:`.prior_draws`): the ladder's reference.
-- Reports of sampler runs: :func:`pt_report`, :func:`compare_pt_runs`,
-  :func:`sampler_manifest`; cost: :func:`pt_feasibility`,
-  :func:`project_pt_cost`; emulator validation: :func:`pt_emulator_check`.
+Underneath: the samplers and their machinery are in :mod:`spased.inference` (NRPT with the physical kernel,
+records, autocorrelation times, the backend interface); :mod:`.integrated` (one-zone fit, lifting, refinement),
+:mod:`.storage` (HDF5 helpers), :mod:`.prior_draws` (exact prior draws), :mod:`.diagnostics`.
 
-Local fitting (:mod:`.jax_sampling`): optimization, preconditioner
-estimators and single-chain NUTS, used for initialization and diagnostics.
-
-Experimental samplers and moves live in :mod:`spased.dev`.
+Local fitting (:mod:`.jax_sampling`): optimization, preconditioner estimators and single-chain NUTS, for
+initialization and diagnostics. The old six-stage regional pipeline is frozen in :mod:`spased.dev.regional`;
+experimental samplers and moves live in :mod:`spased.dev`.
 """
 
-from .jax_sampling import (run_jax_nuts, run_jax_optimize,
-                           run_multistart_optimize, make_map_starts,
-                           estimate_coarse_correction,
-                           make_slice_patterns, prepare_sampling,
-                           estimate_gn_block_diag_imm_fast,
-                           estimate_shared_block,
-                           assess_inverse_mass_matrix)
+from .jax_sampling import (run_jax_nuts, run_jax_optimize, run_multistart_optimize, make_map_starts,
+                           estimate_coarse_correction, make_slice_patterns, prepare_sampling,
+                           estimate_gn_block_diag_imm_fast, estimate_shared_block, assess_inverse_mass_matrix)
 from .prior_draws import draw_exact_prior
-from .jax_pt import (replica_exchange, run_replica_exchange,
-                     build_tempered_preconditioners,
-                     fixed_temperature_start, region_constraint,
-                     pt_feasibility, project_pt_cost, pt_report, compare_pt_runs,
-                     pt_emulator_check, clear_kernel_cache,
-                     DRIVER_REVISION)
-from .production import (PRODUCTION_SETTINGS, run_production_ladder, production_feasibility,
-                         sampler_manifest)
-from .diagnostics import (profile_forward_model, diagnose_posterior,
-                          compare_chains, split_rhat, summary_matrix)
-from .config import BasicConfig, SamplingConfig, PipelineConfig
-from .quantities import (Quantity, stellar_mass_formed, mass_weighted_mean, shared_parameter,
+from .diagnostics import (profile_forward_model, diagnose_posterior, compare_chains, split_rhat, summary_matrix)
+from .config import ScienceConfig, InferenceConfig, ExecutionConfig, FitConfig
+from .quantities import (Quantity, stellar_mass_formed, mass_weighted_mean, pixel_mean, shared_parameter,
                          delayed_tau_sfr, delayed_tau_mass_weighted_age, log_luminosity_sum)
-from .results import (Result, ModelResult, IntegratedResult, InitializationResult,
-                      OptimizationResult, WarmupResult, ExplorationResult, FitResult,
-                      load_result)
-from .stages import (prepare_model, fit_integrated, initialize_model, warmup, explore, sample,
-                     optimize_model)
+from .results import (Result, ModelResult, IntegratedResult, InitializationResult, OptimizationResult,
+                      WarmupResult, FitResult, load_result, compare_runs)
+from .stages import prepare_model, fit_integrated, initialize_model, optimize_model, warmup, fit
 
-__all__ = [# the pipeline
-           "BasicConfig", "SamplingConfig", "PipelineConfig",
-           "prepare_model", "fit_integrated", "initialize_model", "warmup", "explore",
-           "sample", "optimize_model", "load_result",
-           "Result", "ModelResult", "IntegratedResult", "InitializationResult",
-           "OptimizationResult", "WarmupResult", "ExplorationResult", "FitResult",
-           "Quantity", "stellar_mass_formed", "mass_weighted_mean", "shared_parameter",
+__all__ = [# the workflow
+           "ScienceConfig", "InferenceConfig", "ExecutionConfig", "FitConfig",
+           "prepare_model", "fit_integrated", "initialize_model", "optimize_model", "warmup", "fit",
+           "load_result", "compare_runs",
+           "Result", "ModelResult", "IntegratedResult", "InitializationResult", "OptimizationResult",
+           "WarmupResult", "FitResult",
+           "Quantity", "stellar_mass_formed", "mass_weighted_mean", "pixel_mean", "shared_parameter",
            "delayed_tau_sfr", "delayed_tau_mass_weighted_age", "log_luminosity_sum",
-           # production scene sampler
-           "PRODUCTION_SETTINGS", "run_production_ladder", "production_feasibility",
-           "sampler_manifest",
-           "replica_exchange", "run_replica_exchange", "build_tempered_preconditioners",
-           "draw_exact_prior", "fixed_temperature_start", "region_constraint",
-           "pt_feasibility", "project_pt_cost", "pt_report", "compare_pt_runs",
-           "pt_emulator_check", "clear_kernel_cache", "DRIVER_REVISION",
+           # exact prior draws
+           "draw_exact_prior",
            # local fitting
-           "run_jax_nuts", "run_jax_optimize",
-           "run_multistart_optimize", "make_map_starts",
-           "estimate_coarse_correction", "assess_inverse_mass_matrix",
-           "make_slice_patterns", "prepare_sampling",
+           "run_jax_nuts", "run_jax_optimize", "run_multistart_optimize", "make_map_starts",
+           "estimate_coarse_correction", "assess_inverse_mass_matrix", "make_slice_patterns", "prepare_sampling",
            "estimate_gn_block_diag_imm_fast", "estimate_shared_block",
            # diagnostics
-           "profile_forward_model", "diagnose_posterior",
-           "compare_chains", "split_rhat", "summary_matrix"]
+           "profile_forward_model", "diagnose_posterior", "compare_chains", "split_rhat", "summary_matrix"]

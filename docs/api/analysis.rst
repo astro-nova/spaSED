@@ -5,6 +5,35 @@ Tools for looking at a fit: SED plots, summaries of the star formation
 history and FSPS component spectra. Their use
 is described in :doc:`/guide/results/index` and :doc:`/guide/results/seds`.
 
+``spased.plotting``
+-------------------
+
+The plotting package is organised by what is drawn; every function returns
+its figure (or table) and never changes what it plots:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 72
+
+   * - Module
+     - Functions
+   * - ``observations``
+     - ``plot_observations`` (AB magnitude and S/N per pixel of every band,
+       PSF ellipses; ``ObservationSet.plot_thumbnails``), ``plot_psfs``
+   * - ``images``
+     - ``plot_maps`` (parameter maps), ``plot_model_images`` (data, intrinsic
+       and observed model, residuals per band; the results'
+       ``plot_thumbnails``)
+   * - ``sed``
+     - every SED figure (below)
+   * - ``samples``
+     - ``plot_corner``, ``plot_traces``, ``plot_pairs``, ``plot_stability``
+   * - ``diagnostics``
+     - ``plot_emulator_histograms``, ``plot_ladder``, ``plot_rounds``
+   * - ``tables``
+     - ``parameter_table`` (every parameter), ``model_summary`` (what is
+       fitted, at a glance)
+
 ``spased.plotting.sed``
 -------------------------
 

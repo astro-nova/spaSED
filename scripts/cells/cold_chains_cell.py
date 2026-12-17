@@ -39,7 +39,7 @@ C_GROUP = 4            # chains per kernel call / stacked metric block (memory o
 C_CAP = 7              # D4 proposal (collision cap per drift: ~1 gradient of reflections on TNG); user to confirm
 C_ROUNDS = 7           # warmup rounds 2^1..2^7 = 254 transitions (a cost setting; user to confirm)
 C_PROD = 2000          # production transitions at most (the call's time cap usually binds first)
-C_SEED = int(config.basic.seed)
+C_SEED = int(config.seed if hasattr(config, "seed") else config.basic.seed)   # FitConfig or the six-stage config
 S_c = sm.SMCSettings(coordinates="physical_reflective", metric="affine_scalable", scalable_kind="m1",
                      chain_length_monitor="V+collective+regions", max_collisions=C_CAP,
                      step_limit="pilot_divergence")      # carries the published pretuning defaults only

@@ -14,8 +14,8 @@ from spased.spectral import (ModelComponents, SSPStars, DelayedTauSFH, presets,
                              NebularLines, NebularContinuum, DustAttenuation, DustEmission,
                              AGNTorus, AGNDisk, AGNLines, AGNBroadLines)
 from spased.utils.cosmology import age_of_universe_yr
-from spased.fitting import (BasicConfig, SamplingConfig, PipelineConfig, prepare_model,
-                            fit_integrated, initialize_model, warmup, explore, sample,
+from spased.fitting import (FitConfig, ScienceConfig, InferenceConfig, ExecutionConfig, prepare_model,
+                            fit_integrated, initialize_model, warmup, fit, compare_runs,
                             profile_forward_model, diagnose_posterior)
 
 T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
@@ -159,40 +159,38 @@ info = diagnose_posterior(model, obs, sm, spatial_priors=spatial_priors)
 
 The profile shows where the time goes in one evaluation (often the spectral model and the PSF convolutions of the largest images). The diagnostics should show a finite log-posterior, no non-finite gradients, and reduced χ² values that are large but not absurd at the starting point. A reduced χ² of 10⁴ or more usually means a unit problem: a missing or wrong zeropoint, or images in different flux units.
 
-### The fit: six stages
+### The fit: five stages
 
 ```python
-config = PipelineConfig(
-    BasicConfig(workdir="sf_galaxy", integrated_error_floor=0.02,
-                integrated_prior_mapping={"logmass": T(6, 13)},   # one-zone prior on the TOTAL mass
-                max_call_minutes=180, max_total_hours=10, seed=0,
-                report_fields=["logmass", "tage", "dust2", "logzsol"]),
-    SamplingConfig.load_default())
+config = FitConfig(
+    science=ScienceConfig(integrated_error_floor=0.02,
+                          integrated_prior_mapping={"logmass": T(6, 13)},   # one-zone prior on the TOTAL mass
+                          report_quantities=["log_mass_formed", "log_sfr_100myr", "mw_age"],
+                          report_fields=["logmass", "tage", "dust2", "logzsol"]),
+    inference=InferenceConfig.load_default(seed=0),
+    execution=ExecutionConfig(workdir="sf_galaxy", max_call_minutes=180, max_total_hours=10))
 
-prepared = prepare_model(obs, model=model, workdir="sf_galaxy", emulator="build", config=config)
+prepared = prepare_model(obs, model=model, emulator="build", config=config)
 prepared.report()
 integrated = fit_integrated(prepared)
 integrated.report()
 initial = initialize_model(prepared, integrated)
 initial.report()
 adapted = warmup(initial)
-adapted.report()            # traces, numerical failures, projected hours: decide before going on
-discovery = explore(adapted)
-discovery.report()
-fit = sample(discovery)
-fit.report()
+adapted.report()            # the adaptation: rounds, traces through warmup, the ladder, the cost per sweep
+posterior = fit(adapted)
+posterior.report()          # per-quantity table first: median, 16-84%, ESS, resolved or not
 ```
 
-1. `prepare_model` validates the data and the model, builds the per-run photometry emulator (a table of each pixel's photometry; `emulator="none"` fits the full spectral model) and validates it band by band on independent states; it measures the integrated photometry over the model footprint (the floor of `BasicConfig` applied once to the sums).
+1. `prepare_model` validates the data and the model, builds the per-run photometry emulator (a table of each pixel's photometry; `emulator="none"` fits the full spectral model) and validates it band by band on independent states; it measures the integrated photometry over the model footprint (the floor of `ScienceConfig` applied once to the sums) and checks that the sampler's reference (exact prior draws) exists for these priors. Its report starts with the model at a glance.
 2. `fit_integrated` fits the one-zone model to that photometry with dynesty, using each parameter's own prior. A per-pixel prior is not the prior of a total: `integrated_prior_mapping` gives the one-zone prior of a total amplitude (without it the per-pixel prior is used for the total, and the report says so). The report shows the SED with residuals and a weighted corner plot.
-3. `initialize_model` takes the saved integrated sample with the highest likelihood, spreads its total mass over the pixels (total `logmass` 10 on 1600 pixels gives 6.8 per pixel), keeps its other values uniform, and fits the mass map to the images with all priors (everything else held). `method="custom"` takes complete arrays from the notebook instead.
-4. `warmup` adapts the replica-exchange sampler (temperature ladder, step sizes, metrics, HMC trajectory lengths) from that start, freezes it and projects the cost of exploration.
-5. `explore` runs the ladder, finds candidate solutions with fixed-temperature lanes, checks them with heated and held-out lanes and freezes their regions. A single candidate does not prove that no other solution exists.
-6. `sample` computes the probability of each region and the weighted posterior, with stability across sampling windows and finite-sampling errors; unresolved probabilities give explicitly conditional results instead.
+3. `initialize_model` takes the saved integrated sample with the highest likelihood, spreads its total mass over the pixels (total `logmass` 10 on 1600 pixels gives 6.8 per pixel), keeps its other values uniform, and fits the mass map to the images with all priors (everything else held; `refine="joint"` also fits the galaxy-wide parameters). `method="custom"` takes complete arrays from the notebook instead.
+4. `warmup` adapts the sampler (non-reversible parallel tempering: temperature ladder, per-temperature metrics, step sizes and trajectory lengths) from that start and freezes it. Read its report before production: a trend in the traces that continues into the last round means the frozen settings were learned from states still relaxing.
+5. `fit` runs production with everything frozen and reports, quantity by quantity, what the samples support. `fit(adapted, n_production=...)` with more sweeps continues the same chain.
 
-Every call saves its outputs (`01_model.h5` … `06_sampling.h5`, every sampling step unthinned) and resumes when called again; calling a finished stage reads its result back. Each report ends with **ready to continue**, **more work needed** or **cannot continue** and the next action. Numerical choices live in the packaged `sampling.default.yaml`; to change one, `SamplingConfig.write_default("sampling.yaml")`, edit, and `SamplingConfig.load("sampling.yaml")`.
+Every call saves its outputs (`01_model.h5` … `03_initialization.h5`, and `runs/main/` for the sampler) and resumes when called again; calling a finished stage reads its result back. Each report ends with **ready to continue**, **more work needed** or **cannot continue** and the next action. Numerical choices live in the packaged `inference.default.yaml`; to change one, `InferenceConfig.write_default("inference.yaml")`, edit, and `InferenceConfig.load("inference.yaml")`. A second run from another start, `warmup(initial, start=1, run="second")`, and `compare_runs([posterior, posterior2])` show whether the answer depends on where the sampler started.
 
-The local tools (`run_multistart_optimize`, `prepare_sampling`, `run_jax_nuts`, `compare_chains`) remain for diagnostics. NUTS does not move between separate posterior regions and gives no relative probabilities, so they do not replace the stages above.
+The local tools (`run_multistart_optimize`, `prepare_sampling`, `run_jax_nuts`, `compare_chains`) remain for diagnostics. NUTS does not move between separate posterior regions, so they do not replace the stages above.
 
 [Section 9](#9-working-with-the-results) shows what to do with the samples.
 
@@ -415,13 +413,13 @@ model = Model(sm, params, grid, spatial_priors=spatial_priors)
 
 ### Parameter maps from the samples
 
-`fit.export()` gives the eligible posterior samples with their weights (samples of different regions carry different weights, so every summary must use them); heated and warmup states are never included. They have shape `(n_samples, ndim)`, in physical units, and `model.theta_index` gives each parameter's slice. Spatial parameters are stored pixel by pixel, so they reshape directly into maps:
+`posterior.export()` gives the posterior samples (the stored beta = 1 states of production, equally weighted; heated and warmup states are never included) with their provenance. They have shape `(n_samples, ndim)`, in physical units, and `model.theta_index` gives each parameter's slice. Spatial parameters are stored pixel by pixel, so they reshape directly into maps:
 
 ```python
 from spased.utils.stats import weighted_quantile
 
-out = fit.export()
-samples, w = out["theta"], out["weight"]
+out = posterior.export()
+samples, w = out["theta"], out["weight"]          # w is None: equal weights
 idx = model.theta_index
 ny, nx = grid.n_y, grid.n_x
 
@@ -433,8 +431,8 @@ dust2 = samples[:, idx["dust2"]].reshape(-1, ny, nx)
 q16, logmass_med, q84 = weighted_quantile(logmass, [0.16, 0.5, 0.84], w)
 logmass_err = 0.5 * (q84 - q16)
 dust_index = weighted_quantile(samples[:, idx["dust_index"]], [0.5], w)[0]   # a shared parameter
-fit.plot_maps(fields=["logmass", "dust2"])         # the same summaries, drawn
-fit.plot_corner(parameters=["logmass", "dust2"], pixel=(20, 20))
+posterior.plot_maps(fields=["logmass", "dust2"])   # the same summaries, drawn
+posterior.plot_corner(parameters=["logmass", "dust2"], pixel=(20, 20))
 ```
 
 A parameter with several values per pixel, such as `logsfr_ratios`, reshapes to `(-1, ny, nx, n)`. `logmass` is the mass *formed* in each pixel; the surviving stellar mass is lower by the mass returned to the gas by evolved stars, and `SSPStars` provides it as the quantity `stellar.mass_surviving` (see [below](#spectra-and-derived-quantities-of-the-pixels)).
@@ -487,7 +485,7 @@ sfr_100 = weighted_quantile((sfr[..., :2] * dt).sum(-1) / dt.sum(), [0.5], w)[0]
 ### Model images and residuals
 
 ```python
-fit.plot_thumbnails()   # data, intrinsic model, median predicted image + one noise draw, chi
+posterior.plot_thumbnails()   # data, intrinsic model, median predicted image + one noise draw, chi
                         # (sigma with the error floor and the spread over posterior draws)
 ```
 

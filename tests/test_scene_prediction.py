@@ -289,7 +289,7 @@ def test_plots_run(scene):
         seds.append(model.predict_scene(th, obs, sm, component_breakdown=True, include_dustfree=True)
                     .aperture_sed(_circle(2.0, 2.0, 2.5)))
     import matplotlib.pyplot as plt
-    from spased.plotting.reports import plot_observed_sed, plot_sed_fit
+    from spased.plotting.sed import plot_observed_sed, plot_sed_fit
     ax, rax = plot_sed(seds[0])
     assert rax is not None
     ax, rax = plot_sed(seds[0], photometry=("obs", "intrinsic"))   # no model photometry: no residuals

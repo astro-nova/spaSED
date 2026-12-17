@@ -163,7 +163,7 @@ def _agn_models(tmp_path, monkeypatch):
     """A 3 x 3 scene with stars and a power-law AGN: model A generates the AGN map from a point source at the
     grid centre (all 9 pixels lit), model B has the same map as a free per-pixel field."""
     pytest.importorskip("sedpy")
-    from test_replica_exchange import WAVE, LOGAGE, NODES
+    from toy_scene import WAVE, LOGAGE, NODES
     from spased.spectral import data, DustAttenuation
     from spased.spectral.agn import AGNDisk
     from spased.spectral.base import ModelComponents

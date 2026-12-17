@@ -4,8 +4,11 @@
 # pyyaml. One notebook cell per "# %%" block. Every stage call is resumable: rerun a cell to continue it (a stopped
 # stage continues; a finished one is read back). Old pipeline_{TAG}/ directories (P1/P2 format) cannot be resumed:
 # use a new WORKDIR.
-from spased.fitting import (BasicConfig, SamplingConfig, PipelineConfig, prepare_model, fit_integrated,
-                            initialize_model, warmup, explore, sample)
+# 2026-12-17: the six-stage pipeline is frozen in spased.dev.regional (this cell keeps old workdirs usable); new
+# fits: workflow_cell.py (spased.fitting: prepare_model ... warmup, fit).
+from spased.dev.regional.config import BasicConfig, SamplingConfig, PipelineConfig
+from spased.dev.regional.stages import (prepare_model, fit_integrated, initialize_model, warmup, explore,
+                                        sample)
 
 WORKDIR = f"stages_{TAG}"
 basic = BasicConfig(workdir=WORKDIR, integrated_error_floor=0.02, refine_amplitudes=True,

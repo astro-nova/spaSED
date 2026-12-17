@@ -1,7 +1,7 @@
 """
 engine.py -- the global-sampling engine behind pipeline stages 4-6.
 
-The stage functions (:mod:`spased.fitting.stages`) drive one engine per
+The stage functions (:mod:`spased.dev.regional.stages`) drive one engine per
 work directory; its bookkeeping is ``restart/pipeline_state.pkl`` and one
 resumable driver checkpoint per sampler run. Every completed sweep of every
 run (all temperatures, warmup and production) goes to the stage's HDF5
@@ -38,7 +38,7 @@ from . import hierarchy as H
 from .msm import kinetic_sets
 from .production import run_production_ladder, sampler_manifest
 from .jax_pt import fixed_temperature_start, region_constraint, _region_inside_np
-from .storage import SampleStore, read_run
+from ...fitting.storage import SampleStore, read_run
 
 __all__ = ["Engine"]
 

@@ -64,7 +64,7 @@ SFR and a mass-weighted age for the whole galaxy along with each draw::
 
    from spased.fitting import delayed_tau_sfr, delayed_tau_mass_weighted_age
 
-   recent = fit.export(quantities=[delayed_tau_sfr(100), delayed_tau_mass_weighted_age()])
+   recent = posterior.export(quantities=[delayed_tau_sfr(100), delayed_tau_mass_weighted_age()])
    log_sfr = recent["quantities"]["log_sfr_100myr"]
    age_gyr = recent["quantities"]["mw_age"]
    weights = recent["weight"]

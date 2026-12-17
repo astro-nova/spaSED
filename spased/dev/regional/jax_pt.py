@@ -45,7 +45,7 @@ regional-summary traces per temperature.
 
 :func:`replica_exchange` is the generic core (target given as functions);
 :func:`run_replica_exchange` builds the target for a :class:`Model`;
-:mod:`spased.fitting.production` fixes the production settings. Fixed-beta
+:mod:`spased.dev.regional.production` fixes the production settings. Fixed-beta
 lanes (``exchange=False`` from :func:`fixed_temperature_start`) and frozen
 regions (``region=``) serve the hierarchical weights. The development hooks
 (transport swaps, CV restraints, extra moves, MAMS, re-estimation, ...) live
@@ -62,10 +62,10 @@ import jax
 import jax.numpy as jnp
 import blackjax
 
-from ..priors import SpatialPriorSet
-from ..utils.jax_dtype import float_dtype as _float_dtype
-from ..utils.verbosity import verbosity
-from ..utils.observations import image_observations
+from ...priors import SpatialPriorSet
+from ...utils.jax_dtype import float_dtype as _float_dtype
+from ...utils.verbosity import verbosity
+from ...utils.observations import image_observations
 
 __all__ = ["replica_exchange", "run_replica_exchange", "build_tempered_preconditioners",
            "fixed_temperature_start", "region_constraint", "pt_feasibility",
@@ -382,7 +382,7 @@ def _finish_local(key, theta, b, slice_cfg, V_theta, band, collect, summary=None
     region's indicator in the slice moves' density (:func:`_region_term`)."""
     theta_kernel = theta
     if slice_cfg is not None:
-        from .jax_sampling import _slice_sweep
+        from ...fitting.jax_sampling import _slice_sweep
         phys_ref = slice_cfg["phys_log_ref"]
         prepare = slice_cfg.get("prepare")
         if prepare is not None:
@@ -2048,7 +2048,7 @@ def build_tempered_preconditioners(observations, model, sps, spatial_priors=None
     the transform's argument name; its ``K`` is zero)
     """
     observations = image_observations(observations, model.pixel_grid)
-    from .jax_sampling import (estimate_gn_block_diag_imm_fast, estimate_coarse_correction,
+    from ...fitting.jax_sampling import (estimate_gn_block_diag_imm_fast, estimate_coarse_correction,
                                estimate_shared_block)
     lvl = verbosity(verbose, model)
     if shared_block == "auto":
@@ -2080,7 +2080,7 @@ def build_tempered_preconditioners(observations, model, sps, spatial_priors=None
 
 def _amplitude_map_or_none(observations, model, sps, amplitude, amplitude_kwargs, lvl):
     """The beta = 1 amplitude map for ``amplitude`` ("auto"/True/False), or None."""
-    from ..models.amplitude_map import build_amplitude_map
+    from ...models.amplitude_map import build_amplitude_map
     if not amplitude:
         return None
     amap = build_amplitude_map(observations, model, sps, beta=1.0, verbose=lvl >= 1,
@@ -2109,8 +2109,8 @@ def _report_band(b, t0, cc, sc, extra=""):
 def _split_continuity(model, spatial_priors, names):
     """``(kept, moved)``: the spatial priors without the continuity terms of
     the maps ``names``, and those terms as their own ContinuityPriors."""
-    from .prior_draws import _is_a
-    from ..priors.continuity_prior import ContinuityPrior
+    from ...fitting.prior_draws import _is_a
+    from ...priors.continuity_prior import ContinuityPrior
     names = [str(n) for n in names]
     if not names:
         raise ValueError("reference['tempered_continuity']: name at least one map")
@@ -2151,9 +2151,9 @@ def _scene_reference(model, spatial_priors, reference):
     against its box, whose box-truncated draws by rejection do not finish
     (e.g. a per-pixel AGN luminosity map). The posterior is unchanged.
     """
-    from .prior_draws import _exact_prior_plan, _continuity_precision, _is_a
-    from ..priors.continuity_prior import ContinuityPrior
-    from ..priors.radial_prior import RadialDecayPrior
+    from ...fitting.prior_draws import _exact_prior_plan, _continuity_precision, _is_a
+    from ...priors.continuity_prior import ContinuityPrior
+    from ...priors.radial_prior import RadialDecayPrior
     if isinstance(reference, dict):
         unknown = sorted(set(reference) - {"tempered_continuity"})
         if unknown:
@@ -2204,7 +2204,7 @@ def _slice_tables(model, sps, phys, R, patterns):
     per slice sweep instead of once per trial. Empty when the model has no
     conditional emulator terms or a pattern moves a shared parameter."""
     import dataclasses
-    from ..models.amplitude_map import _EmulatorWithTables
+    from ...models.amplitude_map import _EmulatorWithTables
     cfm = getattr(model, "_combined_filter_matrix", None)
     emu = getattr(cfm, "emulator", None)
     if emu is None or not any(t.get("conditional") for t in emu.terms):
@@ -2231,9 +2231,9 @@ def _scene_target(observations, model, sps, spatial_priors, preconditioners,
                   slice_max_steps=8, regions=None, verbose=None):
     """The :func:`replica_exchange` target of a scene model, and the result
     extras (reference description, preconditioners, reference point)."""
-    from .prior_draws import draw_exact_prior
-    from .diagnostics import summary_matrix
-    from .jax_sampling import _physical_move_box, make_slice_patterns
+    from ...fitting.prior_draws import draw_exact_prior
+    from ...fitting.diagnostics import summary_matrix
+    from ...fitting.jax_sampling import _physical_move_box, make_slice_patterns
     lvl = verbosity(verbose, model)
     theta_ref = np.asarray(model.theta, dtype=float)
     q_priors, omitted, ref_desc = _scene_reference(model, spatial_priors, reference)
@@ -2387,7 +2387,7 @@ def _target_key(observations, model, sps, spatial_priors, preconditioners, setti
     preconditioners and emulator (:mod:`spased.utils.fingerprint`), dtype and
     settings. A changed flux, mask, PSF, prior or fixed value gives a new key,
     whether the object was edited in place or replaced."""
-    from ..utils.fingerprint import (fingerprint, model_fingerprint, observations_fingerprint,
+    from ...utils.fingerprint import (fingerprint, model_fingerprint, observations_fingerprint,
                                      components_fingerprint)
     key = (model_fingerprint(model, include_state=True),
            observations_fingerprint(observations), components_fingerprint(sps),
@@ -2407,7 +2407,7 @@ def _cached_scene_target(observations, model, sps, priors_arg, spatial_priors,
     call in this session when it was built from the same objects and
     settings. ``priors_arg``: the spatial priors as passed (the key compares
     objects); ``spatial_priors``: as a prior set."""
-    from ..utils.fingerprint import fingerprint
+    from ...utils.fingerprint import fingerprint
     simple = lambda x: x if x is None or isinstance(x, (str, bool)) else ("content", fingerprint(x))
     settings = (tuple(float(b) for b in precondition_betas), simple(reference), simple(slice_moves),
                 int(slice_patterns_per_sweep), float(slice_width), int(slice_max_steps),
@@ -2512,7 +2512,7 @@ def run_replica_exchange(observations, model, sps, spatial_priors=None,
         ``preconditioners`` and ``theta_ref``.
     """
     observations = image_observations(observations, model.pixel_grid)
-    from .prior_draws import _as_prior_set
+    from ...fitting.prior_draws import _as_prior_set
     call_start = time.time()
     lvl = verbosity(verbose, model)
     if not (isinstance(reference, str) and reference in ("auto", "prior")):
@@ -2904,7 +2904,7 @@ def pt_report(result, verbose=True):
         (medians of the largest standardized change), ``exploration_unresolved``,
         ``unresolved_reasons``.
     """
-    from .diagnostics import _ess
+    from ...fitting.diagnostics import _ess
     betas = np.asarray(result["betas"])
     rej = np.asarray(result.get("rejection", np.full(len(betas) - 1, np.nan)))
     S1 = np.asarray(result.get("top_summaries", np.zeros((0, 0))), dtype=float)
@@ -3011,7 +3011,7 @@ def compare_pt_runs(results, burn=0, rhat_threshold=1.01, n_show=8, verbose=True
         ``rhat`` (n_summ,), ``names``, ``run_means`` (n_runs, n_summ),
         ``max_rhat`` and ``agree`` (``max_rhat <= rhat_threshold``).
     """
-    from .diagnostics import split_rhat
+    from ...fitting.diagnostics import split_rhat
     S = [np.asarray(r["top_summaries"], dtype=float)[int(burn):] for r in results]
     n = min(len(s) for s in S)
     S = np.stack([s[:n] for s in S])                    # (runs, n, n_summ)
@@ -3046,7 +3046,7 @@ def pt_emulator_check(result, model, observations, sm, emu, batch_size=8, verbos
         ``emulator_log_weights`` result for the ``beta = 1`` draws).
     """
     observations = image_observations(observations, model.pixel_grid)
-    from ..models.photometry_emulator import emulator_log_weights
+    from ...models.photometry_emulator import emulator_log_weights
     betas = np.asarray(result["betas"])
     out = {"sd_tempered": np.full(len(betas), np.nan)}
     snaps = np.asarray(result.get("ladder_samples", np.zeros((0,))))

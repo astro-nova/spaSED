@@ -1,31 +1,29 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
+"""Figures and tables of spaSED.
 
-from . import sed
+- :mod:`.observations`: :func:`plot_observations` (images in AB magnitude and S/N, PSF ellipses), :func:`plot_psfs`.
+- :mod:`.images`: :func:`plot_maps` (parameter maps), :func:`plot_model_images` (data, intrinsic and observed model,
+  residuals per band).
+- :mod:`.sed`: every SED figure (:func:`~.sed.plot_sed`, :func:`~.sed.plot_sed_breakdown`,
+  :func:`~.sed.plot_observed_sed`, :func:`~.sed.plot_sed_fit`).
+- :mod:`.samples`: :func:`plot_corner`, :func:`plot_traces`, :func:`plot_pairs`, :func:`plot_stability`.
+- :mod:`.diagnostics`: :func:`plot_emulator_histograms`, :func:`plot_ladder`, :func:`plot_rounds`.
+- :mod:`.tables`: :func:`parameter_table`, :func:`model_summary`.
 
-__all__ = ["sed", "pretty"]
+Every function returns its figure (or table) and never changes the objects it plots; ``show`` displays a table
+or figure in Jupyter.
+"""
 
+from . import observations, images, sed, samples, diagnostics, tables
+from ._common import show
+from .observations import plot_observations, plot_psfs
+from .images import plot_maps, plot_model_images
+from .sed import plot_sed, plot_sed_breakdown, plot_observed_sed, plot_sed_fit
+from .samples import plot_corner, plot_traces, plot_pairs, plot_stability
+from .diagnostics import plot_emulator_histograms, plot_ladder, plot_rounds
+from .tables import parameter_table, model_summary
 
-# nice labels for things
-pretty = {"logzsol": r"$\log (Z_{\star}/Z_{\odot})$",
-          "logmass": r"$\log {\rm M}_{\star, {\rm formed}}$",
-          "gas_logu": r"${\rm U}_{\rm neb}$",
-          "gas_logz": r"$\log (Z_{\neb}/Z_{\odot})$",
-          "dust2": r"$\tau_{\rm V}$",
-          "av": r"${\rm A}_{\rm V, diffuse}$",
-          "av_bc": r"${\rm A}_{\rm V, young}$",
-          "dust_index": r"$\Gamma_{\rm dust}$",
-          "igm_factor": r"${\rm f}_{\rm IGM}$",
-          "duste_umin": r"$U_{\rm min, dust}$",
-          "duste_qpah": r"$Q_{\rm PAH}$",
-          "duste_gamma": r"$\gamma_{\rm dust}$",
-          "log_fagn": r"$\log({\rm f}_{\rm AGN})$",
-          "agn_tau": r"$\tau_{\rm AGN}$",
-          "mwa": r"$\langle t_{\star} \rangle_M$ (Gyr)",
-          "ssfr": r"$\log ({\rm sSFR})$ $({\rm yr}^{-1})$",
-          "logsfr": r'$\log({\rm SFR})$ $({\rm M}_{\odot}/{\rm yr}$)',
-          "tau": r"$\tau$ (Gyr)",
-          "logtau": r"$\log(\tau)$ (Gyr)",
-          "tage": r"Age (Gyr)",
-          "ageprime": r"Age/$\tau$",
-          "sigma_smooth": r"$\sigma_v$ (km/s)"}
+__all__ = ["observations", "images", "sed", "samples", "diagnostics", "tables", "show",
+           "plot_observations", "plot_psfs", "plot_maps", "plot_model_images",
+           "plot_sed", "plot_sed_breakdown", "plot_observed_sed", "plot_sed_fit",
+           "plot_corner", "plot_traces", "plot_pairs", "plot_stability",
+           "plot_emulator_histograms", "plot_ladder", "plot_rounds", "parameter_table", "model_summary"]

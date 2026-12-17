@@ -16,12 +16,16 @@ free-energy differences between metastable states.
 gates.** [todo/history.md](todo/history.md) records the experiments;
 [scripts/cells/README.md](scripts/cells/README.md) indexes active tools and completed
 cells. Archived plans, investigations and the local-fitting recipe below are
-background, not competing next steps.
+background, not competing next steps. **Avoid reading history entirely -- search for the terms that are relevant instead.**
 
 Keep exact prior draws, the emulator, amplitude-map coordinates, HMC with an adapted
 metric and collective slices as the baseline building blocks. The global sampler stays
-open until one works well (user, 2026-11-17). SMC is being explored. The six-stage
-pipeline still runs NRPT and becomes SMC-only before the AGN-host rerun. Experiment
+open until one works well (user, 2026-11-17). The workflow (`spased.fitting`: prepare_model,
+fit_integrated, initialize_model, warmup, fit) runs physical-coordinate NRPT
+(`spased.inference.nrpt`) through a sampler-agnostic backend interface (user, 2026-12-17;
+design `todo/pipeline_redesign.md`); SMC is parked. The development copies
+(`spased/dev/nrpt_physical.py`, `physical_kernel.py`, `scalable_metric.py`) stay for experiments
+and their tests; change them first, port to `spased/inference` once adopted. Experiment
 status, the current hypothesis and the queue live only in the plan.
 
 Plan maintenance (user rule, 2026-10-15): keep `todo/new_plan.md` a concise current
@@ -46,7 +50,7 @@ Persistent rules:
     cutoffs, tolerances, gate thresholds) is either derived automatically by the procedure from
     the run itself, or a general default the user has explicitly confirmed. User-facing choices
     (e.g. ESS target, number of seeds) are config entries with a sourced default, recorded per run. When proposing one,
-    state where it comes from. Existing values in `sampling.default.yaml` and the cells don't count
+    state where it comes from. Existing values in `inference.default.yaml` and the cells don't count
     as confirmed just because they exist; check where they came from before relying on them.
   - **No transfer of tuning between images.** A value found or tuned on one image (e.g. SB's chain
     length 20 → 40 at β 0.012, set from the AGN host's β 0.015–0.025 transition) is not a setting
@@ -204,58 +208,56 @@ spased/
   likelihood/
     noise_model.py          # NoiseModel (kept so pickled observations with the old default load)
     image_noise.py          # IndependentGaussian (the scene likelihood's image noise model), image_noise(obs)
-  fitting/                  # production API (spased.fitting exports only this; experiments: spased/dev/)
-    stages.py               # the six public stage calls (exported from spased.fitting): prepare_model,
-                            # fit_integrated, initialize_model, warmup, explore, sample (+ optimize_model);
-                            # content fingerprints decide reuse / continuation / new revision
+  fitting/                  # the workflow (spased.fitting exports it; experiments: spased/dev/)
+    stages.py               # the five stage calls: prepare_model (+ preflight: the sampler's reference),
+                            # fit_integrated, initialize_model (refine "amplitudes" | "joint" | False; every start
+                            # kept, best_start), warmup (backend adapts and freezes; per run in workdir/runs/<run>),
+                            # fit (production; more n_production extends; rerun restarts from the freeze);
+                            # (+ optimize_model); content fingerprints decide reuse / continuation / new revision
                             # (earlier outputs -> workdir/revisions/); budgets; assessments
-    config.py               # BasicConfig (notebook), SamplingConfig (spased/config/sampling.default.yaml:
-                            # every numerical choice; unknown keys/types refused), PipelineConfig
-    results.py              # Result parent + ModelResult ... FitResult: reports, checks, save/load,
-                            # shared plots that check what the result holds (point / posterior)
-    engine.py               # Engine: stages 4-6 (warmup, exploration ladder + discovery lanes, kinetic
-                            # sets, heating/confirmation lanes, tree / frozen regions, anchors +
-                            # restricted ladders, region weights or an explicit incomplete result);
-                            # reads states from the per-sweep store
-    storage.py              # SampleStore: every completed sweep (all slots) appended to the stage HDF5,
-                            # duplicate-free resume, disk pause; read_run / read_refs / read_top
-    quantities.py           # report quantities with explicit definitions (mass formed, SFR_100, ...)
+    config.py               # ScienceConfig (what is fitted/reported), InferenceConfig
+                            # (spased/config/inference.default.yaml: every numerical choice with its source; the
+                            # seed), ExecutionConfig (workdir, budgets, cadence, memory: never fingerprinted),
+                            # FitConfig; from_legacy converts pre-2026-12-17 PipelineConfigs (stage 1-3
+                            # fingerprints unchanged)
+    results.py              # Result parent + ModelResult (model_summary, preflight) ... WarmupResult (rounds,
+                            # warmup traces, ladder) and FitResult (samples() -> SampleSet, quantity_table, export);
+                            # compare_runs (never pools); load_result converts old configs on load
+    assessment.py           # per quantity: median, 16-84%, tau by three estimators, ESS from the largest,
+                            # resolved or not (spased.inference.autocorr.RESOLUTION_RULE); no quality labels
+    storage.py              # HDF5 helpers (write_tree / read_tree); SampleStore (the old pipeline's store)
+    quantities.py           # named quantities with explicit definitions (mass formed, SFR_100, mw_age,
+                            # pixel_mean, ...): the sampler's per-sweep records and the reports use the same ones
     integrated.py           # integrated photometry (footprint overlap, floor once), one-zone model + prior
                             # mapping, run_nested (dynesty, own priors, weighted samples kept),
                             # select_best_fit / select_representatives, lift (validated), fit_amplitudes
-    msm.py                  # TICA, microstates, reversible MSM, PCCA; kinetic_sets (gap rule, one set allowed)
-    hierarchy.py            # LDA/QDA, held-out by lane, committed crossings, build_tree, BAR / ladder_sum,
-                            # gates, leaf_log_z, combine_weights
-    production.py           # PRODUCTION_SETTINGS (the measured baseline: HMC, NUTS-calibrated length x 0.25,
-                            # low-rank per-slot metric, independence proposals, slices, adaptive ladder),
-                            # run_production_ladder (run_replica_exchange with them; refuses dev options;
-                            # attaches a manifest), sampler_manifest (target, coordinate stack, warmup,
-                            # frozen kernel, ladder, diagnostics); work order: todo/cleanup_review.md
-    jax_pt.py               # adaptive non-reversible replica exchange (the pipeline's current sampler;
-                            # sampler choice open, SMC explored in spased/dev/jax_smc2.py):
-                            # replica_exchange (generic core: first ladder from reweighted reference
-                            # draws, whole-call time budget, exact stop/resume in warmup and production,
-                            # per-sweep records incl. local vs swap movement, independence proposals;
-                            # local_kernel "hmc" (production; lengths from NUTS calibration sweeps),
-                            # "nuts", "mams"; metric "diag"|"lowrank" per slot (_fit_metric) as a linear
-                            # map outside the kernels; shared_kernel: one compiled kernel for all bands;
-                            # exchange=False + fixed_temperature_start: fixed-beta lanes from stored
-                            # states; region=: a frozen region (region_constraint: LDA/QDA on
-                            # summaries + V) restricting every slot >= 1 (restricted ladders for
-                            # hierarchical weights); DRIVER_REVISION in result settings),
-                            # run_replica_exchange (scene target: reference q = exact prior or prior minus
-                            # unsampleable spatial priors; keeps target + compiled kernels for later calls,
-                            # clear_kernel_cache() after editing model code), build_tempered_preconditioners
-                            # (Gauss-Newton curvature, amplitude map; shared block K = 0), pt_report,
-                            # project_pt_cost, pt_feasibility, compare_pt_runs, pt_emulator_check.
-                            # No development hooks (retired 2026-10-16; dev/jax_pt_dev.py has them)
+                            # (shared=True: joint refinement)
     prior_draws.py          # exact joint prior draws (draw_exact_prior, _exact_prior_plan): uniform shared
                             # params, box-truncated continuity maps (DCT rejection), radial maps; _as_prior_set
     jax_sampling.py         # MAP (run_jax_optimize, run_multistart_optimize), prepare_sampling,
                             # IMM estimators (diag/block/GN), shared block, coarse correction, assess,
                             # slice patterns and slice sweeps, run_jax_nuts
     diagnostics.py          # profile_forward_model, diagnose_posterior, compare_chains, split_rhat,
-                            # summary_matrix (regional-mean summaries used by the driver)
+                            # summary_matrix (regional-mean summaries used by the samplers)
+  inference/                # the workflow's samplers and their machinery (copies of the dev modules, 2026-12-17)
+    target.py               # Target (dict + documented keys), make_target, scene_target(model, obs, reference_theta,
+                            # tempered_continuity=, quantities=): exact reference, V, move box, collective
+                            # directions, metric parts + scalable structure, summaries, named quantities,
+                            # fingerprint parts (= the dev target's, so dev runs' identities match)
+    nrpt.py                 # NRPT with the physical kernel (= dev nrpt_physical VERSION 2026-11-25a, same chain):
+                            # records outside the checkpoint (<run>.records.h5), stop_at_freeze, named quantities
+                            # recorded per rung and sweep (Q), execution settings may change on resume,
+                            # fixed-beta identity by content (run_digest, starts sha); dev checkpoints read only
+    physical_kernel.py, scalable_metric.py   # copies of the dev modules (SamplerStop for SMCStop)
+    records.py              # RecordStore (HDF5 streams + blobs, truncate to the checkpoint's counts), MemoryRecords
+    backends.py             # SamplerBackend (the workflow's interface), NRPTBackend, register_backend
+    samples.py              # SampleSet (states, weights, per-sweep traces, provenance)
+    ladder.py, tuning.py, autocorr.py, errors.py   # ladders / fronts, Buchholz pilot rule, tau estimators
+                            # + assess_trace, SamplerStop (numpy only, testable without JAX)
+  plotting/                 # observations (plot_observations, plot_psfs), images (plot_maps, plot_model_images),
+                            # sed, samples (plot_corner, plot_traces, plot_pairs, plot_stability), diagnostics
+                            # (plot_emulator_histograms, plot_ladder, plot_rounds), tables (parameter_table,
+                            # model_summary), _common (show, extents)
   dev/                      # experimental code, not in the production path (importable for the cells;
                             # smc_mutation.py: standalone waste-free SMC + adaptive HMC, no NRPT driver
                             # (design todo/smc_standalone_design.md; baseline default, extensions behind switches, e.g.
@@ -272,6 +274,10 @@ spased/
     nrpt_physical.py        # NRPT with the shared physical kernel (todo/nrpt_shared_kernel.md): exact prior draw
                             # at beta 0, DEO swaps, doubling warmup rounds (N = ceil(2 Lambda) + 1, per-rung M1 metric
                             # from online moments, Buchholz pilot rule per rung), frozen production, exact resume
+                            # (the development copy; the workflow's is spased/inference/nrpt.py)
+    regional/               # the old six-stage pipeline, frozen 2026-12-17: jax_pt (replica-exchange driver),
+                            # engine, msm, hierarchy, production, and frozen copies of the old stages / results /
+                            # config (+ sampling.default.yaml); its load_result reads old six-stage workdirs
     jax_pt_dev.py           # frozen copy of the driver at revision 2026-10-16a WITH the hooks:
                             # transport=, bias= (umbrella windows), extra_move=, MAMS, hmc_length=
                             # "adapt", metric_pool, reestimate= / reestimate_preconditioners,
@@ -340,7 +346,7 @@ Converting the former dimensionless `lambda` (2026-09-26 to 2026-10-21; measured
 
 - **Mask convention**: `True` = excluded pixel everywhere (`ObservationSet.mask(name)`, `ImageObservation.mask`, `fit_sersic_2d(mask=)`); `ImageObservation.good` (= `~mask`) selects the pixels the likelihood uses. Until 2026-12-09 `ImageObservation.mask` was stored inverted (Prospector's convention); older pickles are converted on load (`__setstate__`).
 - **Flux units**: maggies throughout. `ObservationSet.add_band(flux_unit=...)` converts once (counts and counts/s need the AB `zeropoint`); `ImageObservation` keeps the pre-floor uncertainty (`input_uncertainty()`) so the error floor is applied once.
-- **Pipeline workdir**: `01_model.h5` … `06_sampling.h5` (stage records + every sampling step), `restart/` (pickled results, engine state, driver checkpoints, emulator), `revisions/`, `basic.resolved.yaml`, `sampling.resolved.yaml`.
+- **Workdir**: `01_model.h5` … `03_initialization.h5` (+ `restart/`: pickled results, emulator, `time_used.json`), `runs/<run>/` (`nrpt.pkl` checkpoint, `nrpt.records.h5`, `frozen.pkl`, `04_warmup.h5`, `05_fit.h5`, result pickles), `revisions/`, `science.resolved.yaml`, `inference.resolved.yaml`, `execution.resolved.yaml`.
 - **PSF**: Provided on observation pixel scale (optionally supersampled). Rescaled to model grid internally by `ImageObservation.__init__`.
 - **Resampling**: exact flux-conserving area-overlap matrices (`Wy @ image @ Wx.T`, built in `prepare_obs` from `image_geometry.py`), or a block sum when the ratio is an integer. Model and observation footprints must match unless `allow_partial_overlap=True`.
 - **Spectral-model units**: continuum channels are ln L_nu [Lsun/Hz], absolute (mass applied); lines are L [Lsun]. F_nu = L_nu Lsun (1+z)/(4 pi d_L^2); line flux = L Lsun/(4 pi d_L^2). In `jax_scene_model.py` the continuum goes through the normalized photon-counting filter weights and lines through `_line_filter_matrix` (delta functions).
@@ -353,7 +359,7 @@ python -m pytest tests/
 
 Tests marked `@pytest.mark.slow` (minutes each, e.g. full SMC runs) are skipped unless `--run-slow` (`tests/conftest.py`); run them only when the code they cover changed.
 
-The suite covers only the sampler code still under development: `test_pipeline.py` (msm/hierarchy known answers; config and sample-store checks; the six stages end to end on the toy scene with resume), `test_replica_exchange.py` (NRPT driver, production configuration: HMC + low-rank metric + slice moves; toy targets with known answers, exact stop/resume, scene smoke tests, `run_production_ladder` + manifest) and `test_slice_moves.py`, and `test_scene_prediction.py` (`Model.predict_scene` / `ScenePrediction` against the forward model on a toy scene with a real PSF and coarser observed pixels: fine and observed-pixel images, pixel and photutils-aperture sums, masks, totals only, dust-free spectra = a dust2 = 0 prediction, ObservationSet input, the SED plots); `tests/dev/` tests the development modules against `spased.dev.jax_pt_dev`: `test_pt_dev.py` (shared slices, pooled metric, extra moves, block regularization), `test_simulated_tempering.py` (NRST), `test_umbrella.py` (bias hook, MBAR, umbrella analysis), `test_smc_standalone.py` (standalone waste-free SMC + adaptive HMC: estimators, pretuning, kernel, known-answer runs, fresh-target resume; no NRPT). `test_physical_kernel.py` (the shared physical-coordinate kernel: shear exactness, per-chain metrics, the metric in shear coordinates, a curved-wall known answer; the adaptive shear strength: exact map for any s, the estimator against known slopes, zero strength = the no-shear kernel, known answers with an adaptive strength incl. a spatial nuisance field (slow)). `test_nrpt_physical.py` (NRPT with the shared kernel: DEO swaps, round-trip counting, a linear-Gaussian known answer, exact stop / resume). `test_scalable_metric.py` (the scalable metric against dense references: lifting, matrix-free H0, coloured probing, exact operations, the collective correction vs the dense block replacement, β = 0, the contrast check, the kernel with structured ops, the scene adapter). `test_qsogen_agn.py` (QSOGenAGN against unmodified QSOGen, V1/V2 of todo/qsogen_integration.md; skipped unless `QSOGEN_DIR` points at a QSOGen checkout). Tests of finished or abandoned functionality (spectral modules, FSPS parity, emulator, amplitude map, scene contracts, upstream 1D Prospector, transport, SMC, compensated moves, shared coupling) were removed on 2026-10-09 and live in git history (commit `c7e99de`); restore one with `git show c7e99de:tests/<file>` when that code changes again. Built tables live in `$SPASED_DATA` (default `~/.spased`): `python scripts/build_spased_data.py prospector-alpha --zred <z>`. `sedpy` on PyPI is a different package; install `astro-sedpy`.
+The suite covers only the sampler code still under development: `test_pipeline.py` (configuration layers and legacy conversion, revisions, stage-3 starts, the five stages end to end on the toy scene (`tests/toy_scene.py`) with resume, extension, rerun from the freeze, a second run and compare_runs), `tests/inference/` (`test_nrpt.py`: the workflow's NRPT runs the same chain as the dev driver, records outside the checkpoint, stop at freeze, extension, execution settings on resume, fixed-beta identity; `test_numpy_parts.py`: records, tau / resolution rule, ladder, pilot rule, SampleSet, no JAX) and `test_slice_moves.py`, `tests/mock_quasar/test_description.py` (the mock's description and manifest match the generator; numpy only), and `test_scene_prediction.py` (`Model.predict_scene` / `ScenePrediction` against the forward model on a toy scene with a real PSF and coarser observed pixels: fine and observed-pixel images, pixel and photutils-aperture sums, masks, totals only, dust-free spectra = a dust2 = 0 prediction, ObservationSet input, the SED plots); `tests/dev/` tests the development modules against `spased.dev.jax_pt_dev`, and the frozen six-stage pipeline (`test_regional_pipeline.py`, `test_replica_exchange.py`): `test_pt_dev.py` (shared slices, pooled metric, extra moves, block regularization), `test_simulated_tempering.py` (NRST), `test_umbrella.py` (bias hook, MBAR, umbrella analysis), `test_smc_standalone.py` (standalone waste-free SMC + adaptive HMC: estimators, pretuning, kernel, known-answer runs, fresh-target resume; no NRPT). `test_physical_kernel.py` (the shared physical-coordinate kernel: shear exactness, per-chain metrics, the metric in shear coordinates, a curved-wall known answer; the adaptive shear strength: exact map for any s, the estimator against known slopes, zero strength = the no-shear kernel, known answers with an adaptive strength incl. a spatial nuisance field (slow)). `test_nrpt_physical.py` (NRPT with the shared kernel: DEO swaps, round-trip counting, a linear-Gaussian known answer, exact stop / resume). `test_scalable_metric.py` (the scalable metric against dense references: lifting, matrix-free H0, coloured probing, exact operations, the collective correction vs the dense block replacement, β = 0, the contrast check, the kernel with structured ops, the scene adapter). `test_qsogen_agn.py` (QSOGenAGN against unmodified QSOGen, V1/V2 of todo/qsogen_integration.md; skipped unless `QSOGEN_DIR` points at a QSOGen checkout). Tests of finished or abandoned functionality (spectral modules, FSPS parity, emulator, amplitude map, scene contracts, upstream 1D Prospector, transport, SMC, compensated moves, shared coupling) were removed on 2026-10-09 and live in git history (commit `c7e99de`); restore one with `git show c7e99de:tests/<file>` when that code changes again. Built tables live in `$SPASED_DATA` (default `~/.spased`): `python scripts/build_spased_data.py prospector-alpha --zred <z>`. `sedpy` on PyPI is a different package; install `astro-sedpy`.
 
 ## Dependencies
 

@@ -17,10 +17,10 @@ exchanges between adjacent ones. Even and odd sweeps use alternating pairs
 acceptance ratio :math:`(\beta_j-\beta_i)(V_i-V_j)`. Closely spaced
 temperatures help where neighbouring distributions have little overlap.
 
-The six-stage sampler
----------------------
+The old six-stage sampler (frozen)
+----------------------------------
 
-``spased.fitting.warmup`` builds Gauss–Newton preconditioners around the
+Until 2026-12-17 ``warmup`` built Gauss–Newton preconditioners around the
 spatial starting scene at several temperatures. Per-pixel blocks describe
 local correlations and a coarse-grid correction describes smooth changes
 across the image. A rung uses the coordinate transform for its temperature
@@ -29,7 +29,9 @@ or ``"diag"`` to learn a scale for each coordinate at each rung. The
 default, ``"lowrank"``, also learns up to 16 correlated directions from
 the rung's recent states and gradients during warmup. The learned metric
 stays with its temperature as replicas move through it. These settings
-live in ``sampling.default.yaml`` under ``preconditioners`` and ``kernel``.
+lived in ``sampling.default.yaml`` under ``preconditioners`` and ``kernel``; the code and its configuration are
+frozen in :py:mod:`spased.dev.regional`. The workflow's sampler is NRPT with the physical kernel
+(:doc:`/guide/fitting/nrpt`).
 
 The local move is fixed-length Hamiltonian Monte Carlo (HMC). Warmup uses
 NUTS trajectories to calibrate integration lengths and tunes the step sizes.

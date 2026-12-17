@@ -3,8 +3,20 @@ experiments and are not part of the production pipeline
 (``todo/cleanup_review.md``; results in ``todo/history.md``).
 
 Kept importable for the experiment cells (``scripts/cells``) and for
-revisiting under the conditions recorded in the plan. The production
-package (:mod:`spased.fitting`) never imports from here.
+revisiting under the conditions recorded in the plan. The workflow
+(:mod:`spased.fitting`, :mod:`spased.inference`) never imports from here,
+except to read configurations saved before 2026-12-17
+(:mod:`.regional.config`).
+
+- :mod:`.nrpt_physical`, :mod:`.physical_kernel`, :mod:`.scalable_metric`:
+  the development copies of NRPT with the physical kernel and its metric.
+  The workflow's copies are :mod:`spased.inference.nrpt`,
+  :mod:`spased.inference.physical_kernel` and
+  :mod:`spased.inference.scalable_metric` (same sampling, records outside
+  the checkpoint); experiments (e.g. todo/12_17_plan.md) change these first.
+- :mod:`.regional`: the old six-stage pipeline's regional sampler and its
+  stages 4-6, frozen on 2026-12-17 (replica-exchange driver ``jax_pt``,
+  ``engine``, ``msm``, ``hierarchy``, ``production``).
 
 - :mod:`.jax_pt_dev`: the replica-exchange driver with its development hooks
   (frozen copy of revision 2026-10-16a): transport swaps, CV restraints

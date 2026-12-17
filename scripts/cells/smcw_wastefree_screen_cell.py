@@ -13,7 +13,7 @@ import contextlib, io, json, os, pickle, resource, time
 import numpy as np
 import jax
 from spased.dev import jax_smc2 as smc
-from spased.fitting.production import run_production_ladder
+from spased.dev.regional.production import run_production_ladder
 try:                                            # reading P2's frozen regions (labels only)
     from spased.fitting import pipeline as pl
 except ImportError:

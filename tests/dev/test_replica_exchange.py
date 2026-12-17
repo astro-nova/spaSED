@@ -1,4 +1,4 @@
-"""Adaptive non-reversible replica exchange (spased.fitting.jax_pt).
+"""Adaptive non-reversible replica exchange of the old regional pipeline (spased.dev.regional.jax_pt).
 
 Correctness on targets with known answers: region probabilities of an
 unequal-weight bimodal posterior and of a spatially coupled field (separated
@@ -21,7 +21,7 @@ import jax.numpy as jnp
 from jax.scipy.special import logsumexp
 from scipy.stats import norm
 
-from spased.fitting.jax_pt import replica_exchange, _respace_ladder
+from spased.dev.regional.jax_pt import replica_exchange, _respace_ladder
 
 
 def _linear_band(beta, shift, scale, log_q, V):
@@ -298,7 +298,7 @@ def test_dual_averaging_restart_centred_on_adapted_step():
     """Only a first guess starts at mu = ln(10 eps): an acceptance at the
     target then gives a 10x step. Re-adaptation starts at the adapted step
     (the starting one while the average is still noisy)."""
-    from spased.fitting.jax_pt import _da_init, _da_restart, _da_update
+    from spased.dev.regional.jax_pt import _da_init, _da_restart, _da_update
     eps = np.array([0.1, 0.2])
     on = np.array([True, True])
     for factor in (10.0, 1.0):
@@ -320,7 +320,7 @@ def test_dual_averaging_restart_centred_on_adapted_step():
 def test_settled_hmc_times_skip_the_restart_transient():
     """HMC integration times use the second half of the NUTS sweeps and only
     transitions that accepted without diverging."""
-    from spased.fitting.jax_pt import _settled_hmc_times
+    from spased.dev.regional.jax_pt import _settled_hmc_times
     nl = np.array([[0, 100, 100], [0, 1, 1], [0, 50, 60], [0, 40, 1023]], float)
     tr = {"n_leapfrog": nl, "step_size": np.full((4, 3), 0.1),
           "acceptance": np.array([[np.nan, .8, .8], [np.nan, 0., 0.],
@@ -342,7 +342,7 @@ def test_fit_metric_whitens_a_correlated_gaussian():
     stretched and one squeezed direction: the diagonal + low-rank correction
     removes almost all of the anisotropy; on an isotropic target it selects
     no low-rank direction."""
-    from spased.fitting.jax_pt import _fit_metric
+    from spased.dev.regional.jax_pt import _fit_metric
     rng = np.random.default_rng(0)
     d, n = 60, 81
     D = np.exp(rng.uniform(np.log(0.3), np.log(3.0), d))
@@ -369,7 +369,7 @@ def test_fit_metric_whitens_a_correlated_gaussian():
 def test_larger_metric_rank_keeps_the_adapted_metric():
     """Continuing with a larger metric_rank pads the adapted metric with inert
     zero columns instead of starting over from the band coordinates."""
-    from spased.fitting.jax_pt import fixed_temperature_start
+    from spased.dev.regional.jax_pt import fixed_temperature_start
     d, tau = 4, 3.0
     rng = np.random.default_rng(5)
     C = 0.09 * (0.1 * np.eye(d) + 0.9 * np.ones((d, d)))
@@ -395,7 +395,7 @@ def test_larger_metric_rank_keeps_the_adapted_metric():
 
 
 def test_metric_maps_round_trip():
-    from spased.fitting.jax_pt import _metric_maps
+    from spased.dev.regional.jax_pt import _metric_maps
     rng = np.random.default_rng(1)
     d = 7
     U, _ = np.linalg.qr(rng.normal(size=(d, 3)))
@@ -431,7 +431,7 @@ def test_fixed_temperature_chains_without_exchange():
     slots' temperatures, step sizes and (matched) leapfrog counts, nothing
     swaps, and the beta = 1 chains sample the posterior; exchange=False
     refuses a run without a fixed-temperature start."""
-    from spased.fitting.jax_pt import fixed_temperature_start
+    from spased.dev.regional.jax_pt import fixed_temperature_start
     d, tau = 4, 3.0
     rng = np.random.default_rng(0)
     C = 0.09 * (0.1 * np.eye(d) + 0.9 * np.ones((d, d)))
@@ -476,7 +476,7 @@ def test_fixed_temperature_chains_without_exchange():
 def test_region_constraint_reproduces_the_discriminants():
     """region_constraint: the quadratic score keeps exactly the class an LDA /
     QDA (standardized features, as in the FR1b cells) predicts."""
-    from spased.fitting.jax_pt import region_constraint, _region_inside_np
+    from spased.dev.regional.jax_pt import region_constraint, _region_inside_np
     rng = np.random.default_rng(5)
     F = 4
     X = rng.normal(size=(500, F)) * [1.0, 2.0, 0.5, 3.0] + [0.0, 1.0, -1.0, 5.0]
@@ -507,7 +507,7 @@ def test_restricted_ladder_samples_the_region():
     mode): the beta = 1 slot samples that mode alone, swaps still happen,
     the region is inherited by a continuation, and a start outside is
     refused."""
-    from spased.fitting.jax_pt import fixed_temperature_start, region_constraint
+    from spased.dev.regional.jax_pt import fixed_temperature_start, region_constraint
     target, _, means = _bimodal_parametric_target()
     d = target["ndim"]
     kw = dict(SMALL, local_kernel="hmc", metric="lowrank")
@@ -543,7 +543,7 @@ def test_restricted_ladder_truncated_gaussian_with_slices():
     cuts, a half-space 0.3 sd inside the mean along a1 and a likelihood cut
     V > -3 (the V feature); the beta = 1 slot's moments along a1, of V and of
     theta match iid rejection draws from the truncated posterior."""
-    from spased.fitting.jax_pt import fixed_temperature_start, region_constraint
+    from spased.dev.regional.jax_pt import fixed_temperature_start, region_constraint
     d, tau = 4, 2.0
     rng = np.random.default_rng(11)
     A = rng.normal(size=(d, d))
@@ -598,7 +598,7 @@ def test_restricted_ladder_truncated_gaussian_with_slices():
 def test_batch_cost_model_separates_fixed_work():
     """Batch time with a fixed part (slice moves, potential) is not charged
     to the leapfrog steps; without a length spread all time is per-step."""
-    from spased.fitting.jax_pt import _batch_cost_model
+    from spased.dev.regional.jax_pt import _batch_cost_model
     rng = np.random.default_rng(0)
     L = rng.uniform(20, 60, 40)
     c0, c1 = _batch_cost_model(L, 0.5 + 0.01 * L + rng.normal(0, 1e-3, 40))
@@ -613,7 +613,7 @@ def test_warmup_records_and_first_ladder():
     ladder rejection comes from each round's second half, the first ladder's
     hot rungs come from reweighted reference draws, and independence
     proposals run in the hottest replicas."""
-    from spased.fitting.jax_pt import _first_ladder, _pair_rejection
+    from spased.dev.regional.jax_pt import _first_ladder, _pair_rejection
     log_q, V, sample, m, _ = _field_target(n=3)
     target = {"ndim": m, "V_theta": V, "sample_reference": sample,
               "bands": [_linear_band(1.0, np.zeros(m), np.full(m, 0.3), log_q, V)]}
@@ -643,54 +643,7 @@ def test_warmup_records_and_first_ladder():
         assert abs(_pair_rejection(Vr, a, b) - 0.3) < 0.02
 
 
-WAVE = np.logspace(2.5, 6, 400)
-NODES = np.array([-1.0, -0.5, 0.0])
-LOGAGE = np.linspace(5.5, 10.1, 40)
-
-
-def _make_scene(tmp_path, monkeypatch, spatial):
-    pytest.importorskip("sedpy")
-    from spased.spectral import data, DustAttenuation
-    from spased.spectral.base import ModelComponents
-    from spased.spectral.ssp import SSPStars
-    from spased.spectral.sfh import DelayedTauSFH
-    from spased import priors
-    from spased.models import Model, PixelGrid
-    from spased.observation.image_observation import ImageObservation
-    monkeypatch.setenv("SPASED_DATA", str(tmp_path))
-    lw = np.log10(WAVE)[None, None, :]
-    age = LOGAGE[None, :, None]
-    lnu = ((1 + 0.2 * NODES)[:, None, None]
-           * np.exp(-(lw - (3.4 + 0.12 * (age - 8.0)))**2 / 0.6)
-           * 10**(-0.4 * (age - 8.0))) * 1e-3
-    data.save_table(data.table_path("fsps_ssp", "smooth"),
-                    dict(wave=WAVE, logzsol=NODES, logage=LOGAGE, lnu=lnu,
-                         mass_surviving=np.full((3, 40), 0.8), lbol=np.ones((3, 40)),
-                         log_qh=np.full((3, 40), 45.0)),
-                    {"schema": {"name": "fsps_ssp_grid", "version": 1}, "imf_type": 1})
-    sm = ModelComponents([SSPStars("smooth", basis="ssp", sfh=DelayedTauSFH()),
-                        DustAttenuation("calzetti")])
-    shared, spatial = sm.scene_configs(
-        spatial=spatial,
-        free={"logmass": priors.TopHat(mini=6, maxi=12),
-              "tage": priors.TopHat(mini=0.1, maxi=8.0),
-              "tau": priors.TopHat(mini=0.1, maxi=10.0),
-              "logzsol": priors.TopHat(mini=-1.0, maxi=0.0),
-              "dust2": priors.TopHat(mini=0.0, maxi=2.0)},
-        init={"logmass": np.linspace(8.5, 9.5, 9), "tage": 3.0, "tau": 1.0,
-              "logzsol": -0.5, "dust2": 0.3, "zred": 0.3})
-    grid = PixelGrid(3, 3, 0.1)
-    psf = np.zeros((3, 3))
-    psf[1, 1] = 1.0
-    bands = ("sdss_g0", "sdss_r0", "sdss_i0")
-    obs = [ImageObservation(np.full((3, 3), 1e-9), np.full((3, 3), 1e-10),
-                            np.zeros((3, 3), bool), f, psf, 0.1, 0.1) for f in bands]
-    model = Model.from_configs(shared, spatial, grid, components=sm, verbose=False)
-    pred, _ = model.predict(model.theta, obs, sps=sm)
-    obs = [ImageObservation(np.asarray(p, dtype=float), 0.02 * np.asarray(p, dtype=float),
-                            np.zeros((3, 3), bool), f, psf, 0.1, 0.1)
-           for p, f in zip(pred, bands)]
-    return model, obs, sm
+from toy_scene import WAVE, NODES, LOGAGE, make_toy_scene as _make_scene  # noqa: E402
 
 
 @pytest.fixture
@@ -709,8 +662,8 @@ SCENE = dict(n_replicas=5, warmup_rounds=(4,), step_adapt_sweeps=4, batch_size=4
 
 
 def test_scene_replica_exchange_with_tempered_preconditioners(scene):
-    from spased.fitting import (run_replica_exchange, build_tempered_preconditioners,
-                                pt_report)
+    from spased.dev.regional.jax_pt import (run_replica_exchange, build_tempered_preconditioners,
+                                            pt_report)
     from spased.priors import ContinuityPrior
     model, obs, sm = scene
     priors = ContinuityPrior({"tage": 0.85, "dust2": 0.22})   # widths of the former lambda = 10
@@ -742,8 +695,8 @@ def test_scene_shared_kernel_reproduces_each_band(scene):
     """With band k's arrays, the parametric form (built with band 0's static
     parts) gives band k's own transforms, gradient and density up to a
     constant (the delta-chi2 reference point)."""
-    from spased.fitting import build_tempered_preconditioners
-    from spased.fitting.jax_pt import _scene_target
+    from spased.dev.regional.jax_pt import build_tempered_preconditioners
+    from spased.dev.regional.jax_pt import _scene_target
     from spased.fitting.prior_draws import _as_prior_set
     from spased.priors import ContinuityPrior
     model, obs, sm = scene
@@ -775,7 +728,7 @@ def test_scene_shared_kernel_reproduces_each_band(scene):
 def test_scene_reference_without_unsampleable_prior(scene):
     """A spatial prior with no exact sampler leaves the reference and is
     tempered with the likelihood instead of being dropped."""
-    from spased.fitting import run_replica_exchange
+    from spased.dev.regional.jax_pt import run_replica_exchange
     from spased.priors import ContinuityPrior, SpatialPrior
 
     class Pull(SpatialPrior):
@@ -794,7 +747,7 @@ def test_scene_reference_without_unsampleable_prior(scene):
 def test_scene_kernels_reused_across_calls(scene):
     """A continuation in the same session reuses the target and its compiled
     kernels: no group call of the continued round compiles."""
-    from spased.fitting import pt_feasibility, clear_kernel_cache
+    from spased.dev.regional.jax_pt import pt_feasibility, clear_kernel_cache
     model, obs, sm = scene
     clear_kernel_cache()
     kw = dict(rounds=(4, 4), max_replicas=6, batch_size=4, max_tree_depth=3, verbose=0)
@@ -808,7 +761,7 @@ def test_scene_kernels_reused_across_calls(scene):
 
 def test_scene_tempered_preconditioners_with_shared_block(scene_shared):
     """Free shared parameters get a dense shared block in every band."""
-    from spased.fitting import run_replica_exchange, build_tempered_preconditioners
+    from spased.dev.regional.jax_pt import run_replica_exchange, build_tempered_preconditioners
     model, obs, sm = scene_shared
     assert "tage" in model.theta_index and "tage" in model.layout.shared_names
     pcs = build_tempered_preconditioners(obs, model, sm, betas=(1.0, 0.01), patch=2,
@@ -833,8 +786,8 @@ def test_production_ladder_settings_and_manifest(scene_shared):
     """The production entry point applies PRODUCTION_SETTINGS, records
     overrides and attaches a manifest describing the coordinate stack and
     the frozen kernel; the driver no longer takes development hooks."""
-    from spased.fitting import (run_production_ladder, sampler_manifest,
-                                build_tempered_preconditioners, PRODUCTION_SETTINGS)
+    from spased.dev.regional.production import run_production_ladder, sampler_manifest, PRODUCTION_SETTINGS
+    from spased.dev.regional.jax_pt import build_tempered_preconditioners
     model, obs, sm = scene_shared
     with pytest.raises(TypeError):          # development hooks are gone from the driver
         run_production_ladder(obs, model, sm, preconditioners="identity",

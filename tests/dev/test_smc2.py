@@ -183,7 +183,7 @@ def test_lane_mutator_samples_the_requested_temperature():
     pytest.importorskip("jax")
     pytest.importorskip("blackjax")
     import jax.numpy as jnp
-    from spased.fitting.jax_pt import replica_exchange, _assign_bands
+    from spased.dev.regional.jax_pt import replica_exchange, _assign_bands
     from spased.dev.jax_smc2 import lane_mutator
     from test_replica_exchange import _linear_band, _gaussian_reference, SMALL
     d, tau, sig = 2, 3.0, 0.3
@@ -425,7 +425,7 @@ def test_lane_chain_mutator_returns_every_sweep_at_the_requested_temperature():
     pytest.importorskip("jax")
     pytest.importorskip("blackjax")
     import jax.numpy as jnp
-    from spased.fitting.jax_pt import replica_exchange, _assign_bands
+    from spased.dev.regional.jax_pt import replica_exchange, _assign_bands
     from spased.dev.jax_smc2 import lane_chain_mutator
     from test_replica_exchange import _linear_band, _gaussian_reference, SMALL
     d, tau, sig = 2, 3.0, 0.3

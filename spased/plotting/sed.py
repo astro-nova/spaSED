@@ -1,5 +1,3 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
 """SED figures: one style for every SED plot in spased.
 
 Every SED figure is drawn by one renderer from the same content, whatever it

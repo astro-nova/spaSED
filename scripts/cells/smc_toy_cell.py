@@ -17,7 +17,7 @@
 import contextlib, io, os, pickle, time
 from scipy.special import logsumexp
 from spased.dev import jax_smc2 as smc
-from spased.fitting.production import run_production_ladder
+from spased.dev.regional.production import run_production_ladder
 
 ENGINE_DIR = os.path.join(WORKDIR, "restart", "engine")
 SMC_CKPT = os.path.join(WORKDIR, "smc_wf_toy.pkl")

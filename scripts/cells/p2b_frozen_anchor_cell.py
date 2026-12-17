@@ -20,7 +20,7 @@ try:                                            # old code (commit 6d0ddb8)
     from spased.fitting import pipeline as pl
 except ImportError:                             # after the six-stage rework: frozen copy
     from spased.dev import p2_pipeline_frozen as pl
-from spased.fitting import hierarchy as H
+from spased.dev.regional import hierarchy as H
 assert hasattr(pl, "_Pipeline") and hasattr(pl, "run_scene_pipeline"), "needs the OLD pipeline (commit 6d0ddb8)"
 pipe = pl._Pipeline(obs_list, model, sm, spatial_priors, WD, None, None, None, 0)
 ST, P, D = pipe.ST, pipe.ST["partition"], pipe.ST["discovery"]

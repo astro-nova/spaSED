@@ -6,6 +6,7 @@ except ImportError:
 
 from . import models
 from . import observation
+from . import inference
 from . import fitting
 from . import sources
 from . import spectral

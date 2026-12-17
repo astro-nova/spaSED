@@ -162,3 +162,140 @@ for a_, r_, t_ in ((ax[0], r1, "arm 1: frozen"), (ax[1], r2, "arm 2: rebuilt")):
     a_.set_title(t_)
     a_.set_xlabel("sweep")
 ax[0].set_ylabel("PC1 (production sd)")
+
+# %% [X4] where do the arms go? (CPU; same namespace as [X3] and todo/qso_mock_cold_checks.py; agent 2026-12-17)
+# [X3] (2026-12-17) showed both arms drifting to +PC1: pooled quarter means arm 1 +0.13 +0.16 +0.29 +0.36, arm 2 +0.69
+# +1.25 +1.49 +1.69 (starts' mean +0.01), still rising at sweep 1024. With a drift, the quartile crossings and the
+# tau / ESS of [X3] are not speed measures. This prints, by eighth of the matched sweeps and pooled over chains:
+# PC1 (the summary proxy, as [X3]), V against production (minus [X1]'s constant offset), and the named proxy
+# quantities; then the exact quantities (shared values, log of the summed mass) and the exact PC1 at the final states,
+# which also checks the proxy; and the step distributions of both kernels.
+off_V = float(np.mean(dV)) if "dV" in globals() else 0.0                  # [X1]'s V(now) - V(run) at the starts
+V_prod = np.stack(P_n["V"])[:, N_n - 1]
+eighths = np.array_split(np.arange(n_x), 8)
+print(f"[X4] production cold rung: V sd {V_prod.std():.1f}; proxies "
+      + ", ".join(f"{nm} {Sq[:, top, j].mean():.3f} (sd {Sq[:, top, j].std():.3f})" for j, nm in enumerate(names_q)))
+for fx, lab in ((fx1, "arm 1 frozen"), (fx2, "arm 2 rebuilt")):
+    S = np.stack(fx["rec"]["S"])[:n_x].astype(np.float64)[..., cols]     # (n, C, Q), names_q order
+    z = ((((S - mu_s) / sd_s) @ e_q) - m0) / s0
+    V = np.stack(fx["rec"]["V"])[:n_x] - off_V
+    print(f"\n[X4] {lab}, by eighth of {n_x} sweeps, pooled over {C_x} chains")
+    print("  PC1 mean     " + " ".join(f"{z[b].mean():+7.2f}" for b in eighths))
+    print("  PC1 sd       " + " ".join(f"{z[b].std():7.2f}" for b in eighths))
+    print("  V - V_prod   " + " ".join(f"{V[b].mean() - V_prod.mean():+7.1f}" for b in eighths))
+    for j, nm in enumerate(names_q):
+        print(f"  {nm:>12s} " + " ".join(f"{S[b][..., j].mean():7.3f}" for b in eighths))
+    th = np.asarray(fx["theta"], np.float64)                             # final states (C, d)
+    if int(fx["sweep"]) == n_x:
+        q_end = np.column_stack([th[:, sh], log_mtot(th)])
+        pc_end = ((((q_end - mu_q) / sd_q) @ e_q) - pc_q.mean()) / pc_q.std()
+        print(f"  final states, exact PC1 (production sd): mean {pc_end.mean():+.2f}, per chain "
+              f"{np.round(pc_end, 2).tolist()}; proxy at the last sweep {np.round(z[-1], 2).tolist()}")
+        print("  final states, exact: " + ", ".join(f"{nm} {q_end[:, j].mean():.3f} (sd {q_end[:, j].std():.3f})"
+                                                  for j, nm in enumerate(names_q)))
+    else:
+        print(f"  (final states are at sweep {fx['sweep']}, not {n_x}: exact values skipped)")
+q_prod = np.column_stack([np.asarray(samples, np.float64)[:, sh], log_mtot(samples)])
+print("\n[X4] production, exact: " + ", ".join(f"{nm} {q_prod[:, j].mean():.3f} (sd {q_prod[:, j].std():.3f})"
+                                             for j, nm in enumerate(names_q)))
+fz = st_n["dist"][N_n - 1]
+for d_, lab in ((fz, "frozen"), (kr2["dist"], "rebuilt")):
+    p_ = np.asarray(d_["p"])
+    print(f"[X4] {lab} steps: E[eps] {p_ @ d_['eps']:.3g}, E[L] {p_ @ d_['L']:.1f}, E[eps L] "
+          f"{p_ @ (d_['eps'] * d_['L']):.3g}")
+
+# %% [X5] logmass morphology along PC1 (CPU, numpy / scipy; plan todo/12_17_plan.md section 1 step 2; agent 2026-12-17)
+# Needs: model (the fit's layout), samples (production cold states), and todo/qso_mock_cold_checks.py's pix, sh,
+# shared_names, mu_q, sd_q, e_q, pc_q (the exact PC1). [X5c] also reads the current X2 checkpoint. Safe beside a GPU
+# run only in a separate kernel with os.environ["JAX_PLATFORMS"] = "cpu" set before anything imports JAX.
+# Question: does the slow direction move the mass map uniformly (one level, which M1's mean coordinate already holds),
+# or does it change the map's shape broadly (a low-frequency pattern M3's extra rows could hold) or locally?
+# Per comparison: D = mean map of the upper-PC1 states - mean map of the lower-PC1 states (dex per pixel);
+# uniform shift u = spatial mean of D; residual r = D - u; RMS of r; share of |r|^2 at 2-D orthonormal DCT
+# frequencies max(ky, kx) <= K (K = 1: the 3 non-constant rows of the plan's 2 x 2 block; K = 2: the 8 of 3 x 3).
+# Time halves repeat it on disjoint data; corr(r_half1, r_half2) says whether the pattern is repeatable. Caveat:
+# production drifted along PC1 in time, so the quartiles are partly early vs late states and D can include any other
+# slow relaxation.
+from scipy.fft import dctn
+import matplotlib.pyplot as plt
+
+ny_g, nx_g = model.pixel_grid.n_y, model.pixel_grid.n_x
+lo_b, hi_b = model.layout.bounds()
+lo_m, hi_m = lo_b[pix].reshape(ny_g, nx_g), hi_b[pix].reshape(ny_g, nx_g)
+X_p = np.asarray(samples, np.float64)
+M_p = X_p[:, pix].reshape(-1, ny_g, nx_g)                                # production logmass maps (T, ny, nx)
+z_p = (pc_q - pc_q.mean()) / pc_q.std()                                  # exact PC1, production sd
+q25_p, q75_p = np.quantile(z_p, [0.25, 0.75])
+kmax_g = np.maximum(*np.meshgrid(np.arange(ny_g), np.arange(nx_g), indexing="ij"))
+K_list = list(range(1, max(ny_g, nx_g)))
+
+
+def _decompose(D):
+    u = float(D.mean())
+    r = D - u
+    c2 = dctn(r, norm="ortho") ** 2
+    tot = float(c2.sum())
+    frac = np.array([c2[kmax_g <= K].sum() / tot for K in K_list]) if tot > 0 else np.full(len(K_list), np.nan)
+    return dict(u=u, r=r, rms=float(np.sqrt(np.mean(r ** 2))), frac=frac)
+
+
+def _split(sel):
+    lo_i, hi_i = sel & (z_p <= q25_p), sel & (z_p >= q75_p)
+    out = dict(n_lo=int(lo_i.sum()), n_hi=int(hi_i.sum()))
+    if out["n_lo"] and out["n_hi"]:
+        out.update(_decompose(M_p[hi_i].mean(0) - M_p[lo_i].mean(0)))
+        out["da"] = X_p[hi_i][:, sh].mean(0) - X_p[lo_i][:, sh].mean(0)
+    return out
+
+
+T_p = len(M_p)
+blocks_p = {"all": np.ones(T_p, bool), "first half": np.arange(T_p) < T_p // 2, "second half": np.arange(T_p) >= T_p // 2}
+res_p = {k: _split(v) for k, v in blocks_p.items()}
+print(f"[X5a] production: {T_p} states; PC1 quartile levels {q25_p:+.2f} / {q75_p:+.2f} (production sd)")
+for k, o in res_p.items():
+    if "u" not in o:
+        print(f"  {k:>11s}: lower {o['n_lo']} / upper {o['n_hi']} states: an extreme is missing (inconclusive)")
+        continue
+    print(f"  {k:>11s}: lower {o['n_lo']} / upper {o['n_hi']} states; uniform shift {o['u']:+.4f} dex, residual RMS "
+          f"{o['rms']:.4f} dex (max |r| {np.abs(o['r']).max():.4f}); residual share at max(ky,kx) <= 1 / 2 / 3: "
+          + " / ".join(f"{f:.2f}" for f in o["frac"][:3]))
+    print("              shared upper - lower: " + ", ".join(f"{n} {d:+.4f}" for n, d in zip(shared_names, o["da"])))
+if all("r" in res_p[k] for k in ("first half", "second half")):
+    print(f"  residual pattern, corr(first half, second half) = "
+          f"{np.corrcoef(res_p['first half']['r'].ravel(), res_p['second half']['r'].ravel())[0, 1]:+.2f}")
+
+# [X5b] room for a uniform shift of the whole map inside the logmass bounds, per production state
+room_dn = (M_p - lo_m).reshape(T_p, -1).min(1)
+room_up = (hi_m - M_p).reshape(T_p, -1).min(1)
+print(f"[X5b] logmass bounds {np.unique(lo_m)} .. {np.unique(hi_m)}; uniform room down (dex) quantiles 0/5/50%: "
+      f"{np.quantile(room_dn, [0, 0.05, 0.5]).round(3).tolist()}; up: {np.quantile(room_up, [0, 0.05, 0.5]).round(3).tolist()}")
+
+# [X5c] arm 2's current final states against production (16 states: rough; the X2 checkpoint is written atomically)
+fx2_now = nr.load_checkpoint(os.path.join(WORKDIR, "qso_fixed_rebuilt.pkl"))
+M_2 = np.asarray(fx2_now["theta"], np.float64)[:, pix].reshape(-1, ny_g, nx_g)
+o2 = _decompose(M_2.mean(0) - M_p.mean(0))
+se_p = M_p.std(0) / np.sqrt(len(M_2))                                   # per-pixel scale if the 16 were independent
+print(f"[X5c] arm 2 at sweep {fx2_now['sweep']} ({len(M_2)} chains) - production mean: uniform shift {o2['u']:+.4f} dex, "
+      f"residual RMS {o2['rms']:.4f} dex (independent-draw noise RMS ~{np.sqrt(np.mean(se_p ** 2)):.4f}); residual "
+      f"share at max(ky,kx) <= 1 / 2 / 3: " + " / ".join(f"{f:.2f}" for f in o2["frac"][:3]))
+
+fig, ax = plt.subplots(1, 5, figsize=(20, 3.8))
+for a_, img, t_ in ((ax[0], M_p.mean(0), "production mean logmass"),
+                    (ax[1], res_p["all"].get("r"), "PC1 upper - lower, uniform removed"),
+                    (ax[2], res_p["first half"].get("r"), "first half"),
+                    (ax[3], o2["r"], "arm 2 now - production, uniform removed")):
+    if img is None:
+        a_.set_visible(False)
+        continue
+    v = np.abs(img).max() if "removed" in t_ or "half" in t_ else None
+    im = a_.imshow(img, origin="lower", cmap="RdBu_r" if v else "viridis", vmin=-v if v else None, vmax=v)
+    plt.colorbar(im, ax=a_, fraction=0.046)
+    a_.set_title(t_, fontsize=9)
+for k, o in res_p.items():
+    if "frac" in o:
+        ax[4].plot(K_list, o["frac"], marker=".", label=f"PC1, {k}")
+ax[4].plot(K_list, o2["frac"], marker=".", label="arm 2 - production")
+ax[4].set_xlabel("max(ky, kx)")
+ax[4].set_ylabel("share of residual power")
+ax[4].legend(fontsize=8)
+plt.tight_layout()

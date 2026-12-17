@@ -434,7 +434,7 @@ def test_split_continuity_moves_only_the_named_maps():
     """2026-11-26: reference={"tempered_continuity": [...]} takes those maps' widths out of their ContinuityPrior
     (the rest stays in q) and refuses names that are not free spatial maps or have no continuity prior."""
     from types import SimpleNamespace
-    from spased.fitting.jax_pt import _split_continuity
+    from spased.dev.regional.jax_pt import _split_continuity
     from spased.priors import ContinuityPrior, SpatialPriorSet
     model = SimpleNamespace(theta_index={"a": slice(0, 4), "b": slice(4, 8), "s": slice(8, 9)},
                             layout=SimpleNamespace(spatial_names=("a", "b")))
@@ -505,7 +505,7 @@ def test_scene_structure_on_the_toy_scene(tmp_path, monkeypatch):
     """The scene adapter. The toy scene has 3 bands and 5 free parameters per pixel, so without a continuity prior
     the contrasts are singular (rank <= 3 per pixel): the build must stop there, as the dense construction would
     (the known gap of an unsmoothed spatial parameter); with a continuity prior on every parameter it builds."""
-    from test_replica_exchange import _make_scene
+    from toy_scene import make_toy_scene as _make_scene
     from spased.dev.smc_mutation import _scene_metric_parts
     from spased.priors import ContinuityPrior
     from spased.fitting.prior_draws import _as_prior_set

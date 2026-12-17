@@ -40,10 +40,10 @@ import time
 
 import numpy as np
 
-from ..fitting import hierarchy as H
-from ..fitting.msm import kinetic_sets
-from ..fitting.production import run_production_ladder, sampler_manifest
-from ..fitting.jax_pt import fixed_temperature_start, region_constraint, _region_inside_np
+from .regional import hierarchy as H
+from .regional.msm import kinetic_sets
+from .regional.production import run_production_ladder, sampler_manifest
+from .regional.jax_pt import fixed_temperature_start, region_constraint, _region_inside_np
 
 __all__ = ["PIPELINE_SETTINGS", "run_scene_pipeline", "load_pipeline_result"]
 
@@ -1466,7 +1466,7 @@ def run_scene_pipeline(observations, model, sps, spatial_priors=None, workdir="p
     settings : dict, optional
         Overrides of :data:`PIPELINE_SETTINGS` (fixed at the first call).
     ladder_kwargs : dict, optional
-        Passed to every :func:`~spased.fitting.production.run_production_ladder`
+        Passed to every :func:`~spased.dev.regional.production.run_production_ladder`
         call (e.g. ``batch_size``, ``warmup_rounds``).
     time_budget : float, optional
         Seconds for this call; the pipeline stops resumably when it runs out.

@@ -29,7 +29,7 @@ def load(name):
 
 def fingerprint(theta_ref, states):
     """V (driver target), physical log prior and summaries at the states, with model.theta = theta_ref."""
-    from spased.fitting.jax_pt import _scene_target
+    from spased.dev.regional.jax_pt import _scene_target
     from spased.fitting.prior_draws import _as_prior_set
     sp = _as_prior_set(spatial_priors)                 # as run_replica_exchange does before _scene_target
     model.set_parameters(np.asarray(theta_ref, float))

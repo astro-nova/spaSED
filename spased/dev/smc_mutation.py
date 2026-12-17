@@ -29,7 +29,7 @@ and the P rule apply as published. Fixed reparameterizations (a scene's precondi
 Gauss-Newton blocks, coarse correction) only change coordinates; the Jacobian is in the band's density.
 
 **Extensions behind switches (off by default; design §4):** ``metric="structured"`` (diagonal + low rank from
-positions and gradients, :func:`spased.fitting.jax_pt._fit_metric`), ``slices=True`` (collective slice sweep after
+positions and gradients, :func:`spased.dev.regional.jax_pt._fit_metric`), ``slices=True`` (collective slice sweep after
 each HMC transition: the composition is invariant but nonreversible, so it requires ``variance="tukey_hanning"``),
 ``seed_selection="systematic"``, a fixed chain length, fixed (eps, L). Runs with any non-default switch are
 extensions, never the baseline (``SMCSettings.is_baseline``).
@@ -491,14 +491,14 @@ def scene_target(observations, model, sps, spatial_priors=None, preconditioners=
     """The target of a scene: the tempered density ``q exp(beta V)`` with q the exact joint prior (refused with
     the reason otherwise), the preconditioner bands built at ``model.theta`` (the stage-3 reference; built here
     when ``preconditioners`` is None), and the regional-mean summaries. Shared building blocks of
-    :mod:`spased.fitting.jax_pt`; no replica exchange. Slice settings are only used with ``slices=True`` (an
+    :mod:`spased.dev.regional.jax_pt`; no replica exchange. Slice settings are only used with ``slices=True`` (an
     extension; the numbers are the project's NRPT defaults and need confirmation).
 
     ``tempered_continuity`` (2026-11-26): names of maps whose ContinuityPrior moves from q into V (tempered with
     the likelihood; the posterior is unchanged). q then holds those maps independent and uniform on their boxes,
     which is exactly sampleable when the box-truncated continuity map is not (a width that is not small against the
     box). The scalable metric's prior part follows: beta x that continuity precision, plus the box's precision."""
-    from ..fitting.jax_pt import _cached_scene_target
+    from .regional.jax_pt import _cached_scene_target
     from ..fitting.prior_draws import _as_prior_set
     from ..utils.fingerprint import (fingerprint, model_fingerprint, observations_fingerprint,
                                      components_fingerprint)
@@ -618,7 +618,7 @@ def _band_index(target, beta):
 # ---------------------------------------------------------------------------
 
 def _metric_maps(sig, U, s):
-    from ..fitting.jax_pt import _metric_maps as mm
+    from .regional.jax_pt import _metric_maps as mm
     return mm(sig, U, s)
 
 
@@ -1137,7 +1137,7 @@ def _stage_metric(target, s, st, pend):
             info.update(fallback=f"collective metric not fitted (eigenvalues {lam.tolist()}); Buchholz diagonal "
                                  "used")
     if s.metric == "structured":
-        from ..fitting.jax_pt import _fit_metric
+        from .regional.jax_pt import _fit_metric
         seeds = np.unique(pend["seeds"])
         X = np.asarray(U_all, np.float64)[seeds]
         G = _batched(_compiled(target, "grad", k), [jnp.asarray(X, _float_dtype())], s.batch_size, len(X),

@@ -9,9 +9,15 @@ report never labels a fitted SFH timescale as an age or an amplitude as an
 SFR. Every fitted parameter stays in the saved output regardless of which
 quantities a report shows.
 
-- :func:`stellar_mass_formed`, :func:`mass_weighted_mean`,
+- :func:`stellar_mass_formed`, :func:`mass_weighted_mean`, :func:`pixel_mean`,
   :func:`shared_parameter`, :func:`delayed_tau_sfr`,
   :func:`delayed_tau_mass_weighted_age`, :func:`log_luminosity_sum`.
+
+The same definitions serve the samplers' per-sweep records (a target built with ``quantities=``,
+:func:`spased.inference.target.scene_target`) and the reports, so a trace and a table never measure different
+things. ``pixel_mean("logmass")`` (the mean of the pixels' log masses, the sampler's collective level) and
+``log_mass_formed`` (the log of the summed linear masses) are different quantities: never substitute one for the
+other.
 - :func:`default_quantities`: supported quantities for a model.
 - :func:`evaluate_quantities`: ``(n_states, n_quantities)`` for physical
   ``theta`` rows.
@@ -21,7 +27,7 @@ import dataclasses
 
 import numpy as np
 
-__all__ = ["Quantity", "stellar_mass_formed", "mass_weighted_mean", "shared_parameter",
+__all__ = ["Quantity", "stellar_mass_formed", "mass_weighted_mean", "pixel_mean", "shared_parameter",
            "delayed_tau_sfr", "delayed_tau_mass_weighted_age", "log_luminosity_sum",
            "default_quantities", "resolve_quantities", "evaluate_quantities", "batch_fields"]
 
@@ -113,6 +119,18 @@ def mass_weighted_mean(name, label=None, units="", description=None):
     return Quantity(f"mw_{name}", label or f"{name} (mass-weighted)", units,
                     f"{desc}: mean over model pixels weighted by each pixel's stellar mass "
                     "formed (the value itself when galaxy-wide)", f, (name, "logmass"))
+
+
+def pixel_mean(name, label=None, units="", description=None):
+    """Plain mean of a spatial parameter over the model pixels (unweighted): e.g. ``pixel_mean("logmass")``, the mean
+    of the pixels' log masses, which is the sampler's galaxy-wide level of the map, not the log of the total mass
+    (:func:`stellar_mass_formed`)."""
+    def f(fields, model):
+        return _pixels(fields[name]).mean(axis=1)
+    desc = description or name
+    return Quantity(f"mean_{name}", label or f"{name} (mean over pixels)", units,
+                    f"{desc}: unweighted mean over the model pixels (for logmass: the mean of log10 pixel masses, not "
+                    "log10 of the total mass)", f, (name,))
 
 
 def shared_parameter(name, label=None, units="", description=None):
@@ -240,14 +258,15 @@ def default_quantities(model, verbose=True):
     if not out:
         out = [shared_parameter(n) for n in lay.free_names if n in lay.shared_names][:5]
     if verbose and out:
-        print("[report] quantities (pass BasicConfig.report_quantities to choose):")
+        print("[report] quantities (pass ScienceConfig.report_quantities to choose):")
         for q in out:
             print(f"   {q.name}: {q.definition}")
     return out
 
 
 _BUILTIN = {"log_mass_formed": stellar_mass_formed, "log_sfr_100myr": lambda: delayed_tau_sfr(100.0),
-            "mw_age": delayed_tau_mass_weighted_age}
+            "mw_age": delayed_tau_mass_weighted_age,
+            "mean_logmass": lambda: pixel_mean("logmass", units="dex Msun")}
 
 
 def resolve_quantities(model, requested=None, verbose=True):
