@@ -26,7 +26,7 @@ PRIORS = {
 }
 MAPS = ("logmass", "tage", "dust2")
 SHARED_FREE = ("tau", "logzsol")
-CONTINUITY = {"logmass": 0.2731, "tage": 0.3, "dust2": 0.3}
+CONTINUITY = {"logmass": 1.0, "tage": 1.0, "dust2": 0.5}
 INIT = {"logmass": 6.0, "tage": 0.5, "dust2": 0.3, "tau": 1.0, "logzsol": -0.5}   # fractions / values; see below
 
 
