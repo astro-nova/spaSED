@@ -587,3 +587,118 @@ def test_swap_carries_per_state_records():
     nr._swap(theta, V, rep, betas, 1, np.random.default_rng(0), carry=(org,))
     np.testing.assert_array_equal(rep, [0, 2, 1])
     np.testing.assert_array_equal(org, [2, 1, 0])
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# the warmup readiness check (todo/nrpt_readiness.md, revised 2026-12-17; spased/dev/readiness.py)
+# ---------------------------------------------------------------------------------------------------------------------
+
+def _same_chain(a, b):
+    np.testing.assert_array_equal(a["betas"], b["betas"])
+    np.testing.assert_allclose(a["theta"], b["theta"], atol=1e-6)
+    np.testing.assert_allclose(np.stack(a["prod"]["V"]), np.stack(b["prod"]["V"]), rtol=1e-6, atol=1e-6)
+
+
+def test_readiness_settings_are_checked():
+    with pytest.raises(ValueError):
+        nr.NRPTSettings(readiness="maybe")
+    with pytest.raises(ValueError):
+        nr.NRPTSettings(readiness="active")                           # no calibration: refused
+    with pytest.raises(ValueError):
+        nr.NRPTSettings(readiness="active", readiness_scales={"nope": 1.0}, readiness_q=1.0)
+    with pytest.raises(ValueError):
+        nr.NRPTSettings(readiness="diagnostic", step_rule="dual_averaging", target_accept=0.9)
+    nr.NRPTSettings(readiness="active", readiness_scales={"d_mean": 1.0}, readiness_q=2.0, readiness_extra_sweeps=8)
+
+
+def test_readiness_diagnostic_records_scores_and_changes_nothing():
+    t = _linear_grid_target(tag="lin_nrpt_ready_diag")
+    s_off = _small_settings(n_rounds=5, n_production=20)
+    s_diag = _small_settings(n_rounds=5, n_production=20, readiness="diagnostic")
+    off = nr.run_nrpt(t, s_off, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    diag = nr.run_nrpt(t, s_diag, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    assert diag["status"] == "done"
+    _same_chain(off, diag)
+    rec = diag["readiness"]
+    assert len(rec) == 1 and rec[0]["decision"] == "diagnostic" and rec[0]["W"] == 16
+    assert rec[0]["build"] in rec[0]["band"] and len(diag["betas"]) - 1 in rec[0]["band"]
+    assert np.isfinite(rec[0]["T"]["d_mean"]) and np.isfinite(rec[0]["T"]["g"])
+    assert "readiness" not in off
+
+
+def test_readiness_active_ready_freezes_as_before():
+    t = _linear_grid_target(tag="lin_nrpt_ready_pass")
+    big = {k: 1e9 for k in ("d_mean", "d_var", "d_corr", "g", "h", "u", "u_growth")}
+    s_off = _small_settings(n_rounds=5, n_production=20)
+    s_act = _small_settings(n_rounds=5, n_production=20, readiness="active", readiness_scales=big, readiness_q=1.0)
+    off = nr.run_nrpt(t, s_off, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    act = nr.run_nrpt(t, s_act, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    assert act["status"] == "done"
+    assert act["readiness"][-1]["decision"] in ("ready", "information_limited")
+    _same_chain(off, act)                                              # a passing look adds no sweep
+
+
+def test_readiness_drift_rebuilds_recalibrates_spends_the_budget_and_resumes(tmp_path):
+    t = _linear_grid_target(tag="lin_nrpt_ready_drift")
+    tiny = {k: 1e-12 for k in ("d_mean", "d_var", "d_corr", "g", "h", "u", "u_growth")}   # every look: drift
+    kw = dict(n_rounds=4, n_production=8, readiness="active", readiness_scales=tiny, readiness_q=1.0)
+    n_pil = 2 ** 4 // 2
+    ck = str(tmp_path / "ready.pkl")
+    st = nr.run_nrpt(t, _small_settings(readiness_extra_sweeps=n_pil, **kw), init_theta=t["truth"]["mean"],
+                     checkpoint_path=ck, verbose=0, progress=False)
+    assert st["status"] == "warmup unresolved" and st["prod"] is None
+    rec = st["readiness"]
+    assert [r_["decision"] for r_ in rec] == ["drift", "drift"] and [r_["attempt"] for r_ in rec] == [0, 1]
+    assert rec[0]["rebuilt_from"] == "late half" and "rebuilt_from" not in rec[1]
+    assert st["readiness_extra_used"] == n_pil and st["readiness_pending"] == "drift"
+    assert [w["attempt"] for w in st["warm"]][-2:] == [0, 1]
+    assert st["rounds"][-1]["readiness_attempt"] == 0 and st["rounds"][-1]["pilot_only"]
+    assert len(st["betas"]) == len(st["rounds"][-1]["betas"])         # the ladder is kept
+    # the rebuilt slot's source is the late half's moments, not the old source
+    slot = rec[0]["slot"]
+    snap = nr.load_checkpoint(ck)
+    assert snap["sources"][slot][0] == "moments"
+    # the same budget: nothing to continue
+    st2 = nr.run_nrpt(t, _small_settings(readiness_extra_sweeps=n_pil, **kw), init_theta=t["truth"]["mean"],
+                      checkpoint_path=ck, verbose=0, progress=False)
+    assert st2["status"] == "warmup unresolved" and len(st2["readiness"]) == 2
+    # a larger budget continues the pending rebuild: one more recalibration pilot and look
+    st3 = nr.run_nrpt(t, _small_settings(readiness_extra_sweeps=2 * n_pil, **kw), init_theta=t["truth"]["mean"],
+                      checkpoint_path=ck, verbose=0, progress=False)
+    assert st3["status"] == "warmup unresolved" and len(st3["readiness"]) == 3
+    assert st3["readiness_extra_used"] == 2 * n_pil and st3["readiness"][1]["rebuilt_from"] == "late half"
+    assert any(c.get("setting") == "readiness_extra_sweeps" for c in st3["length_changes"])
+
+
+def test_readiness_recalibration_stops_and_resumes_exactly(tmp_path):
+    t = _linear_grid_target(tag="lin_nrpt_ready_resume")
+    tiny = {k: 1e-12 for k in ("d_mean", "d_var", "d_corr", "g", "h", "u", "u_growth")}
+    s = _small_settings(n_rounds=4, n_production=8, readiness="active", readiness_scales=tiny, readiness_q=1.0,
+                        readiness_extra_sweeps=2 ** 4 // 2)
+    ref = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    ck = str(tmp_path / "ready_resume.pkl")
+    st = None
+    for _ in range(100):
+        st = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False,
+                         stop_after_sweeps=3)
+        if st["status"] != "stopped":
+            break
+    assert st["status"] == ref["status"] == "warmup unresolved"
+    np.testing.assert_allclose(st["theta"], ref["theta"], atol=1e-6)
+    for a, b in zip(st["readiness"], ref["readiness"]):
+        assert a["decision"] == b["decision"]
+        for k in ("d_mean", "g", "h"):
+            np.testing.assert_allclose(a["T"][k], b["T"][k], rtol=1e-6)
+
+
+def test_checkpoint_without_the_readiness_settings_resumes(tmp_path):
+    t = _linear_grid_target(tag="lin_nrpt_ready_old")
+    s = _small_settings(n_rounds=3, n_production=10)
+    ck = str(tmp_path / "old.pkl")
+    st = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False)
+    for k in ("readiness", "readiness_scales", "readiness_q", "readiness_extra_sweeps"):
+        st["settings"].pop(k)                                         # as written before 2026-12-17
+    nr._save(ck, st)
+    more = nr.run_nrpt(t, _small_settings(n_rounds=3, n_production=14), init_theta=t["truth"]["mean"],
+                       checkpoint_path=ck, verbose=0, progress=False)
+    assert more["status"] == "done" and len(more["prod"]["V"]) == 14

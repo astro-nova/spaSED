@@ -84,6 +84,7 @@ def tau_batch_means(x):
 
 _R_REF, _R_INIT, _R_PILOT, _R_TUNED, _R_SWAP, _R_PROD, _R_FIXED, _R_NULL = range(8)
 _R_REBUILT_PILOT = 8          # rebuild_rung_kernel's pilot (2026-12-10)
+_R_RECAL = 9                  # readiness recalibration pilots (2026-12-17)
 
 
 @dataclasses.dataclass
@@ -134,7 +135,19 @@ class NRPTSettings:
     (AGN host run 2: L up to 25,177 on the front rungs, 104 s per sweep). ``fill`` (2026-11-25a, user; default True):
     lockstep filling, floor(L_cap / L) transitions per rung and sweep (``physical_kernel.make_affine_kernel(fill=)``);
     per-sweep records then summarize them (``acc``: the accepted fraction; ``accp`` / ``j2``: means; ``ntr``: the
-    number); the pilot rule scores each rung's (eps, L) by those means."""
+    number); the pilot rule scores each rung's (eps, L) by those means.
+
+    ``readiness`` (2026-12-17; design todo/nrpt_readiness.md, revised): the warmup readiness check at the last
+    pilot (Buchholz only). "off" (default): the freeze after the last pilot as before. "diagnostic": the statistics
+    of :mod:`spased.dev.readiness` on the last pilot's window at the rungs sharing the cold metric slot are recorded
+    in ``st["readiness"]``; nothing else changes (the same chain as "off"). "active": the decision acts:
+    ready / information-limited -> freeze (the latter with ``st["readiness_warning"]``); drift or a geometry mismatch
+    -> the cold slot is rebuilt from the window's late half (drift) or whole window (mismatch) at its build beta, the
+    ladder kept, a fresh pilot of the same length recalibrates every rung and is the next window (repeated within
+    ``readiness_extra_sweeps``); invalid, or the budget spent -> ``status`` "warmup unresolved" with no production
+    (resumable: a larger ``readiness_extra_sweeps`` on resume continues a pending rebuild). "active" needs
+    ``readiness_scales`` {score: s_j} and the joint cutoff ``readiness_q`` (a calibration, the user's choice). The
+    budget may change on resume, like ``n_production``."""
     n_rounds: int = 10
     n_chains_initial: int = 10
     n_production: Optional[int] = None
@@ -159,6 +172,10 @@ class NRPTSettings:
     da_kappa: float = 0.75
     step_limit: str = "none"
     fill: bool = True
+    readiness: str = "off"
+    readiness_scales: Optional[dict] = None
+    readiness_q: Optional[float] = None
+    readiness_extra_sweeps: Optional[int] = None
 
     def __post_init__(self):
         if self.n_rounds < 1 or self.n_chains_initial < 3 or self.batch_size < 1:
@@ -180,6 +197,21 @@ class NRPTSettings:
             raise ValueError("target_accept applies to step_rule='dual_averaging' only")
         if self.step_limit not in ("none", "pilot_divergence"):
             raise ValueError("step_limit: 'none' or 'pilot_divergence'")
+        if self.readiness not in READINESS_MODES:
+            raise ValueError(f"readiness: one of {READINESS_MODES}")
+        if self.readiness != "off" and self.step_rule == "dual_averaging":
+            raise ValueError("readiness: Buchholz runs only (dual averaging needs its own fixed-step validation window, "
+                             "todo/nrpt_readiness.md; not implemented)")
+        if self.readiness == "active":
+            from .readiness import SCORE_NAMES
+            if not self.readiness_scales or self.readiness_q is None:
+                raise ValueError("readiness='active' needs readiness_scales and readiness_q (a calibration; the user's "
+                                 "choice). Use readiness='diagnostic' to record the scores without acting on them")
+            bad = set(self.readiness_scales) - set(SCORE_NAMES)
+            if bad:
+                raise ValueError(f"readiness_scales: unknown scores {sorted(bad)} (known: {SCORE_NAMES})")
+        if self.readiness_extra_sweeps is not None and int(self.readiness_extra_sweeps) < 0:
+            raise ValueError("readiness_extra_sweeps: None or >= 0")
 
     @property
     def dual_averaging(self):
@@ -267,7 +299,14 @@ def load_checkpoint(path):
 RECORDING_SETTINGS = ("keep_every", "snapshot_every")
 # The production length (user 2026-12-10): a resume may change it, a finished run included. Production is frozen and
 # its random streams depend only on (seed, sweep), so a run extended from P to P' sweeps is the run of P' sweeps.
-LENGTH_SETTINGS = ("n_production",)
+LENGTH_SETTINGS = ("n_production", "readiness_extra_sweeps")
+READINESS_MODES = ("off", "diagnostic", "active")
+
+
+def _with_defaults(d):
+    """Stored settings completed with the defaults of fields added later (a checkpoint written before a setting
+    existed resumes with that setting's default)."""
+    return {**NRPTSettings().to_dict(), **d}
 
 
 def _without_recording(d):
@@ -295,6 +334,17 @@ def _adopt_production_length(st, s, verbose):
     if verbose:
         print(f"[nrpt] production length {old} -> {new} sweeps"
               + (f" ({int(st['sweep'])} done)" if prod else ""))
+
+
+def _adopt_readiness_budget(st, s, verbose):
+    """Resume with this call's readiness budget (it may change, like n_production; logged)."""
+    old = st["settings"].get("readiness_extra_sweeps")
+    if old != s.readiness_extra_sweeps:
+        st.setdefault("length_changes", []).append({"setting": "readiness_extra_sweeps", "old": old,
+                                                    "new": s.readiness_extra_sweeps})
+        st["settings"]["readiness_extra_sweeps"] = s.readiness_extra_sweeps
+        if verbose:
+            print(f"[nrpt] readiness budget {old} -> {s.readiness_extra_sweeps} extra sweeps")
 
 
 def _adopt_recording_settings(st, s):
@@ -403,6 +453,26 @@ class _Metrics:
         jax.block_until_ready((Md, cd))                            # every array (the copies are asynchronous)
         self.transfer_seconds += time.perf_counter() - t0
         return Md, cd
+
+    def replace_slot(self, j, beta, source):
+        """Rebuild slot ``j`` at ``beta`` from ``source`` (the readiness rebuild, 2026-12-17); the other slots are
+        untouched. Raises :class:`SMCStop` when the source gives no valid metric (the slot is then unchanged)."""
+        from .scalable_metric import build_structured_metric
+        t0 = time.perf_counter()
+        (M, c, _), inf, mom = self._build(build_structured_metric, beta, source)
+        M = {kk: np.asarray(v, np.float32) for kk, v in M.items()}
+        c = np.asarray(c, np.float32)
+        j = int(j)
+        if self.resident:
+            self.Mst = {kk: v.at[j].set(jnp.asarray(M[kk])) for kk, v in self.Mst.items()}
+            self.cst = self.cst.at[j].set(jnp.asarray(c))
+        else:
+            self.per[j], self.cs[j] = M, c
+        self.sources[j] = ("moments", mom)
+        self.info[j] = inf
+        dt = time.perf_counter() - t0
+        self.build_seconds += dt
+        return dt
 
     def _moments(self, X, w):
         """(c, C_a) of weighted states as the build computes them (no shear here: w = theta)."""
@@ -594,6 +664,152 @@ def _check_resumed_target(target, st, V_fn, B, dtype, verbose):
         st["target_parts"] = parts
 
 
+def _cold_band(st):
+    """The rungs >= 1 sharing the cold rung's metric slot, the slot and its build rung."""
+    N = len(st["betas"])
+    slot = int(st["slot_of"][N - 1])
+    return [k for k in range(1, N) if int(st["slot_of"][k]) == slot], slot, int(st["slot_rung"][slot])
+
+
+def _ready_record(st, target, theta, V, j, n_pil, collective):
+    """One post-swap observation per sweep of the last pilot at the cold band's rungs (readiness window): collective
+    coordinates, linear summaries, V, and the full-state sums by half (the rebuild's centre)."""
+    if j == 0 or st.get("ready") is None:
+        band, slot, build = _cold_band(st)
+        st["ready"] = {"round": int(st["round"]), "attempt": int(st.get("attempt", 0)), "band": band, "slot": slot,
+                       "build": build, "a": [], "S": [], "V": [], "sx": np.zeros((2, len(band), theta.shape[1])),
+                       "n": np.zeros(2, int)}
+    rb = st["ready"]
+    x = np.asarray(theta[rb["band"]], np.float64)
+    rb["a"].append(collective(x))
+    S = _summaries(target, theta[rb["band"]])
+    rb["S"].append(None if S is None else np.asarray(S, np.float64))
+    rb["V"].append(np.asarray(V[rb["band"]], np.float64).copy())
+    h = 0 if j < n_pil // 2 else 1
+    rb["sx"][h] += x
+    rb["n"][h] += 1
+
+
+def _readiness_look(st, s, target, collective, verbose):
+    """The readiness statistics of the recorded window and the decision (``"diagnostic"`` unless the check is
+    active); appended to ``st["readiness"]``. Returns the decision."""
+    from . import readiness as rdm
+    rb = st["ready"]
+    A = np.stack(rb["a"])                                             # (W, n_band, k)
+    W, _, k = A.shape
+    rec = {"round": rb["round"], "attempt": rb["attempt"], "W": int(W), "band": list(rb["band"]),
+           "build": int(rb["build"]), "slot": int(rb["slot"]), "gsweep": int(st["gsweep"]),
+           "version": rdm.READINESS_VERSION, "mode": s.readiness}
+    st.setdefault("readiness", []).append(rec)
+    if W < 8 or W % 4:
+        dec = "diagnostic" if s.readiness == "diagnostic" else "information_limited"
+        rec.update(decision=dec, reasons=[f"a window of {W} sweeps is too short to assess"], T=None)
+        return dec
+    cn = list((target.get("collective") or {}).get("names") or [])
+    names_a = cn if len(cn) == k else [f"collective {i}" for i in range(k)]
+    has_S = rb["S"][0] is not None
+    names_s = list(summary_names(target)) if has_S else []
+    if has_S and len(names_s) != rb["S"][0].shape[1]:
+        names_s = [f"summary {i}" for i in range(rb["S"][0].shape[1])]
+    Vt = np.stack(rb["V"])
+    _, (c, Ca) = st["sources"][rb["slot"]]
+    ca = collective(np.asarray(c, np.float64)[None])[0]
+    rungs, build, problems = [], None, []
+    for ib, kr in enumerate(rb["band"]):
+        cols, names, prod = [A[:, ib, :]], list(names_a), None
+        if has_S:
+            cols.append(np.stack([s_[ib] for s_ in rb["S"]]))
+            names += names_s
+        cols.append(Vt[:, ib:ib + 1])
+        names.append("V")
+        if kr == rb["build"]:
+            try:
+                Z = rdm.whiten(A[:, ib, :], ca, Ca)
+                build = rdm.build_rung(Z)
+                prod = list(range(len(names), len(names) + k))
+                cols.append(Z)
+                names += [f"z{i}" for i in range(k)]
+            except ValueError as e:
+                problems.append(f"build rung: {e}")
+        rungs.append(rdm.within_rung(np.concatenate(cols, axis=1), names=[f"rung {kr}: {n_}" for n_ in names],
+                                     pair_cols=list(range(k)), product_cols=prod))
+    T, det = rdm.scores(rungs, build)
+    det["problems"] = problems + det["problems"]
+    if s.readiness == "active":
+        dec, reasons = rdm.decide(T, det, s.readiness_scales, s.readiness_q)
+    else:
+        dec, reasons = rdm.decide(T, det)
+    rec.update(decision=dec, reasons=reasons, T=T, responsible=det["responsible"],
+               short_record=det["short_record"],
+               g_direction=None if build is None else np.asarray(build["g_direction"]),
+               h_direction=None if build is None or build["h_direction"] is None else np.asarray(build["h_direction"]))
+    if verbose:
+        Ts = ", ".join(f"{kk} {v:.3g}" for kk, v in T.items() if np.isfinite(v))
+        print(f"[nrpt] readiness (round {rb['round']}, attempt {rb['attempt']}, {s.readiness}): {dec}; {Ts}"
+              + (f"; {'; '.join(reasons)}" if reasons and dec != "diagnostic" else ""))
+    return dec
+
+
+def _readiness_apply(st, s, metrics, dec, n_pil, verbose):
+    """Act on an active check's decision: "freeze", "rebuild" (the cold slot rebuilt; a recalibration pilot follows)
+    or "unresolved" (invalid, a failed rebuild, or the budget spent: then ``st["readiness_pending"]`` keeps a pending
+    rebuild for a resume with a larger budget)."""
+    if dec in ("ready", "information_limited"):
+        if dec == "information_limited":
+            st["readiness_warning"] = "information_limited"
+        return "freeze"
+    if dec not in ("drift", "mismatch"):
+        return "unresolved"
+    budget = int(s.readiness_extra_sweeps or 0)
+    used = int(st.get("readiness_extra_used", 0))
+    if used + int(n_pil) > budget:
+        st["readiness_pending"] = dec
+        if verbose:
+            print(f"[nrpt] readiness: {dec}, but the budget is spent ({used} + {n_pil} > {budget} extra sweeps): "
+                  "warmup unresolved (resume with a larger readiness_extra_sweeps to continue)")
+        return "unresolved"
+    rb = st["ready"]
+    ib = rb["band"].index(rb["build"])
+    A = np.stack(rb["a"])[:, ib, :]
+    W = len(A)
+    if dec == "drift":                                                # the late half: the latest states
+        rows, c = A[W // 2:], rb["sx"][1, ib] / rb["n"][1]
+    else:                                                             # a stable window: all of it
+        rows, c = A, rb["sx"][:, ib].sum(axis=0) / rb["n"].sum()
+    Ca = np.atleast_2d(np.cov(rows.T, ddof=1))
+    Ca = 0.5 * (Ca + Ca.T)
+    try:
+        dt = metrics.replace_slot(rb["slot"], st["betas"][rb["build"]], ("moments", (c, Ca)))
+    except SMCStop as e:
+        st["readiness"][-1]["rebuild_failed"] = str(e)
+        if verbose:
+            print(f"[nrpt] readiness: the rebuild of slot {rb['slot']} failed ({e}): warmup unresolved")
+        return "unresolved"
+    st["sources"][rb["slot"]] = metrics.sources[rb["slot"]]
+    st["readiness_extra_used"] = used + int(n_pil)
+    st.pop("readiness_pending", None)
+    st["readiness"][-1].update(rebuilt_from="late half" if dec == "drift" else "window", rebuild_seconds=dt)
+    if verbose:
+        print(f"[nrpt] readiness: {dec}: slot {rb['slot']} rebuilt at rung {rb['build']} from the "
+              f"{'late half' if dec == 'drift' else 'whole window'} ({dt:.0f} s); a recalibration pilot of {n_pil} "
+              f"sweeps follows ({st['readiness_extra_used']} of {budget} extra sweeps used)")
+    return "rebuild"
+
+
+def _start_recalibration(st, n_pil, dec):
+    """Close the assessed pilot as a round record and start a fresh pilot of the same length in the same round
+    (ladder kept; the pilot draws its steps afresh from the previous pilot's next ranges)."""
+    rec = _round_record(st, n_pil)
+    rec.update(N_next=len(st["betas"]), N_proposed=None, metric_fallbacks=0, build_seconds=0.0, frozen=False,
+               pilot_only=True, readiness_attempt=int(st.get("attempt", 0)), readiness_decision=dec)
+    _snapshot(st, f"readiness rebuild (round {st['round']}, attempt {int(st.get('attempt', 0))})")
+    st["rounds"].append(rec)
+    st["buf"] = None
+    st["ready"] = None
+    st["sweep"] = 0
+    st["attempt"] = int(st.get("attempt", 0)) + 1
+
+
 def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_budget=None, verbose=1,
              progress=True, stop_after_sweeps=None):
     """NRPT with the shared physical kernel on ``target`` (``smc_mutation.make_target`` / ``scene_target``: needs
@@ -629,14 +845,26 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
 
     if checkpoint_path is not None and os.path.exists(checkpoint_path):
         st = load_checkpoint(checkpoint_path)
-        if (_without_recording(st["settings"]) != _without_recording(s.to_dict())
+        if (_without_recording(_with_defaults(st["settings"])) != _without_recording(s.to_dict())
                 or st["version"] != VERSION):
             raise SMCStop("nrpt checkpoint: settings or version differ")
         _adopt_recording_settings(st, s)
         _adopt_production_length(st, s, verbose)
+        _adopt_readiness_budget(st, s, verbose)
         _check_resumed_target(target, st, V_fn, B, dtype, verbose)
         if st["status"] == "done":
             return st
+        if st["status"] == "warmup unresolved":
+            pend = st.get("readiness_pending")
+            n_pil_ = 2 ** int(st["round"]) // 2
+            if pend is not None and int(st.get("readiness_extra_used", 0)) + n_pil_ <= int(s.readiness_extra_sweeps or 0):
+                st["status"] = "running"                             # a pending rebuild within the larger budget
+                st["readiness_redo"] = pend
+            else:
+                if verbose:
+                    print(f"[nrpt] warmup unresolved ({st['readiness'][-1].get('decision') if st.get('readiness') else ''}"
+                          f"); nothing to continue with this budget")
+                return st
     else:
         st = None
     t_unit = time.time()
@@ -683,6 +911,16 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
               "target_parts": target.get("fingerprint_parts")}
     metrics = _Metrics(space, s, st["betas"], st["slot_rung"], st["sources"], verbose=bool(verbose))
     st["sources"] = metrics.sources                                # exact moments (small; resumes rebuild from them)
+    pend = st.pop("readiness_redo", None)
+    if pend is not None:                                           # a resumed pending rebuild (larger budget)
+        n_pil_ = 2 ** int(st["round"]) // 2
+        if _readiness_apply(st, s, metrics, pend, n_pil_, verbose) == "rebuild":
+            _start_recalibration(st, n_pil_, pend)
+            _save(checkpoint_path, st)
+        else:
+            st["status"] = "warmup unresolved"
+            _save(checkpoint_path, st)
+            return st
     if verbose:
         print(f"[nrpt] N {len(st['betas'])}, {metrics.n_slots} metric slots of {metrics.nbytes_per_metric / 1e9:.3f} GB "
               f"({'resident on the device' if metrics.resident else 'on the host'}), built in "
@@ -724,7 +962,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                          "time": {"pilot": _time_bucket(), "tuned": _time_bucket()},
                          "transfer0": st["transfer_seconds"], "t0": st["seconds"]}
             if s.record_warmup:
-                st["warm"].append({"round": int(r), "betas": np.asarray(betas).copy(), "V": [], "rep": [], "S": [],
+                st["warm"].append({"round": int(r), "attempt": int(st.get("attempt", 0)),
+                                   "betas": np.asarray(betas).copy(), "V": [], "rep": [], "S": [],
                                    "origin": [], "birth": [], "coll": [], "maxd": [], "cap": [], "L": [],
                                    "ntr": []})
         if prod and st["prod"] is None:
@@ -765,7 +1004,9 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             return st
         j = st["sweep"]
         pilot = (not prod) and j < n_pil
-        tag = (_R_PROD, j) if prod else ((_R_PILOT if pilot else _R_TUNED), r, j)
+        att = int(st.get("attempt", 0))                             # readiness recalibration pilots: own streams
+        tag = ((_R_PROD, j) if prod else (_R_RECAL, r, att, j) if (pilot and att > 0)
+               else ((_R_PILOT if pilot else _R_TUNED), r, j))
         da_on = s.dual_averaging and not prod and not pilot and st.get("da") is not None
         tb = st["prod"]["time"] if prod else st["buf"]["time"]["pilot" if pilot else "tuned"]
         t_c = time.perf_counter()
@@ -884,6 +1125,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 wr["cap"].append(out_all[10].astype(bool))
                 wr["L"].append(np.asarray(L, np.int32))
                 wr.setdefault("ntr", []).append(ntr)
+            if pilot and s.readiness != "off" and r >= int(s.n_rounds):    # the readiness window: the last pilot
+                _ready_record(st, target, theta, V, j, n_pil, collective)
             if pilot:
                 for kk, v in (("eps", eps), ("L", L), ("dH", out_all[2]), ("acc", out_all[3]), ("j2", out_all[4]),
                               ("ediv", ediv)):
@@ -938,11 +1181,26 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         if pilot and j == n_pil - 1 and r >= int(s.n_rounds) and not s.dual_averaging:   # the last pilot: freeze
             st["seconds"] += time.time() - t_unit
             t_unit = time.time()
-            _freeze_for_production(st, n_pil, verbose, s)
-            _save(checkpoint_path, st)
+            act = "freeze"
+            if s.readiness != "off":                                # the readiness check (2026-12-17)
+                dec = _readiness_look(st, s, target, collective, verbose)
+                if s.readiness == "active":
+                    act = _readiness_apply(st, s, metrics, dec, n_pil, verbose)
+                    if act == "rebuild":
+                        _start_recalibration(st, n_pil, dec)
             if bar is not None:
                 bar.close()
                 bar = None
+            if act == "unresolved":
+                st["seconds"] += time.time() - t_unit
+                st["status"] = "warmup unresolved"
+                _save(checkpoint_path, st)
+                return st
+            if act == "freeze":
+                _freeze_for_production(st, n_pil, verbose, s)
+            st["seconds"] += time.time() - t_unit
+            t_unit = time.time()
+            _save(checkpoint_path, st)
             continue
         if bar is not None:
             bar.update(1)

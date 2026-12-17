@@ -6720,3 +6720,20 @@ production cold states, then a fresh Buchholz pilot under the run's rules (a dia
   during the final pilot, statistics in diagnostic mode before thresholds act (control-bank calibration deferred),
   one float64 centred accumulator for M1 and M3, M3 weight selection repeated on every rebuild with the window's
   drift scores stored beside it, DCT detail traces diagnostic only.
+- [code 2026-12-17, user go-ahead: arms B and C, first layers] numpy-only modules with tests (run locally with a
+  pytest stub; not yet on the server): `spased/dev/readiness.py` (todo/nrpt_readiness.md § 2-3: within-rung drift /
+  variance / correlation change, information at b and 2b with products of z, centre displacement g and spread change
+  h at the build rung, the seven scores, the priority decision; "diagnostic" until calibrated scales exist;
+  tests/dev/test_readiness.py) and `spased/dev/collective_basis.py` (todo/nrpt_m3.md § 1, 3: D and the six-mode DCT-II
+  detail rows per map component, centre / axis contrasts, centred moments with the pairwise merge, weighted
+  covariance, the exact leading block of C_0, the training / gap / validation split, the held-out weight selection
+  with the one-standard-error rule; tests/dev/test_collective_basis.py, reproducing the design's worked examples).
+  Driver (arm B), `spased/dev/nrpt_physical.py`: settings `readiness` ("off" default: unchanged; "diagnostic":
+  scores recorded in st["readiness"] at the last pilot, the chain unchanged; "active": ready / information-limited ->
+  freeze, drift -> the cold slot rebuilt from the window's late half, mismatch -> from the whole window, at its
+  build beta (`_Metrics.replace_slot`), then a recalibration pilot of the same length with its own random streams
+  (`_R_RECAL`, attempt), reassessed; invalid or budget spent -> status "warmup unresolved", resumable with a larger
+  `readiness_extra_sweeps`), `readiness_scales` / `readiness_q` (needed for "active"), `readiness_extra_sweeps`
+  (may change on resume). Checkpoints written before these settings resume with the defaults. VERSION unchanged
+  ("off" is the old chain). Tests: test_readiness_* and test_checkpoint_without_the_readiness_settings_resumes
+  (tests/dev/test_nrpt_physical.py; server). The mock galaxy's arm A notebook records readiness="diagnostic".
