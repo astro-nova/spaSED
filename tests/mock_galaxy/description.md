@@ -83,6 +83,10 @@ As the mock quasar: model-grid pixel coordinates, pixel centres at integers, ima
 
 <!-- end of the generated configuration -->
 
+## Notebooks
+
+`nbs/` follows the mock quasar's notebooks: `01 Ground truth - plots` (data, truth maps, radial structure, the DCT modes of M3, images, aperture SEDs), `02 Fitting` (workflow stages 1-3, then the dev physical NRPT as arm A of todo/12_17_plan.md; runs in `../fitting/`), `03 Results` (quantity traces and recovery, predicted images, maps, radial profiles, the dust clump, broad map structure, aperture SEDs).
+
 ## To do
 
 * The fit's priors, continuity widths and error floor (user, 2026-12-17) are in `fit_setup.py`, not in the generator.

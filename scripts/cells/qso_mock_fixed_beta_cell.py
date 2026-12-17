@@ -315,3 +315,35 @@ ax[4].set_xlabel("max(ky, kx)")
 ax[4].set_ylabel("share of residual power")
 ax[4].legend(fontsize=8)
 plt.tight_layout()
+
+# %% [X6] reverse test: the frozen kernel (X1's) from X2's final states (GPU; resumable; agent 2026-12-17)
+# Why: after 4,096 sweeps each, the two arms settle at different PC1 levels (pooled block means, production sd):
+# X1 ~ +0.3 (eighths +0.15 ... +0.40), X2 ~ +1.5 (eighths +1.59 ... +1.68 after the first). Two correct kernels at the
+# same beta share one stationary distribution, so either X1 has not explored (its PC1 tau, ~25-28 by Tukey-Hanning, is
+# at the estimator's cap of ~32: unresolved) or one kernel samples a different distribution. Started from X2's final
+# states (mean +1.76), the frozen kernel either holds them near X2's level (X1 had not explored: the posterior extends
+# there) or brings them back towards +0.3 at roughly the rate X1 relaxed (the kernels disagree: find the cause before
+# any arm B / C run). In between: extend (the run is extendable). Same seed as X1 (its random streams).
+X6_SWEEPS = 2048                 # ~0.5 h at X1's 0.98 h per 4,096 sweeps; extendable
+X6_CAP_H = 1
+fx2 = nr.load_checkpoint(X2_PATH)
+assert fx2["status"] == "done", fx2["status"]
+th0_rev = np.asarray(fx2["theta"], np.float32)
+X6_PATH = os.path.join(WORKDIR, "qso_fixed_frozen_from_rebuilt.pkl")
+fx6 = nr.run_fixed_beta(target, st_n, rungs_x, th0_rev, X6_SWEEPS, seed=1, checkpoint_path=X6_PATH,
+                        time_budget=3600 * X6_CAP_H)
+print(f"[X6] status {fx6['status']}, sweep {fx6['sweep']} of {X6_SWEEPS}, {fx6['seconds'] / 3600:.2f} h")
+
+# %% [X6r] reading (CPU): per 256 sweeps, pooled PC1 of X6 against the two arms' levels
+S6 = np.stack(fx6["rec"]["S"]).astype(np.float64)[..., cols]
+z6 = ((((S6 - mu_s) / sd_s) @ e_q) - m0) / s0
+V6 = np.stack(fx6["rec"]["V"]) - (off_V if "off_V" in globals() else 0.0)
+blk6 = np.array_split(np.arange(len(z6)), max(1, len(z6) // 256))
+z_start = ((((nr._summaries(target, th0_rev).astype(np.float64)[:, cols] - mu_s) / sd_s) @ e_q) - m0) / s0
+S1h = np.stack(fx1["rec"]["S"])[len(fx1["rec"]["S"]) // 2:].astype(np.float64)[..., cols]
+z1_level = float(np.mean((((S1h - mu_s) / sd_s) @ e_q - m0) / s0))
+print(f"[X6r] start (X2's final states): PC1 mean {z_start.mean():+.2f}; X1's level over its last half {z1_level:+.2f}")
+print("  PC1 mean   " + " ".join(f"{z6[b].mean():+6.2f}" for b in blk6))
+print("  PC1 sd     " + " ".join(f"{z6[b].std():6.2f}" for b in blk6))
+print("  V - V_prod " + " ".join(f"{V6[b].mean() - np.stack(P_n['V'])[:, N_n - 1].mean():+6.1f}" for b in blk6))
+print("  per chain, last quarter mean: " + " ".join(f"{v:+.2f}" for v in z6[-len(z6) // 4:].mean(axis=0)))
