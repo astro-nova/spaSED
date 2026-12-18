@@ -7006,3 +7006,29 @@ tests/mock_galaxy/nbs/02 Fitting.ipynb and 03 Results.ipynb, server)**
   absolute χ² per band and continuity per map for truth, reference and draws; stored V vs recomputed (emulator and
   exact); KS prior → posterior for the report quantities and contrasts. `compare_arms.py --kernel`: per-rung pilot vs
   production acceptance of the frozen kernel. Arm C paused until both are read.
+- [observed, user-provided 2026-12-18] **v2 truth check** (`tests/mock_galaxy/truth_check.py`; every 8th cold state,
+  512 per arm). **Target correct at these states:** truth and reference inside the prior box; emulator − exact ≤ 0.02σ
+  per pixel (Δχ² −0.01 at the truth, 4.09 at the reference, 0.00 for draws); exact fit = the generator's noiseless
+  MODEL to 0.000σ in every band; stored V = recomputed emulator V + 0.011 (spread 0.002) for all 512 states per arm;
+  exact − stored −2.03 (the reference's 4.09 emulator Δχ²). **χ²_ref 16,742** (g, r, i, z 2,073–4,544 for 81 pixels
+  each): stage 3's start is a poor fit, so V ≈ 7,895 is genuine.
+- [observed] **The truth and the draws fit equally well:** χ² truth 942.2 vs draws 16 / 50 / 84% 941 / 953 / 964 (A),
+  922 / 938 / 950 (B), minima 922 / 921 (918 pixels). By band the truth is better in z (67.5 vs 76–77) and u (70.6 vs
+  77), worse in H (42.7 vs 38) and VIS (340 vs 331). Continuity: truth −11.2 / −6.8 / −4.8; draws ≈ −155 per map
+  (the free-field typical value −(324 − 1)/2 = −161.5: pixel-scale map structure is prior noise at widths 1.0 / 1.0 /
+  0.5). lnP truth −494 vs draws median −945, max −875: a 450-nat lead below d/2 ≈ 487 (typical-set offset; points do
+  not decide mass).
+- [observed] KS prior → posterior (2,048 exact joint prior draws): dust2 level 0.99, dust2 inner 1.00 / outer 0.96,
+  logmass DCT centre 0.99, log mass formed 0.80, mw_age 0.57–0.60, logzsol 0.55, dust2 inner−outer 0.51–0.54,
+  dust2 DCT centre 0.54–0.56, tau 0.45–0.54, tage inner / outer / inner−outer / DCT centre 0.11–0.29, **dust2
+  clump − ring 0.08**. [reading] KS measures shift, not narrowing: logzsol's 0.55 hides a posterior ~9× narrower than
+  the uniform prior (sd 0.07 vs 0.63), centred near the prior's middle. Tage structure and the clump are close to
+  their priors: at this depth and these widths the data barely constrain them, so their miss is identifiability, not
+  sampling. Dust level and metallicity are data-constrained, yet the metal-poor, dusty solution fits as well as the
+  truth: a degeneracy that the data do not resolve; which side holds the posterior mass is open (volume / priors vs
+  the ladder's weighting). Both arms agree (two realisations, 26 round trips each, no start lineage): weak evidence,
+  not completeness.
+- [code 2026-12-18] `tests/mock_galaxy/ladder_profile.py` (CPU, existing results): the stage-2 one-zone posterior
+  and the report quantities per rung from production snapshots (readings stated in the file). The 2026-12-18
+  `conda run python - <<EOF` edits had silently not run (no stdin): `compare_arms.py --kernel` and the plan edits
+  redone with the editor.

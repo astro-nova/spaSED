@@ -1,11 +1,10 @@
 # Global sampler work order
 
-Updated **2026-12-17**. Physical-coordinate NRPT in [spased/dev](../spased/dev/nrpt_physical.py)
-is the leading candidate. **The mock galaxy's arm A passed every convergence diagnostic but does not
-recover the truth** (long tau with a flat age map instead of tau 1 with an age gradient; history
-2026-12-17): settle sampler vs posterior before arms B / C (run order 4 of the 17 December plan). The
-quasar's slow direction traced to a cold metric frozen during warmup relaxation; the warmup readiness
-check addresses that.
+Updated **2026-12-18**. Physical-coordinate NRPT in [spased/dev](../spased/dev/nrpt_physical.py)
+is the leading candidate. **Mock galaxy v2, arms A and B (history 2026-12-18):** B's readiness check passed, so B
+ran A's procedure; the runs diverged from warmup round 2 (same seed; GPU non-determinism suspected) and B froze a
+cold kernel 3–25× slower, unflagged. Truth check: the target is correct and the truth fits no better than the draws
+(χ² 942 vs 922–964); both arms sit on the metal-poor, dusty side of an unresolved degeneracy (logzsol 12 sd off).
 The [17 December plan](12_17_plan.md) includes a required [three-way mock-galaxy comparison](12_17_plan.md#required-end-to-end-comparison-on-the-mock-galaxy)
 and the division of work. See the [history](history.md), [cell index](../scripts/cells/README.md) and parallel
 [pipeline redesign](pipeline_redesign.md). Earlier designs are in [cleanup_review.md](cleanup_review.md)
@@ -50,12 +49,15 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
   runs a copy of the dev NRPT in `spased/inference`; the dev driver and metric stay unchanged for this experiment
   (copy, don't move). Port an adopted metric change afterwards; keep the experimental metric opt-in.
 
-### Mock galaxy, arm A [observed 2026-12-17; history 2026-12-17]
+### Mock galaxy [observed 2026-12-17 → 18; history]
 
-- **v2** (r_e 2 kpc, older population; continuity 1.0 / 1.0 / 0.5, user `faf2cda`), seed 0, readiness off (server
-  notebook lacked the line): 28 rungs, Λ 13.57, 26 round trips, 0.42 h, start forgotten; τ unresolved for tau
-  (22.2, rising) and tage[outer] (14.8). Readiness replayed offline from the warmup records: **drift** (dust2 mean
-  trend 3.7σ), centre 0.3σ (1.7 widths): arm B (seed 0) differs from A. Truth check on v2: pending.
+- **v2 A and B** (r_e 2 kpc, older; continuity 1.0 / 1.0 / 0.5, `faf2cda`; seed 0): B's look ready (trend 1.7σ,
+  centre 0.0σ), no rebuild. Warmups diverge from round 2 → arms unpaired. N 28, Λ 13.5, 26 round trips, 0.42 / 0.47
+  h; cold acceptance 0.88 / 0.48; B: 10 of 16 summaries unresolved. B − A ~3 MC errors (≤ 0.7 sd), B drifting.
+- **v2 truth check [observed]:** emulator = exact = generator at the truth; stored V exact; χ²_ref 16,742 (poor stage-3
+  start). Truth χ² 942 vs draws 922–964; draws' maps carry prior-typical roughness. Recovery shared: logzsol −1.15
+  (−0.30), dust2 0.83 (0.36), dust gradient reversed; tage structure and clump barely informed (KS 0.08–0.29).
+  The v1 continuity explanation does not hold on v2 (truth's continuity −22.8).
 - **v1 below.** `tests/mock_galaxy`: 18 × 18, z = 1, logmass / tage / dust2 maps (radial age and dust gradients, a dusty clump),
   shared tau and logzsol: 974 parameters; continuity 0.2731 / 0.3 / 0.3 (`fit_setup.py`). Arm A (M1, existing
   warmup; readiness off by accident): 33 rungs, Λ 15.75, 21 round trips, 0.39 h; cold τ resolved (largest tau 15.8
@@ -152,23 +154,20 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 
 ## Open uncertainties
 
-- **[answered for two starts, TNG]** β = 1 is the same from the optimizer's start and a young/dusty one (run 2).
-  Not completeness; intermediate β is start-dependent (hysteresis).
+- **[answered for two starts, TNG]** β = 1 the same from two starts (run 2); intermediate β start-dependent.
 - **[open, AGN host]** Does the new model have fronts or several configurations at β = 1 with the current kernel?
 - **[open, both]** A crossing / weighting mechanism if anything persists at β = 1: V-bias (REMUCA / replica-exchange
   Wang–Landau), a bias along a run-learned direction, computed weights between lineages. None prioritised.
-- **[open]** NRPT per-run weight precision on the transition target (write-up offered, deferred until real images
-  show a persistent second configuration).
-- **[mostly answered, mock galaxy]** Arm A's long-tau / flat-age result is the posterior's (prior + volume), not a
-  missed configuration, by a like-for-like density comparison; the truth basin's optimum was not computed.
+- **[open]** NRPT per-run weight precision on the transition target (write-up deferred; parked table).
+- **[open, mock galaxy v2]** Which side of the metallicity–dust degeneracy holds the posterior mass (truth fits as well).
 
 ## Active decision
 
-**First: arm B on mock v2, seed 0** (arm A's replayed look says drift, so B differs from A); the v2 truth check
-(results notebook) in parallel on CPU decides whether recovery is still prior-limited. **Then: does a warmup readiness check (collective drift and metric-centre displacement before the freeze,
-then a rebuild and recalibration) remove the stale-metric slowdown at little cost on clean runs?**
-Its thresholds need the user's confirmation. With that same warmup policy, does M3 reach reliable
-physical estimates sooner than M1? Include M3 even when spatial diagnostics show no slow pattern.
+**Arm C paused.** One fit per arm cannot rank A, B, C (unpaired, large run-to-run spread). First, from existing
+results (CPU): `ladder_profile.py` (stage-2 one-zone logzsol / dust; logzsol along the ladder: smooth or a front)
+decides whether the metal-poor solution comes from the integrated light or appears in the scene; `compare_arms.py
+--kernel` (B slow already in its pilot, or only after the freeze?). Then, with the user: repeats per arm or
+deterministic GPU ops. Still open: does readiness help; does M3 beat M1 under the same warmup?
 
 ## Next steps [proposed]
 
@@ -178,10 +177,11 @@ Both designs await numerical checks and independent review. Assess precision and
 1. **Quasar fixed-β: closed [observed].** X7 round trip at float32 rounding; X6 chains keep their starts (0.89):
    slow mixing, no wrong kernel. Deferred: X9, the luminosity shear (TNG cold chains too, R-hat 2.7-4.7). [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83
    (flagged by any plausible scale); within-rung drift ambiguous at τ ~100. Thresholds: general, never from one image.
-2. **Mock galaxy v2, arm B [proposed].** Arm A done (above). B: same notebook, ARM "B", readiness "active", same
-   seed; rebuild budget `readiness_extra_sweeps` (proposed 1,024 = two recalibration pilots, from the design's 2W and
-   the quasar's X2 ~1,000 sweeps; user to confirm; may grow on resume). Summaries, error targets ε_j and time
-   checkpoints for A / B / C: user to fix before scoring; tau / tage[outer] unresolved in A at 4,096 sweeps.
+2. **Mock galaxy v2 after A / B [proposed].** (a) `ladder_profile.py`: one-zone near −1.15 → data + model
+   degeneracy inherited by the scene (a science / prior question); near −0.3 → the scene moves away (map volume or
+   weighting). A logzsol front along the ladder → its cold weight rests on transport. (b) `--kernel`: pilot ~0.5 at
+   rungs 25–27 → step choice varies by run; pilot ~0.9, production 0.48 → post-freeze move missed by readiness.
+   (c) User: seeds per arm and budget (~0.5 h per run) or deterministic GPU ops. ε_j / checkpoints: user's.
 3. **Warmup readiness check (code, CPU tests).** Diagnostic mode first (quasar replay, arm A replay),
    then thresholds with the user. Drift or mismatch in the cold band: rebuild from the latest
    half-window, retune, reassess within budget. Information-limited only: freeze with a warning.

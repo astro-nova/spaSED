@@ -5,6 +5,7 @@ as in nbs/02 Fitting.ipynb):
 
     python compare_arms.py                     # A vs B, seed 0
     python compare_arms.py --arms A B C --seed 0 --workdir fitting
+    python compare_arms.py --kernel            # per-rung frozen kernel only (pilot vs production acceptance)
 
 Sections (sampler reliability and mock recovery are reported separately, todo/sampler_gates.md):
   1. per arm: identity (settings that differ, target fingerprint), warmup rounds, readiness looks and rebuilds, cost,
@@ -35,6 +36,7 @@ def parse():
     p.add_argument("--arms", nargs="+", default=["A", "B"])
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--workdir", default=str(HERE / "fitting"))
+    p.add_argument("--kernel", action="store_true", help="only the per-rung frozen-kernel tables (no quantities)")
     return p.parse_args()
 
 
@@ -184,6 +186,11 @@ def main():
     import generate_mock as gm
 
     wd = a.workdir
+    if a.kernel:
+        for arm in a.arms:
+            st = nr.load_checkpoint(os.path.join(wd, f"nrpt_arm{arm}_seed{a.seed}.pkl"))
+            kernel_table(arm, st, nr.nrpt_report(st, None, verbose=False))
+        return
     model = load_result(wd, 1).model
     ny, nx = model.layout.grid_shape
     geo = json.load(open(HERE / "data" / "summary.json"))["config"]["sersic"]
