@@ -56,8 +56,9 @@ def parse():
     return p.parse_args()
 
 
-def make_integrator(jax, jnp, pk, space, ops, c, beta, K, Lmax):
-    """Instrumented leapfrog with reflective drifts (the production kernel's arithmetic; module docstring)."""
+def make_integrator(jax, jnp, pk, space, ops, c, beta, K, Lmax, record_path=False):
+    """Instrumented leapfrog with reflective drifts (the production kernel's arithmetic; module docstring).
+    ``record_path``: also return the position z after every step ("zpath", (Lmax, d))."""
     lo, hi, lo_w, hi_w = space["lo"], space["hi"], space["lo_w"], space["hi_w"]
     V, log_q = space["V"], space["log_q"]
 
@@ -103,7 +104,7 @@ def make_integrator(jax, jnp, pk, space, ops, c, beta, K, Lmax):
         H0 = -lp0 + 0.5 * (p0 @ p0)
 
         def step(t, carry):
-            z, p, x, g, nrec, erec, prec, wn, wids, wt, stop = carry
+            z, p, x, g, nrec, erec, prec, wn, wids, wt, stop, zp = carry
             go = (t < L) & ~stop
             p1 = p + 0.5 * eps * g
             z1, p1, x1, n1, ids1 = drift(z, p1, x, jnp.where(go, eps, 0.0))
@@ -116,15 +117,21 @@ def make_integrator(jax, jnp, pk, space, ops, c, beta, K, Lmax):
             prec = prec.at[t].set(jnp.where(go, jnp.sqrt(p1 @ p1), jnp.nan))
             better = go & (n1 > wn)
             sel = lambda a, b: jnp.where(go, a, b)
+            if record_path:
+                zp = zp.at[t].set(jnp.where(go, z1, jnp.nan))
             return (sel(z1, z), sel(p1, p), sel(x1, x), sel(g1, g), nrec, erec, prec, jnp.where(better, n1, wn),
-                    jnp.where(better, ids1, wids), jnp.where(better, t, wt), stop | (go & (n1 > K)))
+                    jnp.where(better, ids1, wids), jnp.where(better, t, wt), stop | (go & (n1 > K)), zp)
 
         dt = z0.dtype
+        zp0 = jnp.full((Lmax, z0.shape[0]), jnp.nan, dt) if record_path else jnp.zeros((), dt)
         carry = (z0, p0, x0, g0, -jnp.ones(Lmax, jnp.int32), jnp.full(Lmax, jnp.nan, dt), jnp.full(Lmax, jnp.nan, dt),
-                 jnp.zeros((), jnp.int32), jnp.zeros(K, jnp.int32), -jnp.ones((), jnp.int32), jnp.zeros((), bool))
+                 jnp.zeros((), jnp.int32), jnp.zeros(K, jnp.int32), -jnp.ones((), jnp.int32), jnp.zeros((), bool), zp0)
         o = jax.lax.fori_loop(0, Lmax, step, carry)
-        return {"zL": o[0], "pL": o[1], "n": o[4], "e": o[5], "pn": o[6], "wn": o[7], "wids": o[8], "wt": o[9],
-                "stopped": o[10], "p0n": jnp.sqrt(p0 @ p0)}
+        out = {"zL": o[0], "pL": o[1], "n": o[4], "e": o[5], "pn": o[6], "wn": o[7], "wids": o[8], "wt": o[9],
+               "stopped": o[10], "p0n": jnp.sqrt(p0 @ p0)}
+        if record_path:
+            out["zpath"] = o[11]
+        return out
 
     return jax.jit(jax.vmap(integrate))
 

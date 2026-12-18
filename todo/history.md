@@ -8073,3 +8073,57 @@ keys: source=mock-galaxy · approach=hmc,metric,diagnostics · kind=review,decis
   transitions) with each run's exact frozen cold metric rebuilt from its stored moments; instrumented copy of the
   production leapfrog and reflective drift; readings in the file; `--obs-cap` 2,000 (the 2026-11-17 replay's
   temporary cap; diagnostic bound); `--x64`. Syntax-checked only (no JAX locally).
+
+### 2026-12-18 · Cascade replay: cascades follow exploding momentum (instability), not corner trapping
+keys: source=mock-galaxy · approach=hmc,metric,diagnostics · kind=result,correction
+
+**`tests/mock_galaxy/cascade_replay.py` (user-provided output; float32; 64 cold states per run; obs cap 2,000)**
+- [observed] Before the first capped drift the trajectory has already blown up: |energy error| median 1.7e8 (A, 2
+  trajectories), 1.9e7 (B, 13), 1.2e9 (s0/seed2, 32) against 0.03 / 0.12 / 0.28 for the steps of uncapped
+  trajectories; |p| / |p0| median 538 / 193 / 1,608 (max 3.8e8) against 1.0 typical. Every capped trajectory exceeded
+  the 2,000 observation cap (">obs" = capped).
+- [observed] The worst drifts sweep the box, not a corner: 508–671 distinct walls hit; the two most-hit walls carry
+  1–3% of the collisions; adjacent / same-pixel in 0–34%; the most-hit walls are tage (lower and upper) and tau upper.
+- [observed] **Smaller steps remove it** (eps L fixed): capped fraction A 0.031 → 0 → 0; B 0.203 → 0.078 → 0;
+  s0/seed2 0.50 → 0.33 → 0.03; acceptance B 0.53 → 0.68 → 0.90, s0/seed2 0.26 → 0.42 → 0.60; divergences B 0.156 →
+  0.109 → 0.016; collisions per trajectory at eps/4 median 6–10 (90% 12–30).
+- [observed] Forward-reverse |Δz| (metric widths) of completed trajectories: median 1e-5 to 9e-5 (float32 rounding);
+  max 17–23 at eps and eps/2, the unstable trajectories that stayed under the observation cap (rejected anyway by
+  their energy error); at eps/4 max 2e-4 (A), 0.022 (B), 23 (s0/seed2, its remaining 3%).
+- [reading, per the pre-stated rules] **Numerical instability, not geometric trapping:** in a fraction of the states
+  production visits, the frozen step sizes exceed the leapfrog's stability limit (ε ω > 2 for some local frequency ω in
+  the metric's coordinates), momentum grows exponentially, and the reflective drift turns the runaway into a
+  box-wide cascade that the cap rejects. Folding or decoupling would not fix it (the review's caution). The
+  run-to-run spread follows the frozen step distribution: A's largest eps 0.029 vs B 0.034 and s0/seed2 0.037, and A
+  is clean at eps/2. Pilot acceptance 0.9 then production 0.48 (B) fits a pilot that chose steps on states less stiff
+  than those production reaches. The float32 irreversibility is confined to unstable trajectories that are rejected.
+- [correction] of "Kernel attribution on the six mock v2 runs: wall cascades at the collision cap" (2026-12-18): the
+  bimodal per-drift counts are runaway trajectories, not the 2026-11-17 billiard mechanism (that float64 replay had no
+  gradient kicks and conserved kinetic energy); "walls are the main loss mechanism" is withdrawn. The within-run
+  association with wall-near coordinates stands as observed; [hypothesis] stiffness is higher near some bounds (tage
+  near 0.05 Gyr, where the SED changes fastest), so wall proximity marks stiff states rather than trapping.
+- [proposed] One bounded diagnostic before any fix: at the recorded cold states, the largest frequency of the
+  Hessian in the frozen metric's coordinates (power iteration with Hessian-vector products) against 2 / ε, and the
+  coordinates its eigenvector concentrates on. Localised on particular parameters near a bound (e.g. young tage) →
+  forward-model stiffness (a model / coordinate / emulator question); spread over collective directions → the metric's
+  scale does not represent production states; ω varying widely between states → no single frozen step distribution
+  serves all states (a step-rule question).
+
+### 2026-12-18 · Review of the stiffness diagnostic; stiffness_check.py
+keys: source=mock-galaxy · approach=hmc,metric,diagnostics · kind=review,decision,code
+
+- [review 2026-12-18, user-provided; adopted] Go ahead with the stiffness diagnostic, with three additions: (1) every
+  run's states under every run's frozen metric (separating states, metric and steps); (2) eps_crit = 2 / sqrt(λ_max(A^T
+  H A)) (Neal 2011 § 4.2) and the probability-weighted P_unstable over the frozen step distribution, predicted
+  against observed instability; (3) curvature along failed trajectories (start, last healthy step, onset), since the
+  2026-11-17 divergence diagnostic found ε√λ 2.5–5.7 for most divergent particles but one at 0.51; Lanczos for the
+  largest algebraic eigenvalue (power iteration can lock onto a large negative one). Precedent: the AGN host
+  2026-11-25, three rungs sharing a metric with λ_max 275 / 7.95e6 / 5.65e3. Caution against blaming the emulator:
+  an exact model can be stiff; if young-age pixels dominate, separate likelihood, prior and emulator-derivative
+  curvature next.
+- [correction, of the cascade replay entry] The replay printed the smallest and largest eps of each frozen
+  distribution regardless of probability; "A's largest eps 0.029 vs 0.034 / 0.037" is weak evidence for the step
+  explanation. The probability-weighted distribution decides.
+- [code 2026-12-18] `tests/mock_galaxy/stiffness_check.py` (readings in the file; Lanczos 40 iterations with full
+  reorthogonalisation, residual printed; 1 nat energy error marks the onset; the replay's states and draws) and
+  `cascade_replay.make_integrator(record_path=True)`. Syntax-checked only (no JAX locally).

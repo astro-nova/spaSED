@@ -3,8 +3,8 @@
 Updated **2026-12-18**. Physical-coordinate NRPT in [spased/dev](../spased/dev/nrpt_physical.py)
 is the leading candidate. **Mock galaxy v2 (history 2026-12-18): reliability test 1 fails G4.** Four fresh runs (two
 automatic starts × two seeds) disagree beyond Monte Carlo error (3 of 16 summaries resolved and R-hat ≥ 1.01, 13
-unresolved, 0 agree; gaps up to ~1.9 sd), grouped by start. Attribution: the cold kernel loses proposals to
-**wall collision cascades** at the cap (dust2 floor, tage bounds) in correlated metric coordinates. Target correct.
+unresolved, 0 agree; gaps up to ~1.9 sd), grouped by start. Replay: the cold kernel's frozen steps are
+**numerically unstable** in some production states (momentum explodes, then a box-wide cascade); ε/4 removes it.
 The [17 December plan](12_17_plan.md) includes a required [three-way mock-galaxy comparison](12_17_plan.md#required-end-to-end-comparison-on-the-mock-galaxy)
 and the division of work. See the [history](history.md), [cell index](../scripts/cells/README.md) and parallel
 [pipeline redesign](pipeline_redesign.md). Earlier designs are in [cleanup_review.md](cleanup_review.md)
@@ -57,8 +57,8 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
   mass formed 1.09, dust2 inner−outer 1.07, dust2 DCT centre 1.08; 13 unresolved (R-hat to 1.28). s1 runs agree
   closely; s0 runs differ and keep start lineages (4, 3 of 29 rungs). Cold acceptance 0.67 / 0.47 / 0.20 / 0.48, cap
   8–61%, divergences 11–15%; 5 of 6 runs on this mock froze a degraded cold kernel (only A healthy).
-- **Attribution [observed]:** per-drift collisions bimodal (1–2, else at the cap: cascades); caps and divergences rise
-  with wall-near coordinates in every run; cold rung start-held 38% / 82% in the s0 runs. Raising the cap is no fix.
+- **Attribution + replay [observed]:** capped drifts are runaways (energy error 1e7–1e9, |p| ×200–1,600 before),
+  not corner traps; ε/2, ε/4 (same εL) cut caps to ≤ 3%, acceptance to 0.6–0.98. Cold rung start-held 38 / 82% (s0).
 - **v2 truth check [observed]:** emulator = exact = generator at the truth; stored V exact; χ²_ref 16,742 (poor stage-3
   start). Truth χ² 942 vs draws 922–964; draws' maps carry prior-typical roughness. Recovery shared: logzsol −1.15
   (−0.30), dust2 0.83 (0.36), dust gradient reversed; tage structure and clump barely informed (KS 0.08–0.29).
@@ -168,9 +168,9 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 
 ## Active decision
 
-**How should the kernel handle hard prior walls? (user to decide; gates § 3 entry: G4 failed on mock v2, walls
-also stalled the AGN host.)** Reflection in correlated metric coordinates cascades. Arm C paused; tests 2–3 planned.
-Proposed: compare wall treatments that cannot cascade on a known-answer target before touching the mock (below).
+**Why are the frozen cold steps unstable in some states, and what should the step rule / metric do about it? (user
+to decide; gates § 3 entry: G4 failed on mock v2.)** Not walls (replay). Arm C paused; tests 2–3 planned. Proposed:
+one stiffness diagnostic at the recorded cold states before any fix (below). Wall-treatment screen withdrawn.
 
 ## Next steps [proposed]
 
@@ -179,11 +179,10 @@ Both designs await numerical checks and independent review. Assess precision and
 
 1. **Quasar fixed-β: closed [observed].** X7 round trip at float32 rounding; X6 chains keep their starts (0.89):
    slow mixing, no wrong kernel. Deferred: X9, the luminosity shear. [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83 (history).
-2. **Cascade replay first [authorized; `cascade_replay.py`, GPU minutes].** Energy error / momentum before cascades →
-   instability (folding no fix); few alternating coupled walls, collisions unchanged at eps/2, eps/4 → geometry. Then
-   the wall screen [proposed] on a known answer (truncated continuity field, weak likelihood): correlated reflection,
-   diagonal reflection, folding (persistent y), decoupled wall-near reflection (+ collective slices); ESS of local and
-   mean-field quantities, correctness, reversibility. Winner → four-run R-hat test.
+2. **Stiffness diagnostic [authorized; `stiffness_check.py`, GPU minutes].** States × metrics (A, B, s0/seed2):
+   λ_max (Lanczos) → ε_crit, P_unstable vs observed runaways; curvature along failed trajectories; where the stiff
+   direction sits. One metric stable everywhere → metric construction; one state set stiff everywhere → intrinsic
+   geometry; similar λ across metrics → step selection; localised near a bound → physical stiffness. Then four-run test.
    Then (2) reference posterior, (3) SBC. Deferred: dust_floor_check, fixed-logzsol evidence, cap changes.
 3. **Warmup readiness check (paused with development).** Implemented (diagnostic / active); on mock v2 4 of 5
    degraded kernels passed it (only s0/seed1 flagged, as drift); it tests drift and centre, not acceptance. Thresholds unconfirmed.
