@@ -34,13 +34,9 @@ and their tests; change them first, port to `spased/inference` once adopted. Exp
 status, the current hypothesis and the queue live only in the plan.
 
 Plan maintenance (user rule, 2026-10-15): keep `todo/new_plan.md` a concise current
-work order of 100–250 lines (user, 2026-11-23: +100 for recorded lessons; goal, essential rules, current findings and uncertainties,
-one active decision, the next 1–3 tests with success/stop criteria), labelling observed
-results, hypotheses, proposed tests and authorized runs. Replace outdated content rather
-than appending; move details and reasoning to `todo/history.md`, cell names/dependencies/
-run instructions to `scripts/cells/README.md`, and substantial superseded material to
-`todo/archive/`. Check for newer results before editing and for one consistent queue
-after.
+work order of 100–250 lines, replacing outdated content rather than appending. Whenever you
+edit the plan, `todo/history.md`, `scripts/cells/README.md` or `todo/archive/`, follow the
+`plan-maintenance` skill (`.claude/skills/plan-maintenance/SKILL.md`).
 
 Persistent rules:
 - Preserve the scientific priors and target. Resolve unsupported components
