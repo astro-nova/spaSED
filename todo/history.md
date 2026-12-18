@@ -6962,3 +6962,47 @@ tests/mock_galaxy/nbs/02 Fitting.ipynb and 03 Results.ipynb, server)**
   **drift** at the 3σ level. Arm B with seed 0 would rebuild the cold slot from the late half and recalibrate, so it
   differs from A. [reading] Production's mean dust2 τ is short (4.4 sweeps), so the trend is not a long-τ artefact of
   the test; whether it was relaxation (production level = the pilot's late half) is checkable on CPU.
+
+**Mock galaxy v2, arms A and B (2026-12-18; user-provided, `tests/mock_galaxy/compare_arms.py` on the server)**
+
+- [observed] Settings differ only in `readiness` (off / active) and `readiness_extra_sweeps` (None / 1,024); same
+  target fingerprint, start and seed. B's look (round 10, W 512, cold band rungs 25–27, build 26): trend 1.7σ (p 0.096,
+  worst dust2), centre 0.0σ (0.34 metric widths) → **ready: no rebuild, no recalibration, 0 extra sweeps**. B ran the
+  same procedure as A.
+- [observed] **The warmups diverge from round 2** (round 1 Λ 6.233 in both; round 2 4.113 / 4.066; N paths differ from
+  round 3) although the streams are counter-based on (seed, round, sweep, purpose) and the readiness code runs only in
+  round 10. [hypothesis] Non-deterministic float32 GPU arithmetic, amplified by chaotic HMC trajectories; untested.
+  Consequences: "same seed" does not give common random numbers across arms, so A, B and C are unpaired. A replay of
+  one run's records says nothing about another run (A's replay predicted a 3.7σ drift → rebuild; B's own look passed).
+- [observed] **Large run-to-run variation of the frozen cold kernel, same procedure:** cold local acceptance 0.88 (A)
+  / 0.48 (B); energy div 1.1% / 2.6%; cap rejections 0.5% / 2.7%; N 28, Λ 13.6 / 13.5, 26 round trips each; total
+  0.42 / 0.47 h (warmup 0.12 / 0.11). Cold τ 3–25× longer in B: 10 of 16 driver summaries unresolved (A: 2: tau 22.2
+  and tage[outer] 14.8); ESS/h B / A 0.03–0.5 (log mass formed τ 1.8 → 47). B's check did not flag this kernel: it
+  tests drift and metric centre, not the frozen step distribution's acceptance.
+- [observed] B − A in combined Monte Carlo errors (B's mostly understated: its profiles rise or rest on 4 batches):
+  mw_age −3.1, logzsol +3.2, log mass formed −3.0, tage inner −3.0, logmass DCT centre +2.7, dust2 inner −2.5, tau −2.5;
+  in posterior sd ≤ 0.5 except tage inner / outer −0.69 / −0.65; contrasts (tage, dust2 inner−outer, DCT centres)
+  agree (≤ 0.4 MC errors). B's first-half → second-half shift is −1.5 to −1.6 MC errors in the same direction for seven
+  age-, mass-, tau- and dust-like quantities: one slow collective drift in B's production. [reading] The differences
+  are consistent with B's slow kernel (its levels still moving) rather than with A being wrong; two runs from one start
+  do not test G4. They show that the procedure can freeze a much slower cold kernel and that the run flags it only
+  partly (B's unresolved flags; A–B gaps of ~3 MC errors where B reports "resolved").
+- [observed] Recovery (evaluation only; both arms the same): log mass formed recovered (z −0.8 / −0.3); mw_age 1.53 /
+  1.46 (truth 1.71, 1.2–1.5 sd); tau 2.8 / 2.1 ± 1.4–1.6 (truth 1); **logzsol −1.15 / −1.13 ± 0.07 (truth −0.30: 12
+  sd)**; mass-weighted dust2 0.84 / 0.82 (0.36: 5 sd); dust2 gradient reversed (inner − outer −0.29 / −0.30 ± 0.18;
+  truth +0.13), inner 6–7 sd high; clump − ring 0.07 / 0.00 ± 0.32 (0.70); tage inner / outer 3.4 / 3.0 and 3.2 / 2.8
+  (2.7 / 2.0), gradient 0.16–0.19 ± 0.47 (0.69). v1 had logzsol −0.195 (truth −0.30): v2 moves along the
+  metallicity–dust direction to metal-poor and dusty. A shared miss; the v2 truth check (like for like, CPU) is
+  still pending and decides between the posterior's offset and a target / data problem.
+- [reported, reviewer 2026-12-18] Continuity log prior at the v2 truth, v2 widths (computed locally by the reviewer):
+  logmass −11.2, tage −6.8, dust2 −4.8, total −22.8 (v1: −192.8). **The v1 explanation (the continuity prior against
+  the truth's gradients, entry above) does not carry over to v2**; volume and the dust2 lower bound stay open.
+- [checked in code 2026-12-18] The stored V is −½ (χ² − χ²_ref) with the stage-3 best start as reference (scene_target
+  without tempered continuity; `build_log_posterior_fn` delta-χ² form). Cold V ≈ 7,895 means χ² falls by ≈ 15,790 from
+  the start to the draws (918 data in v1). χ²_ref is not stored. Plausible if stage 3's uniform tage / dust2 start
+  is far from the v2 data; unverified (reviewer's concern).
+- [code 2026-12-18] `tests/mock_galaxy/truth_check.py` (server, existing checkpoints, no sampling): emulator vs exact
+  at the truth / reference / draws; exact fit vs the generator's noiseless MODEL at the truth; truth in the prior box;
+  absolute χ² per band and continuity per map for truth, reference and draws; stored V vs recomputed (emulator and
+  exact); KS prior → posterior for the report quantities and contrasts. `compare_arms.py --kernel`: per-rung pilot vs
+  production acceptance of the frozen kernel. Arm C paused until both are read.

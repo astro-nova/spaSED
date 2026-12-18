@@ -138,6 +138,43 @@ def arm_header(name, st, rep):
               f"{fmt(t['ess_per_hour'], 7, 4)}  {np.round(pr['tau'][-4:], 1).tolist()}")
 
 
+def kernel_table(name, st, rep, n_top=6):
+    """The frozen kernel per rung (the last n_top rungs and the median over rungs >= 1): the last pilot's acceptance
+    probability (over its candidate steps) and cap rate, the frozen step distribution (E[eps], E[L], E[eps L]),
+    production's realised acceptance, acceptance probability, cap and energy-divergence rates; then the top rungs'
+    realised acceptance by production quarter. Reads: pilot fine and production low, or acceptance falling over
+    production -> the state moved after the freeze; pilot already low or larger steps than the other arm -> step
+    selection."""
+    N = len(st["betas"])
+    r10 = st["rounds"][-1]
+    P = st["prod"]
+    pil_acc = np.asarray(r10.get("pilot_acc_prob") if r10.get("pilot_acc_prob") is not None else np.full(N, np.nan))
+    wr = st.get("warm") or []
+    pil_cap = (np.mean(np.stack(wr[-1]["cap"]), axis=0) if wr and wr[-1].get("cap") and len(wr[-1]["cap"][0]) == N
+               else np.full(N, np.nan))
+    me = np.array([np.nan if d_ is None else float(d_["p"] @ np.asarray(d_["eps"])) for d_ in st["dist"]])
+    mL = np.array([np.nan if d_ is None else float(d_["p"] @ np.asarray(d_["L"])) for d_ in st["dist"]])
+    mT = np.asarray(rep["mean_T"], float)
+    acc = np.stack(P["acc"]).astype(float)                          # (sweeps, N)
+    ediv = np.stack(P["ediv"]).astype(float)
+    ediv = ediv.mean(0) if ediv.ndim == 2 else np.full(N, np.nan)
+    cols = dict(pilot_acc=pil_acc, pilot_cap=pil_cap, E_eps=me, E_L=mL, E_epsL=mT, prod_acc=acc.mean(0),
+                prod_accp=np.asarray(rep["acc_prob"], float), prod_cap=np.asarray(rep["cap_per_rung"], float),
+                prod_ediv=ediv)
+    print(f"\n=== arm {name}: frozen kernel per rung (round {r10['round']} pilot -> production); slot of rung: "
+          f"{np.asarray(st['slot_of']).tolist()}")
+    print(f"{'rung':>6s} {'beta':>8s} " + " ".join(f"{k:>9s}" for k in cols))
+    for k in list(range(max(1, N - n_top), N)) + ["median"]:
+        if k == "median":
+            vals = [np.nanmedian(v[1:]) for v in cols.values()]
+            print(f"{'median':>6s} {'':>8s} " + " ".join(fmt(x, 9, 3) for x in vals))
+        else:
+            print(f"{k:6d} {st['betas'][k]:8.3g} " + " ".join(fmt(v[k], 9, 3) for v in cols.values()))
+    q = np.array_split(np.arange(len(acc)), 4)
+    print("realised acceptance by production quarter: "
+          + "; ".join(f"rung {k}: " + " ".join(f"{acc[i, k].mean():.2f}" for i in q) for k in range(N - 3, N)))
+
+
 def main():
     a = parse()
     from spased.fitting import load_result
