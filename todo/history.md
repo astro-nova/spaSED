@@ -7032,3 +7032,34 @@ tests/mock_galaxy/nbs/02 Fitting.ipynb and 03 Results.ipynb, server)**
   and the report quantities per rung from production snapshots (readings stated in the file). The 2026-12-18
   `conda run python - <<EOF` edits had silently not run (no stdin): `compare_arms.py --kernel` and the plan edits
   redone with the editor.
+- [observed, user-provided 2026-12-18] **Stage-2 one-zone posterior (v2)**, 2.5 / 16 / 50 / 84 / 97.5%: logzsol −1.16 /
+  −0.92 / −0.68 / −0.42 / −0.27 (truth −0.30 inside the 95% interval); dust2 0.011 / 0.064 / 0.167 / 0.337 / 0.530
+  (truth mass-weighted 0.36); tau 1.18 / 1.52 / 1.90 / 2.77 / 5.80 (truth 1); corr(logzsol, dust2) −0.55. **The
+  scene moves beyond what the integrated light prefers:** its mass-weighted dust2 0.82–0.84 is above the one-zone
+  97.5% (0.53) and its logzsol −1.13 sits at the one-zone 2.5% edge.
+- [observed] **Ladder profile** (32 production snapshots per arm, both arms alike): logzsol leaves the prior already at
+  β ≈ 1e-4 (median ≈ −1.05) and stays at −1.1 to −1.45 for every rung; its 16–84% range spans up to −0.1 until β ≈
+  0.01 and narrows to about [−1.4, −1.0] from β ≈ 0.1. No rung is centred near −0.3 or −0.7, and nothing jumps between
+  adjacent rungs. Mass-weighted dust2 falls smoothly from 4.0 (prior) to 0.85. Cold correlations with logzsol: dust2
+  −0.57 to −0.59, log mass formed −0.42 to −0.46, tau −0.29 to −0.33. [reading, per the stated rule] No sign of a
+  competing configuration held at intermediate β; the metal-poor side is chosen at the hottest rungs and kept. This
+  does not exclude a low-entropy configuration that gains weight only near β = 1 (the transition-target case).
+- [observed] **`--kernel`: B's frozen kernel was fine in its last pilot and degraded during production.** B rungs
+  25–27: pilot acceptance 0.93 / 0.92 / 0.91 (cap 0 / 0.004 / 0.002) → production 0.74 / 0.63 / 0.48 (cap 0.08 / 0.15 /
+  0.24, energy div 0.07 / 0.10 / 0.17); cold rung by quarter 0.58, 0.62, 0.30, 0.43. A is the reverse at its cold rung
+  (pilot 0.63, cap 0.09 → production 0.88 steady). Step distributions similar (E[eps L] ≈ 1.0–1.2 in both). [reading]
+  B's state moved after the freeze into a region its frozen metric fits poorly; a check confined to the last pilot
+  cannot see this. A production-time health check (acceptance / cap per block against the pilot) would; acting on it
+  conflicts with frozen production (restart or extend warmup instead): a design decision for the user. B's growing
+  cap (collisions per drift) suggests states moving towards the box bounds (hypothesis: dust2 floor).
+- [hypothesis 2026-12-18] **Why the truth fits as well yet is excluded: dust floor + roughness volume.** Pixel-scale
+  structure is unconstrained (draws' continuity ≈ the free-field typical value), so the posterior fills it with
+  prior-typical roughness (dust2 width 0.5). Such a field cannot sit at the truth's low dust (outskirts ~0.1) above
+  the hard floor at 0, so its mean rises (most of the prior volume is there); a rough field reddens less than a smooth
+  one of equal mean (mean of e^−τ > e^−mean τ), and metallicity falls to keep the colours. Fits the one-zone contrast
+  (no maps: dust 0.17, logzsol −0.68), the reversed dust gradient (faint outskirts float up from the floor), the
+  logzsol–dust correlation and the smooth ladder profile. If true, the posterior is correct for this target and the
+  miss is the prior's (a science decision); not yet tested. Test (CPU): `tests/mock_galaxy/dust_floor_check.py`
+  (predictions stated in the file; a synthetic check gives mean 0.20 → 0.26 with τ_eff(k=2) kept at 0.20).
+  Decisive for mass (GPU, not authorized): NRPT with logzsol fixed at one-zone-chosen values (−0.68, −1.15), log
+  evidence per run by stepping stone from production V (absolute χ²_ref added back; not implemented).
