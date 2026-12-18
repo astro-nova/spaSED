@@ -8127,3 +8127,72 @@ keys: source=mock-galaxy · approach=hmc,metric,diagnostics · kind=review,decis
 - [code 2026-12-18] `tests/mock_galaxy/stiffness_check.py` (readings in the file; Lanczos 40 iterations with full
   reorthogonalisation, residual printed; 1 nat energy error marks the onset; the replay's states and draws) and
   `cascade_replay.make_integrator(record_path=True)`. Syntax-checked only (no JAX locally).
+
+### 2026-12-18 · Stiffness diagnostic: intrinsic state-dependent stiffness of the tage map, rising at short tau
+keys: source=mock-galaxy · approach=hmc,metric,diagnostics · kind=result
+
+**`tests/mock_galaxy/stiffness_check.py` (user-provided output; 64 recorded cold states per run; Lanczos converged)**
+- [observed] Frozen cold step distributions, probability-weighted eps 50 / 90 / 99%: A 0.017 / 0.027 / 0.029 (no mass
+  above 0.03); B 0.025 / 0.033 / 0.034 (29% above 0.03); s0/seed2 0.026 / 0.035 / 0.036 (35%).
+- [observed] States × metrics, median λ_max (eps_crit): A's states 681 / 955 / 1,140 under metrics A / B / s0
+  (0.077 / 0.065 / 0.059); B's states 1,470 / 2,160 / 1,350 (0.052 / 0.043 / 0.054); **s0/seed2's states 8.3e4 / 1.15e5
+  / 3.35e4 (0.0070 / 0.0059 / 0.0109): 30–100× stiffer under every metric**, below every run's median step. Mean
+  P_unstable (the metric owner's steps): A's states 0.04 / 0.15 / 0.01; B's 0.17 / 0.33 / 0.07; s0's 0.69 / 0.76 / 0.64.
+  λ_min median −3.7 to −6.2 (mildly non-convex).
+- [observed] The start state's stability predicts the runaways: B 21 of 23 (no false alarms), s0/seed2 39 of 40 (1
+  false alarm); onset at step 0 (median), ε√λ at start median 4.25 / 5.04. A only 1 of 4 (its failures sit at ε√λ 1.9–2.6,
+  the threshold). Not path dependence.
+- [observed] The stiffest direction is collective, not at a bound: share in posterior-sd units tage 0.91 / 0.61 / 0.75,
+  dust2 0.03 / 0.29 / 0.18, logmass ≤ 0.06, tau ≤ 0.05; participation ratio 198–349 coordinates; top coordinates
+  carry ~1% each and sit 3–5 sd from their bounds. **In every run the stiffest states have the smallest tau**
+  (A 1.16–1.47, B 0.86–0.94, s0/seed2 0.55–0.58), and the run medians follow tau (s0/seed2's run mean 1.09, B 2.1,
+  A 2.8 with own-metric λ medians 3.4e4, 2.2e3, 681).
+- [reading, per the pre-stated rules] **Intrinsic state-dependent geometry** (one state set stiff under every metric),
+  explained by the start state's local stability; metric differences between runs are secondary (×1.5–3) and the
+  larger frozen steps of B and s0/seed2 compound it. [hypothesis] A funnel-like geometry: the shared tau sets the
+  curvature of the whole tage map (and dust2), so a frozen metric and step distribution sized at long tau become
+  unstable at short tau, by orders of magnitude. The truth (tau 1) lies in the stiff region; the run that went
+  furthest towards it (s0/seed2) had the worst kernel; whether this biases the pooled estimates is untested.
+- [note, history] The same class of problem was found before: 2026-11-17 (toy: position-dependent curvature along
+  the shared SFH parameters and dust2; a smaller fixed step gave 1.3–2.1× ESS/s at equal integration time;
+  delayed-rejection HMC (Modi, Barnett & Carpenter 2023), AutoStep and GIST named as exact locally adaptive remedies;
+  user: not yet, "again spending effort on local HMC geometry"); 2026-11-25 (AGN host: λ_max 275 / 7.95e6 / 5.65e3 on
+  rungs sharing a metric, the stiffest at young tage; the pilot step limit then rescaled L without bound, L up to
+  25,177, and was made opt-in: NRPT 2026-11-25a runs with no step limit, rejecting unstable transitions). Three
+  scenes now: the toy, the AGN host and the mock galaxy; the mock galaxy is the first failed gate (G4) it explains.
+
+### 2026-12-18 · Lockstep cost of locally adaptive step schemes
+keys: approach=hmc,nrpt · kind=design
+
+- [user question 2026-12-18] Would delayed rejection make batching much less efficient, as NUTS did?
+- [reading, agent] Partly, less than NUTS. Lockstep batches wait for the slowest chain; DR-HMC (Modi, Barnett &
+  Carpenter 2023) adds work only on rejection, but an exact retry needs the new trajectory and a ghost trajectory
+  (~2–3 first-trajectory costs); with 20–60% cold-rung rejections almost every batch holding a cold rung would pay
+  it, while hot-rung batches would rarely. Idle lanes cannot start further transitions: a per-call transition count
+  that depends on the chain's outcomes breaks exactness (the driver's fill fixes the count from the L draws for this
+  reason). Batching-friendly form: fixed L with a smaller eps where stiff (constant cost per transition; a shorter
+  integration time where the posterior is narrower), e.g. the conditional step (maps | shared values with eps a
+  function of the shared values, shared values by slice moves) or a fixed-L GIST-type eps choice. Any candidate is
+  judged at matched GPU wall time with its batching losses included.
+
+### 2026-12-18 · tau check script; delayed rejection vs AutoStep
+keys: source=mock-galaxy · approach=hmc,metric,diagnostics · kind=code,design
+
+- [code 2026-12-18, user go-ahead] `tests/mock_galaxy/tau_check.py`: all curvature in one common metric (arm A's
+  frozen cold slot); λ_max of the full Hessian and of the Gauss-Newton curvature A^T (J^T W J + Q) A (independent of
+  residuals, for states moved off the posterior) by Lanczos; section 1: Spearman of log λ_max with tau, logzsol, mean
+  tage / dust2 / logmass and tage / tau over all six runs' recorded states, a least-squares fit, tau bins, full vs GN;
+  section 2: GN scans at fixed maps (tau over its box, logzsol as control, a common tage scale factor) for A, B and
+  s0/seed2's median-tau states. Readings in the file. Syntax-checked only.
+- [user question] Delayed rejection or AutoStep? [reading, agent] Both exact. AutoStep (Liu, Surjanovic,
+  Biron-Lattes, Bouchard-Côté & Campbell, ICML 2025; autoMALA's generalisation; concurrent with GIST) chooses the step
+  every iteration by doubling / halving towards an acceptance ratio in a randomised range: a search on every
+  transition, everywhere, with a per-chain count that varies (NUTS-like lockstep variance), but no per-rung step
+  tuning at all (it would replace the Buchholz pilot, the fragile piece here) and it comes from the Pigeons / NRPT
+  group. DR-HMC (Modi, Barnett & Carpenter, Bayesian Analysis 2024; up to 5× ESS per gradient on multiscale targets)
+  retries with geometrically smaller steps only after a rejection; it matches the observed failure (runaway from step
+  0, fixed by eps/4), costs nothing where the first trajectory works (hot rungs, healthy states), but each retry is
+  expensive (its authors' follow-up, Turok, Modi & Carpenter 2024, makes retries probabilistic for that reason).
+  Preference: if tau drives the stiffness, the conditional step (fixed L, eps a function of the shared values) first
+  (no extra trajectories, no lockstep loss); otherwise DR-HMC before AutoStep for this kernel and batching, AutoStep
+  if removing step tuning altogether becomes the goal. To be decided by measurement at matched wall time.
