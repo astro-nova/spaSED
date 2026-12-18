@@ -8010,3 +8010,66 @@ keys: source=mock-galaxy · approach=nrpt,hmc,diagnostics · kind=decision,code,
   logic, kinks instead of walls; (4) reject at the wall instead of reflecting (exact, poor near many walls).
   A prior change (e.g. log dust2) would be a science decision, not a sampler fix. Any candidate: known-answer test on a
   small target with many pixels near a wall first, then the four-run R-hat test.
+
+### 2026-12-18 · Kernel attribution on the six mock v2 runs: wall cascades at the collision cap
+keys: source=mock-galaxy · approach=nrpt,hmc,metric,diagnostics · kind=result
+
+**`tests/mock_galaxy/kernel_attribution.py` (user-provided output; A, B, test-1 runs; max_collisions 100, ndim 974)**
+- [observed] Cold rung: acceptance 0.88 / 0.48 / 0.67 / 0.47 / 0.20 / 0.48 (A, B, s0/seed1, s1/seed3, s0/seed2,
+  s1/seed4); cap 0.017 / 0.238 / 0.079 / 0.273 / 0.609 / 0.240 (= P(largest collisions per drift ≥ cap) exactly);
+  energy divergences 0.019 / 0.170 / 0.146 / 0.123 / 0.139 / 0.106; collisions per transition 13.5 / 116 / 40 / 148 /
+  105 / 92. **Largest collisions per drift are bimodal:** median 1–2, 90th percentile at the cap (101) in five runs
+  (A: 2) and the median itself at the cap in s0/seed2: most drifts bounce once or twice, a large minority cascade.
+- [observed] Coordinates within one trajectory's reach of a wall (cold states, mean): mostly dust2 at its floor
+  (28 / 38 / 17 / 40 / 45 / 68 of 324), then tage at both bounds (2–18 low, 1–18 high), a few logmass (≤ 3.4); tau
+  ≤ 0.8. **Within every run cap rejections are more frequent when the entering state has more coordinates within
+  reach** (above / at-or-below the median: 0.025 / 0.011, 0.383 / 0.096, 0.139 / 0.025, 0.293 / 0.255, 0.774 /
+  0.477, 0.264 / 0.217), and so are divergences (0.023 / 0.016, 0.238 / 0.104, 0.244 / 0.057, 0.140 / 0.107, 0.165 /
+  0.119, 0.113 / 0.099). Across runs the count explains little (corr with cap +0.39, divergences +0.11): A had 36
+  near-wall coordinates and 1.7% caps; s1/seed4 99 and 24%; s0/seed2 58 and 61%.
+- [observed] Cold-rung lineage from the start over production: 5% / 13% / 38% / 20% / 82% / 1%; at the end start
+  copies hold rungs 20, 21, 24, 28 (s0/seed1) and 13, 17, 28 (s0/seed2). The s0 runs also had the fewest round trips
+  (12, 15 vs 20–26).
+- [reading, per the pre-stated rules] **Walls meeting the collision cap are the main loss mechanism**, and walls also
+  raise divergences (so the divergences are not only an adaptation effect). The bimodal per-drift counts match the
+  billiard cascade of 2026-11-17 (toy, uncapped: median 2, 99% 3,183, max 110,071; float64 replay: opposite walls of
+  positively coupled coordinates form acute corners in the metric's coordinates; long float32 cascades are chaotic,
+  not reliably reversible). **So raising the cap is not the fix**: cascades are unbounded and the cap is also an
+  accuracy safeguard. Why runs differ at similar wall counts points to the frozen metric (how acute the corners are)
+  and step. Start dependence co-occurs with the worst kernel and the fewest round trips in the s0 runs; consistent
+  with a cold kernel too poor to replace the cold lineage, not proven (s1/seed3 had a poor kernel and 20%).
+- [reading] The structural problem, general by construction: reflective HMC with a correlated metric and many
+  coordinates near axis-aligned walls (the AGN host's far-field pixels stalled the same way, 2026-11-23). Candidates
+  that remove cascades by construction: folding coordinates (no reflection events; kinks), reflection with wall-near
+  coordinates decoupled in the metric (orthogonal walls), or a separate exact move for wall-near, prior-dominated
+  pixels. Sigmoid bijections were tried and failed for another reason (2026-11-17).
+
+### 2026-12-18 · Review: diagnose cascades before choosing a wall treatment; folding with a correlated metric
+keys: source=mock-galaxy · approach=hmc,metric,diagnostics · kind=review,decision,code
+
+- [review 2026-12-18, user-provided; adopted] Before building anything, establish whether removing collisions would
+  solve the problem: replay cold transitions of A, B and s0/seed2 with the frozen metrics (energy error before a
+  cascade, momentum norm, wall identities and sequences, eps/2 and eps/4 at fixed eps L, forward-reverse error); one
+  bounded experiment, no step-size optimisation round. Folding cannot fix an unstable integration step. Precedents for
+  folding: Neal 2011 § 5.1 (reflection = folding for a diagonal metric; `physical_kernel.reflect_drift` already folds
+  by modular arithmetic), unfolding in billiards, the tent transformation (lattice rules), spherical HMC (Lan, Zhou &
+  Shahbaba 2014). Extended target π̃(y) = π(θ(y)) / 2^d per period, unit Jacobian. Principal complication: with a
+  correlated metric C in y, the physical velocity covariance is D C D (D = fold orientations); randomising the
+  representation per transition averages the off-diagonals away, and resetting to the canonical representation needs
+  its own correctness argument. Kinks degrade leapfrog accuracy (cf. HMC on ReLU networks, NeurIPS 2024). Proposed
+  known-answer arms: correlated reflection (baseline), diagonal reflection, folding with the correlated metric,
+  partially decorrelated reflection; score correctness, ESS / s of local and collective quantities (mean field, broad
+  modes), energy errors, acceptance, reversibility.
+- [reading, agent] Persisting y across transitions is ordinary HMC on the extended (periodic) space and valid as it
+  stands; the parity of each coordinate then drifts, so the metric learned in y mixes parities. Resetting to the
+  canonical representation keeps detailed balance only if the kernel is mirror-equivariant, i.e. the metric does not
+  couple wall-near coordinates to others (D C D = C), which is also the condition under which reflection cannot
+  cascade (orthogonal walls). Decoupling wall-near pixels weakens the collective (mean-field) direction, the slow one
+  here; collective slice moves (an existing building block, exact at walls by shrinkage; off in NRPT since D5) could
+  carry it. Which coordinates count as wall-near must come from the run (e.g. within one trajectory's reach, as in
+  the attribution), not a fixed number.
+- [code 2026-12-18] `tests/mock_galaxy/cascade_replay.py`: statistical replay (fresh momenta and frozen-distribution
+  (eps, L) from recorded cold states; the device is not bitwise reproducible and filled sweeps hold several
+  transitions) with each run's exact frozen cold metric rebuilt from its stored moments; instrumented copy of the
+  production leapfrog and reflective drift; readings in the file; `--obs-cap` 2,000 (the 2026-11-17 replay's
+  temporary cap; diagnostic bound); `--x64`. Syntax-checked only (no JAX locally).
