@@ -1,5 +1,10 @@
 # History: what was tried, what worked, what did not
 
+**Search, don't scroll (2026-12-18).** Every entry opens with `### <date> · <title>` and a
+`keys: source=… · approach=… · kind=…` line. Search with `python scripts/history.py`
+(`--source`, `--approach`, `--kind`, `--since`/`--until`, `--text`, `--list`, `--at LINE`,
+`--tags`); add entries at the end and run `--check` (see `.claude/skills/history/SKILL.md`).
+
 **Navigation updated 2026-10-16** (latest entry at the end: the cleanup and the pipeline). This is a chronological evidence record, not a
 queue. [The current plan](new_plan.md) summarizes the latest interpretation and
 next decision; [the cell index](../scripts/cells/README.md) maps experiment IDs to
@@ -23,6 +28,9 @@ All runs: GTX 1080 Ti, float32 (a hard constraint). Two test images:
 Status words: **worked**, **partial**, **failed**, **open** (never settled).
 
 ## 1. What we know
+
+### undated · What we know: condensed findings through the first investigations
+keys: source=tng,agn · approach=preconditioning,region-discovery,slice,smc,transport,replica-exchange · kind=summary
 
 Historical summary through 2026-10-07, including earlier target configurations.
 For the current diagnosis and scoped method statuses, read [the plan](new_plan.md).
@@ -56,6 +64,9 @@ For the current diagnosis and scoped method statuses, read [the plan](new_plan.m
 
 ## 2. Timeline
 
+### undated · Timeline of the work from NUTS geometry to pipeline v1
+keys: source=tng,agn · approach=preconditioning,smc,replica-exchange,compensated-moves,nrst,umbrella,pipeline · kind=summary
+
 | period | work | outcome |
 |---|---|---|
 | to 2026-09-30 | NUTS tree-depth saturation on the TNG galaxy | per-pixel metrics miss collective curvature; coarse correction T fixes it |
@@ -74,7 +85,8 @@ For the current diagnosis and scoped method statuses, read [the plan](new_plan.m
 
 ## 3. What we tried
 
-### 3.1 Geometry within a region (TNG galaxy)
+### undated · 3.1 Geometry within a region (TNG galaxy)
+keys: source=tng · approach=preconditioning,local-nuts,slice,forward-model · kind=summary
 
 | tried | result | evidence |
 |---|---|---|
@@ -93,6 +105,9 @@ For the current diagnosis and scoped method statuses, read [the plan](new_plan.m
 | SSP basis split by age | **worked** | 21.9 → 15.9 ms per gradient (exact) |
 | Wavelength trimming to the filters' range | **worked** | ~2× indirectly (4.8 vs 9.9 ms); photometry changes ≤ 7×10⁻⁴ σ |
 
+### undated · The slow outskirts, a mechanism not tested by intervention
+keys: source=tng · approach=local-nuts,diagnostics · kind=summary
+
 **The slow outskirts, a mechanism not tested by intervention.** tau[outer] mixes
 slowest. Its collective position rescales the sampler-coordinate neighbour
 contrasts of ~8,000 directions by ~13% across the explored range (θ-contrast
@@ -103,7 +118,8 @@ The probit transform was found to give a similar modulation. Association only.
 **Energy drift from the MAP** (−17,148 in lnP) was almost all prior volume (GMRF
 −11.5k, Jacobian −5.5k, data −79), not a worse fit.
 
-### 3.2 Posterior structure (TNG galaxy, historical fit)
+### undated · 3.2 Posterior structure (TNG galaxy, historical fit)
+keys: source=tng · approach=region-discovery,weighting,calibration · kind=summary
 
 | tried | result | evidence |
 |---|---|---|
@@ -114,7 +130,8 @@ The probit transform was found to give a similar modulation. Association only.
 | Mock (truth = a region-A draw, real noise) | **partial** | logmass calibrated (z = 0 ± 1); tage, tau, logzsol, dust2 offset 0.5–1.4 sd along the age–dust–metallicity direction because chains had not finished relaxing (tage[outer] 1.84 → 1.65, truth 1.31). One mock, not a calibration |
 | Settling from the reference | measured | the Jacobian reference sits at the prior centre in the outskirts (tage 4.3, tau 5.1), far from the posterior (~1.3, ~1.4); chains need > 750 iterations, so warmup ≥ 1000 |
 
-### 3.3 Global sampling
+### undated · 3.3 Global sampling
+keys: source=tng,agn · approach=smc,replica-exchange,transport,region-discovery,priors · kind=summary
 
 | tried | result | evidence |
 |---|---|---|
@@ -128,7 +145,8 @@ The probit transform was found to give a similar modulation. Association only.
 | Replica exchange, TNG pilot P0 (172 replicas) | **open** | 582 production sweeps, 0 round trips (uninformative: ≥ 344 sweeps per trip); 22 s per sweep, ~1600 sweeps per 10 h |
 | Fixed linear compensation (`shared_coupling`, K ≠ 0) | **failed** (neutral) | against K = 0 at β ≈ 0.02 and 1; K cancelled 85–93% of the shared flux change but was fixed at one reference |
 
-### 3.4 Replica-exchange tools and local kernel (mostly AGN host)
+### undated · 3.4 Replica-exchange tools and local kernel (mostly AGN host)
+keys: source=agn,tng · approach=emulator,hmc,metric,replica-exchange,slice · kind=summary
 
 Experiments are short (6–10 scored sweeps, one arm each), so they rank kernels by
 physical movement per minute, not ESS; differences below ~1.5× are noise.
@@ -152,7 +170,8 @@ physical movement per minute, not ESS; differences below ~1.5× are noise.
 Compilation is a real cost: ~150 s per band kernel fresh, ~4 min per kernel per call
 when resuming (tracing and lowering are never cached).
 
-### 3.5 AGN host pilot: where the cold end gets stuck
+### undated · 3.5 AGN host pilot: where the cold end gets stuck
+keys: source=agn · approach=replica-exchange,diagnostics,region-discovery · kind=summary,review
 
 | observation | evidence |
 |---|---|
@@ -170,7 +189,8 @@ Swap acceptance overstates communication, so Λ-based round-trip projections are
 optimistic benchmarks, not forecasts (they assume stationarity and efficient local
 energy exploration; Syed et al. 2022).
 
-### 3.6 Transport and learned proposals from stored states (AGN host)
+### undated · 3.6 Transport and learned proposals from stored states (AGN host)
+keys: source=agn · approach=transport,ncmc · kind=summary
 
 | tried | result | evidence |
 |---|---|---|
@@ -181,7 +201,8 @@ energy exploration; Syed et al. 2022).
 | Tempered transitions (Neal) | **designed, not built** | `tempered_transition_log_ratio` and a toy test exist; the screen was put on hold for the outside review that became the Fable exchange |
 | Variational / second reference (Surjanovic et al. 2022) | **proposed; gate opened 2026-10-07 (`new_plan.md` V0)** | valid only if it covers both basins; a Gaussian fitted to the cold chain may only refresh the low basin |
 
-### 3.7 Compensated collective moves (`new_plan.md`)
+### undated · 3.7 Compensated collective moves (`new_plan.md`)
+keys: source=agn,tng · approach=compensated-moves · kind=summary
 
 Detailed measurements are in `archive/new_plan_log_2026-10-07.md`.
 
@@ -197,7 +218,8 @@ Detailed measurements are in `archive/new_plan_log_2026-10-07.md`.
 | Diagnostic pass (AGN) | failures concentrate in one AGN-core pixel (32,27): one follower, S/N ≤ 0.2, no reachable root (safeguarded solver, residual stuck at 3.02); level-driver roots sit within float32 of other followers' bounds; edge-z drivers only a cleanup |
 | F2 on the TNG galaxy (GPU) | no link failures; error contract ≤ 1e-3 except pixel ×0.05 (−1.9e-3); 0.02 s per link; summaries at β = 1 and 0.1 decorrelate in ≤ 5 sweeps (nothing slow for B to speed up) |
 
-### 3.8 Ladder profile and budget (2026-10-07)
+### 2026-10-07 · 3.8 Ladder profile and budget (2026-10-07)
+keys: source=agn,tng · approach=replica-exchange,diagnostics · kind=result,summary
 
 Lineage-based diagnostics of both pilots: relaxation along each replica's own
 path with per-slot standardization, a memory test (reference-last minus
@@ -217,7 +239,8 @@ independent swaps before reading it as a failure. A counter reset at
 production start, with ~N(1+Λ) sweeps per one-way trip, gives zero on the TNG
 galaxy even under perfect local mixing.
 
-### 3.9 A1 and the NRST weight check (2026-10-08)
+### 2026-10-08 · 3.9 A1 and the NRST weight check (2026-10-08)
+keys: source=agn,tng · approach=compensated-moves,weighting,nrst · kind=result
 
 **A1** (AGN host, slots 29–33, β 0.0167–0.022, exchange off, 12 + 12 chains
 by origin, 20 min per arm). Origin difference (reference- minus β = 1-origin,
@@ -256,6 +279,9 @@ bootstrap, 200 resamples).
 - TNG galaxy: the weights are precise; the origin check cannot test bias
   because no state crossed the ladder.
 
+### 2026-10-08 · D0, D0b, D0c: variance and dependence of the β = 1 states
+keys: source=agn,tng · approach=replica-exchange,diagnostics · kind=result
+
 **D0** (V0c's shrunk diagonal q in band-1 u, checked on the held-out 40% of
 β = 1 states, debiased across time quarters).
 
@@ -291,6 +317,9 @@ the other two).
 | shared scale, Var(mean z²) / independent | logzsol 36, dust2 27, logmass 4, AGN amplitude 1 | logzsol 11, tau 6, tage 5, dust2 2, logmass 0.8 |
 | Gaussian λ(1) from linear part; leg Λ | 54; 2.7 | 88; 2.2 |
 
+### 2026-10-08 · M1, M2: residual χ² by band and pixel
+keys: source=agn,tng · approach=photometry,diagnostics · kind=result
+
 **M1** (exact forward model, 40 β = 1 states; obs-pixel (row, col)).
 
 | band (AGN host) | χ²/pixel | worst 9 pixels' share | worst pixel | share of χ² fluctuation, top 9 | bottleneck difference (ref − β=1 origin) |
@@ -316,6 +345,9 @@ dominating no pixel).
 All eight bands are on one 64×64 grid: the DECam and NIR images were
 resampled (smoothed, correlated noise).
 
+### 2026-10-08 · D0d: shared field scales follow levels and prior bounds
+keys: source=tng,agn · approach=priors,diagnostics · kind=result
+
 **D0d (TNG galaxy):** the shared scale of each field follows its own level
 and its pile-up at a prior bound (|r| 0.73–0.88 for logzsol, tau, dust2;
 tage 0.68), with τ_int 1–3 kept states and equal halves: posterior
@@ -325,6 +357,9 @@ structure of the bounded bijections, not drift.
 +0.94, level −0.91; dust2 level −0.94, at bound +0.93, dust_index −0.81,
 dust4 +0.67; logmass level −0.67; AGN amplitude none (sd 0.036 vs 0.022
 independent). τ_int 1–4, halves equal.
+
+### 2026-10-08 · V0c, S3a, N1: diagonal reference q, sweep cost, NRST vs NRPT projection
+keys: source=tng,agn · approach=replica-exchange,nrst,nrpt · kind=result,code
 
 **V0c (TNG galaxy):** diagonal q in band-1 u (118 β = 1 states). Warmup Λ by round
 10.8 / 26.0 / 46.1 with 16 / 38 / 88 replicas (stopped in round 3 at 155), against
@@ -353,6 +388,9 @@ lockstep batches at their slowest lane, "lin" = leapfrog work).
 reference draws (one vmapped call through the band-1 transform, 44 GB);
 chunked in revision 2026-10-08a.
 
+### 2026-10-09 · New AGN host pilot on native-scale data
+keys: source=agn · approach=replica-exchange,diagnostics · kind=result
+
 **New AGN host pilot (2026-10-09).** Native-scale data (`agn_native_obs.pkl`), SMC
 AGN screen, Fe II UV and Balmer continuum free; revision 2026-10-08a, HMC +
 slices + low-rank metric, batch 32. The run used its 9 h budget: warmup 3.6 h,
@@ -380,6 +418,9 @@ production 3049 sweeps in 4.3 h.
     median 72/103/97.
   - The dust4 minimum moves 2.4× across block counts: unresolved by the N3
     rule, and probably ≲ 20 per hour.
+
+### 2026-10-09 · N2 and N1 on the new AGN host pilot
+keys: source=agn · approach=weighting,nrst,nrpt · kind=result
 
 **N2 and N1 on the new AGN host pilot (2026-10-09).** 3049 production sweeps,
 20% burn-in.
@@ -419,6 +460,9 @@ production 3049 sweeps in 4.3 h.
     0 tours against 32–49 ideal, so the AGN host is limited by local
     relaxation under either driver.
 
+### undated · A3a: bottleneck dwell and memory decay, new pilot
+keys: source=agn · approach=replica-exchange,diagnostics · kind=result,review
+
 **A3a: bottleneck dwell and memory decay (AGN host, new pilot).**
 - **Where memory can be measured:** only where both origin groups are
   present. With 0 tours, hot slots hold only reference-origin replicas and
@@ -447,6 +491,9 @@ production 3049 sweeps in 4.3 h.
 - **The pattern** (a galaxy-wide level that does not relax, plus a sharp
   f_up front) suggests a first-order-like transition at β* ≈ 0.017. A3d
   tests two states against one slowly diffusing state.
+
+### undated · A3d: two states or one slow state at the front
+keys: source=agn · approach=replica-exchange,region-discovery,diagnostics · kind=result,review
 
 **A3d: two states or one slow state?** (main band ± 4 slots; order parameter
 = the memory direction, dust2 core / mid / outer +0.51 / +0.50 / +0.47.)
@@ -488,6 +535,9 @@ production 3049 sweeps in 4.3 h.
   gets enough useful updates, nor that the missing motion is pure scaling;
   compensation in other fields may still be needed.
 
+### 2026-10-09..2026-10-13 · A3e: scale-move +G screen at the AGN front
+keys: source=agn · approach=slice,diagnostics · kind=result,decision
+
 **A3e: scale-move (+G) screen at the AGN front (2026-10-09).** Front = the
 slots where f_up is 0.15–0.85: β 0.016–0.096, 207 ladder states (69
 reference-origin, 138 β = 1-origin).
@@ -523,6 +573,9 @@ reference-origin, 138 β = 1-origin).
   field's level cannot move alone, whether shifted or scaled; it would
   need compensation in the other fields (Astra's caveat on +G).
 
+### 2026-10-09 · N3a first try: NRST level walk and occupancy weights
+keys: source=tng · approach=nrst,weighting · kind=result,code
+
 **N3a, first try (TNG galaxy, 2026-10-09, revision 2026-10-08b).**
 - **Conversion:** 89 levels from the pilot's 172 slots. Edge rejection mean
   0.40, max 0.50. BAR from the pilot's last 38 warmup sweeps; per-edge
@@ -554,6 +607,9 @@ reference-origin, 138 β = 1-origin).
     5%. With the conversion samples alone: median 0.24. Fast chains are
     unchanged (0.087 vs 0.082).
   - Revision 2026-10-09b: the weighted version.
+
+### 2026-10-09 · N3a rerun and level-walk diagnosis
+keys: source=tng · approach=nrst,weighting,diagnostics · kind=result
 
 **N3a rerun (TNG galaxy, 2026-10-09, revision 2026-10-09b).**
 - **Conversion:** unchanged (89 levels, per-edge |ln(up/down)| ≤ 0.26).
@@ -615,6 +671,10 @@ reference-origin, 138 β = 1-origin).
   by memory of carried states, with a weight error at the
   coexistence band. This matches review2's expectation that relaxation at
   β 0.01–0.1 cuts NRST's ideal tours.
+
+### 2026-10-10..2026-10-13 · N3b: NRST tours-only gate fails, and its diagnosis
+keys: source=tng · approach=nrst,nrpt,diagnostics · kind=result,decision,review
+
 - **N3b (TNG, 3 h, tours-only gate; finished 2026-10-10):** **gate
   FAIL** (0–1 tours). N3c (AGN host) is therefore not run, and NRST is
   not adopted on the prior temperature path. Scope: this path, these
@@ -682,6 +742,9 @@ reference-origin, 138 β = 1-origin).
       that memory; it makes sweeps ~10× cheaper (2.24 vs 22 s on this
       ladder) and gets the chains moving along the ladder.
 
+### 2026-10-13 · U2: restrained windows on tau[outer] at β = 1
+keys: source=tng · approach=umbrella,diagnostics · kind=result,review
+
 - **U2 (TNG galaxy, β = 1, restrained windows on tau[outer], 2026-10-13):**
   start set 0 was the multistart optima relaxed 150 sweeps; set 1 the
   pilot's β = 1 states.
@@ -714,6 +777,9 @@ reference-origin, 138 β = 1-origin).
     window range, and pulling them in does not measure mass outside it.
     The τ_int CV rule missed the between-start coordinate; dispersed-start
     differences come first in future selection.
+
+### 2026-10-13 · U1: restrained on dust2[mid] at the front, Hβ check
+keys: source=agn · approach=umbrella,diagnostics · kind=result,review
 
 - **U1 (AGN host, front β 0.0179, restrained on dust2[mid], 2026-10-13):**
   start sets by origin (reference-origin and β = 1-origin pilot states,
@@ -774,6 +840,9 @@ reference-origin, 138 β = 1-origin).
     - τ = max(Sokal, two-half batch means), so a summary slower than
       the run is never assessable;
     - a κ rule using each window's best-settled chain.
+
+### 2026-10-14 · A3b v2: hot arms base, +S, Bb, B and cold real/mock relaxation
+keys: source=agn · approach=compensated-moves,slice,calibration · kind=result
 
 **A3b v2 (AGN host, 2026-10-14; `a3b_relaxation_cell.py`).** Design: plan
 summary row and `archive/review3_2026-10-13.md`. Run order S, Bb, base,
@@ -857,6 +926,9 @@ reran at 8 chains per call.
       excursion of the front's dust2 level (A3a / A3d's order
       parameter), not specific to B.
 
+### 2026-10-14 · A3f: the quench direction
+keys: source=agn,tng · approach=region-discovery,diagnostics · kind=result
+
 **A3f: the quench direction (2026-10-14; `a3f_quench_direction_cell.py`).**
 A name-free rule on A3b's cold chains: the generalized eigenvector of the
 between-chain vs within-chain covariance over the 23 varying summary
@@ -909,6 +981,9 @@ features (late half, W shrunk 0.1).
   - No slow start-set direction at β = 1 within U2's windows, so the
     rule finds no counterpart of the AGN problem here. The ladder part
     of the printout follows a noise direction and is not read.
+
+### 2026-10-14 · U3: umbrella scan at β = 1 along the quench direction
+keys: source=agn · approach=umbrella,region-discovery · kind=result,decision
 
 **U3: umbrella scan at β = 1 along the quench direction (AGN host,
 2026-10-14; `u_umbrella_scan_cell.py` with `SCAN = "U3"`).**
@@ -977,6 +1052,9 @@ features (late half, W shrunk 0.1).
     one.
 - **Next (as planned then):** `u3_line_profile_cell.py`. It was dropped
   by the user (it would not inform the general pipeline); U4 replaced it.
+
+### 2026-10-14 · U4: two-coordinate sufficiency test, extension to 900 sweeps
+keys: source=agn · approach=umbrella,region-discovery · kind=result
 
 **U4: two-coordinate sufficiency test (AGN host, 2026-10-14;
 `u4_path_pull_cell.py`).**
@@ -1114,6 +1192,9 @@ features (late half, W shrunk 0.1).
     - **Next:** C1. Its L↔M direction already contains the dust4 /
       dust_bump change between the configurations' means.
 
+### 2026-10-14 · C1: NCMC screen, run 1, physical θ
+keys: source=agn · approach=ncmc · kind=result,code
+
 **C1: NCMC screen, run 1 (AGN host, β = 1, 2026-10-14;
 `c1_ncmc_screen_cell.py`, physical θ).**
 
@@ -1141,6 +1222,9 @@ features (late half, W shrunk 0.1).
   coordinates (no box). The cell was changed for run 2, which works in u
   (the β = 1 band's bijections plus amplitude map), uses K = 5, 20, 50,
   and splits W into prior and likelihood parts.
+
+### 2026-10-14 · C1 run 2: NCMC translations in sampler coordinates u
+keys: source=agn · approach=ncmc · kind=result,review,correction
 
 **C1 run 2 (sampler coordinates u, 2026-10-14).**
 
@@ -1190,6 +1274,9 @@ features (late half, W shrunk 0.1).
     because the path does not temper the prior. Next: a bias on
     reproducible collective features, carried through the front by
     heating (C2).
+
+### 2026-10-14 · C2: biased heating / cooling round trip
+keys: source=agn · approach=replica-exchange,umbrella · kind=result,design
 
 **C2: biased heating / cooling round trip (AGN host, 2026-10-14;
 `c2_biased_roundtrip_cell.py`).**
@@ -1248,6 +1335,10 @@ features (late half, W shrunk 0.1).
   - C2c (GPU): continue all 64 endpoints for 240 sweeps at β = 1. Does
     the deficit relax (unrelaxed arrival) or persist (a slow sub-state, as
     at M in U4)?
+
+### 2026-10-14..2026-10-15 · C2b: tempered-transition work of the C2 round trips
+keys: source=agn · approach=replica-exchange,diagnostics · kind=result,correction
+
 - **C2b (CPU, from the records): the round trips' tempered-transition
   work.** The schedule is asymmetric (3 sweeps per slot heating, 5
   cooling), so this is a magnitude only.
@@ -1282,6 +1373,10 @@ features (late half, W shrunk 0.1).
     - Both C2 and C2b point at the local relaxation time of the slow
       families at every temperature (the L1 "local relaxation" diagnosis)
       rather than a single barrier.
+
+### 2026-10-14..2026-10-15 · C2c: C2 endpoints continued at β = 1, the M′ sub-state
+keys: source=agn · approach=region-discovery,diagnostics · kind=result,correction
+
 - **C2c (GPU, 240 sweeps at β = 1, 64 endpoints, 31.6 min, 5.5 s per
   sweep):** no lane left its C2 configuration. Per destination, last
   third (dV against the configuration's A3b median V; median |z| against
@@ -1332,6 +1427,10 @@ features (late half, W shrunk 0.1).
         establish misspecification.
     - dust4 is one shared parameter, so the hidden distinction inside M
       is galaxy-wide.
+
+### 2026-10-15 · Review after C2c: M/M′ as a controlled failure case, relaxation first
+keys: source=agn · approach=region-discovery,hmc · kind=review,decision,design
+
 - **Review after C2c (2026-10-15), adopted:**
   - M/M′ becomes a controlled, repeatable failure case with contrasting
     starting populations. Its weight is not measured first, since that
@@ -1352,6 +1451,9 @@ features (late half, W shrunk 0.1).
        unchanged ladder.
   - Scope: the AGN intervention. TNG's path length stays a separate
     constraint.
+
+### 2026-10-15 · K1a: name-free rule on M against M′; C2c extended to 600 sweeps
+keys: source=agn · approach=diagnostics,region-discovery · kind=result,design
 
 **K1a: the name-free rule on M against M′ (CPU, 2026-10-15;
 `c3a_m_residual_direction_cell.py`).**
@@ -1426,6 +1528,9 @@ features (late half, W shrunk 0.1).
     - The M′ V deficit is not obviously explained by a clean separation
       in the 23 summaries along it.
 
+### 2026-10-15 · K1b screen, run 1: learned line slices in physical θ
+keys: source=agn · approach=slice,transport · kind=result,design
+
 **K1b screen, run 1 (GPU, 2026-10-15; `c3b_learned_slice_screen_cell.py`,
 physical θ).**
 
@@ -1456,6 +1561,9 @@ physical θ).**
   - It compares at equal wall time on both sides. Run 1 compared one
     0.5-s slice move with a whole 3.6-s HMC sweep.
 
+
+### 2026-10-15 · K1b screen, run 2: learned line slices in θ and u
+keys: source=agn · approach=slice,transport · kind=result,review,design
 
 **K1b screen, run 2 (2026-10-15; user-provided notebook output).**
 
@@ -1509,6 +1617,9 @@ physical θ).**
   baseline-plus-this-slice comparison, or K1c integration is queued.
   (Superseded the same day by the geometry-audit decision below.)
 
+### 2026-10-15 · Decision after K1b run 2: audit inherited geometry, G0 then G2
+keys: source=agn · approach=preconditioning,metric,hmc · kind=decision,review,design,correction
+
 **Decision after K1b run 2: audit inherited geometry before another learned move
 (2026-10-15; review adopted, documentation only, no run).**
 
@@ -1561,6 +1672,10 @@ physical θ).**
   established); ≈ 10τ is a planning heuristic for relaxation/equilibrium claims,
   not a requirement for every feasibility screen.
 - **State:** no cell for G0 or G2 exists; nothing is queued on the GPU.
+
+### 2026-10-15 · G0 record inventory, analysis specification and multi-lag MSD
+keys: source=agn · approach=diagnostics,metric,hmc · kind=design,decision,correction,code
+
 - **G0 record inventory (from the cell scripts and the driver):** C2c's checkpoint
   keeps per-lane acceptance, divergences, leapfrog counts, HMC-only and full-update
   summary changes, V and summaries every sweep, frozen top-slot settings, and
@@ -1608,6 +1723,9 @@ physical θ).**
     ρ → 1, against 2 under the e-folding convention.
 - **G0 cell written:** `scripts/cells/g0_record_diagnostic_cell.py`.
   Syntax-checked only, not run. Output `g0_agn_diag.pkl`.
+
+### 2026-10-15 · G0 result: no population-specific movement deficit at M′
+keys: source=agn · approach=diagnostics,metric,hmc · kind=result,correction
 
 **G0 result (CPU, 2026-10-15; user-provided notebook output; C2c the test, A3b
 a sanity check).**
@@ -1673,6 +1791,9 @@ a sanity check).**
   collective moves, or first measure the slow component properly (CPU).
   Arm 3 has lost its population-specific motivation.
 
+### 2026-10-15 · Review of G0 and the G1′ metric-scale design
+keys: source=agn · approach=metric,diagnostics · kind=review,design,decision,code
+
 **Review of G0 (2026-10-15, adopted; documentation and a new cell, no run).**
 
 - **Agreed:** a clean null on the population-specific mismatch. Arm 3 is dropped
@@ -1712,6 +1833,9 @@ a sanity check).**
   then not a test of s, and the plan must say so.
 - **User chose option (a):** measure first. Cell
   `scripts/cells/g1p_metric_scale_cell.py`, syntax-checked only.
+
+### 2026-10-15 · G0b + G1′ result: frozen β = 1 metric too narrow
+keys: source=agn · approach=metric,diagnostics,hmc · kind=result
 
 **G0b + G1′ result (2026-10-15; user-provided notebook output).**
 
@@ -1800,6 +1924,9 @@ a sanity check).**
     metric finding: the adapted geometry is tighter than the production chains
     need.
 
+### 2026-10-15 · Review of G1′ and G1′b design
+keys: source=agn · approach=metric,hmc,diagnostics · kind=review,design,code
+
 **Review of G1′ and G1′b design (2026-10-15, adopted; documentation and cell only).**
 
 - **Acceptance:** the 1.6× holds. Acceptance ≈ 2Φ(−σ/2) with the energy-error sd
@@ -1844,6 +1971,9 @@ a sanity check).**
   hypotheses, one decision, next tests with criteria). The previous 558-line
   version is archived as `archive/new_plan_snapshot_2026-10-15b.md`, and the
   experiment status was removed from CLAUDE.md.
+
+### 2026-10-15 · G1′b result: bulk metric scale, slow modes, logzsol configuration axis
+keys: source=agn · approach=metric,hmc,diagnostics · kind=result,decision,design
 
 **G1′b result (2026-10-15; user-provided notebook output).**
 
@@ -1912,6 +2042,9 @@ a sanity check).**
   larger n and rank without writing configuration offsets in as width. This is the G2a
   driver option.
 
+### 2026-10-15 · G2a implemented: pooled within-chain metric, metric_pool
+keys: approach=metric,replica-exchange · kind=code,review,design
+
 **G2a implemented (2026-10-15; review adopted; code and tests syntax-checked only).**
 
 - **Review changes:**
@@ -1958,6 +2091,9 @@ a sanity check).**
   plan.
 
 
+### 2026-10-15 · Feature-coordinate follow-up recorded, FC1–FC4
+keys: approach=compensated-moves,hmc · kind=design
+
 **Feature-coordinate follow-up recorded (2026-10-15; proposal, no new results).**
 
 The user requested a plan and a handoff for a different agent after reviewing use of
@@ -1983,6 +2119,9 @@ candidate's certificate or damping/compensation trade-off is scoped to this cons
 No tests were implemented or run as part of recording this proposal.
 
 ## 4. The Fable/Astra exchange (2026-10-06)
+
+### 2026-10-06 · Fable/Astra exchange: adopted, withdrawn and kept claims
+keys: approach=compensated-moves,replica-exchange · kind=review,decision,summary
 
 **User priorities:** efficiency (< 10 h per source), global exploration, generality
 across galaxies, models, filter sets and degeneracy types. Fixes keyed to one
@@ -2022,6 +2161,9 @@ leaving the switching region (β < 0.1), not on large energy barriers.
 
 ## 5. Astra's exactness review of map B (summary)
 
+### undated · Astra's exactness review of map B
+keys: approach=compensated-moves · kind=review,summary
+
 The construction is valid for exact roots in a stated nonsingular chart; the
 random-offset window is provably reversible with symmetric failed links (432
 finite-orbit cases enumerated exactly); the bordered determinant matches a dense
@@ -2032,6 +2174,9 @@ which became the numerical error contract. The historical proofs are kept in
 `archive/new_plan_draft2_exactness_review.md`. The contract has since been met on the AGN host (dust1, β = 1).
 
 ## 6. Compute review (summary)
+
+### undated · Compute review: Phase-0a profile of the baseline revision
+keys: source=agn,tng · approach=replica-exchange,hmc,slice · kind=result,summary
 
 Phase-0a profile of the baseline revision:
 - **AGN host:** per batch 1.73 s fixed + 47 ms per leapfrog step; trajectories ~40% of
@@ -2044,6 +2189,9 @@ The execution-only package (items #1–19) is implemented but untimed; the item 
 and gates are in `new_plan.md`.
 
 ## 7. Lessons about method
+
+### undated · Lessons about method
+keys: approach=diagnostics · kind=summary
 
 - **Check the diagnostic before trusting the number.** Power-iteration cond was
   wrong by ~80×; crossing-time estimates (π√cond) assume a step at the stability
@@ -2099,6 +2247,9 @@ and gates are in `new_plan.md`.
 
 ## 8. Archived records
 
+### undated · Sources of the condensed sections in archive/
+keys: approach=local-nuts,replica-exchange,compensated-moves · kind=summary
+
 Everything above is condensed from `archive/`:
 `nuts_geometry_investigation.md` (summary), `nuts_geometry_investigation_full.md`
 (chronological, with intermediate numbers and the review rounds),
@@ -2107,6 +2258,9 @@ Everything above is condensed from `archive/`:
 `new_plan_log_2026-10-07.md` (the full compensated-moves design and log). The replica-exchange
 work (sections 3.4–3.6) is condensed from `mcmc_investigation_new.md`, whose
 full record, with both external reviews, is `mcmc_investigation_full.md`.
+
+### 2026-10-15 · FC1a feature-chart screen written, compared with map B
+keys: source=agn · approach=compensated-moves · kind=design,code
 
 **FC1a screen written (2026-10-15; documentation and cell only, conditional on G2).**
 
@@ -2138,6 +2292,9 @@ full record, with both external reviews, is `mcmc_investigation_full.md`.
     not at the observed requirement; promising (→ FC1b) at ≥ 0.5 with cost ≤ 100
     iterations (99%) and ≤ 10% affected pixels.
   - **No certificate is computed.** The assumptions A1–A8 are printed with the output.
+
+### 2026-10-15 · FC1a result: bound route insufficient, feature charts parked
+keys: source=agn · approach=compensated-moves · kind=result,correction,decision
 
 **FC1a result (2026-10-15; user-provided output; run before G2b at the user's choice).**
 
@@ -2195,6 +2352,9 @@ full record, with both external reviews, is `mcmc_investigation_full.md`.
   will be revisited only with a changed construction, and only if start dependence survives
   G2 (plan, parked table).
 
+### 2026-10-15 · Review of the running G2a, analysis additions
+keys: source=agn · approach=metric,diagnostics · kind=review,code
+
 **Review of the running G2a (2026-10-15, adopted; analysis-only cell change, warmup unchanged).**
 
 - **Checked against the code, correct:**
@@ -2226,6 +2386,9 @@ full record, with both external reviews, is `mcmc_investigation_full.md`.
   - A PASS is a metric-screen result, not proof of equilibrium calibration. G2b must still
     show useful sampling at matched time.
   - A sensitivity failure or a drift flag is resolved before G2b is authorized.
+
+### 2026-10-15 · G2a result: FAIL on both pre-stated criteria
+keys: source=agn · approach=metric,diagnostics · kind=result
 
 **G2a result (2026-10-15; user-provided notebook output): FAIL on both pre-stated criteria.**
 
@@ -2266,6 +2429,9 @@ the drift check were not printed.
     sampling defect.
 - **Not done (gate):** no timing; G2b is not authorized.
 
+### 2026-10-15 · G2a rerun with review additions, G2a′ cell written
+keys: source=agn · approach=metric,diagnostics · kind=result,design,code
+
 **G2a rerun with the review additions (2026-10-15; user-provided output; same checkpoint).**
 
 - **A3b-only sensitivity [observed]:**
@@ -2292,6 +2458,9 @@ the drift check were not printed.
     consecutive-window collection is the problem).
   - Thresholds were adjusted to the A3b-only scale before the run: refit R ≤ 4; Var x ≥ 10
     after cleaning.
+
+### 2026-10-15 · G2a′ result: κ along slow modes, reading A not established
+keys: source=agn · approach=metric,diagnostics · kind=result,correction,design
 
 **G2a′ result (2026-10-15; user-provided output): valid, but the printed "A" is not established.**
 
@@ -2328,6 +2497,9 @@ the drift check were not printed.
   - Chain bootstrap. Pre-stated reading: o < 0.15 undetermined; 90% upper bound ≤ 3 → C′;
     lower bound ≥ 10 → A; otherwise ambiguous.
 
+### 2026-10-15 · G2a″ cross-fit result: non-quadratic slow axes, G2b not run
+keys: source=agn · approach=metric,diagnostics · kind=result,decision
+
 **G2a″ result (2026-10-15; user-provided output): A confirmed for the two leading slow axes.**
 
 - **Cross-fit [observed]:** halves of 22 chains each (130 within-chain dof); D = 16,395.
@@ -2363,6 +2535,9 @@ the drift check were not printed.
 - **G2 line:** G2b is not run and the G2a metric is not adopted (+45% leapfrog per sweep, no
   slow-mode gain). The pilot metric stays.
 
+### 2026-10-15 · G1a emulator-vs-exact cross-fit cell written
+keys: source=agn · approach=emulator,metric · kind=design,code
+
 **G1a written (2026-10-15; user authorized; syntax-checked only).**
 
 `g1a_emulator_exact_cell.py` reruns the G2a″ cross-fit with gradients of the exact-model
@@ -2381,6 +2556,9 @@ the drift check were not printed.
     directions under both models.
 - **Reading:** exact κ_e upper bound ≤ 3 on v1 and v3 → R; lower bound ≥ 10 → P; otherwise
   ambiguous.
+
+### 2026-10-15 · Review of G2a″/G1a and the first G1a run
+keys: source=agn · approach=emulator,metric,forward-model · kind=review,correction,result,code
 
 **Review of G2a″/G1a (2026-10-15, adopted) and the first G1a run (user-provided output).**
 
@@ -2427,6 +2605,9 @@ the drift check were not printed.
   - Shared kinks would be a scientific-model question (the metallicity rule), never changed
     to suit the sampler.
 
+### 2026-10-15 · G1a v2 first run: construction check failed, fixes
+keys: source=agn · approach=emulator · kind=result,code
+
 **G1a v2 first run (2026-10-15; user-provided output): construction check failed, sections 1–2
 informative, section 3 out of memory.**
 
@@ -2449,6 +2630,9 @@ informative, section 3 out of memory.**
   mapped.
 - Metallicity nodes (19): −1.98 to 0.19, spacing 0.095–0.125 dex. A ±0.3 dex galaxy-wide
   shift crosses ~5 nodes per pixel.
+
+### 2026-10-15 · Collective-block design recorded, FC1a relabelled
+keys: source=agn · approach=hmc,slice,compensated-moves · kind=design,review,correction
 
 **Collective-block design recorded (2026-10-15; user handover + review; nothing implemented).**
 
@@ -2475,6 +2659,9 @@ informative, section 3 out of memory.**
   - tage +0.34 at the default damping is noted as modest;
   - the handover's "dust1 −0.10, tau +0.10" are not in the recorded output (the record has
     dust1 −9.7 / −6.7 / −0.25).
+
+### 2026-10-15 · G1a v2 result: emulator not the source, small metallicity kinks
+keys: source=agn · approach=emulator,forward-model · kind=result
 
 **G1a v2 result (2026-10-15; user-provided output and profile plot): the emulator is not the
 source; shared metallicity kinks are small.**
@@ -2511,6 +2698,9 @@ source; shared metallicity kinks are small.**
   - For CB: the kinks do not compromise a smooth m. CB1 should also report the population
     level differences in dex, against the 0.05 dex conditional width.
 
+### 2026-10-15 · CB1 block-coverage cell written, collective-block design responses
+keys: source=agn · approach=hmc,nested-sampling · kind=design,decision,code
+
 **CB1 written (2026-10-15; user-authorized; syntax-checked only) and design responses
 recorded.**
 
@@ -2540,6 +2730,9 @@ recorded.**
   - Plus the user's metallicity report: node proximity and position histograms by
     population (all and bright pixels), level differences in dex against the ~0.045 dex
     conditional width, and local maxima and derivative jumps in G1a v2's profiles.
+
+### 2026-10-15 · CB1 result: block spans the configuration axis, not v1/v3
+keys: source=agn · approach=hmc,region-discovery,forward-model · kind=result,code
 
 **CB1 result (2026-10-15; user-provided output).**
 
@@ -2587,6 +2780,9 @@ recorded.**
   - Reported per solve: iterations, evaluations, seconds, gain, gradient norm, distance
     moved, constraint drift; plus route and design cost projections.
 
+### 2026-10-15 · Reviewer on CB1, CB3a conditional-mode timing
+keys: source=agn · approach=hmc,region-discovery · kind=review,result,code
+
 **Reviewer on CB1, and the CB3a timing result (2026-10-15).**
 
 - **Reviewer:**
@@ -2629,6 +2825,9 @@ recorded.**
     perturbed by 0.5 sd. The fold threshold is max(3 sd, 3× floor), because float32
     convergence noise over 16k dimensions adds up in the Euclidean norm.
 
+### 2026-10-15 · CB3a route result: fold signature at 7 of 9 checkpoints
+keys: source=agn · approach=region-discovery · kind=result,code
+
 **CB3a route result (2026-10-15; user-provided tail of the output): a fold signature at 7 of
 9 checkpoints, not yet a fold.**
 
@@ -2660,6 +2859,9 @@ recorded.**
     from the backward mode and from the midpoint.
   - Pre-stated: a dip > 1 nat → separate basins on this path; a monotone rise, or the
     backward restart climbing > 50% of the gap → convergence artefact; otherwise ambiguous.
+
+### 2026-10-15 · CB3a-2 result: separate conditional basins, m line stops
+keys: source=agn · approach=region-discovery · kind=result,design
 
 **CB3a-2 result (2026-10-15; user-provided tail): separate conditional basins at all 9
 checkpoints. Fold case; the m line stops here, per the design.**
@@ -2695,6 +2897,9 @@ checkpoints. Fold case; the m line stops here, per the design.**
 - **Hypothesis (untested):** the H-branch carries pixel-scale residual structure that the
   data like and the spatial priors penalize.
 
+### 2026-10-15 · Change of course after the fold check, CB3b prior split
+keys: source=agn · approach=replica-exchange,priors,region-discovery · kind=decision,design,code
+
 **Change of course after the fold check (user decision, 2026-10-15; replaces the previous
 review's note).**
 
@@ -2723,6 +2928,9 @@ review's note).**
   - pre-stated: start dependence gone at the weak end with adjacent acceptance ≥ 0.3 →
     a promising ladder dimension; otherwise this path class is closed for both images;
   - GPU cost estimate before running.
+
+### 2026-10-15 · Final course: branch-traversal benchmark, DE1 written, ladder screen proposals
+keys: source=agn,tng · approach=diagnostics,transport,replica-exchange,priors · kind=decision,design,code
 
 **Final course (user decision, 2026-10-15; supersedes the two notes above): a
 branch-traversal benchmark, general methods only.**
@@ -2784,6 +2992,9 @@ branch-traversal benchmark, general methods only.**
     ≥ 0.3 → a candidate ladder dimension; otherwise that path class is closed on this
     benchmark.
 
+### 2026-10-15 · DE1 and CB3b results, continuous resolution ladder proposed
+keys: source=agn · approach=transport,priors,replica-exchange · kind=result,design
+
 **DE1 and CB3b results (2026-10-15; user-provided output).**
 
 - **DE1 [observed]:** population DE jumps in the block with the residual fixed are **closed
@@ -2831,6 +3042,9 @@ branch-traversal benchmark, general methods only.**
   - Cheapest first, context only: split the branch modes' Δ ln L into χ²_binned /
     χ²_within at bins 2/4/8.
 
+### 2026-10-15 · Nested-sampling addendum after the fold, weight question open
+keys: source=agn · approach=nested-sampling,weighting,umbrella · kind=review,decision
+
 **The nested-sampling addendum (3d/3e) after the fold (2026-10-15; user question).**
 
 - It was never run, and its premise is gone: no single m(b) exists (two residual basins at
@@ -2846,6 +3060,9 @@ branch-traversal benchmark, general methods only.**
     windows with MBAR (jax_umbrella). U4's converted windows kept a −16 to −19 nat deficit,
     so they were not equilibrated.
   - Recorded as an open science question in the plan.
+
+### 2026-10-15 · Review after CB3b: bound pile-up lead, R1 resolution basin cell
+keys: source=agn · approach=replica-exchange,region-discovery,priors · kind=review,decision,design,code
 
 **Review after CB3b, and the R1 cell (2026-10-15).**
 
@@ -2880,6 +3097,9 @@ branch-traversal benchmark, general methods only.**
 - **R2–R4 proposed:** R4 only if R1 merges at λ = 0, with a cost estimate first. The driver
   change (V in two components, per-slot coefficients; temperature as a special case) only
   after R4.
+
+### 2026-10-15 · R1 result: resolution ladder closed, R1b written
+keys: source=agn · approach=replica-exchange,region-discovery · kind=result,design,code
 
 **R1 result (2026-10-15; user-provided output).**
 
@@ -2917,6 +3137,9 @@ branch-traversal benchmark, general methods only.**
   - Bound proximity is counted at the converged modes (within 1e−3 prior scales).
   - Pre-stated: MERGED → bound handling is the line; SEPARATE → both closed on this
     benchmark; the iteration cap reached → invalid.
+
+### 2026-10-15 · R1b result and review: weights by restricted integration proposed
+keys: source=agn · approach=region-discovery,weighting,replica-exchange · kind=result,review,correction,design
 
 **R1b result and the review after R1 (2026-10-15).**
 
@@ -2959,6 +3182,9 @@ branch-traversal benchmark, general methods only.**
   - Proposed if authorized: a CPU feasibility and cost cell (classifier vs branch modes,
     per-β precision and cost from the pilot, the β₀ anchor).
 
+### 2026-10-15 · User reply on R1b and configuration weights
+keys: source=agn · approach=weighting,region-discovery · kind=decision,code
+
 **User reply on R1b and weights (2026-10-15; adopted).**
 
 1. **R1b:** the H solve did not converge, so the physical-density question is undecided.
@@ -2986,6 +3212,9 @@ branch-traversal benchmark, general methods only.**
    - (d) BAR/MBAR per region with jax_st's cluster-ESS weighting; rung spacing from the
      pilot's V statistics.
 5. **The CPU feasibility cell is authorized;** report the GPU cost and stop. No GPU run.
+
+### 2026-10-15 · W1: summary classifier fails; W1b branch features written
+keys: source=agn · approach=weighting,region-discovery · kind=result,design,code
 
 **W1 result (2026-10-15; user-provided output).**
 
@@ -3022,6 +3251,9 @@ only).
 - Pre-stated: held-out accuracy ≥ 0.95 → a fixed feature partition is feasible; < 0.8 →
   not; between → partial.
 
+### 2026-10-15 · Correction to the W1 reading; why a region rule is needed
+keys: source=agn · approach=weighting,region-discovery · kind=correction,design
+
 **Correction to the W1 reading (2026-10-15, after the user's question).**
 
 - "Summary regions do not separate the branches" overstated W1.
@@ -3045,6 +3277,9 @@ only).
   - The rule can be learned automatically from the descended chains: basin label = chains
     that never communicate; a classifier on general features; held-out validation. W1b is
     that validation on this benchmark.
+
+### 2026-10-15 · Anchor each basin pair at its merge temperature
+keys: source=agn · approach=weighting,region-discovery · kind=design
 
 **Refinement proposed (user question, 2026-10-15): anchor each pair of basins at its merge
 temperature.**
@@ -3076,6 +3311,9 @@ temperature.**
   - umbrella windows along a CV (U4 unequilibrated; the CV is incomplete when basins differ in
     the residuals).
 
+### 2026-10-15 · W1b v1 result undetermined; v2 basin identity by barrier
+keys: source=agn · approach=region-discovery · kind=result,design,code
+
 **W1b v1 result (2026-10-15; user-provided output): undetermined, from my labelling rule.**
 
 - **[observed]** Floor 0.49 sd (threshold 1.47); 48 states in 6.0 min.
@@ -3098,6 +3336,9 @@ temperature.**
     the modes saved to `w1b_agn_modes.npz`.
   - ~6 min of solves plus segments.
 
+### 2026-10-15 · Hierarchical weights design: kinetic basins and free energies
+keys: approach=weighting,region-discovery · kind=design,decision,review
+
 **Hierarchical weights design recorded (2026-10-15; user proposal + reviewer + agent notes):**
 `todo/hierarchical_weights_design.md`.
 
@@ -3116,6 +3357,9 @@ temperature.**
     (`fixed_temperature_start` with lanes at different rungs). First stage ~0.5 h; full
     ~1.7–2.8 h (ask first).
   - W1b v2 is now optional.
+
+### 2026-10-15 · MS1 written: MSM recovery on existing chains
+keys: source=agn · approach=region-discovery,diagnostics · kind=design,code
 
 **MS1 written (2026-10-15; user: deeptime; the cheapest first test is recovery on existing
 data).**
@@ -3139,6 +3383,9 @@ data).**
 - **Limitation:** no per-sweep states, so no energy features. The branch question waits for
   the merge screen.
 
+### 2026-10-15 · Discovery probe: nested sampling on integrated photometry
+keys: source=agn · approach=nested-sampling,region-discovery,photometry · kind=design,review
+
 **Discovery probe added to the hierarchical design (user idea, 2026-10-15; reviewer + agent
 notes):** nested sampling on integrated photometry.
 - **Model:** 1 zone (~15 parameters) or 3 annuli (~23).
@@ -3152,6 +3399,9 @@ notes):** nested sampling on integrated photometry.
   and priors; modes compared with the configurations' levels.
 - **Later:** lift the modes to resolved starts and relax at β = 1.
 - NS1 needs the user's model and observation setup.
+
+### 2026-10-15 · MS1 rewritten without deeptime; notebook setup cell recorded
+keys: source=agn · approach=region-discovery,pipeline · kind=code,result
 
 **MS1 without deeptime; the notebook setup recorded (2026-10-15).**
 
@@ -3171,6 +3421,9 @@ notes):** nested sampling on integrated photometry.
     `grid.pixel_scale == obs.model_pixel_scale` once.
   - Not changed: the pilot and all states use this grid.
 
+### 2026-10-15 · NS1 integrated nested sampling cell written
+keys: source=agn · approach=nested-sampling,photometry · kind=design,code
+
 **NS1 written (2026-10-15; syntax-checked only):** `ns1_integrated_nested_cell.py`.
 - **Data:** integrated photometry from good-pixel sums, variance = summed pixel variances, a
   2% relative floor; masked fractions reported.
@@ -3181,6 +3434,9 @@ notes):** nested sampling on integrated photometry.
 - **Output:** marginals and a BIC-selected Gaussian mixture on key parameters.
 - **Pre-stated:** L-like and H-like found if components lie within 0.3 dex of logzsol −1.7
   and −0.1, each with weight ≥ 1%. Seeds only.
+
+### 2026-10-15 · MS1 result: PARTIAL, configuration structure recovered unsupervised
+keys: source=agn · approach=region-discovery,diagnostics · kind=result,design
 
 **MS1 result (2026-10-15; user-provided output): PARTIAL by the pre-stated rule; the
 configuration structure is recovered unsupervised.**
@@ -3220,6 +3476,9 @@ configuration structure is recovered unsupervised.**
   - whether the isolated H lane (C2) is a real sub-basin or the lane-offset persistence of
     G0b in kinetic form.
 
+### 2026-10-15 · NS1 first attempt: footprint assertion; JAX nested sampler options
+keys: source=agn · approach=nested-sampling,photometry · kind=result,code,decision
+
 **NS1 first attempt (2026-10-15): footprint assertion failed (DECam 6.856″ vs model 6.400″).**
 - The resolved fit uses partial overlap. NS1 now sums each band over the model footprint,
   with area-overlap weights per observed pixel (F = Σ f d, σ² = Σ f² σ_i²; offsets relative to
@@ -3236,6 +3495,9 @@ configuration structure is recovered unsupervised.**
   installed. NS1 stays on dynesty (pure python; `pip install dynesty`) with the JAX
   likelihood. A JAX nested sampler would need jaxns + TFP's JAX substrate or a newer
   BlackJAX, against the pinned jax 0.4.30: avoided.
+
+### 2026-10-15 · NS1 result: integrated posterior bimodal; NS1b written
+keys: source=agn · approach=nested-sampling,photometry,region-discovery · kind=result,design,code
 
 **NS1 result (2026-10-15; user-provided output): integrated posterior bimodal; the
 pre-stated L/H comparison is discarded as flawed.**
@@ -3278,6 +3540,9 @@ pre-stated L/H comparison is discarded as flawed.**
   - Raw predictions come from unmasked, unit-weight copies of the observations, since
     `weighted_predictions` is zero on masked pixels.
 
+### 2026-10-15 · NS1b: configurations indistinguishable in integrated light
+keys: source=agn · approach=nested-sampling,photometry,region-discovery · kind=result
+
 **NS1b result (2026-10-15; user-provided output): the configurations are indistinguishable in
 integrated light.**
 
@@ -3309,6 +3574,9 @@ integrated light.**
   - a common integrated g/VIS shortfall (cf. M1's VIS core misfit);
   - dust1 ≈ 6.5 in H, near the prior's upper limit of 8.
 
+### 2026-10-15 · Weights milestone and reviewer corrections adopted
+keys: source=agn · approach=weighting · kind=decision,review,design
+
 **Weights milestone adopted (reviewers 1 and 2, 2026-10-15); design and plan updated.**
 
 - **Milestone:** one reliable sibling weight ratio, with its cost; "unresolved at the
@@ -3334,6 +3602,9 @@ integrated light.**
   4. one sibling ratio from fresh frozen data, two anchors, two repetitions;
   5. then the full screen.
 
+### 2026-10-15 · HW0 isolated H lane and HW1 known-answer test written
+keys: source=agn,toy · approach=region-discovery,weighting · kind=design,code,decision
+
 **HW0 and HW1 written (2026-10-15; user go-ahead; syntax-checked only); NS1 seeds kept (user).**
 
 - **HW0** (`hw0_isolated_h_lane_cell.py`): finds MS1's isolated C2c H lane by recomputing
@@ -3357,6 +3628,9 @@ integrated light.**
   - Integrated vs resolved recorded as a science comparison: the integrated mass is higher,
     the reverse of outshining, plausibly AGN mixing in the one-zone model. It needs a
     galaxy-matched aperture and a two-zone variant before publication.
+
+### 2026-10-15 · HW0 and HW1 mild results; dynesty-use note
+keys: source=agn,toy · approach=region-discovery,weighting,nested-sampling · kind=result,correction,design
 
 **HW0 and HW1 results (2026-10-15; user-provided output); the dynesty-use note summarized in the
 design.**
@@ -3393,6 +3667,9 @@ design.**
     lift-and-settle comparison (GPU; ask first) → default only if it passes → science after
     the first weights.
 
+### 2026-10-15 · MS2 merge screen written; kernel death from import order
+keys: source=agn · approach=region-discovery,pipeline · kind=design,code,result,correction
+
 **MS2 written (2026-10-15; user asked for the step-2 snippet; syntax-checked only).**
 - `ms2_merge_screen_cell.py`: fixed-β chains, no exchange, at the pilot slots nearest β
   0.015 / 0.025 / 0.04 / 0.06.
@@ -3417,6 +3694,9 @@ design.**
   also explains the deeptime 0.4.5 crash. The rule (import scipy first in the notebook's
   import cell) is in `notebook_setup_cell.py` and the cell index. The lighter HW1 truth and
   MS2 KEEP = 10 settings stay (harmless).
+
+### 2026-10-15 · HW1 rare case FAIL and MS2 merge screen results
+keys: source=toy,agn · approach=weighting,region-discovery · kind=result,design,code
 
 **HW1 rare case and MS2 results (2026-10-15; user-provided output).**
 
@@ -3467,6 +3747,9 @@ design.**
 - **Provisional reading:** no metastable split by the gap rule at β ≤ 0.06. The configurations
   interconvert, slowly; committed rates decide the anchors.
 
+### 2026-10-15 · MS2 reanalysis with burn-in and committed entries
+keys: source=agn · approach=region-discovery,weighting · kind=result
+
 **MS2 reanalysis (2026-10-15; 150 burn-in sweeps, committed entries held ≥ 5 sweeps;
 user-provided output).**
 
@@ -3499,6 +3782,9 @@ user-provided output).**
 - **Added:** PCCA set mapping per rung (sets by label and by start group) to the MS2
   reanalysis; CPU only.
 
+### 2026-10-15 · MS2 PCCA mapping: a provisional basin tree
+keys: source=agn · approach=region-discovery,weighting · kind=result
+
 **MS2 PCCA mapping (2026-10-15; user-provided output): a provisional tree.**
 
 - **β 0.0148:** one set holds L, M and H (1803 / 1402 / 261 frames); the second set is a slice
@@ -3526,6 +3812,9 @@ user-provided output).**
 - **Step 3 input:** at 0.039 the sets match the summary labels closely, apart from those two
   starts. Train the frozen classifier on the kinetic sets with energy features from MS2's
   kept states; held-out lanes.
+
+### 2026-10-15 · HW1 v2 FAIL: within-region mixing; v3 and FR1 written
+keys: source=toy,agn · approach=weighting,replica-exchange,region-discovery · kind=result,design,code
 
 **HW1 v2 result (2026-10-15; user-provided output): FAIL; diagnosed as a within-region mixing
 failure. v3 and FR1 written.**
@@ -3561,6 +3850,9 @@ failure. v3 and FR1 written.**
     F_B; else not yet freezable.
   - The driver's region restriction is still needed before step 4.
 
+### 2026-10-15 · HW1 v3 FAIL; v4 exact truths and localize mode
+keys: source=toy · approach=weighting,replica-exchange · kind=result,design
+
 **HW1 v3 result (2026-10-15; user-provided output): FAIL (coverage 0.80 / 0.85; anchors agree 1.00; gate 2 median
 max |t| 2.4 over 17 rungs, about the null level). v4 adds exact truths and a localize mode.**
 
@@ -3578,6 +3870,9 @@ max |t| 2.4 over 17 rungs, about the null level). v4 adds exact truths and a loc
     anchor; the sampled spill share per region and rung by start group against the exact share; anchor occupancies
     against the exact ones.
   - MODE "run" is v3's estimator read against the exact truths.
+
+### 2026-10-15 · HW1 v4 localize, FR1 and FR1b region freezing
+keys: source=toy,agn · approach=weighting,region-discovery · kind=result,design
 
 **HW1 v4, FR1, FR1b (2026-10-15; user-provided outputs).**
 
@@ -3603,6 +3898,9 @@ max |t| 2.4 over 17 rungs, about the null level). v4 adds exact truths and a loc
   - **Reading:** agreement with another rung's kinetic partition is a proxy. What matters for the weights is whether
     the restricted ladders equilibrate (gate 2'), which step 4 measures directly.
 
+### 2026-10-15 · Driver region restriction implemented (DRIVER_REVISION 2026-10-15b)
+keys: approach=replica-exchange,weighting · kind=code
+
 **Driver region restriction (2026-10-15; implemented, not yet run; DRIVER_REVISION 2026-10-15b).**
 `replica_exchange(region={"constraints": [region_constraint(model, "lda"|"qda", side), ...]})`: every slot ≥ 1
 samples its tempered density times the frozen region's indicator on (summaries, V).
@@ -3614,6 +3912,9 @@ samples its tempered density times the frozen region's indicator on (summaries, 
 - Stored and inherited (`result["region"]`); `region_outside` counts host-check misses (float32 boundary rounding).
 - Shared kernels' bound bands now carry `parts`.
 - Tests: `test_region_constraint_reproduces_the_discriminants`, `test_restricted_ladder_samples_the_region`.
+
+### 2026-10-15 · HW1 v5 PASS; two reviews; v6, SC1 and driver fixes
+keys: source=toy · approach=weighting,replica-exchange · kind=result,review,design,code
 
 **HW1 v5 (2026-10-15; user-provided output): PASS. Two reviews adopted; v6, SC1 and the driver fixes written.**
 
@@ -3655,6 +3956,9 @@ samples its tempered density times the frozen region's indicator on (summaries, 
   densities differ at rounding level anyway, so identity would need a second likelihood evaluation per gradient; the
   host check's misses are counted (`region_outside`).
 
+### 2026-10-15 · SC1 step-4 prechecks; precision decision; SR1 written
+keys: source=agn · approach=weighting,region-discovery,diagnostics · kind=result,decision,design
+
 **SC1 (2026-10-15; user-provided output) and the user decision on precision; SR1 written.**
 
 - **User decision:** prove the pipeline works first (a working proof of concept, longer runtimes acceptable); revisit
@@ -3684,6 +3988,9 @@ samples its tempered density times the frozen region's indicator on (summaries, 
   - Estimate: logit p(L|P) + BAR ladder sums, paired block bootstrap; repetitions = ladder A vs ladder B.
   - The first call is a feasibility screen (2 × 20 sweeps per part, projected GPU h).
 
+### 2026-10-15 · HW1 v6 FAIL without bias; SR1 feasibility call
+keys: source=toy,agn · approach=weighting,replica-exchange · kind=result,design
+
 **HW1 v6 and the SR1 feasibility call (2026-10-15; user-provided outputs).**
 
 - **HW1 v6 [observed]: FAIL by the pre-stated rule; no bias.**
@@ -3705,10 +4012,16 @@ samples its tempered density times the frozen region's indicator on (summaries, 
   measured gate values with projected settling lengths (se ~ 1/√n; crossings at the measured rate), and stop. The user
   decides on the rest.
 
+### 2026-10-15 · Driver region tests PASS
+keys: source=toy · approach=replica-exchange · kind=result
+
 **Driver region tests (2026-10-15; user-reported): PASS.** `-k "region or restricted or one_compiled_kernel or
 fixed_temperature"`: the region_constraint conversion, the restricted ladder on the bimodal toy, the truncated Gaussian
 with nested constraints (HMC + slices against iid rejection draws), and the shared-kernel / fixed-temperature paths
 touched by the change. SR1 stage 1 running.
+
+### 2026-10-15 · SR1 stage 1: restricted ladders and anchors at 300 sweeps
+keys: source=agn · approach=weighting,replica-exchange · kind=result,code
 
 **SR1 stage 1 (2026-10-15; user-provided output; 1.84 GPU h so far).**
 
@@ -3729,6 +4042,9 @@ touched by the change. SR1 stage 1 running.
 - **Stage 2 (set):** STOP_AFTER = 1200, BUDGET_MIN = 300 (~4.6 GPU h); parts that pass their gate move to production
   meanwhile. Fixed: the stage stop no longer triggers when no part is still settling.
 
+### 2026-10-15 · SR1 run to completion authorized; overnight pipeline premature
+keys: source=agn · approach=weighting,pipeline · kind=decision
+
 **SR1 run to completion authorized (user, 2026-10-15: up to 9 GPU h more).** STOP_AFTER = None, BUDGET_MIN 540; N_PROD
 1500 → 600, changed before any part entered production (~0.2 nats per child sum projected; ~8.2 h remaining instead of
 ~11.8). The full overnight pipeline (dynesty → hot starts → basin ID → weighting, no predetermined basins) was judged
@@ -3739,6 +4055,9 @@ premature:
 - lift-and-settle from dynesty is untested;
 - one ratio costs ~8–12 GPU h.
 The orchestration is to be written while SR1 runs.
+
+### 2026-10-15 · Restricted ladder round trips; SR1b swap profile on stage 1
+keys: source=agn · approach=replica-exchange,weighting · kind=design,result
 
 **Why restricted ladders should make round trips (user question, 2026-10-15).** The full pilot ladder lacked round
 trips because replicas could not change configuration through the front. A restricted ladder stays inside one frozen
@@ -3758,6 +4077,9 @@ SR1's state.
   projected at ~800–1500 sweeps. The traffic is diffusive (rejections ~0.3 reverse the lifted walk often), a later
   efficiency lever (respacing for the restricted target) for after the proof of concept.
 
+### 2026-10-16 · SR1b after the overnight run: slow diffusive round trips
+keys: source=agn · approach=replica-exchange,diagnostics · kind=result
+
 **SR1b after the overnight run (2026-10-16; user-provided output; ~2000 sweeps per ladder).**
 - [observed] Λ inside 12.5–13.0; worst pairs ≤ 0.41; 89–98% of replicas crossed the worst pair; slot range median
   38–42 of 46 (33–34 per 1000-sweep half). Round trips / tours: LA 2 / 12, LB 2 / 8, MA 0 / 2, MB 0 / 5.
@@ -3768,6 +4090,9 @@ SR1's state.
   restriction.
 - RT_MIN = 3 is within reach for L; for M it is uncertain before the 3000-sweep cap. Awaiting SR1's gate log (SR1b now
   prints it from the state) before deciding.
+
+### 2026-10-16 · SR1 after the overnight run; gate revision proposed
+keys: source=agn · approach=weighting,replica-exchange · kind=result,design
 
 **SR1 after the overnight run (2026-10-16; SR1b's gate log; 10.8 GPU h total; every part still settling, no production
 data).**
@@ -3788,6 +4113,9 @@ data).**
   sweeps to pass at 2 nats. Expected remaining ~4.5–5 GPU h (ladder production ~3.1 h wall with anchors interleaved,
   then the anchors alone ~1.7 h).
 
+### 2026-10-16 · No further long GPU run for SR1; SR1c written
+keys: source=agn · approach=weighting · kind=decision,code
+
 **User decision (2026-10-16): no further long GPU run for SR1.** The overnight run used 9 GPU h (more than the ~6 h first
 budgeted). My projection assumed the parts would pass their gates at ~1300 sweeps; two of the gates as set (D_ANC 0.5
 unreachable; round trips) prevented that, not the sampler. The remaining SR1 run (~4.5–5 h) would only convert the
@@ -3795,6 +4123,9 @@ settled result into the pre-stated fresh-window form. Instead: SR1c (`sr1c_settl
 standalone) estimates from the settled data: the second half of each part's records, SR1's estimator, paired bootstrap,
 blocks of 50 and 200 sweeps. Labelled as a deviation from the pre-stated protocol: the run stopped on budget, so the
 window was not selected for agreement, but it is not a fresh post-gate window.
+
+### 2026-10-16 · SR1c: the first scene sibling ratio L vs M
+keys: source=agn · approach=weighting · kind=result,review
 
 **SR1c (2026-10-16; user-provided output; first version, before the time-window check): the first scene sibling
 ratio.** Late window = the second half of every part (anchors sweeps 1050..2099; ladders 1000–1050 sweeps each).
@@ -3812,6 +4143,9 @@ ratio.** Late window = the second half of every part (anchors sweeps 1050..2099;
   - the dominance bound is provisional (it covers neither unobserved regions nor drift).
 - The Q3 vs Q4 drift check has been added to SR1c and is to be run.
 - Cost of this proof of concept: 10.8 GPU h (SR1) plus CPU.
+
+### 2026-10-16 · SR1c rerun with time-window check; step-4 milestone met
+keys: source=agn · approach=weighting,diagnostics · kind=result,summary
 
 **SR1c rerun with the time-window check (2026-10-16; user-provided output): no drift flagged. The step-4 milestone is
 met in its proof-of-concept form.**
@@ -3831,6 +4165,9 @@ met in its proof-of-concept form.**
   ~40× below NRPT); and the TNG galaxy (both images before adoption).
 
 ## 2026-10-16: library cleanup and the pipeline (v1)
+
+### 2026-10-16 · Library cleanup C1–C3: dev modules, production configuration, retired 1D code
+keys: approach=pipeline,replica-exchange · kind=code,decision
 
 Records: [cleanup_review.md](cleanup_review.md) (the two reviews verbatim, C1–C6, the pipeline spec);
 [hierarchical_weights_design.md](hierarchical_weights_design.md) (method status). Nothing below has run on an image.
@@ -3852,10 +4189,16 @@ Records: [cleanup_review.md](cleanup_review.md) (the two reviews verbatim, C1–
   upstream code moved to `archive/legacy_1d/` (deletion refused by the permission classifier); `noise_model`,
   `fsps_components`, `galaxy_basis`, `models/transforms` kept (pickled observations, `component_sed`).
 
+### 2026-10-16 · Correction: committed-crossing counter counted flicker returns
+keys: source=agn · approach=diagnostics,weighting · kind=correction,code
+
 **Correction: committed crossings.** The crossing counter (SR1's `committed`, copied into the pipeline) counted the
 return from a one-frame flicker as a committed crossing. Fixed (crossings between consecutive runs held ≥ dwell
 frames). SR1's anchor counts (47–54 each way) were therefore somewhat overstated; they entered only a gate, so SR1c's
 ratio is unaffected.
+
+### 2026-10-16 · Pipeline v1 run_scene_pipeline: design decisions and server tests
+keys: approach=pipeline,region-discovery,weighting,replica-exchange · kind=design,decision,code,result
 
 **Pipeline v1 (`run_scene_pipeline`; spec in cleanup_review.md C4–C6).** Design decisions and their reasons:
 - Discovery allows a single region: a split needs a spectral gap ≥ 10 or a disconnected component holding ≥ 5% of
@@ -3879,6 +4222,9 @@ ratio is unaffected.
   key); then 13/14 pipeline tests, the failure the two-region smoke test's stand-in split not freezing on 4 toy lanes
   (held-out 0.56–0.74; flaky): its freeze threshold set to 0, the test checks plumbing (the classifier has its own
   unit test).
+
+### 2026-10-18 · P2 first pipeline pilot: stage 3 incomplete, three design defects
+keys: source=agn · approach=pipeline,region-discovery,replica-exchange · kind=result,code
 
 **P2, first pipeline pilot on the AGN host (2026-10-18; user-provided output; 3.9 GPU h): stages 1–2 ran; stage 3
 ended INCOMPLETE ("3 groups of β = 1 sets never communicate").**
@@ -3907,6 +4253,9 @@ ended INCOMPLETE ("3 groups of β = 1 sets never communicate").**
 - Added `run_scene_pipeline(restart_from=...)` so stage 3 onward reruns on the stored exploration and discovery data
   (no GPU repeated); P2 cells [3b] (one-time restart), [4] (candidates with lane start types), [4b] (heating + tree).
 
+### 2026-10-21 · P2 stage 3 rerun with heating: control-flow defect, confirmation lanes
+keys: source=agn · approach=pipeline,region-discovery · kind=result,review,code
+
 **P2 stage 3 rerun with heating (2026-10-21; user-provided output; 4.5 GPU h in total): ran to the end with "one
 region, weight 1, complete" — a control-flow defect, not a result.** Reviewed by Claude and Astra (agreeing).
 - [observed] Exploration (unchanged data): 80 replicas, Λ 22.7, max pair rejection 0.55 at β 0.0174 → 0.0188,
@@ -3933,6 +4282,9 @@ region, weight 1, complete" — a control-flow defect, not a result.** Reviewed 
   5. Single-region result carries the round-trip warning; `restart_from="heat"` keeps a stored heating run unless a
      heating setting changes and now resets `single` from the kinetic sets (it kept a stale `single=True` after a
      collapse); cell [3b] takes `RESTART = "heat"`.
+
+### 2026-10-21 · P2 stage 4 after confirmation lanes: segment A/B disagreement, start artefact
+keys: source=agn · approach=pipeline,weighting,replica-exchange,initialization · kind=result,correction,code
 
 **P2 stage 4 after the confirmation-lane rerun (2026-10-21; user-provided state; ~8.3 GPU h total so far).**
 - [observed] The root split froze this time (6 parts: anchors 4 and 3, segments 0–3; segment 3 empty, segment 0
@@ -3971,6 +4323,9 @@ region, weight 1, complete" — a control-flow defect, not a result.** Reviewed 
   a frozen-replica warning (acceptance < 1% over a chunk), the loop ending once a needed part is unresolved, and an
   "estimate" restart that keeps `freeze_row` (no second ladder_patience wait).
 
+### 2026-10-21..2026-10-22 · P2 stage 4 with the start fix, frozen-split anchor scan P2b block 1
+keys: source=agn · approach=weighting,replica-exchange,region-discovery · kind=result
+
 **P2 stage 4 with the start fix (2026-10-21/22; user-provided cell [6] output; 14.7 GPU h total so far).**
 - [observed] Start check: every slot started from its own rung or colder (distance-0 matches); after 100 sweeps all four
   segment ladders had acceptance 0.81–0.94 at every slot and ⟨V⟩ within ~0–40 nats of the exploration ladder.
@@ -4002,6 +4357,9 @@ region, weight 1, complete" — a control-flow defect, not a result.** Reviewed 
   start cold (nearest-colder rule), so A/B agreement cannot reveal hysteresis at the hot end; check the restricted
   ladders' hot-slot ⟨V⟩ against the exploration ladder's in-region states there.
 
+### 2026-10-22 · Large-quench relaxation test from P2 discovery quench lanes
+keys: source=agn · approach=diagnostics,initialization,smc · kind=result,review,decision
+
 **Large-quench relaxation test from the P2 discovery quench lanes (2026-10-22; user-provided CPU output; no GPU).**
 Quench lanes (started from the next hotter rung's states, held at the rung) vs the own lanes' final ⟨V⟩, gap in
 own-lane state sd (the reference is the own lanes' final mean: an estimate whose uncertainty and region mix were not
@@ -4026,6 +4384,9 @@ checked; one state sd is not one standard error of the mean):
   over the complete update (HMC, slices, independence moves), not acceptance alone; exclude confirmed frozen lanes from
   kinetic sets as evidence of metastability, but keep and report their states as unresolved starts.
 
+### 2026-10-22 · SMC0 cost projection from P2 lanes
+keys: source=agn · approach=smc,diagnostics · kind=result
+
 **SMC0 cost projection (2026-10-22; user-provided CPU output; reads P2's runs).**
 - [observed] Within-lane integrated autocorrelation times (lanes centred on their own means): τ_V 7–14, slowest summary
   21–26 sweeps at β 0.0065 / 0.0466 / 0.2793 / 1 (at the 250-frame resolution limit). Schedule (conditional ESS 0.5,
@@ -4040,6 +4401,9 @@ checked; one state sd is not one standard error of the mean):
   would carry by weights (then their weights need the same front-crossing care). Even K ≥ 250 on the cold band alone
   adds ~20 GPU h at N = 512. Defer SMC (pre-stated rule); the 1782-h figure is not an estimate (τ unresolved). The
   hierarchy's restricted ladders passed their gates despite the same offsets (temperature swaps refresh them).
+
+### 2026-10-22 · K0 slow directions vs prior bounds
+keys: source=agn · approach=diagnostics,priors · kind=result
 
 **K0 slow directions vs prior bounds (2026-10-22; user-provided CPU output; P2's fixed-β lanes).**
 - [observed] Within-lane τ ≈ 9–26 sweeps for every top slow summary at every rung; between-lane persistence (batch
@@ -4058,6 +4422,9 @@ checked; one state sd is not one standard error of the mean):
   structure is collective (galaxy-wide levels and shared dust / line parameters), as found before. Short within-lane τ
   with unresolved between-lane persistence suggests discrete sub-states (barriers) more than slow diffusion: to check
   with the lane-mean gap test before any kernel build.
+
+### 2026-10-22 · K1 within-region lane analysis and its review
+keys: source=agn · approach=diagnostics,hmc,replica-exchange · kind=result,review,correction
 
 **K1 within-region lane analysis (2026-10-22; user-provided CPU output; review check 1).**
 - [observed] Own vs quench energy gap conditioned on the frozen region: β 0.0466 leaf 0 −3.3 (−0.04 within-lane sd,
@@ -4102,6 +4469,9 @@ checked; one state sd is not one standard error of the mean):
   unsettled-lane status (drift, origin, retained unresolved starts, settling separate from estimation windows). A new
   local kernel only if those isolate a persistent within-region bottleneck.
 
+### 2026-10-22 · K2 dust1 split along the weighting paths
+keys: source=agn · approach=region-discovery,weighting,diagnostics · kind=result
+
 **K2 dust1 split along the weighting paths (2026-10-22; user-provided CPU output; P2b restricted ladders at 100 sweeps).**
 Diagnostic two-means threshold dust1 = 0.686 (group means 0.088 / 5.34).
 - [observed] Leaf 1 is entirely high-dust1 at every β (ladder and segment 1 A/B; A = B): one state, clean.
@@ -4120,6 +4490,9 @@ Diagnostic two-means threshold dust1 = 0.686 (group means 0.088 / 5.34).
   it persists after ~500 sweeps (A vs B high share differing by > 0.2 at the hottest slots, V off the ladder by more than
   ~2 sd), anchors at the front are not usable for region 2 on this image (rule: no front anchors; region 2 reported
   unweighted against {0, 1}). Leaf 0's two dust1 groups communicate slowly on the ladder; flag, not a failure.
+
+### 2026-10-22 · User correction and escalation rule for unweighted regions
+keys: source=agn · approach=weighting · kind=decision
 
 **User correction and escalation rule for unweighted regions (2026-10-22).**
 - [user] An unweighted region is not a usable scientific result. Scientifically it means the posterior is a mixture of
@@ -4142,10 +4515,16 @@ Diagnostic two-means threshold dust1 = 0.686 (group means 0.088 / 5.34).
   Only if all three fail: report the region unweighted, with the bounds and per-island posteriors attached. The engine
   rule list changes accordingly (partial results only after this escalation).
 
+### 2026-10-22 · User rule: unweighted is never an acceptable conclusion
+keys: approach=weighting · kind=decision
+
 **User rule, strengthened (2026-10-22): "unweighted" is never an acceptable conclusion, in any case.** The pipeline's
 output for every discovered region is a validated weight, or a credible upper bound showing the region negligible at
 the chosen tolerance. A failed weighting route triggers the next method; it is never reported as the scientific
 endpoint. (Supersedes "only if all three fail: report the region unweighted" in the entry above.)
+
+### 2026-10-22 · Astra review of K2 and the region-2 front failure
+keys: source=agn · approach=weighting,replica-exchange · kind=review,design,correction,code
 
 **Astra review of K2 / the region-2 front failure (2026-10-22), adopted.**
 - P2b shows that this sampling configuration has not validated region 2's path within 100 sweeps, not that the
@@ -4170,6 +4549,9 @@ endpoint. (Supersedes "only if all three fail: report the region unweighted" in 
 - [defect, fixed] K2's switch counter concatenated a replica's in-leaf frames across exits, counting "left in one
   dust1 group, returned in the other" as a switch; "79 / 80 replicas visited both groups" did not establish
   communication inside leaf 0. Fixed: switches only within contiguous in-leaf stretches (rerun K2).
+
+### 2026-10-22 · K3 hybrid segments: first run, rerun and review
+keys: source=agn · approach=weighting,replica-exchange · kind=result,review,code
 
 **K3 hybrid segments, first run (2026-10-22; user-provided CPU output; restricted ladders 150 / 100 sweeps).**
 - [observed] Region 2 (anchor β 0.0174): hybrid totals (exploration-ladder hot part + restricted cold part) are stable
@@ -4212,6 +4594,9 @@ endpoint. (Supersedes "only if all three fail: report the region unweighted" in 
   resampled jointly; if those improve, freeze the hand-off and collect fresh estimation data; if disagreement plateaus,
   escalate the affected portion only.
 
+### 2026-10-22 · SMC reassessed as a serious comparator; screen design and review
+keys: source=agn · approach=smc · kind=review,decision,design
+
 **SMC reassessed (2026-10-22; my revised view + review, adopted).**
 - The arguments that deprioritized SMC did not survive K1: the "uniformly slow kernel" premise is gone (within-region
   decorrelation ~20–50 sweeps, acceptance ~0.9) and SMC0's prohibitive column was an artefact; its τ_slow projection
@@ -4244,6 +4629,9 @@ endpoint. (Supersedes "only if all three fail: report the region unweighted" in 
   disagreement check, not calibrated uncertainty or coverage; an absent region is unresolved, never negligible; a
   passing S0–S2 justifies a costed validation phase, not adoption.
 
+### 2026-10-22 · SMC screen built (jax_smc2) and the sync procedure SYNC0
+keys: source=agn · approach=smc,pipeline · kind=code,decision
+
 **SMC screen built (CPU side) and the sync procedure (2026-10-22; nothing run).**
 - `spased/dev/jax_smc2.py`: float64 log-space host primitives (weighted CESS, reweight with unequal weights, ESS,
   systematic resampling, float32-representable next β by bisection, no minimum step), the loop `smc_run` (fixed K
@@ -4259,6 +4647,10 @@ endpoint. (Supersedes "only if all three fail: report the region unweighted" in 
   compares V(θ) as the driver evaluates it, the prior up to a constant, the layout and the summaries at 96 stored P2
   states; `spased/dev/p2_pipeline_frozen.py` (frozen copy of the old pipeline, imports adjusted) keeps the P2 workdir
   readable, and the P2b / SMC0 / K0–K3 cells fall back to it.
+
+### 2026-10-22 · K3 interim at 300 sweeps
+keys: source=agn · approach=weighting,replica-exchange · kind=result,decision
+
 - [observed, interim at 300 sweeps (2026-10-22; K3 run in its intermediate version, without the review's hot-half,
   BAR-overlap, composition and per-ladder range criteria)] Region 2: restricted A/B cold parts now agree to ≤ 0.2 nats
   for k* 3–30 (gap 2.4 → 1.4 → ~0.1), hybrid total flat at ~2715.8 (± 0.5) over hand-offs 0.020–0.24, ladder-vs-
@@ -4269,6 +4661,9 @@ endpoint. (Supersedes "only if all three fail: report the region unweighted" in 
   across hand-offs: a ladder-vs-restricted mismatch for region 1 (composition check needed).
 - K3: added (pre-stated before the 400-sweep data) |drift| < 1 nat per restricted ladder for a window to count; the
   decision stays at ≥ 400 sweeps with the full revised rule.
+
+### 2026-10-22 · K3 decision at the 400-sweep checkpoint, P2b stopped
+keys: source=agn · approach=weighting,replica-exchange · kind=result,decision
 
 **K3 decision at the 400-sweep checkpoint (2026-10-22; full revised rule; P2b stopped at ~17.7 GPU h).**
 - [observed] P2b stage 4 at its last stop: both anchors and segments 0 and 3 settled on the exploration ladder (anchor 4
@@ -4287,6 +4682,9 @@ endpoint. (Supersedes "only if all three fail: report the region unweighted" in 
   and it leaves w0 / w1 unvalidated too (segment 1). Decision per the plan: stop P2b; sync after SYNC0 [PRE]; screen
   SMC (S0) before any reference bridge. P2b's stored data remain the comparison.
 
+### 2026-10-22 · SYNC0 before/after the sync: continuity-width residual, S0 authorized
+keys: source=agn · approach=pipeline,priors · kind=result,code,decision
+
 **SYNC0 (2026-10-22; user-provided output).** [PRE] on 6d0ddb8, [POST] on the reworked code after the sync:
 layout and summaries identical; V bit-identical (max |dV| 0); prior: constant offset +2.238 nat (allowed) plus
 state-dependent residuals up to 0.094 nat (11 / 96 beyond tolerance) -> FAIL by the pre-stated rule. Regression of the
@@ -4297,6 +4695,9 @@ widths exactly (AGN and TNG); rerun [POST] (expected PASS). tests/dev/test_smc2.
 - [user, 2026-10-22] SMC screen S0 authorized once SYNC0 [POST] passes (with the exact continuity widths). S1 still
   needs the user's go after S0's projection (design: ask before anything that could double the cost).
 
+### 2026-10-22 · SMC screen S0, first steps
+keys: source=agn · approach=smc · kind=result
+
 **SMC screen S0, first steps (2026-10-22; user-provided GPU output, run in progress).**
 - [observed] Setup passed (pilot reference = full prior; 80 slots; independence eligible for β ≤ 1.76e-6); the
   zero-sweep lane call returned finite V for all 128 exact prior draws. Steps 1–3: β 2.8e-11, 1.9e-9, 6.4e-8 (CESS
@@ -4306,6 +4707,9 @@ widths exactly (AGN and TNG); rerun [POST] (expected PASS). tests/dev/test_smc2.
   the 1.5 h cap near β 1e-6–1e-4, and S1 (N = 256) would cost ~15 GPU h per population vs the 6 h rule. To be read from
   S0's measured schedule. Block [2]'s projection fixed: it now projects from the β reached (not from 0.06) and
   calibrates the Gaussian step count by S0's own steps.
+
+### 2026-10-23 · SMC screen S0: budget stop, movement diagnostics, continuation authorized
+keys: source=agn · approach=smc,diagnostics · kind=result,review,decision
 
 **SMC screen S0, budget stop and diagnostics (2026-10-23; user-provided output).**
 - [observed] S0 stopped on its 1.5 GPU h cap (1.48 h, 5344 s) at β = 0.019 after 31 steps (target 0.06). 166.7 s per
@@ -4340,6 +4744,9 @@ widths exactly (AGN and TNG); rerun [POST] (expected PASS). tests/dev/test_smc2.
   unassessed). S1 (K = 20, N = 256, two populations, ~18 GPU h projected) stays a separate user decision; the
   continuation does not establish posterior weights.
 
+### 2026-10-25 · SMC screen S0 continuation: front traversed, S1 authorized
+keys: source=agn · approach=smc · kind=result,decision
+
 **SMC screen S0 continuation: front traversed (2026-10-25; user-provided output, cells [2]–[2d]).**
 - [observed] Steps 32–43 (K = 20) reached β = 0.06 (status done): 12 steps, 0.53 h wall over 2 calls (cap 1.5);
   S0 total 2.01 GPU h, 43 steps. The front sits at β ≈ 0.019–0.024 (Δβ ~1.0e-3 there); beyond it steps grow
@@ -4369,6 +4776,9 @@ widths exactly (AGN and TNG); rerun [POST] (expected PASS). tests/dev/test_smc2.
   Also recorded (user: review before adopting): a region-stratified β = 1 extension for within-region samples
   (fixed-β chains from the final particles, more chains for sparse regions, region masses from SMC); it cannot improve
   the between-region weights. Entry and review questions in [ideas.md](ideas.md) (Region weights and exploration).
+
+### 2026-10-26 · SMC screen S1: unresolved coverage, regions 1 and 2 lost by sampling
+keys: source=agn · approach=smc,weighting · kind=result,review,decision
 
 **SMC screen S1: not promising on coverage (2026-10-26; user-provided output, cell [4]; ~13.9 GPU h).**
 - [observed] A and B both reached β = 1 in 85 steps, 6.96 h wall each (cap 8; projection 5.1–6.2 h, 57–70 steps: the
@@ -4418,6 +4828,9 @@ widths exactly (AGN and TNG); rerun [POST] (expected PASS). tests/dev/test_smc2.
   outside the reference lane-mean range flagged. Pass → waste-free SMC design (compared with S1 on posterior summaries,
   variability and runtime).
 
+### 2026-10-26 · SMC S1 [4c]: A and B agree inside region 0
+keys: source=agn · approach=smc,calibration · kind=result,decision
+
 **SMC S1 [4c]: A and B give the same posterior inside region 0 (2026-10-26; user-provided output; CPU).**
 - [observed] Region 0: A 256 particles (weight ESS 243), B 256 (146); reference 14 β = 1 lanes, 3500 frames after 150
   sweeps. Means: |Δ mean| ≤ 0.23 pooled sd on every summary and V (max logzsol[outer]), median 0.07. sd ratios A/B
@@ -4432,6 +4845,10 @@ widths exactly (AGN and TNG); rerun [POST] (expected PASS). tests/dev/test_smc2.
   population descends ~99% from one root. Watch FeII's spread in the waste-free comparison.
 - Outcome: S1 complete as a promising proof of concept on the AGN host (feasible, reproducible log Z within 0.43 nat,
   same within-region posterior). Next: waste-free SMC design.
+
+### 2026-10-26 · S1 beta = 1 extension [5]/[5b] at 50 and 300 sweeps
+keys: source=agn · approach=smc,diagnostics · kind=result,decision
+
 - [user + review, 2026-10-26] β = 1 extension for the final samples (cell [5]): A and B extended separately, own
   random streams, SMC weights kept (the kernel leaves π₁ invariant), the frozen production kernel with the pilot's
   β = 1 settings (no exchange or independence proposals); first block 50 sweeps (~15 GPU min per population, cap
@@ -4472,6 +4889,10 @@ widths exactly (AGN and TNG); rerun [POST] (expected PASS). tests/dev/test_smc2.
   ≈ −0.15 equilibrium sd). A better rule for later designs: block means over ≥ τ (100 sweeps) against their expected
   noise. Not applied retroactively. Rough precision: ~3 independent draws per chain over 300 sweeps on the slow
   summaries, ×(243 + 146) effective chains ≈ 10³ effective draws; the slowest summaries carry ~0.1 sd Monte Carlo error.
+
+### 2026-10-26 · Waste-free SMC design started and reviewed
+keys: source=agn · approach=smc · kind=design,review
+
 - [user, 2026-10-26] Waste-free SMC design started: [waste_free_smc_design.md](waste_free_smc_design.md) (draft, not
   built). Dau & Chopin's tempered form on the S1 kernel: resample M = 64 seeds of N = M × P every step, keep all P = 40
   states of each chain (half S1's work per step, 10× the retained states), a built-in terminal β = 1 phase (M_end 128,
@@ -4483,6 +4904,10 @@ widths exactly (AGN and TNG); rerun [POST] (expected PASS). tests/dev/test_smc2.
   explicit initialization / terminal indexing / weights / checkpointing, corrected memory and work (4.14 GPU h is a
   work-based scenario), seed-loss risk (1 − r)^M (≈ 53% for a 1% region at M = 64), revised tests, W0 cap 0.5 h,
   W1 gates. 64 × 40 kept as a candidate, frozen only after W0.
+
+### 2026-10-26 · Correction: sign of V in S1 readings; region 2 tail estimate cell [6]
+keys: source=agn · approach=smc,weighting · kind=correction,review,result,decision
+
 - **[correction, 2026-10-26] Sign of V in my S1 readings.** The driver's target is π_β ∝ q exp(+β V) with V = ln L
   (q = the prior): higher V = better fit, and d ln(m_l/m_0)/dβ = ⟨V⟩_l − ⟨V⟩_0. Wrong above and in my replies: "region
   1's slope … i.e. ⟨V⟩1 − ⟨V⟩0 ≈ 15" (it is ≈ −15: region 1 fits worse, its decline stands); "region 2: P2b's β = 1 ⟨V⟩
@@ -4516,6 +4941,10 @@ widths exactly (AGN and TNG); rerun [POST] (expected PASS). tests/dev/test_smc2.
   give lower tails (4th quarter −7.6 … −8.1 vs 2nd half −6.3 … −6.9). Pre-stated reading: inconclusive (not every
   variant ≤ −7). [reading, user 2026-10-26] Region 2 is small at screen precision (≤ ~0.6% in every variant; log Z
   effect ≤ ~0.006 nat), not settled; proceed to waste-free SMC.
+
+### 2026-10-26 · Waste-free SMC built, W0 smoke and timing, W1 authorized
+keys: source=agn · approach=smc · kind=code,result,design,decision
+
 - [built 2026-10-26, not run] Waste-free SMC per the reviewed design: `spased.dev.jax_smc2.smc_run_wastefree`
   (adaptive or fixed float32-snapped schedule, multinomial M-of-N seeds every step, seed + P − 1 post-sweep states
   per chain, weighted label/family stats before resampling, pending-move replay, terminal phase in chunks with
@@ -4544,6 +4973,9 @@ widths exactly (AGN and TNG); rerun [POST] (expected PASS). tests/dev/test_smc2.
   per population) and [5] (pre-stated gates 1–4 + speed, diagnostics) written; W1 needs the user's go.
 - [user, 2026-10-26] W1 authorized: M × P = 128 × 20 frozen (terminal 128 × 200, burn 100; CESS 0.8), populations WA
   then WB (seeds 20261101 / 20261102), cap 5 GPU h wall each; cell SMCW [4], reading [5] (pre-stated gates).
+
+### 2026-10-26..2026-10-27 · Waste-free SMC W1 failed: WA missed the low-dust1 basin; review
+keys: source=agn · approach=smc · kind=result,review,correction,code
 
 **Waste-free SMC W1: failed on gates 2–4; WA missed the cold-dominant low-dust1 basin (2026-10-26; user-provided
 output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
@@ -4594,6 +5026,10 @@ output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
   two-basin target with known answers (loss rate and mode, ln Z error), pre-stated reading in the cell. Scene screen
   (review step 3: 256 × 20 vs 128 × 20 with logging, common schedule, to β ≈ 0.06; ~1.8 / ~3.5 GPU h per population
   at W1's 145 s per step and ~44 steps) chosen after the toy, needs the user's go.
+
+### 2026-10-29 · SMCW-T toy: basin loss by S1 vs waste-free arms
+keys: source=toy · approach=smc · kind=result
+
 - [observed 2026-10-29] **SMCW-T** (CPU toy, R = 50 per arm and EPS, 11.7 min). EPS = 0 (no crossings above β 0.005):
   B lost in S1 1/50 (resampling), WF 128 × 20 multinomial 27/50 (all at selection, median β 0.017), 128 × 20
   systematic 4/50, 256 × 20 multinomial 10/50, 256 × 10 multinomial 16/50. EPS = 1e-3: no arm lost B at the end.
@@ -4606,6 +5042,10 @@ output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
   [−0.55, +0.12], 128 sys −0.16 [−0.30, −0.04], 256 × 20 mult −0.17 [−0.45, +0.08], 256 × 10 mult +0.03 [−0.27, +0.29];
   mean + Var/2 within ~1 SE for all. One of five intervals excludes 0 by 0.04: not taken as a bug, rechecked at R = 200
   (SMCW-T2). EPS = 0 rows are conditioned on survival (multinomial arms +0.46 / +0.82: surviving runs over-carry B).
+
+### 2026-10-29 · SMCW-C run 1: [C1] leaf crossings and [C2] integrated tilt
+keys: source=agn · approach=smc,diagnostics,replica-exchange · kind=result
+
 - [observed 2026-10-29] **SMCW-C run 1** (CPU; P2 exploration ladder, 80 slots, 5050 traced sweeps). [C1] with P2's
   frozen leaves: committed (5-sweep) label changes by the local step are frequent through the front (e.g. β 0.02–0.04:
   exit rates per sweep 0.03 / 0.10 / 0.11 from leaves 0 / 1 / 2; entries 7–190 per S1-sized stage), then fade
@@ -4625,6 +5065,10 @@ output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
   components (≥ 0.5) lie away from the β = 1 basin (dust1 ≈ 0.09), so even overlapping it would favour the other
   group. The integrated-light shared-parameter tilt is parked in this form; not tuned (broadening, dimensions) to this
   image.
+
+### 2026-10-29 · SMCW-C [C1] run 2 and [C1b]: low-dust1 crossing rates on the ladder
+keys: source=agn · approach=smc,diagnostics,replica-exchange · kind=result
+
 - [observed 2026-10-29] **SMCW-C [C1] run 2** (dust1 split at 0.686, committed 5 sweeps). Committed rate high -> low per
   high replica-sweep: 1.2–1.7e-3 below β 0.01, 3.5e-3 / 2.2e-3 / 1.3e-3 over the front bands (0.01–0.02 / 0.02–0.04 /
   0.04–0.06), 1.9–5.2e-3 over 0.06–0.5, 0 in 65,637 replica-sweeps at β 0.5–1 (low occupancy 0.999 there).
@@ -4647,6 +5091,10 @@ output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
   hypothesis: weak retention of rediscovered states (born at ~1/N, selected with ~5% per state at equal weights under
   W1). SMCW-T never measured its accepted crossing rate, so its EPS = 1e-3 result is not comparable yet: SMCW-T3
   measures it and the loss rates at the scene-matched rate (reading pre-stated in the cell).
+
+### 2026-10-29 · SMCW-T2 toy at R = 200: WF 256 × 20 systematic candidate
+keys: source=toy · approach=smc · kind=result
+
 - [observed 2026-10-29] **SMCW-T2** (CPU toy, R = 200 per arm and EPS, 29.3 min). EPS = 0: B lost S1 13/200 (0.065 ±
   0.017, all at resampling; work 2.45e5), WF 128 × 20 systematic 12/200 (0.060 ± 0.017, selection; 1.17e5), WF 256 × 20
   systematic 2/200 (0.010 ± 0.007, selection; 2.34e5). EPS = 1e-3: no arm lost B at the end; runs with transient B-free
@@ -4662,6 +5110,10 @@ output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
   minority basin, ~5% at the front, no crossings above β 0.005 at EPS = 0). Secondary: a temporary loss followed by
   rediscovery restores presence, not the weight lost meanwhile (ln Z ~2 nats low), so Ẑ-combined populations would
   flag such runs.
+
+### 2026-10-29 · SMCW-T3 toy at scene-matched crossing rates
+keys: source=toy · approach=smc · kind=result
+
 - [observed 2026-10-29] **SMCW-T3** (CPU toy, R = 100 per arm and EPS, 20.9 min). Accepted A -> B jumps per A
   particle-sweep: front 0.01–0.06 1.8e-5 / 6.2e-5 / 1.9e-4 at EPS 3e-4 / 1e-3 / 3e-3 (scene fresh 8.9e-4: all below,
   best 0.22×); 0.06–0.3 1.6e-4 / 4.9e-4 / 1.4e-3 (scene 2.1e-4: EPS 3e-4 matched, 0.74×). Toy B -> A at the front
@@ -4676,6 +5128,10 @@ output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
   [hypothesis] the ladder's rate does not transfer to WA's population: the crossing high states may sit near the
   dust1 split (0.686) while WA sat deep in the high basin (dust1 median 5.7 at β = 1). Test: SMCW-C [C1c] (fresh entries
   by source dust1, replica concentration; reading stated in the cell).
+
+### 2026-10-29 · SMCW-C [C1c]: fresh entries by source dust1 depth
+keys: source=agn · approach=smc,diagnostics,replica-exchange · kind=result
+
 - [observed 2026-10-29] **SMCW-C [C1c]** (fresh entries, L ≥ 200, by source dust1). Front 0.01–0.06: 44,747 fresh
   high replica-sweeps, source dust1 10/50/90% 3.4 / 5.6 / 7.5; entries per S1-sized stage by source bin 0.686–1: 886
   (9 entries), 1–2: 90 (9), 2–4: 9.8 (15), ≥ 4: 0.99 (7); 28 distinct replicas (largest 4 of 40). β 0.06–0.3: 43,014,
@@ -4691,6 +5147,10 @@ output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
   kernel): from β ~0.06 a lost minority is not rediscovered from the other basin's bulk, by SMC or the ladder;
   survival rests on carrying lineages through the front (selection; Ẑ-combined populations as a check); a crossing
   move for β 0.06–0.3 would make it robust.
+
+### 2026-10-29 · Review of SMCW-T2, T3 and C1
+keys: source=agn,toy · approach=smc · kind=review,decision
+
 - **[review of T2 / T3 / C1, adopted 2026-10-29]** (1) T2 is the strongest result: WF 256 × 20 systematic lost the toy
   basin 2/200 vs S1 13/200 at about equal mutation work: robustness on this toy; the ~2× speed advantage is unproven
   at this population size. (2) "Retention does not explain WA" (T3) is too strong: the scene's low-dust1 states leak
@@ -4707,6 +5167,9 @@ output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
   Tempered transitions: candidate, toy first, target preservation and persistent crossings per unit cost before a
   scene trial. Applied: SMCW [7] gained R6 (raw entries + residence, reverse crossings, depth distribution) and the
   three-way outcome; the plan's stale P2 queue moved to Parked and "Next tests" reconciled.
+
+### 2026-10-30 · SC: one logged waste-free population 256 × 20 systematic to 0.06
+keys: source=agn · approach=smc · kind=result
 
 **SC: one logged waste-free population, 256 × 20 systematic, to β = 0.06 (2026-10-30; user-provided output, SMCW
 [6]–[7]).**
@@ -4745,6 +5208,10 @@ output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
   question of the population's low share against the target's, which only the log Z / S1 comparison (c) can address;
   SC's low share at 0.018 (0.10) is not below K2's ladder (~0.05 at 0.0174). (c) failed on an undefined `W1_CKPT`
   ([4] not run in that kernel); fixed.
+
+### 2026-10-30 · SC log Z gap: SMCW [7b] c, [7c], [7d] lag at the transition
+keys: source=agn · approach=smc,diagnostics · kind=result
+
 - [observed 2026-10-30, SMCW [7b] c] log Z gap to S1 A at β 0.003 / 0.01 / 0.02 / 0.025 / 0.06: SC −0.02 / −0.67 /
   −2.68 / −3.96 / −4.09; WA −0.09 / −0.73 / −2.83 / −4.31 / −4.60; WB +0.03 / −0.39 / −1.54 / −1.97 / −2.30; S1 B
   +0.01 / −0.11 / +0.41 / +0.59 / +0.52. SC gap / β −22 … −167 … −68 (not constant); median V SC − S1 A of both signs
@@ -4780,6 +5247,10 @@ output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
   move count per stage is ~9.5 (waste-free) vs 20 (S1). The transition coincides with WA's loss window, so lag may
   matter for configuration shares, not only log Z. Stage logs hold no theta: a mid-path restart is not possible.
   Scope: AGN host, one SC population and W1's two. Proposed (not authorized): relaxation-controlled moves (plan).
+
+### 2026-10-30 · Review of the SC lag reading
+keys: source=agn · approach=smc · kind=review,decision
+
 - **[review of the SC lag reading, adopted 2026-10-30]** (1) "Extend while z ≥ 3" is not a sufficient stopping rule: a
   stuck chain shows no drift, a noisy one turns insignificant early; sd(drift)/√M ignores the genealogy of
   systematically selected seeds; repeated checks and choosing the length from the retained trajectories need explicit
@@ -4795,6 +5266,10 @@ output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
   adaptive length on toys (fast transition, equilibrium start, poorly mixing; frozen-length comparison; evidence,
   configuration weights, cost); then one scene population with a comparable baseline (mean V, summaries, lineages, cap
   hits, total cost; 1 nat provisional), an independent repeat before full runs.
+
+### 2026-10-30 · SMCW-T4 toy: fixed P = 20 / 40 / 80
+keys: source=toy · approach=smc,diagnostics · kind=result
+
 - [observed 2026-10-30, SMCW-T4, 400 runs, 3.3 min] Nested two-component toy, 14 stages to β 0.1. RHO 0 control sound
   (all |ln mean(Ẑ/Z)| ≤ 0.01, shares ≤ 0.007). RHO 0.95: no arm off by more than 0.1 nat / 0.015 share (WF 20 −0.00,
   S1 −0.08). RHO 0.98: ln Z median WF 20 / 40 / 80 −0.17 / −0.08 / +0.01, S1 K20 −0.21; worst mean share error WF 20
@@ -4807,6 +5282,10 @@ output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
   review; (2) at equal work waste-free 256 × 20 did no worse than S1 here, unlike the scene's transition, so "fewer moves
   per lineage" is not established as the scene's mechanism. Error does fall with P (0.98). Not retuning the toy to
   the hypothesis; next a CPU look at what lags in SC's transition (SMCW [7e]) before any scene run.
+
+### 2026-10-30 · SMCW [7e] and [7f]: what lags in SC's transition
+keys: source=agn · approach=smc,diagnostics · kind=result
+
 - [observed 2026-10-30, SMCW [7e]] β 0.016–0.023, SC chain population vs ladder slot (ladder sd): dust4 −0.28 → −1.60
   (0.0197) → −0.55 (0.0228), tage +0.18 → +1.29 → +0.52, log_hbeta_to_l5500 up to +1.04, logzsol[core / mid / outer]
   +0.4 … +0.93 in lockstep; along-chain drift of these ≤ 0.13 sd per 19 moves. Low-V tail (below the ladder's 5%)
@@ -4833,6 +5312,10 @@ output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
   across the transition; the ladder's own state there; every-stage selection in the transition). Five rounds of
   post-hoc analysis on one population have each reshaped the hypothesis; stopping here and moving to a prospective
   test.
+
+### 2026-10-30 · SB design review and branching chain-length code
+keys: source=agn · approach=smc · kind=review,design,code
+
 - **[review of the SB design, adopted 2026-10-30]** Yes to a fixed-length scene test, P = 40 first (M = 256,
   systematic, CESS 0.8), P = 80 later. (1) Quantitative readings with an inconclusive outcome: SC's window discrepancy
   4.08 nat, improvement = ≤ 2.45 (−40%); offsets on a fixed β grid with a fixed aggregate; both improve -> evidence
@@ -4851,6 +5334,9 @@ output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
   from SC's stage seconds, [9] SB run (base P = 20 to 0.012, branch, P = 40 to 0.03; cap frozen at 1.25 × projection),
   [10] reading frozen (d, O on G = 0.016–0.024 over dust4 / tage / log_hbeta_to_l5500 / logzsol[mid]).
 
+### 2026-11-16 · SB: fixed chain length P = 40 through the transition
+keys: source=agn · approach=smc · kind=result
+
 **SB: fixed chain length P = 40 through the transition (2026-11-16; user-provided output, SMCW [9]–[10])**
 - [observed] Wall: base (M = 256 systematic, P = 20 to β 0.012) 2.30 h, P = 40 branch to β 0.03 2.44 h; total 4.74 h
   (cap 6.0 h). `tests/dev/test_smc2.py` schedule / branch tests had run before [9].
@@ -4868,6 +5354,9 @@ output, cells [4]–[5] + a CPU snippet; ~7.8 GPU h).**
   reproducibility, cost to β = 1, coverage. Separate open item: a 0.4–0.8 nat deficit vs S1 already at β 0.012, from
   the P = 20 part (the gap opened from 0.006 in [7b]).
 
+### 2026-11-16 · Six-stage pipeline fixes in 704fd08
+keys: approach=pipeline,nested-sampling · kind=code
+
 **Six-stage pipeline (reported 2026-11-16).** The rework has run on the server with the code before `704fd08`
 (outcome not recorded here). `704fd08` fixes: dynesty's `add_live_points` is a generator, so the final live points
 were never added to the saved run (now iterated, count checked); fingerprint `seen` set kept ids of freed temporary
@@ -4875,6 +5364,9 @@ dicts, so a later prior reusing the id was skipped (now a path-only cycle guard)
 run's JAX key and host generator (segment ladders A/B were coupled, weakening their agreement gate; now `_reseed` per
 tag); archiving a changed exploration moved the engine with its stored warmup (now copied unless warmup changes).
 Three new tests in `tests/test_pipeline.py`; run on the server. No pipeline run with the fixes yet.
+
+### 2026-11-17 · Toy known-answer run of the six-stage pipeline, NRPT
+keys: source=toy · approach=nrpt,pipeline,calibration · kind=result
 
 **Toy known-answer run of the six-stage pipeline, NRPT (2026-11-17; user-provided output, `nbs/09 Pipeline example`)**
 15 × 15 mock (logmass, dust2 per pixel; tage 6, tau 2, logzsol −0.3 galaxy-wide; noise 1% of each band's peak, fit with
@@ -4901,6 +5393,9 @@ a 2% error floor).
   a ~0.2σ bias are not separable. [hypothesis, untested] the zero round trips come from slow decorrelation of V at
   some temperatures (snippet written, not run).
 
+### 2026-11-17 · Design ground rules and SMC-only pipeline decisions
+keys: approach=pipeline,smc · kind=decision
+
 **Decisions (user, 2026-11-17).** Design ground rules added to CLAUDE.md: no arbitrary numbers (automatic from the run,
 or confirmed with the user; statistical thresholds are the user's), no transfer of tuning between images, no mixing of
 complex algorithms, a clean restart over continuing a mixed run. The sampler choice stays open until one works well;
@@ -4909,6 +5404,10 @@ NRPT-tuned settings and AGN-chosen settings (K 20, M 256, P 20 → 40 at β 0.01
 and the config is deferred until the toy passes and a TNG test has run; before the AGN rerun (with a new model set-up)
 the pipeline and config are made SMC-only, since the results won't be comparable with the NRPT runs. Config: settings
 that can be defined automatically and robustly should be; statistical thresholds are left to the user.
+
+### 2026-11-17 · SMC-T: waste-free SMC with SB's settings on the toy
+keys: source=toy · approach=smc,calibration · kind=result
+
 - SMC-T (`scripts/cells/smc_toy_cell.py`, started 2026-11-17): waste-free SMC with SB's settings on the toy, moves
   through the NRPT driver with the stage 4–5 settings. A baseline only (mixed algorithms, AGN-chosen settings).
 - [observed 2026-11-17, SMC-T [SMC-2] (user-provided output)] Waste-free SMC (SB's settings, moves through the NRPT
@@ -4921,6 +5420,9 @@ that can be defined automatically and robustly should be; statistical thresholds
   ~1.2 half-widths on every galaxy-wide quantity; whether this passes is the user's reading ("truth reasonably within
   the posterior"). Scope: one mixed baseline run (NRPT-driven moves, AGN-chosen settings), one noise realization.
 
+### 2026-11-17 · Standalone SMC design review
+keys: approach=smc,hmc · kind=review,design,decision
+
 **Standalone SMC design review (user, 2026-11-17; documentation only).** The user accepts combining Dau & Chopin's
 waste-free SMC and adaptive P with Buchholz et al.'s HMC pretuning: complementary published components, not a return
 to NRPT. Retain fixed coordinate transforms/preconditioner bands, explicitly disclose the structured-metric
@@ -4931,6 +5433,9 @@ winning ε/L pair, previous-stage correlation cutoff and zero-acceptance prior-p
 independent per-chain ε/L draws, calibration and adaptive-chain checkpoint state, seed-diversity accounting and
 whole-sampler uncertainty checks. Numerical defaults remain unresolved rather than implicitly approved. Revised
 [design](smc_standalone_design.md) and current work order; no sampler implementation or new GPU run in this revision.
+
+### 2026-11-17 · Standalone waste-free SMC with adaptive HMC: CPU implementation
+keys: approach=smc,hmc · kind=code,result,decision
 
 **Standalone waste-free SMC with adaptive HMC: CPU implementation (2026-11-17).** Design revision 3
 (`todo/smc_standalone_design.md`): the published baseline (Dau & Chopin 2022 waste-free SMC, adaptive P by doubling
@@ -4945,6 +5450,10 @@ L_max ± 5 at selected mass > 0.1 / < 0.05 at L_max; their ESStarget = ESS/N of 
   weights, fixed P and step, structured switch, fresh-target resume equal to the uninterrupted run).
 - [user, 2026-11-17] No cross-check against BlackJAX or `particles`.
 - Next: SMC-S feasibility on the nbs/09 toy (`scripts/cells/smc_standalone_toy_cell.py`).
+
+### 2026-11-17 · SMC-S baseline and slices on the toy: underdispersion, integrated vs resolved shape
+keys: source=toy · approach=smc,hmc,slice,metric · kind=result
+
 - [observed 2026-11-17, SMC-S (user-provided output; `scripts/cells/smc_standalone_toy_cell.py`)] Standalone
   baseline on the nbs/09 toy (defaults: ESS 0.5, M 256, P0 10, κ 5): 52 stages, 0.73 h of work, log Z 1620.57; final
   population 256 × 10, 6 roots. Stages 1–2 (β ~1e-6) needed P 320 / 640 (τ_V 37 / 87; 20 of 34.5 min at the
@@ -4977,6 +5486,10 @@ L_max ± 5 at selected mass > 0.1 / < 0.05 at L_max; their ESStarget = ESS/N of 
   the information content, not only the scale). The population's shape is right even where its scale is too narrow:
   a galaxy-wide metric should take its shape from the population. Options to the user: P rule on V + galaxy-wide
   coordinates (5 functions); galaxy-wide low-rank metric from the population; slices with random order.
+
+### 2026-11-17 · SMC-S collective and cslices: energy-limited HMC from the coordinate transform
+keys: source=toy · approach=smc,hmc,metric,slice · kind=result,code
+
 - [observed 2026-11-17, SMC-S collective (metric "collective", monitor V+collective+regions), stopped at stage 12]
   The dust2 level limited P at every stage (grid mean or core / mid / outer mean), τ 30–45 from β 1.1e-6 to 1.8e-3
   (stage 1: 75); P 160–640; ~5 min per stage (34 min for stages 1–3 vs the baseline's 22). Mean L 42 → 27, ε* 0.094
@@ -5024,6 +5537,9 @@ L_max ± 5 at selected mass > 0.1 / < 0.05 at L_max; their ESStarget = ESS/N of 
   "physical_reflective"` (`reflect_drift`, `_make_reflective_hmc`), CPU tests (reflection folding / reversibility,
   energy at the walls, truncated-Gaussian log Z and moments, resume with slices); toy variant `physical`.
 
+### 2026-11-17 · Standalone SMC decisions and code changes after the baseline toy run
+keys: source=toy · approach=smc,metric,slice,hmc · kind=decision,code
+
 **Standalone SMC: decisions and code changes (2026-11-17, after the baseline toy run).** In order:
 - [user] After the baseline's underdispersion: test slices (the radial-pattern switch). Run invalid (Tukey–Hanning
   cap, above); the user then judged the radial slice patterns arbitrary and hard to justify generally (memory:
@@ -5050,6 +5566,9 @@ L_max ± 5 at selected mass > 0.1 / < 0.05 at L_max; their ESStarget = ESS/N of 
   (above) confirmed the coordinates as the cause. Written: `coordinates="physical_reflective"`; toy variant
   `physical`. Not yet run; CPU tests pending.
 
+### 2026-11-17 · Review of the physical-coordinate proposal
+keys: source=toy · approach=smc,hmc · kind=review,decision
+
 **Review of the physical-coordinate proposal (2026-11-17; user-provided; adopted).** Favours the reflective toy test;
 "reflective is better" stays a hypothesis until it mixes faster. Corrections, applied:
 1. The energy comparison implicates the **combined** coordinate transform (sigmoid bijections + amplitude map), not
@@ -5066,6 +5585,9 @@ recovered 16–84% widths (vs NRPT / SMC-T), reproducibility (an independent see
 the potential-energy diagnostic alongside. No inference yet that physical reflective HMC should replace the
 transformed coordinates on other images or temperatures. CPU tests for the switch passed (user, 2026-11-17).
 
+### 2026-11-17 · SMC-S physical: reflective HMC with diagonal metric, stage 1
+keys: source=toy · approach=smc,hmc,metric · kind=result,review,design
+
 - [observed 2026-11-17, SMC-S physical (reflective HMC in physical θ, diagonal metric, extended monitor), stage 1
   stopped] Grid mean of logmass τ ≈ 226 at P 640 (P to double to 1280). [reading, review-adopted] Consistent with
   the diagonal metric's failure under the continuity prior (wide collective mode, narrow contrasts); τ alone does not
@@ -5076,6 +5598,9 @@ transformed coordinates on other images or temperatures. CPU tests for the switc
   with reflections (design §9): Q (continuity, exact) + βG (Gauss–Newton at the population mean) + R (a finite scale
   for the constant modes and shared parameters, where Q is singular), validated on bounded Gaussians and the toy's
   prior before a clean toy run.
+
+### 2026-11-17 · Option 3 decisions and the dense affine reflective validation code
+keys: approach=metric,hmc,smc · kind=decision,review,code
 
 **Option 3 decisions and the dense validation implementation (2026-11-17; user + two reviews).** The user: dense only
 as a validation step, never in the pipeline; if it works, move to the scalable form immediately and test it on the
@@ -5093,6 +5618,9 @@ validation-only refusal). While writing the tests: a cap of 0 never ran the drif
 continuity prior the contrast scale from βG alone is far wider than the box near β = 0 (the construction stops
 there; the scene's spatial parameters all have continuity priors).
 
+### 2026-11-17 · SMC-S affine_dense: stalled stage 2, billiard collision cascade
+keys: source=toy · approach=smc,hmc,metric · kind=result,review,code
+
 - [observed 2026-11-17, SMC-S affine_dense (uncapped) on the toy] Stage 1 fine (P 10, τ 0.88, acceptance 0.98,
   25.8 s). Stage 2's first sweep stalled. Replay of that sweep with a temporary cap of 2000 per drift (4.4 s): median
   2 collisions per transition, 99% 3183, max 110071; 3 of 256 chains (98, 79, 119) at 7e3–1.1e5, the next 15; 8
@@ -5108,6 +5636,9 @@ there; the scene's spatial parameters all have continuity priors).
   stop drift work (fixed, version 2026-11-17c); `max_collisions="ndim"` acceptable as an explicitly chosen
   provisional cost limit, not a derived threshold; report cap rejections separately from energy divergences, the
   largest per-drift count, and repeated cap rejections per chain (implemented; variant `affine_dense_cap`).
+
+### 2026-11-17 · affine_dense_cap S1, divergence diagnostic, no delayed rejection, S6 step test
+keys: source=toy · approach=smc,hmc,metric · kind=result,decision,review
 
 - [observed 2026-11-17, SMC-S affine_dense_cap (max_collisions = ndim = 453), S1 0.3 h, 13 stages to β 2.29e-3]
   Stages 1–10 P 10–40 (~25 s each); stage 11 P 160 (τ 18 mean logmass), stage 12 P 640 (τ 124 logmass[core]),
@@ -5142,6 +5673,10 @@ there; the scene's spatial parameters all have continuity priors).
   (twice the gradient steps, a quarter of the collisions): unstable steps were wasting work in cascades and
   rejections. Remaining: τ 15–22 on the galaxy-wide coordinates (P ~ 80–160 per stage), 4.6% divergences
   concentrated in ~11 persistently failing chains.
+
+### 2026-11-17 · SMC-S affine_dense_step S1 screen
+keys: source=toy · approach=smc,hmc · kind=result
+
 - [observed 2026-11-17, SMC-S affine_dense_step (cap = ndim + step_limit="pilot_divergence"), clean restart, S1
   0.3 h] 20 stages to β 0.0119 in 17.0 min (affine_dense_cap: 13 stages to β 2.3e-3 in 16.8 min). P 10–80 to β
   3e-3, then 160 (one stage 320 at β 6.3e-3, τ 55 dust2[core]); limiting functions logmass core / mid and mean,
@@ -5149,6 +5684,10 @@ there; the scene's spatial parameters all have continuity priors).
   limited mass 0.2–0.99; eps_s 0.021–0.127). Energy divergences 0.5–6.4% of transitions (worst stage 17), cap
   rejections ≤ 0.8%; chains rejected in ≥ 2 sweeps up to 61 (worst 71 of 319, stage 17). Roots 229 → 25.
   Projection (rough): ~24 more stages, ~0.67 h.
+
+### 2026-11-17 · NRPT vs SMC-S: swaps vs the local kernel, slot τ checks
+keys: source=toy · approach=nrpt,smc,diagnostics · kind=result
+
 - [observed 2026-11-17, toy, CPU] NRPT (stage-5 `explore`: 86 slots, 1000 production sweeps, 0.11 h) vs SMC-S
   `affine_dense_step` stage 23 (β 0.0204, M 256, P 640, 0.12 h). Slot-sequence τ (Geyer, single chain) at β 0.0204:
   1.2–2.0 sweeps for every galaxy-wide coordinate and regional summary (ESS 250–400, 2200–3600 / h of the whole
@@ -5179,6 +5718,10 @@ there; the scene's spatial parameters all have continuity priors).
   NRPT's speed (10–30× in τ); its local kernel alone is comparable to SMC-S's at β ~0.03 and much slower at β ~0.002,
   and costs more per transition. Caveats: 250 kept sweeps per lane against τ 30–90 (few τ per lane); independence
   proposals off in the lanes (their acceptance at these β not checked); SMC at β = 1 not yet measured.
+
+### 2026-11-17 · SMC-S affine_dense_step S2: mean tau τ grows at β 0.02-0.03
+keys: source=toy · approach=smc,hmc · kind=result,correction
+
 - [observed 2026-11-17, SMC-S affine_dense_step, S2] Stages 21–26: P 320 → 640 → 640 → 320 → 1280 → **2560 at β
   0.033 (τ 377, mean tau; 1875 s for one stage)**; acceptance 0.80, eps* 0.079, L_max 20, roots 19. [reading] τ of
   the shared tau keeps growing through β 0.02–0.03 instead of levelling off; at β ≈ 0.03 NRPT's local kernel alone
@@ -5187,6 +5730,10 @@ there; the scene's spatial parameters all have continuity priors).
   advantage holds at low β (≈ 10× at β 0.002). Hypothesis: NRPT's sampler coordinates (the amplitude map's logmass
   coordinate follows the mass-to-light ratio as tau changes) absorb the tau ↔ mass trade-off that is slow in
   physical θ. Projection to β = 1 at ≥ 30 min / stage: many hours.
+
+### 2026-11-17 · Luminosity shear proposal, review and pre-check
+keys: source=toy · approach=shear,smc · kind=design,review,result
+
 - [user + review 2026-11-17] Proposal: a luminosity "shear" coordinate in physical θ for each declared log10 amplitude,
   u_i = m_i + g_i(φ), g_i = log10 sqrt(Σ_f w_if F_if(x_d; φ)²) (the amplitude map's noise-weighted response at a
   fixed amplitude x_d, without its β scale and linear-in-flux part; zero response floored), possibly for NRPT with
@@ -5212,6 +5759,10 @@ there; the scene's spatial parameters all have continuity priors).
   among tage / logzsol / dust2 remains); β = 1 unchecked. Next per the gate: implement the shear (prior on recovered
   m, metric in shear coordinates, reversible rejection at the curved logmass walls) with CPU tests, then the fixed-β
   kernel test (ESS/s, reliability, boundary rejections; β ≈ 0.03 and low β).
+
+### 2026-11-17..2026-11-18 · Shared physical_kernel.py with luminosity shear, S7 fixed-β test
+keys: source=toy · approach=shear,hmc,metric · kind=code,result
+
 - [written 2026-11-17, user: "a driver solution which could be plugged in to either SMC or NRPT"] Shared module
   `spased/dev/physical_kernel.py` (design [physical_kernel.md](physical_kernel.md)): space (box, log q, V, optional
   luminosity shear), drifts with reflections (moved from smc_mutation, unchanged), the dense affine metric from
@@ -5232,6 +5783,10 @@ there; the scene's spatial parameters all have continuity priors).
   β 0.03: 42–50); ESS/s B/A 5.9–6.6 (V 2.4). [reading] The shear removes most of the slow galaxy-wide mixing at this
   β, with fewer numerical rejections and larger stable steps; the τ ratio (~4×) is free of the timing caveat. Not yet
   shown: low β, β = 1, end-to-end cost. Next: clean [S1] screen `affine_dense_shear`.
+
+### 2026-11-18 · SMC-S affine_dense_shear S1 and S2, the tage-tau ridge
+keys: source=toy · approach=smc,shear,diagnostics · kind=result
+
 - [observed 2026-11-18, SMC-S affine_dense_shear (affine_dense_step + amplitude_shear), clean [S1] 0.3 h] 33
   stages to **β 0.090 in 15.6 min** (affine_dense_step: β 0.012 in 17 min, then P 2560 at β 0.033). P 10–40 to β
   0.012, 40–80 to β 0.04, 80–160 after (τ ≤ 25; limiting dust2 regions, mean tau, logmass[core]); acceptance
@@ -5253,6 +5808,10 @@ there; the scene's spatial parameters all have continuity priors).
   AGN rerun's model set-up is to revisit delayed-τ. Not addressed by the shear (it is not a normalization).
   Candidate if a new model's SFH shows the same: sampling coordinates declared by the SFH family (e.g. log time
   scales: two shared Jacobian terms, unlike the 225-pixel sigmoid terms behind the earlier energy limit); or swaps.
+
+### 2026-11-18 · SMC-S affine_dense_shear reaches β = 1, S3-S5 vs truth and NRPT
+keys: source=toy · approach=smc,shear,calibration · kind=result
+
 - [observed 2026-11-18, **SMC-S affine_dense_shear reached β = 1**: 52 stages, 1.00 h of work, 1.10 h wall over all
   calls, log Z 1620.89; final population 256 chains × 20, 9 roots] Stages 42–52: P 1280 / 640 at β 0.29–0.33
   (mean tau τ 194 / 66), then P 80 → 20 from β 0.38 (τ 3.5–16); energy divergences fall to ~0 above β 0.6; cap
@@ -5267,6 +5826,10 @@ there; the scene's spatial parameters all have continuity priors).
   standalone SMC with the shared physical kernel + luminosity shear (dense metric, validation only). ESS at β = 1
   ≈ 256 × 20 / (2τ) ≈ 740–1600 per quantity in 1.1 h; NRPT's cold rung ~120–190 (its pipeline ~1 h; stage
   breakdown not measured).
+
+### 2026-11-18 · Ridge-map pre-check and ridge geometry in the expensive window
+keys: source=toy · approach=metric,diagnostics · kind=result,decision
+
 - [observed 2026-11-18, CPU, ridge-map pre-check on the β = 1 population of affine_dense_shear, split by root
   (9 roots; train / held-out 1440 / 3680 states)] Held-out, ridge = tage–tau: physical width
   max/min 1.36, bow 0.64 widths, length/width 52.8; log 1.12, 0.42, 36.5; volume-preserving map (quadratic shear +
@@ -5291,6 +5854,10 @@ there; the scene's spatial parameters all have continuity priors).
   (per-pixel dust / logmass moving with the galaxy-wide SFH), and the short integration times (T ≈ 1) chosen by the
   published tuning rule. Not yet separated: needs a fixed-β test at β ≈ 0.3 (trajectory length ×1 / ×2 / ×4 at equal
   step; shared tage / tau in log vs physical) on a population at that β.
+
+### 2026-11-18 · Budget target and scalable metric design reviews
+keys: approach=metric · kind=decision,design,review
+
 - [decision 2026-11-18, user] Budget target: an ~80 × 80 image within 10 h (d ≈ 32k for TNG's parameters). The
   ridge-window fixed-β test is parked until a real-image run shows ridge-limited stages (the toy's ridge is a shared
   tage / tau pair; TNG's tage / tau are per pixel). Scalable metric designed (physical_kernel.md § Scalable metric:
@@ -5316,6 +5883,10 @@ there; the scene's spatial parameters all have continuity priors).
   corrections only on a spectral gap. Deciding measurement: ESS per total second including construction and
   reflections; intermediate β (the ridge window) in the geometry comparison. Literature: Jaffard 1992, Sweldens
   1998, Spantini et al. 2015, Ostmeyer & Buividovich 2025, Hird & Livingstone.
+
+### 2026-11-18 · Scalable metric geometry G1-G4: M1, M2, B0 and the collective regression
+keys: source=toy · approach=metric · kind=result,design
+
 - [observed 2026-11-18, toy, scalable_metric_geometry_cell [G1]-[G3]; no sampling] Populations: SMC-S
   affine_dense_shear final (β 1, 5120), exact prior draws (β 0, 4096), NRPT production rungs 1/2/3/7/20/46/56/64/69/85
   (β 4e-9 … 1; 1000 each; diagnostic only). Sanity: the dense metric's contrast check through the matrix-free H0 is
@@ -5340,6 +5911,10 @@ there; the scene's spatial parameters all have continuity priors).
 - [decision pending 2026-11-18, user] D1 (M1 primary?) and the CG stopping rule of the proposed collective
   decoupling go to the reviewer first; proposal and open questions in physical_kernel.md § Toy geometry results and
   proposed collective decoupling.
+
+### 2026-11-18 · Review of toy geometry, M1 collective decoupling, G5
+keys: source=toy · approach=metric · kind=review,decision,code,result
+
 - [review 2026-11-18 of the toy geometry; adopted] M1 leads, the current M2 is parked (other multilevel methods not
   ruled out), B0 stays the reference near the prior (κ 10 vs M1's 179 at β 1.5e-3). Add the collective regression
   correction to M1 and check that it reaches [G4]'s diagnostic improvements, with solve accuracy in conditional sd
@@ -5356,6 +5931,10 @@ there; the scene's spatial parameters all have continuity priors).
   the CG equals the remaining κ (the preconditioned operator is the candidate's conditional contrast covariance
   against D), so each build reports its own geometric quality without a dense reference. (The "μ before" column of
   [G5] read [G4] rerun with the new default decouple=True; [G2]/[G4] now pin decouple=False.)
+
+### 2026-11-18 · SMC wiring of affine_scalable, TNG probe T0-T3, faster M1 build
+keys: source=tng · approach=metric,smc · kind=code,result
+
 - [code 2026-11-18] SMC wiring of the scalable metric (metric="affine_scalable", scalable_kind m1 default, the
   decoupling always on) and the replay records (replay_dir + replay_stage; tests / dev only, never the pipeline;
   M1 stores the build moments c, C_a instead of its ~300 MB metric). Test: linear-Gaussian grid known answer + exact
@@ -5381,6 +5960,10 @@ there; the scene's spatial parameters all have continuity priors).
   the one-time pixel response + compilation), down from 44-57 s; continuity probes 45; κ_ritz unchanged (11.9 / 11.9
   / 12.0 / 32.6: the same matrix); device peak 1.34 GB. Per run at 50-100 stages: ~5-10 min of builds. Next: the
   toy SMC run affine_scalable_shear.
+
+### 2026-11-18 · SMC-S affine_scalable_shear (M1) reaches β = 1, passes S3-S5
+keys: source=toy · approach=smc,metric,shear,calibration · kind=result
+
 - [observed 2026-11-18, SMC-S affine_scalable_shear (= affine_dense_shear with M1 + decoupling), [S1] 0.3 h] 29
   stages to β 0.050 in 16.9 min (dense: 33 stages to β 0.090 in 15.6 min). κ_ritz 5.5-7.6 per stage; builds
   0.4-6.4 s (first 18 s incl. compilation). P 10-40 to β 0.016, 80-160 to β 0.04, 320 at β 0.043 (τ 43, mean tau);
@@ -5407,6 +5990,10 @@ there; the scene's spatial parameters all have continuity priors).
   between-root ≤ 0.01. [S5]: relaxation ratio 0.98 (dense 1.12), sd(E) 14.9 (Gaussian ~15), couplings |r| ≤ 0.12.
   Cost +17% wall on the toy (1.29 vs 1.10 h). [reading] The scalable metric (M1 + decoupling) samples the toy as the
   dense metric does; toy wall time is the dense metric's best case (TNG probe: overhead 0.08 / 0.14 gradients).
+
+### 2026-11-18 · First TNG SMC-S affine_scalable_shear S1 stall, S8 shear arms
+keys: source=tng · approach=smc,shear,metric · kind=decision,result
+
 - [decision 2026-11-18, user] CG stopping rule of the decoupling: the float32 floor is the default. Collision cap:
   keep "ndim" for the first TNG run and decide from TNG's observed collisions (a capped transition only discards one
   chain's proposal); SMC records now carry max_drift_hist (largest per-drift collisions per transition, power-of-2
@@ -5432,6 +6019,10 @@ there; the scene's spatial parameters all have continuity priors).
   where the shear helps on TNG is not known. Next proposed: clean [S1] of VARIANT "affine_scalable" (no shear) to
   find where it slows on TNG, then [S8] shear vs no shear at that stage; design of a shear that is inert where it
   hurts pending that.
+
+### 2026-11-18 · Luminosity shear on TNG: questions for review, review and audit cell
+keys: source=tng · approach=shear · kind=review,design,code
+
 - [for review 2026-11-18: the luminosity shear on TNG] Facts: the two entries above. Questions for the reviewer:
   1. **Diagnosis.** [S8]'s arms differ in two things at once: the wall rule (rejection at any logmass contact vs exact
      reflection) and the coordinate (nonlinear coupling of logmass to φ through g). Is the attribution to the wall
@@ -5468,12 +6059,20 @@ there; the scene's spatial parameters all have continuity priors).
   vs "M1 shear" (the coupling). [code] Cell fixes on adoption: SA2 used L = 0, where the leapfrog loop never runs and
   the boundary flag is 0 by construction (now L = 1, eps = 0); SA0 closed over the ~300 MB metric inside jit (now an
   argument); wall margins added; the normalization check bears only on g's per-pixel constant, not on the dynamics.
+
+### 2026-11-18 · SMC-S affine_scalable no-shear S1 screen
+keys: source=tng · approach=smc,metric · kind=result
+
 - [observed 2026-11-18, TNG SMC-S affine_scalable (M1, no shear), clean [S1] 0.3 h] 5 stages to β 2.6e-4 in 15.4
   min of work: P 10-20, τ 0.9-1.9 (V-limited from stage 2), acceptance 0.91-0.95, no energy divergences, cap or
   boundary rejections, ≤ 3 collisions per drift; mean L 42-48, eps* ~0.1; M1 build 5-6 s (first 17 s), κ_ritz 11.9;
   ~140 s per stage at P 10 (~14 s per sweep vs the shear run's 31). Roots 232 → 73. Projection (rough, c = sd(V) β
   = 1.95 held constant): ~19 more stages, ~0.8 h; [reading] likely an underestimate: c grows toward sqrt(d_eff / 2)
   as the data take over, and the toy's no-shear kernel slowed at β ~0.012-0.033.
+
+### 2026-11-18 · Shear audit SA0-SA2, M1 zero shear arm, why the toy differed
+keys: source=tng · approach=shear · kind=result,correction
+
 - [observed 2026-11-18, TNG shear audit (shear_implementation_audit_cell [SA0]-[SA2]) + [S8] arm "M1 zero shear", at
   stage 1 of affine_scalable_shear] **Audit clean:** round trips ≤ 4.8e-7 (shear) / 1.4e-5 (shear + M1), amplitude
   wall margins ≥ 0.21 (5% quantile of each seed's smallest), no new out-of-box coordinates, g independent of the
@@ -5498,6 +6097,10 @@ there; the scene's spatial parameters all have continuity priors).
   amounts (log M/L steep at young ages), roughening logmass (TNG: a curved constraint the linearized metric cannot
   follow). Design for review: physical_kernel.md § Stage-adaptive shear strength (s_p from the population; wall
   rule open: rejection vs curved-wall reflection; g without a JVP for linear amplitudes).
+
+### 2026-11-18 · Stage-adaptive shear strength: review, code, CPU tests
+keys: approach=shear · kind=review,code,result
+
 - [review 2026-11-18 of the stage-adaptive shear design; adopted] Test the adaptive strength with the rejection rule
   kept; curved-wall reflection is a separate task (the endpoint-bracketing sketch misses exit-and-re-entry and does
   not order crossings; Afshar & Domke prove affine boundaries only). Qualifications: s_p = 0 at the prior is a
@@ -5524,6 +6127,10 @@ there; the scene's spatial parameters all have continuity priors).
   was wrong for that target: s comes from the stage's reweighted population (targeting its new β), and the 2-D target
   reaches β = 1 in 3 stages, so stage 1 already sees the data (s 0.42 / 0.60 / 0.76, rising with β). Test changed:
   s rises with β, and s ~ 0 checked on exact prior draws. (On TNG stage 1 is at β 9e-8.)
+
+### 2026-11-18..2026-11-19 · affine_scalable S2 to β 1.4e-3, S8 shear forms; shear parked for TNG
+keys: source=tng · approach=smc,shear,metric · kind=result,decision
+
 - [observed 2026-11-18, TNG SMC-S affine_scalable (M1, no shear), [S2] 1 h (1.32 h wall in all)] 13 stages to β
   1.36e-3. Stages 1-9 (to β 8e-4): P 10, τ ≤ 1.9, acceptance ≥ 0.88, ~120-140 s per stage. From β ~1e-3 mixing
   slows: P 20 / 40 / 40 / 80 at stages 10-13, τ 2.7 → 14.2, limited by tage[core] and logmass[core]; acceptance
@@ -5547,6 +6154,10 @@ there; the scene's spatial parameters all have continuity priors).
   mass-to-light trade-off (the shear's target) is not supported. τ is uniform across core / mid / outer and V, i.e.
   one galaxy-wide slow direction, not a core effect. The toy's shear gain (shared tage / tau / logzsol) does not
   transfer to TNG's spatial parameters. Shear parked for TNG; no-shear kernel stays.
+
+### 2026-11-19 · NRPT with the shared kernel: design, decisions D1-D5, review
+keys: approach=nrpt,metric,hmc · kind=decision,design,review
+
 - [decision 2026-11-19, user] Try NRPT with the shared kernel (plan step 2.2) after the TNG SMC-S screen (shear
   parked; no-shear M1 kernel). [design 2026-11-19, for review] todo/nrpt_shared_kernel.md: new dev driver
   (spased/dev/nrpt_physical.py), exact prior draw as the β = 0 rung, DEO swaps, doubling warmup rounds (ladder
@@ -5575,6 +6186,10 @@ there; the scene's spatial parameters all have continuity priors).
   ≈ 1 / (2 + 4Λ) near N ≈ 2Λ (~1/205 per sweep on TNG), half the dense limit; N ≈ 2Λ under simplifying assumptions.
   Initialization sensitivity: timings include warmup and transfers; a second run from other starts if the first is
   promising (user's go).
+
+### 2026-11-19 · Untempered control: cold_chains_cell C0-C2
+keys: source=tng · approach=hmc,metric,diagnostics · kind=review,code,result,decision
+
 - [review 2026-11-19 (second), adopted; code] Run a bounded untempered attempt before building the NRPT driver:
   independent β = 1 chains, dispersed stage-3 starts, the shared kernel with M1 (no shear), adaptive randomized-length
   HMC (not NUTS) tuned and frozen from this run; read agreement across starts vs chains that mix fast but sit in
@@ -5593,6 +6208,10 @@ there; the scene's spatial parameters all have continuity priors).
   transitions were too few. [hypothesis, unchecked] each chain's metric, rebuilt from its own 64 correlated states
   (round 0 deliberately narrow), stayed narrow and kept the chain slow. Not evidence about cold sampling in
   principle; evidence that this setup did not equilibrate in 3 h from stage 3's start. [decision, user] NRPT next.
+
+### 2026-11-19 · nrpt_physical code and toy run N2/N3
+keys: source=toy · approach=nrpt,calibration · kind=code,result,decision
+
 - [code 2026-11-19] NRPT with the shared kernel: spased/dev/nrpt_physical.py (design todo/nrpt_shared_kernel.md,
   § Implementation), tests tests/dev/test_nrpt_physical.py (DEO swaps, round trips, linear-Gaussian known answer,
   exact stop / resume), cell scripts/cells/nrpt_physical_cell.py. Rung metrics from explicit float64 moments
@@ -5619,6 +6238,10 @@ there; the scene's spatial parameters all have continuity priors).
   mixing on the toy; on TNG at β = 1 the untempered control had cap rejections of 0.11% with the same cap (max 8 per
   drift), so 7 is kept for TNG. Next: bounded TNG screen (first call ~1 h: rounds 1-7, Λ and per-sweep cost, then a
   projection).
+
+### 2026-11-20 · TNG NRPT first calls and warmup rounds 1-8 at patch 2
+keys: source=tng · approach=nrpt,metric · kind=result,code
+
 - [observed 2026-11-20, TNG NRPT first calls] (1) OOM evaluating V of the 1024 reference draws in one vectorized
   call (44 GB): fixed, V now in padded batches of batch_size as in SMC-S. (2) OOM moving the first batch's metrics
   (one M1 array over 16 rungs = 2.4 GB contiguous; device fragmented, as in the cold cell): batch_size 4 in the cell
@@ -5635,6 +6258,10 @@ there; the scene's spatial parameters all have continuity priors).
   1620), so ~100 rungs fit on the 8.8 GB device at patch 4 (no transfers, batches of 16); κ at patch 3 / 4 on TNG
   unmeasured. (2) batches sorted by L each sweep once metrics are resident (lockstep 0.64 → ~1). Together roughly
   4x, to ~6 s per sweep at N 85-100: ~6-7 h for the full warmup + production incl. builds.
+
+### 2026-11-20 · Metric bands, resident slots, M1 patch probe, rungs_per_band
+keys: source=tng · approach=nrpt,metric · kind=code,result
+
 - [code 2026-11-20, user: "let's do all three" + "shared bands of adjacent temperatures?"] (1) Probe cell
   scalable_metric_tng_probe_cell.py rerun setup: M1 at patch 2 / 3 / 4 and B0 on TNG WITHOUT the shear (kappa_ritz,
   GB per metric, build and operation costs) -> scalable_tng_probe_patch.json. (2) nrpt_physical (VERSION 2026-11-20a):
@@ -5663,6 +6290,10 @@ there; the scene's spatial parameters all have continuity priors).
   ceil((N - 1) / n)); nrpt_report compares local acceptance at band middles (where each shared metric is built)
   with band edges (mismatch check). Note: at patch 3 sharing does not change the per-sweep cost (each batch gathers
   its rungs' metrics), only memory (~5.8 / 3.5 / 1.9 GB at N ~ 100 for 1 / 2 / 3 rungs per metric) and builds.
+
+### 2026-11-22 · TNG NRPT clean run to round 9, N2b collapsed rungs, pooled rung moments proposal
+keys: source=tng · approach=nrpt,hmc,diagnostics · kind=result,code,design
+
 - [observed 2026-11-22, TNG NRPT, clean run after 996cd72 / 4089f07 (resident slots, L-sorted batches of 16; N_PATCH /
   bands as set in the user's cell), first call stopped at 1.00 h in round 9, sweep 35] N 10 → 15 → 17 → 22 → 34 → 43
   → 58 → 80 → 92; Λ 6.9 → 7.9 → 10.4 → 16.2 → 20.5 → 28.0 → 39.1 → 45.0 (increments shrinking; old pilot 50.7);
@@ -5701,6 +6332,10 @@ there; the scene's spatial parameters all have continuity priors).
   estimator, decided and tested at the method level (known-answer targets, the toy record), not by tuning TNG's
   rungs. [proposal, for review] nrpt_shared_kernel.md § Proposal (2026-11-22): rung moments from all rungs' tuned-half
   states with deterministic-mixture / MBAR weights to the rung's β (no new numbers; revisits D1; tests 1-4).
+
+### 2026-11-23 · TNG NRPT finished in 6.74 h; review of the readings
+keys: source=tng · approach=nrpt,diagnostics · kind=result,review,code,correction
+
 - [observed 2026-11-23, TNG NRPT finished (resumed after round 9's first 35 sweeps; patch and rungs_per_band 3 as set
   in the user's cell: 33 metric slots at N 98)] **6.74 h in all**: rounds 1-8 ~1.0 h, round 9 67 min (~7.9 s per
   sweep at N 92), round 10 121 min (~7.1 s at N 96), production 1024 sweeps 2.64 h (~9.3 s at N 98; the per-sweep
@@ -5731,6 +6366,10 @@ there; the scene's spatial parameters all have continuity priors).
   (corrects 2026-11-22); one stage-3 start only. Work order: freeze fix + diagnostics + profiling (incl. the 6 → 7
   batch jump at N 96 → 98); CPU known answers (handoff, dual averaging toward 0.90, then 0.85, shorter warmup at fixed
   production); toy GPU; TNG at the user's go. MBAR pooling deferred.
+
+### 2026-11-23 · NRPT stage 1: freeze fix, τ estimators, [N2d], VERSION 23a / 23b
+keys: source=tng · approach=nrpt,diagnostics · kind=code,result,decision
+
 - [code 2026-11-23, review stage 1] nrpt_physical VERSION 2026-11-23a: production freezes the last round's ladder,
   metric slots and step distributions together (no respacing / rebuild after the last round; Λ and N_proposed
   recorded). Records per rung (tuned halves, production): acceptance probability, expected squared jump (acc_prob x
@@ -5765,6 +6404,10 @@ there; the scene's spatial parameters all have continuity priors).
   adaptation, not settling; any further discard is a settling question, decided prospectively by a stage-2 known-
   answer check (first 1024 post-freeze sweeps vs 1024 after discarding 512, repeated seeds). Tests updated (freeze at
   the boundary = uninterrupted run, sweep counts, parity); not yet run.
+
+### 2026-11-23 · NRPT stage 2: dual averaging vs Buchholz on known-answer targets
+keys: source=toy · approach=nrpt,hmc · kind=decision,code,result
+
 - [decision 2026-11-23, user + review; code] Stage 2 settings: 5 seeds per variant (same ids); the existing
   tolerances as basic correctness checks with actual errors reported, plus exact component occupancy on a transition
   target; ≤ 30 min in all incl. compilation, schedule sized from a timing probe before any statistics (drop DA-0.85
@@ -5800,6 +6443,10 @@ there; the scene's spatial parameters all have continuity priors).
   differences or restrained windows; history's "ask the target question directly"). Discovery did happen in some
   runs (the cold rung reached the narrow component in 4 of 10), so discovery and weighting separate. Decision for
   the user / review: the longer-production follow-up would only re-confirm a known result.
+
+### 2026-11-23 · Global weights review: NRPT transport vs SMC reweighting
+keys: source=toy · approach=nrpt,smc,weighting · kind=design,review,decision,code,correction
+
 - [written 2026-11-23, user: "is this not exactly the problem we had a month ago?"; for review]
   todo/global_weights_review.md. Yes: the narrow-vs-broad basin weighting problem of the AGN host (2026-10-05/06;
   Woodard et al. warning 2026-10-09) was set aside in mid-November, not solved; the toy and TNG tests since then do not
@@ -5837,6 +6484,10 @@ there; the scene's spatial parameters all have continuity priors).
   NRPT part is rerun (~10 min) for this; (3) contradictory statements replaced in new_plan.md and
   global_weights_review.md (§ Interpretation and decision rule). Decision kept stable: one works → scene feasibility;
   both → cost at the required accuracy; neither → recorded, no automatic switch.
+
+### 2026-11-23 · Transition screen: SMC adaptive P rule, mchain_autocovariance fix, fixed P decided
+keys: source=toy · approach=smc,diagnostics · kind=result,review,code,decision,correction
+
 - [observed 2026-11-23, transition screen, SMC M 256 (user-provided progress line; CORRECTED below)] Stage 2 (β 0.0226
   → 0.0663): τ 2,852 with the chain length heading to 10,240 states per chain (the progress text's "state x/10240" is
   per chain: `_progress`), i.e. τ at P ≈ 5,120, not "at P 20" as first written: the run cannot finish. Cause (code):
@@ -5886,6 +6537,10 @@ there; the scene's spatial parameters all have continuity priors).
   automatic P rule follows), M 256 / 512, 5 seeds, subject to the total budget (one fixed-P run timed first). [code]
   screen: --chain-length (labels smcM_P<P>, P in metadata and file names), --M, --seeds; stopped runs also save the
   pending stage's selection probe.
+
+### 2026-11-23 · Transition weighting screen: NRPT vs SMC fixed P 20 / 80; ±0.1 tolerance
+keys: source=toy · approach=smc,nrpt,weighting · kind=result,review,correction,decision
+
 - [observed 2026-11-23, transition weighting screen (CPU), exact occupancy 0.3; readings fixed beforehand]
   **NRPT, Buchholz, R 8, 4096 production sweeps, 5 seeds:** cold occupancy 0.151, 0.110, 0.542, 0.284, 0.675 (mean
   0.352, sd 0.247 over runs, sd of the mean 0.110); the cold rung crosses into / out of the narrow component 28-246
@@ -5941,6 +6596,10 @@ there; the scene's spatial parameters all have continuity priors).
 - [decision 2026-11-23, user] Occupancy tolerance ±0.1 is acceptable. Failures: none preferred; the use case is a
   SINGLE fit per image, so reliability means per-run probability of meeting the tolerance (an acceptable failure rate
   still to be named; verifying a rate p needs ~3/p consecutive successes, e.g. ~60 runs for 5%).
+
+### 2026-11-23 · SMC M1024 / M2048 scaling runs, TNG cost projection, scaling_plan.md
+keys: source=toy,tng · approach=smc,nrpt,weighting · kind=result,review,design,code,decision
+
 - [projection 2026-11-23, user: "is M2048, P20 viable for real images?"] From TNG SMC-S (2026-11-18: M 256, P 10,
   ~120-140 s per stage at low β, i.e. ~14 s per sweep of 256 chains; 13 stages to β 1.4e-3, 150-350 more projected):
   M2048/P20 is 16x the transitions per stage, ~35-40 min per stage at low β (more where L grows) → ~100-230 h; M512/P20
@@ -5981,6 +6640,10 @@ there; the scene's spatial parameters all have continuity priors).
   pilot, builds, recording explicit); "needs a lever" = a specific measured bottleneck with enough savings; stop rule:
   if unavoidable likelihood work exceeds the budget, the SMC configuration is not advanced. Part B: identical nuisance
   factors in both components so they cancel from the relative weights, verified across sizes.
+
+### 2026-11-23 · scaling_plan A1 stage count and SMC throughput on TNG; SMC parked for scenes
+keys: source=tng · approach=smc,nrpt · kind=result,code,decision
+
 - [observed 2026-11-23, scaling_plan A1 / A1b on TNG (CPU, from the finished NRPT checkpoint)] SMC stage count with the
   empirical ESS step (ess_target 0.5): **104 from β 0 to 1** (quarters of the production run 101 / 102 / 103 / 105),
   matching √π Λ / √ln2 = 103 (Λ 48.2). By decade: 12.7 (β < 1e-3), 20.5, 28.7, 42.5 (β 0.1-1). The Gaussian shortcut
@@ -6030,6 +6693,10 @@ there; the scene's spatial parameters all have continuity priors).
 - [observed 2026-11-23, user] smc_throughput_cell at B 128 on TNG: out of device memory. B 64 (1.13 ms per
   chain-gradient) is the largest batch that fits; the SMC projections above stand (M 512 / P 20 ~10-16 h kernel time on
   69 x 69, ~13-21 h at 80 x 80). SMC stays parked for scenes on this GPU.
+
+### 2026-11-23 · Are galaxy regions real or artefacts of the old coordinates?
+keys: source=tng,agn · approach=region-discovery,metric · kind=review,design,decision
+
 - [review 2026-11-23, user question: are galaxy "regions" real or an artefact of the old metric / coordinates?; adopted]
   Not established for the current kernel. Every recorded separation (TNG §3.2-3.3; AGN dust1 §3.5, L/H branches CB3b /
   R1) was measured in the old sampler coordinates; most involve prior bounds (dust1 low basin at its lower bound, H
@@ -6043,6 +6710,10 @@ there; the scene's spatial parameters all have continuity priors).
   physical-kernel run (CPU; tng_origin_memory_cell.py, written); (2) AGN host, old modular set-up
   (notebook_setup_cell.py AGN_MODEL 'modular', emu_agn.pkl), fixed-beta chains with the current kernel from both dust1
   basins (design after (1); the user's new AGN set-up with the Temple template needs its own run).
+
+### 2026-11-23 · TNG origin memory [O0]-[O3b]: ladder split at the transition
+keys: source=tng · approach=nrpt,region-discovery,diagnostics · kind=result,correction,design
+
 - [observed 2026-11-23, user; tng_origin_memory_cell [O0]-[O2] on the finished TNG physical-kernel NRPT run] Both
   historical states appear, but only at the window's hot edge: rung 31 (beta 0.0105) mean tage 1.92 / 2.14 / 6.74
   (5 / 50 / 95%), mean dust2 0.92 / 1.67 / 1.78 (mostly young / dusty, an old / clear minority); rung 44 (beta 0.033)
@@ -6094,6 +6765,10 @@ there; the scene's spatial parameters all have continuity priors).
   (no crossing, [O3b]); outside it the unstable one decays (fast on the hot side, here; possibly slowly on the cold
   side). Option 2 (proposed) extended: fixed-beta chains with the current kernel from young states at beta 0.03 /
   0.17 / 1, old states at 0.005, both at ~0.0128; states from this checkpoint's rungs (evaluation only).
+
+### 2026-11-23 · Multicanonical question; ladder_split fronts [F0]-[F2], [F0b]
+keys: source=tng · approach=nrpt,diagnostics,region-discovery · kind=design,decision,code,result,review,correction
+
 - [user question 2026-11-23: bias swaps hot -> cold, or make swaps aware of prior volume?; my answer] Swaps never
   change a state, so they cannot carry the front (only the local kernel or a jump move converts young -> old); they
   already accept as much as exactness allows. A beta-only bias = simulated-tempering weights (no change per rung); a
@@ -6154,6 +6829,10 @@ there; the scene's spatial parameters all have continuity priors).
   own (old) model with the current kernel: both historical configurations, at beta = 1 and around its historical
   bottleneck (beta ~0.3-0.9 for dust1); a changed AGN template needs separate validation. "Usable on TNG" can coexist
   with "unresolved on the AGN host": progress, not validation of a general pipeline.
+
+### 2026-11-23 · AGN new-model run planned; NRPT lineage origin records VERSION 23c
+keys: source=agn · approach=nrpt,pipeline · kind=decision,code
+
 - [user 2026-11-23] AGN host: a new NRPT run on the NEW model (QSOGen / Temple quasar template; the rewritten notebook),
   overnight after TNG's [F3] / [F4]; the old modular set-up is not run (likely worse behaved). Plan length extended to
   100-250 lines (CLAUDE.md, memory) for a recorded-lessons section. [code] nrpt_physical VERSION 2026-11-23c (recording
@@ -6164,6 +6843,10 @@ there; the scene's spatial parameters all have continuity priors).
   origins / warmup records / snapshots, swap carry, resume exactness incl. origins. Plan rewritten (188 lines): the AGN
   run's pre-run steps, settings, records and analyses (plan § Next steps 2); previous plan archived
   (archive/new_plan_snapshot_2026-11-23.md).
+
+### 2026-11-23 · TNG fixed-beta lineage arms [F4]
+keys: source=tng · approach=nrpt,region-discovery · kind=result,correction,design
+
 - [observed 2026-11-23, user; nrpt_front_cell [F4], TNG, 8 chains x 1,024 sweeps per arm, the run's frozen kernel per
   rung, no swaps] Hot lineage (young / dusty) at rung 37 (beta 0.0186): D 11-15 throughout, never in the envelope
   (3.36), no trend, V z -0.7 to -3.4, acceptance probability 0.30 vs 0.95 in production; at rung 62 (beta 0.138): D
@@ -6181,6 +6864,10 @@ there; the scene's spatial parameters all have continuity priors).
   independence of beta = 1 stays open on TNG. [proposed] the procedure-level test: NRPT on TNG from a hot-lineage
   (young / dusty) start (the design's second run from another start; a start-dependence diagnostic under the
   benchmark rule), ~7 h, a later night; the AGN host needs its own fronts + start-dependence test.
+
+### 2026-11-23 · AGN new model integrated dynesty fit: SFR_100 fix and two modes
+keys: source=agn · approach=nested-sampling,forward-model,priors · kind=result,code
+
 - [user 2026-11-23, AGN new model, integrated dynesty fit] log10 SFR_100Myr had a tail to -300. [code fix]
   quantities.delayed_tau_sfr subtracted the two delayed-tau integrals (each ~tau^2 for tau << tage): the difference
   rounded to 0 for tage - 100 Myr >> tau and hit the 1e-300 floor. Now exact in log form: fraction formed in the last
@@ -6205,6 +6892,10 @@ there; the scene's spatial parameters all have continuity priors).
   report's single "posterior median spectrum" mixes the two modes. Resolved data may separate them (point-source AGN
   vs extended starburst); unknown. An independent spectrum (e.g. L3000 / broad lines) would exclude (b) legitimately;
   the same photometry would not (double counting). Plan: the pair added to the AGN run's benchmark evaluation.
+
+### 2026-11-23 · AGN stage 3 custom_init_map; stage-1 revisions and per-stage time
+keys: source=agn · approach=initialization,pipeline · kind=code,result,correction
+
 - [user 2026-11-23, AGN new model, stage 3] initialize_model's default lifted the integrated maximum-likelihood
   sample, which is in the AGN-faint starburst mode (summed log_lagn_5500 5.49 -> 1.88 per pixel over 4,096 pixels,
   below the per-pixel prior's 2: ValueError in lift). [code, user request] `initialize_model(..., custom_init_map=
@@ -6233,6 +6924,10 @@ there; the scene's spatial parameters all have continuity priors).
   copies) removes the archived stages' time and notes it in REVISION.txt, so the total (and max_total_hours) counts
   the work behind the current results; an older total-only file is kept as "before per-stage records" until stage 1
   is archived. Test test_run_time_total_drops_archived_stages. Syntax-checked only.
+
+### 2026-11-23 · Scalable metric probe on the AGN host; radial prior diag_prec fix
+keys: source=agn · approach=metric,priors · kind=result,decision,code
+
 - [observed 2026-11-23, user; scalable_metric probe [T0]-[T2] on the AGN host (new QSOGen model; 64 x 64 x 3 slots
   logmass / log_lagn_5500 / dust2, q = [44.4, 0.0, 100.0], 8 shared, d 12,296; M1 coarse 0.075 / 0.017 / 0.005 GB at
   patch 2 / 3 / 4)] Every build stopped. (1) beta 0 (exact prior draws): M1 coarse matrix not positive definite at
@@ -6258,6 +6953,10 @@ there; the scene's spatial parameters all have continuity priors).
   and invert at beta 0 with a q = 0 slot). Syntax-checked only. Preliminary in scope: the probe still holds shared
   parameters fixed (its beta > 0 rows invalid with shared parameters), so the AGN memory settings come from [T0]
   (M1 coarse 0.075 GB at patch 2) and the driver's resident-memory check.
+
+### 2026-11-23 · AGN radial prior off value, refine_fields start, NRPT wall collisions
+keys: source=agn · approach=nrpt,hmc,priors,initialization · kind=decision,code,result,design
+
 - [user 2026-11-23, AGN new model] RadialDecayPrior off value 2.1 -> 3.0 (bound stays 2): the far-field AGN pixels
   sat 0.1 dex above the prior's lower bound, so every drift hit the wall and the collision cap of 7 (TNG's value)
   rejected every round-1 proposal (cap rejections 1.0 on rungs 1-9, acceptance 0; identical copies -> fake Lambda ~1,
@@ -6294,6 +6993,10 @@ there; the scene's spatial parameters all have continuity priors).
   property; reflection correct, ~1 per leapfrog step each, with long trajectories). The cap binds on most rungs ->
   whole-trajectory rejections, acceptance 0.20. Decision: no AGN run tonight; the GPU to TNG's second-start run.
   [next] the prior-draw move for prior-dominated pixels; trajectory length / cost under bound-pressing parameters.
+
+### 2026-11-23 · TNG second-start NRPT, first 0.1 h
+keys: source=tng · approach=nrpt · kind=result,decision
+
 - [observed 2026-11-23, user; TNG second-start NRPT ([N0s] in nrpt_physical_cell.py: the first run's settings --
   patch 3, rungs_per_band 3, max_collisions 7, seed 0 -- + snapshot_every 128, record_warmup; start = the coldest
   hot-lineage final state, rung 33, beta 0.0128, young / dusty; version 23c), first 0.1 h] Rounds 1-5: N 10 -> 13 ->
@@ -6301,6 +7004,10 @@ there; the scene's spatial parameters all have continuity priors).
   acceptance 0.60 then 0.92-0.97, fallbacks 4-6 in rounds 1-3 then 0; 2-4 s per sweep at N 13-44; reflections 0-11
   per transition on every rung, no cap rejections (AGN host: 100-2,000 and a binding cap). Night call authorized
   (~11 h cap). [next] origin line, [F0]-[F2] on nrpt_physical_start2.pkl, beta = 1's state (old / clear?).
+
+### 2026-11-24 · TNG second-start NRPT finished: [N2], [N2s] hysteresis, [F0] fronts
+keys: source=tng · approach=nrpt,region-discovery,diagnostics · kind=result
+
 - [observed 2026-11-24, user; TNG second-start NRPT finished, [N2] on nrpt_physical_start2.pkl (start = run 1's rung-33
   young / dusty state, beta 0.0128; version 23c; run 1's settings)] **5.60 h in all** (warmup 3.04 h: rounds 9 / 10
   43% / 29%; production 1024 sweeps 2.56 h, 9.0 s per sweep, 6 kernel calls); N 93 (run 1: 98), production Λ 48.4
@@ -6361,6 +7068,10 @@ there; the scene's spatial parameters all have continuity priors).
   59-75 (p_rel 0.09) overlaps (1). (4) 12-47, 13-49, 19-56: baseline ratio 0.00 -> p_rel 1, p0 ≤ 1.9e-7: the
   wide-band baseline is contaminated again (no band of width ≥ 35 is traversed anywhere in 1,024 sweeps): the
   ladder_split fix already queued (baseline without bands that contain a found front). Uninformative either way.
+
+### 2026-11-24 · Parametric AGN point source replaces the per-pixel AGN map
+keys: source=agn · approach=forward-model,priors · kind=decision,design,code
+
 - [user 2026-11-24, AGN host] The per-pixel AGN map + RadialDecayPrior is replaced by a **parametric AGN**
   (todo/parametric_agn.md): analytic profiles generate the intrinsic per-pixel map, which feeds the pipeline as
   before; only log L_total, the centre (free) and shape parameters are sampled. User: one discretization for every
@@ -6376,6 +7087,10 @@ there; the scene's spatial parameters all have continuity priors).
   are `total`, `yc`, `xc` (scene names `<field>_<parameter>`); the flat form still accepted; `derived_fields` left
   only on `Model.from_configs`. Tests updated (names, the section parser, the Model test built through it).
   [code] scripts/cells/psf_bspline_check_cell.py (the PSF-width check). Syntax-checked only.
+
+### 2026-11-24 · Review of the parametric AGN: emulator, metric probe, PSF check, stage-3 fixes
+keys: source=agn · approach=emulator,metric,initialization · kind=review,code
+
 - [review 2026-11-24 of the parametric AGN (commits bedc0a9, d13b153), adopted; all five points confirmed in the
   code] (1) emulator random validation broadcast pixel 0 of the current map (the floor) for the generated field: the
   AGN term was never validated bright. Fix: the generated field drawn per pixel over the source total's box. (2) The
@@ -6391,6 +7106,10 @@ there; the scene's spatial parameters all have continuity priors).
   `log_lagn_5500_total` raised "unknown quantity" on the integrated result (resolved against the one-zone model).
   Fix: the one-zone model aliases a source's total to its field; centre / shape skipped with a note. Tests added
   (refinement recovers total and centre; the alias). Emulator fixes untested by pytest (no emulator build in tests).
+
+### 2026-11-24 · Stage 2 and the scene emulator: box containment, use_emulator switch
+keys: source=agn · approach=emulator,pipeline,initialization · kind=code,decision,result
+
 - [user 2026-11-24 + code] (1) The stage-1 parameter table showed the generated log_lagn_5500 as "fixed 0": now
   "derived, generated by PointSource(...)". (2) **Stage 2 could not use the scene emulator whenever
   integrated_prior_mapping narrows a box** (the user's logmass T(7, 12) against the per-pixel 4-12): check_model
@@ -6406,6 +7125,10 @@ there; the scene's spatial parameters all have continuity priors).
   call: a gain on the scene (4,096 pixels), a loss for the one-zone model (1 pixel; dynesty calls one point at a
   time). [user] Not an automatic rule: `fit_integrated(..., use_emulator=False)` (default: the full spectral model;
   True: the scene emulator when compatible; part of the stage-2 inputs; reason in forward_model).
+
+### 2026-11-24 · AGN host stage 3 with the point source; native_cutouts segmask
+keys: source=agn · approach=initialization,photometry · kind=result,code
+
 - [observed 2026-11-24, user; AGN host stage 3 with the point source] Refinement with the source's parameters:
   lnP +9,846 (AGN total 13.91 -> 13.66, centre (32.00, 30.00) -> (32.18, 30.52)) but the footprint SED 45% low in
   every band (the AGN dominates the flux; the host cannot absorb the nuclear light: dust2 = 3.28 uniform from the
@@ -6418,6 +7141,10 @@ there; the scene's spatial parameters all have continuity priors).
   (boolean, other sources, the target not in it) is masked in the cutout before native binning and left out of
   the sky; segmap (all detected sources, photutils SegmentationImage accepted) only leaves the sky.
   tests/dev/test_native_resampling.py. Syntax-checked only.
+
+### 2026-11-24 · AGN host parametric-AGN NRPT [S0] + [N1]: collective covariance fix, warmup rounds 1-8
+keys: source=agn · approach=nrpt,metric · kind=result,code,decision
+
 - [observed 2026-11-24, user; AGN host, parametric AGN, [S0] + [N1] (ndim 8,203: logmass + dust2 maps, 11 free
   shared)] Round 1 stopped building the 2nd metric slot: "population covariance of the collective coordinates is not
   numerically positive definite" (eigenvalues 3e-5 ... 8.2e10). The start-copy rungs' collective moments were
@@ -6435,6 +7162,10 @@ there; the scene's spatial parameters all have continuity priors).
   and 0.35 (Delta V ~1,500, swap acceptance ~e^-145). Metric fallbacks in rounds 1-4 expected: 13 collective
   directions need >= 14 states. [user] Finish the warmup before reading (the picture changed every round); then
   [N2], the per-rung readouts, summaries + origins per rung, [F0]-[F1].
+
+### 2026-11-24 · Stage 1 emulator identity by contents; NRPT resume target check
+keys: source=agn · approach=pipeline,emulator,nrpt · kind=code
+
 - [user 2026-11-24] After a kernel restart stage 1 started a new revision ("changed emulator choice": 'build'
   before, the path to the same restart/emulator.pkl after), moving stages 1-3 to revisions/ and rerunning stage 2.
   [code, user request] (1) Stage 1 identifies the emulator by contents: inputs record `base` (model + data + floor),
@@ -6445,6 +7176,9 @@ there; the scene's spatial parameters all have continuity priors).
   the record adopts the resuming target (no VERSION change, so the running AGN checkpoint resumes). Tests:
   test_stage1_emulator_given_differently_is_the_same, test_resume_refuses_a_different_target. Syntax-checked only.
   Resuming the AGN run: [S0] with the original stage-3 start (load_result on revisions/rev_20261124_180224, stage 3).
+
+### 2026-11-24..2026-11-25 · AGN host NRPT run 1 finished: 0 round trips, [F0] front at beta 0.032-0.057
+keys: source=agn · approach=nrpt,diagnostics,region-discovery · kind=result,correction
 
 - [observed 2026-11-24, user; AGN host NRPT finished (VERSION 24a, parametric point-source AGN, max_collisions
   100, patch 2, rungs_per_band 3)] 4.62 h (warmup 1.72, production 2.90 h, 10.2 s per sweep at N 38, 3 kernel
@@ -6464,6 +7198,10 @@ there; the scene's spatial parameters all have continuity priors).
   integrated fit's ~70 Myr starburst than its ~0.9 Gyr host. Reading: longer production of this run would raise
   the start lineage's ESS, not test start dependence; the plan's step 3 (a second run from the hot lineage, [N0s])
   is next.
+
+### 2026-11-25 · AGN second-start NRPT: resume fingerprint parts, cost from unbounded pilot step-limit L
+keys: source=agn · approach=nrpt,hmc,pipeline · kind=result,code
+
 - [user 2026-11-25] The second-start AGN run (nrpt_physical_start2.pkl, n_production 2048) refused to resume after
   the kernel died: "target differs", although stages 1-3 and [S0]'s start (revisions/rev_20261124_180224) were
   unchanged. [cause, hypothesis: not verified] the combined target fingerprint hashes the preconditioner arrays,
@@ -6491,6 +7229,10 @@ there; the scene's spatial parameters all have continuity priors).
   (L up to 4,467 / 5,490); neighbours 9 and 13 0.64-0.67 on L > L_max at eps 4e-4-7e-3 (E[L] 82-93). The limit
   ~eps_max / 400 on rung 10: pilot steps diverged down to nearly the smallest drawn ([hypothesis] a non-smooth
   state at the front, not curvature; which term is not recorded).
+
+### 2026-11-25 · AGN host residuals: host / AGN decomposition and per-band centre scan
+keys: source=agn · approach=photometry,forward-model · kind=result,correction
+
 - [observed 2026-11-25, user; host / AGN decomposition of run 1's best cold state (highest V of 103, V 9197.5;
   log L_AGN 12.85), results notebook 11, image error floor 0.05] chi2 per pixel: outer 0.36-0.56 in every band
   (noise maps ~1.6x too large, or pixel-correlated noise); **core (r <= 0.3") 14-22 in Euclid H / J / Y**, 3.2 VIS,
@@ -6515,6 +7257,10 @@ there; the scene's spatial parameters all have continuity priors).
   Remaining: H's core (shape or AGN SED), and the AGN's colour across bands (A 0.7-1.4; or host light taken by the
   AGN where the fixed host is wrong). The AGN notebook passes `getattr(filt_obs, "spatial_offset", ...)` on a dict,
   which always returns (0, 0): any offsets stored in the prepared data are not applied [to check: the dict's keys].
+
+### 2026-11-25 · Native resampling phases and dropped spatial_offset; phase_groups
+keys: source=agn · approach=photometry · kind=decision,result,code
+
 - [user 2026-11-25] The native-scale bands come from `spased.dev.utils.native_resampling.native_cutouts`, which
   estimates each band's native-grid phase separately from its noise; bands that shared an original grid (DECam griz;
   Euclid Y / J / H) should share one phase; WCS is available per band. User decisions: remake the native
@@ -6534,6 +7280,10 @@ there; the scene's spatial parameters all have continuity priors).
   be compared with VIS's. [code] native_resampling: `phase_groups` (+ `NATIVE_GROUPS`: DECam griz, NISP YJH, user
   2026-11-25), `estimate_shared_phase` (mean lag-1 criterion over the group), `estimate_native_noise(phase=)`;
   test_a_phase_group_shares_the_known_native_phase. Syntax-checked only.
+
+### 2026-11-25 · AGN host two-start comparison [N2s-any]: beta = 1 depends on the start
+keys: source=agn · approach=nrpt,region-discovery · kind=result
+
 - [observed 2026-11-25, user; nrpt_physical_cell [N2s-any], run 1 (1,024 production sweeps) vs run 2 (400; stopped
   for cost)] **beta = 1 depends on the start.** Run 2: tage 0.011 Gyr (run 1 0.184), dust1 5.6 (0.12; prior T(0, 8)),
   mean logmass 7.99 (6.50; +1.5 dex in core / mid / outer), log_agn_f_scat -7.3 (-4.9), dust_index -1.50 (-0.99),
@@ -6547,6 +7297,10 @@ there; the scene's spatial parameters all have continuity priors).
   established, and V differences are not weights. Run 2's state is a heavily birth-cloud-obscured 11 Myr population
   30x more massive: the free dust1 with a single shared SFH admits it. Both runs used the dropped offsets and are
   superseded for the science by the remade data and dust model.
+
+### 2026-11-25 · Bands reprojected to VIS; front-rung divergences, metallicity kinks, K1 scans
+keys: source=agn · approach=hmc,forward-model,photometry · kind=decision,result
+
 - [user 2026-11-25] All bands were reprojected onto the Euclid VIS grid (WCS offsets zero by construction). Backlog
   (plan, parked): per-band offset + rotation from the WCS in the forward model; lockstep filling (short-L rungs
   repeat transitions while their call's longest trajectory runs; the kernel already evaluates gradients on idle
@@ -6571,6 +7325,10 @@ there; the scene's spatial parameters all have continuity priors).
   grid (correlated noise along the rotated lattice). [next] K2: |dH| against eps at fixed integration time with run
   2's own kernel and metrics on rungs 9-13 (smooth ~eps^2, kink ~eps, step flat, missed stiffness: explosion above
   a critical eps).
+
+### 2026-11-25 · DECam rotation, SSP model at tage 11 Myr, I1 snippet, emulator boundary validation
+keys: source=agn · approach=photometry,forward-model,emulator · kind=result,design
+
 - [user 2026-11-25] (1) Asked to add the DECam rotation to native_resampling. [reading] The native binning sums the
   reprojected image over squares the model integrates identically (exact area overlap at the stored offset), so
   a rotated original lattice misplaces nothing; it only makes the binned pixels' noise correlated in a pattern the
@@ -6588,6 +7346,10 @@ there; the scene's spatial parameters all have continuity priors).
   models at both runs' draws (per-band difference / sigma, lnL difference), the current emulator against its run's
   stored lnL, and the emulator posterior importance-reweighted to the full likelihood (ESS, quantiles vs the full
   run). (4) Emulator validation at the prior boundaries (user request): to-do in the plan; design choices to confirm.
+
+### 2026-11-25 · K2 and K3: a stiff state on AGN rung 11
+keys: source=agn · approach=hmc,metric · kind=result
+
 - [observed 2026-11-25, user; K2: |dH| against eps (1e-5 to 2e-2, fixed integration time 0.02, 4 momenta) with run
   2's own kernel and slot metrics at its final states] Rungs 9, 10, 13: |dH| at float32 resolution (0-3e-3, steps of
   2.4e-4) at every eps up to 2e-2; rung 12 smooth growth from ~3e-3 (0.011 at 2.6e-3, 1.2 at 1.2e-2) to 62 at 2e-2;
@@ -6607,6 +7369,10 @@ there; the scene's spatial parameters all have continuity priors).
   [cell] K3b: the exact HVP's non-finite entries by parameter (log q vs V), then the power iteration with
   central-difference HVPs of the gradient (h = 1e-5 in metric units, below K2's stiff scale ~3.5e-4). The integrated
   emulator / full runs identified: rev_20261124_155627 and 180224 (emulator), 161633 (full).
+
+### 2026-11-25 · I1: integrated fits with the emulator vs the full model
+keys: source=agn · approach=emulator,nested-sampling,initialization · kind=result
+
 - [observed 2026-11-25, user; I1: integrated fits rev_20261124_155627 (emulator) vs 161633 (full model), today's
   emulator] (1) Today's emulator against the full model at both runs' draws: per band |diff| <= 0.06 sigma
   (median <= 0.006), lnL difference 5-95% within +-0.25 (emulator-run draws) / +-0.015 (full-run draws). (2) Today's
@@ -6618,6 +7384,10 @@ there; the scene's spatial parameters all have continuity priors).
   [reading] Not today's emulator: the one-zone posterior has (at least) the two solutions of 2026-11-23
   (AGN-bright + older host vs AGN-faint + young starburst), and the two nested runs weight them differently; the
   emulator run's weights also rest on its older likelihood.
+
+### 2026-11-25 · K2 and K3b on the rebuilt target: the stiff birth-cloud corner
+keys: source=agn · approach=hmc,metric,forward-model · kind=result
+
 - [observed 2026-11-25, user; on the target rebuilt from the remade data] K2 on rung 11 unchanged (|dH| 0.24 at
   5.8e-4, 1,650-13,800 and 3-4 of 4 divergent from 9.6e-4). K3b: the exact HVP of V is non-finite only for the
   point source's centre (log_lagn_5500_yc / xc; quadratic B-spline weights are C1, the second derivative jumps at
@@ -6630,6 +7400,10 @@ there; the scene's spatial parameters all have continuity priors).
   rung's other states [hypothesis: exponential attenuation sensitivity with tau_UV >> 1]. A per-rung metric would
   not help (slot 3 was built at rung 11; the states differ, not the rungs). The planned dust model without a free
   birth cloud removes this corner; the sampler still needs to handle such states (option (d), metric sets).
+
+### 2026-11-25 · nrpt_physical VERSION 2026-11-25a: step_limit and lockstep fill
+keys: approach=nrpt,hmc · kind=code
+
 - [code 2026-11-25, user go-ahead] nrpt_physical VERSION 2026-11-25a: (1) `step_limit` setting, default "none":
   the pilot's selected (eps, L) are used as selected and diverging transitions are rejected (exact); the earlier
   "pilot_divergence" rescaling (L unbounded) stays selectable. (2) `fill` (default True): lockstep filling through
@@ -6644,6 +7418,10 @@ there; the scene's spatial parameters all have continuity priors).
   test_filled_kernel_transition_counts_and_known_answer (test_physical_kernel.py); the known answer on the linear
   grid now runs the new defaults and checks the fill records; test_step_limit_and_fill_settings_and_the_earlier_rule
   _still_runs. Syntax-checked only.
+
+### 2026-11-25 · Calzetti attenuation with nebular gas screen, then reverted
+keys: approach=forward-model · kind=code,decision
+
 - [code 2026-11-25, user: "use Calzetti's additional nebular line attenuation since that's what the model is"]
   spectral/attenuation.py: `calzetti00_attenuation(agn=None, gas_curve="f99", **kw)` -> DustAttenuation("calzetti")
   with a "gas" screen for neb_young / neb_old / nebc_young / nebc_old: tau_V = dust_gas_ratio x dust2 with a
@@ -6656,14 +7434,29 @@ there; the scene's spatial parameters all have continuity priors).
 - [user 2026-11-25] Reverted `calzetti00_attenuation` / `CALZETTI00_GAS_RATIO` / `gas_ratio_tau` (committed in
   4b19697 with the kernel changes): attenuation.py restored to 7c9839a in the working tree (staged, not committed);
   the user will check Calzetti's gas prescription first. The design above stays the reference if it comes back.
+
+### 2026-11-25 · [S0] without preconditioner bands for NRPT
+keys: approach=nrpt,preconditioning,pipeline · kind=code
+
 - [code 2026-11-25, user question "does [S0] need all its preconditioners?"] No for NRPT: nrpt_physical uses the
   target's physical V_theta, box (slice config), exact reference draws, collective directions, metric_parts and
   summaries, never the preconditioner bands (only SMC in its default coordinates="sampler" does). scene_target_cell
   [S0]: `BUILD_BANDS = False` (default) passes preconditioners="identity" to scene_target (one identity band, the same
   density, no mass_chol / coarse builds); True builds them as before. NRPT's resume check ignores the preconditioner
   part, so a run started with built bands resumes with the identity band.
+
+### 2026-11-25 · Per-band tempering path held; revised screen
+keys: approach=nrpt · kind=review,decision,design
+
 - [user / Astra / Claude 2026-11-25] Per-band tempering path (Astra; Syed et al. 2021): agreed sequencing: hold until the Calzetti AGN fit and its second start. Λ is not a sufficient objective (TNG rungs 23-37: 0 traversals vs 66.8 under independent swaps, ~17 at the run's transport). Revised screen (Astra): endpoint per-band differences are neither necessary nor sufficient for a route; use per-band V on both lineages and intermediate snapshots, check the bands sum to the sampler's V; proportional movement -> park; benchmark labels evaluate only. Then a two-band toy with known weights, both / A first / B first at matched wall time, before any adaptive rule. Recorded as a parked plan row.
+
+### 2026-11-25 · nrpt_physical storage settings may change on resume
+keys: approach=nrpt,pipeline · kind=code
+
 - [code 2026-11-25, user] nrpt_physical: `keep_every` / `snapshot_every` may change on resume (other settings and VERSION must match; VERSION unchanged, so running checkpoints resume); cold states' production sweeps in `prod['cold_sweep']` (back-filled from the stored keep_every), changes in `st['recording_changes']`. Test: test_resume_may_change_the_storage_settings_only (tests/dev/test_nrpt_physical.py). Syntax-checked only.
+
+### 2026-12-17 · Mock quasar fixed-β X1 vs X2 kernels [X3]-[X5], mass map along PC1
+keys: source=mock-qso · approach=metric,hmc,diagnostics · kind=result,decision
 
 **Mock quasar: fixed-β comparison of the frozen and a rebuilt cold kernel, and the mass map along PC1 (2026-12-17;
 user-provided output, `scripts/cells/qso_mock_fixed_beta_cell.py` [X3]–[X5]; investigation and the 2026-12-10 checks
@@ -6704,6 +7497,10 @@ production cold states, then a fresh Buchholz pilot under the run's rules (a dia
   18 × 18, z = 1, single Sérsic n = 2, logmass / tage / dust2 maps with radial age and dust gradients and a dusty
   clump, shared tau and logzsol, the mock quasar's bands and noise) replaces the lost 15 × 15 example. Next method
   work: a warmup readiness check before the freeze (plan).
+
+### 2026-12-17 · Guarded block PCG in the scalable metric's collective decoupling
+keys: approach=metric · kind=code,review
+
 - [code 2026-12-17, review of todo/nrpt_m3.md § 5, user go-ahead] spased/dev/scalable_metric.py: the collective
   decoupling's block PCG moved into `_block_pcg` and guarded. Before, a column with an exactly zero residual gave
   0/0 = NaN; the NaN entered the accuracy indicator, so no later iterate counted as an improvement and the solve
@@ -6714,6 +7511,10 @@ production cold states, then a fresh Buchholz pilot under the run's rules (a dia
   (`accepted`, `mu_final`; a non-finite or worse result keeps the start). Healthy solves give the same iterate.
   Tests: test_block_pcg_* (tests/dev/test_scalable_metric.py; checked with numpy in place of JAX, not yet on the
   server). The `spased/inference` copy still has the unguarded solver (identical function; port pending).
+
+### 2026-12-17 · Readiness and M3 designs reviewed; readiness and collective_basis modules, arm B driver
+keys: approach=nrpt,metric,diagnostics · kind=design,review,decision,code
+
 - [design 2026-12-17] todo/nrpt_readiness.md and todo/nrpt_m3.md (another agent), reviewed; revisions adopted
   (user): rebuild during drift from the latest half-window (stability required for the freeze only), freeze with an
   information-limited warning when only information is lacking, block on invalid / immobile, moments accumulated
@@ -6737,6 +7538,9 @@ production cold states, then a fresh Buchholz pilot under the run's rules (a dia
   (may change on resume). Checkpoints written before these settings resume with the defaults. VERSION unchanged
   ("off" is the old chain). Tests: test_readiness_* and test_checkpoint_without_the_readiness_settings_resumes
   (tests/dev/test_nrpt_physical.py; server). The mock galaxy's arm A notebook records readiness="diagnostic".
+
+### 2026-12-17 · Mock quasar fixed-β X1 / X2 at 4,096 sweeps, X6 proposal, [X8] start memory
+keys: source=mock-qso · approach=metric,hmc,diagnostics · kind=result,review,design
 
 **Mock quasar fixed-β arms at full length: the two kernels settle at different PC1 levels (2026-12-17; user-provided
 output, `scripts/cells/qso_mock_fixed_beta_cell.py` [X3], [X4], [X4b]; X1 and X2 both extended to 4,096 sweeps,
@@ -6783,6 +7587,10 @@ output, `scripts/cells/qso_mock_fixed_beta_cell.py` [X3], [X4], [X4b]; X1 and X2
   exploratory) has little power now; [X7] (the factor's round trip, minutes) remains a cheap correctness check.
 - [proposed] Report every τ / ESS with its batch-length profile and an "unresolved" flag while it still rises
   (nrpt_report, the fixed-β cells, the A / B / C statistics).
+
+### 2026-12-17 · tau_profile in nrpt_report; rebuilt kernel from moments
+keys: approach=diagnostics,nrpt · kind=code,result
+
 - [observed 2026-12-17, user] Server: tests/dev/test_readiness.py, test_collective_basis.py and test_nrpt_physical.py
   (with the readiness tests: diagnostic = off chain, passing look adds no sweep, forced drift -> rebuild /
   recalibration / budget / resume, exact stop-resume mid-recalibration, old checkpoints resume) pass.
@@ -6792,6 +7600,10 @@ output, `scripts/cells/qso_mock_fixed_beta_cell.py` [X3], [X4], [X4b]; X1 and X2
   the largest tau and lists unresolved quantities. `rebuild_rung_kernel(..., moments=(c, C_a))` in place of states.
   Tests: test_tau_profile_on_ar1_and_a_random_walk, test_rebuilt_kernel_from_given_moments_equals_the_one_from_states
   (server pending; tau_profile checked with numpy).
+
+### 2026-12-17 · Phased plan after the fixed-β investigation; tau_resolved; sampler_gates revised
+keys: approach=nrpt,diagnostics,metric · kind=decision,code,design,result
+
 - [decision, user / review 2026-12-17] The fixed-β investigation has answered its question (the frozen metric
   contributes; standalone HMC with either metric does not converge along PC1, as TNG's cold chains did not in
   November). Deferred: a further standalone rebuild (X9) and the luminosity shear (helped the shared-population toy,
@@ -6809,6 +7621,10 @@ output, `scripts/cells/qso_mock_fixed_beta_cell.py` [X3], [X4], [X4b]; X1 and X2
   summaries, G7 calibrated across repeats), PASS / FAIL / UNRESOLVED per gate, "it can change a decision" as the first
   entry rule, an exception for correctness concerns, phase order 1-5 (mocks, M1 vs M3, TNG / AGN host, gate outcomes,
   highest failure).
+
+### 2026-12-17 · X6 and X7: the fixed-β investigation closed
+keys: source=mock-qso · approach=metric,hmc,diagnostics · kind=result,decision
+
 - [observed 2026-12-17, user-provided [X6r], [X7]] **X6** (the frozen kernel from X2's 16 final states, PC1 mean
   +1.75; seed 1, exploratory), 2,048 sweeps, 0.59 h: pooled PC1 per 256 sweeps +1.73 +1.72 +1.80 +1.72 +1.67 +1.57
   +1.59 +1.57, sd 1.26-1.42, V flat; per-chain last-quarter means −0.45 … +4.22, corr with the chain's start 0.89
@@ -6822,6 +7638,10 @@ output, `scripts/cells/qso_mock_fixed_beta_cell.py` [X3], [X4], [X4b]; X1 and X2
   different distributions; X1's +0.3 was memory of its production starts. Where the β = 1 posterior lies along PC1
   remains unresolved by standalone chains. **The fixed-β investigation is closed** (todo/sampler_gates.md § 4: its
   question answered); the quasar's posterior is left to the end-to-end NRPT runs of phase 1.
+
+### 2026-12-17 · Readiness replay on the mock quasar warmup [R0]-[R3]: trend and centre tests
+keys: source=mock-qso · approach=nrpt,metric,diagnostics · kind=result,correction,decision,code
+
 - [observed 2026-12-17, user-provided, scripts/cells/qso_mock_readiness_replay_cell.py] Readiness replay on the quasar's
   saved warmup. [R0] cold band rungs 64-66 (slot 21, built at rung 65, β 0.906); all nine collective coordinates found
   among the summaries. [R1] round 10's final pilot (512 sweeps): d_mean 1.63 (max; the collective coordinates
@@ -6866,6 +7686,9 @@ output, `scripts/cells/qso_mock_fixed_beta_cell.py` [X3], [X4], [X4b]; X1 and X2
   own covariance (the source C_a), against χ²_k; the window-covariance distance is printed as a diagnostic.
   `readiness.centre_test(A, centre, cov)` / `check(..., cov, ...)`; driver and replay cell pass the source C_a.
   Test: a narrow off-centre metric is caught (> 10 metric widths) while unremarkable in the window's spread (< 4).
+
+### 2026-12-17 · Mock galaxy arm A: diagnostics pass, the truth is not recovered
+keys: source=mock-galaxy · approach=nrpt,calibration,priors · kind=result,review,decision,design
 
 **Mock galaxy arm A: every convergence diagnostic passes, the truth is not recovered (2026-12-17; user-provided,
 tests/mock_galaxy/nbs/02 Fitting.ipynb and 03 Results.ipynb, server)**
@@ -6944,6 +7767,10 @@ tests/mock_galaxy/nbs/02 Fitting.ipynb and 03 Results.ipynb, server)**
   below n). A truth-free signal a real fit could raise: the posterior-predictive misfit in u / g (⟨χ⟩ +0.4, ~3–4σ),
   prior–data tension in the blue. Recovery is still poor: a prior / model decision for the user; the A / B / C
   comparison can measure mixing on this well-defined posterior.
+
+### 2026-12-17 · Mock galaxy v2 definition; v2 arm A seed 0 and readiness replay
+keys: source=mock-galaxy · approach=nrpt,diagnostics · kind=decision,code,result
+
 - [decision + code, user 2026-12-17] The mock galaxy changes before arms B / C: r_e 3 → 2 kpc (2.45 px; 96.4% of the
   light on the grid), an older population (tage centre 4 → 5, outer 1 → 2 Gyr: on the grid 2.00–4.24, mass-weighted
   3.17 Gyr; SFR / peak 17% / 74%), the clump's offset scaled with r_e ((−2.4, 2.4) → (−1.6, 1.6) kpc, at (6.54,
@@ -6962,6 +7789,9 @@ tests/mock_galaxy/nbs/02 Fitting.ipynb and 03 Results.ipynb, server)**
   **drift** at the 3σ level. Arm B with seed 0 would rebuild the cold slot from the late half and recalibrate, so it
   differs from A. [reading] Production's mean dust2 τ is short (4.4 sweeps), so the trend is not a long-τ artefact of
   the test; whether it was relaxation (production level = the pilot's late half) is checkable on CPU.
+
+### 2026-12-18 · Mock galaxy v2, arms A and B
+keys: source=mock-galaxy · approach=nrpt,diagnostics,calibration · kind=result
 
 **Mock galaxy v2, arms A and B (2026-12-18; user-provided, `tests/mock_galaxy/compare_arms.py` on the server)**
 
@@ -6994,6 +7824,10 @@ tests/mock_galaxy/nbs/02 Fitting.ipynb and 03 Results.ipynb, server)**
   (2.7 / 2.0), gradient 0.16–0.19 ± 0.47 (0.69). v1 had logzsol −0.195 (truth −0.30): v2 moves along the
   metallicity–dust direction to metal-poor and dusty. A shared miss; the v2 truth check (like for like, CPU) is
   still pending and decides between the posterior's offset and a target / data problem.
+
+### 2026-12-18 · Mock galaxy v2 truth check: target correct, truth and draws fit equally
+keys: source=mock-galaxy · approach=calibration,priors,emulator · kind=review,code,result
+
 - [reported, reviewer 2026-12-18] Continuity log prior at the v2 truth, v2 widths (computed locally by the reviewer):
   logmass −11.2, tage −6.8, dust2 −4.8, total −22.8 (v1: −192.8). **The v1 explanation (the continuity prior against
   the truth's gradients, entry above) does not carry over to v2**; volume and the dust2 lower bound stay open.
@@ -7028,6 +7862,10 @@ tests/mock_galaxy/nbs/02 Fitting.ipynb and 03 Results.ipynb, server)**
   truth: a degeneracy that the data do not resolve; which side holds the posterior mass is open (volume / priors vs
   the ladder's weighting). Both arms agree (two realisations, 26 round trips each, no start lineage): weak evidence,
   not completeness.
+
+### 2026-12-18 · Mock galaxy v2 ladder profile, one-zone posterior, B's kernel degradation
+keys: source=mock-galaxy · approach=nrpt,initialization,diagnostics · kind=code,result
+
 - [code 2026-12-18] `tests/mock_galaxy/ladder_profile.py` (CPU, existing results): the stage-2 one-zone posterior
   and the report quantities per rung from production snapshots (readings stated in the file). The 2026-12-18
   `conda run python - <<EOF` edits had silently not run (no stdin): `compare_arms.py --kernel` and the plan edits
@@ -7052,6 +7890,10 @@ tests/mock_galaxy/nbs/02 Fitting.ipynb and 03 Results.ipynb, server)**
   cannot see this. A production-time health check (acceptance / cap per block against the pilot) would; acting on it
   conflicts with frozen production (restart or extend warmup instead): a design decision for the user. B's growing
   cap (collisions per drift) suggests states moving towards the box bounds (hypothesis: dust2 floor).
+
+### 2026-12-18 · Dust floor hypothesis; stop explaining this galaxy
+keys: source=mock-galaxy · approach=priors,calibration · kind=design,decision
+
 - [hypothesis 2026-12-18] **Why the truth fits as well yet is excluded: dust floor + roughness volume.** Pixel-scale
   structure is unconstrained (draws' continuity ≈ the free-field typical value), so the posterior fills it with
   prior-typical roughness (dust2 width 0.5). Such a field cannot sit at the truth's low dust (outskirts ~0.1) above
@@ -7072,6 +7914,10 @@ tests/mock_galaxy/nbs/02 Fitting.ipynb and 03 Results.ipynb, server)**
   [note] With the exact-prior reference every rung's lineage ends at rung-0 draws (A and B: 28 of 28), so a different
   start changes only the warmup path: independent repeats here mostly measure run-to-run variability and cannot detect
   a weighting error shared by all runs; (2) and (3) can.
+
+### 2026-12-18 · Reliability test 1 design: four end-to-end NRPT repeats of mock v2
+keys: source=mock-galaxy · approach=calibration,nrpt,initialization · kind=decision,design,code
+
 - [decision, user + reviewer 2026-12-18] **Reliability test 1 design:** four fresh end-to-end NRPT fits of mock v2,
   two dispersed starts (stage 3 `method="dynesty_dispersed"`, `initialization.n_seeds` 2: k-means representatives of
   the integrated posterior, lifted and amplitude-refined; config seed 0) × NRPT seeds 1–4; arm A's settings, readiness

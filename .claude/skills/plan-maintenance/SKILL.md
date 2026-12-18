@@ -19,7 +19,8 @@ start of every session.
 
 ## Before editing
 
-Check for results newer than the plan: the end of `todo/history.md`, uncommitted changes under
+Check for results newer than the plan: the latest history entries (`python scripts/history.py
+--since <the plan's Updated date> --list`), uncommitted changes under
 `todo/` and `tests/` (`git status`, `git diff`), and anything the user reported in this conversation.
 Edit on top of that state, not on your recollection of the plan.
 
@@ -46,20 +47,9 @@ Before a substantial rewrite, save the current plan as
 
 ## The history
 
-The history is a chronological evidence record, not a queue. Add new material at the end; record a
-correction as a new dated entry, since earlier entries stand as dated history that later ones may
-supersede. Recent entries open with a bold title giving the date and source, followed by tagged
-bullets, for example:
-
-```
-**Mock galaxy v2, arms A and B (2026-12-18; user-provided, `tests/mock_galaxy/compare_arms.py` on the server)**
-- [observed] ...what was measured, with the numbers...
-- [reading] ...what it means, kept apart from the measurement...
-- [decision, user + reviewer 2026-12-18] ...what was decided and why...
-- [code 2026-12-18] ...which files changed and what they do...
-```
-
-Other tags in use: `[user ...]`, `[review ...]`, `[hypothesis]`, `[proposed]`, `[note]`.
+The history is a chronological evidence record, not a queue. Write each entry with the `history`
+skill (`.claude/skills/history/SKILL.md`): its heading and keys format, appending at the end,
+corrections as new entries, and `python scripts/history.py --check` afterwards.
 
 ## The cell index
 
