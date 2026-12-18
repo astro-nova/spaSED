@@ -6949,3 +6949,16 @@ tests/mock_galaxy/nbs/02 Fitting.ipynb and 03 Results.ipynb, server)**
   3.17 Gyr; SFR / peak 17% / 74%), the clump's offset scaled with r_e ((−2.4, 2.4) → (−1.6, 1.6) kpc, at (6.54,
   10.46) px). The user widens the fit's tage prior. description.md regenerated; tests/mock_galaxy/test_mock_galaxy.py
   passes locally. The data must be regenerated on the server; arm A's results belong to the first version.
+- [observed 2026-12-17, user-provided] Mock galaxy v2 (r_e 2 kpc, older population; the user's continuity widths
+  logmass 1.0 dex, tage 1.0 Gyr, dust2 0.5, commit faf2cda), arm A, seed 0. The server's notebook lacked
+  readiness="diagnostic" (readiness off again; same chain as diagnostic). Warmup 1,534 sweeps 0.12 h, ladder 10 -> 28,
+  Λ 13.57; production 4,096 sweeps 0.29 h, 26 round trips, pair rejection 0.44–0.57, local acceptance 0.85–0.95,
+  energy div 1.1%, cap rejections ≤ 0.024 (cold end), metric fallbacks only in rounds 1–4; no rung descends from the
+  start. Cold τ profile: tau 22.2 and tage[outer] 14.8 still rising (unresolved; ESS 92 / 139 overstated), mean tage
+  13.9, V 7.1, the rest ≤ 6.1.
+- [observed, user-provided] Readiness replayed offline (the driver's check on round 10's recorded pilot: summaries'
+  collective columns matched to the freeze snapshot, relative mismatch 2.5e-8): window 512, cold slot 8 built at
+  rung 26 of 28; trend p 0.00022 (3.7σ, worst dust2, Bonferroni over 5), centre p 0.73 (0.3σ, 1.7 metric widths):
+  **drift** at the 3σ level. Arm B with seed 0 would rebuild the cold slot from the late half and recalibrate, so it
+  differs from A. [reading] Production's mean dust2 τ is short (4.4 sweeps), so the trend is not a long-τ artefact of
+  the test; whether it was relaxation (production level = the pilot's late half) is checkable on CPU.

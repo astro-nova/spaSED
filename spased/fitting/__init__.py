@@ -20,7 +20,7 @@
   :func:`warmup` (4), :func:`fit` (5); optional :func:`optimize_model`; :func:`load_result`.
 - Results (:mod:`.results`): :class:`ModelResult`, :class:`IntegratedResult`, :class:`InitializationResult`,
   :class:`OptimizationResult`, :class:`WarmupResult`, :class:`FitResult`; :func:`compare_runs` for independent
-  runs; per-quantity assessments (:mod:`.assessment`).
+  runs; per-quantity assessments (:mod:`.assessment`); :func:`prior_posterior_distance` for KS tables and maps.
 - Physical quantities (:mod:`.quantities`): :class:`Quantity` and the built-ins, shared by the sampler's records and
   the reports.
 
@@ -37,6 +37,7 @@ from .jax_sampling import (run_jax_nuts, run_jax_optimize, run_multistart_optimi
                            estimate_coarse_correction, make_slice_patterns, prepare_sampling,
                            estimate_gn_block_diag_imm_fast, estimate_shared_block, assess_inverse_mass_matrix)
 from .prior_draws import draw_exact_prior
+from .information import ks_distance, prior_posterior_distance
 from .diagnostics import (profile_forward_model, diagnose_posterior, compare_chains, split_rhat, summary_matrix)
 from .config import ScienceConfig, InferenceConfig, ExecutionConfig, FitConfig
 from .quantities import (Quantity, stellar_mass_formed, mass_weighted_mean, pixel_mean, shared_parameter,
@@ -53,8 +54,8 @@ __all__ = [# the workflow
            "WarmupResult", "FitResult",
            "Quantity", "stellar_mass_formed", "mass_weighted_mean", "pixel_mean", "shared_parameter",
            "delayed_tau_sfr", "delayed_tau_mass_weighted_age", "log_luminosity_sum",
-           # exact prior draws
-           "draw_exact_prior",
+           # exact prior draws and marginal distances
+           "draw_exact_prior", "ks_distance", "prior_posterior_distance",
            # local fitting
            "run_jax_nuts", "run_jax_optimize", "run_multistart_optimize", "make_map_starts",
            "estimate_coarse_correction", "assess_inverse_mass_matrix", "make_slice_patterns", "prepare_sampling",

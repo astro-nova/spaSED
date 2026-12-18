@@ -52,23 +52,24 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 
 ### Mock galaxy, arm A [observed 2026-12-17; history 2026-12-17]
 
-- `tests/mock_galaxy`: 18 × 18, z = 1, logmass / tage / dust2 maps (radial age and dust gradients, a dusty clump),
+- **v2** (r_e 2 kpc, older population; continuity 1.0 / 1.0 / 0.5, user `faf2cda`), seed 0, readiness off (server
+  notebook lacked the line): 28 rungs, Λ 13.57, 26 round trips, 0.42 h, start forgotten; τ unresolved for tau
+  (22.2, rising) and tage[outer] (14.8). Readiness replayed offline from the warmup records: **drift** (dust2 mean
+  trend 3.7σ), centre 0.3σ (1.7 widths): arm B (seed 0) differs from A. Truth check on v2: pending.
+- **v1 below.** `tests/mock_galaxy`: 18 × 18, z = 1, logmass / tage / dust2 maps (radial age and dust gradients, a dusty clump),
   shared tau and logzsol: 974 parameters; continuity 0.2731 / 0.3 / 0.3 (`fit_setup.py`). Arm A (M1, existing
   warmup; readiness off by accident): 33 rungs, Λ 15.75, 21 round trips, 0.39 h; cold τ resolved (largest tau 15.8
   sweeps), start forgotten. Data fitted at noise level except u / g (model too red, ~3–4σ).
 - **The truth is not recovered:** tau 6.7 ± 2.2 (truth 1), logzsol −0.195 ± 0.025 (−0.30); tage flat ≈ 2.85 (truth
   1–2.8); dust2 +0.2 and rising outwards; radial centre contrasts absent (6–10σ); clump contrast 0.15 ± 0.15 (0.68).
   The mock quasar was ~1–2σ from its truth. Same forward model (0.027σ at the truth).
-- **Truth check:** χ² truth 871 vs draws 928 (918 data); lnP 265 above the best draw, mostly the smooth maps'
-  continuity term (draws carry prior-typical roughness: a typical-set offset, not evidence). Truth maps with the
-  posterior's tau / logzsol: χ² 61k (tightly coupled configurations). **No ridge:** in the draws tau (1.9–10, flat
-  above ~3) is uncorrelated with the centre contrasts and lnL (|r| ≤ 0.07); the truth lies outside the explored region.
+- **Truth check:** χ² truth 871 vs draws 928; lnP gap to the draws is a typical-set offset, not evidence. **No ridge:**
+  tau (1.9–10) uncorrelated with the centre contrasts and lnL (|r| ≤ 0.07); the truth lies outside the explored region.
 - **Like for like, the procedure's own start (stage 3, smooth, long tau) beats the truth by 115 nats** (lnP −513 vs
   −628): data favour the truth by 42, the continuity prior the flat maps by ~158; the one-zone fit leaves tau open
   (1.3–9.8). **[reading] the offset is the target's (continuity widths vs this mock's central gradients, volume in
-  tau), not a missed solution**; not proven (the truth's basin optimum not computed). **[user concern]** the
-  procedure as it stands does not recover the truth and no diagnostic flagged it; u / g misfit (~3–4σ) is the
-  truth-free hint of prior–data tension.
+  tau), not a missed solution**; not proven. **[user concern]** no diagnostic flagged the miss; the u / g misfit
+  (~3–4σ) is the truth-free hint of prior–data tension.
 
 ### Mock quasar [observed, 2026-12-10 → 17; history 2026-12-17]
 
@@ -163,8 +164,8 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 
 ## Active decision
 
-**First: the revised mock galaxy (user 2026-12-17: r_e 2 kpc, older population, wider tage prior).** Regenerate,
-rerun stages 1–3 and arm A; the like-for-like truth check decides whether recovery is still prior-limited. **Then: does a warmup readiness check (collective drift and metric-centre displacement before the freeze,
+**First: arm B on mock v2, seed 0** (arm A's replayed look says drift, so B differs from A); the v2 truth check
+(results notebook) in parallel on CPU decides whether recovery is still prior-limited. **Then: does a warmup readiness check (collective drift and metric-centre displacement before the freeze,
 then a rebuild and recalibration) remove the stale-metric slowdown at little cost on clean runs?**
 Its thresholds need the user's confirmation. With that same warmup policy, does M3 reach reliable
 physical estimates sooner than M1? Include M3 even when spatial diagnostics show no slow pattern.
@@ -177,9 +178,10 @@ Both designs await numerical checks and independent review. Assess precision and
 1. **Quasar fixed-β: closed [observed].** X7 round trip at float32 rounding; X6 chains keep their starts (0.89):
    slow mixing, no wrong kernel. Deferred: X9, the luminosity shear (TNG cold chains too, R-hat 2.7-4.7). [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83
    (flagged by any plausible scale); within-rung drift ambiguous at τ ~100. Thresholds: general, never from one image.
-2. **Mock galaxy v2 (before arms B / C).** v1 arm A: the offset was the target's (history). v2: regenerate on the
-   server (keep v1's data and fits), rerun stages 1–3 and arm A with readiness="diagnostic", then the results
-   notebook's truth check (start vs truth, like for like). Summaries and error targets for A / B / C: user to fix.
+2. **Mock galaxy v2, arm B [proposed].** Arm A done (above). B: same notebook, ARM "B", readiness "active", same
+   seed; rebuild budget `readiness_extra_sweeps` (proposed 1,024 = two recalibration pilots, from the design's 2W and
+   the quasar's X2 ~1,000 sweeps; user to confirm; may grow on resume). Summaries, error targets ε_j and time
+   checkpoints for A / B / C: user to fix before scoring; tau / tage[outer] unresolved in A at 4,096 sweeps.
 3. **Warmup readiness check (code, CPU tests).** Diagnostic mode first (quasar replay, arm A replay),
    then thresholds with the user. Drift or mismatch in the cold band: rebuild from the latest
    half-window, retune, reassess within budget. Information-limited only: freeze with a warning.
