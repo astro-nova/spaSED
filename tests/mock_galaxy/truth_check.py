@@ -12,7 +12,7 @@ arm. Sections:
   2. absolute chi^2 per band (emulator, the sampler's likelihood) and the continuity log prior per map, for the truth,
      the reference and each arm's draws (16 / 50 / 84%, min);
   3. stored V (production, cold rung) vs recomputed -0.5 (chi^2 - chi^2_ref) for the same states, with both the
-     emulator and the exact model (which one the target used);
+     emulator and the exact model on the section 1 subset;
   4. KS distance prior -> posterior (exact joint prior draws) for the report quantities and the spatial contrasts.
 The truth is evaluation only. Reading guide (todo/sampler_gates.md): a likelihood comparison does not measure posterior
 mass; points carry a typical-set offset against draws (compare like with like).
@@ -176,10 +176,11 @@ def main():
 
     # 1. the target
     print("\n=== 1. forward model: emulator - exact, in floored sigma per band (max |d| / rms d over good pixels)")
-    rng = np.random.default_rng(0)
+    rng = np.random.default_rng(a.seed)
     pts = {"truth": theta_true[None], "reference": theta_ref[None]}
     for arm, d in arms.items():
-        pts[f"{arm} draws"] = d["sel"][rng.choice(len(d["sel"]), size=min(a.n_emulator, len(d["sel"])), replace=False)]
+        d["sub"] = rng.choice(len(d["sel"]), size=min(a.n_emulator, len(d["sel"])), replace=False)
+        pts[f"{arm} draws"] = d["sel"][d["sub"]]
     print(f"{'states':12s} " + " ".join(f"{n[:11]:>11s}" for n in names) + f" {'dchi2 tot':>10s}")
     exact_cache = {}
     for lab, T in pts.items():
@@ -237,14 +238,14 @@ def main():
 
     # 3. stored V
     print("\n=== 3. stored V (cold rung) vs recomputed -0.5 (chi^2 - chi^2_ref)")
-    cref_x = chi2_bands(px(theta_ref[None]), imobs)[0].sum()
+    cref_x = chi2_bands(exact_cache["reference"], imobs)[0].sum()
     for arm, d in arms.items():
         ve = -0.5 * (chis[arm].sum(1) - cref.sum())
-        sub = slice(0, min(64, len(d["sel"])))
-        vx = -0.5 * (chi2_bands(px(d["sel"][sub]), imobs).sum(1) - cref_x)
-        de, dx = ve - d["V"], vx - d["V"][sub]
+        vx = -0.5 * (chi2_bands(exact_cache[f"{arm} draws"], imobs).sum(1) - cref_x)
+        de, dx = ve - d["V"], vx - d["V"][d["sub"]]
         print(f"  {arm}: stored V median {np.median(d['V']):.2f}; emulator recomputed - stored: median {np.median(de):.3f}, "
-              f"max |.| {np.max(np.abs(de)):.3f} ({len(de)} states); exact - stored: median {np.median(dx):.3f}, max |.| "
+              f"max |.| {np.max(np.abs(de)):.3f}, range width {np.ptp(de):.3f} ({len(de)} states); "
+              f"exact - stored: median {np.median(dx):.3f}, max |.| "
               f"{np.max(np.abs(dx)):.3f} ({len(dx)} states)")
     print(f"  chi^2_ref (emulator) {cref.sum():.1f}, (exact) {cref_x:.1f}")
 
@@ -254,7 +255,7 @@ def main():
     geo = summary["config"]["sersic"]
     reg = regions(gm, geo, ny, nx)
     qs = resolve_quantities(fit, REPORT, verbose=False)
-    Tq = _prior_states(fit, a.n_prior, 12345)
+    Tq = _prior_states(fit, a.n_prior, a.seed)
     prior_vals = dict(zip(REPORT, evaluate_quantities(fit, qs, Tq).T))
     prior_vals.update(spatial_quantities(batch_fields(fit, Tq), reg))
     post = {}
@@ -262,11 +263,13 @@ def main():
         v = dict(zip(REPORT, evaluate_quantities(fit, qs, d["X"]).T))
         v.update(spatial_quantities(batch_fields(fit, d["X"]), reg))
         post[arm] = v
-    print(f"{'quantity':22s} {'prior 16/50/84':>26s} " + " ".join(f"{'KS ' + arm:>7s}" for arm in arms))
+    print("* marks an unresolved batch-length profile for the quantity's trace. It does not measure KS precision.")
+    print(f"{'quantity':22s} {'prior 16/50/84':>26s} " + " ".join(f"{'KS ' + arm:>8s}" for arm in arms))
     for nm in prior_vals:
         q = np.percentile(prior_vals[nm], [16, 50, 84])
         print(f"{nm:22s} {q[0]:8.3g} {q[1]:8.3g} {q[2]:8.3g} " + " ".join(
-            f"{ks_distance(post[arm][nm], prior_vals[nm]):7.3f}" for arm in arms))
+            f"{ks_distance(post[arm][nm], prior_vals[nm]):7.3f}"
+            f"{' ' if nr.tau_profile(post[arm][nm])['resolved'] else '*'}" for arm in arms))
 
 
 if __name__ == "__main__":
