@@ -7934,3 +7934,79 @@ keys: source=mock-galaxy · approach=calibration,nrpt,initialization · kind=dec
   (0,1), (1,3), (0,2), (1,4), resumable) and `reproducibility.py` (the criterion above; R-hat via
   `spased.fitting.diagnostics.split_rhat`; bulk / tail ESS by batch-means τ, conservative: AR(1) check bulk 500 vs
   862 exact). `fitting/` is left untouched (a new stage-3 method there would archive A and B's start).
+
+### 2026-12-18 · Reliability test 1: four NRPT repeats of mock v2 fail reproducibility (G4)
+keys: source=mock-galaxy · approach=nrpt,calibration,diagnostics · kind=result
+
+**Reliability test 1 (user-provided output of `tests/mock_galaxy/reproducibility.py`; runs by `repeat_runs.py`,
+workdir `fitting_repeat/`, two dispersed starts s0 / s1 × seeds 1–4, arm A's settings, readiness diagnostic)**
+- [observed] Cost per run 0.45–0.55 h (warmup 0.13–0.17, production 0.32–0.38); N 29, Λ 13.5–13.7; round trips 12 /
+  25 / 15 / 20 (s0/seed1, s1/seed3, s0/seed2, s1/seed4); lineages from the start at the end 4/29 and 3/29 (s0 runs),
+  0/29 (s1 runs). Readiness (diagnostic): drift 3.3σ in s0/seed1 only; others ready (trend 0.6–2.3σ).
+- [observed] **Cold kernel unhealthy in all four:** cold acceptance 0.67 / 0.47 / 0.20 / 0.48 (pilot 0.94 / 0.42 /
+  0.41 / 0.76); cap rejections 0.08 / 0.27 / 0.61 / 0.24; energy divergences 0.15 / 0.12 / 0.14 / 0.11. s0/seed1
+  collapsed in its third quarter (acceptance 0.26, cap 0.25, divergences 0.40) and recovered; s0/seed2 stayed at
+  0.11–0.27 throughout. Two pilots were already low, so not only a post-freeze move. With B, 5 of 6 runs on this mock
+  froze a degraded cold kernel; only arm A was healthy (0.88, divergences 1.1%).
+- [observed] **Pre-stated readings: 0 agree, 3 DISAGREE, 13 unresolved of 16 summaries.** R-hat ≥ 1.01 with all four τ
+  profiles resolved: log mass formed 1.092, dust2 inner−outer 1.069, dust2 DCT centre 1.083. Unresolved (a rising
+  profile in ≥ 1 run): R-hat 1.017–1.281, largest tau 1.281, dust2 inner 1.266, tage inner 1.240, dust2 1.215,
+  logzsol 1.180. Largest pairwise gaps 1.5–1.9 posterior sd (logzsol, dust2, tage inner, dust2 inner); χ² on the
+  common scale 941–953 per run (all fit alike). Bulk ESS 168–526, tail 371–2,386 (conservative estimator). A
+  "Mean of empty slice" warning: some run never entered a pooled 5% / 95% tail of `tau` (non-overlap).
+- [observed] **Grouping by start:** the two s1 runs agree closely (tau 2.46 / 2.56, tage inner 3.30 / 3.28, tage DCT
+  centre 1.48 / 1.59, logzsol −1.148 / −1.135, dust2 0.826 / 0.829); the s0 runs differ from them and from each other
+  (tau 1.64 / 1.09, tage inner 2.71 / 2.44, tage DCT centre 0.08 / −0.06, logzsol −1.10 / −0.98, dust2 0.79 / 0.64)
+  and keep start lineages. Arms A / B (stage-3 best-fit start) resemble the s1 runs.
+- [reading] **G4 FAILS on mock galaxy v2** for M1 NRPT with the current warmup (scope: this mock, four runs from two
+  automatic starts): resolved disagreement beyond Monte Carlo error, scientifically material (up to ~1.9 sd), and most
+  summaries unresolved. [hypothesis] Two confounded causes: start dependence (s0's lineage still holding part of the
+  cold end, lesson 2) and a failing cold kernel (s0/seed2, the outlier, has the worst kernel). Two starts × two
+  seeds cannot separate them; per-rung end-of-run origins and collision records in the four checkpoints can.
+- [observed, evaluation only] Recovery, pooled: logzsol −1.09 ± 0.12 (truth −0.30; 6.8 sd; per run −0.98 to −1.15),
+  dust2 0.77 (0.36), dust2 outer 0.95 (0.10), dust gradient reversed; tage and the clump weakly informed. Every run is
+  on the metal-poor side. With G4 failed, whether that is the posterior's offset or the sampler's is not established.
+
+### 2026-12-18 · Reading of the G4 failure: the cold local kernel, walls and the collision cap
+keys: source=mock-galaxy · approach=nrpt,hmc,metric,diagnostics · kind=review
+
+- [observed, across the six mock v2 runs (A, B, test 1)] The ladder reproduces (N 28–29, Λ 13.5–13.7); the frozen
+  cold kernel does not (acceptance 0.20–0.88, cap rejections 0.5–61%, energy divergences 1–15%).
+- [observed, history] The collision cap was never settled: D4 (2026-11-19) proposed 7 per drift from TNG's collision
+  cost, "to confirm"; on the AGN host 7 rejected every round-1 proposal (2026-11-23; far-field pixels at a prior
+  wall), and "ndim" was proposed for the next run; the AGN run and every mock galaxy run used 100 (the notebook says
+  "as the mock quasar run"). D4 assumed capped transitions "would be discarded anyway"; at the cold rungs of this
+  mock up to 61% of proposals end at the cap while the pilot accepted 0.41–0.94.
+- [hypothesis] The general problem is the local move at cold β, not the tempering path: swaps never change a state
+  (lesson 3), so a cold kernel that barely moves keeps whatever reached the cold end first (a start lineage or one
+  configuration), and estimates depend on the run's history. Start dependence and the poor kernels may be one
+  problem. Two general suspects: (a) hard prior walls with many weakly constrained pixels near them (dust2 ≥ 0 in the
+  faint outskirts) meeting the collision cap; the same mechanism stalled the AGN host; (b) metric and steps frozen
+  from one short pilot window, so kernel quality depends on where warmup happened to be.
+- [reading] M3 adds broad spatial directions (part of the s0 / s1 gap is broad: tage DCT centre 0.0 vs 1.5) but
+  addresses neither walls, caps nor divergences, and is adapted and frozen the same way; test it only once the cold
+  kernel is healthy (the B vs C design assumed that).
+- [proposed] Attribution on all six checkpoints (CPU): where cold proposals die (cap / divergence / wall), collisions
+  per drift, cold-state coordinates at walls by parameter, cold-rung origin over production. Then, by outcome: the
+  cap (one change, e.g. ndim, the user's number) or an exact move for prior-dominated pixels (parked 2026-11-23);
+  a production-time kernel check that returns a run to warmup; or ladder connection if the kernel is healthy and the
+  cold end stays start-held. Verify with the same four-run R-hat test.
+
+### 2026-12-18 · Kernel attribution script; options for hard prior bounds
+keys: source=mock-galaxy · approach=nrpt,hmc,diagnostics · kind=decision,code,design
+
+- [decision, user 2026-12-18] Test the walls / collision-cap reading on the six existing checkpoints.
+- [code 2026-12-18] `tests/mock_galaxy/kernel_attribution.py`: per run, at the three coldest rungs, acceptance, cap,
+  divergences, collisions per transition and per drift; cold-state coordinates within one trajectory's reach of a
+  wall (reach = frozen E[eps L] × the coordinate's posterior sd from the run's cold chain), by parameter and side;
+  cap / divergence rates by the wall reach of the entering state; cold-rung origin over production; correlations over
+  runs. Readings in the file. Checked on fake checkpoints with stubbed spased modules; not run on real data.
+- [design notes, for the user's question "other approaches to hard bounds?"] Already tried: sigmoid bijections to
+  unbounded coordinates (2026-11-17: energy-limited HMC, hundreds of Jacobian terms moving together; the reason for
+  physical reflective coordinates). Candidates not yet tried, none to build before the attribution reads: (1) settle
+  the cap (exact either way; cost of bounce cascades); (2) a wall-aware exact move for weakly constrained pixels
+  alongside HMC (conditional-prior Metropolis-within-Gibbs, parked 2026-11-23; or elliptical slice sampling on the
+  continuity field's blocks); (3) folding (mirror) coordinates: HMC in unbounded y with θ = fold(y), no collision
+  logic, kinks instead of walls; (4) reject at the wall instead of reflecting (exact, poor near many walls).
+  A prior change (e.g. log dust2) would be a science decision, not a sampler fix. Any candidate: known-answer test on a
+  small target with many pixels near a wall first, then the four-run R-hat test.

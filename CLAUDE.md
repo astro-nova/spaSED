@@ -2,6 +2,19 @@
 
 Spatially-resolved SED fitting: fit all pixels of multi-wavelength galaxy images simultaneously, recovering maps of stellar population properties.
 
+## Designing for users who extend spaSED
+
+Design each module from the perspective of a researcher adding their own implementation.
+They should be able to write it in a separate file, import the public API and pass it to
+the existing workflow without editing spaSED internals. Built-in modules should use the
+same interface. Keep declarations of inputs, outputs, units and dependencies alongside
+the implementation so other parts of the library can use them without special cases.
+
+When adding or changing an extension point, document a minimal working example and test
+it as an external user would. Make errors identify the module, the offending declaration
+and how to fix it. For spectral components, start with the
+[guide to adding modules](docs/guide/spectral/new_modules.rst).
+
 ## Current inference development objective
 
 Build a **general global sampling pipeline** for scene fits: one adaptive procedure

@@ -18,8 +18,9 @@ Terms:
 - **stars** (an ``SSPStars`` emitter with FSPS's metallicity rule): ``a_j`` =
   the mass formed in each SSP age (``basis="ssp"``) or age bin
   (``basis="bins"``), computed exactly from the SFH (any family, continuity
-  included); the metallicity enters exactly by the stellar model's own
-  linear-in-flux rule between its nodes. The tables only carry the
+  included); a free metallicity enters exactly by the stellar model's own
+  linear-in-flux rule between its nodes (a fixed one is built into the
+  tables). The tables only carry the
   parameters the stellar light depends on beyond that (dust, ...). Ages whose
   light depends on different parameters (e.g. birth-cloud dust only below
   the escape time) get separate tables.
@@ -1286,16 +1287,17 @@ def _build_term(name, spec, js, axes_k, cands, bps, n_nodes, z_subdiv, max_table
     n_j = len(js)
     axes_c = [cands[k] for k in axes_k]
     z_axis = None
-    if spec["kind"] == "basis":
-        zc = next(c for c in cands if c["name"] == z_name) if any(
-            c["name"] == z_name for c in cands) else None
+    zc = next((c for c in cands if c["name"] == z_name), None)
+    if spec["kind"] == "basis" and zc is not None:
+        # free metallicity: an axis on the stellar model's own nodes (linear in flux,
+        # FSPS's rule, so exact). A fixed metallicity needs no axis: every row below
+        # is evaluated at the model's fixed value (base_X / the unpacked theta).
         nodes = np.asarray(ssp._nodes, dtype=float)
-        if zc is not None:
-            i0 = max(int(np.searchsorted(nodes, zc["lo"], side="right")) - 1, 0)
-            i1 = min(int(np.searchsorted(nodes, zc["hi"], side="left")), len(nodes) - 1)
-            i0 = min(i0, len(nodes) - 2)
-            i1 = max(i1, i0 + 1)
-            nodes = nodes[i0:i1 + 1]
+        i0 = max(int(np.searchsorted(nodes, zc["lo"], side="right")) - 1, 0)
+        i1 = min(int(np.searchsorted(nodes, zc["hi"], side="left")), len(nodes) - 1)
+        i0 = min(i0, len(nodes) - 2)
+        i1 = max(i1, i0 + 1)
+        nodes = nodes[i0:i1 + 1]
         z_axis = {"name": z_name, "component": 0, "n_per_pixel": 1, "kind": "linear",
                   "transform": "lin", "nodes": nodes, "extrapolate": True}
     n_cubic = int(n_nodes)
@@ -1322,15 +1324,9 @@ def _build_term(name, spec, js, axes_k, cands, bps, n_nodes, z_subdiv, max_table
         col[(c["name"], c["component"])] = k
     phys = [_physical(a, a["nodes"]) for a in axes]
     for d_, a in enumerate(axes):
-        k = col.get((a["name"], a["component"]))
-        if k is None:                                  # logzsol fixed: not a candidate
-            continue
-        X[:, k] = np.repeat(phys[d_][ijk[d_]], n_j)
+        X[:, col[(a["name"], a["component"])]] = np.repeat(phys[d_][ijk[d_]], n_j)
     j_rows = np.tile(np.asarray(js), n_grid)
     m, sfr = overrides(spec, j_rows, len(j_rows))
-    if z_axis is not None and (z_axis["name"], 0) not in col:
-        raise NotImplementedError("photometry emulator: logzsol must be a free parameter "
-                                  "for the stellar basis terms")
     F = evaluate(X, amp_rows(len(j_rows), spec["on"]), m, sfr,
                  desc=f"[emulator] {name}: {n_grid} grid points x {n_j}")
     if not np.all(np.isfinite(F)):

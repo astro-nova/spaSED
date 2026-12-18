@@ -31,6 +31,20 @@ V3 done 2026-11-18 [reported]: the emulator built and validated in stage 1 (`pre
 |---|---|---|
 | [workflow_cell.py](workflow_cell.py) — W | **Written 2026-12-17, not run.** The five stages of `spased.fitting` (prepare_model, fit_integrated, initialize_model, warmup, fit) with NRPT (`spased.inference.nrpt`: the dev driver's chain, records outside the checkpoint) on the notebook scene; [5b] a second run and `compare_runs`; [R] read back. Stage 1-3 results of a six-stage WORKDIR are reused. | notebook setup → `stages_{TAG}/` (`01_model.h5` … `03_initialization.h5`, `runs/main/`) |
 
+## Mock galaxy scripts (`tests/mock_galaxy/`, standalone; run on the server from that directory)
+
+Stages 1–3 and arms A / B come from `nbs/02 Fitting.ipynb` (workdir `fitting/`). Each script prints one pasteable report.
+
+| Script | Status and purpose | Inputs → outputs |
+|---|---|---|
+| [compare_arms.py](../../tests/mock_galaxy/compare_arms.py) | **Run 2026-12-18 (A vs B; `--kernel` run).** Per arm: rounds, readiness looks, cost, τ profiles; posterior per summary (16), arm differences in MC errors, recovery. `--kernel`: per-rung frozen kernel, pilot vs production acceptance by quarter. | `fitting/nrpt_arm{A,B}_seed0.pkl` → printout |
+| [truth_check.py](../../tests/mock_galaxy/truth_check.py) | **Run 2026-12-18.** Emulator vs exact vs generator at the truth; χ² per band and continuity for truth / reference / draws; stored vs recomputed V; KS prior → posterior. | `fitting/` stages 1–3, arms → printout |
+| [ladder_profile.py](../../tests/mock_galaxy/ladder_profile.py) | **Run 2026-12-18.** Stage-2 one-zone posterior; report quantities per rung from production snapshots. | `fitting/` → printout |
+| [dust_floor_check.py](../../tests/mock_galaxy/dust_floor_check.py) | **Written 2026-12-18, not run; deferred** (user: stop explaining this galaxy). | `fitting/` → printout |
+| [repeat_runs.py](../../tests/mock_galaxy/repeat_runs.py) | **Run 2026-12-18 (reliability test 1).** `prepare`: copy stages 1–2 to `fitting_repeat/`, stage 3 `dynesty_dispersed` with 2 starts; `run`: four NRPT runs (starts × seeds 1–4, arm A's settings), resumable, campaign progress bar. | `fitting/` → `fitting_repeat/nrpt_start{s}_seed{k}.pkl`, `repeat_runs.json` |
+| [kernel_attribution.py](../../tests/mock_galaxy/kernel_attribution.py) | **Written 2026-12-18, not run (checked on fake checkpoints).** Six runs (A, B, test 1): cold-rung acceptance, cap, divergences, collisions per transition and per drift; coordinates within one trajectory's reach of a wall by parameter; cap / divergences by wall reach of the entering state; cold-rung origin. | `fitting/`, `fitting_repeat/` checkpoints → printout |
+| [reproducibility.py](../../tests/mock_galaxy/reproducibility.py) | **Run 2026-12-18: G4 fails.** R-hat (rank-normalised + folded, < 1.01), bulk / tail ESS, per-run τ, pairwise gaps, kernel health by quarter, χ² on a common scale; recovery pooled. | `fitting_repeat/` → printout |
+
 ## Pipeline (frozen 2026-12-17 in spased.dev.regional; six stages, [rework](../../todo/pipeline_rework.md))
 
 | Cell | Status / how to run | Inputs → output |

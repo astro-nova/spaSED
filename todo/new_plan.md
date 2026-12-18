@@ -1,10 +1,10 @@
 # Global sampler work order
 
 Updated **2026-12-18**. Physical-coordinate NRPT in [spased/dev](../spased/dev/nrpt_physical.py)
-is the leading candidate. **Mock galaxy v2, arms A and B (history 2026-12-18):** B's readiness check passed, so B
-ran A's procedure; the runs diverged from warmup round 2 (same seed; GPU non-determinism suspected) and B froze a
-cold kernel 3–25× slower, unflagged. Truth check: the target is correct and the truth fits no better than the draws
-(χ² 942 vs 922–964); both arms sit on the metal-poor, dusty side of an unresolved degeneracy (logzsol 12 sd off).
+is the leading candidate. **Mock galaxy v2 (history 2026-12-18): reliability test 1 fails G4.** Four fresh runs (two
+automatic starts × two seeds) disagree beyond Monte Carlo error (3 of 16 summaries resolved and R-hat ≥ 1.01, 13
+unresolved, 0 agree; gaps up to ~1.9 sd), grouped by start; the cold kernel was unhealthy in all four (acceptance
+0.20–0.67). The target is correct (truth check); every run sits on the metal-poor side (logzsol ~7 sd off).
 The [17 December plan](12_17_plan.md) includes a required [three-way mock-galaxy comparison](12_17_plan.md#required-end-to-end-comparison-on-the-mock-galaxy)
 and the division of work. See the [history](history.md), [cell index](../scripts/cells/README.md) and parallel
 [pipeline redesign](pipeline_redesign.md). Earlier designs are in [cleanup_review.md](cleanup_review.md)
@@ -51,9 +51,12 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 
 ### Mock galaxy [observed 2026-12-17 → 18; history]
 
-- **v2 A and B** (r_e 2 kpc, older; continuity 1.0 / 1.0 / 0.5, `faf2cda`; seed 0): B's look ready (trend 1.7σ,
-  centre 0.0σ), no rebuild. Warmups diverge from round 2 → arms unpaired. N 28, Λ 13.5, 26 round trips, 0.42 / 0.47
-  h; cold acceptance 0.88 / 0.48; B: 10 of 16 summaries unresolved. B − A ~3 MC errors (≤ 0.7 sd), B drifting.
+- **v2 A and B** (continuity 1.0 / 1.0 / 0.5, seed 0): B's readiness look passed, no rebuild; warmups diverge from
+  round 2 (arms unpaired); cold acceptance 0.88 / 0.48; B − A ~3 MC errors, B drifting after its freeze.
+- **Reliability test 1 [observed]: G4 FAILS** (s0 / s1 × seeds 1–4, `fitting_repeat/`). R-hat ≥ 1.01 resolved: log
+  mass formed 1.09, dust2 inner−outer 1.07, dust2 DCT centre 1.08; 13 unresolved (R-hat to 1.28). s1 runs agree
+  closely; s0 runs differ and keep start lineages (4, 3 of 29 rungs). Cold acceptance 0.67 / 0.47 / 0.20 / 0.48, cap
+  8–61%, divergences 11–15%; 5 of 6 runs on this mock froze a degraded cold kernel (only A healthy).
 - **v2 truth check [observed]:** emulator = exact = generator at the truth; stored V exact; χ²_ref 16,742 (poor stage-3
   start). Truth χ² 942 vs draws 922–964; draws' maps carry prior-typical roughness. Recovery shared: logzsol −1.15
   (−0.30), dust2 0.83 (0.36), dust gradient reversed; tage structure and clump barely informed (KS 0.08–0.29).
@@ -159,14 +162,15 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 - **[open, both]** A crossing / weighting mechanism if anything persists at β = 1: V-bias (REMUCA / replica-exchange
   Wang–Landau), a bias along a run-learned direction, computed weights between lineages. None prioritised.
 - **[open]** NRPT per-run weight precision on the transition target (write-up deferred; parked table).
-- **[open, mock galaxy v2]** Which side of the metallicity–dust degeneracy holds the posterior mass (truth fits as well).
+- **[open, mock galaxy v2]** G4 failed: start dependence (cold end held by a start lineage) vs a failing cold kernel
+  (collision cap, divergences); confounded in four runs. The posterior itself, hence the recovery miss, is unknown.
 
 ## Active decision
 
-**Can we trust the inferred posterior? (user + reviewer 2026-12-18; development paused, arm C paused.)** No more
-explanations of this one galaxy. Three general tests, cheapest first: (1) independent end-to-end fits of mock v2
-(data, priors, procedure unchanged); (2) a reduced-dimensional mock with a tractable reference posterior; (3)
-simulation-based calibration on small scenes drawn from the fitted joint prior. B's post-freeze degradation is logged.
+**Test 1 failed G4 on mock v2: what next? (user to decide.)** Development and arm C stay paused. Tests 2 (reduced
+mock with a reference posterior) and 3 (SBC) stay planned. Proposed first, from the four checkpoints (CPU): separate
+start dependence from cold-kernel failure (below), since they lead to different work (ladder connection vs the
+reflective kernel at the box walls). Gates § 3 entry: failed gate G4 on mock galaxy v2.
 
 ## Next steps [proposed]
 
@@ -176,17 +180,15 @@ Both designs await numerical checks and independent review. Assess precision and
 1. **Quasar fixed-β: closed [observed].** X7 round trip at float32 rounding; X6 chains keep their starts (0.89):
    slow mixing, no wrong kernel. Deferred: X9, the luminosity shear (TNG cold chains too, R-hat 2.7-4.7). [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83
    (flagged by any plausible scale); within-rung drift ambiguous at τ ~100. Thresholds: general, never from one image.
-2. **Reliability test (1) [authorized 2026-12-18; ~1.8 h GPU].** `repeat_runs.py prepare` (two dispersed starts;
-   inspect separation) → `run` (starts × seeds 1–4, arm A's settings) → `reproducibility.py`. R-hat < 1.01 + resolved
-   → supported; ≥ 1.01 resolved → failure (G4); rising τ → unresolved. Then (2) reference posterior (joint prior with
-   continuity; dynesty validated first), (3) SBC. Deferred: dust_floor_check, fixed-logzsol evidence, prod-time check.
-3. **Warmup readiness check (code, CPU tests).** Diagnostic mode first (quasar replay, arm A replay),
-   then thresholds with the user. Drift or mismatch in the cold band: rebuild from the latest
-   half-window, retune, reassess within budget. Information-limited only: freeze with a warning.
-   Invalid or immobile: warmup unresolved. Replay quasar rounds 8–10 and report gaps.
-4. **Clean rerun of the mock quasar with the check** against the frozen-rule run, at matched total wall
-   time including adaptation. Report age, mass, dust and AGN intervals against the truth.
-5. **Complete all three mock-galaxy fits** (after 2). Compare A (current M1), B (M1 with improved warmup) and
+2. **Attribute test 1's failure [authorized; `kernel_attribution.py`, CPU, six checkpoints].** Per run: where cold proposals die (cap /
+   divergence / wall), collisions per drift, cold-state coordinates at walls by parameter, the cold rung's origin over
+   production. The cap (100 here) was never confirmed (7 TNG, "ndim" proposed for the AGN; history 2026-12-18). Cold rungs held by start 0 in the s0 runs → the ladder does not connect the cold end.
+   Cap hits with many pixels at walls → the kernel fails at the walls. Both possible. Then (2) reference posterior
+   (joint prior with continuity; dynesty validated first), (3) SBC. Deferred: dust_floor_check, fixed-logzsol evidence.
+3. **Warmup readiness check (paused with development).** Implemented (diagnostic / active); on mock v2 4 of 5
+   degraded kernels passed it (only s0/seed1 flagged, as drift); it tests drift and centre, not acceptance. Thresholds unconfirmed.
+4. **Clean mock-quasar rerun with the check** (paused): vs the frozen-rule run at matched total wall time.
+5. **Complete all three mock-galaxy fits** (paused). Compare A (current M1), B (M1 with improved warmup) and
    C (20-coordinate M3 with six DCT modes per map and the same improved warmup). Compare B and C
    at equal time and equal precision, including setup and adaptation. Track radial contrasts,
    memory, positive M3 weights, geometry-only slots and M1 fallbacks.

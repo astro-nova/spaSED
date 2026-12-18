@@ -10,8 +10,9 @@ NODES = np.array([-1.0, -0.5, 0.0])
 LOGAGE = np.linspace(5.5, 10.1, 40)
 
 
-def make_toy_scene(tmp_path, monkeypatch, spatial):
-    """``(model, observations, components)`` with ``spatial`` the spatial parameters (the rest shared)."""
+def make_toy_scene(tmp_path, monkeypatch, spatial, fixed=()):
+    """``(model, observations, components)`` with ``spatial`` the spatial parameters (the rest shared) and
+    ``fixed`` parameters held at their init."""
     pytest.importorskip("sedpy")
     from spased.spectral import data, DustAttenuation
     from spased.spectral.base import ModelComponents
@@ -35,11 +36,12 @@ def make_toy_scene(tmp_path, monkeypatch, spatial):
                         DustAttenuation("calzetti")])
     shared, spatial = sm.scene_configs(
         spatial=spatial,
-        free={"logmass": priors.TopHat(mini=6, maxi=12),
-              "tage": priors.TopHat(mini=0.1, maxi=8.0),
-              "tau": priors.TopHat(mini=0.1, maxi=10.0),
-              "logzsol": priors.TopHat(mini=-1.0, maxi=0.0),
-              "dust2": priors.TopHat(mini=0.0, maxi=2.0)},
+        free={k: v for k, v in {"logmass": priors.TopHat(mini=6, maxi=12),
+                                "tage": priors.TopHat(mini=0.1, maxi=8.0),
+                                "tau": priors.TopHat(mini=0.1, maxi=10.0),
+                                "logzsol": priors.TopHat(mini=-1.0, maxi=0.0),
+                                "dust2": priors.TopHat(mini=0.0, maxi=2.0)}.items()
+              if k not in fixed},
         init={"logmass": np.linspace(8.5, 9.5, 9), "tage": 3.0, "tau": 1.0,
               "logzsol": -0.5, "dust2": 0.3, "zred": 0.3})
     grid = PixelGrid(3, 3, 0.1)
