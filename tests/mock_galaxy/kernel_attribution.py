@@ -51,7 +51,7 @@ def main():
 
     model = load_result(os.path.join(a.base, "fitting"), 1).model
     lo, hi = (np.asarray(x, float) for x in model.layout.bounds())
-    field = np.array([lab.split("[")[0] for lab in model.theta_labels])
+    field = np.array([lab.split("[")[0] for lab in model.layout.labels()])
     names = list(dict.fromkeys(field))
     summary = []
     for name, rel in RUNS:
