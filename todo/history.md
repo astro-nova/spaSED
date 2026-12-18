@@ -7063,3 +7063,28 @@ tests/mock_galaxy/nbs/02 Fitting.ipynb and 03 Results.ipynb, server)**
   (predictions stated in the file; a synthetic check gives mean 0.20 → 0.26 with τ_eff(k=2) kept at 0.20).
   Decisive for mass (GPU, not authorized): NRPT with logzsol fixed at one-zone-chosen values (−0.68, −1.15), log
   evidence per run by stepping stone from production V (absolute χ²_ref added back; not implemented).
+- [decision, user + reviewer 2026-12-18] **Stop explaining this galaxy** (no fixed-logzsol evidence runs, no further
+  dust-specific diagnostics; `dust_floor_check.py` stays unrun). The 12-sd miss, B's post-freeze degradation, the
+  ~3-MC-error A–B gaps and the transition target's imprecise weights together call for a direct test of posterior
+  reliability, as sampler_gates § 2 prescribes after a target check passes: (1) independent end-to-end fits of the
+  existing mock (data and priors unchanged); (2) a reduced-dimensional mock with a tractable reference posterior;
+  (3) simulation-based calibration on small scenes drawn from the fitted joint prior. Algorithmic development paused.
+  [note] With the exact-prior reference every rung's lineage ends at rung-0 draws (A and B: 28 of 28), so a different
+  start changes only the warmup path: independent repeats here mostly measure run-to-run variability and cannot detect
+  a weighting error shared by all runs; (2) and (3) can.
+- [decision, user + reviewer 2026-12-18] **Reliability test 1 design:** four fresh end-to-end NRPT fits of mock v2,
+  two dispersed starts (stage 3 `method="dynesty_dispersed"`, `initialization.n_seeds` 2: k-means representatives of
+  the integrated posterior, lifted and amplitude-refined; config seed 0) × NRPT seeds 1–4; arm A's settings, readiness
+  "diagnostic", 4,096 production sweeps; ~1.8 h GPU sequentially. A and B excluded. Criterion: max(rank-normalised,
+  folded) split-R-hat < 1.01 over the four runs (Vehtari et al. 2021) on the 16 predefined summaries, with bulk /
+  tail ESS, per-run τ profiles, pairwise MC differences (supporting only), kernel health by production quarter, and V
+  on a common scale (χ² = χ²_ref(start) − 2V). Readings: R-hat < 1.01 + resolved → reproducibility supported;
+  R-hat ≥ 1.01 with resolved profiles → failure; rising profiles → unresolved; agreement on the same miss → the
+  reference-posterior test (2). Tests 2 and 3 stay planned whatever test 1 shows. Reviewer's note for test 2: the
+  stage-2 dynesty code uses independent scalar prior transforms and no spatial prior; a reference for a reduced scene
+  needs the same joint prior including continuity, and dynesty itself needs validation.
+- [code 2026-12-18] `tests/mock_galaxy/repeat_runs.py` (prepare: copy stages 1–2 into `fitting_repeat/`, fingerprints
+  asserted equal; stage 3 dispersed; print the starts' separation and absolute χ²; run: the four runs, interleaved
+  (0,1), (1,3), (0,2), (1,4), resumable) and `reproducibility.py` (the criterion above; R-hat via
+  `spased.fitting.diagnostics.split_rhat`; bulk / tail ESS by batch-means τ, conservative: AR(1) check bulk 500 vs
+  862 exact). `fitting/` is left untouched (a new stage-3 method there would archive A and B's start).

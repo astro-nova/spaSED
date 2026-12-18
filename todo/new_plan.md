@@ -163,10 +163,10 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 
 ## Active decision
 
-**Arm C paused.** The scene leaves the one-zone posterior (dust 0.83 vs ≤ 0.53; logzsol at its 2.5% edge) with no
-ladder front; hypothesis: the dust2 floor plus prior-typical roughness (history 2026-12-18). First `dust_floor_check.py`
-(CPU). B's kernel degraded after the freeze (pilot 0.91 → production 0.48): a pre-freeze check cannot see that;
-a production-time check is the user's design call. Then: repeats per arm or deterministic GPU ops.
+**Can we trust the inferred posterior? (user + reviewer 2026-12-18; development paused, arm C paused.)** No more
+explanations of this one galaxy. Three general tests, cheapest first: (1) independent end-to-end fits of mock v2
+(data, priors, procedure unchanged); (2) a reduced-dimensional mock with a tractable reference posterior; (3)
+simulation-based calibration on small scenes drawn from the fitted joint prior. B's post-freeze degradation is logged.
 
 ## Next steps [proposed]
 
@@ -176,10 +176,10 @@ Both designs await numerical checks and independent review. Assess precision and
 1. **Quasar fixed-β: closed [observed].** X7 round trip at float32 rounding; X6 chains keep their starts (0.89):
    slow mixing, no wrong kernel. Deferred: X9, the luminosity shear (TNG cold chains too, R-hat 2.7-4.7). [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83
    (flagged by any plausible scale); within-rung drift ambiguous at τ ~100. Thresholds: general, never from one image.
-2. **Mock galaxy v2 [proposed].** (a) `dust_floor_check.py`: draws' τ_eff near the truth's while mean dust is high,
-   roughness ≈ 0.5 → the floor mechanism (posterior correct; prior a science call); τ_eff as far off as the mean → not it.
-   (b) Mass test (GPU ~1 h, ask): NRPT at fixed logzsol −0.68 / −1.15 (one-zone values), stepping-stone evidence.
-   (c) Production-time kernel check (design, user). (d) Seeds per arm or deterministic GPU ops. ε_j: user's.
+2. **Reliability test (1) [authorized 2026-12-18; ~1.8 h GPU].** `repeat_runs.py prepare` (two dispersed starts;
+   inspect separation) → `run` (starts × seeds 1–4, arm A's settings) → `reproducibility.py`. R-hat < 1.01 + resolved
+   → supported; ≥ 1.01 resolved → failure (G4); rising τ → unresolved. Then (2) reference posterior (joint prior with
+   continuity; dynesty validated first), (3) SBC. Deferred: dust_floor_check, fixed-logzsol evidence, prod-time check.
 3. **Warmup readiness check (code, CPU tests).** Diagnostic mode first (quasar replay, arm A replay),
    then thresholds with the user. Drift or mismatch in the cold band: rebuild from the latest
    half-window, retune, reassess within budget. Information-limited only: freeze with a warning.
