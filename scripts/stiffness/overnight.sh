@@ -5,6 +5,8 @@
 #   bash scripts/stiffness/overnight.sh                       # default: GPU health, screen, the toy stages
 #   bash scripts/stiffness/overnight.sh screen_retry          # retry + fixed-budget adaptive replay (even after screen exit 1)
 #   bash scripts/stiffness/overnight.sh toy_preflight toy_timing toy_control toy_run toy_score  # toy stages only
+#   TOY_CAP_HOURS=8 bash scripts/stiffness/overnight.sh health toy_preflight toy_timing toy_control toy_run toy_score
+#                                                             # unattended: the comparison runs may use up to 8 h
 #   bash scripts/stiffness/overnight.sh reduced_fit dynesty_funnel dynesty_reduced reduced   # after confirming the scene
 #   bash scripts/stiffness/overnight.sh mock:retry            # the four-run test for ONE chosen arm (never by default)
 #
@@ -54,7 +56,11 @@ for st in "${STAGES[@]}"; do
       if [ "$st" = toy_run ]; then   # remedy arms cannot become eligible without the user's tolerable runaway rate
         run "$st" python -c "import sys; sys.path.insert(0, 'scripts/stiffness'); import common; sys.exit(0 if common.MAX_RUNAWAY is not None else 'MAX_RUNAWAY is unset (the user decides the tolerable runaway rate): stopping before the comparison runs')"
       fi
-      run "$st" python scripts/stiffness/toy_arms.py "${st#toy_}" ;;
+      if [ "$st" = toy_run ]; then   # TOY_CAP_HOURS: wall-time cap of the comparison runs (default 3; resumable)
+        run "$st" python scripts/stiffness/toy_arms.py run --cap-hours "${TOY_CAP_HOURS:-3}"
+      else
+        run "$st" python scripts/stiffness/toy_arms.py "${st#toy_}"
+      fi ;;
     reduced_generate)
       run "$st" python scripts/stiffness/reduced_mock.py --generate --grid-n "${GRID_N:?set GRID_N}" --pixel-scale "${PIXEL_SCALE:?set PIXEL_SCALE}" ;;
     reduced_fit)

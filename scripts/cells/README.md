@@ -56,7 +56,7 @@ bash scripts/stiffness/run_tests.sh -k 'test_adaptive_replay or test_paired_retr
 ```
 
 Without a filter, `run_tests.sh` selects the full stiffness suite. Use `--sw-reset` to clear the stepwise resume point.
-`bash scripts/stiffness/overnight.sh [stages]` defaults to `MAX_RUNAWAY=0.05` (user, 2026-12-20).
+`bash scripts/stiffness/overnight.sh [stages]` defaults to `MAX_RUNAWAY=0.05` (user, 2026-12-20); `TOY_CAP_HOURS` (default 3) caps `toy_run`.
 Any non-zero exit stops the sequence. The default sequence runs health →
 screen → toy_preflight → toy_timing → toy_control → toy_run → toy_score. Both scripts run with
 `--xla_gpu_deterministic_ops=true` (user 2026-12-20: the server GPU varies between identical runs without it). After the user confirms the reduced scene:

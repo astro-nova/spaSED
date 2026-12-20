@@ -8691,3 +8691,12 @@ keys: approach=hmc,nrpt,calibration · kind=decision,code
 - [decision, user 2026-12-20] Run the capped and retry arms on the toy (the bounded funnel, design § 5.1), ahead of the
   plan's precondition that every mock v2 screen block pass (A b1 and s0/seed1 b0 remain unresolved). Budget pending:
   no stage of the toy has been timed.
+
+### 2026-12-20 · Driver 2026-12-20c tests pass; unattended toy sequence
+keys: approach=hmc,nrpt · kind=result,code,decision
+
+- [observed, user-reported server run] The retry-validation tests of driver 2026-12-20c passed (pytest, GPU server).
+- [decision, user 2026-12-20] Run the funnel toy comparison now as one unattended job of 8–10 h.
+- [code] `scripts/stiffness/overnight.sh`: `TOY_CAP_HOURS` (default 3, unchanged behaviour) passes `--cap-hours` to
+  `toy_arms.py run`. Without it the run stage stopped after 3 h with exit 2 and the sequence ended before scoring.
+  The timing stage stays: the run stage refuses to start without its matched production lengths (design § 6).
