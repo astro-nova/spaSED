@@ -14,6 +14,7 @@ set -u -o pipefail
 export XLA_FLAGS="${XLA_FLAGS:+$XLA_FLAGS }--xla_gpu_deterministic_ops=true"
 cd "$(dirname "$0")/../.."
 python -m pytest \
-  tests/dev/test_step_ceiling.py tests/dev/test_stiffness_review.py tests/dev/test_stiffness_followup.py \
+  tests/dev/test_step_ceiling.py tests/dev/test_adaptive_replay.py \
+  tests/dev/test_stiffness_review.py tests/dev/test_stiffness_followup.py \
   tests/dev/test_nrpt_physical.py \
   --sw -q "$@"

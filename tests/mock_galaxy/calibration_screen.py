@@ -3,12 +3,14 @@ recorded cold states of the six mock galaxy v2 runs (A, B, test 1). A diagnostic
 the historical pilot, and disjoint blocks of one chain stay correlated. GPU, minutes per run.
 
     python calibration_screen.py                     # all six runs, 4 blocks, 32 calibration / 64 validation states
-    python calibration_screen.py --replay-retry      # after the screen writes calibration_screen.pkl (even exit 1)
+    python calibration_screen.py --replay-retry      # retry + fixed-budget arms after calibration_screen.pkl (even exit 1)
 
 Retry replay reads the saved settings, ceilings and validation indices. The original screen stores only aggregate
 proposal results, so regenerate both single-transition controls with the original draws and check them against the
-record before comparing delayed rejection. No new fit, curvature estimation, candidate search or cross-run stress
-test. Compare realised moves per leapfrog step (including retry and ghost), without filling in all three arms.
+record before comparing delayed rejection and within-trajectory step selection (adaptive_replay.py). The latter
+and its fixed-step control both use the run's saved L_max for every state. No new fit, curvature estimation,
+candidate search or cross-run stress test. Compare realised moves per leapfrog step (including retry and ghost),
+without filling in any arm.
 This diagnostic leaves the screen verdict unchanged. It cannot measure chain mixing or end-to-end GPU efficiency.
 Separate output calibration_retry.pkl is checkpointed per block. Repeat the command to resume.
 
@@ -80,14 +82,18 @@ def retry_transition(nr, r, states, keys, eps, lengths, eps_cap, first, dtype):
 def replay_retry(screen, digest, runs, evaluate, objective, nr, dtype):
     path = HERE / "calibration_retry.pkl"
     args = screen["args"]
-    result = dict(screen_sha256=digest, version=nr.VERSION, dtype=np.dtype(dtype).name, args=args, records={})
+    order = ("uncapped", "capped", "retry", "fixed", "adaptive")
+    result = dict(screen_sha256=digest, version=nr.VERSION, dtype=np.dtype(dtype).name,
+                  protocol="fixed-budget-secant-v1", args=args, records={})
     if path.exists():
         with path.open("rb") as f:
             old = pickle.load(f)
-        if all(old[k] == result[k] for k in ("screen_sha256", "version", "dtype")):
+        if all(old.get(k) == result[k] for k in ("screen_sha256", "version", "dtype", "protocol")):
             result = old
+        else:
+            print("Replay inputs or protocol changed. Recomputing paired controls and proposals.")
     print(f"Paired single-transition diagnostic only. Original screen max_runaway={args['max_runaway']}. "
-          "Order: uncapped / capped / retry. Movement uses realised accepts, including retry and ghost work.")
+          f"Order: {' / '.join(order)}. Movement uses realised accepts, including retry and ghost work.")
     for rec in screen["records"]:
         name, b = rec["run"], rec["block"]
         label = f"{name} block {b} (screen {rec['verdict']})"
@@ -123,13 +129,21 @@ def replay_retry(screen, digest, runs, evaluate, objective, nr, dtype):
             print(f"{label}: using saved replay")
         ev = result["records"][key]["arms"]
         dr = ev["retry"]["diagnostics"]
-        arms = [ev[k] for k in ("uncapped", "capped", "retry")]
+        arms = [ev[k] for k in order]
         print(f"{label}, n={len(dr['take'])}: runaways {[int(x['runaway'].sum()) for x in arms]}, "
               f"accepted {[int(x['accepted'].sum()) for x in arms]}, "
               f"movement/step " + " / ".join(f"{x['movement']:.4g}" for x in arms)
               + f"; retries accepted {dr['take'].sum()}/{dr['elig'].sum()}, "
               f"runaways rescued {(dr['take'] & dr['num1']).sum()}/{dr['num1'].sum()}, "
               f"extra steps {ev['retry']['cost']['actual']}")
+        ad = ev["adaptive"]
+        valid = ~ad["invalid"]
+        print(f"  Fixed and adaptive budget {ad['L'][0]} leaps each. Adaptive completed {valid.sum()}/{len(valid)}, "
+              f"switched step size on {(valid & (ad['switches'] > 0)).sum()} completed paths.")
+        if valid.any():
+            raw = np.exp(np.minimum(0., -ad["dH"][valid]))
+            print(f"  Completed paths: larger step fraction {ad['large_steps'][valid].sum()/ad['L'][valid].sum():.3f}, "
+                  f"mean acceptance before / after selection correction {raw.mean():.3f} / {ad['alpha'][valid].mean():.3f}")
         eligible = dr["elig"]
         if eligible.any():
             ordinary, corrected = (np.exp(dr[k][eligible]).mean() for k in ("lord", "la2"))
@@ -157,7 +171,7 @@ def main():
     p.add_argument("--max-runaway", type=float, default=None,
                    help="tolerable runaway rate per transition (the user's decision; none -> unresolved verdicts)")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--replay-retry", action="store_true", help="replay saved screen with delayed rejection")
+    p.add_argument("--replay-retry", action="store_true", help="replay delayed rejection and fixed-budget controls")
     a = p.parse_args()
     replay = vars(a).pop("replay_retry")  # preserve the saved screen format
     if replay:
@@ -216,6 +230,9 @@ def main():
                           coll=sc.collective_fn(space["metric_parts"]["structure"]),
                           X=np.asarray(np.stack(st["prod"]["cold"]), np.float32),
                           dist=st["dist"][k], Lmax=int(st["L_max"][k]), beta=float(st["betas"][k]))
+        if replay:
+            from adaptive_replay import make_kernel
+            runs[name]["adaptive"] = make_kernel(space, ops_fn, s, runs[name]["Lmax"])
     def keyf(tag, n):
         """n lane keys: fold the seed's key with each small integer of ``tag`` in turn, then with the lane."""
         k = jax.random.PRNGKey(a.seed)
@@ -246,19 +263,26 @@ def main():
         B = int(r["s"].batch_size)
         keys_all = keyf(tag, len(states))
         res = {}
-        for lab, cap in (("uncapped", None), ("capped", eps_cap)):
+        controls = [("uncapped", None), ("capped", eps_cap)]
+        if retry:
+            controls.append(("fixed", eps_cap))
+        for lab, cap in controls:
             prs = [sc.cap_pair(e, l_, cap, r["Lmax"], ft) for e, l_ in zip(e0, l0)]
             eps = np.array([q[0] for q in prs])
             Ls = np.array([q[1] for q in prs], int)
+            if lab == "fixed":
+                Ls.fill(r["Lmax"])
+                batches = []
             al, run, prop = [], [], []
             first = {i: [] for i in ((0, 1, 2, 5, 6) if lab == "uncapped" else (5,))}
             for b0 in range(0, len(states), B):
                 idx = np.arange(b0, min(b0 + B, len(states)))
                 pad = np.concatenate([idx, np.repeat(idx[-1:], B - len(idx))])
                 Md, cd = r["met"].get(np.zeros(B, int))
-                o = r["kern"](keys_all[pad], jnp.asarray(states[pad], dtype), jnp.asarray(eps[pad], dtype),
-                              jnp.asarray(Ls[pad], jnp.int32), jnp.int32(int(Ls[pad].max())),
-                              jnp.full(B, r["beta"], dtype), Md, cd, jnp.zeros(1, dtype))
+                th, h = jnp.asarray(states[pad], dtype), jnp.asarray(eps[pad], dtype)
+                beta = jnp.full(B, r["beta"], dtype)
+                o = r["kern"](keys_all[pad], th, h, jnp.asarray(Ls[pad], jnp.int32),
+                              jnp.int32(int(Ls[pad].max())), beta, Md, cd, jnp.zeros(1, dtype))
                 o = [np.asarray(x)[:len(idx)] for x in o]
                 al.append(o[3])
                 run.append(o[6])
@@ -266,6 +290,9 @@ def main():
                 if retry:
                     for i in first:
                         first[i].append(o[i])
+                if lab == "fixed":
+                    ad = r["adaptive"](keys_all[pad], th, jnp.asarray(e0[pad], dtype), h, beta, Md, cd)
+                    batches.append({k: np.asarray(v)[:len(idx)] for k, v in ad.items()})
             al, run, prop = np.concatenate(al).astype(float), np.concatenate(run).astype(bool), np.concatenate(prop)
             dA = r["coll"](prop) - r["coll"](states)
             res[lab] = {"alpha": al, "runaway": run, "dA": dA, "L": Ls, "changed": np.array([q[2] for q in prs])}
@@ -274,6 +301,11 @@ def main():
                 res[lab]["accepted"] = first[5]
                 if lab == "uncapped":
                     res["retry"] = retry_transition(nr, r, states, keys_all, eps, Ls, eps_cap, first, dtype)
+                if lab == "fixed":
+                    ad = {k: np.concatenate([batch[k] for batch in batches]) for k in batches[0]}
+                    ad.update(L=Ls.copy(), original_eps=e0.astype(ft), small_eps=eps.astype(ft),
+                              dA=r["coll"](ad.pop("proposal")) - r["coll"](states))
+                    res["adaptive"] = ad
         return res
 
     def objective(dA, al, L, var):

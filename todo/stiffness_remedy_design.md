@@ -92,6 +92,24 @@ no positive curvature. If the bound cannot be established within budget, report 
 Agree the search budget, split and pass criteria in §7 before using this rule. If it repeatedly misses stiff
 states in the retrospective screen, revisit calibration before spending GPU time comparing two arms that share it.
 
+### 3.3 Paired fixed-budget replay on mock v2
+
+Run `bash scripts/stiffness/overnight.sh screen_retry` after the screen saves its results, including on exit 1.
+This compares uncapped, capped and delayed-rejection proposals with two more proposals on the same held-out
+states, momentum draws and acceptance uniforms. Both new proposals use the checkpoint's next-round L_max as
+the leap count for every lane. The fixed control keeps the capped step. The adaptive proposal chooses between
+the original and capped steps at each leap. When those steps coincide the two proposals should agree.
+
+The experimental rule in [adaptive_replay.py](../tests/mock_galaxy/adaptive_replay.py) uses the gradient and
+its change over the preceding displacement. It needs one new gradient per leap. The acceptance test accounts
+for the probability of selecting the reversed sequence from the other endpoint. Check the frequency of step
+changes, acceptance before and after this correction, runaways and realised movement per scheduled leap.
+The last measure charges the retry and reverse trajectories. Reflection work and GPU time can still differ.
+
+The five-way replay replaces older three-way replay records in `calibration_retry.pkl` and resumes by block.
+It leaves `calibration_screen.pkl`, the validation gate and the production arms unchanged. Single transitions
+cannot establish chain mixing or efficiency per GPU second.
+
 ## 4. Delayed rejection and batching
 
 Condition on the rung and the state-independent draw (ε₁, L₁). Write z = (q, p) in metric coordinates with

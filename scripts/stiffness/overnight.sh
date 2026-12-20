@@ -3,7 +3,7 @@
 #
 #   bash scripts/stiffness/run_tests.sh                       # first, separately: the tests of the code run here
 #   bash scripts/stiffness/overnight.sh                       # default: GPU health, screen, the toy stages
-#   bash scripts/stiffness/overnight.sh screen_retry          # separate paired diagnostic after screen (even exit 1)
+#   bash scripts/stiffness/overnight.sh screen_retry          # retry + fixed-budget adaptive replay (even after screen exit 1)
 #   bash scripts/stiffness/overnight.sh toy_preflight toy_timing toy_control toy_run toy_score  # toy stages only
 #   bash scripts/stiffness/overnight.sh reduced_fit dynesty_funnel dynesty_reduced reduced   # after confirming the scene
 #   bash scripts/stiffness/overnight.sh mock:retry            # the four-run test for ONE chosen arm (never by default)

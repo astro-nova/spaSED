@@ -58,6 +58,15 @@ def test_paired_retry_replay_and_resume(tmp_path, monkeypatch):
         np.testing.assert_array_equal(d["runaway"], u["runaway"] & ~info["take"])
         assert d["L"].sum() == u["L"].sum() + d["cost"]["actual"]
         assert d["movement"] >= 0
+        fixed, ad = arms["fixed"], arms["adaptive"]
+        assert len(ad["accepted"]) == 129  # no padding retained
+        np.testing.assert_array_equal(ad["L"], fixed["L"])
+        assert np.unique(ad["L"]).size == 1 and ad["L"][0] > 0
+        assert np.all(ad["switches"] < ad["L"])
+        np.testing.assert_allclose(ad["small_eps"], np.minimum(ad["original_eps"], row["eps_cap"]))
+        assert not np.any(ad["invalid"] & ad["accepted"])
+        for arm in (fixed, ad):
+            assert np.isfinite(arm["movement"]) and arm["movement"] >= 0
     with monkeypatch.context() as guard:
         guard.setattr(screen, "retry_transition", lambda *a: pytest.fail("repeated a finished replay"))
         screen.main()
