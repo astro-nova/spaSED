@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Staged sequence for todo/stiffness_remedy_design.md (review 2026-12-20: gated). Run on the GPU server:
+#
+#   bash scripts/stiffness/overnight.sh                       # default: tests, screen, the toy stages
+#   bash scripts/stiffness/overnight.sh reduced_fit dynesty_funnel dynesty_reduced reduced   # after confirming the scene
+#   bash scripts/stiffness/overnight.sh mock:retry            # the four-run test for ONE chosen arm (never by default)
+#
+# Every stage logs to scripts/stiffness/out/logs/<stage>.log; any non-zero exit stops the sequence (tests failing,
+# the screen not establishing the calibration rule, an unresolved reference, a run cut short). Stages are resumable.
+# The reduced scene needs the user's confirmed grid: GRID_N and PIXEL_SCALE environment variables for
+# reduced_generate / reduced_fit (reduced_mock.py prints the choices without them). The four-run test on the full
+# mock is run for one arm named on the command line, after the toy and reduced-mock comparisons are read.
+# The tolerable runaway rate (validation) is the user's decision: MAX_RUNAWAY in the environment (e.g. MAX_RUNAWAY=0.05)
+# is read by the screen and by scripts/stiffness/common.py (the arms); unset, every validation is unresolved, the
+# screen exits 1 and toy_run refuses to start.
+set -u -o pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+LOG="$ROOT/scripts/stiffness/out/logs"
+mkdir -p "$LOG"
+STAGES=("$@")
+if [ ${#STAGES[@]} -eq 0 ]; then
+  STAGES=(tests screen toy_preflight toy_timing toy_control toy_run toy_score)
+fi
+
+run() {   # run <stage> <command...>; stop the whole sequence on failure
+  local stage="$1"; shift
+  echo "=== [$stage] $(date '+%F %T') $*" | tee -a "$LOG/$stage.log"
+  ( cd "$ROOT" && "$@" ) 2>&1 | tee -a "$LOG/$stage.log"
+  local rc=${PIPESTATUS[0]}
+  echo "=== [$stage] exit $rc at $(date '+%F %T')" | tee -a "$LOG/$stage.log"
+  if [ "$rc" -ne 0 ]; then
+    echo "stage $stage did not succeed (exit $rc): stopping; read $LOG/$stage.log" | tee -a "$LOG/$stage.log"
+    exit "$rc"
+  fi
+}
+
+for st in "${STAGES[@]}"; do
+  case "$st" in
+    tests)
+      run tests python -m pytest tests/dev/test_step_ceiling.py tests/dev/test_stiffness_review.py tests/dev/test_stiffness_followup.py -x -q
+      run tests python -m pytest tests/dev/test_nrpt_physical.py -x -q ;;
+    screen)
+      run screen bash -c "cd tests/mock_galaxy && python calibration_screen.py ${MAX_RUNAWAY:+--max-runaway $MAX_RUNAWAY}" ;;
+    toy_preflight|toy_timing|toy_control|toy_run|toy_score)
+      if [ "$st" = toy_run ]; then   # remedy arms cannot become eligible without the user's tolerable runaway rate
+        run "$st" python -c "import sys; sys.path.insert(0, 'scripts/stiffness'); import common; sys.exit(0 if common.MAX_RUNAWAY is not None else 'MAX_RUNAWAY is unset (the user decides the tolerable runaway rate): stopping before the comparison runs')"
+      fi
+      run "$st" python scripts/stiffness/toy_arms.py "${st#toy_}" ;;
+    reduced_generate)
+      run "$st" python scripts/stiffness/reduced_mock.py --generate --grid-n "${GRID_N:?set GRID_N}" --pixel-scale "${PIXEL_SCALE:?set PIXEL_SCALE}" ;;
+    reduced_fit)
+      run "$st" python scripts/stiffness/reduced_mock.py --fit --grid-n "${GRID_N:?set GRID_N}" --pixel-scale "${PIXEL_SCALE:?set PIXEL_SCALE}" ;;
+    dynesty_funnel)
+      run "$st" python scripts/stiffness/dynesty_reference.py --target funnel --n 3 --seeds 0 1 2 ;;
+    dynesty_reduced)
+      run "$st" python scripts/stiffness/dynesty_reference.py --target reduced --seeds 0 1 2 ;;
+    reduced)
+      for a in preflight timing control run score; do run "reduced_$a" python scripts/stiffness/reduced_arms.py "$a"; done ;;
+    mock:none|mock:capped|mock:retry)
+      arm="${st#mock:}"
+      run "$st" bash -c "cd tests/mock_galaxy && python repeat_runs.py run --arm $arm --seed-offset 4 --cap-hours 8"
+      run "$st" bash -c "cd tests/mock_galaxy && python reproducibility.py --arm $arm --seed-offset 4" ;;
+    *)
+      echo "unknown stage: $st"; exit 2 ;;
+  esac
+done
+echo "done: logs in $LOG"

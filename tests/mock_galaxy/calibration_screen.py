@@ -1,0 +1,286 @@
+"""Retrospective screen of the step-ceiling calibration rule (todo/stiffness_remedy_design.md § 3.2 item 1) on the
+recorded cold states of the six mock galaxy v2 runs (A, B, test 1). A diagnostic: production records cannot reconstruct
+the historical pilot, and disjoint blocks of one chain stay correlated. GPU, minutes per run.
+
+    python calibration_screen.py                     # all six runs, 4 blocks, 32 calibration / 64 validation states
+
+Per run (cold rung, its own frozen metric and step distribution), production is split by time into ``--blocks``
+blocks. For each calibration block b (all but the last) the rule of ``spased.dev.step_calibration.calibrate`` (status
+per rung, Lanczos bound with every eigenpair resolved, candidate halvings, the paired movement objective) runs on
+``--n-cal`` states of block b. Then, on ``--n-val`` states of the later blocks (within-run validation):
+  - the capped fallback, one transition per state at the capped pair of an original pair (fresh streams, the proposal
+    kernel): runaway count, mean acceptance probability, paired movement objective; Fisher's exact test against the
+    calibration's runaway count kept as a diagnostic (``validation_test``); the verdict is
+    ``step_calibration.rate_verdict`` against ``--max-runaway`` (the user's tolerable rate; none set -> unresolved);
+  - the same states uncapped (paired: same pairs and keys), for the cost of capping;
+  - lambda_max of every validation state (unresolved eigenpairs counted); "beyond coverage" = a resolved validation
+    lambda above the largest calibration lambda, i.e. exactly the eigenpairs that set eps_limit;
+  - runaway, acceptance and displacement cross-tabulated by coverage and by validation lambda tercile.
+A stress check (cross-run, kept separate) evaluates each run's block-0 ceiling and metric on s0/seed2's later states.
+Verdict per run-block: "pass" (the runaway rate is bounded below ``--max-runaway`` and the capped fallback moves:
+finite, positive paired objective, ``step_calibration.paired_scores``), "fail" (the rate's lower bound exceeds it) or
+"unresolved" (calibration unresolved, missing inputs, no tolerable rate, insufficient precision, no finite positive
+movement, or every validation eigenpair unresolved). Acceptance-weighted movement and work are shown separately for
+typical and stiff states (stiff = own stability limit below the top step of the frozen distribution, as in the driver);
+coverage gaps and the absence of stiff states are reported beside it.
+
+Random streams: each run has a stable ID (from its name, independent of ``--runs`` and their order); the JAX keys fold
+in the seed, the run ID, the block and a purpose tag one small integer at a time, then the lane; the NumPy generators
+use the same integers. Capped and uncapped proposals share pairs and keys. Output:
+``calibration_screen.pkl`` (indices, candidate records, metric provenance, every number printed). Exit code 1 when any
+run-block fails or is unresolved (the overnight sequence stops: design § 3.2, revisit calibration first).
+
+L_max: old checkpoints keep the L_max after the last pilot's update, not the range that pilot drew from; it is used and
+labelled. The truth is not used.
+"""
+import argparse
+import dataclasses
+import hashlib
+import pickle
+import sys
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+
+def run_id(name):
+    """A stable small integer per run name (independent of the selection and order of runs; < 2**28)."""
+    return int(hashlib.sha1(name.encode()).hexdigest()[:7], 16)
+
+
+def main():
+    from cascade_replay import RUNS
+    p = argparse.ArgumentParser()
+    p.add_argument("--runs", nargs="+", default=list(RUNS), choices=list(RUNS))
+    p.add_argument("--blocks", type=int, default=4)
+    p.add_argument("--n-cal", type=int, default=32, help="calibration states (the design's 32 per rung)")
+    p.add_argument("--n-val", type=int, default=64)
+    p.add_argument("--candidates", type=int, default=6)
+    p.add_argument("--lanczos", type=int, default=40)
+    p.add_argument("--resid-tol", type=float, default=1e-2)
+    p.add_argument("--sigma", type=float, default=3.0, help="level of the one-sided exact bounds (the readiness level)")
+    p.add_argument("--max-runaway", type=float, default=None,
+                   help="tolerable runaway rate per transition (the user's decision; none -> unresolved verdicts)")
+    p.add_argument("--seed", type=int, default=0)
+    a = p.parse_args()
+    import jax
+    import jax.numpy as jnp
+    from spased.fitting import load_result
+    from spased.dev import smc_mutation as sm
+    from spased.dev import nrpt_physical as nr
+    from spased.dev import step_calibration as sc
+    from spased.dev.scalable_metric import make_structured_ops
+    from spased.utils.jax_dtype import float_dtype
+
+    dtype = float_dtype()
+    ft = np.dtype(dtype).type
+    missing = [n for n in a.runs if not (HERE / RUNS[n][0]).exists()]
+    if missing:
+        print(f"UNRESOLVED: missing checkpoints {missing}")
+        raise SystemExit(1)
+    prepared = load_result(str(HERE / "fitting"), 1)
+    model = prepared.model
+    targets, runs = {}, {}
+    for name in a.runs:
+        path, wd, start = RUNS[name]
+        key = (wd, start)
+        if key not in targets:
+            init = load_result(str(HERE / wd), 3)
+            ref = init.best_start if start is None else np.asarray(init.starts, float)[start]
+            model.set_parameters(np.asarray(ref, float))
+            targets[key] = sm.scene_target(prepared.observations, model, model.components, model.spatial_priors,
+                                           preconditioners="identity", slices=False)
+        target = targets[key]
+        space = sm._space(target, False)
+        st = nr.load_checkpoint(str(HERE / path))
+        s = dataclasses.replace(nr._run_settings(st), resident=False)
+        k = len(st["betas"]) - 1
+        slot = int(st["slot_of"][k])
+        src = st["sources"][slot]
+        met = nr._Metrics(space, s, st["betas"], np.array([int(st["slot_rung"][slot])]), [src], verbose=False)
+        ops_fn = make_structured_ops(space["metric_parts"]["structure"], s.kind, int(s.patch))
+        prov = {"checkpoint": str(path), "slot": slot, "build_rung": int(st["slot_rung"][slot]),
+                "source_sha1": hashlib.sha1(np.asarray(src[1][0], np.float64).tobytes()).hexdigest()}
+        runs[name] = dict(target=target, space=space, st=st, s=s, k=k, met=met, prov=prov,
+                          kern=nr._calib_compiled(target, s, space),
+                          lan=sc.lanczos_fn(space, ops_fn, a.lanczos), toz=sc.to_z_fn(space, ops_fn),
+                          coll=sc.collective_fn(space["metric_parts"]["structure"]),
+                          X=np.asarray(np.stack(st["prod"]["cold"]), np.float32),
+                          dist=st["dist"][k], Lmax=int(st["L_max"][k]), beta=float(st["betas"][k]))
+    def keyf(tag, n):
+        """n lane keys: fold the seed's key with each small integer of ``tag`` in turn, then with the lane."""
+        k = jax.random.PRNGKey(a.seed)
+        for t in tag:
+            k = jax.random.fold_in(k, int(t))
+        return jax.vmap(lambda i: jax.random.fold_in(k, i))(jnp.arange(n))
+
+    def lam_of(r, states, tag):
+        B = int(r["s"].batch_size)
+        out_l, out_r = [], []
+        for b0 in range(0, len(states), B):
+            th = states[b0:b0 + B]
+            pad = np.concatenate([th, np.repeat(th[-1:], B - len(th), 0)])
+            Md, cd = r["met"].get(np.zeros(B, int))                     # always B slots (review: the padding fix)
+            Z = r["toz"](jnp.asarray(pad, dtype), Md, cd)
+            l_, s_, _ = r["lan"](Z, keyf(tag + (b0,), B), Md, cd, jnp.full(B, r["beta"], dtype))
+            out_l.append(np.asarray(l_)[:len(th)])
+            out_r.append(np.asarray(s_)[:len(th)])
+        return np.concatenate(out_l), np.concatenate(out_r)
+
+    def evaluate(r, states, eps_cap, rng, tag):
+        """One transition per state, capped and uncapped (same original pairs, states and keys): per state the
+        acceptance probability, runaway, proposal displacement of the collective coordinates and work."""
+        dk = r["dist"]
+        pp = np.asarray(dk["p"], float)
+        pick = rng.choice(len(pp), size=len(states), p=pp / pp.sum())
+        e0, l0 = np.asarray(dk["eps"], float)[pick], np.asarray(dk["L"], int)[pick]
+        B = int(r["s"].batch_size)
+        keys_all = keyf(tag, len(states))
+        res = {}
+        for lab, cap in (("uncapped", None), ("capped", eps_cap)):
+            prs = [sc.cap_pair(e, l_, cap, r["Lmax"], ft) for e, l_ in zip(e0, l0)]
+            eps = np.array([q[0] for q in prs])
+            Ls = np.array([q[1] for q in prs], int)
+            al, run, prop = [], [], []
+            for b0 in range(0, len(states), B):
+                idx = np.arange(b0, min(b0 + B, len(states)))
+                pad = np.concatenate([idx, np.repeat(idx[-1:], B - len(idx))])
+                Md, cd = r["met"].get(np.zeros(B, int))
+                o = r["kern"](keys_all[pad], jnp.asarray(states[pad], dtype), jnp.asarray(eps[pad], dtype),
+                              jnp.asarray(Ls[pad], jnp.int32), jnp.int32(int(Ls[pad].max())),
+                              jnp.full(B, r["beta"], dtype), Md, cd, jnp.zeros(1, dtype))
+                o = [np.asarray(x)[:len(idx)] for x in o]
+                al.append(o[3])
+                run.append(o[6])
+                prop.append(o[12])
+            al, run, prop = np.concatenate(al).astype(float), np.concatenate(run).astype(bool), np.concatenate(prop)
+            dA = r["coll"](prop) - r["coll"](states)
+            res[lab] = {"alpha": al, "runaway": run, "dA": dA, "L": Ls, "changed": np.array([q[2] for q in prs])}
+        return res
+
+    def objective(dA, al, L, var):
+        """The shared paired objective; (value, error) with a non-finite accepted proposal as the error."""
+        try:
+            return sc.paired_scores(al, dA, L, var)[1], None
+        except ValueError as e:
+            return np.nan, str(e)
+
+    print(f"dtype {np.dtype(dtype).name}; blocks {a.blocks}; {a.n_cal} calibration / {a.n_val} validation states; "
+          f"candidates {a.candidates}; Lanczos {a.lanczos} (residual tol {a.resid_tol}); bounds at {a.sigma} sigma; "
+          f"tolerable runaway rate {a.max_runaway}")
+    out_all, verdicts, cal0 = [], [], {}
+    for name, r in runs.items():
+        X = r["X"]
+        n = len(X)
+        rid = run_id(name)
+        edges = np.linspace(0, n, a.blocks + 1).round().astype(int)
+        print(f"\n=== {name}: cold rung {r['k']}, beta {r['beta']:.3g}, {n} production states; metric {r['prov']}; "
+              f"L_max (next-round range) {r['Lmax']}")
+        for b in range(a.blocks - 1):
+            ci = np.linspace(edges[b], edges[b + 1] - 1, a.n_cal).round().astype(int)
+            vi = np.linspace(edges[b + 1], n - 1, a.n_val).round().astype(int)
+            Xc = X[ci]
+            Xv = np.stack([np.zeros_like(Xc), Xc], axis=1)
+            res = sc.calibrate(r["kern"], r["lan"], r["toz"], r["met"].get, np.array([-1, 0]), np.array([0.0, r["beta"]]),
+                               Xv, [None, r["dist"]], np.array([0, r["Lmax"]]), [1],
+                               lambda tag, m: keyf((rid, b, 1) + tuple(tag), m),
+                               np.random.default_rng([a.seed, rid, b, 1]), int(r["s"].batch_size), a.candidates,
+                               r["coll"], dtype, a.resid_tol)
+            status = res["status"][1]
+            rec = {"run": name, "block": b, "cal_idx": ci, "val_idx": vi, "status": status, "calibration": res,
+                   "provenance": r["prov"]}
+            if status != sc.STATUS_OK:
+                print(f"  block {b}: UNRESOLVED calibration ({status})")
+                rec["verdict"] = "unresolved"
+                out_all.append(rec)
+                verdicts.append("unresolved")
+                continue
+            eps_cap, eps_lim = float(res["eps_cap"][1]), float(res["eps_limit"][1])
+            lam_c = res["lambda"][1]
+            lam_v, rv = lam_of(r, X[vi], (rid, b, 2))
+            okv = np.isfinite(lam_v) & (rv <= a.resid_tol)
+            beyond = okv & (lam_v > np.max(lam_c))
+            ev = evaluate(r, X[vi], eps_cap, np.random.default_rng([a.seed, rid, b, 3]), (rid, b, 3))
+            var = np.var(r["coll"](X[vi]), axis=0, ddof=1)
+            cap_, unc = ev["capped"], ev["uncapped"]
+            k_val = int(cap_["runaway"].sum())
+            pval = sc.validation_test(res["k_runaway"][1], res["n_cal"], k_val, len(vi), a.sigma)[0]   # diagnostic
+            rv_, bounds, why = sc.rate_verdict(k_val, len(vi), a.max_runaway, a.sigma)
+            obj_c, err_c = objective(cap_["dA"], cap_["alpha"], cap_["L"], var)
+            obj_u, err_u = objective(unc["dA"], unc["alpha"], unc["L"], var)
+            moves = err_c is None and np.isfinite(obj_c) and obj_c > 0
+            reasons = [] if rv_ == "pass" else [why]
+            if not moves:
+                reasons.append(err_c or f"no finite positive movement (objective {obj_c:.3g})")
+            if not okv.any():
+                reasons.append("every validation eigenpair unresolved")
+            verdict = ("fail" if rv_ == "fail" else "pass" if not reasons else "unresolved")
+            eps_top = float(res["eps_top"][1])
+            with np.errstate(divide="ignore", invalid="ignore"):
+                stiff = okv & (2.0 / np.sqrt(np.where(lam_v > 0, lam_v, np.nan)) < eps_top)
+            al0 = np.nan_to_num(cap_["alpha"])
+            mv = np.where((al0 > 0)[:, None], al0[:, None] * np.nan_to_num(cap_["dA"]) ** 2, 0.0)
+            mv = (mv / np.where(var > 0, var, np.inf)).sum(axis=1)
+            terc = np.quantile(lam_v[okv], [1 / 3, 2 / 3]) if okv.sum() >= 3 else [np.nan, np.nan]
+            tab = []
+            for lab, m in (("typical", okv & ~stiff), ("stiff", stiff), ("within coverage", okv & ~beyond),
+                           ("beyond coverage", beyond), ("lambda low", okv & (lam_v <= terc[0])),
+                           ("lambda mid", okv & (lam_v > terc[0]) & (lam_v <= terc[1])),
+                           ("lambda high", okv & (lam_v > terc[1])), ("eigenpair unresolved", ~okv)):
+                if m.any():
+                    tab.append((lab, int(m.sum()), float(cap_["runaway"][m].mean()), float(cap_["alpha"][m].mean()),
+                                float(mv[m].mean()), float(cap_["L"][m].mean())))
+            rec.update(eps_cap=eps_cap, eps_limit=eps_lim, eps_top=eps_top, k_val=k_val, n_val=len(vi), p_fisher=pval,
+                       rate_verdict=rv_, bounds=bounds, reasons=reasons, verdict=verdict, lam_val=lam_v, resid_val=rv,
+                       beyond=beyond, stiff=stiff, n_stiff=int(stiff.sum()), table=tab,
+                       objective_capped=obj_c, objective_uncapped=obj_u, objective_error=(err_c, err_u),
+                       runaway_uncapped=float(unc["runaway"].mean()))
+            out_all.append(rec)
+            verdicts.append(verdict)
+            if b == 0:
+                cal0[name] = (eps_cap, r)
+            cand = res["records"][1]
+            print(f"  block {b}: eps_limit {eps_lim:.4f}, eps_cap {eps_cap:.4f} (candidates "
+                  f"{np.round(res['candidates'][1], 4).tolist()}); mass above cap {res['mass_above_cap'][1]:.2f}")
+            print("     calibration per candidate (eps: objective / runaway typical-stiff / alpha / work / length-limited): "
+                  + "; ".join(f"{c_['eps']:.4f}: {c_['objective']:.3g} / {c_['runaway_typical']:.2f}-{c_['runaway_stiff']:.2f} "
+                              f"/ {c_['alpha_mean']:.2f} / {c_['work']:.0f} / {c_['length_limited']:.2f}" for c_ in cand[1:]))
+            print(f"     validation : runaway capped {k_val}/{len(vi)} (bounds [{bounds[0]:.3g}, {bounds[1]:.3g}]; rate "
+                  f"{rv_}) vs calibration {res['k_runaway'][1]}/{res['n_cal']} (Fisher p {pval:.2g}, diagnostic); uncapped {unc['runaway'].mean():.3f}; mean alpha capped {cap_['alpha'].mean():.2f} / "
+                  f"uncapped {unc['alpha'].mean():.2f}; objective capped {obj_c:.3g} / uncapped {obj_u:.3g}; validation eigenpairs unresolved {int((~okv).sum())}/{len(vi)}; "
+                  f"beyond coverage {int(beyond.sum())}; stiff states {int(stiff.sum())}"
+                  f"{' (none in this sample)' if not stiff.any() else ''} -> {verdict.upper()}"
+                  + (f" ({'; '.join(reasons)})" if reasons else ""))
+            for lab, nn, rr, aa, mm, ww in tab:
+                print(f"       {lab:20s} n {nn:3d}: runaway {rr:.2f}, alpha {aa:.2f}, acceptance-weighted movement "
+                      f"{mm:.3g}, work {ww:.0f}")
+    if "s0/seed2" in runs and cal0:
+        print("\n=== stress (cross-run; not a validation): each run's block-0 ceiling and metric on s0/seed2's later states")
+        r2 = runs["s0/seed2"]
+        n2 = len(r2["X"])
+        vi = np.linspace(n2 // a.blocks, n2 - 1, a.n_val).round().astype(int)
+        for name, (eps_cap, r) in cal0.items():
+            ev = evaluate(r, r2["X"][vi], eps_cap, np.random.default_rng([a.seed, run_id(name), 0, 4]),
+                          (run_id(name), 0, 4))
+            print(f"  {name:9s} eps_cap {eps_cap:.4f}: runaway capped {ev['capped']['runaway'].mean():.3f} / uncapped "
+                  f"{ev['uncapped']['runaway'].mean():.3f}; mean alpha {ev['capped']['alpha'].mean():.2f} / "
+                  f"{ev['uncapped']['alpha'].mean():.2f}")
+    with open(HERE / "calibration_screen.pkl", "wb") as f:
+        pickle.dump({"args": vars(a), "records": out_all}, f)
+    c = {v: verdicts.count(v) for v in ("pass", "fail", "unresolved")}
+    for name in runs:
+        rr = [x for x in out_all if x["run"] == name and "n_stiff" in x]
+        if len(rr) > 1 and all(x["n_stiff"] == 0 for x in rr):
+            print(f"  {name}: no stiff state in any validation sample ({len(rr)} blocks): the stiff region is not tested")
+    print(f"\nsummary: run-blocks {c}; machine-readable output {HERE / 'calibration_screen.pkl'}")
+    if c["fail"] or c["unresolved"]:
+        print("the shared calibration rule is NOT established on this record: revisit calibration before comparing arms "
+              "(design § 3.2)")
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

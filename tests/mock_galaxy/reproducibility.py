@@ -11,6 +11,13 @@ supplemented by Monte Carlo errors. Readings fixed before the runs:
   - a rising tau profile in any run, or too little precision           -> unresolved;
   - all runs agree on the same miss of the truth                        -> proceed to the reference-posterior test.
 Pairwise differences (6 pairs x 16 summaries) are supporting diagnostics only: single 2-3 sigma gaps are expected.
+Verdict (review 2026-12-20): G4 asks for consistency judged against the Monte Carlo errors as well as R-hat, and no
+numerical pairwise criterion is agreed yet. The script therefore never prints an automatic PASS: with the R-hat rule
+met on every summary the verdict is "PENDING REVIEW" with the largest pairwise differences listed for the reviewer;
+R-hat >= 1.01 with resolved profiles is FAIL; anything else UNRESOLVED. A verdict at all needs every prescribed run
+(``repeat_runs.json``, the seed offset applied): written by this driver version with ``repeat_runs.settings(seed, arm)``,
+finished, eligible (step-ceiling arms: calibration resolved, validation passed), the full production length, and every
+summary present in every run; otherwise the verdict is withheld.
 Bulk / tail ESS use the batch-means tau per run (lesson 8: Geyer's estimator assumes reversibility, NRPT is not)
 on the rank-normalised draws (bulk) and on the 5% / 95% quantile indicators (tail; the smaller of the two); tau is
 the largest of the batch-length profile (the driver's convention), so the ESS is conservative (four AR(1) chains with
@@ -53,6 +60,33 @@ def bulk_tail_ess(nr, X):
     return bulk, np.nanmin(tails) if np.isfinite(tails).any() else np.nan
 
 
+def g4_reading(nr, split_rhat, X):
+    """One summary's reading over runs ``X`` (n_runs, n): R-hat, resolved tau profiles, the largest pairwise mean
+    difference in combined Monte Carlo errors (max |z|) and in posterior sd; reading "agree (R-hat)" / "DISAGREE" /
+    "unresolved". The R-hat reading alone; the pairwise columns are for the reviewer."""
+    rh = float(split_rhat(X))
+    per = [tau_of(nr, x) for x in X]
+    mc = [x.std(ddof=1) / np.sqrt(len(x) / (2 * t)) for x, (t, _, _) in zip(X, per)]
+    zs, ds = [], []
+    for i, j in itertools.combinations(range(len(X)), 2):
+        d = X[j].mean() - X[i].mean()
+        zs.append(abs(d) / np.hypot(mc[i], mc[j]))
+        ds.append(abs(d) / np.sqrt(0.5 * (X[i].var(ddof=1) + X[j].var(ddof=1))))
+    resolved = all(ok for _, ok, _ in per)
+    reading = ("unresolved" if not (resolved and np.isfinite(rh)) else "agree (R-hat)" if rh < RHAT_MAX else "DISAGREE")
+    return {"rhat": rh, "per": per, "max_z": float(max(zs)), "max_d": float(max(ds)), "resolved": resolved,
+            "reading": reading}
+
+
+def g4_overall(readings, complete):
+    """The arm's verdict from the per-summary readings: None when withheld (incomplete), else "FAIL" (any DISAGREE),
+    "UNRESOLVED" (any unresolved) or "PENDING REVIEW" (the R-hat rule met everywhere; never an automatic PASS)."""
+    if not complete:
+        return None
+    v = [r["reading"] for r in readings.values()]
+    return "FAIL" if "DISAGREE" in v else "UNRESOLVED" if "unresolved" in v else "PENDING REVIEW"
+
+
 def kernel_quarters(st):
     P = st["prod"]
     N = len(st["betas"])
@@ -72,6 +106,9 @@ def kernel_quarters(st):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--workdir", default=str(HERE / "fitting_repeat"))
+    p.add_argument("--arm", default="none", choices=["none", "capped", "retry"],
+                   help="which arm's four runs (repeat_runs.py --arm; design § 5.3)")
+    p.add_argument("--seed-offset", type=int, default=0, help="as given to repeat_runs.py")
     a = p.parse_args()
     from astropy.io import fits
     from spased.fitting import load_result
@@ -80,6 +117,7 @@ def main():
     from spased.dev import nrpt_physical as nr
     import generate_mock as gm
     from compare_arms import REPORT, regions, spatial_quantities
+    from repeat_runs import settings as run_settings
 
     wd = Path(a.workdir)
     side = json.loads((wd / "repeat_runs.json").read_text())
@@ -91,13 +129,23 @@ def main():
 
     runs = []
     for r in side["runs"]:
-        path = wd / f"nrpt_start{r['start']}_seed{r['seed']}.pkl"
+        r = dict(r, seed=int(r["seed"]) + int(a.seed_offset))
+        path = wd / f"nrpt_start{r['start']}_seed{r['seed']}{'' if a.arm == 'none' else '_' + a.arm}.pkl"
         if not path.exists():
             print(f"missing: {path.name}")
             continue
         st = nr.load_checkpoint(str(path))
+        want = run_settings(r["seed"], a.arm)
+        same = (st.get("version") == nr.VERSION and nr._without_recording(nr._with_defaults(st["settings"]))
+                == nr._without_recording(want.to_dict()))
+        if not same:
+            print(f"other driver version or settings: {path.name} ({st.get('version')}): not this arm's run")
+            continue
         if st["status"] != "done":
             print(f"not finished: {path.name} ({st['status']}, {st['phase']})")
+            continue
+        if len(st["prod"]["V"]) != int(want.n_production):
+            print(f"production length {len(st['prod']['V'])} != {want.n_production}: {path.name}")
             continue
         P = st["prod"]
         X = np.asarray(np.stack(P["cold"]), np.float64)
@@ -121,6 +169,16 @@ def main():
               f"(diagnostic) trend {tr.get('sigma_overall', np.nan):.1f} sigma, centre {ce.get('sigma', np.nan):.1f} sigma "
               f"-> {rd.get('decision')}; lineages from start {int(np.sum(fin == 0))}/{len(fin)}")
         print(f"{'':12s} {kernel_quarters(st)}")
+        if st.get("ceiling") is not None or st.get("calibration_warning"):
+            va = st.get("validation") or {}
+            bad = {k_: v_ for k_, v_ in enumerate(st["ceiling"]["status"]) if v_ not in (None, "ok")} if st.get("ceiling") else {}
+            r["eligible"] = bool(va.get("pass_all", False) and not bad and not st.get("calibration_warning"))
+            print(f"{'':12s} step ceiling {st['ceiling'].get('mode') if st.get('ceiling') else '-'}: calibration "
+                  f"{'unresolved at ' + str(sorted(bad)) if bad else 'resolved'}; validation "
+                  f"{'pass' if va.get('pass_all') else 'NOT PASSED'}; warnings {st.get('calibration_warning') or '-'}"
+                  f" -> {'eligible' if r['eligible'] else 'NOT eligible for a G4 verdict (diagnostic only)'}")
+        else:
+            r["eligible"] = True
 
     names = list(runs[0]["vals"])
     n = min(len(r["vals"][names[0]]) for r in runs)
@@ -128,26 +186,35 @@ def main():
           f"pairs: max |diff| in combined MC errors and in posterior sd)")
     print(f"{'summary':22s} {'R-hat':>6s} {'bulk':>6s} {'tail':>6s} {'pooled mean':>11s} {'sd':>8s}  "
           f"{'per-run mean (tau)':<58s} {'max|z|':>6s} {'max d/sd':>8s} reading")
-    verdicts = {}
+    readings = {}
     for nm in names:
         X = np.stack([np.asarray(r["vals"][nm], np.float64)[:n] for r in runs])
-        rh = split_rhat(X)
         bulk, tail = bulk_tail_ess(nr, X)
-        per = [tau_of(nr, x) for x in X]
-        mc = [x.std(ddof=1) / np.sqrt(len(x) / (2 * t)) for x, (t, _, _) in zip(X, per)]
-        zs, ds = [], []
-        for i, j in itertools.combinations(range(len(X)), 2):
-            d = X[j].mean() - X[i].mean()
-            zs.append(abs(d) / np.hypot(mc[i], mc[j]))
-            ds.append(abs(d) / np.sqrt(0.5 * (X[i].var(ddof=1) + X[j].var(ddof=1))))
-        resolved = all(ok for _, ok, _ in per)
-        reading = ("unresolved" if not resolved else "agree" if rh < RHAT_MAX else "DISAGREE")
-        verdicts[nm] = reading
-        per_s = " ".join(f"{x.mean():.4g}({t:.0f}{'' if ok else '<'})" for x, (t, ok, _) in zip(X, per))
-        print(f"{nm:22s} {rh:6.3f} {bulk:6.0f} {tail:6.0f} {X.mean():11.4g} {X.std(ddof=1):8.3g}  {per_s:<58s} "
-              f"{max(zs):6.1f} {max(ds):8.2f} {reading}")
-    c = {k: sum(v == k for v in verdicts.values()) for k in ("agree", "DISAGREE", "unresolved")}
-    print(f"\nreadings: {c} of {len(verdicts)} summaries")
+        g = g4_reading(nr, split_rhat, X)
+        readings[nm] = g
+        per_s = " ".join(f"{x.mean():.4g}({t:.0f}{'' if ok else '<'})" for x, (t, ok, _) in zip(X, g["per"]))
+        print(f"{nm:22s} {g['rhat']:6.3f} {bulk:6.0f} {tail:6.0f} {X.mean():11.4g} {X.std(ddof=1):8.3g}  {per_s:<58s} "
+              f"{g['max_z']:6.1f} {g['max_d']:8.2f} {g['reading']}")
+    c = {k: sum(g["reading"] == k for g in readings.values()) for k in ("agree (R-hat)", "DISAGREE", "unresolved")}
+    print(f"\nreadings: {c} of {len(readings)} summaries")
+    names_all = set(runs[0]["vals"])
+    n_want = int(run_settings(0, a.arm).n_production) // int(run_settings(0, a.arm).keep_every)
+    full = all(set(r_["vals"]) == names_all and min(len(v) for v in r_["vals"].values()) >= n_want for r_ in runs)
+    prescribed = {(int(r_["start"]), int(r_["seed"]) + int(a.seed_offset)) for r_ in side["runs"]}
+    have = {tuple(int(x) for x in r_["name"][1:].split("/seed")) for r_ in runs}
+    complete = bool(have == prescribed and all(r_.get("eligible", True) for r_ in runs) and full)
+    g4 = g4_overall(readings, complete)
+    if g4 is None:
+        print(f"G4 VERDICT WITHHELD: runs {sorted(have)} of the prescribed {sorted(prescribed)}"
+              f"{'' if all(r_.get('eligible', True) for r_ in runs) else '; some runs are not eligible (calibration / validation)'}"
+              f"{'' if full else '; summaries missing or short in some runs'}: the readings above are descriptive only "
+              f"(design § 5.3, review 2026-12-20)")
+    else:
+        worst = sorted(readings.items(), key=lambda kv: -kv[1]["max_z"])[:3]
+        print(f"G4 verdict for this arm (all prescribed runs, all eligible): {g4}"
+              + ("" if g4 != "PENDING REVIEW" else
+                 "; the R-hat rule holds on every summary; judge the pairwise differences against the Monte Carlo errors "
+                 "before calling it a pass (largest max |z|: " + ", ".join(f"{k} {v['max_z']:.1f}" for k, v in worst) + ")"))
 
     print("\n=== recovery (evaluation only; pooled runs): (truth - pooled mean) / pooled sd")
     with fits.open(HERE / "data" / "truth.fits") as h:

@@ -36,9 +36,11 @@ def prior_bounds():
     return {k: (lo, t_univ if hi is None else hi) for k, (lo, hi) in PRIORS.items()}
 
 
-def build_fit_model():
+def build_fit_model(grid_n=None, pixel_scale=None):
     """The fit's scene model: the truth's components, maps logmass / tage / dust2 and shared tau / logzsol free, the
-    continuity priors above. ``tage`` starts at INIT['tage'] x the age of the universe."""
+    continuity priors above. ``tage`` starts at INIT['tage'] x the age of the universe. ``grid_n`` / ``pixel_scale``
+    (default: the mock's GRID_N x MODEL_SCALE grid) give a coarser grid over the same footprint, e.g. the reduced
+    mock of todo/stiffness_remedy_design.md § 5.2 (scripts/stiffness/reduced_mock.py)."""
     from spased import priors
     from spased.models import Model, PixelGrid
     from spased.priors import ContinuityPrior
@@ -64,7 +66,8 @@ def build_fit_model():
         },
         "spatial": {k: {"free": True, "init": init[k], "prior": T(k)} for k in MAPS},
     }
-    grid = PixelGrid(n_x=gm.GRID_N, n_y=gm.GRID_N, pixel_scale=gm.MODEL_SCALE)
+    n = gm.GRID_N if grid_n is None else int(grid_n)
+    grid = PixelGrid(n_x=n, n_y=n, pixel_scale=gm.MODEL_SCALE if pixel_scale is None else float(pixel_scale))
     return Model(components, params, grid, spatial_priors=[ContinuityPrior(pixel_sigma=dict(CONTINUITY))])
 
 

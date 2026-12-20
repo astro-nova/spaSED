@@ -1,10 +1,10 @@
 # Global sampler work order
 
-Updated **2026-12-18**. Physical-coordinate NRPT in [spased/dev](../spased/dev/nrpt_physical.py)
+Updated **2026-12-20**. Physical-coordinate NRPT in [spased/dev](../spased/dev/nrpt_physical.py)
 is the leading candidate. **Mock galaxy v2 (history 2026-12-18): reliability test 1 fails G4.** Four fresh runs (two
 automatic starts × two seeds) disagree beyond Monte Carlo error (3 of 16 summaries resolved and R-hat ≥ 1.01, 13
-unresolved, 0 agree; gaps up to ~1.9 sd). Cause: **intrinsic state-dependent stiffness** (λ_max 7e2 → 1e5, rising
-at short tau, collective over the tage map) that one frozen metric and step distribution per rung cannot serve.
+unresolved, 0 agree; gaps up to ~1.9 sd). Cause: **intrinsic state-dependent stiffness** (×340 across the posterior)
+set by the SFH shape (young ages, tage a few × tau), which one frozen step distribution per rung cannot serve.
 The [17 December plan](12_17_plan.md) includes a required [three-way mock-galaxy comparison](12_17_plan.md#required-end-to-end-comparison-on-the-mock-galaxy)
 and the division of work. See the [history](history.md), [cell index](../scripts/cells/README.md) and parallel
 [pipeline redesign](pipeline_redesign.md). Earlier designs are in [cleanup_review.md](cleanup_review.md)
@@ -64,20 +64,11 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
   start). Truth χ² 942 vs draws 922–964; draws' maps carry prior-typical roughness. Recovery shared: logzsol −1.15
   (−0.30), dust2 0.83 (0.36), dust gradient reversed; tage structure and clump barely informed (KS 0.08–0.29).
   The v1 continuity explanation does not hold on v2 (truth's continuity −22.8).
-- **v1 below.** `tests/mock_galaxy`: 18 × 18, z = 1, logmass / tage / dust2 maps (radial age and dust gradients, a dusty clump),
-  shared tau and logzsol: 974 parameters; continuity 0.2731 / 0.3 / 0.3 (`fit_setup.py`). Arm A (M1, existing
-  warmup; readiness off by accident): 33 rungs, Λ 15.75, 21 round trips, 0.39 h; cold τ resolved (largest tau 15.8
-  sweeps), start forgotten. Data fitted at noise level except u / g (model too red, ~3–4σ).
-- **The truth is not recovered:** tau 6.7 ± 2.2 (truth 1), logzsol −0.195 ± 0.025 (−0.30); tage flat ≈ 2.85 (truth
-  1–2.8); dust2 +0.2 and rising outwards; radial centre contrasts absent (6–10σ); clump contrast 0.15 ± 0.15 (0.68).
-  The mock quasar was ~1–2σ from its truth. Same forward model (0.027σ at the truth).
-- **Truth check:** χ² truth 871 vs draws 928; lnP gap to the draws is a typical-set offset, not evidence. **No ridge:**
-  tau (1.9–10) uncorrelated with the centre contrasts and lnL (|r| ≤ 0.07); the truth lies outside the explored region.
-- **Like for like, the procedure's own start (stage 3, smooth, long tau) beats the truth by 115 nats** (lnP −513 vs
-  −628): data favour the truth by 42, the continuity prior the flat maps by ~158; the one-zone fit leaves tau open
-  (1.3–9.8). **[reading] the offset is the target's (continuity widths vs this mock's central gradients, volume in
-  tau), not a missed solution**; not proven. **[user concern]** no diagnostic flagged the miss; the u / g misfit
-  (~3–4σ) is the truth-free hint of prior–data tension.
+- **v1 (history 2026-12-17):** 18 × 18, z = 1, 974 parameters; arm A (M1) mixed (cold τ ≤ 15.8 sweeps) but missed
+  the truth (tau 6.7 ± 2.2 vs 1; flat tage; dust2 rising outwards; clump absent). No ridge; the procedure's smooth
+  start beat the truth by 115 nats (continuity prior ~158 vs data 42): **[reading]** the target's offset (continuity
+  widths vs the mock's gradients), not a missed solution; not proven. The u / g misfit (~3–4σ) was the only
+  truth-free hint of prior–data tension **[user concern: no diagnostic flagged the miss]**.
 
 ### Mock quasar [observed, 2026-12-10 → 17; history 2026-12-17]
 
@@ -170,8 +161,10 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 ## Active decision
 
 **How should the kernel handle stiffness that varies by orders of magnitude across the posterior? (user to decide;
-gates § 3: G4 failed on mock v2; seen on the toy and the AGN host.)** Candidates (none built): delayed-rejection HMC,
-AutoStep / GIST; a step conditioned on the shared values (Gibbs split). Prefer fixed-L forms (lockstep cost). C paused.
+gates § 3: G4 failed on mock v2; seen on the toy and the AGN host.)** Arms (none built): today's kernel, a capped step
+distribution, single-retry DR-HMC, sharing a calibrated ceiling ε_cap < 2/√λ_max (built in the dev driver 20b, not
+yet run on GPU); then probabilistic DR, AutoStep, GIST. **Needed first: the tolerable runaway rate per transition**
+for validation (and with it the held-out sample size), and the G4 pairwise criterion.
 
 ## Next steps [proposed]
 
@@ -180,10 +173,12 @@ Both designs await numerical checks and independent review. Assess precision and
 
 1. **Quasar fixed-β: closed [observed].** X7 round trip at float32 rounding; X6 chains keep their starts (0.89):
    slow mixing, no wrong kernel. Deferred: X9, the luminosity shear. [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83 (history).
-2. **[authorized] Does tau drive it? (`tau_check.py`)** λ_max vs shared values over all states; GN scans at fixed maps.
-   Steep rise at short tau → a funnel the shared values control (a Gibbs split with a step conditioned on them can
-   target it); no clear driver → generic heterogeneity (locally adaptive steps). Then a known-answer comparison of
-   the chosen remedy vs today's kernel (funnel toy + reduced mock), then the four-run R-hat test.
+2. **Remedy comparison [two code reviews + fixes 2026-12-20 (driver 20b), CPU tests pass; GPU runs on hold].**
+   Blocked on the user's **tolerable runaway rate** (`MAX_RUNAWAY`; unset → every validation unresolved, the gated
+   `bash scripts/stiffness/overnight.sh` stops at the screen; a 3σ pass with 0 runaways needs 129 transitions for 5%,
+   658 for 1%). Then: tests → (b) screen → (d) toy (preflight, timing, control, run, score); after confirmation the
+   reduced scene (reviewer: 3 × 3 at 0.6″) + dynesty; (f) one named arm (G4 "PENDING REVIEW" until the pairwise
+   criterion is agreed). Open in design § 7: H1 / H2, all-resolved Lanczos policy (reviewer: provisional yes).
    Then (2) reference posterior, (3) SBC. Deferred: dust_floor_check, fixed-logzsol evidence, cap changes.
 3. **Warmup readiness check (paused with development).** Implemented (diagnostic / active); on mock v2 4 of 5
    degraded kernels passed it (only s0/seed1 flagged, as drift); it tests drift and centre, not acceptance. Thresholds unconfirmed.

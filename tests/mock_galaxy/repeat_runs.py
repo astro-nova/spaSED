@@ -38,16 +38,19 @@ RUNS = [(0, 1), (1, 3), (0, 2), (1, 4)]                 # (start index, NRPT see
 SIDE = WD / "repeat_runs.json"
 
 
-def run_path(start, seed):
-    return WD / f"nrpt_start{start}_seed{seed}.pkl"
+def run_path(start, seed, arm="none"):
+    return WD / f"nrpt_start{start}_seed{seed}{'' if arm == 'none' else '_' + arm}.pkl"
 
 
-def settings(seed):
-    """Arm A's settings (nbs/02 Fitting.ipynb [N0]) with this run's seed; readiness records only."""
+def settings(seed, arm="none"):
+    """Arm A's settings (nbs/02 Fitting.ipynb [N0]) with this run's seed; readiness records only. ``arm``
+    (2026-12-18, todo/stiffness_remedy_design.md § 5.3): the step ceiling ("none" = test 1; "capped" / "retry",
+    calibration_on_fail "warn": a failed validation is recorded and the run continues)."""
     from spased.dev import nrpt_physical as nr
+    extra = {} if arm == "none" else {"step_ceiling": arm, "calibration_on_fail": "warn"}
     return nr.NRPTSettings(n_rounds=10, n_chains_initial=10, max_collisions=100, kind="m1", patch=2, batch_size=16,
                            resident=True, rungs_per_band=3, record_warmup=True, snapshot_every=128, keep_every=1,
-                           n_production=4096, readiness="diagnostic", seed=int(seed))
+                           n_production=4096, readiness="diagnostic", seed=int(seed), **extra)
 
 
 def copy_stages():
@@ -113,7 +116,7 @@ def _wq(x, w, qs):
     return [float(np.interp(q, c, x[i])) for q in qs]
 
 
-def run(cap_hours, which):
+def run(cap_hours, which, arm="none", seed_offset=0):
     from spased.fitting import load_result
     from spased.dev import smc_mutation as sm
     from spased.dev import nrpt_physical as nr
@@ -124,12 +127,18 @@ def run(cap_hours, which):
         assert hashlib.sha1(th.tobytes()).hexdigest() == side["starts"][str(i)]["sha"], "stage 3 changed since prepare"
     from tqdm.auto import tqdm
     t_end = time.time() + 3600 * float(cap_hours)
-    todo = RUNS if which is None else [RUNS[int(which)]]
+    todo = [(st_, sd + int(seed_offset)) for st_, sd in (RUNS if which is None else [RUNS[int(which)]])]
     hours = {}                                                    # finished runs' work hours (for the ETA)
     for start, seed in todo:
-        path = run_path(start, seed)
+        path = run_path(start, seed, arm)
         if path.exists():
             s_ = nr.load_checkpoint(str(path))
+            same = (s_.get("version") == nr.VERSION and nr._without_recording(nr._with_defaults(s_["settings"]))
+                    == nr._without_recording(settings(seed, arm).to_dict()))
+            if not same:                                          # provenance (review 2026-12-20)
+                print(f"[repeat] {path.name} was written by another driver version or with other settings "
+                      f"({s_.get('version')}): not accepted as this arm's run; move it away to rerun")
+                return 1
             if s_["status"] == "done":
                 hours[(start, seed)] = s_["seconds"] / 3600
     bar = tqdm(total=len(todo), initial=len(hours), desc="[repeat] runs", unit="run", position=0, leave=True)
@@ -141,30 +150,31 @@ def run(cap_hours, which):
 
     bar.set_postfix_str(eta())
     for start, seed in todo:
-        path = run_path(start, seed)
+        path = run_path(start, seed, arm)
         if (start, seed) in hours:
             continue
         left = t_end - time.time()
         if left < 60:
             print("[repeat] the cap is spent; run again to continue")
             bar.close()
-            return
+            return 1
         model = prepared.model
         model.set_parameters(starts[start])                       # V is centred on this run's start
         target = sm.scene_target(prepared.observations, model, model.components, model.spatial_priors,
                                  preconditioners="identity", slices=False)
         print(f"[repeat] start {start}, seed {seed}: {path.name}; {left / 3600:.2f} h left in this call")
-        st = nr.run_nrpt(target, settings(seed), init_theta=starts[start].astype(np.float32),
+        st = nr.run_nrpt(target, settings(seed, arm), init_theta=starts[start].astype(np.float32),
                          checkpoint_path=str(path), time_budget=left)
         print(f"[repeat] start {start}, seed {seed}: status {st['status']}, phase {st['phase']}, "
               f"{st['seconds'] / 3600:.2f} h")
-        if st["status"] != "done":
+        if st["status"] not in ("done",):
             bar.close()
-            return
+            return 1
         hours[(start, seed)] = st["seconds"] / 3600
         bar.update(1)
         bar.set_postfix_str(eta())
     bar.close()
+    return 0
 
 
 def main():
@@ -172,8 +182,12 @@ def main():
     p.add_argument("action", choices=["prepare", "run"])
     p.add_argument("--cap-hours", type=float, default=2.0)
     p.add_argument("--which", type=int, default=None, choices=range(len(RUNS)))
+    p.add_argument("--arm", default="none", choices=["none", "capped", "retry"],
+                   help="step ceiling (design § 5.3); files get an _<arm> suffix")
+    p.add_argument("--seed-offset", type=int, default=0,
+                   help="added to the NRPT seeds 1-4 (fresh seeds for § 5.3: 4 gives 5-8)")
     a = p.parse_args()
-    prepare() if a.action == "prepare" else run(a.cap_hours, a.which)
+    raise SystemExit(prepare() if a.action == "prepare" else run(a.cap_hours, a.which, a.arm, a.seed_offset))
 
 
 if __name__ == "__main__":

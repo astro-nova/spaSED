@@ -107,3 +107,57 @@ def component_two(theta, truth):
     """Indicator of component 2 (s above the midpoint of the two components' s means) for states (n, d)."""
     th = np.asarray(theta, np.float64)
     return (th[:, 0] > truth["s_split"]) == (truth["component_means"][1][0] > truth["component_means"][0][0])
+
+
+def funnel_target(tag="nrpt_funnel", **spec_kw):
+    """The bounded Gaussian funnel of todo/stiffness_remedy_design.md § 5.1 as an NRPT target (spec and exact
+    reference in ``funnel_reference``): theta = (s, x), log q = -x^T Q x / 2 on the box with s uniform (exact draws:
+    ``funnel_reference.prior_draws``), V = (log det P(s) - w(s) x^T x) / 2. The scalable metric sees the continuity
+    precision and the weighted predictions sqrt(w(s)) x (Gauss-Newton curvature w(s) I on the map). ``t["truth"]``:
+    the spec, ``reference_draws(rng, m)`` and the scoring ``summaries(theta)``."""
+    from spased.dev.smc_mutation import make_target
+    import funnel_reference as fr
+    spec = fr.funnel_spec(**spec_kw)
+    n = spec["n"]
+    npx = n * n
+    d = spec["d"]
+    pix = (1 + np.arange(npx)).reshape(npx, 1)
+    q = spec["q"]
+    lam = jnp.asarray(spec["lam"], jnp.float32)
+    Qj = jnp.asarray(spec["Q"], jnp.float32)
+    w0, kap = float(spec["w0"]), float(spec["kappa"])
+
+    def w(s):
+        return w0 * jnp.exp(kap * s)
+
+    def log_q(th):
+        x = th[1:]
+        return -0.5 * x @ Qj @ x
+
+    def V(th):
+        ws = w(th[0])
+        x = th[1:]
+        return 0.5 * jnp.sum(jnp.log(lam + ws)) - 0.5 * ws * jnp.sum(x * x)
+
+    def phot(th):
+        return (jnp.sqrt(w(th[0])) * th[1:]).reshape(npx, 1)
+
+    def Lop(img):
+        return img.ravel()
+
+    cont = {"continuity": [{"name": "x", "idx": pix.reshape(n, n, 1), "prec": [q]}]}
+    st = sm.make_structure((n, n), pix, [0], [q], d, pixel_phot=phot, apply_L=Lop, n_f=1, reach=(0, 0))
+    band = {"to_u": lambda th: th, "to_theta": lambda u: u, "parts": lambda u: (log_q(u), V(u))}
+    lo, hi = spec["lo"], spec["hi"]
+    cfg = {"patterns": jnp.eye(d, dtype=jnp.float32), "n_per": 1, "width": jnp.asarray(0.5, jnp.float32),
+           "max_steps": 8, "lo": jnp.asarray(lo, jnp.float32), "hi": jnp.asarray(hi, jnp.float32),
+           "phys_log_ref": log_q}
+    D_ = np.zeros((2, d))
+    D_[0, 0] = 1.0
+    D_[1, 1:] = 1.0
+    t = make_target([band], V, lambda rng, m: fr.prior_draws(spec, rng, m), d, fingerprint=tag, slice_cfg=cfg,
+                    collective={"names": ["s", "x"], "directions": D_},
+                    metric_parts=dict(cont, weighted_predictions=lambda th: Lop(phot(th)), structure=st))
+    t["truth"] = {"spec": spec, "reference_draws": lambda rng, m: fr.reference_draws(spec, rng, m),
+                  "summaries": lambda th: fr.summaries(spec, th)}
+    return t

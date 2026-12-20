@@ -95,8 +95,10 @@ def test_filled_kernel_with_one_transition_per_chain_equals_the_single_kernel():
     args = (keys, th, eps, L, jnp.int32(9), b, A, c, jnp.zeros(1))
     one = pk.make_affine_kernel(sp, per_chain_metric=True, per_chain_beta=True)(*args)
     fil = pk.make_affine_kernel(sp, per_chain_metric=True, per_chain_beta=True, fill=True)(*args)
-    assert len(fil) == 15
+    assert len(fil) == 18                                  # 15-17 (2026-12-20): paired movement, event counts
     np.testing.assert_array_equal(np.asarray(fil[12]), 1)
+    np.testing.assert_allclose(np.asarray(fil[15]), np.asarray(one[3]) * np.asarray(one[4]), rtol=1e-5, atol=1e-7)
+    np.testing.assert_array_equal(np.asarray(fil[16]), np.asarray(fil[14]).astype(int))
     for a, b_ in zip(one, fil[:12]):
         a, b_ = np.asarray(a), np.asarray(b_)
         if a.dtype.kind in "biu":

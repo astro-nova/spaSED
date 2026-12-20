@@ -8196,3 +8196,219 @@ keys: source=mock-galaxy · approach=hmc,metric,diagnostics · kind=code,design
   Preference: if tau drives the stiffness, the conditional step (fixed L, eps a function of the shared values) first
   (no extra trajectories, no lockstep loss); otherwise DR-HMC before AutoStep for this kernel and batching, AutoStep
   if removing step tuning altogether becomes the goal. To be decided by measurement at matched wall time.
+
+### 2026-12-18 · Review: remedy order for the stiffness problem
+keys: approach=hmc,nrpt · kind=review,design
+
+- [review 2026-12-18, Astra, user-provided] Priority: (1) single-retry DR-HMC with bounded cost; (2) probabilistic
+  delayed rejection if ordinary rejections consume too much time; (3) AutoStep if DR needs several retry scales.
+  Keep a conservative fixed-step HMC baseline: a smaller step for every replica may be cheaper than paying for
+  retries in almost every GPU batch.
+- [reading, agent] Agreed, with three notes. Probabilistic delayed rejection is from the follow-up paper (Turok,
+  Modi & Carpenter 2024, delayed-rejection generalised HMC, arXiv 2406.02741), not the original DR-HMC paper. The
+  conservative baseline has precedent (2026-11-17 [S6]: a smaller fixed step at equal integration time gave 1.3–2.1×
+  ESS/s), but its step must come from the run (e.g. the stiffest warmup states' eps_crit per rung), not a chosen
+  factor. If tau_check shows tau drives the stiffness, the conditional step (fixed L, eps a function of the shared
+  values) joins the comparison as the arm with no retry or lockstep cost. Arms then: today's kernel, conservative
+  fixed step, single-retry DR, conditional step (if tau); probabilistic DR and AutoStep as follow-ups. Known answer
+  first, matched wall time, then the four-run R-hat test.
+
+### 2026-12-18 · tau check: stiffness follows the SFH shape (tau and per-pixel age), not tau alone
+keys: source=mock-galaxy · approach=hmc,metric,diagnostics · kind=result,decision
+
+**`tests/mock_galaxy/tau_check.py` (user-provided output; 384 recorded cold states of six runs; common metric A)**
+- [observed] Full Hessian = Gauss-Newton curvature (Spearman 1.00, median ratio 1.00): the stiffness is data
+  curvature (J^T W J), residual terms negligible.
+- [observed] Spearman of log λ_max, pooled: tau −0.89, tage / tau +0.89, tage mean −0.80, logzsol +0.51, dust2 −0.26,
+  logmass −0.02; per run tau −0.52 to −0.97. Least squares on standardised summaries R² 0.82 (log tau −0.18, tage mean
+  −0.56, logzsol +0.11, dust2 −0.09, logmass +0.17 dex per sd; tau and the tage level are collinear in the draws); log
+  tau alone R² 0.75, slope −2.8. Tau bins: λ_max 9.4e4 (tau 0.5–0.9), 1.15e4 (0.9–1.4), 2.7e3 (1.4–1.9), 906
+  (1.9–2.3), 277 (2.3–3.5), 593 (3.5–9.1): ×340 across the posterior.
+- [observed] GN scans at fixed maps: **tau is not monotonic**: λ_max peaks at tau 0.5–0.7 (A 2.8e4, B 3.9e4,
+  s0/seed2 1.5e5; tage means 2.4–3.5 Gyr, i.e. tage / tau ≈ 4–6), falls towards tau 0.1 (700–1e4) and has its minimum
+  near tau 2–3, rising again to 2e3–1.5e4 at 10; ×67–92 over the box. logzsol ×1.9–2.3 (a weak control). Scaling the
+  tage map: ×137–1,330, steepest at young ages (scale 0.25, tage ~0.6–0.9 Gyr: λ_max 3.7e5–1.6e6). The tage scan does
+  not mirror the tau scan (tage / tau 2.5 by scaling tage gives 722, by shortening tau 1.6e4): absolute age matters
+  too.
+- [reading, per the pre-stated rules] **The SFH shape per pixel controls the stiffness**: it is largest where the
+  photometry is most sensitive to age, i.e. young populations (tage < 1 Gyr) and declining delayed-tau histories with
+  tage a few times tau, where the recent star formation and hence the blue light change exponentially with tage and
+  tau. Tau alone does not set the scale for every pixel, so a step conditioned on the shared values is incomplete
+  (dropped as an arm); a locally adaptive step is the general remedy. Same physics as the AGN host's young-tage
+  stiffness (2026-11-25) and the toy's tage / tau ridge (2026-11-17). The truth (tau 1, tage 2–5 Gyr) sits near the
+  stiffness peak; [hypothesis] the frozen kernel samples long tau well and short tau badly, which would explain why
+  runs reaching short tau disagree (start dependence, G4).
+- [decision, agent proposal pending the user] Remedy comparison arms: today's kernel; a conservative fixed step from
+  the run; single-retry DR-HMC; follow-ups probabilistic DR, AutoStep, or a GIST-type step drawn from a cheap local
+  curvature estimate (constant cost per transition). The emulator's derivative accuracy was not tested; the stiffness
+  has a physical explanation, so it is not a first suspect.
+
+### 2026-12-18 · Stiffness remedy comparison: design written
+keys: approach=hmc,nrpt,calibration · kind=design
+
+- [design 2026-12-18, proposed, `todo/stiffness_remedy_design.md`] Arms against today's kernel: (1) conservative
+  fixed step (frozen ε above the rung's ε_stab replaced by ε_stab, L' ≤ L_max); (2) single-retry DR-HMC (retry at
+  ε_stab from the same momentum when ε > ε_stab, Green–Mira acceptance with a ghost trajectory; fill off). ε_stab =
+  2 / √(max λ_max) over Lanczos estimates at states sampled in each rung's last pilot (cadence a cost choice).
+  Targets: a stiffness toy with an exact reference (shared s scaling the likelihood precision of an 8 × 8 continuity
+  map ×10³), a 2 × 2 reduced mock with a dynesty reference validated on the toy, then the four-run R-hat test on
+  mock v2 with the winner. Readings, a numbers table and a ~5–6 h GPU estimate in the file. Awaiting the user.
+
+### 2026-12-18 · Review of the stiffness remedy design; design revised
+keys: approach=hmc,nrpt,calibration · kind=review,decision,design
+
+- [review 2026-12-18, user-provided; the reviewer revised `todo/stiffness_remedy_design.md`] Keep the three arms,
+  single bounded retry, the DR acceptance with its ghost trajectory, deferring AutoStep / probabilistic DR, the
+  toy → reduced mock → four-run progression. Critical corrections: (1) 2 / √λ_max is the stability boundary itself
+  (ε = 2 on a unit Gaussian from (0, 1) gives ΔH = 2L²: 2, 200, 5,000 after 1, 10, 50 steps); it becomes an open
+  upper bound ε_limit for an empirical calibration search (ε_cap chosen on pilot states by acceptance, energy errors
+  and movement, validated on held-out states; no arbitrary safety factor). (2) The proposed toy (likelihood precision
+  w(s)) has marginal ∝ det(Q + wI)^(−1/2) and would almost never visit its stiff region (reviewer's illustration: all
+  but 6.4e-10 of the mass at precision 1–10); replaced by a normalised bounded Gaussian funnel with det(P(s))^(1/2) in
+  V and an independent rejection-sampled reference, with a preflight that the stiff range is occupied and the
+  baseline fails there. Also: a fill=False ordinary-HMC control (filling stays valid for DR if the transition count
+  is fixed before outcomes; the equivalence test compares like filling); a retrospective calibration screen on
+  recorded states before building DR (B's states moved past its pilot); readings distinguish failed correctness,
+  unresolved precision and failed exploration; DR outcome counts by cause; ×340 is a ratio of τ-bin medians; 61 / 67
+  predicted including A; Lanczos needs a non-convergence policy; budget to be re-estimated from measured stage costs.
+  Work order: toy and its reference (CPU) → retrospective calibration screen → DR implementation and tests → arms on
+  the toy → reduced mock → four-run test.
+- [correction] of "Review: remedy order for the stiffness problem" and "tau check script; delayed rejection vs
+  AutoStep" (2026-12-18): probabilistic delayed rejection is described in the original paper (Modi, Barnett &
+  Carpenter, § 3.2: retry with probability depending on the previous acceptance, e.g. 1 − α), as Astra said; the
+  follow-up (Turok, Modi & Carpenter 2024) applies it to generalised HMC. Source: a summary of the arXiv HTML
+  rendering (sections beyond 2.4 not seen verbatim), consistent with the reviewer's citation. The paper studies
+  constant stage reduction factors 2, 5 and 10 (§ 4.1, same caveat).
+
+### 2026-12-18..2026-12-20 · Stiffness remedies: code for stages (a)-(f) written (not run)
+keys: approach=hmc,nrpt,calibration,nested-sampling · kind=code,decision
+
+- [decision, user 2026-12-18] Build stages (a)-(b) with draft thresholds, and the expensive stages too; the user runs
+  them overnight.
+- [code, syntax-checked only (no JAX locally); numpy parts run locally] `spased/dev/step_calibration.py` (shared
+  rule: Lanczos bound capped at the dimension with a residual check, candidate halvings, selection by the slowest
+  collective coordinate's movement per leapfrog step, capping, validation check); `physical_kernel.make_retry_kernel`
+  (second stage of single-retry DR-HMC: retry from the first stage's phase point, ghost, Green-Mira acceptance; the
+  existing kernel unchanged); `nrpt_physical` VERSION 2026-12-18a: `step_ceiling` "none" (the 25a chain) / "capped" /
+  "retry", calibration states every `calibration_every`-th last-pilot sweep, `L_max_pilot`, calibration at the
+  freeze, a discarded validation window (per-sweep "any runaway" compared with the per-transition prediction
+  converted by each sweep's transition count), retry stage on eligible chains only (batched separately), production
+  without filling for "retry", resume after "calibration unresolved", report lines for ceiling / validation /
+  retries; `tests/dev/funnel_reference.py` (numpy funnel spec, exact reference and prior draws, summaries; checked
+  locally: box acceptance 1.0, s uniform, map variances within 2.5%, λ_max(P) 3-940, a third of the mass in the
+  stiff third) and `nrpt_targets.funnel_target`; `tests/dev/test_step_ceiling.py`; `tests/mock_galaxy/
+  calibration_screen.py` (stage b); `scripts/stiffness/` toy_arms.py, reduced_mock.py (written by a fork before it
+  stopped on a network error; reviewed), dynesty_reference.py, reduced_arms.py, scoring.py, overnight.sh;
+  `fit_setup.build_fit_model(grid_n, pixel_scale)`; `repeat_runs.py` / `reproducibility.py --arm --seed-offset`.
+  Draft thresholds listed in the design (§ 7 "Drafts used by the code").
+- [note] overnight.sh's last stages run the four-run test for both remedies, past the design's gate (winner first);
+  the user can drop them. The comparison scripts use calibration_on_fail "warn" so a failed validation is recorded
+  rather than stopping a run.
+
+### 2026-12-20 · Code review of the stiffness remedies; fixes (driver 2026-12-20a); CPU tests
+keys: approach=hmc,nrpt,calibration,nested-sampling · kind=review,correction,code,result
+
+- [review 2026-12-20, user-provided; adopted] Hold the comparative runs. Five reproduced defects: (1) validation reused
+  production's random streams (all 16 production key batches repeated validation's) and its snapshots kept production
+  labels; (2) a missing bound (no usable positive eigenvalue) gave an infinite ceiling, a NaN prediction converted to
+  zero, and a passing validation even in "stop" mode; (3) retry validation counted an admissible non-divergent retry
+  as a rescue even when rejected (512 divergent first stages + 512 rejected retries passed); (4) a resumed accepted
+  readiness check froze without calibrating (capped ran uncapped; retry raised KeyError 'ceiling'); (5) the top
+  candidate rounded to float32 against a float64 pair turned (0.04, 5) into (0.04, 6). Also: realised moves instead of
+  the paired objective; screen coverage including excluded eigenpairs and a padding bug; the no-fill control changed
+  the whole warmup (17 vs 16 frozen rungs); toy preflight λ spread only ×5.9 in a common M1 metric with no baseline
+  failures in 128 sweeps; the reduced mock coarsened only the fitted model; the dynesty check compared a function with
+  itself; normal-density quantile errors off by 0.72–3.22; overnight stages not gated, both arms scheduled; partial
+  G4 verdicts possible. Independent checks passed: funnel density and dense Hessian, Gaussian stage-two flux (max error
+  1.3e-15 in float64), cap handling.
+- [code 2026-12-20, `nrpt_physical` VERSION 2026-12-20a] `_R_VALIDATION` / `_R_HELDOUT` streams; `_freeze_with_ceiling`
+  (one route for every final-pilot exit); per-rung calibration status, stop before production when unresolved in
+  "stop" mode, "warn" recorded and not eligible; `_held_out_fallback` + Fisher exact test (`validation_test`) replacing
+  the binomial tolerance; retry outcomes (eligible, inadmissible, energy flag, ghost, reverse-correction expected losses,
+  rescues) recorded separately; log alpha_1 from the first-stage energy error; actual vs padded retry work, retry /
+  ghost collisions, paired movement (`esj`), peak memory; `production_fill` (resumable) for the filling control.
+  `step_calibration`: `cap_pair` (one rule, kernel dtype), statuses, Ritz and direct residuals, the paired objective
+  from a new `make_affine_kernel(return_proposal=True)` output, typical / stiff split, per-candidate records.
+  `physical_kernel`: `_trajectory_fns`, `make_involution` (tests), retry kernel outputs 14–16. Tests: the review's
+  probes copied to `tests/dev/test_stiffness_review.py` (Lanczos output adapted); `test_step_ceiling.py` rewritten
+  (involution with and without reflections, ε = 2 boundary ΔH = 2L², retry-disabled equality, resume inside validation
+  and extension equal to uninterrupted runs, the funnel chain with cap 100: 6 s instead of 492 s). Scripts:
+  `scripts/stiffness/common.py` (mechanism check by entering curvature under each run's frozen metric, λ spread,
+  timing → matched production lengths, filling control from one frozen state), `scoring.py` rewritten
+  (statistic-specific batch uncertainties, constant statistics unresolved, across-seed slowest collective efficiency,
+  eligibility), `toy_arms.py` / `reduced_arms.py` rewritten (preflight / timing / control / run / score; reduced score
+  refuses without a passing dynesty status), `dynesty_reference.py` (NRPT log q + V vs the nested target at common
+  states, box check, status files, funnel validation required), `reduced_mock.py` (regeneration via the generator's
+  new `--grid-n` / `--pixel-scale`, scene printout for confirmation), `generate_mock.py` options, `calibration_screen.py`
+  rewritten (accepted eigenpairs for coverage, unresolved counts, cross-tabs, machine-readable output, padding fix,
+  exit 1 unless every run-block passes), `repeat_runs.py` provenance check and non-zero early exits,
+  `reproducibility.py` G4 verdict only with all four prescribed runs eligible, `overnight.sh` gated (stops on any
+  non-zero exit; default stops after the toy; one full-mock arm only when named).
+- [observed, CPU venv 2026-12-20] tests/dev test_step_ceiling + test_stiffness_review + test_nrpt_physical +
+  test_physical_kernel: 67 passed, 2 skipped (slow), no warnings; the six previously failing review probes pass.
+  test_readiness + test_scalable_metric: 38 passed, 1 failed (`test_scene_structure_on_the_toy_scene`, DID NOT RAISE
+  SMCStop): also fails with the committed physical_kernel, so unrelated to this work (pre-existing). Estimator checks:
+  funnel reference SE estimated / empirical 0.90–1.07; chain batch SE on AR(1) 1.10–1.15. Smoke run of the toy pieces
+  (n 3 funnel, short settings): timing, lengths, filling control from one frozen state, scoring and the mechanism table
+  run end to end.
+- [open] Health criteria (H1 / H2 proposals), the all-resolved Lanczos policy, the Fisher-test replacement and its
+  level, the reduced scene and scale: the user's decisions (design § 7). Not run: the calibration screen (needs the mock
+  checkpoints), the full-size toy / reduced / mock stages. Per-transition events inside filled sweeps remain "any"
+  flags (paired movement exact only without filling).
+
+### 2026-12-20 · Second review of the stiffness remedies ("hold GPU runs"); fixes (driver 2026-12-20b); CPU tests
+keys: approach=hmc,nrpt,calibration,nested-sampling · kind=review,correction,code,result
+
+- [review 2026-12-20, user-provided; adopted] Keep the five first-round fixes; hold all GPU stages until six new
+  failing tests pass. Reproduced defects: (1) the screen's key tag `sum(t * 1000**j)` overflowed uint32 (A, block 0,
+  offset 16 → 16,009,000,001) and run IDs came from `len(name)` (A and B collide); (2) a rejected NaN proposal gave
+  scores [NaN, 0.0025] and the NaN candidate won with status ok; (3) Fisher's test at 3σ passed 8/32 and 14/64 against
+  0/32 (failing to detect a difference is not stability), a zero held-out objective passed, and the rejected-retry
+  test never reached its intended check; (4) held-out evaluation and closing validation fell inside production's
+  timer, timing forced ≥ 256 sweeps, `esj` excluded retry movement; (5) an ineligible run entered the aggregates
+  (1 and 99 ESS/s → 50) and one failure anywhere set `exercised`; (6) batch quantiles of two-point batches are means:
+  chain median SE overstated 2.57 (map mean) and 2.65 (broad mode) on 256 exact funnel chains; (7) a failed funnel
+  verdict exited 0, the reduced run did not require it, truncated (`maxcall`) runs and duplicate seeds were accepted,
+  and `reference_groups` globbed files 0 and 93 against a manifest of 0, 1, 2; (8) G4 PASS from R-hat alone despite
+  pairwise differences computed in MC errors. Reviewer positions: H2 preferred as an additional diagnostic (neither H1
+  nor H2 sufficient without an absolute criterion); the all-eigenpairs-resolved policy approved provisionally; Fisher
+  only as a diagnostic; 3 × 3 at 0.6″ preferred for the reduced scene.
+- [code 2026-12-20, `nrpt_physical` VERSION 2026-12-20b, `step_calibration`, `physical_kernel`] Validation =
+  one-sided Clopper–Pearson bounds (`rate_verdict`) on the held-out runaway rate and, for retry, on the final
+  transitions' runaways (first-stage numerical failures not rescued), against the new setting `validation_max_runaway`
+  (unset → unresolved); also required: resolved calibration, finite positive held-out movement (`paired_scores`, shared
+  with calibration and screen), not every held-out eigenpair unresolved, an accepted final transition. Fisher p kept as
+  a diagnostic. Held-out classes typical / stiff / unresolved curvature with acceptance-weighted movement and work.
+  Retry counts kept distinct: rescues of numerical failures, accepted / failed after ordinary rejections, retry
+  inadmissible, retry energy flag, ghost inadmissible, reverse-correction expected losses (printed by `nrpt_report`).
+  Calibration selects only among finite positive objectives. Clock: held-out + close added before production's `t0`
+  (`stage_seconds`). `esj` includes retry movement; the filled kernel returns paired acc×jump² and energy-divergence /
+  cap counts (outputs 15–17).
+- [code 2026-12-20, scripts] `calibration_screen.py`: keys fold seed, stable run ID (sha1 of the name), block and
+  purpose one integer at a time, then the lane; NumPy streams from the same integers; verdict by `rate_verdict`
+  (`--max-runaway`) + finite positive movement; typical / stiff tables; missing stiff states flagged.
+  `scoring.py`: `quantile_se` = indicator batch-mean SE × Hall–Sheather sparsity (Koenker 2005 § 3.4); eligibility
+  (remedy arms need an explicit validation pass), aggregates over eligible runs, ranking withheld when a prescribed
+  run is missing / ineligible / unresolved. `common.py`: infeasible arms flagged (no forced 256), timing bound to the
+  driver version, `checkpoint_matches` (version, settings, length, filling policy), `stiff_failures` (exercised only
+  when baseline failures concentrate in stiff states, exact bounds at 3σ as a draft), `MAX_RUNAWAY` from the
+  environment. `dynesty_reference.py`: truncation and duplicate-seed checks, stale status deleted before sampling,
+  status bound to settings, seeds, file sha1, script version and (reduced) model fingerprint; failed funnel exits 1;
+  reduced refuses to start without a passing funnel status with the same settings. `reduced_arms.reference_groups`
+  loads exactly the manifest's seeds with matching sha1 and fingerprint. `reproducibility.py`: no automatic PASS
+  ("PENDING REVIEW" when R-hat < 1.01 everywhere, FAIL on R-hat ≥ 1.01 with resolved profiles), verdict withheld
+  unless all prescribed runs are present with matching version and settings, finished, eligible, full length, with
+  every summary. `overnight.sh`: follow-up tests in the gate; `toy_run` refuses without `MAX_RUNAWAY`.
+- [observed 2026-12-20, CPU venv] Quantile SE estimated / empirical: 1.13–1.23 on exact funnel chains (all summaries,
+  16/50/84%) and 1.11–1.14 on AR(1) φ 0.9 (a KDE with Scott's bandwidth had given 0.8–1.8 on heavy-tailed summaries);
+  means 1.07–1.15. Screen on a 3 × 3 funnel checkpoint: three blocks complete, verdict unresolved without a tolerable
+  rate. Tests: reviewer's six pass; repository `test_step_ceiling`, `test_stiffness_review`, `test_nrpt_physical`,
+  `test_physical_kernel`, `test_stiffness_followup` (new: the six + stream independence, fake clock, disabled retries
+  = unfilled HMC sweep for sweep, partial / total failure scoring, rate verdict, quantile SE, G4 offset, infeasible
+  timing, dynesty refusals) 85 passed, 2 skipped. Pre-existing failure `test_scalable_metric.py:539` unchanged (also on
+  HEAD).
+- [decision needed, user] The tolerable runaway rate per transition (`MAX_RUNAWAY` / `validation_max_runaway`) and
+  hence the held-out sample size: with 0 runaways a 3σ pass needs n ≥ ln Φ(−3) / ln(1 − rate) (129 for 5%, 658 for 1%);
+  the current 32 calibration-cadence states per rung cannot pass below ≈ 19%. Until set, every remedy validation is
+  unresolved and the overnight sequence stops at the screen. Also open: the G4 pairwise criterion, H1 / H2, the
+  reduced scene.

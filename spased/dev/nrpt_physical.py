@@ -57,8 +57,14 @@ __all__ = ["NRPTSettings", "run_nrpt", "load_checkpoint", "nrpt_report", "round_
            "tau_profile", "tau_resolved",
            "ladder_split", "lineage_sides", "run_fixed_beta", "origin_profile", "VERSION"]
 
-VERSION = "2026-11-25a"     # lockstep filling (fill) and step_limit "none" by default (user 2026-11-25); 24a: the
-                            # prior box's precision in the collective moments; 23c: origins, warmup records, snapshots
+VERSION = "2026-12-20b"     # 20b: second review (validation as exact rate bounds against validation_max_runaway,
+                            # finite positive held-out movement, retry outcome counts, clock before production,
+                            # retry movement in esj, filled-kernel event counts); 20a: review fixes (validation
+                            # stream, calibration status, unified freeze, retry validation, dtype-consistent capping, paired objective, production_fill); 18a:
+                            # step_ceiling ("capped" / "retry", todo/stiffness_remedy_design.md; default "none" =
+                            # the 25a chain); 25a: lockstep filling (fill) and step_limit "none" by default (user
+                            # 2026-11-25); 24a: the prior box's precision in the collective moments; 23c: origins,
+                            # warmup records, snapshots
 
 _TIME_KEYS = ("ref", "kernel", "swap", "record", "tune", "ckpt")
 
@@ -126,6 +132,10 @@ def tau_profile(x, min_batches=4):
 _R_REF, _R_INIT, _R_PILOT, _R_TUNED, _R_SWAP, _R_PROD, _R_FIXED, _R_NULL = range(8)
 _R_REBUILT_PILOT = 8          # rebuild_rung_kernel's pilot (2026-12-10)
 _R_RECAL = 9                  # readiness recalibration pilots (2026-12-17)
+_R_CALIB = 10                 # step-ceiling calibration (2026-12-18a)
+_R_RETRY = 11                 # (reserved; the retry stage reuses the first stage's keys, the uniform by fold_in)
+_R_VALIDATION = 12            # the step-ceiling validation window: its own streams, disjoint from production
+_R_HELDOUT = 13               # the held-out fallback evaluation at the end of the validation window
 
 
 @dataclasses.dataclass
@@ -189,7 +199,28 @@ class NRPTSettings:
     ``readiness_extra_sweeps``); otherwise freeze. Invalid (immobile coordinates, rank deficiency) or still failing
     with the budget spent: ``status`` "warmup unresolved", no production; resume with a larger
     ``readiness_extra_sweeps`` to continue, or ``readiness_accept=True`` to freeze anyway with the warnings kept in
-    ``st["readiness_warning"]``. The budget and ``readiness_accept`` may change on resume."""
+    ``st["readiness_warning"]``. The budget and ``readiness_accept`` may change on resume.
+
+    ``step_ceiling`` (2026-12-18a, revised 20a and 20b after review; todo/stiffness_remedy_design.md;
+    :mod:`spased.dev.step_calibration`): "none" (default) is the 25a chain. Otherwise, during the last pilot every
+    ``calibration_every``-th sweep's entering states are kept per rung (in the checkpoint), and every exit from the final
+    pilot (the ordinary freeze or a resumed accepted readiness check) calibrates once: per rung a status and, when
+    resolved, a ceiling eps_cap strictly below 2 / sqrt(max lambda) (Lanczos, ``calibration_lanczos`` iterations,
+    every calibration state's eigenpair within ``calibration_resid_tol``), chosen among ``calibration_candidates``
+    halvings by the paired movement objective (design § 3.2). An unresolved rung stops the run before production when
+    ``calibration_on_fail`` is "stop"; "warn" continues for diagnosis (no ceiling at that rung; recorded in
+    ``st["calibration_warning"]``; not eligible for adoption). "capped": the frozen distribution's larger steps become
+    the capped pairs (``step_calibration.cap_pair``, the kernel dtype). "retry": the distribution is kept and a
+    rejected transition with eps > eps_cap is retried once at the capped pair by delayed rejection
+    (:func:`spased.dev.physical_kernel.make_retry_kernel`), production without filling. A validation window of
+    ``validation_sweeps`` sweeps (default: the last pilot's length; its own random streams) follows the freeze; its
+    reserved states give the held-out fallback evaluation (20b, :func:`_close_validation`: one-sided exact bounds at
+    ``validation_sigma``, the readiness level reused as a draft, on the held-out runaway rate and, for "retry", on the
+    final transitions' runaways, against ``validation_max_runaway``, the user's tolerable rate -- unset, every verdict
+    is "unresolved"; finite positive held-out movement and a resolved calibration are required; Fisher's test against
+    the calibration counts is a diagnostic only); its draws are discarded and production continues from its end. ``calibration_on_fail``: "stop" (status "calibration
+    unresolved") or "warn". ``production_fill`` (20a; may change on resume): production's filling policy (None: as
+    ``fill``, off for "retry"), for the filling control branched from one frozen state."""
     n_rounds: int = 10
     n_chains_initial: int = 10
     n_production: Optional[int] = None
@@ -219,6 +250,16 @@ class NRPTSettings:
     readiness_warn_sigma: float = 2.0
     readiness_accept: bool = False
     readiness_extra_sweeps: Optional[int] = None
+    step_ceiling: str = "none"
+    calibration_every: int = 16
+    calibration_candidates: int = 6
+    calibration_lanczos: int = 40
+    calibration_resid_tol: float = 1e-2
+    validation_sweeps: Optional[int] = None
+    validation_sigma: float = 3.0
+    calibration_on_fail: str = "stop"
+    production_fill: Optional[bool] = None
+    validation_max_runaway: Optional[float] = None
 
     def __post_init__(self):
         if self.n_rounds < 1 or self.n_chains_initial < 3 or self.batch_size < 1:
@@ -249,6 +290,19 @@ class NRPTSettings:
             raise ValueError("readiness_sigma / readiness_warn_sigma: positive numbers of sigma")
         if self.readiness_extra_sweeps is not None and int(self.readiness_extra_sweeps) < 0:
             raise ValueError("readiness_extra_sweeps: None or >= 0")
+        if self.step_ceiling not in ("none", "capped", "retry"):
+            raise ValueError("step_ceiling: 'none', 'capped' or 'retry'")
+        if self.step_ceiling != "none":
+            if self.step_rule != "buchholz":
+                raise ValueError("step_ceiling: Buchholz runs only (the ceiling caps its frozen distributions)")
+            if int(self.calibration_every) < 1 or int(self.calibration_candidates) < 1 or int(self.calibration_lanczos) < 2:
+                raise ValueError("calibration_every >= 1, calibration_candidates >= 1, calibration_lanczos >= 2")
+            if self.calibration_on_fail not in ("stop", "warn"):
+                raise ValueError("calibration_on_fail: 'stop' or 'warn'")
+            if self.validation_sweeps is not None and int(self.validation_sweeps) < 1:
+                raise ValueError("validation_sweeps: None (the last pilot's length) or >= 1")
+        if self.step_ceiling == "retry" and self.production_fill:
+            raise ValueError("step_ceiling 'retry' runs production without filling (production_fill None or False)")
 
     @property
     def dual_averaging(self):
@@ -336,7 +390,8 @@ def load_checkpoint(path):
 RECORDING_SETTINGS = ("keep_every", "snapshot_every")
 # The production length (user 2026-12-10): a resume may change it, a finished run included. Production is frozen and
 # its random streams depend only on (seed, sweep), so a run extended from P to P' sweeps is the run of P' sweeps.
-LENGTH_SETTINGS = ("n_production", "readiness_extra_sweeps", "readiness_accept")
+LENGTH_SETTINGS = ("n_production", "readiness_extra_sweeps", "readiness_accept", "calibration_on_fail",
+                   "production_fill")
 READINESS_MODES = ("off", "diagnostic", "active")
 
 
@@ -375,7 +430,7 @@ def _adopt_production_length(st, s, verbose):
 
 def _adopt_readiness_budget(st, s, verbose):
     """Resume with this call's readiness budget and acceptance (they may change, like n_production; logged)."""
-    for key in ("readiness_extra_sweeps", "readiness_accept"):
+    for key in ("readiness_extra_sweeps", "readiness_accept", "calibration_on_fail", "production_fill"):
         old, new = st["settings"].get(key), getattr(s, key)
         if old != new:
             st.setdefault("length_changes", []).append({"setting": key, "old": old, "new": new})
@@ -641,6 +696,352 @@ def _compiled(target, s, space):
     return cache_[key_]
 
 
+def _retry_compiled(target, s, space):
+    """The delayed-rejection retry kernel (per-chain metric and beta), cached on the target like :func:`_compiled`."""
+    from .scalable_metric import make_structured_ops
+    st_ = space["metric_parts"]["structure"]
+    cap = None if s.max_collisions is None else int(s.max_collisions)
+    cache_ = target.setdefault("_nrpt_compiled", {})
+    key_ = ("retry", float(s.divergence_threshold), cap, str(s.kind), int(s.patch))
+    if key_ not in cache_:
+        cache_[key_] = pk.make_retry_kernel(space, s.divergence_threshold, cap,
+                                            ops_fn=make_structured_ops(st_, s.kind, int(s.patch)))
+    return cache_[key_]
+
+
+def _calib_compiled(target, s, space):
+    """The calibration kernel: the ordinary kernel without filling, returning the proposal (2026-12-20a)."""
+    from .scalable_metric import make_structured_ops
+    st_ = space["metric_parts"]["structure"]
+    cap = None if s.max_collisions is None else int(s.max_collisions)
+    cache_ = target.setdefault("_nrpt_compiled", {})
+    key_ = ("calib", float(s.divergence_threshold), cap, str(s.kind), int(s.patch))
+    if key_ not in cache_:
+        cache_[key_] = pk.make_affine_kernel(space, s.divergence_threshold, cap, per_chain_metric=True,
+                                             per_chain_beta=True, ops_fn=make_structured_ops(st_, s.kind, int(s.patch)),
+                                             fill=False, return_proposal=True)
+    return cache_[key_]
+
+
+def _retry_stage(rkern, st, out_all, eps, L, keys, theta, betas, metrics, dtype, B):
+    """Single-retry delayed rejection for one sweep (todo/stiffness_remedy_design.md § 4): the rungs whose first
+    transition (no filling) was rejected with eps > the rung's eps_cap (compared in the kernel dtype) retry once at
+    the capped pair (:func:`spased.dev.step_calibration.cap_pair`) from the same phase point; accepted retries overwrite
+    ``out_all`` 0 (theta), 1 (V) and 5 (accepted). ``theta``: the entering states. alpha_1 enters in logs from the first
+    stage's energy error (output 2). Returns (per-rung record, {"actual": leapfrog steps of the retries and ghosts,
+    "padded": steps of every lane of the retry calls, "calls"})."""
+    from . import step_calibration as sc
+    N = len(betas)
+    ft = np.dtype(dtype).type
+    cap_eps = np.asarray(st["ceiling"]["eps_cap"], float)
+    Lmax = np.asarray(st["L_max_pilot"], int)
+    acc1 = np.asarray(out_all[5], bool)
+    elig = np.zeros(N, bool)
+    L2 = np.ones(N, int)
+    e2 = np.zeros(N)
+    for k in range(1, N):
+        if acc1[k] or not np.isfinite(cap_eps[k]):
+            continue
+        e_, l_, changed, _ = sc.cap_pair(eps[k], L[k], cap_eps[k], Lmax[k], ft)
+        if changed:
+            elig[k], e2[k], L2[k] = True, e_, l_
+    rec = {"elig": elig.copy(), "take": np.zeros(N, bool), "adm": np.zeros(N, bool), "div": np.zeros(N, bool),
+           "gadm": np.zeros(N, bool), "gdiv": np.zeros(N, bool), "la2": np.full(N, np.nan, np.float32),
+           "lord": np.full(N, np.nan, np.float32), "la1y": np.full(N, np.nan, np.float32),
+           "cap": np.zeros(N, bool), "gcap": np.zeros(N, bool), "L2": np.zeros(N, np.int32),
+           "coll": np.zeros(N, np.int32), "gcoll": np.zeros(N, np.int32), "j2": np.full(N, np.nan, np.float32),
+           "acc1": acc1.copy(), "num1": np.asarray(out_all[6], bool).copy()}
+    cost = {"actual": 0, "padded": 0, "calls": 0}
+    ks_all = np.where(elig)[0]
+    if not len(ks_all):
+        return rec, cost
+    rec["L2"][ks_all] = L2[ks_all]
+    dH = np.asarray(out_all[2], np.float64)
+    log_a1 = np.where(np.isfinite(dH), np.minimum(0.0, -dH), -np.inf)
+    order = ks_all[np.argsort(np.maximum(L[ks_all], L2[ks_all]), kind="stable")]
+    for b0 in range(0, len(order), B):
+        ks = order[b0:b0 + B]
+        nb = len(ks)
+        pad = np.concatenate([ks, np.repeat(ks[-1:], B - nb)])
+        Lc = int(max(L[pad].max(), L2[pad].max()))
+        Md, cd = metrics.get(st["slot_of"][pad])
+        o = rkern(keys[pad], jnp.asarray(theta[pad], dtype), jnp.asarray(eps[pad], dtype),
+                  jnp.asarray(L[pad], jnp.int32), jnp.asarray(e2[pad], dtype), jnp.asarray(L2[pad], jnp.int32),
+                  jnp.int32(Lc), jnp.asarray(betas[pad], dtype), Md, cd, jnp.asarray(log_a1[pad], dtype))
+        o = [np.asarray(x)[:nb] for x in o]
+        cost["actual"] += int(np.sum(L2[ks] + L[ks]))
+        cost["padded"] += 2 * B * Lc                              # retry + ghost loops run to L_cap on every lane
+        cost["calls"] += 1
+        take = o[2].astype(bool)
+        out_all[0][ks[take]] = o[0][take]
+        out_all[1][ks[take]] = o[1][take]
+        out_all[5][ks[take]] = True
+        for name, q in (("take", 2), ("adm", 5), ("div", 6), ("gadm", 7), ("gdiv", 8), ("cap", 12), ("gcap", 13)):
+            rec[name][ks] = o[q].astype(bool)
+        for name, q in (("la2", 3), ("lord", 4), ("la1y", 9), ("j2", 16)):
+            rec[name][ks] = o[q].astype(np.float32)
+        rec["coll"][ks] = o[14].astype(np.int32)
+        rec["gcoll"][ks] = o[15].astype(np.int32)
+    return rec, cost
+
+
+def _calibrate_ceiling(st, s, target, space, metrics, verbose):
+    """The per-rung step ceiling at the freeze (:mod:`spased.dev.step_calibration`); "capped" also caps the frozen
+    step distributions (the uncapped ones kept in ``st["dist_uncapped"]``). Stored in ``st["ceiling"]``. Returns the
+    unresolved rungs ({rung: reason})."""
+    from . import step_calibration as sc
+    from .scalable_metric import make_structured_ops
+    t0 = time.perf_counter()
+    X = np.stack(st["calib"]["X"])                                  # (n_c, N, d)
+    N = len(st["betas"])
+    ft = np.dtype(_float_dtype()).type
+    st_ = space["metric_parts"]["structure"]
+    ops_fn = make_structured_ops(st_, s.kind, int(s.patch))
+    cache_ = target.setdefault("_nrpt_compiled", {})
+    kl = ("calib_lanczos", int(s.calibration_lanczos), str(s.kind), int(s.patch))
+    if kl not in cache_:
+        cache_[kl] = (sc.lanczos_fn(space, ops_fn, int(s.calibration_lanczos)), sc.to_z_fn(space, ops_fn))
+    lan, toz = cache_[kl]
+    res = sc.calibrate(_calib_compiled(target, s, space), lan, toz, metrics.get, np.asarray(st["slot_of"]),
+                       np.asarray(st["betas"]), X, st["dist"], np.asarray(st["L_max_pilot"], int), range(1, N),
+                       lambda tag, n: _keys(s, (_R_CALIB,) + tuple(tag), n), _rng(s, _R_CALIB, 0),
+                       int(s.batch_size), int(s.calibration_candidates), sc.collective_fn(st_), _float_dtype(),
+                       float(s.calibration_resid_tol))
+    st["dist_uncapped"] = [None if d_ is None else {k_: np.asarray(v).copy() for k_, v in d_.items()} for d_ in st["dist"]]
+    caps = {}
+    if s.step_ceiling == "capped":
+        for k in range(1, N):
+            if res["status"][k] == sc.STATUS_OK:
+                st["dist"][k], caps[k] = sc.cap_distribution(st["dist"][k], res["eps_cap"][k],
+                                                             int(st["L_max_pilot"][k]), ft)
+    res["capped_mass"] = caps
+    res["mode"] = s.step_ceiling
+    res["n_states"] = int(X.shape[0])
+    res["seconds"] = time.perf_counter() - t0
+    st["ceiling"] = res
+    st["calib"] = {"n": int(X.shape[0]), "round": st["calib"].get("round")}   # the states are not kept (size)
+    bad = sc.unresolved_rungs(res, range(1, N))
+    if verbose:
+        ec = res["eps_cap"][1:]
+        fin = np.isfinite(ec)
+        print(f"[nrpt] step ceiling ({s.step_ceiling}): {res['n_states']} calibration states per rung, "
+              f"{res['seconds']:.0f} s; resolved rungs {int(fin.sum())} of {N - 1}"
+              + (f"; eps_cap {np.min(ec[fin]):.3g}-{np.max(ec[fin]):.3g}" if fin.any() else "")
+              + (f"; UNRESOLVED {bad}" if bad else ""))
+    return bad
+
+
+def _freeze_with_ceiling(st, s, sweeps, target, space, metrics, verbose):
+    """Every exit from the final pilot (the ordinary freeze and a resumed accepted readiness check) goes through
+    here: with a step ceiling, calibrate once on the final pilot's states and metric, then freeze. Returns False when
+    a required rung is unresolved and ``calibration_on_fail`` is "stop" (the caller stops before any production)."""
+    ok = True
+    if s.step_ceiling != "none":
+        if st.get("ceiling") is None:
+            bad = _calibrate_ceiling(st, s, target, space, metrics, verbose)
+            if bad:
+                st["calibration_unresolved"] = bad
+                st.setdefault("calibration_warning", []).append(f"unresolved calibration at rungs {sorted(bad)}")
+                ok = s.calibration_on_fail != "stop"
+        st["validated"] = False
+    _freeze_for_production(st, sweeps, verbose, s)
+    return ok
+
+
+def _held_out_fallback(st, s, target, space, metrics):
+    """The capped fallback evaluated directly on the validation window's reserved states (design § 3.2 item 5):
+    one ordinary transition per state at the capped pair of an original pair from the uncapped frozen distribution,
+    fresh streams; per rung the runaway count, the paired movement objective (``step_calibration.paired_scores``),
+    and, from each state's lambda_max in the rung's metric, the same numbers for typical and stiff states (stiff =
+    own stability limit below eps_top), the unresolved eigenpairs and the states beyond the calibration's largest
+    lambda."""
+    from . import step_calibration as sc
+    from .scalable_metric import make_structured_ops
+    Xv = st.get("val_states") or []
+    N = len(st["betas"])
+    out = {"n": 0, "k_runaway": np.zeros(N, int), "alpha": np.full(N, np.nan), "objective": np.full(N, np.nan),
+           "error": [None] * N, "classes": [None] * N, "lambda_unresolved": np.zeros(N, int),
+           "beyond_coverage": np.zeros(N, int)}
+    if not Xv:
+        return out
+    X = np.stack(Xv)                                                # (n_v, N, d)
+    n_v = X.shape[0]
+    out["n"] = int(n_v)
+    ft = np.dtype(_float_dtype()).type
+    dtype = _float_dtype()
+    kern = _calib_compiled(target, s, space)
+    st_ = space["metric_parts"]["structure"]
+    coll = sc.collective_fn(st_)
+    cache_ = target.setdefault("_nrpt_compiled", {})
+    kl = ("calib_lanczos", int(s.calibration_lanczos), str(s.kind), int(s.patch))
+    if kl not in cache_:
+        ops_fn = make_structured_ops(st_, s.kind, int(s.patch))
+        cache_[kl] = (sc.lanczos_fn(space, ops_fn, int(s.calibration_lanczos)), sc.to_z_fn(space, ops_fn))
+    lan, toz = cache_[kl]
+    rng = _rng(s, _R_HELDOUT, 0)
+    ce = st["ceiling"]
+    dists = st.get("dist_uncapped") or st["dist"]
+    rungs = [k for k in range(1, N) if ce["status"][k] == sc.STATUS_OK]
+    chains = [(k, i) for k in rungs for i in range(n_v)]
+    if not chains:
+        return out
+    keys = _keys(s, (_R_HELDOUT,), len(chains))
+    lkeys = _keys(s, (_R_HELDOUT, 1), len(chains))
+    B = int(s.batch_size)
+    rows = {k: [] for k in rungs}
+    betas = np.asarray(st["betas"])
+    for b0 in range(0, len(chains), B):
+        ch = chains[b0:b0 + B]
+        pad = ch + [ch[-1]] * (B - len(ch))
+        kidx = np.minimum(np.arange(b0, b0 + B), len(chains) - 1)
+        ks = np.array([c_[0] for c_ in pad])
+        prs = []
+        for k, i in pad:
+            dk = dists[k]
+            p = np.asarray(dk["p"], float)
+            j = rng.choice(len(p), p=p / p.sum())
+            prs.append(sc.cap_pair(float(dk["eps"][j]), int(dk["L"][j]), ce["eps_cap"][k], int(st["L_max_pilot"][k]), ft))
+        eps = np.array([q[0] for q in prs])
+        Ls = np.array([q[1] for q in prs], int)
+        Md, cd = metrics.get(st["slot_of"][ks])
+        th0 = np.stack([X[i, k] for k, i in pad])
+        o = kern(keys[kidx], jnp.asarray(th0, dtype), jnp.asarray(eps, dtype), jnp.asarray(Ls, jnp.int32),
+                 jnp.int32(int(Ls.max())), jnp.asarray(betas[ks], dtype), Md, cd, jnp.zeros(1, dtype))
+        o = [np.asarray(x_) for x_ in o]
+        l_, r_, _ = lan(toz(jnp.asarray(th0, dtype), Md, cd), lkeys[kidx], Md, cd, jnp.asarray(betas[ks], dtype))
+        l_, r_ = np.asarray(l_, np.float64), np.asarray(r_, np.float64)
+        for t, (k, i) in enumerate(ch):
+            rows[k].append((i, float(o[3][t]), bool(o[6][t]), int(Ls[t]), o[12][t].astype(np.float64), l_[t], r_[t]))
+    for k in rungs:
+        r_ = rows[k]
+        ii = np.array([x[0] for x in r_])
+        al = np.array([x[1] for x in r_])
+        run = np.array([x[2] for x in r_])
+        Ls = np.array([x[3] for x in r_], float)
+        lam = np.array([x[5] for x in r_])
+        res = np.array([x[6] for x in r_])
+        out["k_runaway"][k] = int(run.sum())
+        out["alpha"][k] = float(al.mean())
+        A0 = coll(X[:, k])
+        var = np.var(A0, axis=0, ddof=1)
+        dA = coll(np.stack([x[4] for x in r_])) - A0[ii]
+        try:
+            _, out["objective"][k] = sc.paired_scores(al, dA, Ls, var)
+        except ValueError as e:
+            out["error"][k] = str(e)
+        okl = np.isfinite(lam) & np.isfinite(res) & (res <= float(s.calibration_resid_tol))
+        out["lambda_unresolved"][k] = int((~okl).sum())
+        lam_cal = np.asarray(ce["lambda"][k], float)
+        out["beyond_coverage"][k] = int(np.sum(okl & (lam > np.nanmax(lam_cal))))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            stiff = okl & (2.0 / np.sqrt(np.where(lam > 0, lam, np.nan)) < float(ce["eps_top"][k]))
+        cls = {}
+        mv = np.where((np.nan_to_num(al) > 0)[:, None], np.nan_to_num(al)[:, None] * np.nan_to_num(dA) ** 2, 0.0)
+        mv = (mv / np.where(var > 0, var, np.inf)).sum(axis=1)
+        for lab, m in (("typical", okl & ~stiff), ("stiff", stiff), ("unresolved curvature", ~okl)):
+            cls[lab] = {"n": int(m.sum()), "runaway": float(run[m].mean()) if m.any() else np.nan,
+                        "alpha": float(al[m].mean()) if m.any() else np.nan,
+                        "movement": float(mv[m].mean()) if m.any() else np.nan,
+                        "work": float(Ls[m].mean()) if m.any() else np.nan}
+        out["classes"][k] = cls
+    return out
+
+
+def _close_validation(st, s, n_val, verbose, held_out=None):
+    """End of the reserved validation window (review 2026-12-20). Per rung, every condition below must hold for "pass";
+    a violated bound gives "fail", missing information "unresolved":
+      - the calibration resolved;
+      - a held-out fallback sample exists, not every held-out eigenpair is unresolved, and its paired movement
+        objective is finite and positive (an immobile or invalid fallback cannot establish exploration);
+      - the held-out runaway count passes ``step_calibration.rate_verdict`` against ``validation_max_runaway`` (the
+        user's tolerable rate; without it the verdict is unresolved) at the ``validation_sigma`` level;
+      - some final transition in the window accepted, and with retries (no filling: per transition) the final
+        runaways (first-stage numerical failures not rescued by an accepted retry) pass the same rate verdict.
+    Fisher's exact test against the calibration counts is kept as a diagnostic. Recorded per rung: first-stage
+    numerical failures, rescues of numerical failures, accepted and failed retries after ordinary rejections, retry
+    and ghost integration failures, expected reverse-correction losses, final acceptance, the held-out classes. The
+    window's draws are discarded (the chain continues from its end state). Returns whether every rung passed."""
+    from . import step_calibration as sc
+    P = st["prod"]
+    N = len(st["betas"])
+    ce = st.get("ceiling") or {}
+    status = ce.get("status") or [None] * N
+    num1 = np.stack(P["ediv"]).astype(bool) | np.stack(P["cap"]).astype(bool)     # (n, N) first stage
+    acc_final = np.stack(P["acc"]).astype(float)
+    n = num1.shape[0]
+    diag = {"n": int(n), "first_stage_failure": num1.sum(axis=0), "final_acceptance": acc_final.mean(axis=0)}
+    rescued = np.zeros_like(num1)
+    retry = bool(P.get("r_elig"))
+    if retry:
+        el = np.stack(P["r_elig"]).astype(bool)
+        tk = np.stack(P["r_take"]).astype(bool)
+        adm = np.stack(P["r_adm"]).astype(bool)
+        gadm = np.stack(P["r_gadm"]).astype(bool) if P.get("r_gadm") else np.ones(el.shape, bool)
+        lord = np.stack(P["r_lord"]).astype(float) if P.get("r_lord") else np.full(el.shape, np.nan)
+        la2 = np.stack(P["r_la2"]).astype(float) if P.get("r_la2") else np.full(el.shape, np.nan)
+        n1 = np.stack(P["r_num1"]).astype(bool) if P.get("r_num1") else num1
+        rescued = el & tk & n1
+        with np.errstate(invalid="ignore", over="ignore"):
+            loss = np.where(el & adm, np.exp(np.nan_to_num(lord, nan=-np.inf)) - np.exp(np.nan_to_num(la2, nan=-np.inf)), 0.0)
+        diag.update(retry_eligible=el.sum(axis=0), rescues_of_numerical_failures=rescued.sum(axis=0),
+                    accepted_after_ordinary_rejection=(el & tk & ~n1).sum(axis=0),
+                    failed_after_ordinary_rejection=(el & ~tk & ~n1).sum(axis=0),
+                    retry_inadmissible=(el & ~adm).sum(axis=0),
+                    retry_energy_flag=(el & np.stack(P["r_div"]).astype(bool)).sum(axis=0),
+                    ghost_inadmissible=(el & adm & ~gadm).sum(axis=0),
+                    reverse_correction_expected_losses=loss.sum(axis=0))
+    final_runaway = num1 & ~rescued
+    diag["final_runaway"] = final_runaway.sum(axis=0)
+    ho = held_out or {"n": 0}
+    max_r, sig = s.validation_max_runaway, float(s.validation_sigma)
+    verdict, reason = ["pass"] + [None] * (N - 1), [None] * N
+    p_fisher = np.full(N, np.nan)
+    bounds = [None] * N
+    for k in range(1, N):
+        if status[k] != sc.STATUS_OK:
+            verdict[k], reason[k] = "unresolved", f"calibration {status[k]}"
+            continue
+        if not ho.get("n"):
+            verdict[k], reason[k] = "unresolved", "no held-out fallback sample"
+            continue
+        if ho.get("lambda_unresolved") is not None and int(ho["lambda_unresolved"][k]) >= int(ho["n"]):
+            verdict[k], reason[k] = "unresolved", "every held-out eigenpair unresolved"
+            continue
+        obj = float(ho["objective"][k]) if ho.get("objective") is not None else np.nan
+        if not (np.isfinite(obj) and obj > 0):
+            verdict[k], reason[k] = "unresolved", f"held-out movement not finite and positive ({obj}; {(ho.get('error') or [None] * N)[k]})"
+            continue
+        if not acc_final[:, k].sum() > 0:
+            verdict[k], reason[k] = "unresolved", "no accepted transition in the window"
+            continue
+        p_fisher[k] = sc.validation_test(ce["k_runaway"][k], ce["n_cal"], ho["k_runaway"][k], ho["n"], sig)[0]
+        v1, b1, r1 = sc.rate_verdict(ho["k_runaway"][k], ho["n"], max_r, sig)
+        bounds[k] = {"held_out": b1}
+        vs, rs = [v1], [f"held-out fallback: {r1}"]
+        if retry:
+            v2, b2, r2 = sc.rate_verdict(int(final_runaway[:, k].sum()), n, max_r, sig)
+            bounds[k]["final"] = b2
+            vs.append(v2)
+            rs.append(f"final transitions: {r2}")
+        verdict[k] = "fail" if "fail" in vs else ("unresolved" if "unresolved" in vs else "pass")
+        reason[k] = "; ".join(rs)
+    ok = np.array([v == "pass" for v in verdict])
+    summ = {**diag, "held_out": ho, "verdict": verdict, "reason": reason, "bounds": bounds, "p_fisher": p_fisher,
+            "pass": ok, "pass_all": bool(np.all(ok[1:])), "max_runaway": max_r, "sigma": sig,
+            "min_transitions_for_pass": sc.min_transitions_for(max_r, sig)}
+    st["validation"] = summ
+    st["validated"] = True
+    st["prod"] = None                                               # discarded: production starts afresh
+    st["sweep"] = 0
+    st["parity0"] = int((int(st.get("parity0", 0)) + n) % 2)        # DEO alternation continues
+    st.pop("val_states", None)
+    if verbose:
+        bad = {k: (verdict[k], reason[k]) for k in range(1, N) if verdict[k] != "pass"}
+        print(f"[nrpt] validation ({n} sweeps; held-out fallback {ho.get('n', 0)} states per rung; tolerable runaway "
+              f"rate {max_r}): {'pass' if summ['pass_all'] else f'NOT PASSED at {len(bad)} rungs: {bad}'}")
+    return summ["pass_all"]
+
+
 def _ediv(out_all, s):
     """Energy divergences alone per chain (the filled kernel reports them directly: output 14)."""
     return np.asarray(out_all[14], bool).copy() if s.fill else pk.energy_divergent(out_all)
@@ -895,6 +1296,11 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     if st_ is None:
         raise ValueError("run_nrpt: the target has no metric_parts['structure'] (the scalable metric)")
     kern, V_fn = _compiled(target, s, space)
+    retry_on = s.step_ceiling == "retry"
+    pfill = (False if retry_on else bool(s.fill)) if s.production_fill is None else bool(s.production_fill)
+    s_prod = dataclasses.replace(s, fill=pfill) if pfill != bool(s.fill) else s   # production's filling policy
+    kern_prod = _compiled(target, s_prod, space)[0] if s_prod is not s else kern
+    rkern = _retry_compiled(target, s, space) if retry_on else None
     d = int(target["ndim"])
     B = int(s.batch_size)
     n_summ = len(summary_names(target))
@@ -917,6 +1323,16 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         _check_resumed_target(target, st, V_fn, B, dtype, verbose)
         if st["status"] == "done":
             return st
+        if st["status"] == "calibration unresolved":                 # a failed validation window (2026-12-18a)
+            if s.calibration_on_fail == "warn":
+                st["status"] = "running"
+                st.setdefault("calibration_warning", []).append("validation failed; continued (calibration_on_fail="
+                                                                "'warn' on resume)")
+            else:
+                if verbose:
+                    print("[nrpt] calibration unresolved (validation failed); resume with calibration_on_fail='warn' "
+                          "to continue to production anyway")
+                return st
         if st["status"] == "warmup unresolved":
             pend = st.get("readiness_pending")
             n_pil_ = 2 ** int(st["round"]) // 2
@@ -982,7 +1398,10 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         n_pil_ = 2 ** int(st["round"]) // 2
         _accept_or_stop(st, s, st.get("readiness_pending") or st["readiness"][-1]["decision"], verbose)
         st.pop("readiness_pending", None)
-        _freeze_for_production(st, n_pil_, verbose, s)
+        if not _freeze_with_ceiling(st, s, n_pil_, target, space, metrics, verbose):
+            st["status"] = "calibration unresolved"
+            _save(checkpoint_path, st)
+            return st
         _save(checkpoint_path, st)
     elif pend is not None:                                         # a resumed pending rebuild (larger budget)
         n_pil_ = 2 ** int(st["round"]) // 2
@@ -1024,7 +1443,9 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         N = len(betas)
         r = st["round"]
         prod = st["phase"] == "production"
-        n_r = s.production_sweeps if prod else 2 ** r
+        validating = prod and s.step_ceiling != "none" and not st.get("validated", True)
+        n_val = int(s.validation_sweeps) if s.validation_sweeps is not None else 2 ** int(s.n_rounds) // 2
+        n_r = (n_val if validating else s.production_sweeps) if prod else 2 ** r
         n_pil = 0 if prod else n_r // 2
         if st["sweep"] == 0 and not prod and st["buf"] is None:
             st["buf"] = {"pilot": {k: [] for k in ("eps", "L", "dH", "acc", "j2", "ediv")},
@@ -1043,15 +1464,33 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                           "S": [], "cold": [], "accp": [], "j2": [], "T": [], "ntr": [], "time": _time_bucket(),
                           "origin": [], "birth": [], "transfer0": st["transfer_seconds"], "t0": st["seconds"]}
         if bar is None and progress:
-            bar = tqdm(total=n_r, initial=st["sweep"], desc=f"[nrpt] {'production' if prod else f'round {r}'} (N {N})")
+            bar = tqdm(total=n_r, initial=st["sweep"],
+                       desc=f"[nrpt] {('validation' if validating else 'production') if prod else f'round {r}'} (N {N})")
         if st["sweep"] >= n_r:                                     # ---- end of a round / of production
             if bar is not None:
                 bar.close()
                 bar = None
+            if validating:                                         # the reserved window ends: check, discard
+                st["seconds"] += time.time() - t_unit
+                t_unit = time.time()
+                t_ho = time.time()
+                ho = _held_out_fallback(st, s, target, space, metrics)
+                ok = _close_validation(st, s, n_val, verbose, held_out=ho)
+                st.setdefault("stage_seconds", {})["held_out_and_close"] = time.time() - t_ho
+                st["seconds"] += time.time() - t_unit                # before production's t0 (review 2026-12-20)
+                t_unit = time.time()
+                if not ok and s.calibration_on_fail == "stop":
+                    st["status"] = "calibration unresolved"
+                    _save(checkpoint_path, st)
+                    return st
+                _save(checkpoint_path, st)
+                continue
             if prod:
                 st["seconds"] += time.time() - t_unit
                 t_unit = time.time()
                 st["status"] = "done"
+                ms_ = jax.devices()[0].memory_stats() or {}         # the process high-water mark (None on CPU)
+                st["peak_memory_gb"] = round(ms_.get("peak_bytes_in_use", 0) / 1e9, 2) if ms_ else None
                 if not st["snaps"] or st["snaps"][-1]["label"] != f"production sweep {st['sweep']}":
                     _snapshot(st, "end")
                 _save(checkpoint_path, st)
@@ -1077,7 +1516,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         j = st["sweep"]
         pilot = (not prod) and j < n_pil
         att = int(st.get("attempt", 0))                             # readiness recalibration pilots: own streams
-        tag = ((_R_PROD, j) if prod else (_R_RECAL, r, att, j) if (pilot and att > 0)
+        tag = ((_R_VALIDATION, j) if validating else (_R_PROD, j) if prod else (_R_RECAL, r, att, j) if (pilot and att > 0)
                else ((_R_PILOT if pilot else _R_TUNED), r, j))
         da_on = s.dual_averaging and not prod and not pilot and st.get("da") is not None
         tb = st["prod"]["time"] if prod else st["buf"]["time"]["pilot" if pilot else "tuned"]
@@ -1101,6 +1540,18 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         theta[0] = x0[0]
         V[0] = float(_V_batched(V_fn, x0, B, dtype)[0])           # the same compiled batch shape
         st["origin"][0], st["birth"][0] = 2, int(st["gsweep"])   # a fresh lineage founded by this exact draw
+        if s.step_ceiling != "none" and pilot and r >= int(s.n_rounds):   # calibration states of the last pilot
+            if j == 0 or st.get("calib") is None:
+                st["calib"] = {"X": [], "round": int(r), "attempt": att}
+            if j % int(s.calibration_every) == 0:
+                st["calib"]["X"].append(np.asarray(theta, np.float32).copy())   # the entering states, every rung
+        if validating:                                              # reserved states for the held-out fallback
+            if j == 0:
+                st["val_states"] = []
+            if j % int(s.calibration_every) == 0:
+                st.setdefault("val_states", []).append(np.asarray(theta, np.float32).copy())
+        kern_now = kern_prod if prod else kern
+        s_k = s_prod if prod else s
         # rungs 1..N-1 in batches
         keys = _keys(s, tag, N)
         out_all = None
@@ -1113,7 +1564,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             nb = len(ks)
             pad = np.concatenate([ks, np.repeat(ks[-1:], B - nb)])
             Md, cd = metrics.get(st["slot_of"][pad])
-            out = kern(keys[pad], jnp.asarray(theta[pad], dtype), jnp.asarray(eps[pad], dtype),
+            out = kern_now(keys[pad], jnp.asarray(theta[pad], dtype), jnp.asarray(eps[pad], dtype),
                        jnp.asarray(L[pad], jnp.int32), jnp.int32(int(L[pad].max())),
                        jnp.asarray(betas[pad], dtype), Md, cd, jnp.zeros(1, dtype))
             out = [np.asarray(o)[:nb] for o in out]                   # synchronizes: kernel time ends here
@@ -1124,13 +1575,20 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 out_all = [np.zeros((N,) + o.shape[1:], o.dtype) for o in out]
             for q, o in enumerate(out):
                 out_all[q][ks] = o
+        retry_rec = None
+        if prod and retry_on:                                       # delayed rejection: the eligible chains only
+            retry_rec, cost_r = _retry_stage(rkern, st, out_all, eps, L, keys, theta, betas, metrics, dtype, B)
+            tb["steps"] += int(cost_r["actual"])
+            tb["steps_retry"] = tb.get("steps_retry", 0) + int(cost_r["actual"])
+            tb["steps_retry_padded"] = tb.get("steps_retry_padded", 0) + int(cost_r["padded"])
+            tb["retry_calls"] = tb.get("retry_calls", 0) + int(cost_r["calls"])
         theta[1:] = out_all[0][1:]
         V[1:] = out_all[1][1:].astype(np.float64)
         out_all[5][0] = True                                        # rung 0: an exact draw (always "accepted")
-        if s.fill:
+        if s_k.fill:
             out_all[12][0], out_all[13][0] = 1, 1
-        ntr = np.asarray(out_all[12], np.int32).copy() if s.fill else np.ones(N, np.int32)
-        ediv = _ediv(out_all, s)
+        ntr = np.asarray(out_all[12], np.int32).copy() if s_k.fill else np.ones(N, np.int32)
+        ediv = _ediv(out_all, s_k)
         ediv[0] = False
         dt_sweep = time.perf_counter() - t_sweep
         prof["lockstep"].extend(ls_sweep)
@@ -1164,10 +1622,23 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             P = st["prod"]
             P["V"].append(V.copy())
             P["swap"].append(a)
-            P["acc"].append(_accepted(out_all, s))
+            P["acc"].append(_accepted(out_all, s_k))
+            if retry_rec is not None:
+                for kk_, vv_ in retry_rec.items():
+                    P.setdefault("r_" + kk_, []).append(vv_)
             P["ntr"].append(ntr)
             P["accp"].append(accp)
             P["j2"].append(j2)
+            # paired per chain (one transition per sweep without filling; with filling a product of the sweep's means)
+            esj = (np.asarray(out_all[15], np.float64) if s_k.fill else accp * np.nan_to_num(j2))
+            if retry_rec is not None:                               # the DR transition: + (1 - a1) a2 j2_retry
+                with np.errstate(over="ignore"):
+                    esj = esj + np.where(retry_rec["elig"], (1.0 - accp) * np.exp(np.nan_to_num(retry_rec["la2"], nan=-np.inf))
+                                         * np.nan_to_num(retry_rec["j2"]), 0.0)
+            P.setdefault("esj", []).append(np.asarray(esj, np.float32))
+            if s_k.fill:                                            # per-transition event counts inside filled sweeps
+                P.setdefault("n_ediv", []).append(np.asarray(out_all[16], np.int32))
+                P.setdefault("n_cap", []).append(np.asarray(out_all[17], np.int32))
             P["T"].append(TL)
             P["ediv"].append(ediv)
             P["cap"].append(out_all[10].astype(bool))
@@ -1181,7 +1652,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 P["cold"].append(theta[-1].copy())
                 P.setdefault("cold_sweep", []).append(int(j))
             if s.snapshot_every is not None and (j + 1) % int(s.snapshot_every) == 0:
-                _snapshot(st, f"production sweep {j + 1}")
+                _snapshot(st, f"{'validation' if validating else 'production'} sweep {j + 1}")
             tb["record"] += time.perf_counter() - t_c
         else:
             bu = st["buf"]
@@ -1224,6 +1695,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             tb["record"] += time.perf_counter() - t_c
             t_c = time.perf_counter()
             if pilot and j == n_pil - 1:                            # end of the pilot half: per-rung distributions
+                st["L_max_pilot"] = np.asarray(st["L_max"], int).copy()     # the L_max this pilot drew from
                 pil = {kk: np.stack(v) for kk, v in bu["pilot"].items()}     # (n_pil, N)
                 for k in range(1, N):
                     try:
@@ -1269,7 +1741,11 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 _save(checkpoint_path, st)
                 return st
             if act == "freeze":
-                _freeze_for_production(st, n_pil, verbose, s)
+                if not _freeze_with_ceiling(st, s, n_pil, target, space, metrics, verbose):
+                    st["seconds"] += time.time() - t_unit
+                    st["status"] = "calibration unresolved"
+                    _save(checkpoint_path, st)
+                    return st
             st["seconds"] += time.time() - t_unit
             t_unit = time.time()
             _save(checkpoint_path, st)
@@ -1501,6 +1977,97 @@ def nrpt_report(st, target=None, verbose=True):
               + ", ".join(f"{r_['round']}: {(r_['seconds'] + r_['build_seconds']) / max(warm_s, 1e-9):.0%}"
                           for r_ in out["rounds"]) + "; per-round minutes before 2026-11-22 recorded 0 for rounds "
               "finished within one call)")
+    ce = st.get("ceiling")
+    if ce is not None:                                              # step ceiling (2026-12-18a, 20a)
+        Nc = len(st["betas"])
+        out["ceiling"] = {k: ce.get(k) for k in ("status", "eps_limit", "eps_cap", "eps_top", "mass_above_cap",
+                                                 "pred_runaway", "pred_runaway_uncapped", "lanczos_unresolved")}
+        out["validation"] = st.get("validation")
+        out["calibration_warning"] = st.get("calibration_warning")
+        if verbose:
+            print(f"step ceiling ({ce.get('mode')}): {ce.get('n_states')} calibration states per rung, "
+                  f"{ce.get('seconds', 0) / 60:.1f} min; per rung (1..{Nc - 1}):")
+            print("  status        " + " ".join("ok" if x == "ok" else "UNRES" for x in ce["status"][1:]))
+            print("  eps_limit     " + " ".join(f"{x:.3g}" for x in ce["eps_limit"][1:]))
+            print("  eps_cap       " + " ".join(f"{x:.3g}" for x in ce["eps_cap"][1:]))
+            print("  eps_top       " + " ".join(f"{x:.3g}" for x in ce["eps_top"][1:]))
+            print("  mass above    " + " ".join(f"{x:.2f}" for x in ce["mass_above_cap"][1:]))
+            print("  runaway pred  " + " ".join(f"{x:.2f}" for x in ce["pred_runaway"][1:]) + "  (uncapped: "
+                  + " ".join(f"{x:.2f}" for x in ce["pred_runaway_uncapped"][1:]) + ")")
+            bad = {k: ce["status"][k] for k in range(1, Nc) if ce["status"][k] != "ok"}
+            if bad:
+                print(f"  UNRESOLVED calibration: {bad}")
+            if st.get("calibration_warning"):
+                print(f"  calibration warnings (diagnostic continuation, not eligible for adoption): "
+                      f"{st['calibration_warning']}")
+            va = st.get("validation")
+            if va is not None:
+                ho = va.get("held_out") or {}
+                print(f"  validation ({va['n']} sweeps, discarded; held-out fallback {ho.get('n', 0)} states per "
+                      f"rung): {'pass' if va['pass_all'] else 'NOT PASSED'}")
+                print("    held-out runaway " + " ".join(str(int(x)) for x in np.asarray(ho.get("k_runaway", []))[1:])
+                      + f" of {ho.get('n', 0)}; calibration " + " ".join(str(int(x)) for x in ce["k_runaway"][1:])
+                      + f" of {ce.get('n_cal')}")
+                if va.get("final_runaway") is not None:
+                    print("    final-transition runaways " + " ".join(str(int(x)) for x in np.asarray(va["final_runaway"])[1:])
+                          + f" of {va['n']}")
+                if va.get("retry_eligible") is not None:
+                    keys_ = ("retry_eligible", "rescues_of_numerical_failures", "accepted_after_ordinary_rejection",
+                             "failed_after_ordinary_rejection", "retry_inadmissible", "retry_energy_flag",
+                             "ghost_inadmissible", "reverse_correction_expected_losses")
+                    print("    retries in the window (summed over sweeps; rungs 1..): " + "; ".join(
+                        f"{k_.replace('_', ' ')} " + " ".join(f"{x:.3g}" for x in np.asarray(va[k_], float)[1:])
+                        for k_ in keys_))
+                print("    verdict       " + " ".join(str(v_) for v_ in (va.get("verdict") or [])[1:])
+                      + f"  (tolerable rate {va.get('max_runaway')}, {va.get('sigma')} sigma; a pass needs >= "
+                      f"{va.get('min_transitions_for_pass')} runaway-free transitions)")
+                print("    Fisher p vs calibration (diagnostic) "
+                      + " ".join(f"{x:.2g}" for x in np.asarray(va.get("p_fisher", []), float)[1:]))
+                for k_, cl in enumerate(ho.get("classes") or []):
+                    if cl:
+                        print(f"    rung {k_} held-out: " + "; ".join(
+                            f"{lab} n {c_['n']}: runaway {c_['runaway']:.2f}, alpha {c_['alpha']:.2f}, movement "
+                            f"{c_['movement']:.3g}, work {c_['work']:.0f}" for lab, c_ in cl.items() if c_["n"]))
+                rs = {k_: r_ for k_, r_ in enumerate(va.get("reason", [])) if r_ and k_ > 0}
+                if rs:
+                    print(f"    reasons: {rs}")
+        if P and P.get("r_elig"):
+            el = np.stack(P["r_elig"]).astype(bool)
+            n_el = el.sum(axis=0)
+
+            def frac(key, inv=False):
+                x = np.stack(P[key]).astype(bool)
+                x = ~x if inv else x
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    return np.where(n_el > 0, (x & el).sum(axis=0) / np.maximum(n_el, 1), np.nan)
+
+            def masked_mean(key):
+                x = np.stack(P[key]).astype(float)
+                with np.errstate(over="ignore"):
+                    v = np.where(el, np.exp(np.nan_to_num(x, nan=-np.inf)), 0.0)
+                return np.where(n_el > 0, v.sum(axis=0) / np.maximum(n_el, 1), np.nan)
+
+            def any_mean(x):
+                x = np.asarray(x, float)
+                return float(np.mean(x[np.isfinite(x)])) if np.isfinite(x).any() else float("nan")
+
+            out["retry"] = {"eligible_rate": el.mean(axis=0), "eligible_count": n_el, "accepted": frac("r_take"),
+                            "inadmissible": frac("r_adm", True), "energy_flag": frac("r_div"),
+                            "ghost_inadmissible": frac("r_gadm", True), "ghost_energy_flag": frac("r_gdiv"),
+                            "alpha2_mean": masked_mean("r_la2"), "alpha_ordinary_mean": masked_mean("r_lord")}
+            tp = P.get("time") or {}
+            out["retry"].update(steps_actual=tp.get("steps_retry", 0), steps_padded=tp.get("steps_retry_padded", 0),
+                                calls=tp.get("retry_calls", 0))
+            if verbose:
+                rr = out["retry"]
+                print(f"retries (production): eligible per sweep, mean over rungs {np.mean(rr['eligible_rate'][1:]):.3f} "
+                      f"(cold rung {rr['eligible_rate'][-1]:.3f}); of eligible: accepted {any_mean(rr['accepted'][1:]):.2f}, "
+                      f"retry inadmissible {any_mean(rr['inadmissible'][1:]):.2f}, retry energy flag "
+                      f"{any_mean(rr['energy_flag'][1:]):.2f}, ghost inadmissible {any_mean(rr['ghost_inadmissible'][1:]):.2f}, "
+                      f"ghost energy flag {any_mean(rr['ghost_energy_flag'][1:]):.2f}; mean alpha_2 "
+                      f"{any_mean(rr['alpha2_mean'][1:]):.2f} vs ordinary retry acceptance "
+                      f"{any_mean(rr['alpha_ordinary_mean'][1:]):.2f} (the gap: the reverse correction); retry steps "
+                      f"actual {rr['steps_actual']} vs padded {rr['steps_padded']} in {rr['calls']} calls")
     if not P or not P["V"]:
         return out
     N = len(st["betas"])

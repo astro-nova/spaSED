@@ -331,6 +331,7 @@ def load_observations(obs_dir=DATA / "observations", bands=None, **band_kwargs):
 # =====================================================================================================================
 
 def main():
+    global GRID_N, MODEL_SCALE
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED, help="noise realisation seed")
     ap.add_argument("--outdir", type=Path, default=DATA,
@@ -340,7 +341,18 @@ def main():
     ap.add_argument("--describe", action="store_true",
                     help="only rewrite description.md's generated block (no JAX, no GPU) and stop")
     ap.add_argument("--verify", action="store_true", help="only check the inputs against data/MANIFEST.json")
+    ap.add_argument("--grid-n", type=int, default=None,
+                    help="a different model grid (e.g. the reduced scene of todo/stiffness_remedy_design.md § 5.2); needs "
+                         "its own --outdir; the footprint grid-n x pixel-scale must be whole pixels of every band")
+    ap.add_argument("--pixel-scale", type=float, default=None, help="model pixel scale [arcsec] with --grid-n")
     args = ap.parse_args()
+    if args.grid_n is not None or args.pixel_scale is not None:
+        if args.describe or Path(args.outdir).resolve() == DATA.resolve():
+            raise SystemExit("--grid-n / --pixel-scale: give a separate --outdir (the main mock's data and description "
+                             "stay unchanged)")
+        GRID_N = int(args.grid_n) if args.grid_n is not None else GRID_N
+        MODEL_SCALE = float(args.pixel_scale) if args.pixel_scale is not None else MODEL_SCALE
+        print(f"model grid overridden: {GRID_N} x {GRID_N} at {MODEL_SCALE:g}\"/px ({GRID_N * MODEL_SCALE:g}\")")
     if args.describe:
         print(f"wrote {update_description()}")
         return
