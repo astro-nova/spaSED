@@ -8469,3 +8469,21 @@ keys: approach=nrpt,diagnostics · kind=result,code
 - [code 2026-12-20] `resume_divergence.py`: unequal ladders reported as divergence during warmup (per-rung comparisons
   skipped); the reading uses the comparisons' results. `scripts/stiffness/run_tests.sh`: the pytest gate split from
   `overnight.sh` (whose default is now health, screen, toy stages).
+
+### 2026-12-20 · Server GPU: deterministic ops restore exact runs; resume code exact
+keys: approach=nrpt,diagnostics · kind=result,code
+
+- [observed 2026-12-20, user, server] `resume_divergence.py --mode capped` reads "deterministic and resume exact" both
+  with `JAX_PLATFORMS=cpu` and on the GPU with `XLA_FLAGS=--xla_gpu_deterministic_ops=true` (which had failed in cuDNN
+  autotuning before the GPU recovered).
+- [reading] The resume inside the validation window is exact on this machine; the GPU's run-to-run differences come
+  from operations with nondeterministic summation order (atomics / algorithm choice), removed by the flag. That
+  changes chains at rounding level, not their validity; with `gpu_health.py` agreeing with the CPU to ≤ 5e-6, no
+  evidence of wrong GPU arithmetic. Weakens the "Server GPU: library failures with unchanged software" hypothesis
+  that GPU results from 2026-12-18 on need rechecking (the cuSolver failure raised errors rather than returning wrong
+  numbers). Why the GPU stopped being reproducible without the flag after 2026-12-17 remains unresolved.
+- [code 2026-12-20] `scripts/stiffness/run_tests.sh` exports `--xla_gpu_deterministic_ops=true`.
+- [decision needed, user] Whether the overnight stages run with the flag (reproducible and exactly resumable, at
+  some speed cost; the same flag for every arm so timings stay matched).
+- [decision, user 2026-12-20] Yes: `overnight.sh` exports the flag for every stage and logs `XLA_FLAGS` at each
+  stage's start.

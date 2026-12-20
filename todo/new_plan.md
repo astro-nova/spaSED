@@ -174,9 +174,8 @@ Both designs await numerical checks and independent review. Assess precision and
 1. **Quasar fixed-β: closed [observed].** X7 round trip at float32 rounding; X6 chains keep their starts (0.89):
    slow mixing, no wrong kernel. Deferred: X9, the luminosity shear. [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83 (history).
 2. **Remedy comparison [two code reviews + fixes 2026-12-20 (driver 20b), CPU tests pass; GPU runs on hold].**
-   **Also blocked: since 2026-12-17 the server GPU is not bit-reproducible [observed]: two identical runs end with
-   different ladders (N 10 vs 7), so the resume tests cannot test resume there (exact on CPU); cause unresolved (history
-   2026-12-20).** Blocked on the user's **tolerable runaway rate** (`MAX_RUNAWAY`; unset → every validation unresolved, the gated
+   **Server GPU [observed]:** identical runs differ without `--xla_gpu_deterministic_ops=true` (summation order;
+   resume exact on CPU and with the flag; `run_tests.sh` and `overnight.sh` set it, user 2026-12-20). Blocked on the user's **tolerable runaway rate** (`MAX_RUNAWAY`; unset → every validation unresolved, the gated
    `bash scripts/stiffness/overnight.sh` stops at the screen; a 3σ pass with 0 runaways needs 129 transitions for 5%,
    658 for 1%). Then: tests → (b) screen → (d) toy (preflight, timing, control, run, score); after confirmation the
    reduced scene (reviewer: 3 × 3 at 0.6″) + dynesty; (f) one named arm (G4 "PENDING REVIEW" until the pairwise

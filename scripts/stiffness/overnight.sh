@@ -14,7 +14,11 @@
 # The tolerable runaway rate (validation) is the user's decision: MAX_RUNAWAY in the environment (e.g. MAX_RUNAWAY=0.05)
 # is read by the screen and by scripts/stiffness/common.py (the arms); unset, every validation is unresolved, the
 # screen exits 1 and toy_run refuses to start.
+# Deterministic GPU operations for every stage (user, 2026-12-20): without them the server GPU varies between identical
+# runs (summation order), so reruns, resumes and the filling control from one frozen state would not repeat. The same
+# flag for every stage keeps the timing stage's matched lengths valid. Logged at the start of each stage.
 set -u -o pipefail
+export XLA_FLAGS="${XLA_FLAGS:+$XLA_FLAGS }--xla_gpu_deterministic_ops=true"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 LOG="$ROOT/scripts/stiffness/out/logs"
 mkdir -p "$LOG"
@@ -25,7 +29,7 @@ fi
 
 run() {   # run <stage> <command...>; stop the whole sequence on failure
   local stage="$1"; shift
-  echo "=== [$stage] $(date '+%F %T') $*" | tee -a "$LOG/$stage.log"
+  echo "=== [$stage] $(date '+%F %T') XLA_FLAGS='$XLA_FLAGS' $*" | tee -a "$LOG/$stage.log"
   ( cd "$ROOT" && "$@" ) 2>&1 | tee -a "$LOG/$stage.log"
   local rc=${PIPESTATUS[0]}
   echo "=== [$stage] exit $rc at $(date '+%F %T')" | tee -a "$LOG/$stage.log"
