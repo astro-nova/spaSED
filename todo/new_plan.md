@@ -5,7 +5,7 @@ is the leading candidate. **Mock galaxy v2 (history 2026-12-18): reliability tes
 automatic starts × two seeds) disagree beyond Monte Carlo error (3 of 16 summaries resolved and R-hat ≥ 1.01, 13
 unresolved, 0 agree; gaps up to ~1.9 sd). **[observed]** Stiffness varies ~340-fold and predicts numerical
 runaways. Its contribution to G4 remains open. The completed screen stopped with two blocks unresolved at 5%.
-The [five-way replay](stiffness_remedy_design.md#33-paired-fixed-budget-replay-on-mock-v2) awaits GPU checks.
+The [five-way replay](stiffness_remedy_design.md#33-paired-fixed-budget-replay-on-mock-v2) is done (history 2026-12-20).
 See the [three-way mock-galaxy comparison](12_17_plan.md#required-end-to-end-comparison-on-the-mock-galaxy),
 [pipeline redesign](pipeline_redesign.md), [cleanup review](cleanup_review.md) and [pipeline rework](pipeline_rework.md).
 Labels: **[observed]** measured · **[reported]** user report, not yet recorded · **[hypothesis]** untested ·
@@ -174,11 +174,9 @@ The [warmup statistics](nrpt_readiness.md) and [M3 derivation](nrpt_m3.md) await
 
 1. **Quasar fixed-β: closed [observed].** X7 round trip at float32 rounding; X6 chains keep their starts (0.89):
    slow mixing, no wrong kernel. Deferred: X9, the luminosity shear. [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83 (history).
-2. **Mock v2 replay [proposed, implemented at user request].** The screen saved its results before exit 1.
-   Run the updated tests with deterministic GPU operations, then `screen_retry` separately on the saved screen.
-   Stop on balance or replay mismatch. Compare runaways and realised movement per leap across
-   all five arms, including retry and reverse work. Check step switches and the cost of the acceptance correction.
-   **[observed]** Local NumPy checks passed. JAX and GPU results are pending. Mixing and GPU efficiency stay open.
+2. **Mock v2 five-way replay (`screen_retry` on the saved screen) [observed]:** done, controls matched. Retry ≈ 1.9× capped movement per leap, 89/2,322 unrescued runaways (no
+   block passes 5%); adaptive rule 257 runaways, not a candidate. Uncapped moved most in all 18 blocks: the mean
+   objective cannot show a remedy helps mixing or G4. Open: retry's runaway definition; `retry_strata.py` (CPU).
    **Remedy comparison [proposed, blocked].** Revisit calibration coverage and validation precision before
    the toy comparison. Every screen block must pass. Charge the 2,064 validation sweeps (129 × 16) to each
    remedy at matched time. Then confirm the reduced scene, check dynesty and test one selected arm on mock v2.

@@ -8605,3 +8605,48 @@ keys: source=mock-galaxy · approach=nrpt,calibration,diagnostics · kind=result
   that misses stiff states. The stress test varies the metric and proposal distribution as well as the ceiling,
   so it cannot isolate which caused poor transfer. Keep stress results separate from validation and tuning.
   The five-way replay can use the saved screen. Its results and the effect on G4 remain unknown.
+
+### 2026-12-20 · Mock galaxy v2 screen_retry: five-way paired replay complete
+keys: source=mock-galaxy · approach=hmc,nrpt,diagnostics · kind=result
+
+- [observed, user-provided server GPU log, 13:38:57–15:38:38, deterministic ops, `calibration_screen.py
+  --replay-retry`] All 18 blocks ran (129 held-out states each, 2,322 paired transitions); exit 0. The regenerated
+  uncapped and capped controls matched the saved screen (runaway counts and objectives; no mismatch exit).
+  Saved to `tests/mock_galaxy/calibration_retry.pkl`; screen verdicts unchanged.
+- [observed] Totals, uncapped / capped / retry / fixed / adaptive: runaways 762 / 4 / 89 / 4 / 257; accepted
+  1257 / 2230 / 2106 / 2225 / 859. Retry rescued 673 of 762 first-stage runaways (block range 0/1 to 87/92).
+- [observed] Realised movement per scheduled leap (min over collective summaries, retry and ghost work charged),
+  per-block ratios (median, range, blocks > 1): capped/uncapped 0.243 (0.10–0.78, 0/18); retry/uncapped 0.50
+  (0.35–0.84, 0/18); retry/capped 1.89 (0.99–6.9, 16/18); fixed/capped 1.02 (0.97–1.10, 12/18);
+  adaptive/fixed 1.80 (0.90–5.6, 17/18); adaptive/retry 0.89 (0.53–1.65, 5/18). Uncapped had the largest value in
+  all 18 blocks.
+- [observed] Adaptive (secant rule, L_max leaps): completed 129/129 everywhere, switched on 93–129 paths per
+  block; larger-step fraction 0.13–0.55; mean acceptance before / after selection correction 0.75 / 0.58 (A0) to
+  0.16 / 0.13 (s0/seed2 b0). Retry acceptance before / after reverse correction: 0.71–0.98 / 0.33–0.89, the
+  correction costing most in A (few eligible retries) and least in the stiff runs.
+- [observed] Under the 5% / 3σ rule applied per block (computed here from the printed counts): retry 0 pass,
+  17 unresolved, 1 fail (s0/seed1 b0, 16/129); adaptive 1 pass, 10 unresolved, 7 fail. Retry counts unrescued
+  first-stage runaways (`nr._close_validation` definition), adaptive any path with peak energy error above the
+  threshold: the two arms' runaway definitions differ from each other and from the capped arm's.
+- [reading] Retry recovers about twice the capped movement per leap at near-capped acceptance; the adaptive
+  rule moves further when accepted but its kick/secant estimate misses stiffness (11% runaways), so as written
+  it is not a candidate. The fixed control confirms extra leaps at the capped step add nothing per leap.
+- [reading] The objective is a state-averaged mean. By it the current uncapped kernel beats every remedy in
+  every block despite 33% runaways, so this replay cannot show that any remedy improves mixing or G4: stalls
+  concentrated in stiff states lower conductance without lowering the mean much. A per-stiffness-stratum
+  breakdown (λ terciles in the saved pickles, CPU only) would show where each arm moves; it still only locates.
+
+### 2026-12-20 · retry_strata.py: CPU follow-up to the five-way replay (written, not run)
+keys: source=mock-galaxy · approach=hmc,diagnostics · kind=code
+
+- [user 2026-12-20] The updated stiffness tests passed on the GPU before `screen_retry`. Write the two CPU checks.
+  Retry's runaway definition stays unchanged; the user has not decided it.
+- [code] `tests/mock_galaxy/retry_strata.py` reads `calibration_screen.pkl` and `calibration_retry.pkl` (no
+  transitions; forced to CPU). Check 1: the retry arm's first-stage runaways by outcome (rescued, no retry because
+  the step was ≤ the cap, retry failed, retry rejected with / without the ghost running away). It prints the current
+  count (unrescued) and a like-for-like count (final trajectory failed, as the capped arm counts), each with the
+  screen's rate verdict. It refuses accepted retries that were ineligible or incomplete. Check 2: per arm, runaway %,
+  accepted % and movement per leap by the screen's λ terciles, stiff and beyond-coverage strata. Movement is the ratio
+  to capped on the same states per collective summary (median and range); the replay saved no summary variances.
+- [observed, local] On synthetic records the outcome categories add up to the first-stage runaways, and an arm
+  identical to capped gives ratio 1 in every stratum. Overlapping validation states make pooled numbers descriptive.
