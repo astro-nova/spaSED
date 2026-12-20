@@ -1,5 +1,5 @@
 # The scene target for the development samplers (NRPT `nrpt_physical`, the probes, the after-run cells), split out of
-# smc_standalone_toy_cell.py [S0] on 2026-11-23 (SMC parked for scenes; that cell keeps its own copy for its records).
+# scripts/archive/cells/smc_standalone_toy_cell.py [S0] on 2026-11-23 (SMC parked for scenes; that cell keeps its own copy for its records).
 # Builds exactly what [S0] built for any VARIANT except "slices": the tempered target q exp(beta V) with q the exact
 # joint prior, the preconditioner bands at stage 3's reference, the regional summaries and the galaxy-wide directions.
 # Needs: the notebook setup + stages 1-3 (`prepared`, `initial`, `model`, `config`). GPU, a few minutes.

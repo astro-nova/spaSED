@@ -1,7 +1,7 @@
 # NRPT with the shared physical kernel on a scene (design todo/nrpt_shared_kernel.md, D1-D5 by the user 2026-11-19;
 # driver spased.dev.nrpt_physical; CPU tests tests/dev/test_nrpt_physical.py). Its own tuning only: nothing from the
 # production replica exchange (no pt_pilot_*.pkl ladders or steps) and nothing from the SMC runs.
-# Needs: the notebook setup + stages 1-3 (`initial`, `config`, WORKDIR) and scene_target_cell.py [S0] (`target`; formerly smc_standalone_toy_cell.py [S0],
+# Needs: the notebook setup + stages 1-3 (`initial`, `config`, WORKDIR) and scene_target_cell.py [S0] (`target`; formerly scripts/archive/cells/smc_standalone_toy_cell.py [S0],
 # any VARIANT; despite the file name it builds the notebook's image). GPU. One GPU job at a time.
 # Read against (criteria, nrpt_shared_kernel.md): SMC-S affine_scalable on TNG (beta 1.4e-3 in 1.3 h, P 40-80 from beta
 # ~1e-3; history 2026-11-18/19), the untempered control (did not equilibrate in 3 h from stage 3's start), the old TNG
@@ -12,7 +12,7 @@ from spased.dev import nrpt_physical as nr
 
 # %% [N0] settings (cost / memory settings marked; the method's numbers are the design's)
 N_PATH = os.path.join(WORKDIR, "nrpt_physical.pkl")      # a clean run: delete the patch-2 run's file first (settings differ)
-N_PATCH = None              # from the probe (scalable_metric_tng_probe_cell, 2026-11-20): kappa_ritz and GB per patch
+N_PATCH = None              # from the probe (scripts/archive/cells/scalable_metric_tng_probe_cell, 2026-11-20): kappa_ritz and GB per patch
 assert N_PATCH is not None, "set N_PATCH from the patch probe (M1 at 2 / 3 / 4: ~0.30 / 0.06 / 0.02 GB per metric)"
 NS = nr.NRPTSettings(
     n_rounds=10,            # Pigeons.jl default (to confirm); warmup 2 + 4 + ... + 1024 = 2046 sweeps

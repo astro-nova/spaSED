@@ -1,5 +1,5 @@
 """Known-answer targets for the NRPT step-rule screen (stage 2, review 2026-11-23). Not a test module (no test_
-prefix); used by tests/dev and scripts/cells/nrpt_step_rules_screen.py.
+prefix); used by tests/dev and scripts/stiffness (formerly also scripts/archive/cells/nrpt_step_rules_screen.py).
 
 ``transition_target``: the 3 x 4 grid + shared offset of ``test_scalable_metric._linear_grid_target`` with a
 two-component likelihood. Component 1 is the linear-Gaussian target's likelihood; component 2 sits at the shared

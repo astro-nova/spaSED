@@ -1,5 +1,5 @@
-# The development tests reuse the toy targets of tests/test_replica_exchange.py
-# (`from test_replica_exchange import ...`); pytest puts only this directory on
+# The development tests import shared targets from sibling test modules and from tests/toy_scene.py
+# (`from toy_scene import ...`); pytest puts only this directory on
 # sys.path, so add the parent tests/ directory as well.
 import os
 import sys

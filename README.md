@@ -504,7 +504,7 @@ The FSPS tables for `SSPStars` are built once into `$SPASED_DATA` (default `~/.s
 python -m pytest tests/
 ```
 
-The suite covers the code still under development: `test_pipeline.py` (the five stages end to end on a toy scene with resume, extension, reruns and a second run; configuration; revisions), `tests/inference/` (the workflow's NRPT against the development driver chain for chain, records, warmup as its own step, extension; the numpy pieces) and `test_slice_moves.py`, plus `tests/dev/` for the development modules and the frozen six-stage pipeline (`tests/dev/test_regional_pipeline.py`, `tests/dev/test_replica_exchange.py`); the JAX tests are skipped if JAX is missing. Tests of finished functionality (spectral modules, FSPS parity, emulator, scene contracts, upstream 1D Prospector) were retired on 2026-10-09 and remain in git history (commit `c7e99de`).
+The suite covers the code still under development: `test_pipeline.py` (the five stages end to end on a toy scene with resume, extension, reruns and a second run; configuration; revisions), `tests/inference/` (the workflow's NRPT against the development driver chain for chain, records, warmup as its own step, extension; the numpy pieces) and `test_slice_moves.py`, plus `tests/dev/` for the development modules (tests of finished development work moved to `scripts/archive/` on 2026-12-20); the JAX tests are skipped if JAX is missing. Tests of finished functionality (spectral modules, FSPS parity, emulator, scene contracts, upstream 1D Prospector) were retired on 2026-10-09 and remain in git history (commit `c7e99de`).
 
 ## Repository Structure
 

@@ -85,7 +85,7 @@ sampler:
     max_collisions: 7            # reflections per drift before a proposal is rejected: design D4 proposal (unconfirmed)
     kind: m1                     # scalable metric: M1 (per-pixel blocks + exact coarse level)
     patch: 2                     # coarse-level patch [model pixels]: 2 the finest; larger only for device memory,
-                                 # measured per image (scripts/cells/scalable_metric_tng_probe_cell.py)
+                                 # measured per image (scripts/archive/cells/scalable_metric_tng_probe_cell.py)
     batch_size: 16               # rungs per kernel call (device memory; with fill it also groups the lockstep)
     metric_bands: null           # null: one metric per rung; K: K metrics shared by bands of adjacent rungs (memory)
     rungs_per_band: null         # or: every n adjacent rungs share one metric (memory); at most one of the two

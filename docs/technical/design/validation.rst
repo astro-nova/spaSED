@@ -37,8 +37,9 @@ The test suite
 --------------
 
 The tests live in ``tests``. Since 2026-10-09 they cover only the samplers
-still under development (``test_replica_exchange.py``,
-``test_simulated_tempering.py``, ``test_slice_moves.py``). The tests below
+still under development (``tests/dev/``, ``tests/inference/``,
+``test_slice_moves.py``; tests of finished development work moved to
+``scripts/archive/`` on 2026-12-20). The tests below
 checked the spectral and scene model; they passed and were retired with that
 code finished, and remain in git history (commit ``c7e99de``) to restore when
 that code changes:

@@ -15,7 +15,7 @@ bands: two with a 3 x 3 PSF, one also 2 x 2 block-resampled; a luminosity shear 
 - the factor builds at beta = 0 with the completion and stops without it (2 x 2 continuity grid);
 - the contrast check is 1 for an exact metric (and the review's 2-D example: [1, 100] under A^T H0 A);
 - the kernel with the structured operations equals the kernel with the same matrix applied densely;
-- the scene adapter on the toy scene of test_replica_exchange (response, locality, reach).
+- the scene adapter on the toy scene of tests/toy_scene.py (response, locality, reach).
 Tolerances are test parameters, not method settings.
 """
 import numpy as np

@@ -5,7 +5,7 @@
 #   bash scripts/stiffness/run_tests.sh --run-slow   # extra arguments go to pytest
 #
 # Deterministic GPU operations: the exact-resume tests compare runs bitwise, and the server GPU varies between
-# identical runs without this (summation order; history 2026-12-20, resume_divergence.py).
+# identical runs without this (summation order; history 2026-12-20, scripts/archive/stiffness/resume_divergence.py).
 set -u -o pipefail
 export XLA_FLAGS="${XLA_FLAGS:+$XLA_FLAGS }--xla_gpu_deterministic_ops=true"
 cd "$(dirname "$0")/../.."

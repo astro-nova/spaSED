@@ -142,7 +142,10 @@
       "Bash(python -m py_compile scripts/cells/scene_target_cell.py)",
       "Bash(bash -n scripts/stiffness/run_tests.sh)",
       "Bash(bash -n scripts/stiffness/overnight.sh)",
-      "Bash(python -)"
+      "Bash(python -)",
+      "Bash(awk -F/ '{d=$1\"/\"$2; if \\(NF>3\\) d=d\"/\"$3; c[d]++} END {for \\(k in c\\) print c[k], k}')",
+      "Bash(sort -k2)",
+      "Read(//Users/saifa/work/projects/scripts/**)"
     ]
   }
 }

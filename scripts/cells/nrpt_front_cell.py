@@ -72,7 +72,7 @@ for w in w_list:
     print("   " + "; ".join(f"{a} ({b_f[a]:.2g}): {o}/{nl:.0f} ({o / nl:.2f})" if nl > 0 else f"{a}: {o}/0"
                           for a, o, nl in rr[::max(1, len(rr) // 24)]))
 
-# %% [F1] lineages at the front; check against the benchmark label of tng_origin_memory_cell [O3] if it ran
+# %% [F1] lineages at the front; check against the benchmark label of scripts/archive/cells/tng_origin_memory_cell [O3] if it ran
 # (evaluation only); V separation of the lineages at the band's rungs (step-3 feasibility)
 lin_f, lin_rep_f = nr.lineage_sides(rep_f, a_f, b_f_)                   # (T, N): -1 hot, +1 cold, 0 unseen
 V_f = np.stack(P_f["V"]).astype(np.float64)

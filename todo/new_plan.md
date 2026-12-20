@@ -180,7 +180,7 @@ Both designs await numerical checks and independent review. Assess precision and
    658 for 1%). Then: tests → (b) screen → (d) toy (preflight, timing, control, run, score); after confirmation the
    reduced scene (reviewer: 3 × 3 at 0.6″) + dynesty; (f) one named arm (G4 "PENDING REVIEW" until the pairwise
    criterion is agreed). Open in design § 7: H1 / H2, all-resolved Lanczos policy (reviewer: provisional yes).
-   Then (2) reference posterior, (3) SBC. Deferred: dust_floor_check, fixed-logzsol evidence, cap changes.
+   Then (2) reference posterior, (3) SBC. Deferred: dust_floor_check (archived), fixed-logzsol evidence, cap changes.
 3. **Warmup readiness check (paused with development).** Implemented (diagnostic / active); on mock v2 4 of 5
    degraded kernels passed it (only s0/seed1 flagged, as drift); it tests drift and centre, not acceptance. Thresholds unconfirmed.
 4. **Clean mock-quasar rerun with the check** (paused): vs the frozen-rule run at matched total wall time.
@@ -241,6 +241,7 @@ A fixed-temperature screen alone cannot justify changing defaults. Record inconc
 - [History](history.md): every result, number, correction and failed attempt.
 - Designs: [NRPT shared kernel](nrpt_shared_kernel.md), [global weights review](global_weights_review.md), [scaling plan](scaling_plan.md), [physical kernel](physical_kernel.md),
   [standalone SMC](smc_standalone_design.md), [QSOGen AGN model](qsogen_integration.md), [weight method](hierarchical_weights_design.md).
-- [Cell index](../scripts/cells/README.md) covers inputs, outputs and run status, including `tng_origin_memory_cell.py` and `nrpt_front_cell.py`.
+- [Cell index](../scripts/cells/README.md) covers inputs, outputs and run status of the active cells (e.g. `nrpt_front_cell.py`);
+  finished development work (cells, scripts, tests) is in [scripts/archive](../scripts/archive/README.md) (2026-12-20).
 - Archived plans: [2026-11-23](archive/new_plan_snapshot_2026-11-23.md), [2026-11-16](archive/new_plan_snapshot_2026-11-16.md), [2026-10-16](archive/new_plan_snapshot_2026-10-16.md),
   [2026-10-15b](archive/new_plan_snapshot_2026-10-15b.md), [2026-10-15](archive/new_plan_snapshot_2026-10-15.md), [maps/exactness log](archive/new_plan_log_2026-10-07.md).

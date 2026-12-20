@@ -8487,3 +8487,23 @@ keys: approach=nrpt,diagnostics · kind=result,code
   some speed cost; the same flag for every arm so timings stay matched).
 - [decision, user 2026-12-20] Yes: `overnight.sh` exports the flag for every stage and logs `XLA_FLAGS` at each
   stage's start.
+
+### 2026-12-20 · Finished development work moved to scripts/archive
+keys: kind=code,decision
+
+- [decision, user 2026-12-20] Move scripts, cells and tests that are not part of the current work order to
+  `scripts/archive/`; CLAUDE.md says it holds old development work, left out of routine searches and opened only to
+  look up how an old result was produced.
+- [code 2026-12-20] Moved (109 files): 86 notebook cells (workstreams G, K1, AGN screens, umbrella, NRST, six-stage
+  pipeline incl. `scripts/cells/archive/` P1/P2, SMC, the finished November checks, the step-rule and
+  transition-weighting screens); tests `test_pt_dev`, `test_simulated_tempering`, `test_umbrella`,
+  `test_regional_pipeline`, `test_smc2` (modules no current code imports); mock galaxy diagnostics `ladder_profile`,
+  `kernel_attribution`, `stiffness_check`, `tau_check`, `dust_floor_check`; `scripts/tmp/`, `pt_roundtrip_null.py`,
+  `stiffness/resume_divergence.py`, mock-quasar scratch files. Kept in place after checking imports:
+  `test_smc_standalone.py` and `test_replica_exchange.py` (the dev NRPT imports the pilot rule, step limit, τ
+  estimators and reflections from `smc_mutation`, and ladder construction from `regional.jax_pt`), `truth_check.py`
+  (imported by `repeat_runs.py`), `compare_arms.py` / `cascade_replay.py` (imported by `reproducibility.py` /
+  `calibration_screen.py`). `scripts/archive/README.md` (contents, former locations), `conftest.py` (never collected),
+  `cells/README.md` (snapshot of the cell index with links fixed); `scripts/cells/README.md` reduced to the active
+  cells and scripts; path references updated in CLAUDE.md, README.md, `docs/technical/design/validation.rst`, the plan,
+  `inference.default.yaml` and comments of kept cells and tests. History entries keep their original paths.

@@ -13,7 +13,7 @@ science = ScienceConfig(integrated_error_floor=0.02,
                         report_quantities=None,           # None: the supported defaults (definitions printed once)
                         report_fields=["logmass", "dust2", "logzsol"])
 inference = InferenceConfig.load_default(seed=0)          # or InferenceConfig.load("inference.yaml")
-# Memory settings are measured per image (scalable_metric_tng_probe_cell.py), never copied from another image:
+# Memory settings are measured per image (scripts/archive/cells/scalable_metric_tng_probe_cell.py), never copied from another image:
 # e.g. InferenceConfig.from_dict({"sampler": {"nrpt": {"patch": 3, "rungs_per_band": 3}}}, seed=0)
 execution = ExecutionConfig(workdir=WORKDIR, max_call_minutes=180, max_total_hours=12,
                             snapshot_every=128)           # all-rung snapshots every 128 production sweeps (storage)
