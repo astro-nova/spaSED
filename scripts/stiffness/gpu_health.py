@@ -59,7 +59,8 @@ def main():
     print("\nreading: " + ("GPU healthy and reproducible on these operations" if not bad else
                            f"problems in {bad}: the GPU / CUDA state is not trustworthy; restart the container (or "
                            "reset the GPU / reboot the host) and rerun; if it persists, suspect the card"))
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

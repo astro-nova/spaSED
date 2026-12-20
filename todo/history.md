@@ -8443,3 +8443,13 @@ keys: approach=diagnostics · kind=result,correction
   numbers) need a check on a healthy device or on CPU before they are relied on. Untested.
 - [code 2026-12-20] `scripts/stiffness/gpu_health.py`: matmul, QR, Cholesky, eigh, conv2d, a chaotic float32 map and a
   gradient on fixed inputs; runs at all, 20 repeats bitwise identical, max relative difference vs CPU.
+
+### 2026-12-20 · GPU health check on the server: cuSolver dead, the rest healthy
+keys: approach=diagnostics · kind=result,code
+
+- [observed 2026-12-20, user] `gpu_health.py`: matmul, conv2d, a chaotic float32 map and a gradient run, repeat
+  bitwise and match the CPU (≤ 5e-6 relative); QR, Cholesky and eigh all fail (`gpusolverDnCreate`: cuSolver internal
+  error). cuSolver worked earlier in the same session (the 03:16 test run built metrics, which use QR / eigh), so the
+  device state degraded during the session; software unchanged.
+- [decision pending, user] Reset the GPU / reboot the host, rerun the health check and the 2026-12-17 resume test.
+- [code 2026-12-20] `gpu_health.py` exits 1 on any problem; `overnight.sh` runs it as the first stage (`health`).

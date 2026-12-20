@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Staged sequence for todo/stiffness_remedy_design.md (review 2026-12-20: gated). Run on the GPU server:
 #
-#   bash scripts/stiffness/overnight.sh                       # default: tests, screen, the toy stages
+#   bash scripts/stiffness/overnight.sh                       # default: GPU health, tests, screen, the toy stages
 #   bash scripts/stiffness/overnight.sh reduced_fit dynesty_funnel dynesty_reduced reduced   # after confirming the scene
 #   bash scripts/stiffness/overnight.sh mock:retry            # the four-run test for ONE chosen arm (never by default)
 #
@@ -19,7 +19,7 @@ LOG="$ROOT/scripts/stiffness/out/logs"
 mkdir -p "$LOG"
 STAGES=("$@")
 if [ ${#STAGES[@]} -eq 0 ]; then
-  STAGES=(tests screen toy_preflight toy_timing toy_control toy_run toy_score)
+  STAGES=(health tests screen toy_preflight toy_timing toy_control toy_run toy_score)
 fi
 
 run() {   # run <stage> <command...>; stop the whole sequence on failure
@@ -36,6 +36,8 @@ run() {   # run <stage> <command...>; stop the whole sequence on failure
 
 for st in "${STAGES[@]}"; do
   case "$st" in
+    health)   # the GPU runs and repeats the basic operations (2026-12-20: cuSolver failed mid-session)
+      run health python scripts/stiffness/gpu_health.py ;;
     tests)
       run tests python -m pytest tests/dev/test_step_ceiling.py tests/dev/test_stiffness_review.py tests/dev/test_stiffness_followup.py -x -q
       run tests python -m pytest tests/dev/test_nrpt_physical.py -x -q ;;
