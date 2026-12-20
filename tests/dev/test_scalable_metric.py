@@ -54,8 +54,25 @@ def _pixel_phot(th):
     return (10 ** (0.4 * m))[:, None] * (1 + 0.3 * f * phi[:, None] + 0.2 * phi[:, None] ** 2 + 0.1 * (f + 1) * s)
 
 
+def conv_same(img, ker):
+    """``scipy.signal.convolve2d(img, ker, mode="same")`` for an odd kernel, as a sum of shifted copies of the
+    zero-padded image (one term per kernel element). Not ``jax.scipy.signal.convolve2d``: that runs on cuDNN, which
+    under ``--xla_gpu_deterministic_ops`` finds no working algorithm for these tiny images on the server GPU
+    (status 5003; history 2026-12-20). The same linear map; only the float summation order differs."""
+    ker = np.asarray(ker, np.float64)
+    (ka, kb), (n, m) = ker.shape, img.shape
+    ca, cb = ka // 2, kb // 2
+    xp = jnp.pad(img, ((ca, ka - 1 - ca), (cb, kb - 1 - cb)))
+    out = jnp.zeros_like(img)
+    for a in range(ka):
+        for b in range(kb):
+            if ker[a, b] != 0:
+                out = out + float(ker[a, b]) * xp[ka - 1 - a:ka - 1 - a + n, kb - 1 - b:kb - 1 - b + m]
+    return out
+
+
 def _conv(img):
-    return jax.scipy.signal.convolve2d(img, jnp.asarray(KER, img.dtype), mode="same")
+    return conv_same(img, KER)
 
 
 def _apply_L(img):
@@ -559,14 +576,13 @@ def _linear_grid_target(tag="lin", shear=False):
     d = 1 + npx
     pix = (1 + np.arange(npx)).reshape(npx, 1)
     q = 4.0
-    ker = jnp.asarray(KER, jnp.float32)
     wts = jnp.asarray(np.random.default_rng(5).uniform(0.5, 2.0, (ny, nx)), jnp.float32)
 
     def phot(th):
         return jnp.stack([th[1:] + th[0], jnp.broadcast_to(th[0], (npx,))], axis=1)
 
     def L(img):
-        return jnp.concatenate([(jnp.sqrt(wts) * jax.scipy.signal.convolve2d(img[..., f], ker, mode="same")
+        return jnp.concatenate([(jnp.sqrt(wts) * conv_same(img[..., f], KER)
                                  * 3.0).ravel() for f in range(2)])
 
     cont = {"continuity": [{"name": "x", "idx": pix.reshape(ny, nx, 1), "prec": [q]}]}

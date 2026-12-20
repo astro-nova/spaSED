@@ -8,6 +8,21 @@ import jax.numpy as jnp
 KER = np.array([[0.05, 0.1, 0.05], [0.1, 0.4, 0.1], [0.05, 0.1, 0.05]])
 
 
+def conv_same(img, ker):
+    """``scipy.signal.convolve2d(img, ker, mode="same")`` without cuDNN: a copy of
+    ``tests/dev/test_scalable_metric.conv_same`` (see there; history 2026-12-20)."""
+    ker = np.asarray(ker, np.float64)
+    (ka, kb), (n, m) = ker.shape, img.shape
+    ca, cb = ka // 2, kb // 2
+    xp = jnp.pad(img, ((ca, ka - 1 - ca), (cb, kb - 1 - cb)))
+    out = jnp.zeros_like(img)
+    for a in range(ka):
+        for b in range(kb):
+            if ker[a, b] != 0:
+                out = out + float(ker[a, b]) * xp[ka - 1 - a:ka - 1 - a + n, kb - 1 - b:kb - 1 - b + m]
+    return out
+
+
 def _parts():
     """A 3 x 4 grid field x plus one shared offset s, uniform box prior; V = continuity + Gaussian data in two bands
     through a 3 x 3 PSF: band 0 sees x_p + s, band 1 sees s. At beta = 1 a proper Gaussian; the box is +-5 sd, so the
@@ -19,14 +34,13 @@ def _parts():
     d = 1 + npx
     pix = (1 + np.arange(npx)).reshape(npx, 1)
     q = 4.0
-    ker = jnp.asarray(KER, jnp.float32)
     wts = jnp.asarray(np.random.default_rng(5).uniform(0.5, 2.0, (ny, nx)), jnp.float32)
 
     def phot(th):
         return jnp.stack([th[1:] + th[0], jnp.broadcast_to(th[0], (npx,))], axis=1)
 
     def L(img):
-        return jnp.concatenate([(jnp.sqrt(wts) * jax.scipy.signal.convolve2d(img[..., f], ker, mode="same")
+        return jnp.concatenate([(jnp.sqrt(wts) * conv_same(img[..., f], KER)
                                  * 3.0).ravel() for f in range(2)])
 
     cont = {"continuity": [{"name": "x", "idx": pix.reshape(ny, nx, 1), "prec": [q]}]}

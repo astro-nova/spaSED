@@ -16,7 +16,7 @@ import jax.numpy as jnp
 
 from spased.dev import physical_kernel as pk
 from spased.dev import scalable_metric as sm
-from test_scalable_metric import KER
+from test_scalable_metric import KER, conv_same
 
 
 def transition_target(tag="nrpt_transition", c=3.0, delta=2.0, p2=0.3):
@@ -26,14 +26,13 @@ def transition_target(tag="nrpt_transition", c=3.0, delta=2.0, p2=0.3):
     d = 1 + npx
     pix = (1 + np.arange(npx)).reshape(npx, 1)
     q = 4.0
-    ker = jnp.asarray(KER, jnp.float32)
     wts = jnp.asarray(np.random.default_rng(5).uniform(0.5, 2.0, (ny, nx)), jnp.float32)
 
     def phot(th):
         return jnp.stack([th[1:] + th[0], jnp.broadcast_to(th[0], (npx,))], axis=1)
 
     def Lop(img):
-        return jnp.concatenate([(jnp.sqrt(wts) * jax.scipy.signal.convolve2d(img[..., f], ker, mode="same")
+        return jnp.concatenate([(jnp.sqrt(wts) * conv_same(img[..., f], KER)
                                  * 3.0).ravel() for f in range(2)])
 
     cont = {"continuity": [{"name": "x", "idx": pix.reshape(ny, nx, 1), "prec": [q]}]}
