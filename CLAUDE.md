@@ -59,6 +59,11 @@ edit the plan, `scripts/cells/README.md` or `todo/archive/`, follow the `plan-ma
 skill (`.claude/skills/plan-maintenance/SKILL.md`); add history entries with the `history` skill.
 
 Persistent rules:
+- **Prefer existing code to new machinery (user, 2026-12-20).** Before writing a helper, look for one in spaSED
+  itself (e.g. `_fftconvolve_same` for a PSF-like convolution, the code path the model actually runs) or in a
+  common scientific / astronomical library (numpy, scipy, astropy, photutils, statmorph, scikit-image, reproject,
+  ...), and use it when it fits. In-house code is fine when it brings a real gain: running on the GPU / under JAX
+  (jit, grad, vmap), speed or memory, or a fit the library cannot do; say briefly what the gain is.
 - Preserve the scientific priors and target. Resolve unsupported components
   explicitly rather than changing the prior to suit a sampler.
 - Learned mode/direction information is allowed under the user's 2026-10-14 rule:

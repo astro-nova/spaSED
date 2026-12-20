@@ -163,8 +163,8 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 **How should the kernel handle stiffness that varies by orders of magnitude across the posterior? (user to decide;
 gates § 3: G4 failed on mock v2; seen on the toy and the AGN host.)** Arms (none built): today's kernel, a capped step
 distribution, single-retry DR-HMC, sharing a calibrated ceiling ε_cap < 2/√λ_max (built in the dev driver 20b, not
-yet run on GPU); then probabilistic DR, AutoStep, GIST. **Needed first: the tolerable runaway rate per transition**
-for validation (and with it the held-out sample size), and the G4 pairwise criterion.
+yet run on GPU); then probabilistic DR, AutoStep, GIST. **Tolerable runaway rate: 5% per transition (user
+2026-12-20)**, validation window sized for it; still needed: the G4 pairwise criterion.
 
 ## Next steps [proposed]
 
@@ -175,9 +175,10 @@ Both designs await numerical checks and independent review. Assess precision and
    slow mixing, no wrong kernel. Deferred: X9, the luminosity shear. [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83 (history).
 2. **Remedy comparison [two code reviews + fixes 2026-12-20 (driver 20b), CPU tests pass; GPU runs on hold].**
    **Server GPU [observed]:** identical runs differ without `--xla_gpu_deterministic_ops=true` (summation order;
-   resume exact on CPU and with the flag; `run_tests.sh` and `overnight.sh` set it, user 2026-12-20). Blocked on the user's **tolerable runaway rate** (`MAX_RUNAWAY`; unset → every validation unresolved, the gated
-   `bash scripts/stiffness/overnight.sh` stops at the screen; a 3σ pass with 0 runaways needs 129 transitions for 5%,
-   658 for 1%). Then: tests → (b) screen → (d) toy (preflight, timing, control, run, score); after confirmation the
+   resume exact on CPU and with the flag; `run_tests.sh` and `overnight.sh` set it, user 2026-12-20). **Tolerable runaway rate 5% (user 2026-12-20; `MAX_RUNAWAY` in
+   `overnight.sh`):** a 3σ pass with 0 runaways needs 129 transitions; the screen derives its validation sample from
+   it. The arms' validation window is 2064 sweeps (129 held-out states × `calibration_every` 16;
+   user 2026-12-20), charged to the remedy arms in the matched-time budget. Then: tests → (b) screen → (d) toy (preflight, timing, control, run, score); after confirmation the
    reduced scene (reviewer: 3 × 3 at 0.6″) + dynesty; (f) one named arm (G4 "PENDING REVIEW" until the pairwise
    criterion is agreed). Open in design § 7: H1 / H2, all-resolved Lanczos policy (reviewer: provisional yes).
    Then (2) reference posterior, (3) SBC. Deferred: dust_floor_check (archived), fixed-logzsol evidence, cap changes.

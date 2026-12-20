@@ -8507,3 +8507,41 @@ keys: kind=code,decision
   `cells/README.md` (snapshot of the cell index with links fixed); `scripts/cells/README.md` reduced to the active
   cells and scripts; path references updated in CLAUDE.md, README.md, `docs/technical/design/validation.rst`, the plan,
   `inference.default.yaml` and comments of kept cells and tests. History entries keep their original paths.
+
+### 2026-12-20 · Stiffness tests with deterministic ops: cuDNN fails on the test targets' convolutions
+keys: approach=diagnostics · kind=result,code
+
+- [observed 2026-12-20, user, server GPU, `run_tests.sh` with `--xla_gpu_deterministic_ops=true`] Both
+  `test_resume_inside_validation_and_extension_equal_uninterrupted` cases and the rest of `test_step_ceiling.py` pass
+  (18 passed); `test_stiffness_review.py::test_accepting_readiness_on_resume_still_calibrates[capped]` fails building
+  the linear-grid target: cuDNN finds no working algorithm for a 3 × 4 image with a 3 × 3 kernel (every engine status
+  5003), as on the first deterministic attempt.
+- [reading] A limitation of cuDNN under deterministic ops on this GPU, in test targets only: the forward model
+  convolves by FFT (`_fftconvolve_same`), never through cuDNN.
+- [code 2026-12-20] `tests/dev/test_scalable_metric.conv_same` (copy in `tests/inference/inference_targets.py`): the
+  "same" convolution as a sum of shifted copies of the padded image, in the linear-grid, transition and inference
+  targets; equal to `scipy.signal.convolve2d` to 1.3e-15 (numpy, asymmetric kernels, five image shapes). The funnel does
+  not convolve, so the 18 passing tests are unaffected. `run_tests.sh` uses pytest `--sw` (resume from the last
+  failure; `--sw-reset` for a full run). Open: `gpu_health.py`'s cuDNN conv2d check under the flag (overnight's health
+  stage).
+
+### 2026-12-20 · Tolerable runaway rate 5%; screen sample derived from it
+keys: approach=calibration,nrpt · kind=decision,code
+
+- [decision, user 2026-12-20] Tolerable runaway rate per transition for validation: 5% (`MAX_RUNAWAY`), with the
+  validation sample it requires.
+- [code 2026-12-20] `overnight.sh` exports `MAX_RUNAWAY=0.05` (an environment value overrides it; logged per stage);
+  `calibration_screen.py --n-val` defaults to `step_calibration.min_transitions_for(max_runaway, sigma)` = 129 at
+  5% / 3σ (0/129 bounds the rate at 0.0499, 0/128 at 0.0503), 64 without a rate; validation states are made distinct
+  (`np.unique`: requesting more than a block holds no longer repeats states), with a printed note when fewer remain.
+- [open, user's call] The arms' driver validation keeps one held-out state per `calibration_every` (16) validation
+  sweeps: 512 / 16 = 32 per rung with the arms' 10 rounds, so every remedy arm is unresolved (ineligible) at 5%.
+  Options: `validation_sweeps` = 129 × 16 = 2064 (more than doubles the toy's warmup cost; held-out time counts before
+  production), or reserve states more often (more correlated, so the nominal bound is more optimistic).
+- [decision, user 2026-12-20] Option 1: a validation window of 2064 sweeps for the arms.
+- [code 2026-12-20] `scripts/stiffness/common.settings` (toy and reduced arms): with `MAX_RUNAWAY` set and no explicit
+  `validation_sweeps`, `validation_sweeps = min_transitions_for(MAX_RUNAWAY, validation_sigma) × calibration_every`
+  (129 × 16 = 2064 at 5% / 3σ), so each rung's held-out sample can reach the verdict. Only the capped / retry arms
+  run it; `common.timing` counts it in their time before production, so at matched total time they get
+  correspondingly fewer production sweeps than "none". Existing timing / arm checkpoints (none run yet) would no
+  longer match their settings. The full-mock arm (`repeat_runs.py`) has its own settings and is unchanged.

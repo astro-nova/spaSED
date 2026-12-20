@@ -11,14 +11,15 @@
 # The reduced scene needs the user's confirmed grid: GRID_N and PIXEL_SCALE environment variables for
 # reduced_generate / reduced_fit (reduced_mock.py prints the choices without them). The four-run test on the full
 # mock is run for one arm named on the command line, after the toy and reduced-mock comparisons are read.
-# The tolerable runaway rate (validation) is the user's decision: MAX_RUNAWAY in the environment (e.g. MAX_RUNAWAY=0.05)
-# is read by the screen and by scripts/stiffness/common.py (the arms); unset, every validation is unresolved, the
-# screen exits 1 and toy_run refuses to start.
+# The tolerable runaway rate per transition (validation): 5% (user, 2026-12-20), MAX_RUNAWAY below (an environment
+# value overrides it), read by the screen and by scripts/stiffness/common.py (the arms). The screen's validation
+# sample follows from it (step_calibration.min_transitions_for: 129 runaway-free transitions for 5% at 3 sigma).
 # Deterministic GPU operations for every stage (user, 2026-12-20): without them the server GPU varies between identical
 # runs (summation order), so reruns, resumes and the filling control from one frozen state would not repeat. The same
 # flag for every stage keeps the timing stage's matched lengths valid. Logged at the start of each stage.
 set -u -o pipefail
 export XLA_FLAGS="${XLA_FLAGS:+$XLA_FLAGS }--xla_gpu_deterministic_ops=true"
+export MAX_RUNAWAY="${MAX_RUNAWAY:-0.05}"   # tolerable runaway rate per transition (user, 2026-12-20)
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 LOG="$ROOT/scripts/stiffness/out/logs"
 mkdir -p "$LOG"
@@ -29,7 +30,7 @@ fi
 
 run() {   # run <stage> <command...>; stop the whole sequence on failure
   local stage="$1"; shift
-  echo "=== [$stage] $(date '+%F %T') XLA_FLAGS='$XLA_FLAGS' $*" | tee -a "$LOG/$stage.log"
+  echo "=== [$stage] $(date '+%F %T') XLA_FLAGS='$XLA_FLAGS' MAX_RUNAWAY=$MAX_RUNAWAY $*" | tee -a "$LOG/$stage.log"
   ( cd "$ROOT" && "$@" ) 2>&1 | tee -a "$LOG/$stage.log"
   local rc=${PIPESTATUS[0]}
   echo "=== [$stage] exit $rc at $(date '+%F %T')" | tee -a "$LOG/$stage.log"

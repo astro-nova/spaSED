@@ -57,7 +57,10 @@ def main():
     p.add_argument("--runs", nargs="+", default=list(RUNS), choices=list(RUNS))
     p.add_argument("--blocks", type=int, default=4)
     p.add_argument("--n-cal", type=int, default=32, help="calibration states (the design's 32 per rung)")
-    p.add_argument("--n-val", type=int, default=64)
+    p.add_argument("--n-val", type=int, default=None,
+                   help="validation states per block; default: the fewest runaway-free transitions whose bound reaches "
+                        "--max-runaway at --sigma (step_calibration.min_transitions_for: 129 for 5%% at 3 sigma), "
+                        "64 without a tolerable rate")
     p.add_argument("--candidates", type=int, default=6)
     p.add_argument("--lanczos", type=int, default=40)
     p.add_argument("--resid-tol", type=float, default=1e-2)
@@ -75,6 +78,8 @@ def main():
     from spased.dev.scalable_metric import make_structured_ops
     from spased.utils.jax_dtype import float_dtype
 
+    if a.n_val is None:   # the validation sample the verdict needs (no tolerable rate: the verdict is unresolved anyway)
+        a.n_val = sc.min_transitions_for(a.max_runaway, a.sigma) if a.max_runaway else 64
     dtype = float_dtype()
     ft = np.dtype(dtype).type
     missing = [n for n in a.runs if not (HERE / RUNS[n][0]).exists()]
@@ -181,7 +186,9 @@ def main():
               f"L_max (next-round range) {r['Lmax']}")
         for b in range(a.blocks - 1):
             ci = np.linspace(edges[b], edges[b + 1] - 1, a.n_cal).round().astype(int)
-            vi = np.linspace(edges[b + 1], n - 1, a.n_val).round().astype(int)
+            vi = np.unique(np.linspace(edges[b + 1], n - 1, a.n_val).round().astype(int))   # distinct states only
+            if len(vi) < a.n_val:
+                print(f"  block {b}: only {len(vi)} distinct later states for {a.n_val} requested (the verdict uses {len(vi)})")
             Xc = X[ci]
             Xv = np.stack([np.zeros_like(Xc), Xc], axis=1)
             res = sc.calibrate(r["kern"], r["lan"], r["toz"], r["met"].get, np.array([-1, 0]), np.array([0.0, r["beta"]]),
@@ -261,7 +268,7 @@ def main():
         print("\n=== stress (cross-run; not a validation): each run's block-0 ceiling and metric on s0/seed2's later states")
         r2 = runs["s0/seed2"]
         n2 = len(r2["X"])
-        vi = np.linspace(n2 // a.blocks, n2 - 1, a.n_val).round().astype(int)
+        vi = np.unique(np.linspace(n2 // a.blocks, n2 - 1, a.n_val).round().astype(int))
         for name, (eps_cap, r) in cal0.items():
             ev = evaluate(r, r2["X"][vi], eps_cap, np.random.default_rng([a.seed, run_id(name), 0, 4]),
                           (run_id(name), 0, 4))

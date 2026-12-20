@@ -33,17 +33,25 @@ import numpy as np
 
 N_TIMING = 256          # production sweeps of a timing run (a cost choice for an exploratory measurement)
 PLANNED = 4096          # the baseline's planned production length (the mock runs' n_production)
-# Tolerable runaway rate per transition for validation: THE USER'S DECISION, not yet made. Read from the environment
-# variable MAX_RUNAWAY (the same value the screen gets in overnight.sh); unset, every remedy arm's validation is
-# unresolved and the arms are ineligible. Recorded in every checkpoint's settings (validation_max_runaway).
+# Tolerable runaway rate per transition for validation: 5% (user, 2026-12-20), set by overnight.sh as the environment
+# variable MAX_RUNAWAY (the same value the screen gets); unset (running a script directly), every remedy arm's
+# validation is unresolved and the arms are ineligible. Recorded in every checkpoint's settings (validation_max_runaway).
 MAX_RUNAWAY = float(os.environ["MAX_RUNAWAY"]) if os.environ.get("MAX_RUNAWAY") else None
 
 
 def settings(nr, arm, seed, n_production=PLANNED, **kw):
-    return nr.NRPTSettings(n_rounds=10, n_chains_initial=10, max_collisions=100, kind="m1", patch=2, batch_size=16,
-                           resident=True, rungs_per_band=3, record_warmup=False, keep_every=1,
-                           n_production=int(n_production), seed=int(seed), step_ceiling=arm,
-                           calibration_on_fail="warn", validation_max_runaway=MAX_RUNAWAY, **kw)
+    s = nr.NRPTSettings(n_rounds=10, n_chains_initial=10, max_collisions=100, kind="m1", patch=2, batch_size=16,
+                        resident=True, rungs_per_band=3, record_warmup=False, keep_every=1,
+                        n_production=int(n_production), seed=int(seed), step_ceiling=arm,
+                        calibration_on_fail="warn", validation_max_runaway=MAX_RUNAWAY, **kw)
+    if MAX_RUNAWAY is not None and "validation_sweeps" not in kw:
+        # Validation window long enough for the verdict at the tolerable rate (user, 2026-12-20): the driver keeps one
+        # held-out state per calibration_every sweeps, and a pass needs step_calibration.min_transitions_for(rate,
+        # sigma) runaway-free ones (129 at 5% / 3 sigma -> 129 x 16 = 2064 sweeps). Runs only in the capped / retry arms.
+        from spased.dev import step_calibration as sc
+        n_ho = sc.min_transitions_for(MAX_RUNAWAY, s.validation_sigma)
+        s = dataclasses.replace(s, validation_sweeps=int(n_ho) * int(s.calibration_every))
+    return s
 
 
 def warmup_sweeps(s):
