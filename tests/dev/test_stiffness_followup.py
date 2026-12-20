@@ -33,6 +33,42 @@ def test_multibatch_screen(tmp_path, monkeypatch):
         assert e.code in (0, 1)  # either scientific verdict is allowed here
     assert (tmp_path / 'calibration_screen.pkl').exists()
 
+
+def test_paired_retry_replay_and_resume(tmp_path, monkeypatch):
+    import pickle
+    import calibration_screen as screen
+    saved = _screen(tmp_path, monkeypatch, ["A"], ["--max-runaway", "0.05"])
+    source = tmp_path / 'calibration_screen.pkl'
+    original = source.read_bytes()
+    assert "replay_retry" not in pickle.loads(original)["args"]
+    assert saved[0]["n_val"] == 129 and saved[-1]["verdict"] == "unresolved"
+    monkeypatch.setattr(sys, "argv", ['calibration_screen.py', '--replay-retry'])
+    monkeypatch.setattr(sc, "calibrate", lambda *a: pytest.fail("recalibrated"))
+    screen.main()
+    assert source.read_bytes() == original
+    replay = (tmp_path / "calibration_retry.pkl").read_bytes()
+    records = pickle.loads(replay)["records"]
+    assert len(records) == 3
+    for row in records.values():
+        arms = row["arms"]
+        u, c, d = arms["uncapped"], arms["capped"], arms["retry"]
+        info = d["diagnostics"]
+        np.testing.assert_array_equal(info["elig"], ~u["accepted"] & c["changed"])
+        np.testing.assert_array_equal(d["accepted"], u["accepted"] | info["take"])
+        np.testing.assert_array_equal(d["runaway"], u["runaway"] & ~info["take"])
+        assert d["L"].sum() == u["L"].sum() + d["cost"]["actual"]
+        assert d["movement"] >= 0
+    with monkeypatch.context() as guard:
+        guard.setattr(screen, "retry_transition", lambda *a: pytest.fail("repeated a finished replay"))
+        screen.main()
+    assert (tmp_path / "calibration_retry.pkl").read_bytes() == replay
+    changed = pickle.loads(original)
+    changed["records"][0]["k_val"] += 1
+    source.write_bytes(pickle.dumps(changed))
+    with pytest.raises(SystemExit, match="runaway counts differ"):
+        screen.main()
+    assert (tmp_path / "calibration_retry.pkl").read_bytes() == replay
+
 def test_zero_held_out_movement_is_unresolved():
     n = 512
     P = {k: [np.array([False, False])] * n for k in ("ediv", "cap")}

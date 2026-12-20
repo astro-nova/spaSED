@@ -3,6 +3,14 @@ recorded cold states of the six mock galaxy v2 runs (A, B, test 1). A diagnostic
 the historical pilot, and disjoint blocks of one chain stay correlated. GPU, minutes per run.
 
     python calibration_screen.py                     # all six runs, 4 blocks, 32 calibration / 64 validation states
+    python calibration_screen.py --replay-retry      # after the screen writes calibration_screen.pkl (even exit 1)
+
+Retry replay reads the saved settings, ceilings and validation indices. The original screen stores only aggregate
+proposal results, so regenerate both single-transition controls with the original draws and check them against the
+record before comparing delayed rejection. No new fit, curvature estimation, candidate search or cross-run stress
+test. Compare realised moves per leapfrog step (including retry and ghost), without filling in all three arms.
+This diagnostic leaves the screen verdict unchanged. It cannot measure chain mixing or end-to-end GPU efficiency.
+Separate output calibration_retry.pkl is checkpointed per block. Repeat the command to resume.
 
 Per run (cold rung, its own frozen metric and step distribution), production is split by time into ``--blocks``
 blocks. For each calibration block b (all but the last) the rule of ``spased.dev.step_calibration.calibrate`` (status
@@ -51,6 +59,87 @@ def run_id(name):
     return int(hashlib.sha1(name.encode()).hexdigest()[:7], 16)
 
 
+def retry_transition(nr, r, states, keys, eps, lengths, eps_cap, first, dtype):
+    """Treat the sampled cold states as positive rungs sharing metric slot 0. The driver skips index 0
+    (the reference), so prepend a dummy lane. _retry_stage updates its own copies of the first-stage outputs."""
+    n = len(states)
+    idx = np.r_[0, np.arange(n)]
+    st = {"slot_of": np.zeros(n + 1, int), "L_max_pilot": np.full(n + 1, r["Lmax"]),
+          "ceiling": {"eps_cap": np.full(n + 1, eps_cap)}}
+    out = {i: x[idx] for i, x in first.items()}
+    kernel = nr._retry_compiled(r["target"], r["s"], r["space"])
+    rec, cost = nr._retry_stage(kernel, st, out, eps[idx], lengths[idx], keys[idx], states[idx],
+                                np.full(n + 1, r["beta"]), r["met"], dtype, int(r["s"].batch_size))
+    rec = {k: v[1:] for k, v in rec.items()}
+    # Same final runaway definition as nr._close_validation. A failed ordinary rejection is not a runaway.
+    return dict(accepted=out[5][1:], runaway=rec["num1"] & ~rec["take"], diagnostics=rec, cost=cost,
+                dA=r["coll"](out[0][1:]) - r["coll"](states),
+                L=lengths + rec["L2"] + rec["elig"] * lengths)
+
+
+def replay_retry(screen, digest, runs, evaluate, objective, nr, dtype):
+    path = HERE / "calibration_retry.pkl"
+    args = screen["args"]
+    result = dict(screen_sha256=digest, version=nr.VERSION, dtype=np.dtype(dtype).name, args=args, records={})
+    if path.exists():
+        with path.open("rb") as f:
+            old = pickle.load(f)
+        if all(old[k] == result[k] for k in ("screen_sha256", "version", "dtype")):
+            result = old
+    print(f"Paired single-transition diagnostic only. Original screen max_runaway={args['max_runaway']}. "
+          "Order: uncapped / capped / retry. Movement uses realised accepts, including retry and ghost work.")
+    for rec in screen["records"]:
+        name, b = rec["run"], rec["block"]
+        label = f"{name} block {b} (screen {rec['verdict']})"
+        if "eps_cap" not in rec:
+            print(f"{label}: skipped, no calibrated ceiling")
+            continue
+        r = runs[name]
+        if rec["provenance"] != r["prov"]:
+            raise SystemExit(f"{label}: checkpoint metric differs from saved screen")
+        key = (name, b)
+        if key not in result["records"]:
+            states = r["X"][rec["val_idx"]]
+            tag = (run_id(name), b, 3)
+            ev = evaluate(r, states, rec["eps_cap"], np.random.default_rng([args["seed"], *tag]), tag, retry=True)
+            var = np.var(r["coll"](states), axis=0, ddof=1)
+            if (ev["capped"]["runaway"].sum() != rec["k_val"] or
+                    ev["uncapped"]["runaway"].mean() != rec["runaway_uncapped"]):
+                raise SystemExit(f"{label}: replay runaway counts differ from saved screen")
+            for arm in ("uncapped", "capped"):
+                x = ev[arm]
+                obj, _ = objective(x["dA"], x["alpha"], x["L"], var)
+                if not np.isclose(obj, rec["objective_" + arm], rtol=1e-6, atol=0, equal_nan=True):
+                    raise SystemExit(f"{label}: {arm} objective differs from saved screen")
+            for x in ev.values():
+                x["movement"], x["error"] = objective(x["dA"], x["accepted"], x["L"], var)
+            result["records"][key] = dict(screen_verdict=rec["verdict"], val_idx=rec["val_idx"],
+                                          eps_cap=rec["eps_cap"], arms=ev)
+            tmp = path.with_suffix(".pkl.tmp")
+            with tmp.open("wb") as f:
+                pickle.dump(result, f)
+            tmp.replace(path)
+        else:
+            print(f"{label}: using saved replay")
+        ev = result["records"][key]["arms"]
+        dr = ev["retry"]["diagnostics"]
+        arms = [ev[k] for k in ("uncapped", "capped", "retry")]
+        print(f"{label}, n={len(dr['take'])}: runaways {[int(x['runaway'].sum()) for x in arms]}, "
+              f"accepted {[int(x['accepted'].sum()) for x in arms]}, "
+              f"movement/step " + " / ".join(f"{x['movement']:.4g}" for x in arms)
+              + f"; retries accepted {dr['take'].sum()}/{dr['elig'].sum()}, "
+              f"runaways rescued {(dr['take'] & dr['num1']).sum()}/{dr['num1'].sum()}, "
+              f"extra steps {ev['retry']['cost']['actual']}")
+        eligible = dr["elig"]
+        if eligible.any():
+            ordinary, corrected = (np.exp(dr[k][eligible]).mean() for k in ("lord", "la2"))
+            print(f"  Mean retry acceptance probability before / after reverse correction: "
+                  f"{ordinary:.3f} / {corrected:.3f}")
+    if not result["records"]:
+        raise SystemExit("No calibrated blocks available for retry replay")
+    print(f"Retry diagnostic saved to {path}. Original screen verdicts unchanged.")
+
+
 def main():
     from cascade_replay import RUNS
     p = argparse.ArgumentParser()
@@ -68,7 +157,19 @@ def main():
     p.add_argument("--max-runaway", type=float, default=None,
                    help="tolerable runaway rate per transition (the user's decision; none -> unresolved verdicts)")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--replay-retry", action="store_true", help="replay saved screen with delayed rejection")
     a = p.parse_args()
+    replay = vars(a).pop("replay_retry")  # preserve the saved screen format
+    if replay:
+        if len(sys.argv) != 2:
+            p.error("--replay-retry uses the saved screen settings and cannot take overrides")
+        source = HERE / "calibration_screen.pkl"
+        if not source.exists():
+            p.error(f"missing {source}, wait for the screen to finish writing its results")
+        data = source.read_bytes()
+        screen = pickle.loads(data)
+        digest = hashlib.sha256(data).hexdigest()
+        a = argparse.Namespace(**screen["args"])
     import jax
     import jax.numpy as jnp
     from spased.fitting import load_result
@@ -135,7 +236,7 @@ def main():
             out_r.append(np.asarray(s_)[:len(th)])
         return np.concatenate(out_l), np.concatenate(out_r)
 
-    def evaluate(r, states, eps_cap, rng, tag):
+    def evaluate(r, states, eps_cap, rng, tag, retry=False):
         """One transition per state, capped and uncapped (same original pairs, states and keys): per state the
         acceptance probability, runaway, proposal displacement of the collective coordinates and work."""
         dk = r["dist"]
@@ -150,6 +251,7 @@ def main():
             eps = np.array([q[0] for q in prs])
             Ls = np.array([q[1] for q in prs], int)
             al, run, prop = [], [], []
+            first = {i: [] for i in ((0, 1, 2, 5, 6) if lab == "uncapped" else (5,))}
             for b0 in range(0, len(states), B):
                 idx = np.arange(b0, min(b0 + B, len(states)))
                 pad = np.concatenate([idx, np.repeat(idx[-1:], B - len(idx))])
@@ -161,9 +263,17 @@ def main():
                 al.append(o[3])
                 run.append(o[6])
                 prop.append(o[12])
+                if retry:
+                    for i in first:
+                        first[i].append(o[i])
             al, run, prop = np.concatenate(al).astype(float), np.concatenate(run).astype(bool), np.concatenate(prop)
             dA = r["coll"](prop) - r["coll"](states)
             res[lab] = {"alpha": al, "runaway": run, "dA": dA, "L": Ls, "changed": np.array([q[2] for q in prs])}
+            if retry:
+                first = {i: np.concatenate(parts) for i, parts in first.items()}
+                res[lab]["accepted"] = first[5]
+                if lab == "uncapped":
+                    res["retry"] = retry_transition(nr, r, states, keys_all, eps, Ls, eps_cap, first, dtype)
         return res
 
     def objective(dA, al, L, var):
@@ -172,6 +282,9 @@ def main():
             return sc.paired_scores(al, dA, L, var)[1], None
         except ValueError as e:
             return np.nan, str(e)
+
+    if replay:
+        return replay_retry(screen, digest, runs, evaluate, objective, nr, dtype)
 
     print(f"dtype {np.dtype(dtype).name}; blocks {a.blocks}; {a.n_cal} calibration / {a.n_val} validation states; "
           f"candidates {a.candidates}; Lanczos {a.lanczos} (residual tol {a.resid_tol}); bounds at {a.sigma} sigma; "

@@ -3,6 +3,8 @@
 #
 #   bash scripts/stiffness/run_tests.sh                       # first, separately: the tests of the code run here
 #   bash scripts/stiffness/overnight.sh                       # default: GPU health, screen, the toy stages
+#   bash scripts/stiffness/overnight.sh screen_retry          # separate paired diagnostic after screen (even exit 1)
+#   bash scripts/stiffness/overnight.sh toy_preflight toy_timing toy_control toy_run toy_score  # toy stages only
 #   bash scripts/stiffness/overnight.sh reduced_fit dynesty_funnel dynesty_reduced reduced   # after confirming the scene
 #   bash scripts/stiffness/overnight.sh mock:retry            # the four-run test for ONE chosen arm (never by default)
 #
@@ -46,6 +48,8 @@ for st in "${STAGES[@]}"; do
       run health python scripts/stiffness/gpu_health.py ;;
     screen)
       run screen bash -c "cd tests/mock_galaxy && python calibration_screen.py ${MAX_RUNAWAY:+--max-runaway $MAX_RUNAWAY}" ;;
+    screen_retry)  # read the saved screen's settings and ceilings, leave its verdict unchanged
+      run screen_retry bash -c "cd tests/mock_galaxy && python -u calibration_screen.py --replay-retry" ;;
     toy_preflight|toy_timing|toy_control|toy_run|toy_score)
       if [ "$st" = toy_run ]; then   # remedy arms cannot become eligible without the user's tolerable runaway rate
         run "$st" python -c "import sys; sys.path.insert(0, 'scripts/stiffness'); import common; sys.exit(0 if common.MAX_RUNAWAY is not None else 'MAX_RUNAWAY is unset (the user decides the tolerable runaway rate): stopping before the comparison runs')"
