@@ -8412,3 +8412,34 @@ keys: approach=hmc,nrpt,calibration,nested-sampling · kind=review,correction,co
   the current 32 calibration-cadence states per rung cannot pass below ≈ 19%. Until set, every remedy validation is
   unresolved and the overnight sequence stops at the screen. Also open: the G4 pairwise criterion, H1 / H2, the
   reduced scene.
+
+### 2026-12-20 · Server GPU: exact stop/resume no longer reproduces (environment, not the new code)
+keys: approach=nrpt,diagnostics · kind=result
+
+- [observed 2026-12-20, user, server GPU] `tests/dev/test_nrpt_physical.py::test_exact_stop_and_resume` fails with the
+  current code (final theta differs in 78 of 91 entries, max 1.46) and **also with commit cef998f**, the code that
+  passed the same test on this server on 2026-12-17 (max 2.07). `test_step_ceiling.py::
+  test_resume_inside_validation_and_extension_equal_uninterrupted[capped]` fails the same way. All pass on CPU.
+  So the server environment changed after 2026-12-17 (JAX / CUDA / cuDNN / driver / GPU, or a resource condition);
+  the 2026-12-18–20 code is not the cause.
+- [observed] `XLA_FLAGS=--xla_gpu_deterministic_ops=true` stopped earlier: cuDNN could not autotune the test target's
+  `convolve2d` ("unknown cudnn status 5003" for every algorithm).
+- [reading] Run-to-run non-reproducibility on the GPU fits the 2026-12-18 hypothesis for arms A and B diverging from
+  warmup round 2. It does not by itself make chains invalid, but exact-resume tests and paired comparisons cannot rely
+  on bitwise identity until the cause is found. Pending: versions, `nvidia-smi` (other processes holding the GPU), the
+  deterministic run with `--xla_gpu_strict_conv_algorithm_picker=false`, `scripts/stiffness/resume_divergence.py`.
+
+### 2026-12-20 · Server GPU: library failures with unchanged software; GPU health check
+keys: approach=diagnostics · kind=result,correction
+
+- [correction of "Server GPU: exact stop/resume no longer reproduces (environment, not the new code)", same day]
+  The software did not change: Python packages date from 2026-10-15, the kernel module (580.119.02) from 2025-12-08,
+  CUDA / GPU untouched for three days (user). JAX 0.4.30 with CUDA 11.8 / cuDNN 8.6 wheels; GTX 1080 Ti; 0 MiB in use.
+- [observed 2026-12-20, user] `resume_divergence.py` (with and without deterministic ops) fails at its first metric
+  build: `gpusolverDnCreate ... cuSolver internal error` (QR in `collective_decoupling`); the deterministic pytest run
+  fails in cuDNN (`cudnnConvolutionForward`, status 5003) with the strict picker off.
+- [hypothesis] The GPU / CUDA state has gone bad (library handles fail, results not reproducible) since some time after
+  2026-12-17. If so, GPU results from 2026-12-18 onward (arms A / B, reliability test 1's G4 failure, the stiffness
+  numbers) need a check on a healthy device or on CPU before they are relied on. Untested.
+- [code 2026-12-20] `scripts/stiffness/gpu_health.py`: matmul, QR, Cholesky, eigh, conv2d, a chaotic float32 map and a
+  gradient on fixed inputs; runs at all, 20 repeats bitwise identical, max relative difference vs CPU.
