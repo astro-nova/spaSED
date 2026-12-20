@@ -8453,3 +8453,19 @@ keys: approach=diagnostics · kind=result,code
   device state degraded during the session; software unchanged.
 - [decision pending, user] Reset the GPU / reboot the host, rerun the health check and the 2026-12-17 resume test.
 - [code 2026-12-20] `gpu_health.py` exits 1 on any problem; `overnight.sh` runs it as the first stage (`health`).
+
+### 2026-12-20 · Server GPU: identical uninterrupted runs differ (resume_divergence.py)
+keys: approach=nrpt,diagnostics · kind=result,code
+
+- [observed 2026-12-20, user, server GPU, after `gpu_health.py` passed] `test_step_ceiling.py::
+  test_resume_inside_validation_and_extension_equal_uninterrupted[capped]` still fails (production V differs in 202 of
+  216 entries, max 2.2e4). `scripts/stiffness/resume_divergence.py --mode capped` (driver 2026-12-20b): two
+  uninterrupted runs with the same settings, seed and start (R1, R2) end with different ladders, N 10 vs 7, so they
+  diverged during warmup, before the resume point (the script then crashed comparing ceilings of unequal length).
+- [reading] Device nondeterminism between identical runs: the test's premise (bitwise-equal runs) fails on this GPU,
+  so it cannot test resume there; no evidence of a resume bug (resume is exact on CPU). The single operations in
+  `gpu_health.py` repeat bitwise, so the varying operation is elsewhere in the driver. This server passed
+  `test_exact_stop_and_resume` on 2026-12-17 with unchanged software, so the cause of the change is unresolved.
+- [code 2026-12-20] `resume_divergence.py`: unequal ladders reported as divergence during warmup (per-rung comparisons
+  skipped); the reading uses the comparisons' results. `scripts/stiffness/run_tests.sh`: the pytest gate split from
+  `overnight.sh` (whose default is now health, screen, toy stages).

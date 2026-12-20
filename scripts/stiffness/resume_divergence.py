@@ -25,6 +25,10 @@ def compare(lab, a, b):
     print(f"\n--- {lab}")
     same = lambda x, y: np.array_equal(np.asarray(x, float), np.asarray(y, float), equal_nan=True)
     print(f"  betas equal: {same(a['betas'], b['betas'])} (N {len(a['betas'])} / {len(b['betas'])})")
+    if len(a["betas"]) != len(b["betas"]):
+        print("  the ladders differ in size: the runs diverged during warmup, before any production sweep; "
+              "per-rung comparisons skipped")
+        return False
     ca, cb = a.get("ceiling") or {}, b.get("ceiling") or {}
     if ca:
         print(f"  ceiling eps_cap equal: {same(ca['eps_cap'], cb['eps_cap'])}; max |diff| "
@@ -53,6 +57,7 @@ def compare(lab, a, b):
         print(f"    R row {np.round(Vb[i], 4).tolist()}\n    X row {np.round(Va[i], 4).tolist()}")
     Ca, Cb = np.stack(a["prod"]["cold"]), np.stack(b["prod"]["cold"])
     print(f"  first cold state max |diff| {np.abs(Ca[0] - Cb[0]).max():.3g}")
+    return not len(bad)
 
 
 def main():
@@ -77,10 +82,8 @@ def main():
                           stop_after_sweeps=n_warm + 7)
         print(f"mid: phase {mid['phase']}, sweep {mid['sweep']}, validated {mid.get('validated')}")
         m = nr.run_nrpt(t, s, init_theta=x0, checkpoint_path=ck, verbose=0, progress=False)
-    compare("R2 vs R1 (two uninterrupted runs: device determinism)", r2, r1)
-    compare("M vs R1 (resumed inside validation vs uninterrupted)", m, r1)
-    det = np.allclose(np.stack(r1["prod"]["V"]), np.stack(r2["prod"]["V"]), rtol=1e-5, atol=1e-5)
-    res = np.allclose(np.stack(m["prod"]["V"]), np.stack(r1["prod"]["V"]), rtol=1e-5, atol=1e-5)
+    det = compare("R2 vs R1 (two uninterrupted runs: device determinism)", r2, r1)
+    res = compare("M vs R1 (resumed inside validation vs uninterrupted)", m, r1)
     print("\nreading: " + ("deterministic and resume exact" if det and res else
                            "RESUME BUG (identical runs agree, the resumed one does not)" if det else
                            "the device is not bit-reproducible between identical runs: the test's premise fails here; "

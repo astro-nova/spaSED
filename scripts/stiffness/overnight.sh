@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Staged sequence for todo/stiffness_remedy_design.md (review 2026-12-20: gated). Run on the GPU server:
 #
-#   bash scripts/stiffness/overnight.sh                       # default: GPU health, tests, screen, the toy stages
+#   bash scripts/stiffness/run_tests.sh                       # first, separately: the tests of the code run here
+#   bash scripts/stiffness/overnight.sh                       # default: GPU health, screen, the toy stages
 #   bash scripts/stiffness/overnight.sh reduced_fit dynesty_funnel dynesty_reduced reduced   # after confirming the scene
 #   bash scripts/stiffness/overnight.sh mock:retry            # the four-run test for ONE chosen arm (never by default)
 #
-# Every stage logs to scripts/stiffness/out/logs/<stage>.log; any non-zero exit stops the sequence (tests failing,
+# Every stage logs to scripts/stiffness/out/logs/<stage>.log; any non-zero exit stops the sequence (an unhealthy GPU,
 # the screen not establishing the calibration rule, an unresolved reference, a run cut short). Stages are resumable.
 # The reduced scene needs the user's confirmed grid: GRID_N and PIXEL_SCALE environment variables for
 # reduced_generate / reduced_fit (reduced_mock.py prints the choices without them). The four-run test on the full
@@ -19,7 +20,7 @@ LOG="$ROOT/scripts/stiffness/out/logs"
 mkdir -p "$LOG"
 STAGES=("$@")
 if [ ${#STAGES[@]} -eq 0 ]; then
-  STAGES=(health tests screen toy_preflight toy_timing toy_control toy_run toy_score)
+  STAGES=(health screen toy_preflight toy_timing toy_control toy_run toy_score)
 fi
 
 run() {   # run <stage> <command...>; stop the whole sequence on failure
@@ -38,9 +39,6 @@ for st in "${STAGES[@]}"; do
   case "$st" in
     health)   # the GPU runs and repeats the basic operations (2026-12-20: cuSolver failed mid-session)
       run health python scripts/stiffness/gpu_health.py ;;
-    tests)
-      run tests python -m pytest tests/dev/test_step_ceiling.py tests/dev/test_stiffness_review.py tests/dev/test_stiffness_followup.py -x -q
-      run tests python -m pytest tests/dev/test_nrpt_physical.py -x -q ;;
     screen)
       run screen bash -c "cd tests/mock_galaxy && python calibration_screen.py ${MAX_RUNAWAY:+--max-runaway $MAX_RUNAWAY}" ;;
     toy_preflight|toy_timing|toy_control|toy_run|toy_score)
