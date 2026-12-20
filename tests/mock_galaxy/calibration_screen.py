@@ -73,7 +73,9 @@ def retry_transition(nr, r, states, keys, eps, lengths, eps_cap, first, dtype):
     rec, cost = nr._retry_stage(kernel, st, out, eps[idx], lengths[idx], keys[idx], states[idx],
                                 np.full(n + 1, r["beta"]), r["met"], dtype, int(r["s"].batch_size))
     rec = {k: v[1:] for k, v in rec.items()}
-    # Same final runaway definition as nr._close_validation. A failed ordinary rejection is not a runaway.
+    # The replay's runaway: first-stage failures not rescued (the driver's definition before 2026-12-20c, kept so the
+    # saved replay stays comparable). From 20c the driver counts numerical failures of the final trajectory
+    # (tests/mock_galaxy/retry_strata.py prints both).
     return dict(accepted=out[5][1:], runaway=rec["num1"] & ~rec["take"], diagnostics=rec, cost=cost,
                 dA=r["coll"](out[0][1:]) - r["coll"](states),
                 L=lengths + rec["L2"] + rec["elig"] * lengths)

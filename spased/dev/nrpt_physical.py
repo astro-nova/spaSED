@@ -57,7 +57,9 @@ __all__ = ["NRPTSettings", "run_nrpt", "load_checkpoint", "nrpt_report", "round_
            "tau_profile", "tau_resolved",
            "ladder_split", "lineage_sides", "run_fixed_beta", "origin_profile", "VERSION"]
 
-VERSION = "2026-12-20b"     # 20b: second review (validation as exact rate bounds against validation_max_runaway,
+VERSION = "2026-12-20c"     # 20c: retry validation counts numerical failures of the final trajectory (first-stage
+                            # failures without a retry + retries that diverged or hit the collision cap; user
+                            # 2026-12-20, mock v2 replay); 20b: second review (validation as exact rate bounds against validation_max_runaway,
                             # finite positive held-out movement, retry outcome counts, clock before production,
                             # retry movement in esj, filled-kernel event counts); 20a: review fixes (validation
                             # stream, calibration status, unified freeze, retry validation, dtype-consistent capping, paired objective, production_fill); 18a:
@@ -956,7 +958,11 @@ def _close_validation(st, s, n_val, verbose, held_out=None):
       - the held-out runaway count passes ``step_calibration.rate_verdict`` against ``validation_max_runaway`` (the
         user's tolerable rate; without it the verdict is unresolved) at the ``validation_sigma`` level;
       - some final transition in the window accepted, and with retries (no filling: per transition) the final
-        runaways (first-stage numerical failures not rescued by an accepted retry) pass the same rate verdict.
+        runaways pass the same rate verdict. A final runaway is a numerical failure of the trajectory that decided
+        the transition, as the capped arm counts it (user 2026-12-20): a first-stage failure (energy flag or
+        collision cap) without a retry, or a retry with an energy flag or at the collision cap. A completed retry
+        rejected in the ordinary way is not a runaway: its work is charged to movement. The earlier count
+        (first-stage failures not rescued by an accepted retry) is kept as ``unrescued_first_stage_failure``.
     Fisher's exact test against the calibration counts is kept as a diagnostic. Recorded per rung: first-stage
     numerical failures, rescues of numerical failures, accepted and failed retries after ordinary rejections, retry
     and ghost integration failures, expected reverse-correction losses, final acceptance, the held-out classes. The
@@ -983,14 +989,20 @@ def _close_validation(st, s, n_val, verbose, held_out=None):
         rescued = el & tk & n1
         with np.errstate(invalid="ignore", over="ignore"):
             loss = np.where(el & adm, np.exp(np.nan_to_num(lord, nan=-np.inf)) - np.exp(np.nan_to_num(la2, nan=-np.inf)), 0.0)
+        rcap = np.stack(P["r_cap"]).astype(bool) if P.get("r_cap") else np.zeros(el.shape, bool)
+        retry_failed = el & (np.stack(P["r_div"]).astype(bool) | rcap)
+        final_runaway = (num1 & ~el) | retry_failed
         diag.update(retry_eligible=el.sum(axis=0), rescues_of_numerical_failures=rescued.sum(axis=0),
+                    unrescued_first_stage_failure=(num1 & ~rescued).sum(axis=0),
+                    retry_numerical_failure=retry_failed.sum(axis=0), retry_capped=(el & rcap).sum(axis=0),
                     accepted_after_ordinary_rejection=(el & tk & ~n1).sum(axis=0),
                     failed_after_ordinary_rejection=(el & ~tk & ~n1).sum(axis=0),
                     retry_inadmissible=(el & ~adm).sum(axis=0),
                     retry_energy_flag=(el & np.stack(P["r_div"]).astype(bool)).sum(axis=0),
                     ghost_inadmissible=(el & adm & ~gadm).sum(axis=0),
                     reverse_correction_expected_losses=loss.sum(axis=0))
-    final_runaway = num1 & ~rescued
+    else:
+        final_runaway = num1
     diag["final_runaway"] = final_runaway.sum(axis=0)
     ho = held_out or {"n": 0}
     max_r, sig = s.validation_max_runaway, float(s.validation_sigma)

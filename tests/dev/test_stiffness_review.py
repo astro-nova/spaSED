@@ -108,24 +108,51 @@ def test_uninformative_retry_window_with_valid_calibration_and_held_out_data():
     assert va["failed_after_ordinary_rejection"][1] == 0 and va["rescues_of_numerical_failures"][1] == 0
 
 
-def test_retry_final_runaways_fail_even_with_a_healthy_fallback():
-    """Every first stage fails numerically and one in eight is rescued by an accepted retry: the held-out fallback
-    passes, the final transitions' runaway rate fails, so the rung fails; rescues are counted apart from retries
-    accepted after ordinary rejections."""
+def _retry_window(n, resc, retry_div=False, retry_cap=False, elig=True):
+    """Every first stage fails numerically; the transitions in ``resc`` are rescued by an accepted retry; the other
+    retries complete and reject, or diverge / hit the collision cap where asked; ``elig=False``: no retry at all."""
+    P = {k: [np.array([False, True])] * n for k in ("r_adm", "ediv", "r_num1")}
+    P["r_elig"] = [np.array([False, elig])] * n
+    P["cap"] = [np.array([False, False])] * n
+    for key, flag in (("r_div", retry_div), ("r_cap", retry_cap)):
+        P[key] = [np.array([False, bool(flag and elig and not r)]) for r in resc]
+    P["acc"] = [np.array([False, bool(r)]) for r in resc]
+    P["r_take"] = [np.array([False, bool(r and elig)]) for r in resc]
+    return {"prod": P, "betas": [0, 1], "ceiling": {"status": [None, sc.STATUS_OK], "n_cal": 32, "k_runaway": [0, 0]}}
+
+
+def test_retry_ordinary_rejections_are_not_final_runaways():
+    """20c (user 2026-12-20): every first stage fails numerically, one in eight is rescued, the other retries complete
+    and reject in the ordinary way. As in the capped arm, an ordinary rejection is not a runaway: the rung passes, and
+    the earlier count (first-stage failures not rescued) is kept as a diagnostic."""
     n = 512
     resc = (np.arange(n) % 8 == 0)
-    P = {k: [np.array([False, True])] * n for k in ("r_elig", "r_adm", "ediv", "r_num1")}
-    P.update({k: [np.array([False, False])] * n for k in ("r_div", "r_cap", "cap")})
-    P["acc"] = [np.array([False, bool(r)]) for r in resc]
-    P["r_take"] = [np.array([False, bool(r)]) for r in resc]
-    st = {"prod": P, "betas": [0, 1], "ceiling": {"status": [None, sc.STATUS_OK], "n_cal": 32, "k_runaway": [0, 0]}}
+    st = _retry_window(n, resc)
+    s = nr.NRPTSettings(step_ceiling="retry", validation_max_runaway=0.05)
+    assert nr._close_validation(st, s, n, False, held_out=_healthy_held_out(n)), st["validation"]["reason"]
+    va = st["validation"]
+    assert va["final_runaway"][1] == 0 and va["retry_numerical_failure"][1] == 0
+    assert va["unrescued_first_stage_failure"][1] == n - resc.sum()
+    assert va["rescues_of_numerical_failures"][1] == resc.sum() and va["accepted_after_ordinary_rejection"][1] == 0
+
+
+@pytest.mark.parametrize("how", ["energy", "collision cap", "no retry"])
+def test_retry_numerical_failures_fail_even_with_a_healthy_fallback(how):
+    """The final trajectory fails numerically on the unrescued transitions: the retry diverges, hits the collision
+    cap, or there was no retry (first step already at or below the cap). The held-out fallback passes; the final
+    transitions' runaway rate fails, so the rung fails."""
+    n = 512
+    resc = (np.arange(n) % 8 == 0)
+    st = _retry_window(n, resc, retry_div=how == "energy", retry_cap=how == "collision cap", elig=how != "no retry")
     s = nr.NRPTSettings(step_ceiling="retry", validation_max_runaway=0.05)
     assert not nr._close_validation(st, s, n, False, held_out=_healthy_held_out(n))
     va = st["validation"]
     assert va["verdict"][1] == "fail" and "final transitions" in va["reason"][1]
     assert va["bounds"][1]["held_out"][1] <= 0.05                    # the fallback alone would pass
-    assert va["rescues_of_numerical_failures"][1] == resc.sum() and va["accepted_after_ordinary_rejection"][1] == 0
-    assert va["final_runaway"][1] == n - resc.sum()
+    expected = n if how == "no retry" else n - resc.sum()            # no retry: nothing is rescued
+    assert va["final_runaway"][1] == expected
+    assert va["retry_numerical_failure"][1] == (0 if how == "no retry" else n - resc.sum())
+    assert va["retry_capped"][1] == (n - resc.sum() if how == "collision cap" else 0)
 
 
 @pytest.mark.parametrize("arm", ["capped", "retry"])

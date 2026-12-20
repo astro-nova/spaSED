@@ -8650,3 +8650,44 @@ keys: source=mock-galaxy · approach=hmc,diagnostics · kind=code
   to capped on the same states per collective summary (median and range); the replay saved no summary variances.
 - [observed, local] On synthetic records the outcome categories add up to the first-stage runaways, and an arm
   identical to capped gives ratio 1 in every stratum. Overlapping validation states make pooled numbers descriptive.
+
+### 2026-12-20 · retry_strata.py on mock galaxy v2: retry's unrescued runaways are ordinary rejections; stalls located
+keys: source=mock-galaxy · approach=hmc,nrpt,diagnostics · kind=result
+
+- [observed, user-provided server log] Check 1: of 762 first-stage runaways, 673 rescued, 0 without a retry, 4 retry
+  failures (A b1: 1, s0/seed1 b0: 3), 65 completed retries rejected with the ghost running away, 20 with the ghost
+  completing. Retry failures 4 / 1,064 eligible. Current definition: 0 pass, 17 unresolved, 1 fail. Like-for-like:
+  16 pass, 2 unresolved (A b1, s0/seed1 b0), 0 fail, the screen's capped verdicts block for block: the retry runs the
+  capped pair from the same phase point, so its failures are the capped arm's four.
+- [observed] Check 2, median over 18 blocks of runaway % / accepted % / movement per leap relative to capped:
+  uncapped low λ 0 / 85 / 8.0, mid 21 / 57 / 3.0, high 79 / 13 / 0.37, stiff (1,040 states) 68 / 19 / 0.81,
+  beyond coverage (142 states, 12 blocks) 100 / 0 / 0. Retry low 0 / 93 / 4.3, mid 2 / 92 / 1.9, high 7 / 91 / 0.49,
+  stiff 5 / 91 / 0.61, beyond 18 / 82 / 0.41. Adaptive low 0 / 70 / 3.2, high 27 / 3 / 0.05, stiff 21 / 4 / 0.05.
+  Fixed = capped (1.00–1.02).
+- [reading] The uncapped kernel's lead in the mean objective comes from easy states; in the high tercile and beyond
+  coverage it stalls (13% and 0% accepted). The adaptive secant rule fails exactly in the stiff states: dropped as a
+  candidate. Retry accepts about as often as capped in stiff states but pays the first-stage and ghost leaps there,
+  so it moves about half as far per leap as capped in stiff states and 2–4 times further in easy ones. Which matters
+  more for mixing is what the end-to-end arm comparison measures; this replay cannot.
+- [reading] 85 of retry's 89 "runaways" are completed capped retries rejected in the ordinary way (65 of them with
+  the ghost running away, so with no delayed-rejection penalty). The current count therefore measures acceptance, not
+  numerical stability; the like-for-like count matches the capped arm's definition. The choice is the user's.
+
+### 2026-12-20 · Retry validation counts final-trajectory failures (driver 2026-12-20c); toy comparison requested
+keys: approach=hmc,nrpt,calibration · kind=decision,code
+
+- [decision, user 2026-12-20] The retry arm's validation counts a runaway as a numerical failure of the trajectory that
+  decided the transition, as the capped arm counts it (evidence: retry_strata.py on mock v2, 85 of 89 unrescued
+  first-stage failures were ordinary rejections of completed capped retries).
+- [code] `spased/dev/nrpt_physical.py` `_close_validation`: final runaway = first-stage failure (energy flag or
+  collision cap) without a retry, or a retry with an energy flag or at the collision cap. A completed retry rejected
+  in the ordinary way no longer counts; its work stays charged to movement. New diagnostics
+  `unrescued_first_stage_failure` (the earlier count), `retry_numerical_failure`, `retry_capped`. VERSION 2026-12-20c:
+  checkpoints and toy timing from 20b are not accepted (none exist; the screen's exit stopped the sequence first).
+  `tests/dev/test_stiffness_review.py`: the old "unrescued fails" test rewritten as ordinary rejections pass, plus a
+  parametrised failure test (retry energy flag, retry collision cap, no retry).
+- [observed, local] With JAX stubbed out, the six validation cases in that file pass on the new code. The full file
+  needs the server (JAX).
+- [decision, user 2026-12-20] Run the capped and retry arms on the toy (the bounded funnel, design § 5.1), ahead of the
+  plan's precondition that every mock v2 screen block pass (A b1 and s0/seed1 b0 remain unresolved). Budget pending:
+  no stage of the toy has been timed.

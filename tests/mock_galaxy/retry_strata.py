@@ -7,9 +7,9 @@ Reads `calibration_screen.pkl` and `calibration_retry.pkl` and runs no transitio
    - retry failed (diverged, collision cap or inadmissible),
    - retry completed and was rejected, split by whether the ghost ran away.
    Prints two counts against the screen's tolerable rate and sigma:
-   - current: first-stage runaways not rescued (`nr._close_validation`),
-   - like-for-like: the final trajectory itself failed (ineligible runaways + failed retries), as the capped arm counts.
-   Choosing between them is the user's decision; the script decides nothing.
+   - current: first-stage runaways not rescued (the replay's count; the driver's before 2026-12-20c),
+   - like-for-like: the final trajectory itself failed (ineligible runaways + failed retries), as the capped arm counts;
+     the driver's validation from 2026-12-20c (user 2026-12-20; it counts the collision cap and energy flag only).
 2. Each arm's runaway rate, realised acceptance and movement per scheduled leap by validation curvature stratum
    (the screen's lambda terciles and stiff / beyond-coverage flags, same definitions). The replay did not save the
    summaries' variances, so movement is a ratio to the capped arm on the same states, momenta and uniforms, per
@@ -156,14 +156,14 @@ def analyse(screen, retry, verdict, detail=False):
     for lab, _ in pooled:
         if lab not in labels:
             labels.append(lab)
-    print(f"  {'stratum':20s} {'blocks':>6s} {'states':>6s}  " + "  ".join(f"{a:>17s}" for a in ARMS))
+    print(f"  {'stratum':20s} {'blocks':>6s} {'states':>6s}  " + "  ".join(f"{a:>18s}" for a in ARMS))
     for lab in labels:
         cells, nb, ns = [], 0, 0
         for arm in ARMS:
             v = np.array(pooled[(lab, arm)], float)
             nb, ns = len(v), int(v[:, 0].sum())
             cells.append(f"{np.median(v[:, 1]):4.0f} /{np.median(v[:, 2]):4.0f} / {np.nanmedian(v[:, 3]):5.2f}")
-        print(f"  {lab:20s} {nb:6d} {ns:6d}  " + "  ".join(f"{c_:>17s}" for c_ in cells))
+        print(f"  {lab:20s} {nb:6d} {ns:6d}  " + "  ".join(f"{c_:>18s}" for c_ in cells))
     print("\nDescriptive only: it locates where each arm moves. Mixing, GPU time and G4 need end-to-end runs.")
     return dict(totals=tot, verdicts=verdicts, pooled=pooled)
 

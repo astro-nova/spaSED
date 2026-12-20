@@ -163,10 +163,10 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 
 ## Active decision
 
-**Which step rule merits further testing for stiffness on mock v2?** **[hypothesis]** A single retry or
-within-trajectory step selection could recover movement lost to capping. The dev driver implements uncapped,
-capped and retry arms. Fixed-budget adaptive steps and their matched control are diagnostic only. The
-5% runaway tolerance per transition and 3σ bounds still apply to each validation block.
+**Capped or retry: which restores reliable sampling at matched time?** (user 2026-12-20: both on the toy first.)
+**[observed, mock v2 replay]** Retry moves 2–4× capped in easy states, ~0.5× in stiff ones; the adaptive rule is
+dropped (stalls where stiff). Retry validation counts final-trajectory failures (user; driver 2026-12-20c), which
+gives the capped verdicts on mock v2. The replay cannot rank them for mixing; the toy runs can.
 
 ## Next steps [proposed]
 
@@ -176,10 +176,10 @@ The [warmup statistics](nrpt_readiness.md) and [M3 derivation](nrpt_m3.md) await
    slow mixing, no wrong kernel. Deferred: X9, the luminosity shear. [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83 (history).
 2. **Mock v2 five-way replay (`screen_retry` on the saved screen) [observed]:** done, controls matched. Retry ≈ 1.9× capped movement per leap, 89/2,322 unrescued runaways (no
    block passes 5%); adaptive rule 257 runaways, not a candidate. Uncapped moved most in all 18 blocks: the mean
-   objective cannot show a remedy helps mixing or G4. Open: retry's runaway definition; `retry_strata.py` (CPU).
-   **Remedy comparison [proposed, blocked].** Revisit calibration coverage and validation precision before
-   the toy comparison. Every screen block must pass. Charge the 2,064 validation sweeps (129 × 16) to each
-   remedy at matched time. Then confirm the reduced scene, check dynesty and test one selected arm on mock v2.
+   objective cannot show a remedy helps mixing or G4. `retry_strata.py` [observed]: see Active decision.
+   **Toy comparison [proposed, user wants it; budget pending]:** none / capped / retry × seeds 1–4 on the funnel,
+   before every mock v2 screen block passes (user 2026-12-20). Driver 20c tests first; time it (`toy_timing`)
+   before agreeing the budget. Charge the 2,064 validation sweeps (129 × 16) to each remedy at matched time. Then confirm the reduced scene, check dynesty and test one selected arm on mock v2.
    G4 awaits a pairwise criterion. Open in design § 7 are H1/H2 and the all-resolved Lanczos policy.
    Later work covers the reference posterior and SBC. Dust-floor, fixed-logzsol and cap changes remain deferred.
 3. **Warmup readiness check (paused with development).** Implemented (diagnostic / active); on mock v2 4 of 5
