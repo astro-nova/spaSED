@@ -8545,3 +8545,63 @@ keys: approach=calibration,nrpt · kind=decision,code
   run it; `common.timing` counts it in their time before production, so at matched total time they get
   correspondingly fewer production sweeps than "none". Existing timing / arm checkpoints (none run yet) would no
   longer match their settings. The full-mock arm (`repeat_runs.py`) has its own settings and is unchanged.
+
+### 2026-12-20 · Mock galaxy v2 calibration screen, partial GPU log (15 of 18 blocks)
+keys: source=mock-galaxy · approach=nrpt,calibration,diagnostics · kind=result
+
+- [observed, user-provided server log starting 11:13:57] Deterministic float32 screen, 32 calibration and 129
+  later validation states per block. A, B, s0/seed2, s0/seed1 and s1/seed3 report 13 PASS, 2 UNRESOLVED and
+  0 FAIL. All validation eigenpairs resolved. The sixth run, cross-run stress check and final exit are absent
+  from the excerpt.
+- [observed] A block 1 had 1/129 capped runaways (3σ upper bound 6.69%) and s0/seed1 block 0 had 3/129
+  (9.47%). Both intervals include the 5% tolerance. All four runaways occurred at curvatures above the
+  corresponding calibration maximum. The screen requires every block to pass, so the gate remains closed.
+- [observed] Across 1,935 paired transitions the original step distribution gave 651 runaways and the capped
+  distribution gave 4. The capped acceptance-weighted movement objective per leap was lower in all 15 blocks.
+  The median within-block ratio to uncapped was 0.238, calculated from the printed objectives.
+- [reading] Capping suppresses numerical instability at a substantial movement cost. The counts describe
+  overlapping, correlated validation samples. They cannot establish a pooled rate or explain the G4 disagreement.
+  The comparator is the current uncapped kernel on the same states. No November NRPT run was repeated.
+
+### 2026-12-20 · Mock galaxy v2 screen_retry, delayed rejection and fixed-budget adaptive steps
+keys: source=mock-galaxy · approach=hmc,nrpt,diagnostics · kind=decision,code,result
+
+- [decision, user 2026-12-20] Add within-trajectory step adaptation to the delayed-rejection diagnostic.
+  Give every lane the same number of leaps to avoid waiting for longer trajectories. Compare against a
+  fixed-step control with that same budget to separate step selection from additional integration work.
+- [code, fe9215d and 049d7a7] `tests/mock_galaxy/calibration_screen.py --replay-retry` checks the regenerated
+  uncapped and capped controls against the saved screen and compares them with one delayed retry, fixed and
+  adaptive proposals. All five share validation states, original draws, momentum and first acceptance uniforms.
+  The two fixed-budget arms use each checkpoint's next-round L_max. The fixed control holds the capped step.
+- [code] `tests/mock_galaxy/adaptive_replay.py` chooses the original or capped step at each leap. Its experimental
+  rule uses the gradient kick and the change in gradient per distance travelled on the preceding leap, with
+  one new gradient per leap. This directional estimate can miss stiff directions. The Metropolis correction
+  includes the probability of selecting the reversed sequence using the reverse path's own history.
+- [observed, local NumPy] All eight three-leap schedules on a quartic target passed the probability and balance
+  check. A separate NumPy harness retraced 32/32 five-leap paths with opposite energy and selection corrections.
+  Synthetic results exercised replacement of an older replay and resumption by block. Python and shell syntax
+  checks passed. No JAX or GPU result for the new comparison was available.
+- [scope] `screen_retry` reports runaways, accepted moves, realised movement per scheduled leap (including
+  retry and reverse work), switches and acceptance before and after correction. It writes `calibration_retry.pkl`
+  separately. The calibration verdict and production arms are unchanged. Equal leap counts do not imply equal
+  GPU time, and single transitions cannot establish chain mixing, posterior accuracy or reproducibility.
+
+### 2026-12-20 · Mock galaxy v2 calibration screen complete, 18 blocks and cross-run stress
+keys: source=mock-galaxy · approach=nrpt,calibration,diagnostics · kind=result
+
+- [observed, user-provided server GPU log, 11:13:57–13:16:34] Completion of the earlier 15-block excerpt.
+  All three s1/seed4 blocks passed. Final counts were 16 PASS, 0 FAIL and 2 UNRESOLVED. The 3σ upper bounds
+  for A block 1 (1/129, 6.69%) and s0/seed1 block 0 (3/129, 9.47%) still exceed the 5% tolerance. The screen
+  wrote `tests/mock_galaxy/calibration_screen.pkl` and exited 1 as designed, stopping before the toy stages.
+- [observed] In 2,322 paired validation transitions, 762 uncapped runaways (counts reconstructed from rounded
+  rates) fell to 4 capped. All four occurred among the 142 transitions beyond the calibration curvature
+  maximum, with none among the other 2,180. All validation eigenpairs resolved. Capping lowered the
+  acceptance-weighted movement objective per leap in every block. The median capped/uncapped ratio was
+  0.243. Overlapping validation windows make these descriptive counts only.
+- [observed, separate stress test] Using each run's block-0 ceiling and metric on the same later s0/seed2
+  states gave capped runaway rates of 66.7% (A), 47.3% (B), 0% (s0/seed2), 1.6% (s0/seed1), 66.7% (s1/seed3)
+  and 73.6% (s1/seed4). Even s1/seed4, which passed all its own blocks, transferred poorly.
+- [reading] More validation draws could narrow the within-run bounds. They cannot by themselves fix a pilot
+  that misses stiff states. The stress test varies the metric and proposal distribution as well as the ceiling,
+  so it cannot isolate which caused poor transfer. Keep stress results separate from validation and tuning.
+  The five-way replay can use the saved screen. Its results and the effect on G4 remain unknown.

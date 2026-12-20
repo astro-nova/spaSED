@@ -48,9 +48,14 @@ def test_paired_retry_replay_and_resume(tmp_path, monkeypatch):
     assert source.read_bytes() == original
     replay = (tmp_path / "calibration_retry.pkl").read_bytes()
     records = pickle.loads(replay)["records"]
-    assert len(records) == 3
-    for row in records.values():
+    assert len(records) == len(saved) == 3
+    for block in saved:
+        row = records[block["run"], block["block"]]
+        np.testing.assert_array_equal(row["val_idx"], block["val_idx"])
         arms = row["arms"]
+        # Later blocks can have fewer distinct states than requested. No batch padding should survive.
+        for arm in arms.values():
+            assert arm["accepted"].shape == (block["n_val"],)
         u, c, d = arms["uncapped"], arms["capped"], arms["retry"]
         info = d["diagnostics"]
         np.testing.assert_array_equal(info["elig"], ~u["accepted"] & c["changed"])
@@ -59,7 +64,6 @@ def test_paired_retry_replay_and_resume(tmp_path, monkeypatch):
         assert d["L"].sum() == u["L"].sum() + d["cost"]["actual"]
         assert d["movement"] >= 0
         fixed, ad = arms["fixed"], arms["adaptive"]
-        assert len(ad["accepted"]) == 129  # no padding retained
         np.testing.assert_array_equal(ad["L"], fixed["L"])
         assert np.unique(ad["L"]).size == 1 and ad["L"][0] > 0
         assert np.all(ad["switches"] < ad["L"])

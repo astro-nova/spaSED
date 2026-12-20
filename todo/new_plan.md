@@ -3,12 +3,11 @@
 Updated **2026-12-20**. Physical-coordinate NRPT in [spased/dev](../spased/dev/nrpt_physical.py)
 is the leading candidate. **Mock galaxy v2 (history 2026-12-18): reliability test 1 fails G4.** Four fresh runs (two
 automatic starts × two seeds) disagree beyond Monte Carlo error (3 of 16 summaries resolved and R-hat ≥ 1.01, 13
-unresolved, 0 agree; gaps up to ~1.9 sd). Cause: **intrinsic state-dependent stiffness** (×340 across the posterior)
-set by the SFH shape (young ages, tage a few × tau), which one frozen step distribution per rung cannot serve.
-The [17 December plan](12_17_plan.md) includes a required [three-way mock-galaxy comparison](12_17_plan.md#required-end-to-end-comparison-on-the-mock-galaxy)
-and the division of work. See the [history](history.md), [cell index](../scripts/cells/README.md) and parallel
-[pipeline redesign](pipeline_redesign.md). Earlier designs are in [cleanup_review.md](cleanup_review.md)
-and [pipeline_rework.md](pipeline_rework.md).
+unresolved, 0 agree; gaps up to ~1.9 sd). **[observed]** Stiffness varies ~340-fold and predicts numerical
+runaways. Its contribution to G4 remains open. The completed screen stopped with two blocks unresolved at 5%.
+The [five-way replay](stiffness_remedy_design.md#33-paired-fixed-budget-replay-on-mock-v2) awaits GPU checks.
+See the [three-way mock-galaxy comparison](12_17_plan.md#required-end-to-end-comparison-on-the-mock-galaxy),
+[pipeline redesign](pipeline_redesign.md), [cleanup review](cleanup_review.md) and [pipeline rework](pipeline_rework.md).
 Labels: **[observed]** measured · **[reported]** user report, not yet recorded · **[hypothesis]** untested ·
 **[proposed]** not authorized · **[authorized]** cleared to run.
 
@@ -49,7 +48,7 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
   runs a copy of the dev NRPT in `spased/inference`; the dev driver and metric stay unchanged for this experiment
   (copy, don't move). Port an adopted metric change afterwards; keep the experimental metric opt-in.
 
-### Mock galaxy [observed 2026-12-17 → 18; history]
+### Mock galaxy [observed 2026-12-17 → 20; history]
 
 - **v2 A and B** (continuity 1.0 / 1.0 / 0.5, seed 0): B's readiness look passed, no rebuild; warmups diverge from
   round 2 (arms unpaired); cold acceptance 0.88 / 0.48; B − A ~3 MC errors, B drifting after its freeze.
@@ -60,6 +59,10 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 - **Attribution + replay + stiffness [observed]:** capped drifts are runaways (energy error 1e7–1e9), not corner
   traps; the start state's ε√λ predicts them (B 21/23, s0/seed2 39/40). s0/seed2's states are 30–100× stiffer under
   every metric; the stiffest states have the smallest tau in every run. Same class as the toy (11-17), AGN (11-25).
+- **Completed screen [observed]** 16 passed, 2 unresolved, 0 failed. Across 2,322 paired transitions, capping
+  reduced runaways from 762 to 4, all beyond calibration coverage. The median capped/uncapped movement
+  objective per leap was 0.243. In separate stress testing on s0/seed2 states, four of five other runs' settings
+  gave 47–74% capped runaways versus 0% with s0/seed2's own settings. Keep stress results out of tuning.
 - **v2 truth check [observed]:** emulator = exact = generator at the truth; stored V exact; χ²_ref 16,742 (poor stage-3
   start). Truth χ² 942 vs draws 922–964; draws' maps carry prior-typical roughness. Recovery shared: logzsol −1.15
   (−0.30), dust2 0.83 (0.36), dust gradient reversed; tage structure and clump barely informed (KS 0.08–0.29).
@@ -160,28 +163,27 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 
 ## Active decision
 
-**How should the kernel handle stiffness that varies by orders of magnitude across the posterior? (user to decide;
-gates § 3: G4 failed on mock v2; seen on the toy and the AGN host.)** Arms (none built): today's kernel, a capped step
-distribution, single-retry DR-HMC, sharing a calibrated ceiling ε_cap < 2/√λ_max (built in the dev driver 20b, not
-yet run on GPU); then probabilistic DR, AutoStep, GIST. **Tolerable runaway rate: 5% per transition (user
-2026-12-20)**, validation window sized for it; still needed: the G4 pairwise criterion.
+**Which step rule merits further testing for stiffness on mock v2?** **[hypothesis]** A single retry or
+within-trajectory step selection could recover movement lost to capping. The dev driver implements uncapped,
+capped and retry arms. Fixed-budget adaptive steps and their matched control are diagnostic only. The
+5% runaway tolerance per transition and 3σ bounds still apply to each validation block.
 
 ## Next steps [proposed]
 
-The [17 December plan](12_17_plan.md) links the [warmup statistics](nrpt_readiness.md) and [M3 derivation](nrpt_m3.md).
-Both designs await numerical checks and independent review. Assess precision and global exploration separately.
+The [warmup statistics](nrpt_readiness.md) and [M3 derivation](nrpt_m3.md) await numerical checks and independent review.
 
 1. **Quasar fixed-β: closed [observed].** X7 round trip at float32 rounding; X6 chains keep their starts (0.89):
    slow mixing, no wrong kernel. Deferred: X9, the luminosity shear. [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83 (history).
-2. **Remedy comparison [two code reviews + fixes 2026-12-20 (driver 20b), CPU tests pass; GPU runs on hold].**
-   **Server GPU [observed]:** identical runs differ without `--xla_gpu_deterministic_ops=true` (summation order;
-   resume exact on CPU and with the flag; `run_tests.sh` and `overnight.sh` set it, user 2026-12-20). **Tolerable runaway rate 5% (user 2026-12-20; `MAX_RUNAWAY` in
-   `overnight.sh`):** a 3σ pass with 0 runaways needs 129 transitions; the screen derives its validation sample from
-   it. The arms' validation window is 2064 sweeps (129 held-out states × `calibration_every` 16;
-   user 2026-12-20), charged to the remedy arms in the matched-time budget. Then: tests → (b) screen → (d) toy (preflight, timing, control, run, score); after confirmation the
-   reduced scene (reviewer: 3 × 3 at 0.6″) + dynesty; (f) one named arm (G4 "PENDING REVIEW" until the pairwise
-   criterion is agreed). Open in design § 7: H1 / H2, all-resolved Lanczos policy (reviewer: provisional yes).
-   Then (2) reference posterior, (3) SBC. Deferred: dust_floor_check (archived), fixed-logzsol evidence, cap changes.
+2. **Mock v2 replay [proposed, implemented at user request].** The screen saved its results before exit 1.
+   Run the updated tests with deterministic GPU operations, then `screen_retry` separately on the saved screen.
+   Stop on balance or replay mismatch. Compare runaways and realised movement per leap across
+   all five arms, including retry and reverse work. Check step switches and the cost of the acceptance correction.
+   **[observed]** Local NumPy checks passed. JAX and GPU results are pending. Mixing and GPU efficiency stay open.
+   **Remedy comparison [proposed, blocked].** Revisit calibration coverage and validation precision before
+   the toy comparison. Every screen block must pass. Charge the 2,064 validation sweeps (129 × 16) to each
+   remedy at matched time. Then confirm the reduced scene, check dynesty and test one selected arm on mock v2.
+   G4 awaits a pairwise criterion. Open in design § 7 are H1/H2 and the all-resolved Lanczos policy.
+   Later work covers the reference posterior and SBC. Dust-floor, fixed-logzsol and cap changes remain deferred.
 3. **Warmup readiness check (paused with development).** Implemented (diagnostic / active); on mock v2 4 of 5
    degraded kernels passed it (only s0/seed1 flagged, as drift); it tests drift and centre, not acceptance. Thresholds unconfirmed.
 4. **Clean mock-quasar rerun with the check** (paused): vs the frozen-rule run at matched total wall time.
