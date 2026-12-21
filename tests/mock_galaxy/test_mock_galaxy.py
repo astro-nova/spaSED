@@ -73,3 +73,49 @@ def test_fit_priors_contain_the_truth_and_cover_every_free_parameter():
         assert b[k][0] < tm[k].min() and tm[k].max() < b[k][1], k
     for k in fs.SHARED_FREE:
         assert b[k][0] < gm.SHARED[k] < b[k][1], k
+
+
+def test_binned_observations_match_native_render_and_sum():
+    """Check all ten PSFs against the native forward operation, including cropped wings at the edges."""
+    from scipy.signal import fftconvolve
+
+    # Asymmetry exposes half-pixel shifts and axis swaps. Uniform brightness inside each model pixel.
+    flux = np.arange(1., 10.).reshape(3, 3)
+    fine = np.repeat(np.repeat(flux, 6, axis=0), 6, axis=1) / 36
+
+    def blocks(image, side):
+        return image.reshape(len(image) // side, side, -1, side).sum(axis=(1, 3))
+
+    for b in gm.qm.band_list():
+        scale = b["pixel_scale"] / b["psf_supersampling"]
+        assert np.isclose(scale, 0.1)
+        if b["survey"] == "LSST":
+            psf = gm.qm.moffat_stamp(gm.qm.MOFFAT_FWHM, gm.qm.MOFFAT_BETA, scale)
+        else:
+            psf, _ = gm.qm.load_euclid_psf(b["psf_file"])
+        b.update(psf=psf, sigma_sky=1.7, k_e_per_maggie=11.)
+        out = gm.bin_band(b, 0.6)
+        native = blocks(fftconvolve(fine, psf, mode="same"), round(b["pixel_scale"] / scale))
+        factor = len(native) // 3
+        assert out["bin_factor"] == factor
+        assert out["pixel_scale"] == 0.6 and out["psf_supersampling"] == 1
+        assert all(n % 2 for n in out["psf"].shape)
+        assert np.all(out["psf"] >= 0) and np.isclose(out["psf"].sum(), 1.)
+        actual = fftconvolve(flux, out["psf"], mode="same")
+        np.testing.assert_allclose(actual, blocks(native, factor), rtol=1e-12)
+        var = b["sigma_sky"] ** 2 + native / b["k_e_per_maggie"]
+        np.testing.assert_allclose(out["sigma_sky"] ** 2 + actual / out["k_e_per_maggie"],
+                                   blocks(var, factor), rtol=1e-12)
+
+
+def test_reduced_grid_needs_aligned_binning(monkeypatch):
+    import pytest
+    monkeypatch.setattr(gm, "GRID_N", 3)
+    monkeypatch.setattr(gm, "MODEL_SCALE", 0.6)
+    with pytest.raises(ValueError, match="bin-observations"):
+        gm.check_configuration()
+    assert gm.check_configuration(bin_observations=True)["logmass"].shape == (3, 3)
+    monkeypatch.setattr(gm, "GRID_N", 2)
+    monkeypatch.setattr(gm, "MODEL_SCALE", 0.9)
+    with pytest.raises(ValueError, match="integer multiple"):
+        gm.check_configuration(bin_observations=True)

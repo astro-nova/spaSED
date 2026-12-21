@@ -6,7 +6,7 @@ automatic starts × two seeds) disagree beyond Monte Carlo error (3 of 16 summar
 unresolved, 0 agree; gaps up to ~1.9 sd). **[observed]** Stiffness varies ~340-fold and predicts numerical
 runaways. Its contribution to G4 remains open. The completed screen stopped with two blocks unresolved at 5%.
 The [five-way replay](stiffness_remedy_design.md#33-paired-fixed-budget-replay-on-mock-v2) is done (history 2026-12-20).
-**[observed, bounded funnel]** Capping eliminated observed cold failures. The toy ranking remains unresolved.
+**[observed, bounded funnel]** Capping eliminated observed cold failures. Step-size efficiency ranking unresolved.
 See the [three-way mock-galaxy comparison](12_17_plan.md#required-end-to-end-comparison-on-the-mock-galaxy),
 [pipeline redesign](pipeline_redesign.md), [cleanup review](cleanup_review.md) and [pipeline rework](pipeline_rework.md).
 Labels: **[observed]** measured · **[reported]** user report, not yet recorded · **[hypothesis]** untested ·
@@ -164,11 +164,11 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 
 ## Active decision
 
-**Does either remedy show reliable exploration at matched time?** **[observed, toy]** Baseline failures
-concentrated in stiff states on every seed. Capped had 0/7,296 cold production failures. Both remedies were
-unresolved only at rung 13 in seed-2 validation. Neither resolved all collective τ estimates on any eligible run.
-Baseline resolved 3/4. The 5% validation threshold and the precision of posterior estimates are separate issues.
-**[proposed]** Hold the reduced and full mock comparisons pending review of the saved toy results.
+**Which step-size rule merits further testing at matched total time?** Compare the frozen pilot distribution,
+a calibrated ceiling and one delayed retry. Keep kernel and ladder development separate (user 2026-12-21).
+**[observed, toy]** Capped had 0/7,296 cold failures. Both remedies passed validation on seeds 1, 3 and 4.
+Seed 2 was unresolved at the second-coldest rung. No remedy run resolved all collective τ estimates.
+**[proposed]** Prefer capped for further comparison with baseline. No default change or efficiency ranking.
 
 ## Next steps [proposed]
 
@@ -178,9 +178,9 @@ The [warmup statistics](nrpt_readiness.md) and [M3 derivation](nrpt_m3.md) await
    slow mixing, no wrong kernel. Deferred: X9, the luminosity shear. [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83 (history).
 2. **Mock v2 replay [observed]** Retry moved 2–4× capped in easy states and ~0.5× in stiff ones. Counting
    final-trajectory failures gives both remedies 16 passes and 2 unresolved blocks. Adaptive dropped (stalls).
-   **Toy review [proposed]** Locate rung 13 on each seed-2 ladder. Check production failures after retries,
-   reference differences by statistic and collective τ profiles. Investigate resolved discrepancies before
-   advancing an arm. If precision alone is insufficient, keep the ranking open pending a costed comparison.
+   **Step adaptation [proposed]** Set retry aside absent a demonstrated gain over capped. Assess capped
+   against baseline on numerical stability, reference accuracy and ESS per total second including validation.
+   Keep insufficient precision unresolved. No further transport diagnostics, slices or luminosity shear here.
    A supported remedy would still need the confirmed reduced scene and dynesty checks before mock v2.
    G4 awaits a pairwise criterion. Open in design § 7 are H1/H2 and the all-resolved Lanczos policy.
    Later work covers the reference posterior and SBC. Dust-floor, fixed-logzsol and cap changes remain deferred.

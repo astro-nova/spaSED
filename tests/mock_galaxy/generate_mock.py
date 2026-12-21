@@ -23,6 +23,8 @@ Outputs (default ./data/):
 
 Run on the GPU server (needs the FSPS SSP table in $SPASED_DATA):  python generate_mock.py [--seed N] [--plot]
 Other noise realisations of the same truth:  python generate_mock.py --seed N --outdir data/seed_N
+For the reduced mock, --bin-observations integrates each native band onto the model grid. This assumes
+uniform surface brightness inside each model pixel. The main mock retains its native sampling.
 Without JAX or a GPU:  --describe rewrites description.md's generated block; --verify checks the inputs.
 """
 
@@ -218,11 +220,52 @@ def description_is_current(path=DESCRIPTION):
     return block == describe()
 
 
-def check_configuration():
+def bin_factor(scale, native, band):
+    """Number of native pixels per output pixel along either axis."""
+    ratio = scale / native
+    if not np.isfinite(ratio) or ratio < 1 - 1e-9 or abs(ratio - round(ratio)) > 1e-9:
+        raise ValueError(f"{band}: binning needs a positive integer multiple of {native:g} arcsec, got {scale:g}")
+    return int(round(ratio))
+
+
+def bin_band(band, scale):
+    """Return the response and noise for aligned sums of native pixels.
+
+    All mock PSFs have odd support on the fine (0.1 arcsec) grid. For a uniform input cell of width m
+    fine pixels, a PSF displacement d sends fraction max(0, 1 - |j - d/m|) into output cell j in one
+    dimension. Applying both axes integrates over the source and detector, including for even m.
+    This keeps the full wings so the scene convolution still loses flux at the footprint boundary.
+    """
+    native = band["pixel_scale"]
+    factor = bin_factor(scale, native, band["name"])
+    m = bin_factor(scale, native / band["psf_supersampling"], band["name"])
+    psf = band["psf"]
+
+    def weights(n):
+        if n % 2 == 0:
+            raise ValueError(f"{band['name']}: need a centred odd PSF stamp for binning")
+        r = n // 2
+        reach = math.ceil(r / m)
+        return np.maximum(0., 1. - np.abs(np.arange(-reach, reach + 1)[:, None] - np.arange(-r, r + 1) / m))
+
+    response = weights(psf.shape[0]) @ psf @ weights(psf.shape[1]).T
+    # Independent sky variances add for factor**2 pixels. Poisson counts add with unchanged electrons/maggie.
+    return dict(band, pixel_scale=scale, psf=response / response.sum(), psf_supersampling=1,
+                sigma_sky=band["sigma_sky"] * factor, native_pixel_scale=native, bin_factor=factor)
+
+
+def check_configuration(bin_observations=False):
     """Errors in the configuration that need no model: the footprint in whole band pixels, tage within the age of
     the universe, a positive dust map."""
+    if GRID_N <= 0 or not np.isfinite(MODEL_SCALE) or MODEL_SCALE <= 0:
+        raise ValueError("Grid size and pixel scale must be positive and finite")
     fov = GRID_N * MODEL_SCALE
     for b in qm.band_list():
+        if bin_observations:
+            bin_factor(MODEL_SCALE, b["pixel_scale"], b["name"])
+        elif MODEL_SCALE > b["pixel_scale"] * (1 + 1e-8):
+            raise ValueError(f"{b['name']}: model pixels are coarser than the observation. "
+                             "Use --bin-observations for aligned integer bins in a separate output directory.")
         ratio = fov / b["pixel_scale"]
         if abs(ratio - round(ratio)) > 1e-9:
             raise ValueError(f"{b['name']}: the {fov}\" footprint is not whole {b['pixel_scale']}\" pixels")
@@ -345,8 +388,9 @@ def main():
                     help="a different model grid (e.g. the reduced scene of todo/stiffness_remedy_design.md § 5.2); needs "
                          "its own --outdir; the footprint grid-n x pixel-scale must be whole pixels of every band")
     ap.add_argument("--pixel-scale", type=float, default=None, help="model pixel scale [arcsec] with --grid-n")
+    ap.add_argument("--bin-observations", action="store_true", help="sum native pixels onto the reduced model grid")
     args = ap.parse_args()
-    if args.grid_n is not None or args.pixel_scale is not None:
+    if args.grid_n is not None or args.pixel_scale is not None or args.bin_observations:
         if args.describe or Path(args.outdir).resolve() == DATA.resolve():
             raise SystemExit("--grid-n / --pixel-scale: give a separate --outdir (the main mock's data and description "
                              "stay unchanged)")
@@ -360,7 +404,7 @@ def main():
         raise SystemExit(0 if verify_inputs()["ok"] else 1)
     if not verify_inputs()["ok"]:
         raise SystemExit("inputs missing or different from data/MANIFEST.json (see above)")
-    check_configuration()
+    check_configuration(bin_observations=args.bin_observations)
 
     # scipy's compiled modules before JAX (the project's notebooks need this order)
     import scipy.optimize, scipy.signal, scipy.special  # noqa: F401
@@ -397,7 +441,7 @@ def main():
     # ---------------------------------------------------------------- PSFs and noise settings (as the mock quasar)
     vis_zp, vis_zp_info = qm.euclid_vis_zeropoint(bands)
     psf_info = {}
-    for b in bands:
+    for i, b in enumerate(bands):
         b["filter"] = Filter(b["name"], data=tuple(np.loadtxt(b["filter_file"], unpack=True)))
         if b["survey"] == "LSST":
             b["psf"] = qm.moffat_stamp(qm.MOFFAT_FWHM, qm.MOFFAT_BETA, b["pixel_scale"] / b["psf_supersampling"])
@@ -412,6 +456,11 @@ def main():
                 b["zp_1s"] = vis_zp
         b["sigma_sky"], b["depth_info"] = qm.sky_sigma(b, b["psf"])
         b["k_e_per_maggie"] = 10.0 ** (0.4 * b["zp_1s"]) * b["t_exp"]
+        if args.bin_observations:
+            bands[i] = b = bin_band(b, MODEL_SCALE)
+            psf_info[b["name"]].update(native_pixel_scale=b["native_pixel_scale"], bin_factor=b["bin_factor"],
+                                      effective_stamp=list(b["psf"].shape), source="uniform model pixel")
+            print(f"{b['name']}: {b['bin_factor']} x {b['bin_factor']} native pixels per model pixel")
         b["shape"] = (int(round(GRID_N * MODEL_SCALE / b["pixel_scale"])),) * 2
 
     # ---------------------------------------------------------------- spectral model and scene
@@ -476,6 +525,9 @@ def main():
         hdr["FILTFILE"] = (b["filter_file"].name, "transmission curve in tests/mock_quasar/data/filters")
         hdr["PIXSCALE"] = (b["pixel_scale"], "arcsec/pixel")
         hdr["PSFSUPER"] = (b["psf_supersampling"], "PSF pixel scale = PIXSCALE / PSFSUPER")
+        if args.bin_observations:
+            hdr["NATPIX"] = (b["native_pixel_scale"], "native arcsec/pixel before binning")
+            hdr["BINFAC"] = (b["bin_factor"], "native pixels per output pixel along each axis")
         hdr["ZRED"], hdr["SEED"] = ZRED, args.seed
         hdr["DEPTH"] = (b["depth"], f"AB, {b['nsigma']:g} sigma {b['kind']}")
         hdr["SKYSIG"] = (b["sigma_sky"], "maggies per pixel")

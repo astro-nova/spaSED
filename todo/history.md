@@ -8736,3 +8736,41 @@ keys: source=toy · approach=nrpt,calibration,diagnostics · kind=result
   and 135 or more. Chain dependence limits the nominal interpretation.
 - [reading] Both seed-2 runs remain ineligible. The validation counts come from a separate window.
   They neither explain the occupancy differences nor establish a production failure rate at the cold rung.
+
+### 2026-12-21 · Bounded funnel toy_transport, slow cold updates and short excursions
+keys: source=toy · approach=nrpt,hmc,diagnostics · kind=result
+
+- [observed, user-provided CPU report] All 12 runs. Seed 2 had 15 rungs in each arm, so rung 13 was
+  second coldest. In every run the cold replica's local one-sweep correlation was 0.98–0.99 for s and
+  0.99 for V. RMS movement of s was smaller from stiff states in all runs. For capped the ranges were
+  0.14–0.18 cold sd from stiff states and 0.19–0.25 elsewhere, despite zero cold production failures.
+- [observed] Every run had fewer round trips than its independent-swap null. Summed observed / expected
+  counts for none, capped and retry were 238/436.5, 108/180 and 46/97.5. Cold arrivals after a visit to
+  rung 0 were 268/463.7, 129/207.8 and 58/120.9. The null uses each run's mean pair acceptances.
+  Changes of cold resident occurred on 2–19% of sweeps and those sweeps carried 46–80% of squared
+  changes in s, including local movement. Excursions reaching just one rung away gave departure–return
+  correlations 0.65–0.90. Two rungs away gave −0.18 to 0.52 in the 11 runs with estimable correlations.
+  Excursions differ in duration and select states that can leave. These correlations describe returnees.
+- [observed] Retry seed 2 changed cold resident on 2% of sweeps, with 7 cold renewals and only two
+  completed excursions reaching rung 0. The renewal time omits intervals at both ends of the record.
+  The ratio τ_s / τ_ren ranged from 0.34 to 2.52 across the suite. It cannot assign the cause of slow mixing.
+- [observed] Production occupied 66–75% of total time for none, 28–30% for capped and 25–31% for retry
+  (ESS/s total divided by ESS/s production, rounded). All eight remedy τ_s profiles and baseline seed 1
+  were unresolved. The apparent production advantage of capped remains provisional. No ranking.
+- [checked locally] For the target in tests/dev/nrpt_targets.py, integrating out x gives density in s
+  proportional to sqrt(det(Q+wI)^β / det(Q+βwI)) times the conditional Gaussian box probability.
+  Quadrature with the funnel_reference.py spectrum gives P(s ≥ 2/3) of 33.33%, 14.85%, 5.44%, 0.1765%
+  at illustrative β of 1, 0.99, 0.98, 0.95. The box correction is negligible here (conditional variance
+  per pixel ≤ 1/β, union bound on any of 64 pixels leaving ±10 below 2e−20 for β ≥ 0.95).
+- [reading] Slow cold movement and limited access to warmer rungs may interact. The report lacks the
+  actual β values and swap acceptance conditional on s. It cannot establish which limits exploration,
+  posterior bias or a cause of mock v2's G4 result.
+
+### 2026-12-21 · Scope of the step adaptation comparison
+keys: source=toy · approach=nrpt,hmc,calibration · kind=decision
+
+- [decision, user] Keep the step adaptation comparison separate from kernel and NRPT troubleshooting.
+  The proposed follow-up on temperature-dependent occupancy and swaps is outside this comparison.
+- [reading] On the three seeds passing both validations (1, 3, 4), capped had higher estimated s ESS per
+  total second than retry on each. All six estimates were unresolved. This supports prioritising capped
+  for further testing while leaving the efficiency ranking and any default change open.
