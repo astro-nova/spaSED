@@ -1,4 +1,4 @@
-"""Stage (e) of todo/stiffness_remedy_design.md: the three arms on the reduced mock (§ 5.2) against the dynesty reference.
+"""Stage (e) of todo/stiffness_remedy_design.md: baseline and capped on the reduced mock against the dynesty reference.
 GPU; resumable. Needs reduced_mock.py --generate / --fit (the user-confirmed scene, stages 1-3 in
 tests/mock_galaxy/fitting_reduced/) and dynesty_reference.py --target reduced with a passing dynesty_status.json.
 
@@ -8,7 +8,7 @@ tests/mock_galaxy/fitting_reduced/) and dynesty_reference.py --target reduced wi
     python scripts/stiffness/reduced_arms.py run
     python scripts/stiffness/reduced_arms.py score
 
-Arms and settings as toy_arms.py (``common.settings``); the start and V's reference = stage 3's best start. Reference:
+Settings as toy_arms.py (``common.settings``). The start and V's reference are stage 3's best start. Reference:
 the independent dynesty runs (equal-weight resamples), their between-run scatter as the reference uncertainty; the
 score refuses without a passing status (funnel-validated workflow, the NRPT target matched, consistent runs).
 Summaries: tau, logzsol, the three map means, the tage and dust2 broad contrasts (top minus bottom half, left minus
@@ -28,7 +28,7 @@ sys.path.insert(0, str(ROOT / "tests" / "mock_galaxy"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 WD = ROOT / "tests" / "mock_galaxy" / "fitting_reduced"
 OUT = WD / "arms"
-ARMS = ["none", "capped", "retry"]
+ARMS = ["none", "capped"]
 SEEDS = [1, 2, 3, 4]
 COLLECTIVE = ("tau", "logzsol", "logmass mean", "tage mean", "dust2 mean", "tage top-bottom", "dust2 top-bottom")
 

@@ -119,3 +119,28 @@ def test_reduced_grid_needs_aligned_binning(monkeypatch):
     monkeypatch.setattr(gm, "MODEL_SCALE", 0.9)
     with pytest.raises(ValueError, match="integer multiple"):
         gm.check_configuration(bin_observations=True)
+
+
+def test_reduced_launcher_requests_binning(monkeypatch):
+    """Intercept the child process before the JAX-dependent generation step."""
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+    import pytest
+
+    monkeypatch.syspath_prepend(str(gm.HERE.parents[1] / "scripts" / "stiffness"))
+    monkeypatch.syspath_prepend(str(gm.HERE))
+    import reduced_mock
+    import fit_setup
+    bands = [dict(b, psf=np.ones((1, 1)), psf_shape={"fwhm_major": 1.}) for b in gm.qm.band_list()]
+    monkeypatch.setattr(fit_setup, "load_observations", lambda: SimpleNamespace(bands=bands))
+    monkeypatch.setattr(sys, "argv", ["reduced_mock.py", "--generate", "--grid-n", "3", "--pixel-scale", "0.6"])
+
+    def inspect_command(cmd, check):
+        assert check and "--bin-observations" in cmd
+        assert Path(cmd[cmd.index("--outdir") + 1]) == gm.HERE / "data_reduced_n3"
+        raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(reduced_mock.subprocess, "run", inspect_command)
+    with pytest.raises(subprocess.CalledProcessError):
+        reduced_mock.main()

@@ -16,5 +16,5 @@ cd "$(dirname "$0")/../.."
 python -m pytest \
   tests/dev/test_step_ceiling.py tests/dev/test_adaptive_replay.py \
   tests/dev/test_stiffness_review.py tests/dev/test_stiffness_followup.py \
-  tests/dev/test_nrpt_physical.py \
+  tests/dev/test_nrpt_physical.py tests/mock_galaxy/test_mock_galaxy.py \
   --sw -q "$@"

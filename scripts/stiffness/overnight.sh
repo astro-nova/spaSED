@@ -7,7 +7,9 @@
 #   bash scripts/stiffness/overnight.sh toy_preflight toy_timing toy_control toy_run toy_score  # toy stages only
 #   TOY_CAP_HOURS=8 bash scripts/stiffness/overnight.sh health toy_preflight toy_timing toy_control toy_run toy_score
 #                                                             # unattended: the comparison runs may use up to 8 h
-#   bash scripts/stiffness/overnight.sh reduced_fit dynesty_funnel dynesty_reduced reduced   # after confirming the scene
+#   GRID_N=3 PIXEL_SCALE=0.6 bash scripts/stiffness/overnight.sh reduced_generate   # bin all ten bands
+#   GRID_N=3 PIXEL_SCALE=0.6 bash scripts/stiffness/overnight.sh reduced_fit dynesty_funnel dynesty_reduced
+#   bash scripts/stiffness/overnight.sh reduced   # baseline and capped
 #   bash scripts/stiffness/overnight.sh mock:retry            # the four-run test for ONE chosen arm (never by default)
 #
 # Every stage logs to scripts/stiffness/out/logs/<stage>.log; any non-zero exit stops the sequence (an unhealthy GPU,
