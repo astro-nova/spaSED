@@ -1,11 +1,12 @@
 # Global sampler work order
 
-Updated **2026-12-20**. Physical-coordinate NRPT in [spased/dev](../spased/dev/nrpt_physical.py)
+Updated **2026-12-21**. Physical-coordinate NRPT in [spased/dev](../spased/dev/nrpt_physical.py)
 is the leading candidate. **Mock galaxy v2 (history 2026-12-18): reliability test 1 fails G4.** Four fresh runs (two
 automatic starts × two seeds) disagree beyond Monte Carlo error (3 of 16 summaries resolved and R-hat ≥ 1.01, 13
 unresolved, 0 agree; gaps up to ~1.9 sd). **[observed]** Stiffness varies ~340-fold and predicts numerical
 runaways. Its contribution to G4 remains open. The completed screen stopped with two blocks unresolved at 5%.
 The [five-way replay](stiffness_remedy_design.md#33-paired-fixed-budget-replay-on-mock-v2) is done (history 2026-12-20).
+**[observed, bounded funnel]** Capping eliminated observed cold failures. The toy ranking remains unresolved.
 See the [three-way mock-galaxy comparison](12_17_plan.md#required-end-to-end-comparison-on-the-mock-galaxy),
 [pipeline redesign](pipeline_redesign.md), [cleanup review](cleanup_review.md) and [pipeline rework](pipeline_rework.md).
 Labels: **[observed]** measured · **[reported]** user report, not yet recorded · **[hypothesis]** untested ·
@@ -163,10 +164,11 @@ One fit per image in practice: ±0.1 per-run weight tolerance, failures preferab
 
 ## Active decision
 
-**Capped or retry: which restores reliable sampling at matched time?** (user 2026-12-20: both on the toy first.)
-**[observed, mock v2 replay]** Retry moves 2–4× capped in easy states, ~0.5× in stiff ones; the adaptive rule is
-dropped (stalls where stiff). Retry validation counts final-trajectory failures (user; driver 2026-12-20c), which
-gives the capped verdicts on mock v2. The replay cannot rank them for mixing; the toy runs can.
+**Does either remedy show reliable exploration at matched time?** **[observed, toy]** Baseline failures
+concentrated in stiff states on every seed. Capped had 0/7,296 cold production failures. Both remedies were
+unresolved only at rung 13 in seed-2 validation. Neither resolved all collective τ estimates on any eligible run.
+Baseline resolved 3/4. The 5% validation threshold and the precision of posterior estimates are separate issues.
+**[proposed]** Hold the reduced and full mock comparisons pending review of the saved toy results.
 
 ## Next steps [proposed]
 
@@ -174,12 +176,12 @@ The [warmup statistics](nrpt_readiness.md) and [M3 derivation](nrpt_m3.md) await
 
 1. **Quasar fixed-β: closed [observed].** X7 round trip at float32 rounding; X6 chains keep their starts (0.89):
    slow mixing, no wrong kernel. Deferred: X9, the luminosity shear. [Readiness replay](../scripts/cells/qso_mock_readiness_replay_cell.py): round 10 g 13.5, h 1.83 (history).
-2. **Mock v2 five-way replay (`screen_retry` on the saved screen) [observed]:** done, controls matched. Retry ≈ 1.9× capped movement per leap, 89/2,322 unrescued runaways (no
-   block passes 5%); adaptive rule 257 runaways, not a candidate. Uncapped moved most in all 18 blocks: the mean
-   objective cannot show a remedy helps mixing or G4. `retry_strata.py` [observed]: see Active decision.
-   **Toy comparison [proposed, user wants it; budget pending]:** none / capped / retry × seeds 1–4 on the funnel,
-   before every mock v2 screen block passes (user 2026-12-20). Driver 20c tests first; time it (`toy_timing`)
-   before agreeing the budget. Charge the 2,064 validation sweeps (129 × 16) to each remedy at matched time. Then confirm the reduced scene, check dynesty and test one selected arm on mock v2.
+2. **Mock v2 replay [observed]** Retry moved 2–4× capped in easy states and ~0.5× in stiff ones. Counting
+   final-trajectory failures gives both remedies 16 passes and 2 unresolved blocks. Adaptive dropped (stalls).
+   **Toy review [proposed]** Locate rung 13 on each seed-2 ladder. Check production failures after retries,
+   reference differences by statistic and collective τ profiles. Investigate resolved discrepancies before
+   advancing an arm. If precision alone is insufficient, keep the ranking open pending a costed comparison.
+   A supported remedy would still need the confirmed reduced scene and dynesty checks before mock v2.
    G4 awaits a pairwise criterion. Open in design § 7 are H1/H2 and the all-resolved Lanczos policy.
    Later work covers the reference posterior and SBC. Dust-floor, fixed-logzsol and cap changes remain deferred.
 3. **Warmup readiness check (paused with development).** Implemented (diagnostic / active); on mock v2 4 of 5

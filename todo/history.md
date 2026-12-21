@@ -8700,3 +8700,39 @@ keys: approach=hmc,nrpt · kind=result,code,decision
 - [code] `scripts/stiffness/overnight.sh`: `TOY_CAP_HOURS` (default 3, unchanged behaviour) passes `--cap-hours` to
   `toy_arms.py run`. Without it the run stage stopped after 3 h with exit 2 and the sequence ended before scoring.
   The timing stage stays: the run stage refuses to start without its matched production lengths (design § 6).
+
+### 2026-12-21 · Bounded funnel toy_score, seeds 1–4, stiffness exercised and ranking withheld
+keys: source=toy · approach=nrpt,hmc,calibration,diagnostics · kind=result
+
+- [observed, user-provided server log] All 12 runs scored with MAX_RUNAWAY=0.05 and deterministic GPU ops.
+  In order none / capped / retry, production lengths were 4,096 / 1,824 / 1,317 sweeps per seed. Rounded run
+  times summed to 2.23 / 2.05 / 2.21 h across seeds. Validation did not pass on seed 2 for both remedies.
+  The score omits the rung verdicts and reasons. Baseline validation does not apply.
+- [observed] Baseline cold failures (collision cap or energy divergence) concentrated in stiff states on every seed.
+  Across seeds 1,896/16,384 sweeps had a failure. Among sweeps with a recorded entering state, 1,546/6,517
+  failed at s ≥ 2/3 versus 350/9,863 elsewhere. Capped had 0/7,296 failures including seed 2. Retry had
+  473/5,268 first-stage failures. The production table uses the first-stage flags even after a successful retry.
+  Validation counts failures of the deciding trajectory. Filled sweeps can contain multiple transitions.
+- [observed] Runs with all collective τ estimates resolved among eligible runs were 3/4, 0/3 and 0/3.
+  The baseline's three resolved runs had median slowest collective ESS/s 0.00943. No arm resolved all four.
+  Retry seed 2 reached max |z| 8.3 for s. The '<' flags at least one unresolved statistic in that column.
+  The printout does not say whether the statistic giving the maximum resolved. log10 w = 3s repeats this signal.
+- [observed, local] Reproduced the scorer's 20,000 independent reference draws (seed 0). Stiff occupancy
+  0.33645 (batch SE 0.00393). From stiff entering counts divided by classified sweeps, seeds 1–4 gave
+  none 31.7/27.9/52.4/47.2%, capped 34.8/20.5/24.0/44.2%, retry 28.3/55.1/34.0/33.9%.
+  These omit the last draw, changing full-chain occupancy by at most 1/n. Both ineligible runs are included.
+- [reading] Capping removed the observed cold numerical failures on this toy. The runs leave reliable
+  exploration and relative efficiency unresolved. The toy does not settle the cause of mock v2's G4 failure.
+
+### 2026-12-21 · Bounded funnel seed 2, rung 13 unresolved for both remedies
+keys: source=toy · approach=nrpt,calibration,diagnostics · kind=result
+
+- [observed, user-provided toy_run.log] Only rung 13 was unresolved in each seed-2 validation. No rung
+  failed. At the 5% tolerance the held-out fallback gave 6/129 for capped (4.65%, nominal bounds
+  0.925–13.1%) and 2/129 for retry (1.55%, 0.041–8.14%). Retry also gave 88/2,064 final-trajectory
+  failures during validation (4.26%, 3.05–5.77%). The log omits β and the final ladder size.
+- [checked locally] With the driver's one-sided 3σ Clopper–Pearson bounds, 0/129 passes, 1–15 events
+  leave the rate unresolved and 16 or more fail. At 2,064 transitions those counts are 0–74, 75–134
+  and 135 or more. Chain dependence limits the nominal interpretation.
+- [reading] Both seed-2 runs remain ineligible. The validation counts come from a separate window.
+  They neither explain the occupancy differences nor establish a production failure rate at the cold rung.
