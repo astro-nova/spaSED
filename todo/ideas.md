@@ -2,7 +2,7 @@
 
 Things that deserve a second look. None is on the active path in [new_plan.md](new_plan.md). Background is in the
 [history](history.md) (`python scripts/history.py`). Four more ideas, from another agent: [ideas_nov26.md](ideas_nov26.md).
-The top three sections are current. Everything below them was written in October 2026 and is kept for reference; its
+The sections marked 2026-12-22 are current. Everything below them was written in October 2026 and is kept for reference; its
 "E1–E4", "#3" and similar labels belong to old versions of the plan.
 
 ## New: let the emulator make the ruler (2026-12-22) [proposed, user likes it, nothing run]
@@ -26,7 +26,7 @@ over the prior of the other parameters. `I_prior` keeps the axis well defined wh
 - **First test** (local, minutes, no sampling; needs the user's go-ahead): plot each parameter's ruler against log, and
   compare the curvature spread on the saved 3 × 3 draws. Not clearly below 14×: drop it and keep log.
 
-## New: a continuity width map from one image (2026-12-22) [proposed, user leans to this version, nothing run]
+## New: `ContinuityFromImage`, a width map from one image (2026-12-22) [user likes it; later step in the plan; nothing run]
 
 **Idea (user).** Today each map has one continuity width everywhere, so real gradients are penalised like noise. Let the width
 vary over the galaxy: larger where one observed band has a strong gradient, the base width elsewhere. Assumption: age, dust
@@ -37,17 +37,21 @@ and the other maps change in the same places as the light.
    its own base width in its own units. The form and "typical" are open.
 3. Fix it before the run. The prior stays Gaussian.
 
-**Design.** Two separate pieces: `ContinuityPrior` accepts an optional width map (from anywhere), and a small helper makes one
-from an image. Without a map, nothing changes.
+**Design.** A spatial prior named `ContinuityFromImage` (user), given one image and a base width per map. It shows its width
+map before the fit. `ContinuityPrior` stays as it is.
+
+**Warning to the user (user).** Creating it warns, and the docs say, that it is not a true prior: it is built from data, so if
+the same band is also fitted that image is used twice and the error bars can be too small. Leave the band out of the fit,
+or check the error bars on mocks (each mock needs its own width map).
 
 - **For.** Simple, visible (plot the width map before fitting), and faint outskirts stay smooth.
 - **Against.** Where the width is large, noise is allowed as well as real gradients. In log light an exponential disc has a
   constant gradient, so there the map is nearly uniform: the gain is in bulges, clumps, edges and outskirts. Changes that
   the light does not show get no help. An AGN or a star must be subtracted or masked first.
-- **Not strictly a prior** if the band is also fitted: the image is used twice. Either leave that band out of the fit, or
-  accept it and check the error bars on mocks (each mock needs its own width map).
 - **Code.** `log_prior` is a small change. Prior draws need a sparse factorization instead of cosines and stay exact. The
   metric (M1) and the prior curvature in `jax_sampling.py` assume one width per map: the main work.
+- **Silent-bug risk.** `prior_draws.py` accepts any subclass of `ContinuityPrior` and reads one width per map from it. A
+  subclass would therefore be drawn with the wrong prior and no error. Update the draws and M1 first, or do not subclass.
 - **Tried before?** Not found in the history.
 - **First test,** once the sampler works: the mock galaxy with one width and with the width map, plus a mock whose age gradient
   does not follow the light. Changes the prior, so it needs the user's agreement.
@@ -56,8 +60,26 @@ from an image. Without a map, nothing changes.
 - *Edges only:* remove the smooth trend first and loosen only at clumps and arms. Leaves smooth gradients penalised.
 - *Follow the light:* penalise departures from level + slope x log light, the slope set by the data. Allows gradients
   without allowing noise, but one slope cannot fit both an old bulge and a young clump.
-- *Follow the model's own mass map:* the same with log mass instead of the image. A true prior, but ties the maps together and
-  is the most complicated.
+- *Follow the model's own mass map:* the same with log mass instead of the image. Ties the maps together and is the most
+  complicated; not pursued. The relation alone is not a prior: it also needs one on the mass map (user). Today's is uniform
+  within bounds plus continuity. It uses no data, but it does not look like real galaxies and still penalises mass gradients.
+
+## Other ideas from the same discussion (2026-12-22) [nothing run]
+
+- **Maps of what drives a result (user: add to the plan).** Which pixels and bands pull a quantity q up or down. If datum i were
+  1σ brighter, the mean of q would move by about Cov(q, model flux i) / σ_i, from the posterior draws alone. The same sum
+  gives the effect of a band-wide flux error or of the continuity width. First order, noisy for single pixels, and needs a
+  converged run. First check: predicted against refitted shifts on the one-zone mock.
+- **Model uncertainty shared by a whole band.** The error floor is independent in every pixel, so it averages away over a
+  galaxy, while a wrong stellar library or dust curve shifts many pixels together. One factor per band can be integrated out
+  exactly with two extra sums. The user prefers one assumed number, such as 5%, to a detailed estimate. Changes the
+  likelihood. The maps above can first show whether it matters.
+- **Star formation in three age bins** (young, intermediate, old): two maps, as many as separate age and tau maps. For
+  the science, since delayed-tau is rigid, not as a sampler fix. Seven bins would take the mock galaxy from 974 to about
+  2,600 parameters. `ContinuityBins` exists.
+- **Every observation as a linear operator** on the cube of spectra: IFU, slit, grism, lens. The user plans this for the
+  future. The emulator, which stores bands, is the hard part.
+- **Rejected (user):** using a mock's truth as a posterior draw to test the sampler.
 
 ## Review of the older ideas (2026-12-22, agent's reading; nothing deleted)
 

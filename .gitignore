@@ -10,7 +10,9 @@ archive/*
 *.fits
 *.h5
 demo/*/
+# scratch output of tests and runs goes in tests/misc/ (pytest skips it too)
 tests/misc/
+/ladder_*.txt
 detritus/
 manual*
 *tex

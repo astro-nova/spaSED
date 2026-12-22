@@ -96,6 +96,9 @@ collapse in 18 trial seeds. To confirm at full length: `small_mocks.py one --arm
 - **Starts (user, 2026-12-22):** the flat starts were a rounding bug in stage 3, now fixed, and stage 3 optimises all
   parameters by default. The emulator look-up is parked ([note](emulator_inverse_init.md)): no better than dynesty on
   either mock. Whether better starts help NRPT is untested.
+- **Once the sampler works (user, 2026-12-22; [ideas](ideas.md)): [proposed]** (1) maps of which pixels and bands drive a
+  result, from the posterior draws alone; (2) `ContinuityFromImage`, a continuity prior whose width varies over the galaxy
+  with the gradients of one image. It is not a true prior and must warn the user. Changes the posterior.
 - **One fit per galaxy (user, 2026-12-22):** repeated fits validate the method on mocks, never part of the product.
 - **Slice moves:** off since 2026-11-19 to isolate the HMC kernel, untested with it. Test alone against M1 if large-scale
   values stay slow, along directions the metric has learned, not hand-chosen patterns (user, 2026-12-22).

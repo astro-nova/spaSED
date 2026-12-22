@@ -6,6 +6,11 @@ Run on the GPU server from the repository root, one scene at a time (each call c
     python scripts/small_mocks.py 3x3              # 3 x 3 pixels at 0.6", 29 parameters
     python scripts/small_mocks.py 3x3 --report     # only print the report of what is finished
 
+On a CPU with cores to spare, the seeds can run side by side once the reference is finished:
+
+    for s in 1 2 3 4; do python scripts/small_mocks.py 3x3 --seeds $s & done; wait
+    python scripts/small_mocks.py 3x3 --report
+
 What it does: makes the scene and stages 1-3; a reference posterior from six separate populations of a gradient-free
 sampler (differential evolution, in physical units: it shares only the model with NRPT) that start on different
 sides of the metallicity valley's narrow neck and must agree on how much lies beyond it; then full NRPT
@@ -342,6 +347,8 @@ def main():
     p.add_argument("--sweeps", type=int, default=4096, help="production sweeps per run; larger extends finished runs")
     p.add_argument("--cap-hours", type=float, default=3.0, help="stop starting work after this long; run again to go on")
     p.add_argument("--arms", nargs="+", default=["linear", "log"], choices=list(ARMS))
+    p.add_argument("--seeds", nargs="+", type=int, default=list(SEEDS), choices=SEEDS,
+                   help="run only these, without a report: one process per seed runs them side by side (CPU), then --report")
     p.add_argument("--out", type=Path, default=MOCK / "small_mocks")
     p.add_argument("--quick", action="store_true", help="a short check that the script runs; its verdicts mean nothing")
     a = p.parse_args()
@@ -362,6 +369,8 @@ def main():
         target = smc.scene_target(obs, model, model.components, model.spatial_priors, preconditioners="identity",
                                   slices=False, verbose=0)
         for seed, x0 in zip(SEEDS, starts):                         # both arms at each seed, so a partial campaign compares
+            if seed not in a.seeds:
+                continue
             for arm in a.arms:
                 left = t_end - time.time()
                 if left < 60:
@@ -371,7 +380,8 @@ def main():
                 st = nr.run_nrpt(target, run_settings(nr, arm, seed, a.sweeps, a.quick), init_theta=x0.astype(np.float32),
                                  checkpoint_path=str(path(arm, seed)), time_budget=left, verbose=0)
                 print(f"[runs]   {st['status']}, {st['seconds'] / 60:.1f} min, {len(st['betas'])} temperatures", flush=True)
-    report(nr, a, ref, summ, path)
+    if a.report or set(a.seeds) == set(SEEDS):                      # else other processes may be writing their runs
+        report(nr, a, ref, summ, path)
 
 
 def report(nr, a, ref, summ, path):
