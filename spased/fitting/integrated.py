@@ -544,10 +544,15 @@ def fit_amplitudes(model, observations, sps, thetas, spatial_priors=None, maxite
     offset = float(phys.lnp_offset)
     scales = np.asarray(_map_parameter_scales(model), float)[idx]
     idx_j, sc_j = jnp.asarray(idx), jnp.asarray(scales, dtype=dtype)
+    lo_j, hi_j = jnp.asarray(lo, dtype=dtype), jnp.asarray(hi, dtype=dtype)
 
     @jax.jit
     def neg_vg(x, theta):
-        f = lambda x_: -phys(theta.at[idx_j].add(sc_j * x_))
+        def f(x_):
+            # the first trial step often puts values on their bounds, and float32 rounding can land just outside, where
+            # the prior is -inf and the line search gives up without moving (as in run_jax_optimize)
+            t = theta.at[idx_j].add(sc_j * x_)
+            return -phys(t + jax.lax.stop_gradient(jnp.clip(t, lo_j, hi_j) - t))
         return jax.value_and_grad(f)(x)
 
     lnp_j = jax.jit(phys)
@@ -592,7 +597,9 @@ def fit_amplitudes(model, observations, sps, thetas, spatial_priors=None, maxite
             # L-BFGS-B keeps x inside its box; rounding of x * scale can leave a hair outside
             th[idx] = np.clip(th[idx] + scales * res.x, lo[idx], hi[idx])
             th, moved2 = nudge_inside(th, lo, hi, margin)
-            rec.update(success=bool(res.success), message=str(res.message), nit=int(res.nit),
+            stuck = res.nit > 0 and not np.any(res.x)         # scipy calls "no change" converged
+            rec.update(success=bool(res.success) and not stuck, nit=int(res.nit),
+                       message=("the fit did not move from its start; " if stuck else "") + str(res.message),
                        nfev=int(res.nfev), capped=int(res.nit) >= int(maxiter),
                        moved_inside=sorted(set(rec["moved_inside"]) | set(moved2.tolist())))
         lnps.append(float(lnp_j(jnp.asarray(th, dtype=dtype))) + offset)

@@ -1,0 +1,8 @@
+# evaluated science settings (from the notebook; a record, not an input)
+analysis: image
+integrated_error_floor: 0.02
+integrated_prior_mapping:
+  logmass: 'TopHat({''mini'': 8, ''maxi'': 13})'
+  log_lagn_5500: 'TopHat({''mini'': 10, ''maxi'': 15})'
+report_quantities: null
+report_fields: null

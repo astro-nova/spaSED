@@ -50,7 +50,7 @@ Today's sampler ("linear") against the change ("log"), same seeds, stop at the f
 
 | # | Scene | Reference | Pass | Status |
 |---|---|---|---|---|
-| 1 | One zone (5 parameters): `small_mocks.py one` | Gradient-free population sampler (agrees with dynesty here) | All four runs match the reference to ±0.1 in probability at 3σ | **[authorized]**, server |
+| 1 | One zone (5 parameters): `small_mocks.py one` | Gradient-free population sampler (agrees with dynesty here) | All four runs match the reference to ±0.1 in probability at 3σ | **Log passes; linear unresolved (too slow). [observed 2026-12-22]** ~7× the effective draws in the same time |
 | 2 | 3 × 3 at 0.6″ (29 parameters): `small_mocks.py 3x3` | The same, started on both sides of the metallicity valley's neck (log Z ≈ −0.7): 2–3% lies beyond it | As rung 1, that share included | **[authorized]**, server |
 | 3 | Mock galaxy, 18 × 18 | None: two starts × two seeds | Runs agree; the old R-hat rule must be replaced first | **[proposed]** |
 | 4 | Mock quasar, then TNG and the corrected AGN host | None: independent starts | As rung 3, within 10 h | later |
@@ -80,14 +80,22 @@ Today's sampler ("linear") against the change ("log"), same seeds, stop at the f
    - **Then compare** M1 against M3, both with a better galaxy-wide estimate: pool the band's rungs and shrink towards the
      curvature (now one chain's 256 correlated sweeps). If only galaxy-wide values are slow, test that estimate alone.
 
+**Rung 2 so far. [observed 2026-12-22]** Log: 40 of 48 checks ok, none wrong, the two dust means still too imprecise; ~4× the
+effective draws of linear in the same time. Linear: none wrong, mostly unresolved. Next: log to 8,192 sweeps.
+
+**Ladder collapse, fixed in dev. [observed]** Warmup rounds of 2–4 sweeps resized the ladder from one or two swaps per pair; 6 of 8
+one-zone runs fell to ≤ 6 temperatures and one lost its link to the prior. Rounds now have at least 32 sweeps (user): no
+collapse in 18 trial seeds. To confirm at full length: `small_mocks.py one --arms log-ladder`. Not yet in `spased/inference`.
+
 ## Later (not now)
 
 - **Paused:** warmup readiness check, the funnel comparison, quasar warmup rerun, SBC.
 - **Explore, then sample (user, 2026-12-22): [proposed]** after the ladder, spend the rest of the run on many chains at
   β = 1 with the same frozen kernel (on TNG only 1 of 98 temperatures samples the posterior). Gives R-hat within one run,
   not missed solutions. First check: chain mixing without swaps, on a saved TNG run (`run_fixed_beta`).
-- **Starts from the inverted emulator (user, 2026-12-22): [proposed]** replace the flat dynesty starts by reading each
-  pixel's colours back through the emulator's tables. [Design note](emulator_inverse_init.md) out for review, nothing run.
+- **Starts (user, 2026-12-22):** the flat starts were a rounding bug in stage 3, now fixed, and stage 3 optimises all
+  parameters by default. The emulator look-up is parked ([note](emulator_inverse_init.md)): no better than dynesty on
+  either mock. Whether better starts help NRPT is untested.
 - **One fit per galaxy (user, 2026-12-22):** repeated fits validate the method on mocks, never part of the product.
 - **Slice moves:** off since 2026-11-19 to isolate the HMC kernel, untested with it. Test alone against M1 if large-scale
   values stay slow, along directions the metric has learned, not hand-chosen patterns (user, 2026-12-22).
@@ -97,8 +105,8 @@ Today's sampler ("linear") against the change ("log"), same seeds, stop at the f
   adjacent rungs. **Proposed:** per-pixel ESS maps.
 - **Parked, with the condition that reopens each:** SMC for scenes, multicanonical / biased moves, computed weights between
   configurations, per-band tempering, variational reference, collective moves. See the
-  [snapshot's table](archive/new_plan_snapshot_2026-12-22.md#parked--revisit-only-under-the-stated-condition).
-- **Lessons (2026-11-19 → 12-17):** [snapshot](archive/new_plan_snapshot_2026-12-22.md#lessons-recorded-2026-11-19--12-17-details-in-history).
+  [snapshot's table](archive/new_plan_snapshot_2026-12-22.md#parked--revisit-only-under-the-stated-condition) and its
+  [lessons](archive/new_plan_snapshot_2026-12-22.md#lessons-recorded-2026-11-19--12-17-details-in-history).
 
 ## Records
 

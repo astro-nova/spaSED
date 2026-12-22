@@ -34,6 +34,12 @@ later which data tables ship with the package. Until then, other machines need t
 |---|---|---|
 | [small_mocks.py](../small_mocks.py) | **Checked locally with `--quick`; full runs pending on the server.** `python scripts/small_mocks.py one`, then `3x3`. Makes the scene, a gradient-free reference, and four NRPT runs per arm (linear / log); prints one report with a verdict. Resumable; `--sweeps` extends finished runs, `--report` only prints. Rule tested in `tests/dev/test_small_mocks.py`. | mock inputs, FSPS table → `tests/mock_galaxy/small_mocks/` |
 
+## Starting points (finished 2026-12-22)
+
+| Script | Status and purpose | Inputs → outputs |
+|---|---|---|
+| [compare_init.py](../compare_init.py) | **Run locally 2026-12-22.** `python scripts/compare_init.py galaxy` or `quasar` (3–5 min). Stage 3 with and without the full optimisation, a flat start and the emulator look-up (parked). No sampling. | the mock's `data/` → `tests/mock_<name>/init_comparison/` (`maps.png`, `residuals.png`, `summary.png`); `before_fix/`: before the stage 3 fixes |
+
 ## Mock galaxy scripts (`tests/mock_galaxy/`, standalone; run on the server from that directory)
 
 Stages 1–3 and arms A / B come from `nbs/02 Fitting.ipynb` (workdir `fitting/`). Each script prints one pasteable report.

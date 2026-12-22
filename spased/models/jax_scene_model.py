@@ -1624,7 +1624,9 @@ class Model:
         a_ref_list = None
         if centered:
             u_ref_j = jnp.asarray(u_ref, dtype=_float_dtype())
-            theta_ref = constrain(u_ref_j)
+            # float32 rounding can put a value on its bound just outside it, where the prior is -inf
+            theta_ref = jnp.clip(constrain(u_ref_j), jnp.asarray(all_lo, _float_dtype()),
+                                 jnp.asarray(all_hi, _float_dtype()))
             preds_ref = jax_predict(theta_ref, sps, obs_data_list, layout,
                                     combined_filter_matrix)
             ldj_ref = float(log_det_jacobian(u_ref_j))

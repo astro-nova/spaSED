@@ -28,7 +28,7 @@ def test_same_chain_as_the_development_driver():
              keep_every=5, checkpoint_every=10, seed=7)
     t_new, t_dev = linear_grid_target("same_new"), dev_linear_grid_target("same_dev")
     a = nr.run_nrpt(t_new, nr.NRPTSettings(**s), init_theta=t_new["truth"]["mean"], verbose=0, progress=False)
-    b = dev.run_nrpt(t_dev, dev.NRPTSettings(**s), init_theta=t_dev["truth"]["mean"], verbose=0, progress=False)
+    b = dev.run_nrpt(t_dev, dev.NRPTSettings(**s, min_round_sweeps=2), init_theta=t_dev["truth"]["mean"], verbose=0, progress=False)
     np.testing.assert_array_equal(a["betas"], b["betas"])
     np.testing.assert_allclose(np.stack(a["prod"]["V"]), np.stack(b["prod"]["V"]), rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(a["theta"], b["theta"], atol=1e-6)
@@ -153,7 +153,7 @@ def test_a_development_checkpoint_is_read_not_continued(tmp_path):
     from spased.dev import nrpt_physical as dev
     t_dev = dev_linear_grid_target("legacy")
     ck = str(tmp_path / "dev.pkl")
-    dev.run_nrpt(t_dev, dev.NRPTSettings(n_rounds=2, n_chains_initial=5, n_production=6, n_reference=256,
+    dev.run_nrpt(t_dev, dev.NRPTSettings(min_round_sweeps=2, n_rounds=2, n_chains_initial=5, n_production=6, n_reference=256,
                                          batch_size=8, max_collisions=None, seed=1),
                  init_theta=t_dev["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False)
     st = nr.load_checkpoint(ck)

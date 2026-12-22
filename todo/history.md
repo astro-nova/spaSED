@@ -8962,3 +8962,82 @@ keys: source=mock-galaxy,mock-qso,tng · approach=initialization,emulator · kin
   is looked up in its own table; shared values by brightness-weighted average; the existing optimizer cleans up. Note, with
   weaknesses, rejected versions and questions: `todo/emulator_inverse_init.md`. Nothing run.
 
+
+### 2026-12-22 · Stage 3's amplitude fit could stop without moving (fixed); old and look-up starts compared on both mocks
+keys: source=mock-galaxy,mock-qso · approach=initialization,emulator,pipeline · kind=result,code,correction
+
+- [observed] The bad starts (flat mass map, "converged" after 1 iteration, ln P unchanged) are a bug in `fit_amplitudes`, not
+  dynesty. The first trial step puts pixels on their prior bounds; in float32 all 2304 quasar pixels land at 3.9999998 instead
+  of 4, the prior is -inf, and the line search falls back to a zero step. Whether it happens depends on how the start rounds.
+  Seen in the user's `tests/mock_galaxy/nbs/02 Fitting.ipynb` (ln P -10295.3 unchanged) and on the mock quasar; the
+  2026-11-23 AGN entry's 1-iteration refinement looks the same (not checked).
+- [code] `spased/fitting/integrated.py`: values are clipped to the bounds as in `run_jax_optimize`; a fit that did not move is
+  reported as not converged. Regression test in `tests/test_pipeline.py` (fails without the fix). Mock quasar stage 3: ln P
+  -459,070 -> -14,058, chi^2 908,534 -> 17,819. Saved stage-3 results are still reloaded: use `rerun=True`.
+- [observed, local, `scripts/compare_init.py`; before the fix] chi^2 (seconds, emulator not included):
+
+  | Start | Galaxy, 918 data | Quasar, 6528 data |
+  |---|---|---|
+  | truth | 942 | 6,591 |
+  | dynesty + amplitudes | 922 (85) | 908,534 (133), did not move |
+  | the same, then all parameters optimised | 877 (93), without re-centring | 7,037 (158) |
+  | flat start, then all optimised | 882 (13) | 201,206 (29) |
+  | look-up, then all optimised | 873 (16) | 8,458 (75) |
+
+- [reading] Optimising all parameters is the main gain; the look-up is faster than dynesty but no better. On the galaxy the
+  dynesty start keeps tage near 5.9 Gyr everywhere at the same log posterior (-2380 against -2379).
+- [observed] The look-up's quasar map has a hole of ~2 dex beside the nucleus: the flat start puts the source 0.75 px off, the
+  look-up removes host light there, and the optimizer does not refill it. ln P -9471 against the truth's -8359, so unfinished.
+- [open] `run_jax_optimize` fails when it re-centres on a state with values on a bound (galaxy, dynesty start: starts at
+  infinity, ends in FloatingPointError). Not fixed.
+
+### 2026-12-22 · Stage 3 now optimises every parameter by default; re-centring crash fixed; dispersed starts deprecated
+keys: source=mock-galaxy,mock-qso · approach=initialization,pipeline · kind=result,code,decision
+
+- [decision, user] Keep the dynesty start, add the full optimisation, park the emulator look-up, deprecate
+  `method="dynesty_dispersed"` (its spread is that of the total light, not of the maps; NRPT takes one start).
+- [code] `initialize_model(refine="all")` is the new default: the amplitude fit, then every free parameter
+  (`optimize_maxiter`, `optimize_tol`, both existing settings); a start is replaced only if ln P rises. `"amplitudes"` is the
+  previous behaviour, pinned in `small_mocks.py`, `repeat_runs.py` and `reduced_mock.py` so that their starts do not change.
+- [code, cause observed] The crash left open in the previous entry: 8 tage pixels on the upper bound came back from the
+  float32 transform as 5.9222288 against 5.9222284, so the reference's prior was -inf. The reference is now clipped to the
+  prior box in `build_log_posterior_fn`; nothing changes for a reference inside it.
+- [observed, local, `scripts/compare_init.py`, both fixes in] chi^2 / ln P:
+
+  | Start | Galaxy, 918 data | Quasar, 6528 data |
+  |---|---|---|
+  | truth | 942 / -2418 | 6,591 / -8359 |
+  | dynesty + amplitudes | 922 / -2397 | 17,819 / -14058 |
+  | dynesty + amplitudes + all (new default) | 877 / -2380 | 6,694 / -8417 |
+  | look-up + all | 873 / -2379 | 8,458 / -9471 |
+
+  The extra step takes about 4 s on the galaxy and 18 s on the quasar.
+- [observed] Not cured: tage stays near its upper bound on the galaxy (truth 2-4 Gyr), and a smaller hole beside the quasar.
+- [open] Whether a better start helps NRPT is untested: it needs a server run.
+
+### 2026-12-22 · One-zone mock: log SFH times pass, linear too slow; a ladder that loses the prior
+keys: source=mock-galaxy · approach=nrpt,hmc,diagnostics · kind=result
+
+- [observed, user's Mac, `small_mocks.py one`, 4,096 sweeps, 4 seeds per arm] log: PASSES, 20 of 20 entries ok. linear: UNRESOLVED,
+  15 of 20 ok, none wrong. Slowest summary: 111-237 effective draws linear, 1,429-1,554 log, in 9-12 min each (725-1,453
+  against 7,994-9,954 per hour). Coldest rung, sweeps with a divergence: 12-28% linear; 0, 0, 0.1 and 8.3% log.
+- [observed] log seed 2: no round trips. The swap acceptance between beta 0 and 0.0066 is 0.004 (other seeds start near 2e-4 to
+  6e-4 with ~0.5). Round 2 (4 sweeps) measured no rejection on almost every pair, so round 3 had 3 rungs (0, 0.49, 1); the first
+  interval then only about halved per round while its rejection stayed at 1, and the rounds ran out.
+- [reading] N = ceil(2 Lambda) + 1 is applied from the first rounds, on one or two swaps per pair, and discards the ladder built
+  from the 1,024 reference draws. The same code is in `spased/inference`. The seed's posterior is still right here because the
+  one-zone problem does not need the prior link; a scene with separated regions would.
+- [observed] log seed 3's 8.3%: its pilot chose larger steps (mean 0.067 against 0.049-0.058 in the other seeds).
+
+### 2026-12-22 · 3 × 3 mock, log against linear; warmup rounds of at least 32 sweeps
+keys: source=mock-galaxy · approach=nrpt,hmc,diagnostics · kind=result,code,decision
+
+- [observed, user's Mac, `small_mocks.py 3x3`, 4,096 sweeps, 4 seeds per arm] log: 40 of 48 entries ok, 8 unresolved (mean and
+  centre dust2), none wrong; share beyond the neck 0.02-0.05 (reference 0.023), 46-88 crossings. linear: none wrong, most
+  unresolved. Slowest summary 57-64 effective draws linear, 192-301 log, at 15-17 min per run. Coldest rung at the cap 13-31%
+  linear, 0-3.9% log.
+- [decision, user] A minimum length for the early warmup rounds, 32 sweeps.
+- [code, dev only] `NRPTSettings.min_round_sweeps` (default 32; checkpoints without it resume with 2). `small_mocks.py` has the arm
+  "log-ladder" and prints the weakest swap link. The pipeline copy `spased/inference/nrpt.py` is unchanged.
+- [observed, local, one zone, warmups shortened to 7-8 rounds] Minimum 32: 18 seeds, never below 9 temperatures, weakest link
+  0.23-0.44. Minimum 2: 1 of 4 seeds lost the first link.

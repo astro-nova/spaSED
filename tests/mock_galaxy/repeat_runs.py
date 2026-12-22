@@ -83,7 +83,7 @@ def prepare():
                     inference=InferenceConfig.from_dict({"initialization": {"n_seeds": 2}}, seed=cfg0.seed,
                                                         source="repeat_runs.py: initialization.n_seeds = 2"),
                     execution=ExecutionConfig(workdir=str(WD), max_call_minutes=120, max_total_hours=6))
-    init = initialize_model(prepared, integrated, method="dynesty_dispersed", config=cfg)
+    init = initialize_model(prepared, integrated, method="dynesty_dispersed", refine="amplitudes", config=cfg)
     starts = np.asarray(init.starts, float)
     print(f"stage 3: {len(starts)} starts (requested 2); selection {init.selection}")
     model = prepared.model

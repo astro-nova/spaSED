@@ -63,13 +63,13 @@ integrated:
 # Stage 3: spatial initialization (initialize_model)
 # ---------------------------------------------------------------------------
 initialization:
-  n_seeds: 8                     # only for method="dynesty_dispersed"; the default best fit uses 1
+  n_seeds: 8                     # only for method="dynesty_dispersed" (deprecated); the default best fit uses 1
   seed_selection: posterior_representatives   # k-means on standardized weighted draws, nearest draw per centre
   lift_maxiter: 300              # L-BFGS iterations of the amplitude refinement (per start)
   lift_tol: 1.0e-6               # relative objective tolerance of the amplitude refinement
   bound_margin: 1.0e-4           # values exactly on a prior bound are moved this fraction of the
                                  # prior width inside (sampling coordinates are open); reported
-  optimize_maxiter: 500          # optional full-model optimization (optimize_model) only
+  optimize_maxiter: 500          # full-model optimization: stage 3's refine="all", and optimize_model
   optimize_tol: 1.0e-4
 
 # ---------------------------------------------------------------------------

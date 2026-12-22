@@ -47,6 +47,11 @@ prior, under 10 h per source on the fixed GPU. The workflow (`spased.fitting`) r
    decisions too when the evidence is against them.
 9. **Plots first (2026-12-22).** Diagnostic and comparison scripts save a figure as their main output, with a short printed
    verdict and only the exact numbers a decision needs.
+10. **Prefer elegant solutions, in the sampler and elsewhere (2026-12-22).** Look for one idea that removes the cause of
+    several problems, follows from the model, prior or data, and leaves fewer settings and special cases. Before adding
+    a patch, say what the root cause is and whether a cleaner formulation would make the patch unnecessary. A larger rework or
+    a creative leap is welcome: explain it and get the user's agreement first. Elegance chooses what to try; tests decide
+    what to keep.
 
 ## Sampler design rules (user decisions)
 

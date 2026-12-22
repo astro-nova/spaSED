@@ -55,7 +55,7 @@ def settings(nr, arm, seed, n_production=PLANNED, **kw):
 
 
 def warmup_sweeps(s):
-    return sum(2 ** r for r in range(1, int(s.n_rounds))) + 2 ** int(s.n_rounds) // 2
+    return sum(s.round_sweeps(r) for r in range(1, int(s.n_rounds))) + s.round_sweeps(s.n_rounds) // 2
 
 
 def _cold_metric(nr, target, st):

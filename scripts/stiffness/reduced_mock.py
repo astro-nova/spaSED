@@ -138,7 +138,7 @@ def main():
     report(prepared, "stage 1")
     integrated = fit_integrated(prepared)
     report(integrated, "stage 2")
-    initial = initialize_model(prepared, integrated)
+    initial = initialize_model(prepared, integrated, refine="amplitudes")
     report(initial, "stage 3")
     print(f"\nworkdir {a.workdir}: stages 1-3 done on the {n} x {n} scene; {prepared.model.ndim} free parameters. "
           f"Next: dynesty_reference.py --target funnel (validation), then --target reduced")

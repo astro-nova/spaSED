@@ -1,0 +1,2 @@
+Tue Dec 22 13:38:41 2026: moved ['03_initialization.h5', '03_initialization.result.pkl']. Rerun of stage 3 requested.
+Tue Dec 22 13:38:41 2026: time of the archived stages removed from the fit's total: 3 0.0 min

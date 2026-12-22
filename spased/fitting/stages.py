@@ -30,6 +30,7 @@ import json
 import os
 import shutil
 import time
+import warnings
 
 import numpy as np
 
@@ -675,7 +676,7 @@ def _apply_init_map(model, theta, custom_init_map):
 
 
 def initialize_model(model_result, integrated_result=None, *, method="dynesty_best_fit", init_values=None,
-                     custom_init_map=None, refine="amplitudes", refine_fields=None, config=None, rerun=False):
+                     custom_init_map=None, refine="all", refine_fields=None, config=None, rerun=False):
     """Stage 3: the starting state(s) of the sampler, with their provenance.
 
     Methods
@@ -685,7 +686,8 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
         uniform non-amplitude fields; amplitudes total / n_pix; a parametric source's total from the one-zone field,
         its centre at the configured value).
     ``"dynesty_dispersed"``
-        ``initialization.n_seeds`` representative joint draws, each lifted and refined separately.
+        Deprecated (2026-12-22): ``initialization.n_seeds`` draws of the integrated fit, each lifted and refined. Their
+        spread is that of the total light, not of the maps, and the sampler takes one start.
     ``"custom"``
         ``init_values``: a complete dict of free values (spatial ones as ``(n_y, n_x[, N])`` arrays), or a list.
     ``"configured"``
@@ -694,10 +696,11 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
     ``custom_init_map``: free parameters whose values replace those of every start before refinement (spatial ones
     as arrays or one value), e.g. ``{"log_lagn_5500": agn_map}``.
 
-    ``refine``: ``"amplitudes"`` (default): every start's free spatial amplitude maps and parametric sources'
-    parameters are fitted to the images with all priors, everything else held (``refine_fields`` narrows it, e.g.
-    ``["logmass"]``); ``"joint"``: the same plus every free shared (galaxy-wide) parameter, for when the integrated
-    fit's stellar population does not match the resolved images (opt-in); ``False``: supplied values kept exactly.
+    ``refine``: ``"all"`` (default): ``"amplitudes"``, then every free parameter optimized together
+    (``initialization.optimize_maxiter`` / ``optimize_tol``); ``"amplitudes"``: every start's free spatial amplitude
+    maps and parametric sources' parameters are fitted to the images with all priors, everything else held
+    (``refine_fields`` narrows it, e.g. ``["logmass"]``); ``"joint"``: the same plus every free shared (galaxy-wide)
+    parameter; ``False``: supplied values kept exactly.
 
     Every start is validated (shapes, finite values, prior support). The original and adjusted states are saved;
     ``InitializationResult.starts`` holds them all (ordered by log posterior), ``best_start`` the highest.
@@ -710,8 +713,11 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
     methods = ("dynesty_best_fit", "dynesty_dispersed", "custom", "configured")
     if method not in methods:
         raise ValueError(f"method must be one of {methods}")
-    if refine not in ("amplitudes", "joint", False):
-        raise ValueError("refine: 'amplitudes', 'joint' or False")
+    if refine not in ("all", "amplitudes", "joint", False):
+        raise ValueError("refine: 'all', 'amplitudes', 'joint' or False")
+    if method == "dynesty_dispersed":
+        warnings.warn("initialize_model: method='dynesty_dispersed' is deprecated and will be removed; use the default "
+                      "'dynesty_best_fit', or method='custom' with several init_values", FutureWarning, stacklevel=2)
     if method.startswith("dynesty"):
         if integrated_result is None or integrated_result.skipped:
             raise ValueError(f"method={method!r} needs a fitted or loaded integrated result")
@@ -738,8 +744,8 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
         extra.append({k: np.asarray(v, float) for k, v in sorted(custom_init_map.items())})
     if refine_fields is not None:
         extra.append(("refine_fields", sorted(refine_fields)))
-    if refine == "joint":
-        extra.append(("refine", "joint"))
+    if refine in ("joint", "all"):
+        extra.append(("refine", refine))
     inputs = {"fingerprint": fingerprint(
         model_result.inputs["fingerprint"],
         None if integrated_result is None else integrated_result.inputs["fingerprint"],
@@ -785,6 +791,8 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
             maxiter=int(ic["lift_maxiter"]), tol=float(ic["lift_tol"]), margin=float(ic["bound_margin"]),
             progress=bool(model.verbose), fields=refine_fields, shared=(refine == "joint"))
         lnp0 = np.array([o["lnp_before"] for o in outcomes])
+        if refine == "all":
+            adjusted, lnps = _optimize_starts(model, model_result.observations, adjusted, outcomes, ic)
     else:
         from .integrated import nudge_inside
         lo, hi = (np.asarray(x, float) for x in model.layout.bounds())
@@ -825,6 +833,38 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
     res.save()
     budget.close()
     return res
+
+
+def _optimize_starts(model, observations, thetas, outcomes, ic):
+    """Every free parameter of each start optimized with all priors, after the amplitude fit that ``outcomes`` record
+    (updated in place). A start keeps its amplitude fit if this does not improve it. Returns ``(thetas, lnps)``."""
+    import jax
+    import jax.numpy as jnp
+    from .integrated import nudge_inside
+    from .jax_sampling import run_jax_optimize
+    from ..utils.jax_dtype import float_dtype
+    lp, _, _ = model.build_log_posterior_fn(observations, model.components, spatial_priors=model.spatial_priors)
+    f, offset = jax.jit(lp.physical), float(lp.physical.lnp_offset)
+    lo, hi = (np.asarray(x, float) for x in model.layout.bounds())
+    maxiter, thetas = int(ic["optimize_maxiter"]), np.array(thetas, float)
+    for k, rec in enumerate(outcomes):
+        t0 = time.time()
+        model.set_parameters(thetas[k])
+        out, _ = run_jax_optimize(observations, model, model.components, spatial_priors=model.spatial_priors,
+                                  maxiter=maxiter, tol=float(ic["optimize_tol"]), verbose=False)
+        th, moved = nudge_inside(np.clip(out["theta_map"], lo, hi), lo, hi, float(ic["bound_margin"]))
+        lnp = float(f(jnp.asarray(th, float_dtype()))) + offset
+        better = lnp > rec["lnp_after"]
+        if better:
+            thetas[k] = th
+            # scipy's own verdict: float32 gradients do not reach the optimizer's absolute gradient test
+            rec.update(lnp_after=lnp, moved_inside=moved.tolist(), success=bool(out["scipy_success"]),
+                       capped=int(out["scipy_result"].nit) >= maxiter)
+        rec.update(fields=sorted(model.layout.free_names), nit=rec["nit"] + int(out["n_iter"]),
+                   nfev=rec["nfev"] + int(out["n_fev"]), seconds=rec["seconds"] + time.time() - t0,
+                   message=f"amplitudes: {rec['message']}; all parameters: {out['message']}"
+                           + ("" if better else " (no improvement: the amplitude fit is kept)"))
+    return thetas, np.array([rec["lnp_after"] for rec in outcomes])
 
 
 def optimize_model(initialization_result, *, config=None, jacobian=False):

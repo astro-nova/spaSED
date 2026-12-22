@@ -27,7 +27,7 @@ prepared.report()                     # model at a glance, bands, emulator accur
 integrated = fit_integrated(prepared, source="fit")
 integrated.report()
 
-# %% [3] initialization (best integrated sample + amplitude refinement; refine="joint" also fits shared parameters)
+# %% [3] initialization (best integrated sample, amplitude maps fitted, then all parameters optimized)
 initial = initialize_model(prepared, integrated)
 initial.report()
 

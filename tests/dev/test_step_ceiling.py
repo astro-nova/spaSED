@@ -261,7 +261,7 @@ def test_resume_inside_validation_and_extension_equal_uninterrupted(mode, tmp_pa
     s = _toy_settings(mode, n_production=24)
     x0 = t["truth"]["reference_draws"](np.random.default_rng(0), 1)[0][0].astype(np.float32)
     ref = nr.run_nrpt(t, s, init_theta=x0, verbose=0, progress=False)
-    n_warm = sum(2 ** r for r in range(1, 5)) + 2 ** 5 // 2       # rounds 1-4 + the last pilot
+    n_warm = sum(s.round_sweeps(r) for r in range(1, 5)) + s.round_sweeps(5) // 2       # rounds 1-4 + the last pilot
     ck = str(tmp_path / "mid.pkl")
     mid = nr.run_nrpt(t, s, init_theta=x0, checkpoint_path=ck, verbose=0, progress=False,
                       stop_after_sweeps=n_warm + 7)                # inside the validation window

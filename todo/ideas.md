@@ -1,8 +1,95 @@
 # Ideas and future work
 
-Things that deserve a second look and have not been revisited. None of these
-is on the active path in `new_plan.md`. Background for each is in `history.md`.
-Entries are grouped by what would unlock them.
+Things that deserve a second look. None is on the active path in [new_plan.md](new_plan.md). Background is in the
+[history](history.md) (`python scripts/history.py`). Four more ideas, from another agent: [ideas_nov26.md](ideas_nov26.md).
+The top three sections are current. Everything below them was written in October 2026 and is kept for reference; its
+"E1–E4", "#3" and similar labels belong to old versions of the plan.
+
+## New: let the emulator make the ruler (2026-12-22) [proposed, user likes it, nothing run]
+
+**Idea.** A sampler step should change the colours by about the same amount wherever it starts. In Gyr it does not; in log
+time it nearly does. Instead of declaring "log" by hand, measure how fast the band fluxes change along each parameter
+and stretch its axis so that equal steps mean equal change:
+
+    u(x) = integral of sqrt( I_data(x) + I_prior(x) ) dx
+
+`I_data` is the squared change of the fluxes per unit x in units of their errors, with the brightness refitted, averaged
+over the prior of the other parameters. `I_prior` keeps the axis well defined where the data say nothing (its form is open).
+
+- **For.** One rule for age, tau, dust, metallicity and any user-written module, computed before the run. Priors stay exact
+  through the Jacobian. Each axis is stretched alone, so prior boxes stay boxes and the reflections are unchanged. The
+  `coordinate="log"` code in `spased/dev/physical_kernel.py` is most of what it needs.
+- **Against.** It cannot fix curvature that comes from combinations of parameters. Log times already cut the curvature
+  spread on the 3 × 3 mock from 173× to 14×, so the gain may be small.
+- **Tried before?** Not found in the history. Nearest: the luminosity shear (mass follows M/L; parked for TNG, 2026-11-19)
+  and log times declared by the SFH (2026-11-18, built 2026-12-22).
+- **First test** (local, minutes, no sampling; needs the user's go-ahead): plot each parameter's ruler against log, and
+  compare the curvature spread on the saved 3 × 3 draws. Not clearly below 14×: drop it and keep log.
+
+## New: a continuity width map from one image (2026-12-22) [proposed, user leans to this version, nothing run]
+
+**Idea (user).** Today each map has one continuity width everywhere, so real gradients are penalised like noise. Let the width
+vary over the galaxy: larger where one observed band has a strong gradient, the base width elsewhere. Assumption: age, dust
+and the other maps change in the same places as the light.
+
+1. Measure the gradient of log light in one sharp band, per model pixel, and subtract what noise alone would give.
+2. Width map = base width x sqrt(1 + (gradient / this galaxy's typical gradient)^2). One pattern for all maps; each map keeps
+   its own base width in its own units. The form and "typical" are open.
+3. Fix it before the run. The prior stays Gaussian.
+
+**Design.** Two separate pieces: `ContinuityPrior` accepts an optional width map (from anywhere), and a small helper makes one
+from an image. Without a map, nothing changes.
+
+- **For.** Simple, visible (plot the width map before fitting), and faint outskirts stay smooth.
+- **Against.** Where the width is large, noise is allowed as well as real gradients. In log light an exponential disc has a
+  constant gradient, so there the map is nearly uniform: the gain is in bulges, clumps, edges and outskirts. Changes that
+  the light does not show get no help. An AGN or a star must be subtracted or masked first.
+- **Not strictly a prior** if the band is also fitted: the image is used twice. Either leave that band out of the fit, or
+  accept it and check the error bars on mocks (each mock needs its own width map).
+- **Code.** `log_prior` is a small change. Prior draws need a sparse factorization instead of cosines and stay exact. The
+  metric (M1) and the prior curvature in `jax_sampling.py` assume one width per map: the main work.
+- **Tried before?** Not found in the history.
+- **First test,** once the sampler works: the mock galaxy with one width and with the width map, plus a mock whose age gradient
+  does not follow the light. Changes the prior, so it needs the user's agreement.
+
+**Alternatives discussed**
+- *Edges only:* remove the smooth trend first and loosen only at clumps and arms. Leaves smooth gradients penalised.
+- *Follow the light:* penalise departures from level + slope x log light, the slope set by the data. Allows gradients
+  without allowing noise, but one slope cannot fit both an old bulge and a young clump.
+- *Follow the model's own mass map:* the same with log mass instead of the image. A true prior, but ties the maps together and
+  is the most complicated.
+
+## Review of the older ideas (2026-12-22, agent's reading; nothing deleted)
+
+**Worth keeping**
+
+| Idea | Why now |
+|---|---|
+| Where the swap barrier lives (split the swap ratio by pixel or region) | Cheap, and shows which pixels or bands hold up the ladder |
+| Exact brightness updates (ideas_nov26 #1) | A uniform shift in log mass leaves the continuity prior unchanged, so host against AGN light becomes a 2-parameter problem without new spectra or PSFs |
+| Dragging the maps along with a shared parameter (ideas_nov26 #3) | Aimed at galaxy-wide values that move slowly because the maps must follow; reuses the emulator's conditional tables |
+| Several frozen metrics per temperature (ideas_nov26 #2) | An exact answer to state-dependent stiffness. Only if better coordinates are not enough |
+| Randomized initialization | Gives the cold rungs different starts without a new search |
+| The tau lower bound; the uniform 0–8 dust1 prior | Science questions, still open. The stiffest states of the mock galaxy are those with the smallest tau |
+
+**Done or overtaken**
+
+| Idea | What happened |
+|---|---|
+| Reflective HMC; probit bijection | The sampler now works in physical coordinates with exact reflections at the prior bounds |
+| Luminosity shear | Built and tested in November, parked for TNG. The entry below predates that |
+| Mock validation; the logmass trap hypothesis | Replaced by the mock galaxy, the mock quasar and the plan's test ladder |
+| Low-rank metric, `reestimate=`, `hmc_length="adapt"`, identity or diagonal mass, `project_pt_cost` | Belong to the October driver, now frozen in `spased/dev/jax_pt_dev.py` |
+| Tempered SMC; region-stratified extension | SMC is parked. "Explore, then sample" in the plan covers the useful part |
+
+**Suggest closing**
+
+| Idea | Why |
+|---|---|
+| Everything gated behind the compensated moves | That line was parked in October and its evaluation is no longer planned |
+| Restrained integration along a chosen coordinate | Needs a coordinate per object, which the design rules exclude |
+| Multi-resolution parameterization (coarse age, dust, metallicity) | The user finds it less elegant than the continuity prior (2026-12-22) |
+| Taking the PSF out of the inner sampler (ideas_nov26 #4) | Its own check gave a lag-one correlation of 0.99 for fine structure |
 
 ## Gated behind the compensated-moves evaluation (`new_plan.md`)
 

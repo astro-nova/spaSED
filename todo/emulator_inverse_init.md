@@ -1,6 +1,11 @@
 # Starting maps from the inverted emulator: proposal for review
 
-**Status (2026-12-22): proposal. Nothing in this note has been run.** Labels: **[observed]** measured, with its source in
+**Status (2026-12-22): reviewed, built in a changed form ([emulator_init.py](../spased/dev/emulator_init.py)), tested and
+parked.** After the review it looks up whole table rows with the amplitudes solved together, not the linear inversion below.
+On both mocks it is no better than the dynesty start with every parameter optimised, and it leaves a hole beside the quasar
+because the source starts off-centre. Reopen if the one-population fit gives bad colours on a real source, and centre the
+source first. Results: [history](history.md), 2026-12-22. The text below is the original proposal.
+ Labels: **[observed]** measured, with its source in
 the [history](history.md) · **[estimate]** arithmetic, not timed · **[proposed]** open to change.
 
 We want better starting points for the sampler, taken from the images themselves by reading the photometry emulator's

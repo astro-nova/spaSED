@@ -29,12 +29,14 @@ and described in :doc:`/guide/fitting/index`.
    ``None`` to skip explicitly. Returns an :py:class:`IntegratedResult`
    (``02_integrated.h5``).
 
-.. py:function:: initialize_model(model_result, integrated_result=None, *, method="dynesty_best_fit", init_values=None, custom_init_map=None, refine="amplitudes", refine_fields=None, config=None, rerun=False)
+.. py:function:: initialize_model(model_result, integrated_result=None, *, method="dynesty_best_fit", init_values=None, custom_init_map=None, refine="all", refine_fields=None, config=None, rerun=False)
 
-   Stage 3: starting state(s). ``"dynesty_best_fit"``, ``"dynesty_dispersed"``,
-   ``"custom"`` (complete dict(s) of arrays) or ``"configured"``; ``refine``
-   ``"amplitudes"`` (amplitude maps and parametric sources fitted to the
-   images), ``"joint"`` (also the galaxy-wide parameters) or ``False``.
+   Stage 3: starting state(s). ``"dynesty_best_fit"``, ``"custom"`` (complete
+   dict(s) of arrays) or ``"configured"`` (``"dynesty_dispersed"`` is
+   deprecated); ``refine`` ``"all"`` (amplitude maps and parametric sources
+   fitted to the images, then every free parameter), ``"amplitudes"`` (the
+   first step only), ``"joint"`` (that step with the galaxy-wide parameters)
+   or ``False``.
    Returns an :py:class:`InitializationResult` with every start
    (``starts``, ordered by log posterior; ``best_start``; ``start(which)``),
    before and after refinement, with the optimizer outcomes.

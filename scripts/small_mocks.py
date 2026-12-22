@@ -40,7 +40,9 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 MOCK = ROOT / "tests" / "mock_galaxy"
 sys.path[:0] = [str(MOCK), str(ROOT / "scripts" / "stiffness")]
-ARMS = {"linear": "physical", "log": "declared"}
+# arm: (coordinates, shortest warmup round). "log-ladder" is "log" with early rounds long enough to resize the ladder on
+# (user, 2026-12-22); the first two keep the 2, 4, 8 ... sweep rounds they were first run with
+ARMS = {"linear": ("physical", 2), "log": ("declared", 2), "log-ladder": ("declared", 32)}
 SEEDS = (1, 2, 3, 4)
 N_POP, POP_SIZE = 6, 256                      # reference populations and their size
 QUANTILES = (0.16, 0.5, 0.84)
@@ -155,7 +157,7 @@ def scene(name, out):
                         execution=ExecutionConfig(workdir=str(wd), max_call_minutes=120, max_total_hours=6))
         prepared = prepare_model(obs, model=fs.build_fit_model(grid_n=3, pixel_scale=0.6), emulator="build", config=cfg)
         integrated = fit_integrated(prepared)
-        initialize_model(prepared, integrated, method="dynesty_dispersed", config=cfg)
+        initialize_model(prepared, integrated, method="dynesty_dispersed", refine="amplitudes", config=cfg)
     if name == "one":
         res = load_result(str(wd), 2)
         model, obs = res.model1, res.observations1
@@ -329,7 +331,8 @@ def run_settings(nr, arm, seed, sweeps, quick=False):
     """The 18 x 18 four-run test's settings (tests/mock_galaxy/repeat_runs.py) without its readiness diagnostic."""
     return nr.NRPTSettings(n_rounds=6 if quick else 10, n_chains_initial=10, max_collisions=100, kind="m1", patch=2,
                            batch_size=16, resident=True, rungs_per_band=3, record_warmup=False, keep_every=1,
-                           n_production=int(sweeps), seed=int(seed), coordinates=ARMS[arm])
+                           n_production=int(sweeps), seed=int(seed), coordinates=ARMS[arm][0],
+                           min_round_sweeps=ARMS[arm][1])
 
 
 def main():
@@ -338,7 +341,7 @@ def main():
     p.add_argument("--report", action="store_true", help="only report the finished runs")
     p.add_argument("--sweeps", type=int, default=4096, help="production sweeps per run; larger extends finished runs")
     p.add_argument("--cap-hours", type=float, default=3.0, help="stop starting work after this long; run again to go on")
-    p.add_argument("--arms", nargs="+", default=list(ARMS), choices=list(ARMS))
+    p.add_argument("--arms", nargs="+", default=["linear", "log"], choices=list(ARMS))
     p.add_argument("--out", type=Path, default=MOCK / "small_mocks")
     p.add_argument("--quick", action="store_true", help="a short check that the script runs; its verdicts mean nothing")
     a = p.parse_args()
@@ -381,6 +384,8 @@ def report(nr, a, ref, summ, path):
                                 "16 / 50 / 84%: " + " / ".join(f"{v:.3f}" for v in c)))
     verdicts, health = {}, {}
     for arm in ARMS:
+        if arm == "log-ladder" and not any(path(arm, seed).exists() for seed in SEEDS):
+            continue
         chains = {}
         print(f"\n--- {arm} ---")
         for seed in SEEDS:
@@ -397,7 +402,7 @@ def report(nr, a, ref, summ, path):
             health.setdefault(arm, []).append(float(np.mean(cap[:, -1] + div[:, -1] > 0)))
             print(f"seed {seed}: {len(P['V'])} sweeps, {st['seconds'] / 60:.0f} min, {len(st['betas'])} temperatures, {trips} round "
                   f"trips; coldest: acceptance {acc[:, -1].mean():.2f}, sweeps with a divergence {div[:, -1].mean():.1%}, "
-                  f"at the reflection cap {cap[:, -1].mean():.1%}")
+                  f"at the reflection cap {cap[:, -1].mean():.1%}; weakest swap link {np.nanmean(np.stack(P['swap']), axis=0).min():.2f}")
             chains[seed]["_minutes"] = st["seconds"] / 60
         minutes = {k: c.pop("_minutes") for k, c in chains.items()}
         rows, z_lim, ref_ok = judge(ref_runs, chains, nr.tau_profile) if chains else ([], np.nan, True)

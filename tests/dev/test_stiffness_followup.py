@@ -246,7 +246,7 @@ def test_disabled_retries_equal_unfilled_hmc_on_identical_frozen_inputs(tmp_path
     t = funnel_target(tag="funnel_noretry", n=3)
     x0 = t["truth"]["reference_draws"](np.random.default_rng(0), 1)[0][0].astype(np.float32)
     s = _toy("retry")
-    n_warm = sum(2 ** r for r in range(1, 5)) + 2 ** 5 // 2
+    n_warm = sum(s.round_sweeps(r) for r in range(1, 5)) + s.round_sweeps(5) // 2
     ck = tmp_path / "freeze.pkl"
     st = nr.run_nrpt(t, s, init_theta=x0, checkpoint_path=str(ck), verbose=0, progress=False, stop_after_sweeps=n_warm)
     assert st["phase"] == "production" and st["sweep"] == 0 and st.get("ceiling") is not None

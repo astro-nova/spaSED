@@ -1,0 +1,9 @@
+# evaluated execution settings (from the notebook; a record, not an input)
+workdir: /Users/saifa/work/projects/spaSED/tests/mock_galaxy/small_mocks/stages_3x3
+max_call_minutes: 120
+max_total_hours: 6
+checkpoint_every: 50
+keep_every: 10
+snapshot_every: null
+record_warmup: true
+resident: true

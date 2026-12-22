@@ -4,6 +4,8 @@ CPU checks: DEO swap acceptance and bookkeeping; round-trip counting on a synthe
 the linear-Gaussian grid target of test_scalable_metric (cold-rung means and sds; the box is +-5 sd, so the Gaussian
 moments are exact); exact stop / resume. Tolerances and run lengths are test parameters, not method settings.
 """
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -48,7 +50,7 @@ def test_round_trip_counting():
 
 def _small_settings(**kw):
     base = dict(n_rounds=5, n_chains_initial=5, n_production=300, n_reference=256, batch_size=8, max_collisions=None,
-                keep_every=5, checkpoint_every=10, seed=3)
+                keep_every=5, checkpoint_every=10, seed=3, min_round_sweeps=2)      # short rounds keep the tests fast
     base.update(kw)
     return nr.NRPTSettings(**base)
 
@@ -747,3 +749,26 @@ def test_tau_resolved_on_the_x8_profiles():
     assert not nr.tau_resolved([5.8, 10.7, 19.1, 33.5, 56.7, 85.5], b)        # X2
     assert nr.tau_resolved([2.45, 3.36, 4.0, 4.29, 4.27, 4.64], b)            # an AR(1) plateau
     assert not nr.tau_resolved([4.0, 4.2], [8, 4])                            # too short to judge
+
+
+def test_early_rounds_have_a_minimum_length_and_old_checkpoints_keep_theirs(tmp_path):
+    """Rounds of 2 and 4 sweeps resized the ladder from one or two swaps per pair (2026-12-22)."""
+    s = _small_settings(n_rounds=6, min_round_sweeps=32)
+    assert [s.round_sweeps(r) for r in range(1, 7)] == [32, 32, 32, 32, 32, 64]
+    assert [dataclasses.replace(s, min_round_sweeps=2).round_sweeps(r) for r in range(1, 7)] == [2, 4, 8, 16, 32, 64]
+    t = _linear_grid_target(tag="lin_min_round")
+    st = nr.run_nrpt(t, _small_settings(n_rounds=3, n_production=20, min_round_sweeps=8), init_theta=t["truth"]["mean"],
+                     verbose=0, progress=False)
+    assert [r["sweeps"] for r in st["rounds"]] == [8, 8, 4]             # the last round: its pilot half only
+    # a checkpoint from before the setting resumes as the chain it was
+    old = _small_settings(n_rounds=3, n_production=20, min_round_sweeps=2)
+    full = nr.run_nrpt(t, old, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    p = str(tmp_path / "old.pkl")
+    nr.run_nrpt(t, dataclasses.replace(old, n_production=10), init_theta=t["truth"]["mean"], checkpoint_path=p, verbose=0,
+                progress=False)
+    ck = nr.load_checkpoint(p)
+    del ck["settings"]["min_round_sweeps"]
+    nr._save(p, ck)
+    assert nr._run_settings(ck).min_round_sweeps == 2
+    again = nr.run_nrpt(t, old, init_theta=t["truth"]["mean"], checkpoint_path=p, verbose=0, progress=False)
+    np.testing.assert_array_equal(again["theta"], full["theta"])

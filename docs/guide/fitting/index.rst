@@ -94,9 +94,10 @@ a free per-pixel AGN luminosity::
 ``custom_init_map`` replaces only the named free parameters before
 refinement. Use ``method="custom", init_values=...`` for a complete
 starting scene, or ``method="configured"`` to start from the values in
-``params``. Both work if you skipped stage 2. For several starting scenes
-from the integrated posterior, ``method="dynesty_dispersed"`` selects
-representative joint draws.
+``params``. Both work if you skipped stage 2.
+
+``refine_fields`` narrows the first step only: by default every free parameter
+is then optimized together. ``refine="amplitudes"`` stops after the first step.
 
 What to read after warmup
 -------------------------

@@ -112,7 +112,7 @@ def test_stage1_emulator_given_differently_is_the_same(tmp_path):
 
 jax = pytest.importorskip("jax")
 
-SMOKE = {"initialization": {"lift_maxiter": 20},
+SMOKE = {"initialization": {"lift_maxiter": 20, "optimize_maxiter": 20},
          "sampler": {"nrpt": {"n_rounds": 3, "n_chains_initial": 4, "n_reference": 128, "batch_size": 4,
                               "max_collisions": None, "n_production": 20}}}
 
@@ -159,11 +159,50 @@ def test_custom_init_map_and_joint_refinement(toy, tmp_path):
                          refine=False, rerun=True)
     with pytest.raises(ValueError):
         initialize_model(prepared, integ, refine="everything")
+    with pytest.warns(FutureWarning, match="deprecated"), pytest.raises(ValueError):     # no integrated fit here
+        initialize_model(prepared, integ, method="dynesty_dispersed")
     amps = sorted(amplitude_names(model, model.components))
     th0 = init.original[-1]
     _, _, out = fit_amplitudes(model, prepared.observations, model.components, th0[None], maxiter=3, progress=False,
                                fields=amps[:1])
     assert out[0]["fields"] == amps[:1]
+    # from far too bright, the first trial step puts every pixel on its lower bound; a start whose float32 rounding lands
+    # just outside it (prior -inf) must still be refined
+    name, f32 = amps[0], np.float32
+    ix = np.arange(model.ndim)[model.theta_index[name]]
+    lo, hi, sc = (np.asarray(b, float)[ix][0] for b in (*model.layout.bounds(), model.layout.prior_scales()))
+    out_of_box = [c for c in np.linspace(hi - 0.3 * (hi - lo), hi - 0.1 * (hi - lo), 400)
+                  if f32(c) + f32(sc) * f32((lo - c) / sc) < f32(lo)]
+    th1 = np.array(th0, float)
+    th1[ix] = out_of_box[0]
+    th2, lnp, out = fit_amplitudes(model, prepared.observations, model.components, th1[None], maxiter=50, progress=False,
+                                   fields=[name])
+    assert out[0]["lnp_after"] > out[0]["lnp_before"] and not np.array_equal(th2[0][ix], th1[ix])
+    # the default refinement goes on from the amplitude fit
+    kw = dict(method="configured", custom_init_map={"dust2": dmap}, rerun=True)
+    one = initialize_model(prepared, integ, refine="amplitudes", **kw)
+    both = initialize_model(prepared, integ, **kw)
+    assert both.lnp_after[-1] > one.lnp_after[-1] and both.outcomes[-1]["fields"] == sorted(lay.free_names)
+    lo, hi = lay.bounds()
+    assert np.all((both.best_start > lo) & (both.best_start < hi))
+
+
+@pytest.mark.parametrize("u", [-40.0, 40.0])
+def test_a_reference_on_the_prior_bounds_is_finite(toy, u, monkeypatch):
+    """Re-centring on an optimum at a bound: the transform's float32 rounding must not leave the prior's support."""
+    model, obs, sm = toy
+    lo, hi = model.layout.bounds()
+    eps = np.float32(1e-6)
+    import spased.models.bounds as bounds
+    original = bounds.BoundTransform.jax_functions
+
+    def rounded(self, dtype):                               # one ulp outward, as happens for some bounds
+        constrain, unconstrain, ldj = original(self, dtype)
+        return (lambda v: constrain(v) * (1 + np.sign(u) * eps)), unconstrain, ldj
+    monkeypatch.setattr(bounds.BoundTransform, "jax_functions", rounded)
+    lp, _, _ = model.build_log_posterior_fn(obs, sm, spatial_priors=model.spatial_priors,
+                                            u_ref=np.full(model.ndim, u, np.float32))
+    assert np.isfinite(lp.physical.lnp_offset)
 
 
 def test_workflow_end_to_end_with_resume_extension_rerun_and_a_second_run(toy, tmp_path):

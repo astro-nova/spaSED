@@ -227,7 +227,12 @@ class NRPTSettings:
     ``coordinates`` (2026-12-22): "physical" (default, the chain unchanged) or "declared": the parameters whose component
     declares ``Parameter(coordinate="log")`` move in their logarithm inside the HMC kernel and its metric, with the exact
     Jacobian, so priors and posterior are the same. States, swaps, V and every record stay physical; the metric's stored
-    moments are those of the sampled variables."""
+    moments are those of the sampled variables.
+
+    ``min_round_sweeps`` (2026-12-22, user): warmup round r has max(2^r, this) sweeps. Each round resizes and respaces
+    the ladder from its second half's swap rates, and with rounds of 2 and 4 sweeps those rested on one or two swaps per
+    pair: most one-zone runs collapsed to 3-6 temperatures and one never got its link to the prior back. 32 (the user's
+    choice) gives 8 swaps per pair; it adds ~100 sweeps. 2: the rounds as before (what older checkpoints resume with)."""
     n_rounds: int = 10
     n_chains_initial: int = 10
     n_production: Optional[int] = None
@@ -268,8 +273,11 @@ class NRPTSettings:
     production_fill: Optional[bool] = None
     validation_max_runaway: Optional[float] = None
     coordinates: str = "physical"
+    min_round_sweeps: int = 32
 
     def __post_init__(self):
+        if int(self.min_round_sweeps) < 2:
+            raise ValueError("min_round_sweeps >= 2")
         if self.coordinates not in ("physical", "declared"):
             raise ValueError("coordinates: 'physical' or 'declared'")
         if self.coordinates == "declared" and (self.step_ceiling != "none" or self.readiness != "off"):
@@ -320,6 +328,10 @@ class NRPTSettings:
     @property
     def dual_averaging(self):
         return self.step_rule == "dual_averaging"
+
+    def round_sweeps(self, r):
+        """Sweeps of warmup round ``r`` (1-based), pilot and tuned half together."""
+        return max(2 ** int(r), int(self.min_round_sweeps))
 
     def bands(self, N):
         """The number of metric slots for N rungs (None: one per rung)."""
@@ -411,7 +423,7 @@ READINESS_MODES = ("off", "diagnostic", "active")
 def _with_defaults(d):
     """Stored settings completed with the defaults of fields added later (a checkpoint written before a setting
     existed resumes with that setting's default)."""
-    return {**NRPTSettings().to_dict(), **d}
+    return {**NRPTSettings().to_dict(), "min_round_sweeps": 2, **d}
 
 
 def _without_recording(d):
@@ -1367,7 +1379,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 return st
         if st["status"] == "warmup unresolved":
             pend = st.get("readiness_pending")
-            n_pil_ = 2 ** int(st["round"]) // 2
+            n_pil_ = s.round_sweeps(st["round"]) // 2
             if pend is not None and int(st.get("readiness_extra_used", 0)) + n_pil_ <= int(s.readiness_extra_sweeps or 0):
                 st["status"] = "running"                             # a pending rebuild within the larger budget
                 st["readiness_redo"] = pend
@@ -1429,7 +1441,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     st["sources"] = metrics.sources                                # exact moments (small; resumes rebuild from them)
     pend = st.pop("readiness_redo", None)
     if pend == "accept":                                           # resumed with readiness_accept: freeze now
-        n_pil_ = 2 ** int(st["round"]) // 2
+        n_pil_ = s.round_sweeps(st["round"]) // 2
         _accept_or_stop(st, s, st.get("readiness_pending") or st["readiness"][-1]["decision"], verbose)
         st.pop("readiness_pending", None)
         if not _freeze_with_ceiling(st, s, n_pil_, target, space, metrics, verbose):
@@ -1438,7 +1450,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             return st
         _save(checkpoint_path, st)
     elif pend is not None:                                         # a resumed pending rebuild (larger budget)
-        n_pil_ = 2 ** int(st["round"]) // 2
+        n_pil_ = s.round_sweeps(st["round"]) // 2
         if _readiness_apply(st, s, metrics, pend, n_pil_, verbose) == "rebuild":
             _start_recalibration(st, n_pil_, pend)
             _save(checkpoint_path, st)
@@ -1478,8 +1490,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         r = st["round"]
         prod = st["phase"] == "production"
         validating = prod and s.step_ceiling != "none" and not st.get("validated", True)
-        n_val = int(s.validation_sweeps) if s.validation_sweeps is not None else 2 ** int(s.n_rounds) // 2
-        n_r = (n_val if validating else s.production_sweeps) if prod else 2 ** r
+        n_val = int(s.validation_sweeps) if s.validation_sweeps is not None else s.round_sweeps(s.n_rounds) // 2
+        n_r = (n_val if validating else s.production_sweeps) if prod else s.round_sweeps(r)
         n_pil = 0 if prod else n_r // 2
         if st["sweep"] == 0 and not prod and st["buf"] is None:
             st["buf"] = {"pilot": {k: [] for k in ("eps", "L", "dH", "acc", "j2", "ediv")},
@@ -1898,7 +1910,7 @@ def _freeze_for_production(st, sweeps, verbose, s):
 def _end_round(target, space, s, st, metrics, respace, nearest, verbose):
     """Ladder, metrics and tuning for the next round from this round's tuned half (every round but the last, which
     ends in :func:`_freeze_for_production`)."""
-    rec = _round_record(st, 2 ** int(st["round"]))
+    rec = _round_record(st, s.round_sweeps(st["round"]))
     bu = st["buf"]
     betas = st["betas"]
     N = len(betas)
@@ -2300,7 +2312,7 @@ def lineage_sides(rep, a, b):
 
 def _run_settings(st):
     fields = {f.name for f in dataclasses.fields(NRPTSettings)}
-    return NRPTSettings(**{k: v for k, v in st["settings"].items() if k in fields})
+    return NRPTSettings(**{k: v for k, v in _with_defaults(st["settings"]).items() if k in fields})
 
 
 def _kernel_digest(kernel):
@@ -2364,7 +2376,7 @@ def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, 
         src = ("states", states)
         n_states = len(states)
     ps = _pilot_settings()
-    n_pil = int(n_pilot) if n_pilot is not None else 2 ** int(s.n_rounds) // 2
+    n_pil = int(n_pilot) if n_pilot is not None else s.round_sweeps(s.n_rounds) // 2
     if n_pil < 1:
         raise ValueError("rebuild_rung_kernel: n_pilot >= 1")
     space = _space(target, False, s.coordinates)
