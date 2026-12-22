@@ -18,6 +18,12 @@ Runs (start index into the stage-3 starts, NRPT seed): (0, 1), (1, 3), (0, 2), (
 campaign covers both starts. Each run's V is centred on its own start; ``repeat_runs.json`` records each start's
 absolute chi^2 (the emulator's, as in the target) so that V goes on a common scale: chi^2 = chi^2_ref - 2 V.
 Analysis: ``python reproducibility.py``.
+
+Log SFH times (2026-12-22, todo/new_plan.md rung 3): the same starts and seeds with tage and tau sampled in log and warmup
+rounds of at least 32 sweeps, against the four finished runs (linear). No new ``prepare``:
+
+    python repeat_runs.py run --arm log --sweeps 8192 --cap-hours 4
+    python reproducibility.py --arm log --sweeps 8192
 """
 import argparse
 import hashlib
@@ -42,15 +48,19 @@ def run_path(start, seed, arm="none"):
     return WD / f"nrpt_start{start}_seed{seed}{'' if arm == 'none' else '_' + arm}.pkl"
 
 
-def settings(seed, arm="none"):
+def settings(seed, arm="none", sweeps=4096):
     """Arm A's settings (nbs/02 Fitting.ipynb [N0]) with this run's seed; readiness records only. ``arm``
     (2026-12-18, todo/stiffness_remedy_design.md § 5.3): the step ceiling ("none" = test 1; "capped" / "retry",
-    calibration_on_fail "warn": a failed validation is recorded and the run continues)."""
+    calibration_on_fail "warn": a failed validation is recorded and the run continues); "log": SFH times sampled in log
+    (readiness is not available there). The other arms keep the warmup rounds of test 1 (2, 4, 8 ... sweeps)."""
     from spased.dev import nrpt_physical as nr
-    extra = {} if arm == "none" else {"step_ceiling": arm, "calibration_on_fail": "warn"}
+    extra = ({"min_round_sweeps": 2} if arm == "none" else
+             {"coordinates": "declared", "readiness": "off", "min_round_sweeps": 32} if arm == "log" else
+             {"step_ceiling": arm, "calibration_on_fail": "warn", "min_round_sweeps": 2})
+    extra = {"readiness": "diagnostic", **extra}
     return nr.NRPTSettings(n_rounds=10, n_chains_initial=10, max_collisions=100, kind="m1", patch=2, batch_size=16,
                            resident=True, rungs_per_band=3, record_warmup=True, snapshot_every=128, keep_every=1,
-                           n_production=4096, readiness="diagnostic", seed=int(seed), **extra)
+                           n_production=int(sweeps), seed=int(seed), **extra)
 
 
 def copy_stages():
@@ -116,12 +126,26 @@ def _wq(x, w, qs):
     return [float(np.interp(q, c, x[i])) for q in qs]
 
 
-def run(cap_hours, which, arm="none", seed_offset=0):
+def declare_coordinates(sps):
+    """The sampling coordinates that today's model declares, on a spectral model saved before they existed."""
+    import fit_setup as fs
+    now = fs.build_fit_model().components
+    for old, new in zip(sps.components, now.components):
+        assert type(old) is type(new), "the saved model has other components than fit_setup.build_fit_model"
+        kind = {p.name: p.coordinate for p in new.parameters}
+        for p in old.parameters:
+            object.__setattr__(p, "coordinate", kind.get(p.name, ""))
+    assert dict(sps.sampling_coordinates()) == dict(now.sampling_coordinates()) != {}, "no log coordinates declared"
+
+
+def run(cap_hours, which, arm="none", seed_offset=0, sweeps=4096):
     from spased.fitting import load_result
     from spased.dev import smc_mutation as sm
     from spased.dev import nrpt_physical as nr
     side = json.loads(SIDE.read_text())
     prepared, init = load_result(str(WD), 1), load_result(str(WD), 3)
+    if arm == "log":
+        declare_coordinates(prepared.model.components)
     starts = np.asarray(init.starts, float)
     for i, th in enumerate(starts):
         assert hashlib.sha1(th.tobytes()).hexdigest() == side["starts"][str(i)]["sha"], "stage 3 changed since prepare"
@@ -134,12 +158,12 @@ def run(cap_hours, which, arm="none", seed_offset=0):
         if path.exists():
             s_ = nr.load_checkpoint(str(path))
             same = (s_.get("version") == nr.VERSION and nr._without_recording(nr._with_defaults(s_["settings"]))
-                    == nr._without_recording(settings(seed, arm).to_dict()))
+                    == nr._without_recording(settings(seed, arm, sweeps).to_dict()))
             if not same:                                          # provenance (review 2026-12-20)
                 print(f"[repeat] {path.name} was written by another driver version or with other settings "
                       f"({s_.get('version')}): not accepted as this arm's run; move it away to rerun")
                 return 1
-            if s_["status"] == "done":
+            if s_["status"] == "done" and len(s_["prod"]["V"]) >= int(sweeps):
                 hours[(start, seed)] = s_["seconds"] / 3600
     bar = tqdm(total=len(todo), initial=len(hours), desc="[repeat] runs", unit="run", position=0, leave=True)
 
@@ -163,7 +187,7 @@ def run(cap_hours, which, arm="none", seed_offset=0):
         target = sm.scene_target(prepared.observations, model, model.components, model.spatial_priors,
                                  preconditioners="identity", slices=False)
         print(f"[repeat] start {start}, seed {seed}: {path.name}; {left / 3600:.2f} h left in this call")
-        st = nr.run_nrpt(target, settings(seed, arm), init_theta=starts[start].astype(np.float32),
+        st = nr.run_nrpt(target, settings(seed, arm, sweeps), init_theta=starts[start].astype(np.float32),
                          checkpoint_path=str(path), time_budget=left)
         print(f"[repeat] start {start}, seed {seed}: status {st['status']}, phase {st['phase']}, "
               f"{st['seconds'] / 3600:.2f} h")
@@ -182,12 +206,13 @@ def main():
     p.add_argument("action", choices=["prepare", "run"])
     p.add_argument("--cap-hours", type=float, default=2.0)
     p.add_argument("--which", type=int, default=None, choices=range(len(RUNS)))
-    p.add_argument("--arm", default="none", choices=["none", "capped", "retry"],
-                   help="step ceiling (design § 5.3); files get an _<arm> suffix")
+    p.add_argument("--arm", default="none", choices=["none", "capped", "retry", "log"],
+                   help="step ceiling (design § 5.3) or log SFH times; files get an _<arm> suffix")
+    p.add_argument("--sweeps", type=int, default=4096, help="production sweeps per run; larger extends finished runs")
     p.add_argument("--seed-offset", type=int, default=0,
                    help="added to the NRPT seeds 1-4 (fresh seeds for § 5.3: 4 gives 5-8)")
     a = p.parse_args()
-    raise SystemExit(prepare() if a.action == "prepare" else run(a.cap_hours, a.which, a.arm, a.seed_offset))
+    raise SystemExit(prepare() if a.action == "prepare" else run(a.cap_hours, a.which, a.arm, a.seed_offset, a.sweeps))
 
 
 if __name__ == "__main__":

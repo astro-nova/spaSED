@@ -106,8 +106,9 @@ def kernel_quarters(st):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--workdir", default=str(HERE / "fitting_repeat"))
-    p.add_argument("--arm", default="none", choices=["none", "capped", "retry"],
+    p.add_argument("--arm", default="none", choices=["none", "capped", "retry", "log"],
                    help="which arm's four runs (repeat_runs.py --arm; design § 5.3)")
+    p.add_argument("--sweeps", type=int, default=4096, help="as given to repeat_runs.py")
     p.add_argument("--seed-offset", type=int, default=0, help="as given to repeat_runs.py")
     a = p.parse_args()
     from astropy.io import fits
@@ -135,7 +136,7 @@ def main():
             print(f"missing: {path.name}")
             continue
         st = nr.load_checkpoint(str(path))
-        want = run_settings(r["seed"], a.arm)
+        want = run_settings(r["seed"], a.arm, a.sweeps)
         same = (st.get("version") == nr.VERSION and nr._without_recording(nr._with_defaults(st["settings"]))
                 == nr._without_recording(want.to_dict()))
         if not same:
@@ -198,7 +199,7 @@ def main():
     c = {k: sum(g["reading"] == k for g in readings.values()) for k in ("agree (R-hat)", "DISAGREE", "unresolved")}
     print(f"\nreadings: {c} of {len(readings)} summaries")
     names_all = set(runs[0]["vals"])
-    n_want = int(run_settings(0, a.arm).n_production) // int(run_settings(0, a.arm).keep_every)
+    n_want = int(run_settings(0, a.arm, a.sweeps).n_production) // int(run_settings(0, a.arm).keep_every)
     full = all(set(r_["vals"]) == names_all and min(len(v) for v in r_["vals"].values()) >= n_want for r_ in runs)
     prescribed = {(int(r_["start"]), int(r_["seed"]) + int(a.seed_offset)) for r_ in side["runs"]}
     have = {tuple(int(x) for x in r_["name"][1:].split("/seed")) for r_ in runs}
