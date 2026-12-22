@@ -2269,7 +2269,7 @@ class Model:
         wave_rest = np.asarray(sm.wave, dtype=float)
         starts = range(0, len(thetas), batch_size)
         if progress:
-            from tqdm.auto import tqdm
+            from ..utils.progress import tqdm
             starts = tqdm(starts, total=len(starts), desc="predict_scenes")
         results = []
         for start in starts:

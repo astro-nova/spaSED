@@ -8897,3 +8897,68 @@ keys: source=mock-galaxy,toy · approach=nrpt,hmc,metric,nested-sampling,diagnos
 - [observed, local] Differential evolution, six populations of 256, physical units: agree within 0.03 on 11 summaries of the
   3 × 3 scene (tau 1.68 / 2.46 / 3.84 Gyr, logzsol −0.19 / −0.10 / −0.03); matches dynesty on one zone. Now the reference.
 - [code] `scripts/small_mocks.py` (one / 3x3; linear against log) and its rule's tests. Local `--quick` runs only.
+
+### 2026-12-22 · The 3 × 3 mock has two metallicity solutions; its reference is not ready
+keys: source=mock-galaxy · approach=nested-sampling,region-discovery,diagnostics · kind=result,correction
+
+- [correction of "Log SFH times built in dev; small-mock test script; ..."] The six differential-evolution populations agreed
+  because all started near logzsol -0.19 / -0.02. They had not explored a second solution, so they are not a reference yet.
+- [observed, local] Posterior in logzsol has peaks near -0.1 and -1.2 with a gap at about -0.7 (truth -0.3). Both fit the data
+  equally well (median delta chi^2 against the truth 22.5 and 22). Populations started in the low one fell from 100% to 20-32%
+  there in 20,000 steps, mixed ones from 48% to 14%, all still falling; those started in the high one never crossed.
+- [observed, local] dynesty (rwalk, 100-500 live points): some seeds end in one solution, some in the other. More walks raise
+  ln Z (best -83.5 at the default, -71.8 at 150, -67.3 at 400), still without agreement between seeds.
+- [hypothesis] The 18 x 18 mock's logzsol -1.15 (2026-12-18) may be this second solution.
+
+### 2026-12-22 · Not two solutions: one metallicity valley with a narrow neck (3 × 3 mock)
+keys: source=mock-galaxy · approach=region-discovery,diagnostics,photometry · kind=result,correction
+
+- [correction of "The 3 × 3 mock has two metallicity solutions; ..."; question by the user] The degeneracy is continuous.
+- [observed, local; exact model, everything else refitted at fixed logzsol, steps of 0.1] The best ln posterior falls steadily
+  from logzsol -0.1 to -1.6 (-3.3 at -0.7, -7.7 at -1.2); delta chi^2 is only 2.2 at -0.7. No barrier and no kink at the FSPS
+  nodes. The best fit switches between a young (tage ~1.5, tau ~0.45 Gyr) and an old (5.6, 2.3 Gyr) history near -1.15.
+- [observed] With gas metallicity held at the truth instead of tied to the stars, the low end is far less favoured (-19.5 at -1.2).
+- [reading] The dip at -0.7 in the samples is a lack of volume, not of fit quality. Its exact depth is unsettled.
+
+### 2026-12-22 · Starts from an inverted colour table: `spased/dev/emulator_init.py` written, not run
+keys: source=mock-galaxy,mock-qso,tng · approach=initialization,emulator · kind=design,code,decision
+
+- [decision, user] Replace the dispersed dynesty starts by looking pixels up in a table of the emulator's colours; choose
+  galaxy-wide values by how well all pixels fit; ignore dynesty. General: no parameter named. Keep several starts in mind for
+  seeding the cold temperatures. [reported, user] On the mock quasar dynesty overestimated the quasar and underestimated the
+  stars; the resolved fit moved the shared values far from it.
+- [reading] Why: stage 3 gives every pixel the same population, and NRPT copies one start into every cold rung (mock v2:
+  chi^2_ref 16,742 for 918 data). Per-pixel or colour-table starts do not appear in this history before.
+- [code] `emulator_starts(model, observations)`: colours on the model grid through the forward model's own PSF operator
+  and its adjoint (no PSF-matched images); a Sobol table of parameter combinations; for each candidate set of shared values
+  every pixel takes its best row, its brightness solved; a point source's luminosity solved over all pixels; the best local
+  optima kept and searched more finely; clean-up and grouping by the existing `run_multistart_optimize`. Refuses more than one
+  free amplitude map or source, and fixed maps that vary. `Starts.init_values()` feeds `initialize_model(method="custom")`.
+- [unconfirmed numbers] 8 starts, 2^20 combinations, 2 finer searches, 4 alternations (`InitSettings`; reported per run).
+- [open] The clean-up may pull starts along one valley together (see the metallicity valley above), which would remove the
+  spread wanted for the cold rungs; the look-up solutions are kept (`Starts.lookup_thetas`). `run_nrpt` still takes one start.
+- [status] Syntax-checked only. No test or timing yet.
+
+### 2026-12-22 · The 3 × 3 reference covers the whole metallicity valley; progress bars
+keys: source=mock-galaxy · approach=region-discovery,umbrella,diagnostics · kind=result,code,correction
+
+- [code, user request] `scripts/small_mocks.py`: populations start below, above and along the valley; a bias in logzsol (at most
+  e^6, undone by weights) makes them cross the neck; done only when all summaries and the share below logzsol -0.7 agree at two
+  successive lengths. The share is part of the pass rule. The hold on `3x3` is lifted.
+- [observed, local] Share below -0.7 on 3 × 3 by length: 12,800 steps 2-5%, 25,600 steps 2.3%, 51,200 steps 2.7%, the six
+  populations within +-0.1% of each other in the last two. One zone: 0.4%, as nine dynesty runs (0.2-0.4%).
+- [correction] The earlier "about 14%" and "below ~15%" were unsettled populations, far too high.
+- [observed] dynesty runs that ended at logzsol -1.2 put most of their weight on a region holding 2-3%.
+- [code] `spased/utils/progress.py`: bars are cut to the window. The stage 2 bar (136 columns, no known total) wrapped and so
+  printed a new line at every refresh in an 80-column window.
+
+### 2026-12-22 · Starts from the inverted emulator: design simplified, note written for review
+keys: source=mock-galaxy,mock-qso,tng · approach=initialization,emulator · kind=design,decision,correction
+
+- [correction of "Starts from an inverted colour table: ..."] The search in `spased/dev/emulator_init.py` (a joint table of
+  ~10^6 rows, local optima, finer searches) is superseded before being run. The user: it ignores that the emulator is a sum
+  of small tables, one per emitter; it must take several amplitude maps; it need only give a reasonable guess.
+- [design] One non-negative linear solve splits each pixel's light over the rows of all emitters' tables, then each emitter
+  is looked up in its own table; shared values by brightness-weighted average; the existing optimizer cleans up. Note, with
+  weaknesses, rejected versions and questions: `todo/emulator_inverse_init.md`. Nothing run.
+

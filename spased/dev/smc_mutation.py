@@ -1298,7 +1298,7 @@ def run_smc(target, settings=None, checkpoint_path=None, time_budget=None, verbo
     bar = None
     if progress:
         try:
-            from tqdm.auto import tqdm
+            from ..utils.progress import tqdm
             bar = tqdm(initial=0 if st is None else st["stage"], unit="stage",
                        desc=f"waste-free SMC (M = {M}{', baseline' if s.is_baseline else ', EXTENSION'})")
         except ImportError:

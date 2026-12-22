@@ -52,3 +52,20 @@ def test_a_reference_that_disagrees_with_itself_is_flagged():
     ref, ch = setup(rng)
     ref[1]["s0"] = (ref[1]["s0"][0] + 1.0, ref[1]["s0"][1])
     assert not sk.judge(ref, ch, tau_profile)[2]
+
+
+def test_the_share_beyond_the_neck_is_judged_with_its_weights():
+    """A biased reference is undone by its weights; a chain that never looks beyond the neck does not pass."""
+    rng = np.random.default_rng(3)
+    ref = []
+    for _ in range(6):                                              # truth 15% beyond; sampled at 50% and weighted back
+        far = rng.random(20000) < 0.5
+        ref.append({sk.BEYOND: (far.astype(float), np.where(far, 0.15 / 0.5, 0.85 / 0.5))})
+    cuts, q, err = sk.reference_table(ref)[sk.BEYOND]
+    assert abs(q[0] - 0.85) < 4 * err[0] + 1e-3 and err[0] < 0.005
+    good = {k: {sk.BEYOND: (ar1(rng, 16384, 0.8) < -1.0364).astype(float)} for k in range(1, 5)}       # P = 0.15
+    assert sk.arm_verdict(sk.judge(ref, good, tau_profile)[0], True) == "PASSES"
+    good[2] = {sk.BEYOND: np.zeros(16384)}
+    assert sk.arm_verdict(sk.judge(ref, good, tau_profile)[0], True) != "PASSES"
+    ref_none = [{sk.BEYOND: (np.zeros(100), np.ones(100))} for _ in range(6)]
+    assert sk.reference_table(ref_none) == {}                       # nothing beyond the neck: nothing to judge

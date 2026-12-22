@@ -7,13 +7,14 @@ Run on the GPU server from the repository root, one scene at a time (each call c
     python scripts/small_mocks.py 3x3 --report     # only print the report of what is finished
 
 What it does: makes the scene and stages 1-3; a reference posterior from six separate populations of a gradient-free
-sampler (differential evolution, in physical units: it shares only the model with NRPT); then full NRPT
+sampler (differential evolution, in physical units: it shares only the model with NRPT) that start on different
+sides of the metallicity valley's narrow neck and must agree on how much lies beyond it; then full NRPT
 fits (warmup, ladder, production) for two arms, "linear" (today's sampler) and "log" (tage and tau sampled in log, priors
 unchanged), four runs each from dispersed starts with different seeds. Everything else is identical between the arms: the
 settings are those of the 18 x 18 mock's four-run test. The truth is never used. Output: tests/mock_galaxy/small_mocks/.
 
 Pass rule, fixed before the runs. For every run and every summary, the fraction of NRPT draws below the reference's 16, 50
-and 84% points must be 0.16, 0.50 and 0.84:
+and 84% points must be 0.16, 0.50 and 0.84, and the share at low metallicity (logzsol below -0.7) the reference's:
   DISAGREES   a fraction is off by more than its Monte Carlo error allows (3 sigma for the whole table: the user's
               level of 2026-12-17, divided by the number of comparisons)
   UNRESOLVED  the run is too short to tell: the correlation time has not settled, or 3 sigma exceeds +-0.1 in
@@ -43,6 +44,8 @@ ARMS = {"linear": "physical", "log": "declared"}
 SEEDS = (1, 2, 3, 4)
 N_POP, POP_SIZE = 6, 256                      # reference populations and their size
 QUANTILES = (0.16, 0.5, 0.84)
+NECK = -0.7                                   # logzsol of the thinly populated neck in this mock's age-dust-metallicity valley
+BEYOND = "share beyond the neck"              # the summary 1 (logzsol < NECK) or 0
 SIGMA, TOLERANCE = 3.0, 0.1
 
 
@@ -61,16 +64,22 @@ def has_settled(profile, n_chains):
 
 
 def reference_table(ref_runs):
-    """``{summary: (values at the 16 / 50 / 84% points, their error in probability)}`` from separate reference runs
-    ``{summary: (values, weights)}``: the error is the scatter between the runs."""
+    """``{summary: (cuts, the posterior fraction below each, its error)}`` from separate reference runs ``{summary:
+    (values, weights)}``: the values at the 16 / 50 / 84% points, or for the share beyond the neck that share itself. The
+    error is the scatter between the runs. A share outside 1-99% is left out (nothing to find there)."""
     out = {}
     for nm in ref_runs[0]:
         x = np.concatenate([r[nm][0] for r in ref_runs])
         w = np.concatenate([r[nm][1] / np.sum(r[nm][1]) for r in ref_runs])
-        o = np.argsort(x)
-        cuts = np.interp(QUANTILES, np.cumsum(w[o]) / w.sum(), x[o])
+        if nm == BEYOND:
+            cuts, q = np.array([0.5]), np.array([np.sum(w * (x <= 0.5)) / w.sum()])
+            if not 0.01 <= q[0] <= 0.99:
+                continue
+        else:
+            o = np.argsort(x)
+            cuts, q = np.interp(QUANTILES, np.cumsum(w[o]) / w.sum(), x[o]), np.array(QUANTILES)
         per = np.array([[np.sum(r[nm][1] * (r[nm][0] <= c)) / np.sum(r[nm][1]) for c in cuts] for r in ref_runs])
-        out[nm] = (cuts, per.std(axis=0, ddof=1) / np.sqrt(len(per)))
+        out[nm] = (cuts, q, per.std(axis=0, ddof=1) / np.sqrt(len(per)))
     return out
 
 
@@ -80,9 +89,8 @@ def judge(ref_runs, chains, tau_profile):
     from scipy.special import ndtr, ndtri
     table = reference_table(ref_runs)
     z_lim = float(-ndtri(ndtr(-SIGMA) / (len(QUANTILES) * len(table) * max(len(chains), 1))))
-    q = np.array(QUANTILES)
     rows = []
-    for nm, (cuts, ref_err) in table.items():
+    for nm, (cuts, q, ref_err) in table.items():
         # one run's correlation-time profile is too noisy to say whether it has settled (perfect chains failed a quarter
         # of the time), so that is judged on the arm's runs together; each run's error uses the longer of the two times
         n_min = min((len(ch[nm]) for ch in chains.values()), default=0)
@@ -91,7 +99,7 @@ def judge(ref_runs, chains, tau_profile):
         for run, ch in chains.items():
             v = np.asarray(ch[nm], float)
             frac, err, settled = [], [], True
-            for c, qq, pa in zip(cuts, QUANTILES, arm):
+            for c, qq, pa in zip(cuts, q, arm):
                 ind = (v <= c).astype(float)
                 if ind.min() == ind.max():                      # never crossed: maximally wrong, error unknown
                     frac.append(ind[0]), err.append(np.nan)
@@ -106,11 +114,11 @@ def judge(ref_runs, chains, tau_profile):
                 z = np.abs(frac - q) / total
             precise = bool(np.all(SIGMA * total <= TOLERANCE))
             wrong = bool(settled and np.any(z > z_lim))
-            rows.append({"run": run, "summary": nm, "fraction": frac, "error": total, "z": z,
+            rows.append({"run": run, "summary": nm, "fraction": frac, "right": q, "error": total, "z": z,
                          "ess": float(np.nanmin(q * (1 - q) / err ** 2)) if np.isfinite(err).any() else 0.0,
                          "verdict": "DISAGREES" if wrong else "ok" if settled and precise else "UNRESOLVED"})
     # usable: the reference takes at most half of the error budget (in variance) of the +-0.1 rule
-    return rows, z_lim, bool(max(e.max() for _, e in table.values()) * SIGMA <= TOLERANCE / np.sqrt(2))
+    return rows, z_lim, bool(max(e.max() for *_, e in table.values()) * SIGMA <= TOLERANCE / np.sqrt(2))
 
 
 def arm_verdict(rows, complete):
@@ -166,6 +174,7 @@ def scene(name, out):
     def summaries(X):
         X = np.atleast_2d(np.asarray(X, float))
         s = {k: X[:, i[0]] for k, i in idx.items() if len(i) == 1}
+        s[BEYOND] = (X[:, idx["logzsol"][0]] < NECK).astype(float)
         for k, i in idx.items():
             if len(i) == 9:
                 s[f"{k} mean"] = X[:, i].mean(1)
@@ -176,18 +185,31 @@ def scene(name, out):
 
 
 def reference(model, obs, starts, summ, path, t_end):
-    """Separate differential-evolution populations (ter Braak 2006) on prior x likelihood, in physical units. The length
-    doubles, the first half always discarded, until the populations agree within :func:`reference_usable` and the kept
-    half shows no drift between its own halves at the same level. Saved at every doubling; continues from there."""
+    """Separate differential-evolution populations (ter Braak 2006) on prior x likelihood, in physical units.
+
+    Populations 1-2 start below the neck in metallicity, 3-4 above it, 5-6 along the whole valley. They sample the
+    posterior times exp(bias(logzsol)), which evens out the marginal of logzsol so that the neck is crossed often; the
+    weights exp(-bias) undo it exactly. The bias is re-estimated at every doubling and fixed in between. It lifts parts
+    of the marginal by at most e^FLAT: what lies lower still cannot matter at the +-0.1 of the pass rule.
+
+    The length doubles, the first half always discarded, until every summary, the share beyond the neck included, agrees
+    between the populations and does not drift within the kept half, at two successive lengths. Saved at every doubling; continues from there."""
     z = np.load(path) if path.exists() else None
+    if z is not None and "weights" not in z.files:                    # made before the valley was covered (2026-12-22)
+        print("[reference] the saved reference is from an earlier version: making a new one (sampler runs are kept)")
+        z = None
     if z is not None and bool(z["done"]):
         return z
     import jax
     import jax.numpy as jnp
     lp, _, _ = model.build_log_posterior_fn(obs, model.components, spatial_priors=model.spatial_priors, u_ref="init")
-    logp = jax.vmap(lambda th: lp.physical.log_likelihood(th) + lp.physical.log_prior(th))
+    one = lambda th: lp.physical.log_likelihood(th) + lp.physical.log_prior(th)
+    logp = jax.vmap(one)
     lo, hi = (jnp.asarray(b, jnp.float32) for b in model.layout.bounds())
     d, h = len(lo), POP_SIZE // 2
+    iz = int(np.arange(d)[model.theta_index["logzsol"]].reshape(-1)[0])
+    FLAT, edges = 6.0, np.linspace(float(lo[iz]), float(hi[iz]), 45)
+    mid = jnp.asarray(0.5 * (edges[1:] + edges[:-1]), jnp.float32)
 
     def propose(X, k, g0):
         """Moves of one half of a population along differences of the other half."""
@@ -201,56 +223,106 @@ def reference(model, obs, starts, summ, path, t_end):
         P = X[me] + some * (scale * (X[other + i] - X[other + j]) + 1e-4 * (hi - lo) * jax.random.normal(ks[6], (h, d)))
         return me, P, jnp.log(jax.random.uniform(ks[7], (h,)))
 
-    def step(c, k):
-        X, l = c
+    def step(c, k, bias):
+        X, l = c                                                     # l includes the bias
         for g0 in (0, 1):
             k, k1 = jax.random.split(k)
             me, P, lu = jax.vmap(lambda x, kk: propose(x, kk, g0))(X, jax.random.split(k1, N_POP))
             me = me[0]
             inside = jnp.all((P > lo) & (P < hi), axis=-1)
-            lq = jnp.where(inside, logp(jnp.clip(P, lo, hi).reshape(-1, d)).reshape(N_POP, h), -jnp.inf)
+            lq = logp(jnp.clip(P, lo, hi).reshape(-1, d)).reshape(N_POP, h) + jnp.interp(P[..., iz], mid, bias)
+            lq = jnp.where(inside, lq, -jnp.inf)
             take = lu < lq - l[:, me]
             X = X.at[:, me].set(jnp.where(take[..., None], P, X[:, me]))
             l = l.at[:, me].set(jnp.where(take, lq, l[:, me]))
         return (X, l), None
 
-    block = jax.jit(lambda X, l, k: jax.lax.scan(step, (X, l), jax.random.split(k, 100))[0])
+    block = jax.jit(lambda X, l, k, bias: jax.lax.scan(lambda c, kk: step(c, kk, bias), (X, l), jax.random.split(k, 100))[0])
     if z is not None:
-        X, n = jnp.asarray(z["last"]), int(z["steps"])
+        X, n, bias, good_before = jnp.asarray(z["last"]), int(z["steps"]), z["next_bias"], bool(z["good"])
     else:
-        rng, wid, n = np.random.default_rng(0), np.asarray(hi - lo), 0
-        X = jnp.asarray(np.stack([np.clip(starts[i % len(starts)] + 0.03 * wid * rng.standard_normal((POP_SIZE, d)),
+        rng, wid, n, bias, good_before = np.random.default_rng(0), np.asarray(hi - lo), 0, np.zeros(len(mid)), False
+        valley = valley_states(one, np.asarray(lo, float), np.asarray(hi, float), iz, starts)
+        low, high = valley[valley[:, iz] < NECK], valley[valley[:, iz] >= NECK]
+        X = jnp.asarray(np.stack([np.clip(v[rng.integers(0, len(v), POP_SIZE)] + 0.03 * wid * rng.standard_normal((POP_SIZE, d)),
                                           np.asarray(lo) + 1e-3 * wid, np.asarray(hi) - 1e-3 * wid)
-                                  for i in range(N_POP)]), jnp.float32)
-    l = logp(X.reshape(-1, d)).reshape(N_POP, POP_SIZE)
+                                  for v in (low, low, high, high, valley, valley)]), jnp.float32)
     limit, t0 = TOLERANCE / np.sqrt(2) / SIGMA, time.time()
     while True:
         goal, kept = max(2 * n, 3200), []
+        b = jnp.asarray(bias, jnp.float32)
+        l = logp(X.reshape(-1, d)).reshape(N_POP, POP_SIZE) + jnp.interp(X[..., iz], mid, b)
         thin = max(goal // 2 // 100 // 16, 1)                        # about 16 stored generations per doubling
         while n < goal:
-            X, l = block(X, l, jax.random.fold_in(jax.random.PRNGKey(0), n))
+            X, l = block(X, l, jax.random.fold_in(jax.random.PRNGKey(0), n), b)
             n += 100
             if n > goal // 2 and (n // 100) % thin == 0:
                 kept.append(np.asarray(X))
         A = np.stack(kept)                                           # (generations, populations, members, d)
-        table = reference_table(population_runs(A, summ))
+        W = np.exp(-np.interp(A[..., iz], np.asarray(mid), bias))   # undoes the bias
+        table = reference_table(population_runs(A, W, summ))
         m = len(A) // 2
-        first, second = summ(A[:m].reshape(-1, d)), summ(A[-m:].reshape(-1, d))
-        drift = max(float(np.max(np.abs((first[k][:, None] <= c).mean(0) - (second[k][:, None] <= c).mean(0))))
-                    for k, (c, _) in table.items())
-        err = max(float(e.max()) for _, e in table.values())
-        done = bool(err <= limit and drift <= 2 * limit)             # a difference of halves has twice the whole's error
+        halves = [(summ(a_.reshape(-1, d)), w_.ravel() / w_.sum()) for a_, w_ in ((A[:m], W[:m]), (A[-m:], W[-m:]))]
+        below = lambda s, w, k, cuts: np.array([np.sum(w * (s[k] <= c)) for c in cuts])
+        drift = max(float(np.max(np.abs(below(*halves[0], k, c) - below(*halves[1], k, c)))) for k, (c, *_) in table.items())
+        err = max(float(e.max()) for *_, e in table.values())
+        good = bool(err <= limit and drift <= 2 * limit)             # a difference of halves has twice the whole's error
+        done, good_before = good and good_before, good               # at two lengths in a row: once can be too early
+        share = (W * (A[..., iz] < NECK)).sum((0, 2)) / W.sum((0, 2))
         print(f"[reference] {n} steps, {(time.time() - t0) / 60:.1f} min: error {err:.3f} (needs {limit:.3f}), drift {drift:.3f} "
-              f"(needs {2 * limit:.3f}) in probability: {'done' if done else 'continue'}", flush=True)
-        np.savez(path, kept=A, last=np.asarray(X), steps=n, done=done, error=err)
+              f"(needs {2 * limit:.3f}); share beyond the neck, started low / high / both: "
+              + " ".join(f"{v:.2f}" for v in share) + f" -> {'done' if done else 'good, confirming' if good else 'continue'}", flush=True)
+        # the next stretch's bias, from this one's marginal: lift it to level, by at most FLAT
+        hist = np.histogram(A[..., iz], bins=edges, weights=W)[0]
+        with np.errstate(divide="ignore"):
+            lm = np.log(hist / hist.max())
+        next_bias = np.minimum(-lm, FLAT)
+        np.savez(path, kept=A, weights=W, last=np.asarray(X), steps=n, done=done, good=good, error=err, bias=bias, next_bias=next_bias)
+        bias = next_bias
         if done:
             return np.load(path)
         if time.time() > t_end:
             raise SystemExit("time cap reached before the reference settled: run the same command again to continue")
 
 
-def population_runs(A, summ):
-    return [{k: (v, np.ones(len(v))) for k, v in summ(A[:, i].reshape(-1, A.shape[-1])).items()} for i in range(A.shape[1])]
+def population_runs(A, W, summ):
+    return [{k: (v, W[:, i].ravel()) for k, v in summ(A[:, i].reshape(-1, A.shape[-1])).items()} for i in range(A.shape[1])]
+
+
+def valley_states(logp, lo, hi, iz, starts):
+    """States along the metallicity valley: everything else refitted at fixed logzsol, walking the grid up and down from
+    each of two starts (truth-free: the scene's own starting states)."""
+    import jax
+    import jax.numpy as jnp
+    from scipy.optimize import minimize
+    vg = jax.jit(jax.value_and_grad(lambda th: -logp(th)))
+    grid = lo[iz] + (hi[iz] - lo[iz]) * np.linspace(0.02, 0.98, 12)
+    other = np.arange(len(lo)) != iz
+    wid = (hi - lo)[other]
+
+    def fit(z, th):
+        th = th.copy()
+        th[iz] = z
+
+        def obj(u):
+            th[other] = lo[other] + u * wid
+            v, g = vg(jnp.asarray(th, jnp.float32))
+            return float(v), np.asarray(g, float)[other] * wid
+        res = minimize(obj, np.clip((th[other] - lo[other]) / wid, 1e-3, 1 - 1e-3), jac=True, method="L-BFGS-B",
+                       bounds=[(1e-3, 1 - 1e-3)] * int(other.sum()), options=dict(maxiter=150))
+        th[other] = lo[other] + res.x * wid
+        return th.copy()
+
+    out = []
+    for th0 in np.asarray(starts, float)[:2]:
+        k = int(np.argmin(np.abs(grid - th0[iz])))
+        for zs in (grid[k:], grid[:k][::-1]):
+            th = th0.copy()
+            for z in zs:
+                th = fit(z, th)
+                out.append(th)
+    print(f"[reference] {len(out)} starting states along the valley, logzsol {grid[0]:.2f} to {grid[-1]:.2f}", flush=True)
+    return np.array(out)
 
 
 def run_settings(nr, arm, seed, sweeps, quick=False):
@@ -279,7 +351,7 @@ def main():
     from spased.dev import smc_mutation as smc
     model, obs, starts, summ = scene(a.scene, a.out)
     ref_path = a.out / f"reference_{a.scene}.npz"
-    if a.report and not (ref_path.exists() and bool(np.load(ref_path)["done"])):
+    if a.report and not (ref_path.exists() and "weights" in np.load(ref_path).files and bool(np.load(ref_path)["done"])):
         raise SystemExit("no finished reference yet")
     ref = reference(model, obs, starts, summ, ref_path, t_end)
     path = lambda arm, seed: a.out / f"nrpt_{a.scene}_{arm}_seed{seed}.pkl"
@@ -300,11 +372,13 @@ def main():
 
 
 def report(nr, a, ref, summ, path):
-    ref_runs = population_runs(ref["kept"], summ)
+    ref_runs = population_runs(ref["kept"], ref["weights"], summ)
+    table = reference_table(ref_runs)
     print(f"\n===== {a.scene}: report =====" + ("  (--quick: verdicts mean nothing)" if a.quick else ""))
     print(f"reference: {int(ref['steps'])} steps of {N_POP} populations, error {float(ref['error']):.3f} in probability")
-    for nm, (c, _) in reference_table(ref_runs).items():
-        print(f"  {nm:24s} 16 / 50 / 84%: " + " / ".join(f"{v:.3f}" for v in c))
+    for nm, (c, q, e) in table.items():
+        print(f"  {nm:24s} " + (f"{1 - q[0]:.3f} +- {e[0]:.3f}" if nm == BEYOND else
+                                "16 / 50 / 84%: " + " / ".join(f"{v:.3f}" for v in c)))
     verdicts, health = {}, {}
     for arm in ARMS:
         chains = {}
@@ -328,12 +402,17 @@ def report(nr, a, ref, summ, path):
         minutes = {k: c.pop("_minutes") for k, c in chains.items()}
         rows, z_lim, ref_ok = judge(ref_runs, chains, nr.tau_profile) if chains else ([], np.nan, True)
         if rows:
-            print(f"{'summary':24s} " + " ".join(f"{'seed ' + str(k):>22s}" for k in chains) + "    (fraction below the reference "
+            print(f"{'summary':28s} " + " ".join(f"{'seed ' + str(k):>22s}" for k in chains) + "    (fraction below the reference "
                   "median, 0.50 is right; worst z)")
-            for nm in ref_runs[0]:
+            for nm in table:
                 cells = [r for r in rows if r["summary"] == nm]
-                print(f"{nm:24s} " + " ".join(f"{r['fraction'][1]:5.2f} {np.nanmax(np.r_[r['z'], 0]):5.1f} {r['verdict']:>10s}"
+                label = f"{nm} ({1 - cells[0]['right'][0]:.2f})" if nm == BEYOND else nm
+                shown = lambda r: 1 - r["fraction"][0] if nm == BEYOND else r["fraction"][1]
+                print(f"{label:28s} " + " ".join(f"{shown(r):5.2f} {np.nanmax(np.r_[r['z'], 0]):5.1f} {r['verdict']:>10s}"
                                               for r in cells))
+            if BEYOND in table:
+                print("crossings of the neck at the coldest temperature: " + ", ".join(
+                    f"seed {k} {int(np.sum(np.diff(c[BEYOND]) != 0))}" for k, c in chains.items()))
             for k in chains:
                 w = min((r for r in rows if r["run"] == k), key=lambda r: r["ess"])
                 print(f"seed {k}: slowest {w['summary']}, {w['ess']:.0f} effective draws, {60 * w['ess'] / minutes[k]:.0f} per hour "

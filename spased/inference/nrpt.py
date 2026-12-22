@@ -355,7 +355,7 @@ class _Metrics:
     (what the checkpoint keeps). Resident: all slots stacked on the device; otherwise copied per batch."""
 
     def __init__(self, space, s, betas, slot_rung, sources, verbose=True, fallback=None):
-        from tqdm.auto import tqdm
+        from ..utils.progress import tqdm
         from .scalable_metric import build_structured_metric
         self.space, self.s = space, s
         st = space["metric_parts"]["structure"]
@@ -565,7 +565,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     ``stop_after_sweeps`` (testing) stops after that many sweeps.
 
     Returns the state dict with its records attached (``status`` "done", "frozen" or "stopped...")."""
-    from tqdm.auto import tqdm
+    from ..utils.progress import tqdm
     s = settings or NRPTSettings()
     ps = PilotRule()
     t_call = time.time()
@@ -1199,7 +1199,7 @@ def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, 
     different metric source (the uniform-weight moments of ``states``) and a fresh Buchholz pilot started at
     ``theta0`` (C, d). A diagnostic arm for :func:`run_fixed_beta` (``kernel=``), not a sampler setting.
     Returns the kernel dict with its content ``digest``."""
-    from tqdm.auto import tqdm
+    from ..utils.progress import tqdm
     from .target import check_same_target
     s = _run_settings(st)
     if st.get("status") != "done":
@@ -1298,7 +1298,7 @@ def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=
     fingerprint parts, the rungs, the seed, the exact starts (content hash of ``theta0``) and the kernel's digest.
     Not the length: a checkpoint asked for more sweeps continues exactly (streams depend only on (seed, sweep)).
     Returns the record dict (``status`` "done" / "stopped")."""
-    from tqdm.auto import tqdm
+    from ..utils.progress import tqdm
     from .target import check_same_target
     s = _run_settings(st)
     if st.get("status") != "done":

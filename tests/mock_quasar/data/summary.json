@@ -1,0 +1,496 @@
+{
+ "config": {
+  "zred": 2.0,
+  "cosmology": "WMAP9 (spased.utils.cosmology)",
+  "luminosity_distance_mpc": 15875.1911221585,
+  "kpc_per_arcsec": 8.551677606945653,
+  "grid": {
+   "n": 48,
+   "pixel_scale": 0.1
+  },
+  "sources": {
+   "source1": {
+    "log_mass": 10.5,
+    "dyx_kpc": [
+     0.0,
+     0.0
+    ],
+    "n": 1.0,
+    "re_kpc": 5.0,
+    "q": 0.3,
+    "pa_deg": 30.0
+   },
+   "source2": {
+    "log_mass": 10.5,
+    "dyx_kpc": [
+     8.0,
+     2.5
+    ],
+    "n": 3.0,
+    "re_kpc": 6.0,
+    "q": 0.5,
+    "pa_deg": 115.0
+   }
+  },
+  "sersic": {
+   "source1": {
+    "yc_px": 23.5,
+    "xc_px": 23.5,
+    "re_px": 5.846806006740725,
+    "subsampling": 64,
+    "fraction_on_grid": 0.9990255825939129
+   },
+   "source2": {
+    "yc_px": 32.854889610785165,
+    "xc_px": 26.423403003370364,
+    "re_px": 7.016167208088871,
+    "subsampling": 128,
+    "fraction_on_grid": 0.9056121641453595
+   }
+  },
+  "stellar": {
+   "tage": 0.5,
+   "tau": 1.0,
+   "logzsol": 0.0,
+   "dust2": 0.3,
+   "dust_ratio": 0.0
+  },
+  "quasar": {
+   "log_lagn_5500": 12.5,
+   "dyx_kpc": [
+    0.0,
+    0.0
+   ],
+   "dust4": 1.0
+  },
+  "quasar_centre_px": [
+   23.5,
+   23.5
+  ],
+  "nebular_exclude": [],
+  "gas_logu": -2.0,
+  "moffat": {
+   "fwhm": 0.7,
+   "beta": 4.765,
+   "truncation": 0.001
+  },
+  "vis_zeropoint": {
+   "value": 25.768814335559036,
+   "nisp_offsets": [
+    -0.1337727843659593,
+    -0.13743361170125823,
+    -0.13587062457072818
+   ],
+   "offset_spread": 0.003660827335298933
+  },
+  "psfs": {
+   "LSST_u": {
+    "type": "Moffat",
+    "fwhm": 0.7,
+    "beta": 4.765,
+    "stamp": [
+     43,
+     43
+    ]
+   },
+   "LSST_g": {
+    "type": "Moffat",
+    "fwhm": 0.7,
+    "beta": 4.765,
+    "stamp": [
+     43,
+     43
+    ]
+   },
+   "LSST_r": {
+    "type": "Moffat",
+    "fwhm": 0.7,
+    "beta": 4.765,
+    "stamp": [
+     43,
+     43
+    ]
+   },
+   "LSST_i": {
+    "type": "Moffat",
+    "fwhm": 0.7,
+    "beta": 4.765,
+    "stamp": [
+     43,
+     43
+    ]
+   },
+   "LSST_z": {
+    "type": "Moffat",
+    "fwhm": 0.7,
+    "beta": 4.765,
+    "stamp": [
+     43,
+     43
+    ]
+   },
+   "LSST_y": {
+    "type": "Moffat",
+    "fwhm": 0.7,
+    "beta": 4.765,
+    "stamp": [
+     43,
+     43
+    ]
+   },
+   "Euclid_VIS": {
+    "file": "Euclid.VIS.PSF.fits",
+    "raw_sum": 0.9503409495122074,
+    "n_negative_clipped": 16,
+    "centroid_offset_before_px": [
+     -1.0248985844785228,
+     -0.9741303651330053
+    ],
+    "integer_shift_px": [
+     1,
+     1
+    ],
+    "centroid_offset_after_px": [
+     -0.02536769395025118,
+     0.025574998594720455
+    ],
+    "header": {
+     "FWHM": 0.206789585570974,
+     "PIXSCALE": 0.1,
+     "FILTER": "VIS"
+    }
+   },
+   "Euclid_Y": {
+    "file": "Euclid.Y.PSF.fits",
+    "raw_sum": 0.9786175469786436,
+    "n_negative_clipped": 0,
+    "centroid_offset_before_px": [
+     -0.988032429050179,
+     -0.9882266275482401
+    ],
+    "integer_shift_px": [
+     1,
+     1
+    ],
+    "centroid_offset_after_px": [
+     0.007358723081491547,
+     0.007818212717630502
+    ],
+    "header": {
+     "FWHM": 0.4907783296238053,
+     "PIXSCALE": 0.1,
+     "FILTER": "NIR_Y"
+    }
+   },
+   "Euclid_J": {
+    "file": "Euclid.J.PSF.fits",
+    "raw_sum": 0.9835658605858377,
+    "n_negative_clipped": 0,
+    "centroid_offset_before_px": [
+     -0.9452477327290225,
+     -0.9671408859674528
+    ],
+    "integer_shift_px": [
+     1,
+     1
+    ],
+    "centroid_offset_after_px": [
+     0.05054351058733175,
+     0.02794796209753514
+    ],
+    "header": {
+     "FWHM": 0.5346414835012108,
+     "PIXSCALE": 0.1,
+     "FILTER": "NIR_J"
+    }
+   },
+   "Euclid_H": {
+    "file": "Euclid.H.PSF.fits",
+    "raw_sum": 0.9785270596662414,
+    "n_negative_clipped": 0,
+    "centroid_offset_before_px": [
+     -1.0053683398775988,
+     -0.986948440528419
+    ],
+    "integer_shift_px": [
+     1,
+     1
+    ],
+    "centroid_offset_after_px": [
+     -0.01071859772978101,
+     0.006108610818195359
+    ],
+    "header": {
+     "FWHM": 0.5762497602219115,
+     "PIXSCALE": 0.1,
+     "FILTER": "NIR_H"
+    }
+   }
+  },
+  "seed": 20261126,
+  "x64": false,
+  "off_log": -10.0,
+  "components": "SSPStars(ssp, DelayedTauSFH, full resolution), NebularLines, NebularContinuum, QSOGenAGN(defaults), DustAttenuation(calzetti, birth=ratio, agn=Screen(dust4, temple21_qso)), IGMAbsorption; gas_logz tied to logzsol",
+  "coordinates": "model pixels, centres at integers, grid centre (N-1)/2; PA counter-clockwise from +y towards -x; r_e semi-major"
+ },
+ "model": "Model\nParameterLayout: 48x48 grid, ndim=2305\n  shared  logzsol              (1,)           fixed\n  shared  zred                 (1,)           fixed\n  shared  tage                 (1,)           fixed\n  shared  tau                  (1,)           fixed\n  shared  gas_logu             (1,)           fixed\n  shared  agn_alpha_nu_blue    (1,)           fixed\n  shared  agn_alpha_nu_red     (1,)           fixed\n  shared  agn_tbb              (1,)           fixed\n  shared  agn_bbnorm           (1,)           fixed\n  shared  agn_line_scale       (1,)           fixed\n  shared  agn_scal_halpha      (1,)           fixed\n  shared  agn_scal_lya         (1,)           fixed\n  shared  agn_scal_nlr         (1,)           fixed\n  shared  dust2                (1,)           fixed\n  shared  dust_ratio           (1,)           fixed\n  shared  dust1_index          (1,)           fixed\n  shared  dust4                (1,)           fixed\n  shared  igm_factor           (1,)           fixed\n  shared  log_lagn_5500_total  (1,)           free theta[0:1] TopHat\n  shared  log_lagn_5500_yc     (1,)           fixed\n  shared  log_lagn_5500_xc     (1,)           fixed\n  spatial logmass              (48, 48)       free theta[1:2305] TopHat\n  spatial log_lagn_5500        (48, 48)       derived\n  derived: PointSource: log_lagn_5500 from total = log_lagn_5500_total, yc = log_lagn_5500_yc, xc = log_lagn_5500_xc",
+ "bands": {
+  "LSST_u": {
+   "depth_ab": 25.88523503375775,
+   "depth_nsigma": 5.0,
+   "depth_kind": "point",
+   "n_eff_pixels": 38.163106178652775,
+   "zp_1e_per_s": 26.52,
+   "t_exp_s": 1680.0,
+   "sigma_sky_maggies": 1.4325643004905952e-12,
+   "k_e_per_maggie": 68125433955328.56,
+   "mag_total": 20.984197645404276,
+   "mag_host": 21.062014574415855,
+   "mag_qso": 23.884499103618616,
+   "qso_flux_fraction": 0.06916389084479056,
+   "snr_total_matched": 219.27144349932058,
+   "snr_total_aperture_stamp": 114.64833670860403,
+   "snr_host_matched": 198.95312748792446,
+   "snr_pixel_max": 41.880570049523214,
+   "poisson_variance_fraction_at_peak": 0.3468209362312519,
+   "shape": [
+    24,
+    24
+   ],
+   "pixel_scale": 0.2
+  },
+  "LSST_g": {
+   "depth_ab": 27.34886248373993,
+   "depth_nsigma": 5.0,
+   "depth_kind": "point",
+   "n_eff_pixels": 38.163106178652775,
+   "zp_1e_per_s": 28.51,
+   "t_exp_s": 2400.0,
+   "sigma_sky_maggies": 3.721029767832631e-13,
+   "k_e_per_maggie": 608430871319500.2,
+   "mag_total": 21.034679188914133,
+   "mag_host": 21.257998385849945,
+   "mag_qso": 22.861420889952893,
+   "qso_flux_fraction": 0.1859102434521003,
+   "snr_total_matched": 783.7359311928651,
+   "snr_total_aperture_stamp": 415.5754984840643,
+   "snr_host_matched": 597.5388513852423,
+   "snr_pixel_max": 163.68422907338797,
+   "poisson_variance_fraction_at_peak": 0.507422512066079,
+   "shape": [
+    24,
+    24
+   ],
+   "pixel_scale": 0.2
+  },
+  "LSST_r": {
+   "depth_ab": 27.35102227876192,
+   "depth_nsigma": 5.0,
+   "depth_kind": "point",
+   "n_eff_pixels": 38.163106178652775,
+   "zp_1e_per_s": 28.36,
+   "t_exp_s": 5520.0,
+   "sigma_sky_maggies": 3.7136350863359626e-13,
+   "k_e_per_maggie": 1218818612626436.0,
+   "mag_total": 20.72274133412151,
+   "mag_host": 21.174422507258456,
+   "mag_qso": 21.892994581731603,
+   "qso_flux_fraction": 0.3403287988628215,
+   "snr_total_matched": 1183.8901052698986,
+   "snr_total_aperture_stamp": 561.9038398567667,
+   "snr_host_matched": 679.5717581727667,
+   "snr_pixel_max": 284.1650130961067,
+   "poisson_variance_fraction_at_peak": 0.4609448012120623,
+   "shape": [
+    24,
+    24
+   ],
+   "pixel_scale": 0.2
+  },
+  "LSST_i": {
+   "depth_ab": 26.96102227876192,
+   "depth_nsigma": 5.0,
+   "depth_kind": "point",
+   "n_eff_pixels": 38.163106178652775,
+   "zp_1e_per_s": 28.17,
+   "t_exp_s": 5520.0,
+   "sigma_sky_maggies": 5.318623232968012e-13,
+   "k_e_per_maggie": 1023149456124977.6,
+   "mag_total": 20.34889380085129,
+   "mag_host": 21.186023235029197,
+   "mag_qso": 21.023026315094793,
+   "qso_flux_fraction": 0.5374610475934873,
+   "snr_total_matched": 1311.3443220496629,
+   "snr_total_aperture_stamp": 556.1422972237814,
+   "snr_host_matched": 477.7437244526558,
+   "snr_pixel_max": 347.85817089546487,
+   "poisson_variance_fraction_at_peak": 0.46678364863836674,
+   "shape": [
+    24,
+    24
+   ],
+   "pixel_scale": 0.2
+  },
+  "LSST_z": {
+   "depth_ab": 26.315149978319905,
+   "depth_nsigma": 5.0,
+   "depth_kind": "point",
+   "n_eff_pixels": 38.163106178652775,
+   "zp_1e_per_s": 27.78,
+   "t_exp_s": 4800.0,
+   "sigma_sky_maggies": 9.641578610156597e-13,
+   "k_e_per_maggie": 621214003895996.0,
+   "mag_total": 19.967617263530265,
+   "mag_host": 21.140351944062992,
+   "mag_qso": 20.41802027315853,
+   "qso_flux_fraction": 0.6604482536327492,
+   "snr_total_matched": 1148.1122359785297,
+   "snr_total_aperture_stamp": 438.50031850439075,
+   "snr_host_matched": 283.14566355706756,
+   "snr_pixel_max": 321.9011070411362,
+   "poisson_variance_fraction_at_peak": 0.4120874946002059,
+   "shape": [
+    24,
+    24
+   ],
+   "pixel_scale": 0.2
+  },
+  "LSST_y": {
+   "depth_ab": 25.305149978319907,
+   "depth_nsigma": 5.0,
+   "depth_kind": "point",
+   "n_eff_pixels": 38.163106178652775,
+   "zp_1e_per_s": 26.82,
+   "t_exp_s": 4800.0,
+   "sigma_sky_maggies": 2.444264197780411e-12,
+   "k_e_per_maggie": 256590892510547.3,
+   "mag_total": 19.761620386967788,
+   "mag_host": 21.060411456214787,
+   "mag_qso": 20.152497763407688,
+   "qso_flux_fraction": 0.6976683948816457,
+   "snr_total_matched": 611.7473450689946,
+   "snr_total_aperture_stamp": 210.8389596816688,
+   "snr_host_matched": 126.42008991653427,
+   "snr_pixel_max": 179.41823182367136,
+   "poisson_variance_fraction_at_peak": 0.24806590487009803,
+   "shape": [
+    24,
+    24
+   ],
+   "pixel_scale": 0.2
+  },
+  "Euclid_VIS": {
+   "depth_ab": 24.5,
+   "depth_nsigma": 10.0,
+   "depth_kind": "extended",
+   "aperture_flux_fraction": 0.9700097954543758,
+   "aperture_pixels": 132.73228961416876,
+   "zp_1e_per_s": 25.768814335559036,
+   "t_exp_s": 2264.0,
+   "sigma_sky_maggies": 1.3344055111035194e-12,
+   "k_e_per_maggie": 45962342718567.61,
+   "mag_total": 20.43285481900333,
+   "mag_host": 21.1677986156989,
+   "mag_qso": 21.20335184069034,
+   "qso_flux_fraction": 0.4918143443759804,
+   "snr_total_matched": 346.17748794927684,
+   "snr_total_aperture_stamp": 102.975494119522,
+   "snr_host_matched": 123.18440997920545,
+   "snr_pixel_max": 112.41565024617464,
+   "poisson_variance_fraction_at_peak": 0.8064234607237889,
+   "shape": [
+    48,
+    48
+   ],
+   "pixel_scale": 0.1
+  },
+  "Euclid_Y": {
+   "depth_ab": 24.0,
+   "depth_nsigma": 5.0,
+   "depth_kind": "point",
+   "n_eff_pixels": 8.441819636381918,
+   "zp_1e_per_s": 25.04,
+   "t_exp_s": 348.8,
+   "sigma_sky_maggies": 1.729067553362499e-11,
+   "k_e_per_maggie": 3618899114373.228,
+   "mag_total": 19.559301972643436,
+   "mag_host": 20.85385565466983,
+   "mag_qso": 19.952020872332714,
+   "qso_flux_fraction": 0.6964860785651472,
+   "snr_total_matched": 146.82430214607973,
+   "snr_total_aperture_stamp": 52.83112817065622,
+   "snr_host_matched": 31.48870356912878,
+   "snr_pixel_max": 67.57126534318263,
+   "poisson_variance_fraction_at_peak": 0.6441656396226366,
+   "shape": [
+    16,
+    16
+   ],
+   "pixel_scale": 0.3
+  },
+  "Euclid_J": {
+   "depth_ab": 24.0,
+   "depth_nsigma": 5.0,
+   "depth_kind": "point",
+   "n_eff_pixels": 9.764621053858225,
+   "zp_1e_per_s": 25.26,
+   "t_exp_s": 348.8,
+   "sigma_sky_maggies": 1.6076899568375523e-11,
+   "k_e_per_maggie": 4431762478967.403,
+   "mag_total": 19.13036386105809,
+   "mag_host": 20.421617634762317,
+   "mag_qso": 19.524523493949506,
+   "qso_flux_fraction": 0.6955624793182701,
+   "snr_total_matched": 207.7371573161744,
+   "snr_total_aperture_stamp": 83.48960384728257,
+   "snr_host_matched": 47.476690757995875,
+   "snr_pixel_max": 89.49361317723815,
+   "poisson_variance_fraction_at_peak": 0.6943852019751162,
+   "shape": [
+    16,
+    16
+   ],
+   "pixel_scale": 0.3
+  },
+  "Euclid_H": {
+   "depth_ab": 24.0,
+   "depth_nsigma": 5.0,
+   "depth_kind": "point",
+   "n_eff_pixels": 12.20901982499331,
+   "zp_1e_per_s": 25.21,
+   "t_exp_s": 348.8,
+   "sigma_sky_maggies": 1.4377705914625594e-11,
+   "k_e_per_maggie": 4232300310421.854,
+   "mag_total": 18.752976630795533,
+   "mag_host": 20.28299012185788,
+   "mag_qso": 19.057160331809172,
+   "qso_flux_fraction": 0.7556601490307935,
+   "snr_total_matched": 266.08835172142693,
+   "snr_total_aperture_stamp": 128.34954401892566,
+   "snr_host_matched": 53.26367021388254,
+   "snr_pixel_max": 109.32955955336841,
+   "poisson_variance_fraction_at_peak": 0.8011625367209376,
+   "shape": [
+    16,
+    16
+   ],
+   "pixel_scale": 0.3
+  }
+ },
+ "inputs": {
+  "data/filters/Euclid.H.dat": "e4cdedbc8d402ac021f11758315c68c60c1e69682d93e298167a48e2c105a516",
+  "data/filters/Euclid.J.dat": "7c68e6eb7976cc3328276e19e92068f98efb6ea6ec1cae07699912ce9b1e6306",
+  "data/filters/Euclid.VIS.dat": "a6dc66ddf5534d04989fc8fcf1ee29703983d86f568b4d646633fd59c88e81f7",
+  "data/filters/Euclid.Y.dat": "f5aa31d780b0ffcecf11709693b1cf532db311762102150a321b84acc4b36c1a",
+  "data/filters/LSST.g.dat": "6feea03bbed35dfc7f10665752a2209357b671819e06addfb18fac6f3351e7e3",
+  "data/filters/LSST.i.dat": "4270fd5cba63090545fcddb71a8b3f705d78b84303a92339d16c17239b6b92bb",
+  "data/filters/LSST.r.dat": "8f4d1a40a20c9162eb5bb8714a901241e94ada63e3cba38ad27e9cdce9352eea",
+  "data/filters/LSST.u.dat": "1e98bf7cc11017f80f0a6a606e572cd8d6dd2b8371f803b5326c2406f227b255",
+  "data/filters/LSST.y.dat": "c4bd8281993418a9b64c0e246f679480e0ebcd1d2de1e48c9e4d201eed1f44eb",
+  "data/filters/LSST.z.dat": "ca8d07bf54978190a7ca34bf2e0fb6c66c2812c3c45280ada92e49d3348d6df0",
+  "data/psfs/Euclid.H.PSF.fits": "adc5fd1509e33078a07a4e1c2e04fd93b1f9715aadb7cf5140081f1074632b8c",
+  "data/psfs/Euclid.J.PSF.fits": "8fe8121bbd37898be7f68b49a66bd02266b309fdea8000319bedb70da14d215c",
+  "data/psfs/Euclid.VIS.PSF.fits": "b45bab730d63866fb520e4c77beb42402d3beb809b9a06006c58f7412be61be2",
+  "data/psfs/Euclid.Y.PSF.fits": "c157c9f43377ec9f86c471d551a3f6525bb0746159ac393dcef398104e83df77"
+ }
+}

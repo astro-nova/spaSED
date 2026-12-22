@@ -880,7 +880,7 @@ def build_photometry_emulator(model, observations, sm, n_nodes=32, breakpoints="
         bar = None
         if verbose and desc:
             try:
-                from tqdm.auto import tqdm
+                from ..utils.progress import tqdm
                 bar = tqdm(total=n, desc=desc, unit="pt")
             except ImportError:
                 print(f"{desc}: {n} points")

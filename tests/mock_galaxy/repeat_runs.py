@@ -125,7 +125,7 @@ def run(cap_hours, which, arm="none", seed_offset=0):
     starts = np.asarray(init.starts, float)
     for i, th in enumerate(starts):
         assert hashlib.sha1(th.tobytes()).hexdigest() == side["starts"][str(i)]["sha"], "stage 3 changed since prepare"
-    from tqdm.auto import tqdm
+    from spased.utils.progress import tqdm
     t_end = time.time() + 3600 * float(cap_hours)
     todo = [(st_, sd + int(seed_offset)) for st_, sd in (RUNS if which is None else [RUNS[int(which)]])]
     hours = {}                                                    # finished runs' work hours (for the ETA)

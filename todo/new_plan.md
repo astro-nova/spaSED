@@ -51,7 +51,7 @@ Today's sampler ("linear") against the change ("log"), same seeds, stop at the f
 | # | Scene | Reference | Pass | Status |
 |---|---|---|---|---|
 | 1 | One zone (5 parameters): `small_mocks.py one` | Gradient-free population sampler (agrees with dynesty here) | All four runs match the reference to ±0.1 in probability at 3σ | **[authorized]**, server |
-| 2 | 3 × 3 at 0.6″ (29 parameters): `small_mocks.py 3x3` | The same; dynesty with our settings gave three different posteriors | As rung 1 | **[authorized]**, server |
+| 2 | 3 × 3 at 0.6″ (29 parameters): `small_mocks.py 3x3` | The same, started on both sides of the metallicity valley's neck (log Z ≈ −0.7): 2–3% lies beyond it | As rung 1, that share included | **[authorized]**, server |
 | 3 | Mock galaxy, 18 × 18 | None: two starts × two seeds | Runs agree; the old R-hat rule must be replaced first | **[proposed]** |
 | 4 | Mock quasar, then TNG and the corrected AGN host | None: independent starts | As rung 3, within 10 h | later |
 
@@ -83,10 +83,11 @@ Today's sampler ("linear") against the change ("log"), same seeds, stop at the f
 ## Later (not now)
 
 - **Paused:** warmup readiness check, the funnel comparison, quasar warmup rerun, SBC.
-- **Explore, then sample (user, 2026-12-22): [proposed]** once the temperature ladder has done its job, spend the rest of
-  the run on many chains at the real posterior (β = 1), started from its well-spaced cold draws, with the same frozen
-  kernel. On TNG only 1 of 98 temperatures samples the posterior. It gives R-hat within one run, but cannot reveal
-  solutions the ladder missed. First check: chain mixing without swaps, on a saved TNG run (`run_fixed_beta`).
+- **Explore, then sample (user, 2026-12-22): [proposed]** after the ladder, spend the rest of the run on many chains at
+  β = 1 with the same frozen kernel (on TNG only 1 of 98 temperatures samples the posterior). Gives R-hat within one run,
+  not missed solutions. First check: chain mixing without swaps, on a saved TNG run (`run_fixed_beta`).
+- **Starts from the inverted emulator (user, 2026-12-22): [proposed]** replace the flat dynesty starts by reading each
+  pixel's colours back through the emulator's tables. [Design note](emulator_inverse_init.md) out for review, nothing run.
 - **One fit per galaxy (user, 2026-12-22):** repeated fits validate the method on mocks, never part of the product.
 - **Slice moves:** off since 2026-11-19 to isolate the HMC kernel, untested with it. Test alone against M1 if large-scale
   values stay slow, along directions the metric has learned, not hand-chosen patterns (user, 2026-12-22).

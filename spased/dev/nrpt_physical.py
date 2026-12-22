@@ -506,7 +506,7 @@ class _Metrics:
     batch (timed in ``transfer_seconds``)."""
 
     def __init__(self, space, s, betas, slot_rung, sources, verbose=True, fallback=None):
-        from tqdm.auto import tqdm
+        from ..utils.progress import tqdm
         from .scalable_metric import build_structured_metric
         self.space, self.s = space, s
         st = space["metric_parts"]["structure"]
@@ -1309,7 +1309,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     match, except the storage settings and ``n_production``: a larger one extends a finished run). ``time_budget``
     seconds for this call; ``stop_after_sweeps`` (testing) stops after that many sweeps.
     Returns the state dict (``status`` "done" / "stopped", ``rounds``, ``prod``, ``betas`` ...)."""
-    from tqdm.auto import tqdm
+    from ..utils.progress import tqdm
     from .smc_mutation import _space, pretune_update, pilot_step_limit, limit_step_distribution
     from .regional.jax_pt import _first_ladder, _respace_ladder, _nearest_slots
     s = settings or NRPTSettings()
@@ -2336,7 +2336,7 @@ def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, 
     Returns {"rung", "beta", "build_rung", "build_beta", "source": ("moments", (c, C_a)), "dist", "pilot": per-draw
     records, "eps_max",
     "L_max", "eps_max_next", "L_max_next", "build_seconds", "pilot_seconds", "digest"}."""
-    from tqdm.auto import tqdm
+    from ..utils.progress import tqdm
     from .smc_mutation import _space, pretune_update, pilot_step_limit, limit_step_distribution
     s = _run_settings(st)
     if st.get("status") != "done":
@@ -2458,7 +2458,7 @@ def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=
     ``kernel`` (2026-12-10): a :func:`rebuild_rung_kernel` result used instead of the frozen kernel (every chain at
     its rung). The random streams do not depend on the kernel: the same seed gives both arms common random numbers.
     Returns the record dict (``status`` "done" / "stopped")."""
-    from tqdm.auto import tqdm
+    from ..utils.progress import tqdm
     from .smc_mutation import _space
     s = _run_settings(st)
     if st.get("status") != "done":

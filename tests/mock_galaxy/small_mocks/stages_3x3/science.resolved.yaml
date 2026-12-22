@@ -1,0 +1,15 @@
+# evaluated science settings (from the notebook; a record, not an input)
+analysis: image
+integrated_error_floor: 0.02
+integrated_prior_mapping:
+  logmass: 'TopHat({''mini'': 8, ''maxi'': 13})'
+report_quantities:
+- log_mass_formed
+- mw_age
+- tau
+- logzsol
+- dust2
+report_fields:
+- logmass
+- tage
+- dust2

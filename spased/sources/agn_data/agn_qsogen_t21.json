@@ -1,0 +1,99 @@
+{
+  "created": "2026-12-22T13:05:01+00:00",
+  "file": "agn_qsogen_t21.npz",
+  "meta": {
+    "citation": "Temple, Hewett & Banerji 2021, MNRAS 508, 737 (2021MNRAS.508..737T)",
+    "constants": {
+      "R_V": 3.1,
+      "bb_wnorm": 20000.0,
+      "dip_windows": [
+        [
+          4930.0,
+          5030.0
+        ],
+        [
+          1150.0,
+          1200.0
+        ]
+      ],
+      "halpha_window": [
+        6000.0,
+        7000.0
+      ],
+      "hc_over_k": 143877740.0,
+      "lya_edge": 1350.0,
+      "type_caps": [
+        3.0,
+        2.0
+      ],
+      "wavnrm_continuum": 5500.0,
+      "wavnrm_lines": 5500.0,
+      "z_min": 0.005
+    },
+    "content_hash": "e43a95cec4b3df9203aec8aec6b94a17585c59fbfe2cc331e4ba864fc603e444",
+    "licence": "MIT License\n\nCopyright (c) 2021 Matthew J. Temple\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nPublications which make use of this code should reference\n[Temple, Hewett & Banerji (2021)](https://ui.adsabs.harvard.edu/abs/2021MNRAS.508..737T).\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
+    "method_defaults": {
+      "add_blackbody": {
+        "wnorm": 20000.0
+      },
+      "add_emission_lines": {
+        "wavnrm": 5500.0,
+        "wmax": 7000.0,
+        "wmin": 6000.0
+      },
+      "redden_spectrum": {
+        "R": 3.1
+      },
+      "set_continuum": {
+        "flxnrm": 1.0,
+        "wavnrm": 5500.0
+      }
+    },
+    "params": {
+      "bbnorm": 3.961,
+      "benorm": -27.0,
+      "beslope": 0.183,
+      "fragal": 0.244,
+      "gplind": 0.684,
+      "lylim": 912.0,
+      "plbrk1": 3880.0,
+      "plbrk3": 1200.0,
+      "plslp1": -0.349,
+      "plslp2": 0.593,
+      "plstep": -1.0,
+      "scal_emline": -0.9936,
+      "scal_halpha": 1.0,
+      "scal_lya": 1.0,
+      "scal_nlr": 1.0,
+      "tbb": 1243.6
+    },
+    "schema": {
+      "name": "qsogen_t21",
+      "version": 1
+    },
+    "source": {
+      "code": "builders.agn.build_qsogen_table",
+      "commit": "d2f9abf1ad23c489da8857f7e3c1bca862105d22",
+      "dirty": true,
+      "repository": "https://github.com/MJTemple/qsogen",
+      "sha256": {
+        "LICENSE.md": "fc3c7689c4bb0f50e100f4535663877aa2703cc95977e5f4f7050832d2881576",
+        "config.py": "5e7812c6b6449c9aa0eb18335d6a3c81a65f56ccdcd0dba3330ec7b7aaf22688",
+        "pl_ext_comp_03.sph": "d7057949f3a8bc4da80513f67791da752a39daa4dbe1a1459e8f39cd339921bc",
+        "qsosed.py": "f00041c21c5b286333d745bde152fd82f1a9de6124f36904800bcab7af241075",
+        "qsosed_emlines_20210625.dat": "811f0c8ee2e57752fcb0fd4685fc5f57a6220f262a1abd7cf2fec0655cbb21a0"
+      }
+    },
+    "units": {
+      "ext_e": "E(lambda - V) / E(B - V)",
+      "lumval": "M_i (SDSS absolute i, z = 2 convention) at zlum",
+      "median, continuum, peaky, windy, narrow": "F_lambda, arbitrary common normalisation (QSOGen templates)",
+      "wave": "AA, rest frame"
+    },
+    "upstream_flags": {
+      "bcnorm": false,
+      "gflag": true,
+      "lyForest": true
+    }
+  }
+}

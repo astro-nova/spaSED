@@ -310,8 +310,8 @@ def run_nested(model1, observations1, sps, nlive=500, dlogz=0.1, maxcall=None, b
     bar = None
     if verbose:
         try:
-            from tqdm.auto import tqdm
-            bar = tqdm(desc="stage 2: nested sampling (likelihood calls)", unit=" calls")
+            from ..utils.progress import tqdm
+            bar = tqdm(desc="stage 2: nested sampling", unit=" calls")
         except ImportError:
             pass
     reason, ncall, delta, it = "dlogz", 0, np.inf, 0
@@ -321,9 +321,7 @@ def run_nested(model1, observations1, sps, nlive=500, dlogz=0.1, maxcall=None, b
         delta = float(res.delta_logz)
         if bar is not None:
             bar.update(nc)
-            bar.set_postfix(refresh=False, remaining_dlogz=f"{delta:.3g}",
-                            target=f"{float(dlogz):g}",
-                            elapsed=f"{(time.time() - t0) / 60:.1f} min")
+            bar.set_postfix_str(f"dlogz {delta:.3g}, stops at {float(dlogz):g}", refresh=False)
         if time_budget is not None and time.time() - t0 > float(time_budget):
             reason = "time_budget"
             break
@@ -556,9 +554,9 @@ def fit_amplitudes(model, observations, sps, thetas, spatial_priors=None, maxite
     bar = None
     if progress:
         try:
-            from tqdm.auto import tqdm
+            from ..utils.progress import tqdm
             bar = tqdm(total=len(thetas), unit=" start",
-                       desc=f"{desc} ({len(thetas)} start(s); the first call compiles)")
+                       desc=desc)
         except ImportError:
             pass
     out, lnps, outcomes = [], [], []

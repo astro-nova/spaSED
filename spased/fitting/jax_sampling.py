@@ -17,7 +17,7 @@ import jax.numpy as jnp
 import blackjax
 
 try:
-    from tqdm.auto import tqdm as _tqdm
+    from ..utils.progress import tqdm as _tqdm
     HAS_TQDM = True
 except ImportError:
     HAS_TQDM = False
