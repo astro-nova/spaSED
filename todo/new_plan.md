@@ -23,25 +23,23 @@ evidence of wrong answers: that rule scores four *correct* runs with a correlati
 states are those with the smallest τ. One frozen metric and step distribution per temperature cannot suit all of them:
 11–15% of cold transitions diverge, and 5 of 6 runs froze a poor cold kernel. Whether this causes the disagreement is open.
 
-**What the toy funnel could not tell us. [observed]** Its curvature varied only ~6-fold in a common metric, so it was a
-weak test of this failure.
-
 ## Active question
 
-**Does sampling the SFH times in log (ln tage, ln τ) make independent mock-galaxy runs agree? [proposed]**
+**Does sampling the SFH times in log (ln tage, ln τ) make independent mock-galaxy runs agree?** Accepted tentatively, for
+this test only (user, 2026-12-22).
 
-- **Why.** SFR depends on tage/τ, and light on fractional age. In linear Gyr the same fractional change is a tiny step at
-  small τ or young age and a large one elsewhere. In log, the ratio is a straight line that the metric can follow.
-- **Evidence so far. [observed, CPU]** On the 3 × 3 mock with FSPS spectra and spaSED's HMC kernel (no tempering, one noise
-  draw), linear coordinates leave 19–42% of chains stuck even at small steps. Log ones leave none at step 0.05, with no
-  divergences. The curvature spread falls from 173× to 14×. Log τ alone does most of this; log age removes the rest.
-  Accuracy and efficiency are not measured yet ([numbers](../scripts/archive/coordinate_proxy/README.md)).
-- **Tried before?** No. The history lists log time scales as an untested candidate (2026-11-18).
-- **What changes.** Sampling coordinates only. Priors stay uniform in Gyr through the exact Jacobian. The continuity prior
-  stays in Gyr. Both prior boxes stay axis-aligned, so the reflections are unchanged.
-- **How.** Components declare the coordinate beside the parameter (as `Parameter.amplitude` does now), so it applies to
-  every image. **Built in `spased/dev` (user, 2026-12-22):** `Parameter(coordinate="log")` on the delayed-τ SFH, used with
-  `NRPTSettings(coordinates="declared")`. The default chain is bitwise unchanged and saved fingerprints stay valid.
+- **Why.** Light depends on fractional age, so the same step in Gyr is tiny for old stars and large for young ones. Dust
+  stays linear: `dust2` is an optical depth, so it is already the log of the flux.
+- **What changes.** Sampling coordinates only, through the exact Jacobian. Priors and continuity stay in Gyr.
+- **How.** `Parameter(coordinate="log")` on the delayed-τ SFH, used with `NRPTSettings(coordinates="declared")`, in
+  `spased/dev`. Not in `spased/inference`.
+
+**Running since 2026-12-22, about 14:30.** Read these first:
+
+| Run | Where | When it is done |
+|---|---|---|
+| 3 × 3, new ladder, 16,384 sweeps | user's Mac | `python scripts/small_mocks.py 3x3 --report` |
+| 18 × 18, log and new ladder, 8,192 sweeps, the old starts and seeds | server (command given; start not confirmed) | in `tests/mock_galaxy`: `python reproducibility.py --arm log --sweeps 8192` |
 
 ## Test ladder
 
@@ -50,42 +48,30 @@ Today's sampler ("linear") against the change ("log"), same seeds, stop at the f
 
 | # | Scene | Reference | Pass | Status |
 |---|---|---|---|---|
-| 1 | One zone (5 parameters): `small_mocks.py one` | Gradient-free population sampler (agrees with dynesty here) | All four runs match the reference to ±0.1 in probability at 3σ | **Log passes; linear unresolved (too slow). [observed 2026-12-22]** ~7× the effective draws in the same time |
-| 2 | 3 × 3 at 0.6″ (29 parameters): `small_mocks.py 3x3` | The same, started on both sides of the metallicity valley's neck (log Z ≈ −0.7): 2–3% lies beyond it | As rung 1, that share included | **[authorized]**, server |
-| 3 | Mock galaxy, 18 × 18 | None: two starts × two seeds | Runs agree; the old R-hat rule must be replaced first | **[proposed]** |
+| 1 | One zone (5 parameters): `small_mocks.py one` | Gradient-free population sampler (agrees with dynesty here) | All four runs match the reference to ±0.1 in probability at 3σ | **Log passes with the old and the new ladder; linear unresolved (too slow). [observed 2026-12-22]** ~7× the effective draws in the same time |
+| 2 | 3 × 3 at 0.6″ (29 parameters): `small_mocks.py 3x3` | The same, started on both sides of the metallicity valley's neck (log Z ≈ −0.7): 2–3% lies beyond it | As rung 1, that share included | **Log unresolved: 40 of 48 ok, none wrong, two dust means too imprecise; ~4× linear's effective draws in the same time. [observed]** Longer run going |
+| 3 | Mock galaxy, 18 × 18: `repeat_runs.py run --arm log` | None: two starts × two seeds | Runs agree; the old R-hat rule must be replaced first | **[authorized]**, ahead of rung 2 because the GPU was idle. Void if rung 2 shows a bias |
 | 4 | Mock quasar, then TNG and the corrected AGN host | None: independent starts | As rung 3, within 10 h | later |
 
-- **Both arms pass at 1–2:** likely. In short local 3 × 3 trials the ladder ran without cold failures in either arm. It then
-  shows only that log is correct, and rung 3 decides whether it helps.
-- **Fails at 1 or 2:** a bug, or a local kernel problem small enough to debug. Fix it there.
-- **Passes 1–2, fails 3:** the difficulty comes with size or coupling. If many transitions still fail numerically, the step
-  size is the next suspect, otherwise the metric (both below).
-- **Passes 3 and still misses the truth:** the posterior is degenerate. That is a science question about priors and bands.
+**Check first: a possible shared bias at rung 2.** All four 3 × 3 log runs lean the same way (mean `logmass` 0.52–0.56 below
+the reference's median, `tage` centre − rest 0.46–0.47; 0.50 is right). The rule judges runs one by one and cannot see it.
+**[proposed]** an "all four together" line in the report. If the new runs lean too, find the cause before trusting rung 3.
 
-## After the log result [proposed]
+**Ladder collapse, fixed in dev.** Warmup rounds of 2–4 sweeps could shrink the ladder until it lost its link to the prior.
+Rounds now have at least 32 sweeps (user). Confirmed on one zone (weakest swap link 0.47–0.50 in all four runs); check it
+in the runs above, then copy it to `spased/inference`.
 
-1. **Which step rule: current, capped or retry? Unresolved (user, 2026-12-22).** Capped limits the step to what stiff states
-   tolerate. Retry repeats a rejected move with the capped step. In the replay retry moved ~1.9× further per leap than
-   capped overall, but about half as far in stiff states. No resolved effective samples per hour exist for either.
-   - **Test:** all three on the 3 × 3 scene, in the coordinates chosen above, same seeds, production extended until τ
-     resolves. `reduced_arms.py` runs only current and capped, so retry has to be added.
-   - **Score:** effective samples per hour of the slowest summary (production time and total time), among rules that agree
-     with dynesty. Adaptive steps stay dropped: they fail in the stiff states.
-2. **Metric: learn the broad gradients too (M3),** if few transitions fail but runs still disagree. The current metric (M1)
-   measures how the galaxy-wide values vary from warmup samples, but calculates gradients from the model's local
-   sensitivity. M3 also measures broad gradients, as cosine patterns (the continuity prior's own modes).
-   - **Check first:** on the saved TNG runs and the log mock-galaxy runs, compare each pattern's variation in the samples
-     with M1's, from broad to fine until they agree. The number of patterns comes from this, not a fixed six. A match
-     pauses M3 for those scenes only.
-   - **Then compare** M1 against M3, both with a better galaxy-wide estimate: pool the band's rungs and shrink towards the
-     curvature (now one chain's 256 correlated sweeps). If only galaxy-wide values are slow, test that estimate alone.
+## What rung 3 decides [proposed]
 
-**Rung 2 so far. [observed 2026-12-22]** Log: 40 of 48 checks ok, none wrong, the two dust means still too imprecise; ~4× the
-effective draws of linear in the same time. Linear: none wrong, mostly unresolved. Next: log to 8,192 sweeps.
+| Result at 18 × 18 | Next |
+|---|---|
+| Few failed cold moves (linear: 11–15% divergences, 8–61% at the reflection cap), runs agree | Rung 4. Step sizes are not needed |
+| Many failed moves | Step rule: current, capped or retry, on the 3 × 3 scene by effective samples per hour. Capped and retry refuse log coordinates today, so that comes first |
+| Few failed moves, runs disagree or are very slow | Metric: M3, which also learns broad gradients. First compare each pattern's variation in the samples with M1's, and test a better galaxy-wide estimate alone |
+| Runs agree and miss the truth | The posterior is degenerate: a science question about priors and bands |
 
-**Ladder collapse, fixed in dev. [observed]** Warmup rounds of 2–4 sweeps resized the ladder from one or two swaps per pair; 6 of 8
-one-zone runs fell to ≤ 6 temperatures and one lost its link to the prior. Rounds now have at least 32 sweeps (user): no
-collapse in 18 trial seeds. To confirm at full length: `small_mocks.py one --arms log-ladder`. Not yet in `spased/inference`.
+**Watch:** log seed 3 diverged more than the others on both small scenes (8.3% and 4.9%), and again with the
+new ladder (8.7%, one zone). In the first run its pilot had chosen larger steps. If 18 × 18 shows it too, make the pilot's choice more reliable before adding a step rule.
 
 ## Later (not now)
 

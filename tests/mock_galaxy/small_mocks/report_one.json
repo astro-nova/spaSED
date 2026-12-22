@@ -1,7 +1,8 @@
 {
  "verdicts": {
   "linear": "UNRESOLVED",
-  "log": "PASSES"
+  "log": "PASSES",
+  "log-ladder": "PASSES"
  },
  "failures_at_coldest": {
   "linear": [
@@ -15,6 +16,12 @@
    0.0,
    0.083984375,
    0.000244140625
+  ],
+  "log-ladder": [
+   0.0,
+   0.0,
+   0.087890625,
+   0.0
   ]
  },
  "sweeps": 4096,

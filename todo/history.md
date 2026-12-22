@@ -9041,3 +9041,42 @@ keys: source=mock-galaxy · approach=nrpt,hmc,diagnostics · kind=result,code,de
   "log-ladder" and prints the weakest swap link. The pipeline copy `spased/inference/nrpt.py` is unchanged.
 - [observed, local, one zone, warmups shortened to 7-8 rounds] Minimum 32: 18 seeds, never below 9 temperatures, weakest link
   0.23-0.44. Minimum 2: 1 of 4 seeds lost the first link.
+
+### 2026-12-22 · 3 × 3 log runs lean the same way; 18 × 18 log runs prepared; dust stays linear
+keys: source=mock-galaxy · approach=nrpt,hmc,diagnostics · kind=result,design,decision,code
+
+- [observed, from the 3 × 3 report above] The four log runs sit on the same side of the reference's median: mean logmass 0.53 /
+  0.56 / 0.56 / 0.52 below it, centre tage 0.53 / 0.54 / 0.56 / 0.52, tage centre - rest 0.47 / 0.46 / 0.47 / 0.46. Largest z 3.9
+  against a limit of 4.3; reference error up to 0.016. The linear runs do not show it but are too noisy to exclude it.
+- [reading] The pass rule judges runs one by one, so a small bias shared by all four could pass. One fluctuation of correlated
+  summaries, an error of the reference, or a bias of log: open. [proposed] test the four runs together in the report.
+- [reading] The unresolved entries (mean and centre dust2, in all four seeds at once) point to the check that pools the seeds: the
+  correlation time still grows with the batch length. The slowest summary is tau or the share beyond the neck, not dust.
+- [design, user's question] Log sampling for dust2? No: it is an optical depth, ln F = ln M - k dust2, so equal steps already
+  change the colours equally and the mass-dust degeneracy is straight. In log the step's effect grows with dust2 (20x from 0.1
+  to 2) and dust-free pixels sit at -infinity. A log prior or log continuity would be a science choice. Not tested.
+- [decision, user] Log tage / tau accepted tentatively, to run on the 18 × 18 mock on the server. It goes ahead of rung 2 because
+  the GPU was idle; void if rung 2 shows a real bias.
+- [code] `repeat_runs.py --arm log --sweeps N` and `reproducibility.py --arm log --sweeps N`: the starts and seeds of the four
+  linear runs, log coordinates, warmup rounds of at least 32 sweeps, no readiness check. Two changes against the linear runs
+  (coordinate and ladder), so not a clean comparison of either. A model saved before `Parameter.coordinate` existed declares
+  nothing and is refused; the script copies the declarations from `fit_setup`. The other arms are pinned to the old rounds.
+- [observed, local rehearsal, CPU, 18 × 18, shortened warmup] An old-style save is sampled in log tage and tau, finishes, and a
+  finished run extends (6 -> 10 sweeps). GPU speed and memory with log not measured; estimate 0.8-0.9 h per run.
+- [code] `small_mocks.py --seeds`: one process per seed, side by side on a CPU, then `--report`.
+- [running] One zone and 3 × 3 (16,384 sweeps) with the arm "log-ladder" on the user's Mac; the 18 × 18 command was given for the
+  server, start not confirmed.
+- [note] Generated files (`tests/mock_*/data`, `small_mocks/`, `init_comparison/stages/`, the QSOGen table) are tracked in git and
+  blocked the server's pull. Ten server copies were to move to `~/work/liza/pull_backup_20261222`; compare them with the pulled
+  ones before deleting, and stop tracking generated files in the cleanup. Scratch output goes to `tests/misc/` (ignored).
+
+### 2026-12-22 · One-zone mock with warmup rounds of at least 32 sweeps: passes, the ladder holds
+keys: source=mock-galaxy · approach=nrpt,hmc,diagnostics · kind=result
+
+- [observed, user's Mac, `small_mocks.py one --arms log-ladder`, 4,096 sweeps, 4 seeds] PASSES, 20 of 20 entries ok, largest z 2.1.
+  12 temperatures in every run, weakest swap link 0.47-0.50, 112-125 round trips. Seed 2, which lost its link to the prior with
+  the old rounds (link 0.00, no round trips), has 0.47 and 112. No common lean between the seeds on this scene.
+- [observed] Seed 3 diverges in 8.7% of the coldest sweeps, the others in none: as with the old rounds (8.3%), so it follows this
+  seed and start and not the length of the early rounds. Its pilot's steps were not checked in this run.
+- [observed] 897-1,372 effective draws for the slowest summary. The time per draw does not compare with the earlier runs: eight
+  processes shared the CPU.
