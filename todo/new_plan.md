@@ -24,21 +24,26 @@ at 18 × 18, where the runs could share an error.
 
 ## Active question
 
-**Does the dust prior cause the shared miss? [proposed]** It reopens the 2026-12-18 decision to stop explaining this galaxy: the runs
+**Does the dust prior cause the shared miss?** It reopens the 2026-12-18 decision to stop explaining this galaxy: the runs
 disagreed then and agree now.
 
 - **Why. [hypothesis]** Pixel-scale dust is barely constrained, so the prior fills it with roughness, and a rough map cannot
   stay near the floor at 0. Its mean rises and metallicity falls to keep the colours.
 - **Prior alone. [observed]** ln probability of the true map's mean `dust2` (0.15) relative to 0.8: −227 at continuity width 0.5
   (now), −119 at 0.3, −8 at 0.1. Not shown: that this moves `logzsol`; much of it may come from the faint outskirts.
-- **Test. [proposed]** The 18 × 18 fit with the `dust2` width 0.1 and nothing else changed, one run per start, ~1.3 h GPU. The width
-  is a diagnosis, checked against the truth, not a setting to adopt.
+- **Built (2026-12-22):** `ClippedNormal` and the new `ClippedStudentT` (left and right cut-offs) now have exact prior draws, with or
+  without continuity, so NRPT can use them. A half-Gaussian is the mean placed at the left cut-off.
+- **Test. [authorized]** The 18 × 18 log runs with a half-Student t on `dust2` (centred on and cut at 0, scale 0.3, df 2; continuity
+  width 0.2), nothing else changed: `repeat_runs.py run --arm log-half-t --sweeps 8192 --which 0 1`, one run per start, ~1.3 h. Then
+  `reproducibility.py --arm log-half-t --against log --sweeps 8192` (figure). The log runs are not repeated.
+- **Watch. [observed]** On every pixel such a prior fixes the map's mean almost completely before any data (0.16 ± 0.01; true
+  map 0.15), so recovering this galaxy's mean is no evidence. Judge by `logzsol`, the light-weighted dust and the dusty clump, and by a dustier mock.
 
 | `logzsol` | Next |
 |---|---|
-| Moves towards −0.3, dust drops | The prior is the cause: choose a physical dust prior (Later) |
+| Moves towards −0.3, dust drops | The prior is the cause: settle its form on a dustier mock |
 | Stays near −1.1 | Not dust: fit mocks whose truths are drawn from the prior, which tests the sampler directly |
-| In between | Look at the age and mass widths |
+| In between | Look at the age and mass priors |
 
 ## Test ladder
 
@@ -60,10 +65,8 @@ runs, and neither occurs here. They reopen if the quasar or a real image shows e
 
 ## Later (not now)
 
-- **A physical dust prior (user, 2026-12-22): [proposed]** uniform 0–8 is unreasonable; user suggests a Gaussian or Student t at
-  0.3 ± 0.3 with long tails. Open: on every pixel (its pull grows with the pixel count) or on the map's mean with a narrower
-  continuity width; later, dust tied to stellar mass. Exact prior draws need new code. Both mocks have dust near 0.3, so also
-  test a much dustier one.
+- **Dust prior, further forms: [proposed]** a galaxy-wide level that is itself free, with pixels spread around it, so that the
+  prior's pull does not grow with the pixel count; dust tied to stellar mass, so that it fades where the stars do.
 - **Paused:** warmup readiness check, the funnel comparison, quasar warmup rerun, SBC.
 - **Explore, then sample (user, 2026-12-22): [proposed]** after the ladder, spend the rest of the run on many chains at
   β = 1 with the same frozen kernel (on TNG only 1 of 98 temperatures samples the posterior). Gives R-hat within one run,

@@ -9130,3 +9130,38 @@ keys: source=mock-galaxy · approach=priors · kind=result,design,correction
 - [user] Dust should be ~0 where there is no galaxy, and uniform 0-8 is unreasonable; suggests a Gaussian or Student t at 0.3 +- 0.3 with
   long tails. [agent] On every pixel its pull grows with the pixel count; on the map's mean it counts once but needs a narrower
   continuity width. Exact prior draws cover only flat priors with continuity. The mocks' dust (0.36, 0.3) would flatter it.
+
+### 2026-12-22 · Clipped Gaussian and Student t priors with exact draws (coupling from the past)
+keys: source=mock-galaxy,toy · approach=priors,nrpt · kind=code,result,decision
+
+- [decision, user] No width 0.1 test: ~0.2 (in dust2) is reasonable, and the flat 0-8 prior is the larger problem. Support Gaussian and Student t
+  priors with left and right cut-offs, so that e.g. a half-Gaussian peaking at 0 is possible.
+- [code] `priors.ClippedStudentT(mean, scale, df, mini, maxi)`; `ClippedNormal` existed. `fitting/prior_draws.py`: exact joint draws now cover
+  both, shared or on maps, with or without a ContinuityPrior (finite cut-offs, the same prior in every pixel under continuity). Maps
+  use coupling from the past (Propp & Wilson 1996): two maps started at the cut-offs and updated with the same random numbers
+  stay ordered, and once they meet the start is forgotten. Rejection, used for flat priors, fails near a hard edge on large maps.
+- [code] The metric gets their curvature (`priors.prior_pixel_precision`) in `dev/smc_mutation.py` and `inference/target.py`; uniform
+  priors give the same values as before. Not dev-first: the draws are shared code, and the pipeline would otherwise accept
+  these priors with a metric that ignores them.
+- [observed, local] Draws match direct integration (two pixels, 4 cases, one with df 1) and rejection (4 x 3 map); HMC at beta 0 leaves
+  them unchanged on the toy scene; a short NRPT run on it finishes. One draw takes 4-35 ms at 18 x 18 and 28-280 ms at 80 x 80 (slowest:
+  Student t), once per sweep. Tests: `tests/test_clipped_priors.py`.
+- [observed, local] Suite: all pass except `test_scene_structure_on_the_toy_scene` (known since 2026-12-20). The end-to-end workflow
+  test did not finish in 5 minutes, as before: not verified.
+- [observed, prior draws, 18 x 18, width 0.2, spread 0.3, `tests/misc/dust_prior_options.py`] Map mean, 16-84%: flat 0-8 (width 0.5) 2.1-5.9;
+  Gaussian or t (df 3) at 0.3: 0.29-0.32; half-Gaussian or half-t at 0: 0.15-0.17. True map 0.15.
+- [reading] Set on every pixel, the prior all but fixes the map's mean, and the true mean happens to match the half-Gaussian's, so
+  recovering it here is no evidence. At this width the tails hardly matter in the draws (99% of pixels below 0.40 for both
+  half-priors, clump 0.95).
+
+### 2026-12-22 · Arm log-half-t: the 18 × 18 mock with a half-Student t dust prior, prepared
+keys: source=mock-galaxy · approach=priors,nrpt · kind=decision,code
+
+- [decision, user] Test a long-tailed Student t on dust2, centred on and cut at 0, against the finished log runs, which are not repeated.
+  Scale 0.3 from the user; df 2 is the agent's proposal, the shape of Prospector-alpha's Student t; width 0.2 from the user.
+- [code] `fit_setup.DUST_PRIORS`; `repeat_runs.py --arm log-half-t` swaps dust2's prior and continuity width inside the saved stage-1
+  model (same emulator, starts, seeds, sampler settings); `--which` takes several runs. `reproducibility.py --against ARM` draws both
+  arms and the truth. With two of the four prescribed runs its G4 verdict is withheld by design; the table still prints.
+- [observed, local rehearsal, 18 × 18, 24 sweeps, scratch copy] Both arms run and are reported; the old arm's files are unchanged. The sampler's log
+  prior matches a hand calculation in both arms (difference between two states -249.254 and -1832.256), the likelihood is the same.
+- [running] Command given to the user for the server; start not confirmed.

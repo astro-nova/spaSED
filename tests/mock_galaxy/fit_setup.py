@@ -27,6 +27,9 @@ PRIORS = {
 MAPS = ("logmass", "tage", "dust2")
 SHARED_FREE = ("tau", "logzsol")
 CONTINUITY = {"logmass": 1.0, "tage": 1.0, "dust2": 0.5}
+# another prior for the dust map, by name: (class name, its parameters, continuity width). The half-Student t (user,
+# 2026-12-22): centred on and cut at 0, long tails; scale 0.3 the user's, df 2 as Prospector-alpha's Student t
+DUST_PRIORS = {"half-t": ("ClippedStudentT", dict(mean=0.0, scale=0.3, df=2.0, mini=0.0, maxi=8.0), 0.2)}
 INIT = {"logmass": 6.0, "tage": 0.5, "dust2": 0.3, "tau": 1.0, "logzsol": -0.5}   # fractions / values; see below
 
 

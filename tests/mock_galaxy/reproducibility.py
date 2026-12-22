@@ -2,6 +2,7 @@
 ``repeat_runs.py``) recover the same posterior? One pasteable printout.
 
     python reproducibility.py                  # every finished run in fitting_repeat/
+    python reproducibility.py --arm log-half-t --against log --sweeps 8192     # also a figure of both arms and the truth
 
 Criterion (user + reviewer 2026-12-18; Vehtari et al. 2021): per predefined summary, R-hat = max(rank-normalised
 split-R-hat, folded split-R-hat) over the four runs (``spased.fitting.diagnostics.split_rhat``), threshold 1.01,
@@ -35,6 +36,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from repeat_runs import ARMS  # noqa: E402
 RHAT_MAX = 1.01                     # Vehtari et al. (2021), adopted by the user 2026-12-18
 
 
@@ -103,13 +105,46 @@ def kernel_quarters(st):
             f"(quarters {f(cap)}), energy div {ed.mean():.3f} (quarters {f(ed)})")
 
 
+def figure(arms, truth, path):
+    """Every summary of every run, one arm above the other: median, 16-84% (thick) and 2.5-97.5% (thin); the truth."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    colors, ink, soft = ("#257de0", "#f47230"), "#191919", "#666666"
+    plt.rcParams.update({"font.size": 9, "text.color": ink, "xtick.color": soft, "axes.edgecolor": "#d8d8d8"})
+    names = [n for n in arms[0][1][0]["vals"]]
+    fig, axes = plt.subplots(4, 4, figsize=(13, 8.5), layout="constrained")
+    for ax, nm in zip(axes.flat, names):
+        y, ticks = 0, []
+        for (arm, runs), col in zip(arms, colors):
+            for r in runs:
+                q = np.percentile(np.asarray(r["vals"][nm], float), [2.5, 16, 50, 84, 97.5])
+                ax.plot(q[[0, 4]], [y, y], color=col, lw=1)
+                ax.plot(q[[1, 3]], [y, y], color=col, lw=4, solid_capstyle="round", label=arm if r is runs[0] else None)
+                ax.plot(q[2], y, "o", ms=5, color="white", mec=col, mew=1.5, zorder=3)
+                ticks.append((y, r["name"])); y -= 1
+            y -= 0.6
+        if nm in truth:
+            ax.axvline(truth[nm], color=ink, lw=1.2, ls="--", label="truth")
+        ax.set_yticks([t for t, _ in ticks], [n for _, n in ticks], fontsize=7, color=soft)
+        ax.set_title(nm, loc="left", fontsize=10)
+        ax.spines[["top", "right"]].set_visible(False)
+    h, l = axes.flat[0].get_legend_handles_labels()
+    fig.legend(h, l, loc="outside upper right", ncols=3, frameon=False)
+    fig.suptitle("Mock galaxy 18 x 18: posterior of each run (median, 68% and 95%)", x=0.01, ha="left")
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+    print(f"figure: {path}")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--workdir", default=str(HERE / "fitting_repeat"))
-    p.add_argument("--arm", default="none", choices=["none", "capped", "retry", "log"],
+    p.add_argument("--arm", default="none", choices=ARMS,
                    help="which arm's four runs (repeat_runs.py --arm; design § 5.3)")
     p.add_argument("--sweeps", type=int, default=4096, help="as given to repeat_runs.py")
     p.add_argument("--seed-offset", type=int, default=0, help="as given to repeat_runs.py")
+    p.add_argument("--against", default=None, choices=ARMS, help="a second arm of the same length to draw beside this one")
     a = p.parse_args()
     from astropy.io import fits
     from spased.fitting import load_result
@@ -118,7 +153,7 @@ def main():
     from spased.dev import nrpt_physical as nr
     import generate_mock as gm
     from compare_arms import REPORT, regions, spatial_quantities
-    from repeat_runs import settings as run_settings
+    from repeat_runs import settings as run_settings, run_path
 
     wd = Path(a.workdir)
     side = json.loads((wd / "repeat_runs.json").read_text())
@@ -128,34 +163,38 @@ def main():
     reg = regions(gm, geo, ny, nx)
     qs = resolve_quantities(model, REPORT, verbose=False)
 
-    runs = []
-    for r in side["runs"]:
-        r = dict(r, seed=int(r["seed"]) + int(a.seed_offset))
-        path = wd / f"nrpt_start{r['start']}_seed{r['seed']}{'' if a.arm == 'none' else '_' + a.arm}.pkl"
-        if not path.exists():
-            print(f"missing: {path.name}")
-            continue
-        st = nr.load_checkpoint(str(path))
-        want = run_settings(r["seed"], a.arm, a.sweeps)
-        same = (st.get("version") == nr.VERSION and nr._without_recording(nr._with_defaults(st["settings"]))
-                == nr._without_recording(want.to_dict()))
-        if not same:
-            print(f"other driver version or settings: {path.name} ({st.get('version')}): not this arm's run")
-            continue
-        if st["status"] != "done":
-            print(f"not finished: {path.name} ({st['status']}, {st['phase']})")
-            continue
-        if len(st["prod"]["V"]) != int(want.n_production):
-            print(f"production length {len(st['prod']['V'])} != {want.n_production}: {path.name}")
-            continue
-        P = st["prod"]
-        X = np.asarray(np.stack(P["cold"]), np.float64)
-        sw = np.asarray(P.get("cold_sweep", np.arange(len(X))), int)
-        vals = dict(zip(REPORT, evaluate_quantities(model, qs, X).T))
-        vals.update(spatial_quantities(batch_fields(model, X), reg))
-        vals["chi2 (common scale)"] = side["starts"][str(r["start"])]["chi2_ref"] - 2 * np.stack(P["V"])[:, -1][sw]
-        runs.append(dict(name=f"s{r['start']}/seed{r['seed']}", st=st, rep=nr.nrpt_report(st, None, verbose=False),
-                         vals=vals))
+    def load(arm):
+        runs = []
+        for r in side["runs"]:
+            r = dict(r, seed=int(r["seed"]) + int(a.seed_offset))
+            path = wd / run_path(r["start"], r["seed"], arm).name
+            if not path.exists():
+                print(f"missing: {path.name}")
+                continue
+            st = nr.load_checkpoint(str(path))
+            want = run_settings(r["seed"], arm, a.sweeps)
+            same = (st.get("version") == nr.VERSION and nr._without_recording(nr._with_defaults(st["settings"]))
+                    == nr._without_recording(want.to_dict()))
+            if not same:
+                print(f"other driver version or settings: {path.name} ({st.get('version')}): not this arm's run")
+                continue
+            if st["status"] != "done":
+                print(f"not finished: {path.name} ({st['status']}, {st['phase']})")
+                continue
+            if len(st["prod"]["V"]) != int(want.n_production):
+                print(f"production length {len(st['prod']['V'])} != {want.n_production}: {path.name}")
+                continue
+            P = st["prod"]
+            X = np.asarray(np.stack(P["cold"]), np.float64)
+            sw = np.asarray(P.get("cold_sweep", np.arange(len(X))), int)
+            vals = dict(zip(REPORT, evaluate_quantities(model, qs, X).T))
+            vals.update(spatial_quantities(batch_fields(model, X), reg))
+            vals["chi2 (common scale)"] = side["starts"][str(r["start"])]["chi2_ref"] - 2 * np.stack(P["V"])[:, -1][sw]
+            runs.append(dict(name=f"s{r['start']}/seed{r['seed']}", st=st, rep=nr.nrpt_report(st, None, verbose=False),
+                             vals=vals))
+        return runs
+
+    runs = load(a.arm)
     if len(runs) < 2:
         print("fewer than two finished runs")
         return
@@ -224,6 +263,10 @@ def main():
     truth = dict(zip(REPORT, evaluate_quantities(true_model, resolve_quantities(true_model, REPORT, verbose=False),
                                                  np.asarray(true_model.theta)[None])[0]))
     truth.update({k: float(v[0]) for k, v in spatial_quantities(tm, reg).items()})
+    if a.against:
+        other = load(a.against)
+        if other:
+            figure([(a.against, other), (a.arm, runs)], truth, wd / f"compare_{a.against}_{a.arm}.png")
     for nm in names:
         if nm in truth:
             X = np.concatenate([np.asarray(r["vals"][nm])[:n] for r in runs])

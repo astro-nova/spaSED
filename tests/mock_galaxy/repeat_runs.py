@@ -24,6 +24,12 @@ rounds of at least 32 sweeps, against the four finished runs (linear). No new ``
 
     python repeat_runs.py run --arm log --sweeps 8192 --cap-hours 4
     python reproducibility.py --arm log --sweeps 8192
+
+Another dust prior (2026-12-22, todo/new_plan.md): the log runs again with dust2's prior and continuity width from
+``fit_setup.DUST_PRIORS`` ("half-t") and nothing else changed. The log runs are not repeated:
+
+    python repeat_runs.py run --arm log-half-t --sweeps 8192 --which 0 1        # one run from each start
+    python reproducibility.py --arm log-half-t --against log --sweeps 8192      # figure and table
 """
 import argparse
 import hashlib
@@ -42,6 +48,8 @@ SRC = HERE / "fitting"
 WD = HERE / "fitting_repeat"
 RUNS = [(0, 1), (1, 3), (0, 2), (1, 4)]                 # (start index, NRPT seed)
 SIDE = WD / "repeat_runs.json"
+DUST_PRIOR = {"log-half-t": "half-t"}                   # arm: its dust prior (fit_setup.DUST_PRIORS)
+ARMS = ["none", "capped", "retry", "log", *DUST_PRIOR]
 
 
 def run_path(start, seed, arm="none"):
@@ -52,10 +60,10 @@ def settings(seed, arm="none", sweeps=4096):
     """Arm A's settings (nbs/02 Fitting.ipynb [N0]) with this run's seed; readiness records only. ``arm``
     (2026-12-18, todo/stiffness_remedy_design.md § 5.3): the step ceiling ("none" = test 1; "capped" / "retry",
     calibration_on_fail "warn": a failed validation is recorded and the run continues); "log": SFH times sampled in log
-    (readiness is not available there). The other arms keep the warmup rounds of test 1 (2, 4, 8 ... sweeps)."""
+    (readiness is not available there), and the same settings for the arms in DUST_PRIOR. The other arms keep the warmup rounds of test 1 (2, 4, 8 ... sweeps)."""
     from spased.dev import nrpt_physical as nr
     extra = ({"min_round_sweeps": 2} if arm == "none" else
-             {"coordinates": "declared", "readiness": "off", "min_round_sweeps": 32} if arm == "log" else
+             {"coordinates": "declared", "readiness": "off", "min_round_sweeps": 32} if arm.startswith("log") else
              {"step_ceiling": arm, "calibration_on_fail": "warn", "min_round_sweeps": 2})
     extra = {"readiness": "diagnostic", **extra}
     return nr.NRPTSettings(n_rounds=10, n_chains_initial=10, max_collisions=100, kind="m1", patch=2, batch_size=16,
@@ -138,20 +146,37 @@ def declare_coordinates(sps):
     assert dict(sps.sampling_coordinates()) == dict(now.sampling_coordinates()) != {}, "no log coordinates declared"
 
 
+def set_dust_prior(model, name):
+    """Give the saved model another dust2 prior and continuity width, in place: nothing else of it can change."""
+    import dataclasses
+    import fit_setup as fs
+    from spased import priors
+    cls, kw, width = fs.DUST_PRIORS[name]
+    new, spec = getattr(priors, cls)(**kw), model.layout.spec("dust2")
+    assert [float(v) for v in new.bounds()] == [float(v) for v in spec.prior.bounds()], "another range than the emulator's"
+    model.layout._specs["dust2"] = dataclasses.replace(spec, prior=new)
+    (cont,) = model.spatial_priors.priors
+    model.spatial_priors = priors.SpatialPriorSet([priors.ContinuityPrior(pixel_sigma={**cont.pixel_sigma, "dust2": width})])
+    print(f"[repeat] dust2 prior: {cls}({', '.join(f'{k}={v:g}' for k, v in kw.items())}), continuity width {width:g} "
+          f"(was {type(spec.prior).__name__}, {float(np.ravel(cont.pixel_sigma['dust2'])[0]):g})")
+
+
 def run(cap_hours, which, arm="none", seed_offset=0, sweeps=4096):
     from spased.fitting import load_result
     from spased.dev import smc_mutation as sm
     from spased.dev import nrpt_physical as nr
     side = json.loads(SIDE.read_text())
     prepared, init = load_result(str(WD), 1), load_result(str(WD), 3)
-    if arm == "log":
+    if arm.startswith("log"):
         declare_coordinates(prepared.model.components)
+    if arm in DUST_PRIOR:
+        set_dust_prior(prepared.model, DUST_PRIOR[arm])
     starts = np.asarray(init.starts, float)
     for i, th in enumerate(starts):
         assert hashlib.sha1(th.tobytes()).hexdigest() == side["starts"][str(i)]["sha"], "stage 3 changed since prepare"
     from spased.utils.progress import tqdm
     t_end = time.time() + 3600 * float(cap_hours)
-    todo = [(st_, sd + int(seed_offset)) for st_, sd in (RUNS if which is None else [RUNS[int(which)]])]
+    todo = [(st_, sd + int(seed_offset)) for st_, sd in (RUNS if which is None else [RUNS[int(k)] for k in np.atleast_1d(which)])]
     hours = {}                                                    # finished runs' work hours (for the ETA)
     for start, seed in todo:
         path = run_path(start, seed, arm)
@@ -205,9 +230,9 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("action", choices=["prepare", "run"])
     p.add_argument("--cap-hours", type=float, default=2.0)
-    p.add_argument("--which", type=int, default=None, choices=range(len(RUNS)))
-    p.add_argument("--arm", default="none", choices=["none", "capped", "retry", "log"],
-                   help="step ceiling (design § 5.3) or log SFH times; files get an _<arm> suffix")
+    p.add_argument("--which", type=int, nargs="+", default=None, choices=range(len(RUNS)), help="only these runs (0-3)")
+    p.add_argument("--arm", default="none", choices=ARMS,
+                   help="step ceiling (design § 5.3), log SFH times, or these with another dust prior; files get an _<arm> suffix")
     p.add_argument("--sweeps", type=int, default=4096, help="production sweeps per run; larger extends finished runs")
     p.add_argument("--seed-offset", type=int, default=0,
                    help="added to the NRPT seeds 1-4 (fresh seeds for § 5.3: 4 gives 5-8)")
