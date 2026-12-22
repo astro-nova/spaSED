@@ -9190,3 +9190,22 @@ keys: source=mock-galaxy · approach=nrpt,pipeline,priors · kind=code,decision,
   faint version 918, 901, 897), the difference mostly in H and g. One-zone dust2 0.37 / 0.49 / 0.74, logzsol -0.36 / -0.22 / -0.13. The starts have
   uniform age as well and only their mass map was fitted, so a better uniform-dust fit may exist.
 - [correction] "Light-weighted" dust in today's entry on the dust prior's resistance and in "Clipped Gaussian ..." is the mass-weighted value (0.36).
+
+### 2026-12-22 · A rule for whether independent runs agree: centres within 0.5 sd, widths within 30%
+keys: source=mock-galaxy,toy · approach=diagnostics,calibration · kind=decision,code,result
+
+- [decision, user] Replace the R-hat < 1.01 rule of G4: centres within 0.5 posterior sd and widths within 30% (the check of widths is the user's).
+  +-0.1 in probability (~0.25 sd) was judged too strict for full-size fits and stays for the small mocks. Tails are not judged.
+- [code] `tests/mock_galaxy/agreement.py`, used by `reproducibility.py` in place of the G4 verdict; tests in `test_agreement.py`. A verdict now
+  needs two eligible runs, not all four, and says how many runs and starts it rests on. R-hat is still printed.
+- [observed, simulated chains, 16 quantities, 2 or 4 runs, `tests/misc/agreement_rule.py`] Correct runs: never DISAGREE from 50 independent draws per run on (3,000
+  tables); agree 57-84% at 200 draws, 93-96% at 400, 0% at 100. One run off by 1 sd or 1.9 sd, half as wide, stuck partway or missing a 30% mode: never
+  agree (7,000 tables); a stuck run reads unresolved. The old rule called correct runs DISAGREE in 96-100% of tables at 50-100 draws and never passed
+  more than 1%. The width limit costs almost no extra draws.
+- [observed] The first version called correct runs of ~4 draws DISAGREE in 15-35% of tables, because their correlation time was underestimated. No
+  verdict of DISAGREE is given now while the correlation times still grow; at most 6% remain, only below 10 draws.
+- [observed, saved small-mock runs] 3 x 3: linear unresolved (largest gap 0.32 sd, width 26%, 66 draws), log agree (0.13 sd, 13%), log-ladder agree (0.05
+  sd, 4%). One zone: all three agree.
+- [reading] Agreement needs 300-400 independent draws of the slowest quantity, more than the ~100 estimated for TNG in 10 h (< 4,000 sweeps at tau 20).
+  That argues for "explore, then sample", not for a looser rule.
+- [decision, user] Plan, Later: different starts for the cold end, and the automatic ruler. M3 is decided on TNG.

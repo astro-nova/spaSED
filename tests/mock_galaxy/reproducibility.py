@@ -4,29 +4,14 @@
     python reproducibility.py                  # every finished run in fitting_repeat/
     python reproducibility.py --arm log-half-t --against log --sweeps 8192     # also a figure of both arms and the truth
 
-Criterion (user + reviewer 2026-12-18; Vehtari et al. 2021): per predefined summary, R-hat = max(rank-normalised
-split-R-hat, folded split-R-hat) over the four runs (``spased.fitting.diagnostics.split_rhat``), threshold 1.01,
-supplemented by Monte Carlo errors. Readings fixed before the runs:
-  - R-hat < 1.01, every run's tau profile resolved, consistent estimates  -> reproducibility supported;
-  - R-hat >= 1.01 with resolved profiles (disagreement beyond reliable MC error) -> reproducibility failure;
-  - a rising tau profile in any run, or too little precision           -> unresolved;
-  - all runs agree on the same miss of the truth                        -> proceed to the reference-posterior test.
-Pairwise differences (6 pairs x 16 summaries) are supporting diagnostics only: single 2-3 sigma gaps are expected.
-Verdict (review 2026-12-20): G4 asks for consistency judged against the Monte Carlo errors as well as R-hat, and no
-numerical pairwise criterion is agreed yet. The script therefore never prints an automatic PASS: with the R-hat rule
-met on every summary the verdict is "PENDING REVIEW" with the largest pairwise differences listed for the reviewer;
-R-hat >= 1.01 with resolved profiles is FAIL; anything else UNRESOLVED. A verdict at all needs every prescribed run
-(``repeat_runs.json``, the seed offset applied): written by this driver version with ``repeat_runs.settings(seed, arm)``,
-finished, eligible (step-ceiling arms: calibration resolved, validation passed), the full production length, and every
-summary present in every run; otherwise the verdict is withheld.
-Bulk / tail ESS use the batch-means tau per run (lesson 8: Geyer's estimator assumes reversibility, NRPT is not)
-on the rank-normalised draws (bulk) and on the 5% / 95% quantile indicators (tail; the smaller of the two); tau is
-the largest of the batch-length profile (the driver's convention), so the ESS is conservative (four AR(1) chains with
-phi 0.9, 4,096 draws each: bulk 500 against the exact 862; R-hat 1.003, and 1.023 with one chain shifted 0.44 sd).
+Criterion (user, 2026-12-22): ``agreement.py``. Every quantity's centre must agree between runs within 0.5 posterior sd and its
+width within 30%, beyond Monte Carlo error. It replaces the R-hat < 1.01 rule of 2026-12-18, which called correct runs wrong or
+unresolved at every practical length; R-hat (max of the rank-normalised and folded split-R-hat) is still printed. Agreement on
+the same miss of the truth is a question about the posterior, not the sampler. A verdict needs at least two eligible runs of the
+full length (``repeat_runs.json``; the same driver version and settings; step-ceiling arms: calibration resolved, validation passed).
 V is put on a common scale per run: chi^2 = chi^2_ref(start) - 2 V. The truth enters only the last section.
 """
 import argparse
-import itertools
 import json
 import os
 import sys
@@ -37,56 +22,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from repeat_runs import ARMS  # noqa: E402
-RHAT_MAX = 1.01                     # Vehtari et al. (2021), adopted by the user 2026-12-18
-
-
-def tau_of(nr, x):
-    x = np.asarray(x, np.float64)
-    prof = nr.tau_profile(x)
-    fin = [t for t in (prof["tau_max"], nr.tau_batch_means(x)) if np.isfinite(t) and t > 0]
-    return (max(fin) if fin else np.nan), bool(prof["resolved"]), prof
-
-
-def bulk_tail_ess(nr, X):
-    """X (n_runs, n): bulk ESS on rank-normalised draws, tail ESS on the 5% / 95% indicators (batch-means tau)."""
-    from scipy.special import ndtri
-    from scipy.stats import rankdata
-    R, n = X.shape
-    z = ndtri((rankdata(X, method="average").reshape(X.shape) - 0.375) / (X.size + 0.25))
-    bulk = sum(n / (2 * tau_of(nr, z[r])[0]) for r in range(R))
-    tails = []
-    for q in (0.05, 0.95):
-        I = (X <= np.quantile(X, q)).astype(float)
-        taus = [tau_of(nr, I[r])[0] for r in range(R)]
-        tails.append(sum(n / (2 * t) for t in taus) if all(np.isfinite(taus)) else np.nan)
-    return bulk, np.nanmin(tails) if np.isfinite(tails).any() else np.nan
-
-
-def g4_reading(nr, split_rhat, X):
-    """One summary's reading over runs ``X`` (n_runs, n): R-hat, resolved tau profiles, the largest pairwise mean
-    difference in combined Monte Carlo errors (max |z|) and in posterior sd; reading "agree (R-hat)" / "DISAGREE" /
-    "unresolved". The R-hat reading alone; the pairwise columns are for the reviewer."""
-    rh = float(split_rhat(X))
-    per = [tau_of(nr, x) for x in X]
-    mc = [x.std(ddof=1) / np.sqrt(len(x) / (2 * t)) for x, (t, _, _) in zip(X, per)]
-    zs, ds = [], []
-    for i, j in itertools.combinations(range(len(X)), 2):
-        d = X[j].mean() - X[i].mean()
-        zs.append(abs(d) / np.hypot(mc[i], mc[j]))
-        ds.append(abs(d) / np.sqrt(0.5 * (X[i].var(ddof=1) + X[j].var(ddof=1))))
-    resolved = all(ok for _, ok, _ in per)
-    reading = ("unresolved" if not (resolved and np.isfinite(rh)) else "agree (R-hat)" if rh < RHAT_MAX else "DISAGREE")
-    return {"rhat": rh, "per": per, "max_z": float(max(zs)), "max_d": float(max(ds)), "resolved": resolved,
-            "reading": reading}
-
-
-def g4_overall(readings, complete):
-    """The arm's verdict from the per-summary readings: None when withheld (incomplete), else "FAIL" (any DISAGREE),
-    "UNRESOLVED" (any unresolved) or "PENDING REVIEW" (the R-hat rule met everywhere; never an automatic PASS)."""
-    if not complete:
-        return None
-    v = [r["reading"] for r in readings.values()]
-    return "FAIL" if "DISAGREE" in v else "UNRESOLVED" if "unresolved" in v else "PENDING REVIEW"
+import agreement  # noqa: E402
 
 
 def kernel_quarters(st):
@@ -145,6 +81,7 @@ def main():
                    help="which arm's four runs (repeat_runs.py --arm; design § 5.3)")
     p.add_argument("--sweeps", type=int, default=4096, help="as given to repeat_runs.py")
     p.add_argument("--seed-offset", type=int, default=0, help="as given to repeat_runs.py")
+    p.add_argument("--any-version", action="store_true", help="also read runs made by an earlier driver version (same settings)")
     p.add_argument("--against", default=None, choices=ARMS, help="a second arm of the same length to draw beside this one")
     a = p.parse_args()
     from astropy.io import fits
@@ -175,7 +112,7 @@ def main():
                 continue
             st = nr.load_checkpoint(str(path))
             want = run_settings(r["seed"], arm, a.sweeps)
-            same = (st.get("version") == nr.VERSION and nr._without_recording(nr._with_defaults(st["settings"]))
+            same = ((st.get("version") == nr.VERSION or a.any_version) and nr._without_recording(nr._with_defaults(st["settings"]))
                     == nr._without_recording(want.to_dict()))
             if not same:
                 print(f"other driver version or settings: {path.name} ({st.get('version')}): not this arm's run")
@@ -224,39 +161,33 @@ def main():
 
     names = list(runs[0]["vals"])
     n = min(len(r["vals"][names[0]]) for r in runs)
-    print(f"\n=== per summary over {len(runs)} runs x {n} cold states (R-hat < {RHAT_MAX}; '<' a rising tau profile; "
-          f"pairs: max |diff| in combined MC errors and in posterior sd)")
-    print(f"{'summary':22s} {'R-hat':>6s} {'bulk':>6s} {'tail':>6s} {'pooled mean':>11s} {'sd':>8s}  "
-          f"{'per-run mean (tau)':<58s} {'max|z|':>6s} {'max d/sd':>8s} reading")
-    readings = {}
-    for nm in names:
-        X = np.stack([np.asarray(r["vals"][nm], np.float64)[:n] for r in runs])
-        bulk, tail = bulk_tail_ess(nr, X)
-        g = g4_reading(nr, split_rhat, X)
-        readings[nm] = g
-        per_s = " ".join(f"{x.mean():.4g}({t:.0f}{'' if ok else '<'})" for x, (t, ok, _) in zip(X, g["per"]))
-        print(f"{nm:22s} {g['rhat']:6.3f} {bulk:6.0f} {tail:6.0f} {X.mean():11.4g} {X.std(ddof=1):8.3g}  {per_s:<58s} "
-              f"{g['max_z']:6.1f} {g['max_d']:8.2f} {g['reading']}")
-    c = {k: sum(g["reading"] == k for g in readings.values()) for k in ("agree (R-hat)", "DISAGREE", "unresolved")}
-    print(f"\nreadings: {c} of {len(readings)} summaries")
-    names_all = set(runs[0]["vals"])
-    n_want = int(run_settings(0, a.arm, a.sweeps).n_production) // int(run_settings(0, a.arm).keep_every)
-    full = all(set(r_["vals"]) == names_all and min(len(v) for v in r_["vals"].values()) >= n_want for r_ in runs)
-    prescribed = {(int(r_["start"]), int(r_["seed"]) + int(a.seed_offset)) for r_ in side["runs"]}
-    have = {tuple(int(x) for x in r_["name"][1:].split("/seed")) for r_ in runs}
-    complete = bool(have == prescribed and all(r_.get("eligible", True) for r_ in runs) and full)
-    g4 = g4_overall(readings, complete)
-    if g4 is None:
-        print(f"G4 VERDICT WITHHELD: runs {sorted(have)} of the prescribed {sorted(prescribed)}"
-              f"{'' if all(r_.get('eligible', True) for r_ in runs) else '; some runs are not eligible (calibration / validation)'}"
-              f"{'' if full else '; summaries missing or short in some runs'}: the readings above are descriptive only "
-              f"(design § 5.3, review 2026-12-20)")
+    eligible = [r for r in runs if r["eligible"]]
+    judged = eligible if len(eligible) > 1 else runs
+    Q = {nm: np.stack([np.asarray(r["vals"][nm], np.float64)[:n] for r in judged]) for nm in names}
+    verdict, table = agreement.judge(Q)
+    print(f"\n=== agreement of {len(judged)} runs x {n} cold states (limits: centre {agreement.CENTRE:g} posterior sd, width "
+          f"{100 * (agreement.WIDTH - 1):.0f}%; largest gap between two runs +- its error)")
+    print(f"{'summary':22s} {'pooled mean':>11s} {'sd':>8s}  {'per-run mean':<{10 * len(judged)}s} {'draws/run':>9s} "
+          f"{'centre gap [sd]':>16s} {'width gap [%]':>14s} {'R-hat':>6s}  reading")
+    for nm, X in Q.items():
+        c = table[nm]
+        a_, b_ = int(np.argmax(c["centre"])), int(np.argmax(c["width"]))
+        w = np.exp(c["width"][b_])
+        per_s = " ".join(f"{v:<9.4g}" for v in X.mean(1))
+        print(f"{nm:22s} {X.mean():11.4g} {X.std(ddof=1):8.3g}  {per_s:<{10 * len(judged)}s} {c['draws']:9.0f} "
+              f"{c['centre'][a_]:8.2f} +- {c['centre_err'][a_]:.2f} {100 * (w - 1):7.0f} +- {100 * w * c['width_err'][b_]:<3.0f} "
+              f"{split_rhat(X):6.3f}  {c['reading']}{' (' + c['why'] + ')' if c['why'] else ''}")
+    planned = {(int(r_["start"]), int(r_["seed"]) + int(a.seed_offset)) for r_ in side["runs"]}
+    starts = {r["name"].split("/")[0] for r in judged}
+    count = {k: sum(c["reading"] == k for c in table.values()) for k in ("agree", "unresolved", "DISAGREE")}
+    if len(eligible) < 2:
+        print("VERDICT WITHHELD: fewer than two eligible runs (calibration / validation); the table is descriptive only")
     else:
-        worst = sorted(readings.items(), key=lambda kv: -kv[1]["max_z"])[:3]
-        print(f"G4 verdict for this arm (all prescribed runs, all eligible): {g4}"
-              + ("" if g4 != "PENDING REVIEW" else
-                 "; the R-hat rule holds on every summary; judge the pairwise differences against the Monte Carlo errors "
-                 "before calling it a pass (largest max |z|: " + ", ".join(f"{k} {v['max_z']:.1f}" for k, v in worst) + ")"))
+        print(f"\nVERDICT: {verdict.upper()} ({count['agree']} agree, {count['unresolved']} unresolved, {count['DISAGREE']} disagree); "
+              f"{len(judged)} of {len(planned)} planned runs, from {len(starts)} start{'s' if len(starts) > 1 else ' ONLY'}")
+        if verdict == "unresolved":
+            print(f"  the slowest quantity has {min(c['draws'] for c in table.values()):.0f} independent draws per run; correct runs "
+                  "usually need 300-400")
 
     print("\n=== recovery (evaluation only; pooled runs): (truth - pooled mean) / pooled sd")
     with fits.open(data / "truth.fits") as h:

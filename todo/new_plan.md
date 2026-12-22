@@ -57,14 +57,14 @@ Today's sampler ("linear") against the change ("log"), same seeds, stop at the f
 |---|---|---|---|---|
 | 1 | One zone (5 parameters): `small_mocks.py one` | Gradient-free population sampler (agrees with dynesty here) | All four runs match the reference to ±0.1 in probability at 3σ | **Log passes with the old and the new ladder; linear unresolved (too slow). [observed 2026-12-22]** ~7× the effective draws in the same time |
 | 2 | 3 × 3 at 0.6″ (29 parameters): `small_mocks.py 3x3` | The same, 102,400 steps (`--reference-steps`) | As rung 1, and the share beyond the metallicity valley's neck (2.9%) | **Log passes: 48 of 48, no shared lean; linear unresolved. [observed 2026-12-22]** |
-| 3 | Mock galaxy, 18 × 18: `repeat_runs.py run --arm log` | None: two starts × two seeds | Runs agree; the old R-hat rule must be replaced first | **Runs agree (R-hat ≤ 1.002). [observed 2026-12-22]** Old rule: unresolved, 5 of 16 summaries. The shared miss is the active question |
+| 3 | Mock galaxy, 18 × 18: `repeat_runs.py run --arm log` | None: two starts × two seeds | Runs agree: centres within 0.5 sd, widths within 30% ([rule](sampler_gates.md)) | **Largest gap 0.12 sd, R-hat ≤ 1.002. [observed 2026-12-22]** New verdict: rerun `reproducibility.py` on the server. The shared miss is the active question |
 | 4 | Mock quasar, then TNG and the corrected AGN host | None: independent starts | As rung 3, within 10 h | later |
 
 **Ladder collapse, fixed in dev.** Warmup rounds of 2–4 sweeps could shrink the ladder until it lost its link to the prior; they
 now have at least 32 (user). It held in all 12 log runs (one zone, 3 × 3, 18 × 18) and is now in `spased/inference` too (default 32). Log sampling is not.
 
-**Not needed now:** step rules (current, capped, retry) and the M3 metric were the remedies for failed cold moves and disagreeing
-runs, and neither occurs here. They reopen if the quasar or a real image shows either.
+**No failure left to fix at 18 × 18:** step rules reopen if failed cold moves return. M3 is decided on TNG, not on this mock: a
+larger galaxy may have more gradients (user). Test it if broad patterns decorrelate too slowly for 10 h.
 
 ## Later (not now)
 
@@ -74,9 +74,11 @@ runs, and neither occurs here. They reopen if the quasar or a real image shows e
 - **Explore, then sample (user, 2026-12-22): [proposed]** after the ladder, spend the rest of the run on many chains at
   β = 1 with the same frozen kernel (on TNG only 1 of 98 temperatures samples the posterior). Gives R-hat within one run,
   not missed solutions. First check: chain mixing without swaps, on a saved TNG run (`run_fixed_beta`).
-- **Starts (user, 2026-12-22):** the flat starts were a rounding bug in stage 3, now fixed, and stage 3 optimises all
-  parameters by default. The emulator look-up is parked ([note](emulator_inverse_init.md)): no better than dynesty on
-  either mock. Whether better starts help NRPT is untested.
+- **Different starts for the cold end (user): [proposed]** each cold temperature gets its own refined draw of the integrated fit, not a
+  copy of one start. Affects warmup only. No gain expected at 18 × 18, where every temperature forgot its start; test on the
+  AGN host, whose answer depended on it, and TNG. `dynesty_dispersed` makes such draws: keep it until then.
+- **Automatic ruler (user; [ideas](ideas.md)): [proposed]** stretch each parameter's axis so that equal steps change the colours equally,
+  instead of declaring "log" by hand. Test locally before log sampling enters the pipeline; drop it if not clearly better than log.
 - **Once the sampler works (user, 2026-12-22; [ideas](ideas.md)): [proposed]** (1) maps of which pixels and bands drive a
   result, from the posterior draws alone; (2) `ContinuityFromImage`, a continuity prior whose width varies over the galaxy
   with the gradients of one image. It is not a true prior and must warn the user. Changes the posterior.

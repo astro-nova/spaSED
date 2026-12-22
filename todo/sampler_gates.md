@@ -6,7 +6,7 @@ Read before interpreting a run or proposing a test. The [plan](new_plan.md) says
 
 **Treat these gates as working rules, not facts (user, 2026-12-22).** Many were written by agents and some are too
 conservative or untested. Before relying on a rule for a verdict, check how it scores chains that are right by construction.
-The R-hat < 1.01 / settled-τ rule used for G4 fails that check and is not to be used as it stands.
+The R-hat < 1.01 / settled-τ rule first used for G4 failed that check and was replaced (below).
 
 ## 1. Done: the stopping rule
 
@@ -43,9 +43,14 @@ Name the claim before choosing the test. These are separate questions:
 |---|---|
 | Did we implement the intended target? | Compare predictions, noise and prior terms with an independent calculation at common states |
 | Is the sampler accurate? | Compare with a reference posterior (dynesty, exact draws) on a small scene |
-| Is it reproducible at full size? | Independent starts and seeds on the same data (G4) |
+| Is it reproducible at full size? | Independent starts and seeds on the same data (G4), judged by the agreement rule below |
 | Did we recover this galaxy? | Posterior intervals against the injected values; report misses even when the photometry fits |
 | Are the intervals calibrated? | Simulation-based calibration: truths drawn from the prior |
+
+**The agreement rule (user, 2026-12-22; [agreement.py](../tests/mock_galaxy/agreement.py)).** [confirmed] For every quantity, each pair of runs must have
+centres within 0.5 posterior sd and widths within 30%, beyond Monte Carlo error. Verdicts: agree, DISAGREE, unresolved (too few draws, or
+still drifting). On simulated chains correct runs were never failed from 50 independent draws per run on, and bad runs never passed.
+Correct runs need 300–400 draws of the slowest quantity to agree reliably. The ±0.1 in probability of G7 stays for known answers.
 
 A single fit to one mock settles neither accuracy nor reproducibility, however close to the truth it lands. When a mock
 misses its truth, check the target once, then go to these tests rather than explaining that one galaxy. If independent

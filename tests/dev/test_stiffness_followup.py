@@ -270,27 +270,6 @@ def test_disabled_retries_equal_unfilled_hmc_on_identical_frozen_inputs(tmp_path
     np.testing.assert_array_equal(np.stack(ra["prod"]["cold"]), np.stack(rb["prod"]["cold"]))
 
 
-def test_g4_never_passes_automatically_and_flags_a_persistent_offset():
-    import reproducibility as rp
-    from spased.fitting.diagnostics import split_rhat
-    rng = np.random.default_rng(3)
-
-    def ar1(n, phi, mu):
-        e = rng.standard_normal(n)
-        x = np.zeros(n)
-        for i in range(1, n):
-            x[i] = phi * x[i - 1] + e[i]
-        return mu + x * np.sqrt(1 - phi ** 2)
-    X = np.stack([ar1(4096, 0.5, mu) for mu in (0.0, 0.0, 0.0, 0.2)])      # small persistent offset in one run
-    g = rp.g4_reading(nr, split_rhat, X)
-    assert g["rhat"] < rp.RHAT_MAX and g["max_z"] > 3                      # R-hat misses what the MC errors show
-    v = rp.g4_overall({"x": g}, complete=True)
-    assert v == "PENDING REVIEW" and v != "PASS"
-    assert rp.g4_overall({"x": g}, complete=False) is None
-    Y = np.stack([ar1(4096, 0.5, mu) for mu in (0.0, 0.0, 0.0, 1.0)])      # a large discrepancy
-    assert rp.g4_overall({"y": rp.g4_reading(nr, split_rhat, Y)}, complete=True) == "FAIL"
-
-
 def test_timing_flags_infeasible_arms(tmp_path, monkeypatch):
     import common
     rec = {"none": (100.0, 1.0), "capped": (100.0, 1.0), "retry": (5000.0, 1.0)}

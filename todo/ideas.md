@@ -48,7 +48,8 @@ or check the error bars on mocks (each mock needs its own width map).
 - **Against.** Where the width is large, noise is allowed as well as real gradients. In log light an exponential disc has a
   constant gradient, so there the map is nearly uniform: the gain is in bulges, clumps, edges and outskirts. Changes that
   the light does not show get no help. An AGN or a star must be subtracted or masked first.
-- **Code.** `log_prior` is a small change. Prior draws need a sparse factorization instead of cosines and stay exact. The
+- **Code.** `log_prior` is a small change. Prior draws need a sparse factorization instead of cosines and stay exact
+  (or, with a clipped Gaussian or Student t prior, coupling from the past, built 2026-12-22, extended to varying widths). The
   metric (M1) and the prior curvature in `jax_sampling.py` assume one width per map: the main work.
 - **Silent-bug risk.** `prior_draws.py` accepts any subclass of `ContinuityPrior` and reads one width per map from it. A
   subclass would therefore be drawn with the wrong prior and no error. Update the draws and M1 first, or do not subclass.
