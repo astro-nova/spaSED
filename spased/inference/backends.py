@@ -109,6 +109,7 @@ class NRPTBackend(SamplerBackend):
         from .nrpt import NRPTSettings
         fields = {f.name for f in dataclasses.fields(NRPTSettings)}
         method = {k: v for k, v in section.items() if k not in self.TARGET_KEYS}
+        method.setdefault("min_round_sweeps", 2)        # a configuration saved before the setting: its run's own rounds
         unknown = sorted(set(method) - fields)
         if unknown:
             raise KeyError(f"sampler.nrpt: unknown settings {unknown}")

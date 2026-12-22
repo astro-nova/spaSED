@@ -23,6 +23,7 @@ Outputs (default ./data/):
 
 Run on the GPU server (needs the FSPS SSP table in $SPASED_DATA):  python generate_mock.py [--seed N] [--plot]
 Other noise realisations of the same truth:  python generate_mock.py --seed N --outdir data/seed_N
+A dustier galaxy, everything else equal:  python generate_mock.py --dust-scale 4 --outdir data_dusty
 For the reduced mock, --bin-observations integrates each native band onto the model grid. This assumes
 uniform surface brightness inside each model pixel. The main mock retains its native sampling.
 Without JAX or a GPU:  --describe rewrites description.md's generated block; --verify checks the inputs.
@@ -374,7 +375,7 @@ def load_observations(obs_dir=DATA / "observations", bands=None, **band_kwargs):
 # =====================================================================================================================
 
 def main():
-    global GRID_N, MODEL_SCALE
+    global GRID_N, MODEL_SCALE, DUST2
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--seed", type=int, default=DEFAULT_SEED, help="noise realisation seed")
     ap.add_argument("--outdir", type=Path, default=DATA,
@@ -389,7 +390,16 @@ def main():
                          "its own --outdir; the footprint grid-n x pixel-scale must be whole pixels of every band")
     ap.add_argument("--pixel-scale", type=float, default=None, help="model pixel scale [arcsec] with --grid-n")
     ap.add_argument("--bin-observations", action="store_true", help="sum native pixels onto the reduced model grid")
+    ap.add_argument("--dust-scale", type=float, default=1.0,
+                    help="multiply the whole dust2 map (gradient and clump) by this; needs its own --outdir")
     args = ap.parse_args()
+    if args.dust_scale != 1.0:
+        if args.describe or Path(args.outdir).resolve() == DATA.resolve():
+            raise SystemExit("--dust-scale: give a separate --outdir (the main mock's data and description stay unchanged)")
+        if not (np.isfinite(args.dust_scale) and args.dust_scale > 0):
+            raise SystemExit("--dust-scale must be positive")
+        DUST2 = {k: v * args.dust_scale if k in ("centre", "outer", "clump_amp") else v for k, v in DUST2.items()}
+        print(f"dust2 map multiplied by {args.dust_scale:g}: {DUST2}")
     if args.grid_n is not None or args.pixel_scale is not None or args.bin_observations:
         if args.describe or Path(args.outdir).resolve() == DATA.resolve():
             raise SystemExit("--grid-n / --pixel-scale: give a separate --outdir (the main mock's data and description "

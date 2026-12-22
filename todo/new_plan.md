@@ -45,6 +45,9 @@ disagreed then and agree now.
 | Stays near −1.1 | Not dust: fit mocks whose truths are drawn from the prior, which tests the sampler directly |
 | In between | Look at the age and mass priors |
 
+**Dustier mock, ready, not fitted:** `generate_mock.py --dust-scale 4 --outdir data_dusty`, the same galaxy with four times the dust
+(light-weighted 1.46). Its total S/N per band is 1.6–4 times lower, so a low answer may be the prior or the weaker data.
+
 ## Test ladder
 
 Today's sampler ("linear") against the change ("log"), same seeds, stop at the first failure. Rungs 1–2 are one script,
@@ -58,7 +61,7 @@ Today's sampler ("linear") against the change ("log"), same seeds, stop at the f
 | 4 | Mock quasar, then TNG and the corrected AGN host | None: independent starts | As rung 3, within 10 h | later |
 
 **Ladder collapse, fixed in dev.** Warmup rounds of 2–4 sweeps could shrink the ladder until it lost its link to the prior; they
-now have at least 32 (user). It held in all 12 log runs (one zone, 3 × 3, 18 × 18). **[proposed]** Copy it to `spased/inference`.
+now have at least 32 (user). It held in all 12 log runs (one zone, 3 × 3, 18 × 18) and is now in `spased/inference` too (default 32). Log sampling is not.
 
 **Not needed now:** step rules (current, capped, retry) and the M3 metric were the remedies for failed cold moves and disagreeing
 runs, and neither occurs here. They reopen if the quasar or a real image shows either.

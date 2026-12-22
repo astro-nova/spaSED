@@ -29,7 +29,7 @@ The algorithm (unchanged; Syed et al. 2021, Buchholz et al. 2021):
   band of adjacent rungs) and randomized (eps, L) from the rung's own distribution; batches of rungs sorted by L;
   ``fill``: floor(L_cap / L) transitions per rung and sweep in the lockstep time.
 - **Swaps:** deterministic even-odd, acceptance min(1, exp((b_{k+1} - b_k)(V_k - V_{k+1}))).
-- **Warmup:** rounds r = 1..n_rounds of 2^r sweeps; first half pilot transitions (eps ~ U(0, eps_max),
+- **Warmup:** rounds r = 1..n_rounds of max(2^r, ``min_round_sweeps``) sweeps; first half pilot transitions (eps ~ U(0, eps_max),
   L ~ U{1..L_max}); second half tuned transitions from the rung's categorical distribution. At the end of every
   round but the last: Lambda = sum of pair rejections, N = ceil(2 Lambda) + 1, ladder respaced, metrics rebuilt
   from the round's tuned-half moments, states carried by nearest beta.
@@ -89,6 +89,9 @@ class NRPTSettings:
     part of the run's identity); ``metric_bands`` / ``rungs_per_band``: share metric slots between adjacent rungs
     (memory); ``divergence_threshold`` 1000 (recorded); ``step_rule`` "buchholz" (or "dual_averaging" with the
     user's ``target_accept``; ``da_*`` the published values); ``step_limit`` "none"; ``fill`` True; ``seed``.
+    ``min_round_sweeps`` 32 (user, 2026-12-22): every warmup round resizes the ladder from its own swap rates, and rounds
+    of 2 and 4 sweeps, with one or two swaps per pair, could shrink it until it lost its link to the prior. 2: rounds
+    of 2^r sweeps, as every run before the setting; those runs keep them and stay resumable and extendable.
 
     Length: ``n_production`` (None: 2^n_rounds) may change on any call, a finished run included.
 
@@ -119,8 +122,11 @@ class NRPTSettings:
     da_kappa: float = 0.75
     step_limit: str = "none"
     fill: bool = True
+    min_round_sweeps: int = 32
 
     def __post_init__(self):
+        if int(self.min_round_sweeps) < 2:
+            raise ValueError("min_round_sweeps >= 2")
         if self.n_rounds < 1 or self.n_chains_initial < 3 or self.batch_size < 1:
             raise ValueError("n_rounds >= 1, n_chains_initial >= 3, batch_size >= 1")
         if self.kind not in ("m1", "b0", "m2"):
@@ -147,6 +153,10 @@ class NRPTSettings:
     def dual_averaging(self):
         return self.step_rule == "dual_averaging"
 
+    def round_sweeps(self, r):
+        """Sweeps of warmup round ``r`` (1-based), pilot and tuned half together."""
+        return max(2 ** int(r), int(self.min_round_sweeps))
+
     def bands(self, N):
         """The number of metric slots for N rungs (None: one per rung)."""
         if self.rungs_per_band is not None:
@@ -167,7 +177,10 @@ LENGTH_SETTINGS = ("n_production",)
 
 
 def _identity_settings(d):
-    return {k: v for k, v in d.items() if k not in EXECUTION_SETTINGS + LENGTH_SETTINGS}
+    """The settings that define a run. ``min_round_sweeps`` 2, the rounds of every run before that setting existed, is
+    left out, so those runs keep their identity."""
+    return {k: v for k, v in d.items() if k not in EXECUTION_SETTINGS + LENGTH_SETTINGS
+            and not (k == "min_round_sweeps" and int(v) == 2)}
 
 
 def _da_init(dist, s):
@@ -682,7 +695,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         N = len(betas)
         r = st["round"]
         prod = st["phase"] == "production"
-        n_r = s.production_sweeps if prod else 2 ** r
+        n_r = s.production_sweeps if prod else s.round_sweeps(r)
         n_pil = 0 if prod else n_r // 2
         if st["sweep"] == 0 and not prod and st["buf"] is None:
             st["buf"] = {"pilot": {k: [] for k in ("eps", "L", "dH", "acc", "j2", "ediv")},
@@ -995,7 +1008,7 @@ def _freeze_for_production(st, store, sweeps, verbose, s):
 
 def _end_round(target, space, s, st, store, verbose):
     """Ladder, metrics and tuning for the next round from this round's tuned half."""
-    rec = _round_record(st, 2 ** int(st["round"]))
+    rec = _round_record(st, s.round_sweeps(st["round"]))
     bu = st["buf"]
     betas = st["betas"]
     N = len(betas)
@@ -1155,7 +1168,7 @@ def nrpt_report(st, target=None, verbose=True):
 
 def _run_settings(st):
     fields = {f.name for f in dataclasses.fields(NRPTSettings)}
-    return NRPTSettings(**{k: v for k, v in st["settings"].items() if k in fields})
+    return NRPTSettings(**{"min_round_sweeps": 2, **{k: v for k, v in st["settings"].items() if k in fields}})
 
 
 def _sha(*arrays):
@@ -1215,7 +1228,7 @@ def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, 
     if states.ndim != 2 or len(states) < 2 or theta0.ndim != 2 or states.shape[1] != theta0.shape[1]:
         raise ValueError("rebuild_rung_kernel: states (n >= 2, d) and theta0 (C, d)")
     ps = PilotRule()
-    n_pil = int(n_pilot) if n_pilot is not None else 2 ** int(s.n_rounds) // 2
+    n_pil = int(n_pilot) if n_pilot is not None else s.round_sweeps(s.n_rounds) // 2
     if n_pil < 1:
         raise ValueError("rebuild_rung_kernel: n_pilot >= 1")
     space = physical_space(target, False)

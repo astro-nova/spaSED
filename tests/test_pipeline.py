@@ -113,7 +113,7 @@ def test_stage1_emulator_given_differently_is_the_same(tmp_path):
 jax = pytest.importorskip("jax")
 
 SMOKE = {"initialization": {"lift_maxiter": 20, "optimize_maxiter": 20},
-         "sampler": {"nrpt": {"n_rounds": 3, "n_chains_initial": 4, "n_reference": 128, "batch_size": 4,
+         "sampler": {"nrpt": {"n_rounds": 3, "min_round_sweeps": 2, "n_chains_initial": 4, "n_reference": 128, "batch_size": 4,
                               "max_collisions": None, "n_production": 20}}}
 
 

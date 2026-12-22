@@ -80,6 +80,8 @@ sampler:
   nrpt:
     # method (part of a run's identity; a change starts a new warmup)
     n_rounds: 10                 # warmup rounds of 2^r sweeps: Pigeons.jl default (unconfirmed)
+    min_round_sweeps: 32         # shortest warmup round (user 2026-12-22): shorter ones could shrink the ladder until it
+                                 # lost its link to the prior; 2: as runs made before this setting
     n_chains_initial: 10         # first ladder: Pigeons.jl default (unconfirmed); N adapts to ceil(2 Lambda) + 1
     n_reference: 1024            # exact prior draws placing the first ladder's hot rungs (unconfirmed)
     max_collisions: 7            # reflections per drift before a proposal is rejected: design D4 proposal (unconfirmed)

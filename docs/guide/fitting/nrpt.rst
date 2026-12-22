@@ -20,7 +20,8 @@ is slow, and ``sampler.nrpt.tempered_continuity`` in the configuration).
 Warmup and production
 ---------------------
 
-Warmup runs rounds of doubling length. After each round the ladder is
+Warmup runs rounds of doubling length, none shorter than
+``sampler.nrpt.min_round_sweeps`` (32). After each round the ladder is
 respaced to equal swap rejection between neighbours, the number of rungs
 follows the measured communication barrier, and each rung's metric is
 rebuilt from the states it held. In the first half of every round each rung

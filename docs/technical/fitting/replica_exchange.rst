@@ -56,7 +56,8 @@ trajectory along an age–dust correlation. A drift that needs more than
 ``max_collisions`` reflections (default 7) rejects that transition.
 
 By default the driver starts with ten rungs. Warmup uses doubling rounds
-with a pilot for each rung's step sizes and trajectory lengths. Between
+of at least ``min_round_sweeps`` (32) sweeps, so that each resizing of the
+ladder rests on several swaps per pair, with a pilot for each rung's step sizes and trajectory lengths. Between
 rounds the measured pair rejection sets the spacing. If the sum of the
 pair rejections is :math:`\Lambda`, the target ladder size is
 :math:`\max(3,\lceil 2\Lambda\rceil+1)`. With the default Buchholz pilot rule,

@@ -2,6 +2,7 @@
 checkpoint, warmup as its own step, extension, execution settings on resume, named quantities, and fixed-temperature
 chains bound to their run by content. CPU; tolerances and run lengths are test parameters, not method settings."""
 import os
+import pickle
 
 import numpy as np
 import pytest
@@ -15,7 +16,7 @@ from inference_targets import linear_grid_target, dev_linear_grid_target   # noq
 
 def _small(**kw):
     base = dict(n_rounds=5, n_chains_initial=5, n_production=300, n_reference=256, batch_size=8, max_collisions=None,
-                keep_every=5, checkpoint_every=10, seed=3)
+                keep_every=5, checkpoint_every=10, seed=3, min_round_sweeps=2)       # short rounds keep the tests fast
     base.update(kw)
     return nr.NRPTSettings(**base)
 
@@ -25,10 +26,11 @@ def test_same_chain_as_the_development_driver():
     driver and this one run the same chain (states and V at every production sweep, ladder, step distributions)."""
     from spased.dev import nrpt_physical as dev
     s = dict(n_rounds=4, n_chains_initial=5, n_production=40, n_reference=256, batch_size=8, max_collisions=None,
-             keep_every=5, checkpoint_every=10, seed=7)
+             keep_every=5, checkpoint_every=10, seed=7, min_round_sweeps=8)
     t_new, t_dev = linear_grid_target("same_new"), dev_linear_grid_target("same_dev")
     a = nr.run_nrpt(t_new, nr.NRPTSettings(**s), init_theta=t_new["truth"]["mean"], verbose=0, progress=False)
-    b = dev.run_nrpt(t_dev, dev.NRPTSettings(**s, min_round_sweeps=2), init_theta=t_dev["truth"]["mean"], verbose=0, progress=False)
+    b = dev.run_nrpt(t_dev, dev.NRPTSettings(**s), init_theta=t_dev["truth"]["mean"], verbose=0, progress=False)
+    assert [r["sweeps"] for r in a["rounds"]] == [r["sweeps"] for r in b["rounds"]] == [8, 8, 8, 8]
     np.testing.assert_array_equal(a["betas"], b["betas"])
     np.testing.assert_allclose(np.stack(a["prod"]["V"]), np.stack(b["prod"]["V"]), rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(a["theta"], b["theta"], atol=1e-6)
@@ -127,6 +129,33 @@ def test_execution_settings_may_change_on_resume_and_the_method_may_not(tmp_path
     np.testing.assert_allclose(np.asarray(end["prod"]["V"]), np.stack(ref["prod"]["V"]), rtol=1e-6, atol=1e-6)
     changed = {c["setting"] for c in end["recording_changes"]}
     assert {"keep_every", "checkpoint_every", "snapshot_every", "resident", "record_warmup"} <= changed
+
+
+def test_a_run_from_before_min_round_sweeps_keeps_its_rounds_and_extends(tmp_path):
+    """New runs get rounds of at least 32 sweeps; a checkpoint or configuration saved without the setting is the run it
+    was: same identity, same chain when extended."""
+    from spased.inference.backends import get_backend
+    from spased.fitting.config import InferenceConfig, ExecutionConfig
+    nrpt, ex = get_backend("nrpt"), ExecutionConfig(workdir=str(tmp_path))
+    sec = InferenceConfig.load_default().sampler_section()
+    new = nrpt.settings(sec, ex, 0)
+    assert [new.round_sweeps(r) for r in (1, 5, 6)] == [32, 32, 64] and nrpt.identity(new)["min_round_sweeps"] == 32
+    del sec["min_round_sweeps"]
+    old = nrpt.settings(sec, ex, 0)
+    assert old.round_sweeps(1) == 2 and "min_round_sweeps" not in nrpt.identity(old)
+    t, ck = linear_grid_target("before"), str(tmp_path / "old.pkl")
+    kw = dict(init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    full = nr.run_nrpt(t, _small(n_rounds=3, n_production=20), **kw)
+    nr.run_nrpt(t, _small(n_rounds=3, n_production=10), checkpoint_path=ck, **kw)
+    with open(ck, "rb") as f:
+        st = pickle.load(f)
+    del st["settings"]["min_round_sweeps"]
+    with open(ck, "wb") as f:
+        pickle.dump(st, f)
+    more = nr.run_nrpt(t, _small(n_rounds=3, n_production=20), checkpoint_path=ck, **kw)
+    np.testing.assert_allclose(np.asarray(more["prod"]["V"]), np.stack(full["prod"]["V"]), rtol=1e-6, atol=1e-6)
+    with pytest.raises(SamplerStop, match="settings or version differ"):
+        nr.run_nrpt(t, _small(n_rounds=3, n_production=20, min_round_sweeps=32), checkpoint_path=ck, **kw)
 
 
 def test_resume_refuses_another_target_and_other_quantities(tmp_path):

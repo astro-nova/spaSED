@@ -9165,3 +9165,17 @@ keys: source=mock-galaxy · approach=priors,nrpt · kind=decision,code
 - [observed, local rehearsal, 18 × 18, 24 sweeps, scratch copy] Both arms run and are reported; the old arm's files are unchanged. The sampler's log
   prior matches a hand calculation in both arms (difference between two states -249.254 and -1832.256), the likelihood is the same.
 - [running] Command given to the user for the server; start not confirmed.
+
+### 2026-12-22 · Warmup rounds of at least 32 sweeps in the pipeline; a dustier mock galaxy
+keys: source=mock-galaxy · approach=nrpt,pipeline,priors · kind=code,decision,result
+
+- [decision, user] Copy the ladder fix from dev to the pipeline, 32 sweeps by default; build a much dustier mock.
+- [code] `spased/inference/nrpt.py` `min_round_sweeps`, `sampler.nrpt.min_round_sweeps` in `inference.default.yaml`. A run or configuration saved without
+  it counts as 2 (its own rounds) and keeps its identity, so it resumes and extends. Calling `warmup` on an old run with a new default
+  configuration starts it again (the old one goes to `revisions/`); set 2 to keep it. Log sampling stays in dev only.
+- [observed, local] Same chain as the dev driver with minimum 8; an old checkpoint extends as the chain it was; `warmup` and `fit` on the 3 x 3
+  scene run with the new default. The end-to-end workflow test was not run (over 5 minutes locally).
+- [code] `generate_mock.py --dust-scale F` multiplies the dust map (gradient and clump), nothing else; `data_dusty/` is git-ignored.
+- [observed, local] F = 4 (agent's choice): dust2 0.40-3.80, mean 0.59, light-weighted 1.46 (original 0.10-0.95, 0.15, 0.36). Mass, age and shared
+  values identical. Total S/N, original -> dusty: u 24 -> 6, g 98 -> 29, r 126 -> 42, i 153 -> 56, z 127 -> 50, VIS 38 -> 13, H 27 -> 17. The unscaled
+  generator still reproduces the original images exactly.
