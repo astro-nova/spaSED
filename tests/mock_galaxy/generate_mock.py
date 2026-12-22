@@ -23,7 +23,7 @@ Outputs (default ./data/):
 
 Run on the GPU server (needs the FSPS SSP table in $SPASED_DATA):  python generate_mock.py [--seed N] [--plot]
 Other noise realisations of the same truth:  python generate_mock.py --seed N --outdir data/seed_N
-A dustier galaxy, everything else equal:  python generate_mock.py --dust-scale 4 --outdir data_dusty
+A dustier, more massive galaxy:  python generate_mock.py --dust-scale 4 --log-mass 10.8 --outdir ../mock_galaxy_dusty/data
 For the reduced mock, --bin-observations integrates each native band onto the model grid. This assumes
 uniform surface brightness inside each model pixel. The main mock retains its native sampling.
 Without JAX or a GPU:  --describe rewrites description.md's generated block; --verify checks the inputs.
@@ -392,7 +392,14 @@ def main():
     ap.add_argument("--bin-observations", action="store_true", help="sum native pixels onto the reduced model grid")
     ap.add_argument("--dust-scale", type=float, default=1.0,
                     help="multiply the whole dust2 map (gradient and clump) by this; needs its own --outdir")
+    ap.add_argument("--log-mass", type=float, default=None,
+                    help="log10 of the total stellar mass formed, instead of GALAXY's; needs its own --outdir")
     args = ap.parse_args()
+    if args.log_mass is not None:
+        if args.describe or Path(args.outdir).resolve() == DATA.resolve():
+            raise SystemExit("--log-mass: give a separate --outdir (the main mock's data and description stay unchanged)")
+        GALAXY["log_mass"] = float(args.log_mass)
+        print(f"log mass {args.log_mass:g}")
     if args.dust_scale != 1.0:
         if args.describe or Path(args.outdir).resolve() == DATA.resolve():
             raise SystemExit("--dust-scale: give a separate --outdir (the main mock's data and description stay unchanged)")

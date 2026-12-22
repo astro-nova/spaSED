@@ -131,7 +131,7 @@ def figure(arms, truth, path):
         ax.spines[["top", "right"]].set_visible(False)
     h, l = axes.flat[0].get_legend_handles_labels()
     fig.legend(h, l, loc="outside upper right", ncols=3, frameon=False)
-    fig.suptitle("Mock galaxy 18 x 18: posterior of each run (median, 68% and 95%)", x=0.01, ha="left")
+    fig.suptitle(f"{path.parent.parent.name}, 18 x 18: posterior of each run (median, 68% and 95%)", x=0.01, ha="left")
     fig.savefig(path, dpi=130)
     plt.close(fig)
     print(f"figure: {path}")
@@ -139,7 +139,8 @@ def figure(arms, truth, path):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--workdir", default=str(HERE / "fitting_repeat"))
+    p.add_argument("--mock", type=Path, default=HERE, help="the mock's folder, as given to repeat_runs.py")
+    p.add_argument("--workdir", default=None, help="default: fitting_repeat/ in the mock's folder")
     p.add_argument("--arm", default="none", choices=ARMS,
                    help="which arm's four runs (repeat_runs.py --arm; design § 5.3)")
     p.add_argument("--sweeps", type=int, default=4096, help="as given to repeat_runs.py")
@@ -155,11 +156,12 @@ def main():
     from compare_arms import REPORT, regions, spatial_quantities
     from repeat_runs import settings as run_settings, run_path
 
-    wd = Path(a.workdir)
+    data = a.mock.resolve() / "data"
+    wd = a.mock.resolve() / "fitting_repeat" if a.workdir is None else Path(a.workdir)
     side = json.loads((wd / "repeat_runs.json").read_text())
     model = load_result(str(wd), 1).model
     ny, nx = model.layout.grid_shape
-    geo = json.load(open(HERE / "data" / "summary.json"))["config"]["sersic"]
+    geo = json.load(open(data / "summary.json"))["config"]["sersic"]
     reg = regions(gm, geo, ny, nx)
     qs = resolve_quantities(model, REPORT, verbose=False)
 
@@ -257,9 +259,9 @@ def main():
                  "before calling it a pass (largest max |z|: " + ", ".join(f"{k} {v['max_z']:.1f}" for k, v in worst) + ")"))
 
     print("\n=== recovery (evaluation only; pooled runs): (truth - pooled mean) / pooled sd")
-    with fits.open(HERE / "data" / "truth.fits") as h:
+    with fits.open(data / "truth.fits") as h:
         tm = {k: np.asarray(h[k.upper()].data, float)[None] for k in ("logmass", "tage", "dust2")}
-    true_model = gm.load_model(HERE / "data" / "summary.json")
+    true_model = gm.load_model(data / "summary.json")
     truth = dict(zip(REPORT, evaluate_quantities(true_model, resolve_quantities(true_model, REPORT, verbose=False),
                                                  np.asarray(true_model.theta)[None])[0]))
     truth.update({k: float(v[0]) for k, v in spatial_quantities(tm, reg).items()})

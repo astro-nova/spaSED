@@ -30,6 +30,13 @@ Another dust prior (2026-12-22, todo/new_plan.md): the log runs again with dust2
 
     python repeat_runs.py run --arm log-half-t --sweeps 8192 --which 0 1        # one run from each start
     python reproducibility.py --arm log-half-t --against log --sweeps 8192      # figure and table
+
+Another mock of the same scene (``--mock``: a folder with its own ``data/``; its fits are saved there). ``prepare`` also makes
+stages 1-2 when the folder has none, with the settings of nbs/02 Fitting.ipynb:
+
+    python repeat_runs.py prepare --mock ../mock_galaxy_dusty
+    python repeat_runs.py run --mock ../mock_galaxy_dusty --arm log-half-t --sweeps 8192 --which 0 1
+    python reproducibility.py --mock ../mock_galaxy_dusty --arm log-half-t --sweeps 8192
 """
 import argparse
 import hashlib
@@ -44,12 +51,44 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-SRC = HERE / "fitting"
-WD = HERE / "fitting_repeat"
+MOCK = HERE                                             # the mock's folder (--mock): data/, fitting/, fitting_repeat/
+SRC = MOCK / "fitting"
+WD = MOCK / "fitting_repeat"
 RUNS = [(0, 1), (1, 3), (0, 2), (1, 4)]                 # (start index, NRPT seed)
 SIDE = WD / "repeat_runs.json"
 DUST_PRIOR = {"log-half-t": "half-t"}                   # arm: its dust prior (fit_setup.DUST_PRIORS)
 ARMS = ["none", "capped", "retry", "log", *DUST_PRIOR]
+
+
+def use_mock(folder):
+    """Read the data of, and save the fits in, another mock's folder."""
+    global MOCK, SRC, WD, SIDE
+    MOCK = Path(folder).resolve()
+    if not (MOCK / "data" / "summary.json").exists():
+        raise SystemExit(f"no mock in {MOCK}: make its data/ first (generate_mock.py --outdir {MOCK / 'data'})")
+    SRC, WD = MOCK / "fitting", MOCK / "fitting_repeat"
+    SIDE = WD / "repeat_runs.json"
+
+
+def load_observations():
+    import fit_setup as fs
+    obs = fs.load_observations(obs_dir=MOCK / "data" / "observations")
+    obs.zred = fs.gm.ZRED
+    return obs
+
+
+def first_stages():
+    """Stages 1-2 in ``fitting/`` as nbs/02 Fitting.ipynb makes them; read back when they are there."""
+    import fit_setup as fs
+    from spased import priors
+    from spased.fitting import FitConfig, ScienceConfig, InferenceConfig, ExecutionConfig, prepare_model, fit_integrated
+    cfg = FitConfig(science=ScienceConfig(integrated_error_floor=fs.ERROR_FLOOR,
+                                          integrated_prior_mapping={"logmass": priors.TopHat(mini=8, maxi=13)},
+                                          report_quantities=["log_mass_formed", "mw_age", "tau", "logzsol", "dust2"],
+                                          report_fields=["logmass", "tage", "dust2"]),
+                    inference=InferenceConfig.load_default(seed=0),
+                    execution=ExecutionConfig(workdir=str(SRC), max_call_minutes=120, max_total_hours=6))
+    fit_integrated(prepare_model(load_observations(), model=fs.build_fit_model(), emulator="build", config=cfg))
 
 
 def run_path(start, seed, arm="none"):
@@ -89,8 +128,10 @@ def copy_stages():
 
 def prepare():
     from spased.fitting import load_result, initialize_model, FitConfig, InferenceConfig, ExecutionConfig
-    import fit_setup as fs
     from truth_check import make_predictor, chi2_bands
+    if not (SRC / "restart" / "02_integrated.result.pkl").exists():
+        print(f"no stages 1-2 in {SRC}: making them")
+        first_stages()
     copy_stages()
     p_src, i_src = load_result(str(SRC), 1), load_result(str(SRC), 2)
     prepared, integrated = load_result(str(WD), 1), load_result(str(WD), 2)
@@ -105,9 +146,7 @@ def prepare():
     starts = np.asarray(init.starts, float)
     print(f"stage 3: {len(starts)} starts (requested 2); selection {init.selection}")
     model = prepared.model
-    obs_set = fs.load_observations()
-    obs_set.zred = fs.gm.ZRED
-    pe, imobs = make_predictor(model, obs_set, 8)
+    pe, imobs = make_predictor(model, load_observations(), 8)
     chi = chi2_bands(pe(starts), imobs).sum(1)
     th1, w1 = np.asarray(integrated.nested["samples"], float), np.asarray(integrated.weights, float)
     names1 = list(integrated.model1.layout.free_names)
@@ -236,7 +275,9 @@ def main():
     p.add_argument("--sweeps", type=int, default=4096, help="production sweeps per run; larger extends finished runs")
     p.add_argument("--seed-offset", type=int, default=0,
                    help="added to the NRPT seeds 1-4 (fresh seeds for § 5.3: 4 gives 5-8)")
+    p.add_argument("--mock", type=Path, default=HERE, help="the mock's folder (default: this one)")
     a = p.parse_args()
+    use_mock(a.mock)
     raise SystemExit(prepare() if a.action == "prepare" else run(a.cap_hours, a.which, a.arm, a.seed_offset, a.sweeps))
 
 

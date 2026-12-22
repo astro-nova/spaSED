@@ -9175,7 +9175,18 @@ keys: source=mock-galaxy · approach=nrpt,pipeline,priors · kind=code,decision,
   configuration starts it again (the old one goes to `revisions/`); set 2 to keep it. Log sampling stays in dev only.
 - [observed, local] Same chain as the dev driver with minimum 8; an old checkpoint extends as the chain it was; `warmup` and `fit` on the 3 x 3
   scene run with the new default. The end-to-end workflow test was not run (over 5 minutes locally).
-- [code] `generate_mock.py --dust-scale F` multiplies the dust map (gradient and clump), nothing else; `data_dusty/` is git-ignored.
-- [observed, local] F = 4 (agent's choice): dust2 0.40-3.80, mean 0.59, light-weighted 1.46 (original 0.10-0.95, 0.15, 0.36). Mass, age and shared
+- [code] `generate_mock.py --dust-scale F` multiplies the dust map (gradient and clump), nothing else. The dusty mock has
+  its own folder, `tests/mock_galaxy_dusty/` (user); its data are git-ignored and the scripts shared.
+- [observed, local] F = 4 (agent's choice): dust2 0.40-3.80, mean 0.59, mass-weighted 1.46 (original 0.10-0.95, 0.15, 0.36). Mass, age and shared
   values identical. Total S/N, original -> dusty: u 24 -> 6, g 98 -> 29, r 126 -> 42, i 153 -> 56, z 127 -> 50, VIS 38 -> 13, H 27 -> 17. The unscaled
   generator still reproduces the original images exactly.
+- [code, user] `repeat_runs.py` and `reproducibility.py` take `--mock FOLDER` (default the original mock); `prepare` makes stages 1-2 when the folder has
+  none, with the settings of nbs/02 Fitting.ipynb. Rehearsed on a scratch copy of the dusty mock with short runs; the original's report is unchanged.
+- [observed, local, dusty mock, stage 3 with amplitudes only] The two starts, uniform in age and dust (dust2 1.03 and 0.56), have chi^2 901 and 897 for
+  918 data. One-zone dust2 0.47 / 0.75 / 1.00 (16 / 50 / 84%; true mass-weighted 1.46), logzsol -1.01 / -0.60 / -0.25.
+- [reading] These images hardly constrain the dust map, so a fit there would mostly show the prior: run both priors, or raise the S/N.
+- [decision, user] Make the dusty mock brighter. [code] `generate_mock.py --log-mass`; the dusty mock is now dust x 4 and log mass 10.8 (x 3.2).
+- [observed, local] Its total S/N: u 20, g 90, r 131, i 176, z 155, VIS 39, H 49. chi^2 of the truth 922, of the two uniform starts 1066 and 1055 (on the
+  faint version 918, 901, 897), the difference mostly in H and g. One-zone dust2 0.37 / 0.49 / 0.74, logzsol -0.36 / -0.22 / -0.13. The starts have
+  uniform age as well and only their mass map was fitted, so a better uniform-dust fit may exist.
+- [correction] "Light-weighted" dust in today's entry on the dust prior's resistance and in "Clipped Gaussian ..." is the mass-weighted value (0.36).

@@ -37,7 +37,7 @@ disagreed then and agree now.
   width 0.2), nothing else changed: `repeat_runs.py run --arm log-half-t --sweeps 8192 --which 0 1`, one run per start, ~1.3 h. Then
   `reproducibility.py --arm log-half-t --against log --sweeps 8192` (figure). The log runs are not repeated.
 - **Watch. [observed]** On every pixel such a prior fixes the map's mean almost completely before any data (0.16 ± 0.01; true
-  map 0.15), so recovering this galaxy's mean is no evidence. Judge by `logzsol`, the light-weighted dust and the dusty clump, and by a dustier mock.
+  map 0.15), so recovering this galaxy's mean is no evidence. Judge by `logzsol`, the mass-weighted dust and the dusty clump, and by a dustier mock.
 
 | `logzsol` | Next |
 |---|---|
@@ -45,8 +45,8 @@ disagreed then and agree now.
 | Stays near −1.1 | Not dust: fit mocks whose truths are drawn from the prior, which tests the sampler directly |
 | In between | Look at the age and mass priors |
 
-**Dustier mock, ready, not fitted:** `generate_mock.py --dust-scale 4 --outdir data_dusty`, the same galaxy with four times the dust
-(light-weighted 1.46). Its total S/N per band is 1.6–4 times lower, so a low answer may be the prior or the weaker data.
+**[Dustier mock](../tests/mock_galaxy_dusty/description.md), ready, not fitted:** four times the dust (mass-weighted 1.46) and 3.2 times the
+mass, so that the S/N is near the original's and uniform dust does not fit. Use it if the half-Student t moves `logzsol`.
 
 ## Test ladder
 

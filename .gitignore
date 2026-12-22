@@ -12,8 +12,9 @@ archive/*
 demo/*/
 # scratch output of tests and runs goes in tests/misc/ (pytest skips it too)
 tests/misc/
-# made by tests/mock_galaxy/generate_mock.py --dust-scale 4 --outdir data_dusty
-tests/mock_galaxy/data_dusty/
+# made by the command in tests/mock_galaxy_dusty/description.md
+tests/mock_galaxy_dusty/data/
+tests/mock_galaxy_dusty/fitting*/
 /ladder_*.txt
 detritus/
 manual*
