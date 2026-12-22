@@ -18,7 +18,7 @@ __all__ = ["build_log_prior", "build_parameter_log_prior"]
 
 _SUPPORTED = (
     priors.Uniform, priors.TopHat, priors.Normal, priors.StudentT,
-    priors.ClippedNormal, priors.LogUniform, priors.LogNormal, priors.Beta,
+    priors.ClippedNormal, priors.ClippedStudentT, priors.LogUniform, priors.LogNormal, priors.Beta,
 )
 
 
@@ -94,6 +94,20 @@ def build_log_prior(prior):
 
         def logpdf(x):
             value = log_norm - 0.5 * ((x - mean) / sigma) ** 2
+            return jnp.where((x >= lo) & (x <= hi), value, -jnp.inf)
+
+    elif type(prior) is priors.ClippedStudentT:
+        mean, scale, df, lo, hi = (_array(p[k]) for k in ("mean", "scale", "df", "mini", "maxi"))
+        _require(np.asarray(p["scale"]) > 0, "ClippedStudentT prior requires scale > 0")
+        _require(np.asarray(p["df"]) > 0, "ClippedStudentT prior requires df > 0")
+        _require(np.asarray(p["maxi"]) > np.asarray(p["mini"]), "ClippedStudentT prior requires maxi > mini")
+        # the clipped mass is a constant: from scipy in double precision (JAX has no Student t CDF)
+        log_norm = (gammaln((df + 1.0) / 2.0) - gammaln(df / 2.0) - 0.5 * jnp.log(df * jnp.pi) - jnp.log(scale)
+                    - _array(np.log(priors._t_mass(*prior.args))))
+
+        def logpdf(x):
+            z = (x - mean) / scale
+            value = log_norm - 0.5 * (df + 1.0) * jnp.log1p(z * z / df)
             return jnp.where((x >= lo) & (x <= hi), value, -jnp.inf)
 
     elif type(prior) is priors.LogUniform:

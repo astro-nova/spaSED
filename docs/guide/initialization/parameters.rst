@@ -63,7 +63,7 @@ Priors on individual parameters
 -------------------------------
 
 Every free parameter needs a prior. The supported classes are ``Uniform``,
-``TopHat``, ``Normal``, ``StudentT``, ``ClippedNormal``, ``LogUniform``,
+``TopHat``, ``Normal``, ``StudentT``, ``ClippedNormal``, ``ClippedStudentT``, ``LogUniform``,
 ``LogNormal`` and ``Beta`` (all in ``spased.priors``); any other raises an
 error rather than being treated as flat. The model pages of
 :doc:`/guide/spectral/index` suggest a prior for every parameter.
@@ -74,6 +74,14 @@ error rather than being treated as flat. The model pages of
 * **A prior is not copied per pixel**: a scalar prior applies to the whole
   map. To let it vary across the grid, give its parameters as maps, for
   example ``TopHat(mini=floor_map, maxi=12)``.
+* **A Gaussian or Student t with cut-offs** is ``ClippedNormal(mean, sigma, mini,
+  maxi)`` or ``ClippedStudentT(mean, scale, df, mini, maxi)`` (smaller ``df``: longer
+  tails). With the mean at the left cut-off it is a half-Gaussian that peaks there,
+  for example ``ClippedNormal(mean=0, sigma=0.3, mini=0, maxi=8)`` for ``dust2``. On a map it
+  applies to every pixel, so its pull adds up over pixels the data do not constrain.
+* **The NRPT sampler needs a prior it can draw from exactly**: ``TopHat``,
+  ``ClippedNormal`` or ``ClippedStudentT`` with two finite cut-offs, with or without a
+  ``ContinuityPrior``. It refuses others by name.
 * **Keep** ``logsfr_ratios`` **bounded**, ``TopHat(mini=-5, maxi=5)``, rather than
   Prospector-α's unbounded ``StudentT``.
 

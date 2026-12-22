@@ -9,8 +9,8 @@ Everything about priors lives in the :py:mod:`spased.priors` package:
 Module                     Contents
 =========================  ===================================================================
 ``distributions``          The per-parameter prior distributions (``TopHat``, ``Normal``,
-                           ``ClippedNormal``, ``LogUniform``, ``StudentT``, ...), Prospector's
-                           classes, used in every parameter configuration.
+                           ``ClippedNormal``, ``ClippedStudentT``, ``LogUniform``, ...), mostly
+                           Prospector's classes, used in every parameter configuration.
 ``parameter_prior``        The JAX log-density of the whole parameter vector.
 ``base``                   :py:class:`SpatialPrior`, the interface of spatial priors, and
                            :py:class:`SpatialPriorSet`, their sum.
@@ -185,7 +185,7 @@ mathematics.
    A JAX function returning the element-wise normalised log-density of a
    prior distribution; its parameters broadcast against the value (a scalar
    prior over a whole map). Supported: ``Uniform``, ``TopHat``, ``Normal``,
-   ``StudentT``, ``ClippedNormal``, ``LogUniform``, ``LogNormal``, ``Beta``;
+   ``StudentT``, ``ClippedNormal``, ``ClippedStudentT``, ``LogUniform``, ``LogNormal``, ``Beta``;
    anything else raises ``TypeError``.
 
 .. py:function:: build_parameter_log_prior(config_dict, theta_index)
@@ -202,3 +202,11 @@ mathematics.
 
    The half-width of the prior's central 68% interval, element-wise over its
    (broadcast) parameters: the scale of the MAP optimiser's coordinates.
+
+.. py:function:: prior_pixel_precision(prior, coupled)
+
+   What a map's own prior adds to the curvature of each pixel, for the
+   samplers' step directions (never the density): the curvature inside its
+   range on a map with a continuity prior, the inverse variance otherwise.
+   ``None`` for classes other than ``Uniform``, ``ClippedNormal`` and
+   ``ClippedStudentT``.

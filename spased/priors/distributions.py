@@ -13,7 +13,7 @@ from scipy.special import erf, erfinv
 
 __all__ = ["Prior", "Uniform", "TopHat", "Normal", "MultiVariateNormal", "ClippedNormal",
            "LogNormal", "LogUniform", "Beta",
-           "StudentT", "SkewNormal",
+           "StudentT", "ClippedStudentT", "SkewNormal",
            "FastUniform", "FastTruncatedNormal",
            "FastTruncatedEvenStudentTFreeDeg2",
            "FastTruncatedEvenStudentTFreeDeg2Scalar"]
@@ -590,6 +590,90 @@ class StudentT(Prior):
 
     def bounds(self, **kwargs):
         return (-np.inf, np.inf)
+
+
+def _t_mass(df, a, b):
+    """Student t probability between ``a`` and ``b`` (standard units); computed in the left tail, where the CDF keeps
+    its precision, when both limits lie to the right."""
+    cdf = scipy.stats.t.cdf
+    return np.where(np.asarray(a) > 0, cdf(-np.asarray(a), df) - cdf(-np.asarray(b), df), cdf(b, df) - cdf(a, df))
+
+
+class _trunct_gen(scipy.stats.rv_continuous):
+    """Student t truncated to ``[a, b]``, the counterpart of ``scipy.stats.truncnorm`` (limits in standard units)."""
+
+    def _argcheck(self, df, a, b):
+        return (df > 0) & (a < b)
+
+    def _get_support(self, df, a, b):
+        return a, b
+
+    def _logpdf(self, x, df, a, b):
+        return scipy.stats.t.logpdf(x, df) - np.log(_t_mass(df, a, b))
+
+    def _pdf(self, x, df, a, b):
+        return np.exp(self._logpdf(x, df, a, b))
+
+    def _cdf(self, x, df, a, b):
+        return _t_mass(df, a, x) / _t_mass(df, a, b)
+
+    def _sf(self, x, df, a, b):
+        return _t_mass(df, x, b) / _t_mass(df, a, b)
+
+    def _ppf(self, q, df, a, b):
+        t, mass = scipy.stats.t, _t_mass(df, a, b)
+        x = np.where(a > 0, -t.ppf(t.cdf(-a, df) - q * mass, df), t.ppf(t.cdf(a, df) + q * mass, df))
+        return np.clip(x, a, b)
+
+
+_trunct = _trunct_gen(name="trunct", shapes="df, a, b")
+
+
+class ClippedStudentT(Prior):
+    """A Student's t prior clipped to some range: a Gaussian core with heavier tails, zero outside the range.
+
+    With ``mean`` at ``mini`` it is a half-t that peaks at the edge, e.g. ``ClippedStudentT(mean=0, scale=0.3, df=3,
+    mini=0, maxi=8)``. The larger ``df``, the lighter the tails (:class:`ClippedNormal` in the limit).
+
+    :param mean:
+        Centre of the unclipped distribution
+
+    :param scale:
+        Size of the unclipped distribution, analogous to the standard deviation
+
+    :param df:
+        Number of degrees of freedom
+
+    :param mini:
+        Minimum of the distribution (``-np.inf``: none)
+
+    :param maxi:
+        Maximum of the distribution (``np.inf``: none)
+    """
+    prior_params = ['mean', 'scale', 'df', 'mini', 'maxi']
+    distribution = _trunct
+
+    @property
+    def scale(self):
+        return self.params['scale']
+
+    @property
+    def loc(self):
+        return self.params['mean']
+
+    @property
+    def range(self):
+        return (self.params['mini'], self.params['maxi'])
+
+    @property
+    def args(self):
+        loc, scale = np.asarray(self.params['mean'], float), np.asarray(self.params['scale'], float)
+        return [self.params['df'], (self.params['mini'] - loc) / scale, (self.params['maxi'] - loc) / scale]
+
+    def bounds(self, **kwargs):
+        if len(kwargs) > 0:
+            self.update(**kwargs)
+        return self.range
 
 
 # fast versions to the above priors

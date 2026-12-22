@@ -3,7 +3,7 @@
 Modules
 -------
 distributions     1D prior distributions (``TopHat``, ``Normal``, ``ClippedNormal``,
-                  ``LogUniform``, ``StudentT``, ...), used in every parameter config
+                  ``ClippedStudentT``, ``LogUniform``, ...), used in every parameter config
 parameter_prior   JAX densities of the 1D distributions (``build_log_prior``)
 scales            ``prior_half_width``: the prior width that makes MAP coordinates
                   dimensionless

@@ -1,7 +1,8 @@
 # Sampler work order
 
 Updated **2026-12-22**. One page, one active question. Previous version with all findings:
-[snapshot 2026-12-22](archive/new_plan_snapshot_2026-12-22.md).
+[snapshot 2026-12-22](archive/new_plan_snapshot_2026-12-22.md); the log-coordinate question:
+[snapshot b](archive/new_plan_snapshot_2026-12-22b.md).
 Labels: **[observed]** measured · **[hypothesis]** untested · **[proposed]** not authorized · **[authorized]** cleared to run.
 
 ## Goal
@@ -11,35 +12,33 @@ AGN host and the TNG galaxy. Rules: [CLAUDE.md](../CLAUDE.md). Evidence standard
 
 ## The problem
 
-**On the mock galaxy (18 × 18, 974 parameters), independent NRPT runs give different answers. [observed]** Their means differ
-by up to ~1.9 posterior sd (R-hat up to 1.28), so we don't know this mock's posterior yet, and its miss against the truth
-can't be blamed on the sampler or on the degeneracies.
+**Independent runs on the mock galaxy (18 × 18, 974 parameters) now agree, but share a miss. [observed]** With the SFH times
+sampled in log and warmup rounds of at least 32 sweeps, four runs differ by at most 0.12 posterior sd (linear: up to ~1.9), with
+no cold divergences or cap rejections, at 0.64 h each. Two changes at once, so the gain is not attributed to either.
 
-**Too slow or wrong is still open. [observed, simulation 2026-12-22]** The "3 disagree, 13 unresolved, 0 agree" score is not
-evidence of wrong answers: that rule scores four *correct* runs with a correlation time of 50 sweeps as about 40% disagree,
-55% unresolved, 5% agree. Gaps of 1.9 sd would need a correlation time of about 400 sweeps or more, or trapped runs.
+**The shared miss:** `logzsol` −1.14 ± 0.07 (truth −0.30), mass-weighted `dust2` 0.83 (0.36). The linear runs gave the same
+`logzsol` (−1.09 to −1.15), so neither the coordinate nor the kernel's health causes it. Truth and draws fit equally well.
 
-**What we know about why. [observed]** The curvature of the posterior varies ~340-fold between states, and the stiffest
-states are those with the smallest τ. One frozen metric and step distribution per temperature cannot suit all of them:
-11–15% of cold transitions diverge, and 5 of 6 runs froze a poor cold kernel. Whether this causes the disagreement is open.
+**The sampler is right on the small scenes. [observed]** Log matches the reference on one zone and on 3 × 3. That does not prove it
+at 18 × 18, where the runs could share an error.
 
 ## Active question
 
-**Does sampling the SFH times in log (ln tage, ln τ) make independent mock-galaxy runs agree?** Accepted tentatively, for
-this test only (user, 2026-12-22).
+**Does the dust prior cause the shared miss? [proposed]** It reopens the 2026-12-18 decision to stop explaining this galaxy: the runs
+disagreed then and agree now.
 
-- **Why.** Light depends on fractional age, so the same step in Gyr is tiny for old stars and large for young ones. Dust
-  stays linear: `dust2` is an optical depth, so it is already the log of the flux.
-- **What changes.** Sampling coordinates only, through the exact Jacobian. Priors and continuity stay in Gyr.
-- **How.** `Parameter(coordinate="log")` on the delayed-τ SFH, used with `NRPTSettings(coordinates="declared")`, in
-  `spased/dev`. Not in `spased/inference`.
+- **Why. [hypothesis]** Pixel-scale dust is barely constrained, so the prior fills it with roughness, and a rough map cannot
+  stay near the floor at 0. Its mean rises and metallicity falls to keep the colours.
+- **Prior alone. [observed]** ln probability of the true map's mean `dust2` (0.15) relative to 0.8: −227 at continuity width 0.5
+  (now), −119 at 0.3, −8 at 0.1. Not shown: that this moves `logzsol`; much of it may come from the faint outskirts.
+- **Test. [proposed]** The 18 × 18 fit with the `dust2` width 0.1 and nothing else changed, one run per start, ~1.3 h GPU. The width
+  is a diagnosis, checked against the truth, not a setting to adopt.
 
-**Running since 2026-12-22, about 14:30.** Read these first:
-
-| Run | Where | When it is done |
-|---|---|---|
-| 3 × 3, new ladder, 16,384 sweeps | user's Mac | `python scripts/small_mocks.py 3x3 --report` |
-| 18 × 18, log and new ladder, 8,192 sweeps, the old starts and seeds | server (command given; start not confirmed) | in `tests/mock_galaxy`: `python reproducibility.py --arm log --sweeps 8192` |
+| `logzsol` | Next |
+|---|---|
+| Moves towards −0.3, dust drops | The prior is the cause: choose a physical dust prior (Later) |
+| Stays near −1.1 | Not dust: fit mocks whose truths are drawn from the prior, which tests the sampler directly |
+| In between | Look at the age and mass widths |
 
 ## Test ladder
 
@@ -49,32 +48,22 @@ Today's sampler ("linear") against the change ("log"), same seeds, stop at the f
 | # | Scene | Reference | Pass | Status |
 |---|---|---|---|---|
 | 1 | One zone (5 parameters): `small_mocks.py one` | Gradient-free population sampler (agrees with dynesty here) | All four runs match the reference to ±0.1 in probability at 3σ | **Log passes with the old and the new ladder; linear unresolved (too slow). [observed 2026-12-22]** ~7× the effective draws in the same time |
-| 2 | 3 × 3 at 0.6″ (29 parameters): `small_mocks.py 3x3` | The same, started on both sides of the metallicity valley's neck (log Z ≈ −0.7): 2–3% lies beyond it | As rung 1, that share included | **Log unresolved: 40 of 48 ok, none wrong, two dust means too imprecise; ~4× linear's effective draws in the same time. [observed]** Longer run going |
-| 3 | Mock galaxy, 18 × 18: `repeat_runs.py run --arm log` | None: two starts × two seeds | Runs agree; the old R-hat rule must be replaced first | **[authorized]**, ahead of rung 2 because the GPU was idle. Void if rung 2 shows a bias |
+| 2 | 3 × 3 at 0.6″ (29 parameters): `small_mocks.py 3x3` | The same, 102,400 steps (`--reference-steps`) | As rung 1, and the share beyond the metallicity valley's neck (2.9%) | **Log passes: 48 of 48, no shared lean; linear unresolved. [observed 2026-12-22]** |
+| 3 | Mock galaxy, 18 × 18: `repeat_runs.py run --arm log` | None: two starts × two seeds | Runs agree; the old R-hat rule must be replaced first | **Runs agree (R-hat ≤ 1.002). [observed 2026-12-22]** Old rule: unresolved, 5 of 16 summaries. The shared miss is the active question |
 | 4 | Mock quasar, then TNG and the corrected AGN host | None: independent starts | As rung 3, within 10 h | later |
 
-**Check first: a possible shared bias at rung 2.** All four 3 × 3 log runs lean the same way (mean `logmass` 0.52–0.56 below
-the reference's median, `tage` centre − rest 0.46–0.47; 0.50 is right). The rule judges runs one by one and cannot see it.
-**[proposed]** an "all four together" line in the report. If the new runs lean too, find the cause before trusting rung 3.
+**Ladder collapse, fixed in dev.** Warmup rounds of 2–4 sweeps could shrink the ladder until it lost its link to the prior; they
+now have at least 32 (user). It held in all 12 log runs (one zone, 3 × 3, 18 × 18). **[proposed]** Copy it to `spased/inference`.
 
-**Ladder collapse, fixed in dev.** Warmup rounds of 2–4 sweeps could shrink the ladder until it lost its link to the prior.
-Rounds now have at least 32 sweeps (user). Confirmed on one zone (weakest swap link 0.47–0.50 in all four runs); check it
-in the runs above, then copy it to `spased/inference`.
-
-## What rung 3 decides [proposed]
-
-| Result at 18 × 18 | Next |
-|---|---|
-| Few failed cold moves (linear: 11–15% divergences, 8–61% at the reflection cap), runs agree | Rung 4. Step sizes are not needed |
-| Many failed moves | Step rule: current, capped or retry, on the 3 × 3 scene by effective samples per hour. Capped and retry refuse log coordinates today, so that comes first |
-| Few failed moves, runs disagree or are very slow | Metric: M3, which also learns broad gradients. First compare each pattern's variation in the samples with M1's, and test a better galaxy-wide estimate alone |
-| Runs agree and miss the truth | The posterior is degenerate: a science question about priors and bands |
-
-**Watch:** log seed 3 diverged more than the others on both small scenes (8.3% and 4.9%), and again with the
-new ladder (8.7%, one zone). In the first run its pilot had chosen larger steps. If 18 × 18 shows it too, make the pilot's choice more reliable before adding a step rule.
+**Not needed now:** step rules (current, capped, retry) and the M3 metric were the remedies for failed cold moves and disagreeing
+runs, and neither occurs here. They reopen if the quasar or a real image shows either.
 
 ## Later (not now)
 
+- **A physical dust prior (user, 2026-12-22): [proposed]** uniform 0–8 is unreasonable; user suggests a Gaussian or Student t at
+  0.3 ± 0.3 with long tails. Open: on every pixel (its pull grows with the pixel count) or on the map's mean with a narrower
+  continuity width; later, dust tied to stellar mass. Exact prior draws need new code. Both mocks have dust near 0.3, so also
+  test a much dustier one.
 - **Paused:** warmup readiness check, the funnel comparison, quasar warmup rerun, SBC.
 - **Explore, then sample (user, 2026-12-22): [proposed]** after the ladder, spend the rest of the run on many chains at
   β = 1 with the same frozen kernel (on TNG only 1 of 98 temperatures samples the posterior). Gives R-hat within one run,

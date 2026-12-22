@@ -9080,3 +9080,53 @@ keys: source=mock-galaxy · approach=nrpt,hmc,diagnostics · kind=result
   seed and start and not the length of the early rounds. Its pilot's steps were not checked in this run.
 - [observed] 897-1,372 effective draws for the slowest summary. The time per draw does not compare with the earlier runs: eight
   processes shared the CPU.
+
+### 2026-12-22 · 3 × 3 mock against a four times longer reference: log passes, the shared lean was the reference's
+keys: source=mock-galaxy · approach=nrpt,hmc,diagnostics · kind=result,code,correction
+
+- [observed, user's Mac, `small_mocks.py 3x3`, arm "log-ladder", 16,384 sweeps, 4 seeds] Against the 25,600-step reference: FAILS, on 1 of
+  48 entries (logzsol, seed 2, z 4.6, limit 4.3). All four runs leaned the same way (below the reference's median: mean logmass
+  0.53-0.54, logzsol 0.51-0.52; share beyond the neck 0.03-0.04 against 0.023). 21 temperatures, weakest swap link 0.42-0.48, 227-242
+  round trips, coldest divergences 0-1.0%, 562-819 effective draws for the slowest summary.
+- [reading] The reference was accepted at an error of 0.024 in probability and a drift of 0.047, as large as the lean. The rule's false
+  alarm rate (at most 2%) was simulated with a nearly perfect reference, so it does not hold for a real one.
+- [code, agreed with the user] `small_mocks.py --reference-steps N` doubles a copy of the finished reference up to N steps and judges
+  the finished runs against it, no NRPT runs; the report adds "all runs together" (shared offset, its error, the reference's part; not
+  part of the verdict). Test added in `tests/dev/test_small_mocks.py`.
+- [observed, user's Mac, `--reference-steps 102400`] log-ladder PASSES, 48 of 48, largest z 2.2; the four runs together are off by at most
+  0.012, largest z 2.0. The reference's share beyond the neck moved from 0.023 to 0.029. The shorter "log" runs: 36 ok, 12
+  unresolved (dust2), none wrong. linear: UNRESOLVED, none wrong; its runs together are off by up to 0.07 (z up to 3.8).
+- [reading] The lean was the reference's error, not a bias of log sampling. linear's joint offsets rest on correlation times that
+  have not settled, so they do not show a bias.
+- [correction of "3 × 3 log runs lean the same way; ..." (2026-12-22)] Its open question is answered: the reference.
+- [note] The report's READING line still describes the arm "log", not "log-ladder".
+
+### 2026-12-22 · 18 × 18 mock with log SFH times: four runs agree and share the metallicity miss
+keys: source=mock-galaxy · approach=nrpt,hmc,diagnostics · kind=result
+
+- [observed, user-provided, server, `reproducibility.py --arm log --sweeps 8192`; two starts x two seeds] Largest difference between runs
+  0.12 posterior sd (max |z| 1.9); R-hat at most 1.002 (linear 2026-12-18: 1.9 sd, 1.28). Cold acceptance 0.91-0.95, divergences and cap
+  rejections 0. N 28-29, Lambda 13.5-13.6, 50-69 round trips, no lineage from the start. Warmup 0.12 h, production 0.51-0.52 h. tau 1-20 sweeps.
+- [observed] Old G4 rule: UNRESOLVED, 11 agree, 0 disagree, 5 unresolved (one run's tau profile rising in each).
+- [observed, evaluation only] Pooled: logzsol -1.141 +- 0.072 (truth -0.30, 11.7 sd), dust2 0.83 +- 0.09 (0.36), inner 0.65 (0.23), outer
+  0.95 (0.10), gradient reversed; log mass, mw_age, tau, tage within 2 sd. chi^2 952 +- 13 (truth 942, 2026-12-18).
+- [reading] The disagreement between runs is gone. Coordinates, ladder and length changed together, so no single cause is shown. The miss
+  is that of the linear runs, so it follows neither the coordinate nor an unhealthy kernel. Agreement cannot exclude an error that
+  all runs share; the 3 × 3 pass (entry above) makes it less likely without testing this size.
+
+### 2026-12-22 · How strongly the dust prior alone resists the true dust level (18 × 18)
+keys: source=mock-galaxy · approach=priors · kind=result,design,correction
+
+- [observed, local, prior only, `tests/misc/dust_prior_resistance.py`, git-ignored] ln prior density of a map mean of 0.148 (the truth,
+  unweighted) relative to 0.8: -227 at dust2 width 0.5, -119 at 0.3, -8 at 0.1 (+-0.3). Without the floor, maps at that mean have 36 / 28 / 5%
+  of their pixels below 0. Checked by counting (within ~0.3) and against "Explore-then-sample ..." (2026-12-22): -1.4 / -14.7 / -55.8
+  at 3 / 9 / 18 pixels a side for 0.36 against 0.83.
+- [correction] The -57 of that entry used the light-weighted mean; the map's plain mean is much lower.
+- [user] A stronger continuity prior also gave a bad fit. [reading] The one on record is v1 (width 0.3, another galaxy, age and mass
+  widths also narrower; logzsol -0.195): it neither supports nor excludes the dust explanation, and 0.3 resists strongly too.
+- [open] Whether this moves logzsol: the calculation has no data, and faint outskirts hardly affect the colours.
+- [proposed] The 18 × 18 fit with dust2 width 0.1 alone changed, one run per start, ~1.3 h. Reopens "stop explaining this galaxy"
+  (2026-12-18), whose reason was that the runs disagreed. Awaiting the user.
+- [user] Dust should be ~0 where there is no galaxy, and uniform 0-8 is unreasonable; suggests a Gaussian or Student t at 0.3 +- 0.3 with
+  long tails. [agent] On every pixel its pull grows with the pixel count; on the map's mean it counts once but needs a narrower
+  continuity width. Exact prior draws cover only flat priors with continuity. The mocks' dust (0.36, 0.3) would flatter it.

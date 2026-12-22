@@ -550,9 +550,9 @@ def _scene_metric_parts(observations, model, sps, sp, with_structure=False, temp
     no curvature in q (no continuity prior in q, no radial prior; a uniform box) gets the box's precision
     12 / width^2 per pixel in ``"diag_prior"``: q's own inverse variance, as the NRPT start already uses for the
     galaxy-wide coordinates (2026-11-24). Without it such a map's prior part is 0 and the metric is singular at
-    beta 0 (2026-11-26, a per-pixel AGN map without a spatial prior)."""
-    from ..fitting.prior_draws import _is_a
-    from ..priors.distributions import Uniform
+    beta 0 (2026-11-26, a per-pixel AGN map without a spatial prior). A clipped Gaussian or Student t prior adds its own
+    curvature, or its inverse variance on a map without continuity (:func:`spased.priors.prior_pixel_precision`)."""
+    from ..priors.scales import prior_pixel_precision
     lay = model.layout
     n_y, n_x = lay.grid_shape
     all_idx = np.arange(model.ndim)
@@ -569,9 +569,11 @@ def _scene_metric_parts(observations, model, sps, sp, with_structure=False, temp
     radial_names = {n for pr in (sp.priors if sp is not None else []) if type(pr).__name__ == "RadialDecayPrior"
                     for n in pr.param_names}
     diag = []
-    lo_b, hi_b = lay.bounds()
     for name in lay.spatial_names:
-        if name not in model.theta_index or name in radial_names or not _is_a(lay.spec(name).prior, Uniform):
+        if name not in model.theta_index or name in radial_names:
+            continue
+        prior = lay.spec(name).prior
+        if prior_pixel_precision(prior, True) is None:
             continue
         idx = all_idx[model.theta_index[name]].reshape(n_y * n_x, -1)
         nc = idx.shape[1]
@@ -579,10 +581,11 @@ def _scene_metric_parts(observations, model, sps, sp, with_structure=False, temp
         for blk in cont:
             if blk["name"] == name and not blk["tempered"]:
                 in_q = in_q + np.broadcast_to(np.asarray(blk["prec"], float).reshape(-1), (nc,))
-        width = hi_b[idx] - lo_b[idx]
-        flat = (in_q <= 0)[None, :] & np.isfinite(width) & (width > 0)
-        if flat.any():
-            diag.append({"name": name, "prec": np.where(flat, 12.0 / np.where(flat, width, 1.0) ** 2, 0.0)})
+        on_map = lambda v: np.broadcast_to(v, lay.spec(name).shape).reshape(n_y * n_x, nc)
+        prec = np.where((in_q > 0)[None, :], on_map(prior_pixel_precision(prior, True)),
+                        on_map(prior_pixel_precision(prior, False)))
+        if prec.any():
+            diag.append({"name": name, "prec": prec})
     for pr in (sp.priors if sp is not None else []):
         if type(pr).__name__ != "RadialDecayPrior":
             continue

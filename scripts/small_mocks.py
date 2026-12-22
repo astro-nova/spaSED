@@ -5,6 +5,7 @@ Run on the GPU server from the repository root, one scene at a time (each call c
     python scripts/small_mocks.py one              # the mock galaxy's 3 x 3 scene summed to one zone, 5 parameters
     python scripts/small_mocks.py 3x3              # 3 x 3 pixels at 0.6", 29 parameters
     python scripts/small_mocks.py 3x3 --report     # only print the report of what is finished
+    python scripts/small_mocks.py 3x3 --reference-steps 102400     # judge the finished runs against a longer reference
 
 On a CPU with cores to spare, the seeds can run side by side once the reference is finished:
 
@@ -121,11 +122,28 @@ def judge(ref_runs, chains, tau_profile):
                 z = np.abs(frac - q) / total
             precise = bool(np.all(SIGMA * total <= TOLERANCE))
             wrong = bool(settled and np.any(z > z_lim))
-            rows.append({"run": run, "summary": nm, "fraction": frac, "right": q, "error": total, "z": z,
+            rows.append({"run": run, "summary": nm, "fraction": frac, "right": q, "error": total, "ref_error": ref_err, "z": z,
                          "ess": float(np.nanmin(q * (1 - q) / err ** 2)) if np.isfinite(err).any() else 0.0,
                          "verdict": "DISAGREES" if wrong else "ok" if settled and precise else "UNRESOLVED"})
     # usable: the reference takes at most half of the error budget (in variance) of the +-0.1 rule
     return rows, z_lim, bool(max(e.max() for *_, e in table.values()) * SIGMA <= TOLERANCE / np.sqrt(2))
+
+
+def together(rows):
+    """The arm's runs taken as one, per summary: ``{summary: (mean fraction - right, its error, the reference's share of
+    that error, z)}``, one value per cut. A lean shared by all runs shows here and not in ``judge``, which takes them one
+    by one. The runs' own errors average down; the reference's does not, because every run is compared with the same one.
+    Read beside the verdict, never part of it."""
+    out = {}
+    for nm in dict.fromkeys(r["summary"] for r in rows):
+        rs = [r for r in rows if r["summary"] == nm]
+        ref = rs[0]["ref_error"]
+        own = np.stack([np.sqrt(np.maximum(r["error"] ** 2 - ref ** 2, 0)) for r in rs])
+        err = np.hypot(np.sqrt((own ** 2).sum(0)) / len(rs), ref)
+        off = np.mean([r["fraction"] for r in rs], axis=0) - rs[0]["right"]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out[nm] = (off, err, ref, np.abs(off) / err)
+    return out
 
 
 def arm_verdict(rows, complete):
@@ -191,7 +209,7 @@ def scene(name, out):
     return model, obs, starts, summaries
 
 
-def reference(model, obs, starts, summ, path, t_end):
+def reference(model, obs, starts, summ, path, t_end, min_steps=0):
     """Separate differential-evolution populations (ter Braak 2006) on prior x likelihood, in physical units.
 
     Populations 1-2 start below the neck in metallicity, 3-4 above it, 5-6 along the whole valley. They sample the
@@ -200,15 +218,17 @@ def reference(model, obs, starts, summ, path, t_end):
     of the marginal by at most e^FLAT: what lies lower still cannot matter at the +-0.1 of the pass rule.
 
     The length doubles, the first half always discarded, until every summary, the share beyond the neck included, agrees
-    between the populations and does not drift within the kept half, at two successive lengths. Saved at every doubling; continues from there."""
+    between the populations and does not drift within the kept half, at two successive lengths. Saved at every doubling; continues from there.
+    ``min_steps``: keep doubling a finished reference up to this length, and stop there even if it no longer agrees."""
     z = np.load(path) if path.exists() else None
     if z is not None and "weights" not in z.files:                    # made before the valley was covered (2026-12-22)
         print("[reference] the saved reference is from an earlier version: making a new one (sampler runs are kept)")
         z = None
-    if z is not None and bool(z["done"]):
+    if z is not None and bool(z["done"]) and int(z["steps"]) >= min_steps:
         return z
     import jax
     import jax.numpy as jnp
+    from spased.utils.progress import tqdm
     lp, _, _ = model.build_log_posterior_fn(obs, model.components, spatial_priors=model.spatial_priors, u_ref="init")
     one = lambda th: lp.physical.log_likelihood(th) + lp.physical.log_prior(th)
     logp = jax.vmap(one)
@@ -260,11 +280,15 @@ def reference(model, obs, starts, summ, path, t_end):
         b = jnp.asarray(bias, jnp.float32)
         l = logp(X.reshape(-1, d)).reshape(N_POP, POP_SIZE) + jnp.interp(X[..., iz], mid, b)
         thin = max(goal // 2 // 100 // 16, 1)                        # about 16 stored generations per doubling
+        bar = tqdm(total=goal, initial=n, desc="reference", unit="step")
         while n < goal:
             X, l = block(X, l, jax.random.fold_in(jax.random.PRNGKey(0), n), b)
+            l.block_until_ready()                                    # so that the bar shows work done, not queued
             n += 100
+            bar.update(100)
             if n > goal // 2 and (n // 100) % thin == 0:
                 kept.append(np.asarray(X))
+        bar.close()
         A = np.stack(kept)                                           # (generations, populations, members, d)
         W = np.exp(-np.interp(A[..., iz], np.asarray(mid), bias))   # undoes the bias
         table = reference_table(population_runs(A, W, summ))
@@ -286,8 +310,10 @@ def reference(model, obs, starts, summ, path, t_end):
         next_bias = np.minimum(-lm, FLAT)
         np.savez(path, kept=A, weights=W, last=np.asarray(X), steps=n, done=done, good=good, error=err, bias=bias, next_bias=next_bias)
         bias = next_bias
-        if done:
+        if done and n >= min_steps:
             return np.load(path)
+        if min_steps and n >= min_steps:
+            raise SystemExit(f"the reference does not agree with itself at {n} steps: nothing can be judged against it")
         if time.time() > t_end:
             raise SystemExit("time cap reached before the reference settled: run the same command again to continue")
 
@@ -344,6 +370,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("scene", choices=["one", "3x3"])
     p.add_argument("--report", action="store_true", help="only report the finished runs")
+    p.add_argument("--reference-steps", type=int, default=0, metavar="N",
+                   help="double a copy of the finished reference up to N steps, then report the finished runs against it; "
+                        "no NRPT runs, and the original reference and its report are kept")
     p.add_argument("--sweeps", type=int, default=4096, help="production sweeps per run; larger extends finished runs")
     p.add_argument("--cap-hours", type=float, default=3.0, help="stop starting work after this long; run again to go on")
     p.add_argument("--arms", nargs="+", default=["linear", "log"], choices=list(ARMS))
@@ -363,7 +392,15 @@ def main():
     ref_path = a.out / f"reference_{a.scene}.npz"
     if a.report and not (ref_path.exists() and "weights" in np.load(ref_path).files and bool(np.load(ref_path)["done"])):
         raise SystemExit("no finished reference yet")
-    ref = reference(model, obs, starts, summ, ref_path, t_end)
+    if a.reference_steps:
+        import shutil
+        if not (ref_path.exists() and bool(np.load(ref_path)["done"])):
+            raise SystemExit("no finished reference to extend: run without --reference-steps first")
+        longer = a.out / f"reference_{a.scene}_{a.reference_steps}.npz"
+        if not longer.exists():
+            shutil.copy2(ref_path, longer)
+        ref_path, a.report = longer, True
+    ref = reference(model, obs, starts, summ, ref_path, t_end, a.reference_steps)
     path = lambda arm, seed: a.out / f"nrpt_{a.scene}_{arm}_seed{seed}.pkl"
     if not a.report:
         target = smc.scene_target(obs, model, model.components, model.spatial_priors, preconditioners="identity",
@@ -432,6 +469,14 @@ def report(nr, a, ref, summ, path):
                 w = min((r for r in rows if r["run"] == k), key=lambda r: r["ess"])
                 print(f"seed {k}: slowest {w['summary']}, {w['ess']:.0f} effective draws, {60 * w['ess'] / minutes[k]:.0f} per hour "
                       "of total time")
+        if rows:
+            print(f"all {len(chains)} runs together (not part of the verdict; the cut furthest off in z):")
+            for nm, (off, err, ref_err, z) in together(rows).items():
+                i = int(np.argmax(np.nan_to_num(z)))
+                cut = "share" if nm == BEYOND else f"{QUANTILES[i]:.0%}"
+                sign = -1 if nm == BEYOND else 1                    # the table's fraction is the share NOT beyond
+                print(f"  {nm:24s} {cut:>5s}: off by {sign * off[i]:+.3f} +- {err[i]:.3f} (reference alone {ref_err[i]:.3f}), "
+                      f"z {z[i]:.1f}")
         verdicts[arm] = arm_verdict(rows, len(chains) == len(SEEDS))
         print(f"{arm}: {verdicts[arm]} ({len(chains)} of {len(SEEDS)} runs; z limit {z_lim:.1f})")
         if rows and not ref_ok:
@@ -447,7 +492,8 @@ def report(nr, a, ref, summ, path):
         if log == "PASSES" else
         "log gives a wrong answer on a small scene. Stop here and debug; do not go up." if log == "FAILS" else
         "not enough samples to judge log. Rerun with a larger --sweeps (four times the present one)."))
-    (a.out / f"report_{a.scene}.json").write_text(json.dumps({"verdicts": verdicts, "failures_at_coldest": health,
+    longer = f"_ref{a.reference_steps}" if a.reference_steps else ""
+    (a.out / f"report_{a.scene}{longer}.json").write_text(json.dumps({"verdicts": verdicts, "failures_at_coldest": health,
                                                                "sweeps": a.sweeps, "driver": nr.VERSION}, indent=1))
 
 
