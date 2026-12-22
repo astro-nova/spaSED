@@ -180,10 +180,13 @@ label the efficiency comparison uninformative about the mock's failure mechanism
 
 ### 5.2 Reduced mock with an independently checked reference
 
-Propose a 2 × 2 grid with logmass, tage and dust2 maps plus τ and logzsol (14 parameters). Keep the mock's
-model, bands and prior construction. Regenerate the data with a proposed `--grid` option. Agree the physical
-scene and sampling scale first. Check the resulting PSF coupling, signal and posterior stiffness range.
-Coarse pixels alone cannot establish that this reproduces the original geometry.
+Use a 3 × 3 grid at 0.6″ per pixel (user, 2026-12-21). The generator has 27 map parameters.
+Freeing τ and logzsol in the fit gives 29 parameters. Keep the spectral model, ten bands, 1.8″ footprint
+and prior construction. Bin VIS 6 × 6, LSST 3 × 3 and NISP 2 × 2. For uniform surface brightness within
+each model pixel, the effective PSF integrates the fine response over the emitting cell and the output
+bin. Sum independent sky variances and draw Poisson counts at the summed flux with unchanged gain.
+The fit applies the error floor to the binned measurements. Check signal, PSF coupling and stiffness on
+this reduced scene before interpreting the baseline and capped comparison. Binning loses spatial information.
 
 For dynesty, transform independent uniforms to the scalar box priors and include the continuity log density
 once in the log-likelihood. This gives the desired posterior for these fixed priors. Compare log targets at
@@ -248,7 +251,7 @@ reverse evaluation. None of these extensions is part of the initial comparison.
 | Search | Halving is a proposed grid. Agree candidate budget, retrospective split, validation length, residual and health criteria before the screen. For context, Modi, Barnett & Carpenter use a constant reduction factor between stages and study 2, 5 and 10 (§4.1, from a summary of the HTML rendering, not checked verbatim). |
 | L_max and retry count | Existing pilot rule (initially 100, ±5 per round). One retry by design. |
 | Toy | Propose 8 × 8 and κ = log(10³) motivated by the scans. Specify w₀, Q strength, box, occupancy regions and required reference precision before comparing arms. |
-| Reduced mock | Proposed 2 × 2, pixel scale based on the widest PSF FWHM. Science choice pending. |
+| Reduced mock | 3 × 3 at 0.6″, with observations binned to that grid (user, 2026-12-21). |
 | Replication | Propose four seeds per arm as in test 1, same schedule across arms. Use fresh seeds in §5.3. Shared seeds do not guarantee paired trajectories. |
 | Collision cap | Propose 100 for comparability with mock v2, unchanged across arms. This is a test setting. |
 | Decision thresholds | Agree the reference error budget, precision requirements, practical efficiency margin and seed uncertainty procedure before scoring. Keep test 1's G4 rule. |
@@ -283,7 +286,7 @@ actual and padded retry work separately; the filling control branches from one f
 | Chain uncertainty: batch-length profile of the mean, resolved by the tau rule; quantiles by indicator variance × Hall–Sheather sparsity | implemented (quantiles 2026-12-20b) | Estimated / empirical SE: means 1.07–1.15, quantiles 1.13–1.23 on exact funnel chains and AR(1) (batch quantiles had given 2.3–2.65) |
 | Eligibility and ranking | implemented (2026-12-20b) | Remedy arms need an explicit validation pass; aggregates over eligible runs; ranking withheld if a prescribed run is missing, ineligible or unresolved; the mechanism counts as exercised only if baseline failures concentrate in stiff states (exact bounds at 3σ, the readiness level as a draft) |
 | G4 verdict with a remedy | implemented (2026-12-20b) | No automatic PASS until the pairwise Monte Carlo criterion is agreed: "PENDING REVIEW" when R-hat < 1.01 everywhere; withheld unless all prescribed runs are present, eligible, full length, with every summary |
-| Reduced scene: generator ``--grid-n`` / ``--pixel-scale``, separate output | implemented; **scene and scale need the user's confirmation** | n = 2 puts the galaxy centre at a pixel corner and gave a Sérsic integration warning; n = 3 gives the core its own pixel (29 parameters). Reviewer (2026-12-20) prefers 3 × 3 at 0.6″ |
+| Reduced scene: generator ``--grid-n`` / ``--pixel-scale``, separate output | binning implemented, server verification pending | n = 2 puts the galaxy centre at a pixel corner and gave a Sérsic integration warning; n = 3 gives the core its own pixel (29 parameters). Reviewer (2026-12-20) prefers 3 × 3 at 0.6″ |
 | Four-run test with a remedy: seeds 5–8, the test-1 starts, one arm named explicitly | implemented | Design § 5.3; never both arms automatically |
 
 ## 8. Work order and budget

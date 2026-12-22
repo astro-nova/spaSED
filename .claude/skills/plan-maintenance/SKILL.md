@@ -5,14 +5,14 @@ description: How to update spaSED's work-order documents. Use when editing todo/
 
 # Plan maintenance
 
-The user set these rules (2026-10-15; plan size amended 2026-11-23). The documents split the work:
+The user set these rules (2026-10-15; plan shortened 2026-12-22). The documents split the work:
 the plan says what to do next, the history records what happened and why, and the cell index says
 how to run things. Keeping each in its place is what keeps the plan short enough to read at the
 start of every session.
 
 | Content | Home |
 |---|---|
-| Goal, essential rules, current findings and uncertainties, one active decision, the next 1–3 tests with success/stop criteria | `todo/new_plan.md` |
+| Goal, the problem, one active question, the test ladder with its pass rules, what comes later | `todo/new_plan.md` |
 | Results, numbers, corrections, failed attempts, reasoning, decisions with their reasons | `todo/history.md` |
 | Cell and script names, dependencies, inputs/outputs, run instructions, run status | `scripts/cells/README.md` |
 | Substantial superseded material: old plan versions, finished designs, reviews | `todo/archive/` |
@@ -26,24 +26,21 @@ Edit on top of that state, not on your recollection of the plan.
 
 ## The plan
 
-Keep `todo/new_plan.md` a concise current work order of 100–250 lines, the Lessons recorded
-section included (the user raised the limit by 100 lines for it on 2026-11-23). Its existing sections (Goal, Essential rules, Where things stand, Lessons
-recorded, Open uncertainties, Active decision, Next steps, Adoption gates, To do, Parked, Records)
-stay; keep exactly one active decision.
+Keep `todo/new_plan.md` to one page: at most ~100 lines (cut from 100-250 in the 2026-12-22 cleanup). Its sections are
+Goal, The problem, Active question, Test ladder, If ... not enough, Later, Records. Keep exactly one active question.
 
-Replace outdated content rather than appending: rewrite a superseded finding to the current state
-and put the old version and its reasoning in the history. Update the `Updated **date**` line and
-the summary paragraph at the top. When a change would push the plan over its length, move detail
-and reasoning to the history rather than dropping findings or uncertainties.
+- **Replace, don't append.** Rewrite a superseded finding to the current state; its numbers and reasoning go to the
+  history. The plan holds only the findings needed to understand the active question.
+- **New ideas and side findings go under Later**, one line each. They do not become the active question until the
+  current one is answered or stopped.
+- **Label** results and steps: **[observed]** measured, **[hypothesis]** untested, **[proposed]** not authorized,
+  **[authorized]** cleared to run. Only the user authorizes.
+- **Keep mock recovery apart from sampler reliability** (`todo/sampler_gates.md`).
+- **Plain words.** Explain a term or run name the first time it appears, or leave it out.
+- Update the `Updated **date**` line.
 
-Label every result and step with the plan's legend: **[observed]** measured · **[reported]** user
-report, not yet recorded · **[hypothesis]** untested · **[proposed]** not authorized ·
-**[authorized]** cleared to run. Report mock recovery and sampler reliability separately; if a
-queued test cannot distinguish the outcomes it claims to, say so beside it and keep the cause
-unresolved (see `todo/sampler_gates.md`).
-
-Before a substantial rewrite, save the current plan as
-`todo/archive/new_plan_snapshot_<YYYY-MM-DD>.md` and link it under Records.
+Before a substantial rewrite, save the current plan as `todo/archive/new_plan_snapshot_<YYYY-MM-DD>.md` (its relative
+links need one more `../`) and link it under Records. When a design note changes status, update `todo/README.md`.
 
 ## The history
 
@@ -59,7 +56,7 @@ completed or dropped section. A cell's presence or runtime estimate is not a req
 
 ## After editing
 
-Check that there is one consistent queue: the active decision, next steps, To do and Parked agree
+Check that there is one consistent queue: the active question, the test ladder and Later agree
 with each other and with the latest decision in the history, and nothing stays queued that a newer
 entry stopped or parked. Check the plan's length with `wc -l todo/new_plan.md`, and that its links
 to the history, cell index, designs and archive still resolve.

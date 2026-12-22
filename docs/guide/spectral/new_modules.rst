@@ -38,6 +38,8 @@ The parts:
 ``parameters``
    :py:class:`~spased.spectral.Parameter` declarations, with defaults, units
    and a description; ``default=None`` means required.
+   ``coordinate="log"`` asks samplers to move in the logarithm of a positive
+   scale (see :ref:`sampling-coordinate`).
 ``requires``, ``provides``
    The quantities the component consumes (they arrive in ``q``) and produces.
 ``setup(model)``
@@ -73,6 +75,27 @@ computes parameters or quantities from others, ``func(p, q, xp) -> dict``:
    av = Derived(lambda p, q, xp: {"dust2": p["Av"] / 1.0857},
                 parameters=[Parameter("Av", 1.0, "mag")],
                 outputs_params=["dust2"], name="av_to_dust2")
+
+.. _sampling-coordinate:
+
+Choosing the sampling variable
+------------------------------
+
+For a positive scale such as a timescale, a fixed step is large when the value
+is small and negligible when it is large, which makes the posterior hard to
+sample. The component can ask for steps in the logarithm:
+
+.. code-block:: python
+
+   Parameter("tau", 1.0, "Gyr", "e-folding time", coordinate="log")
+
+This changes how the sampler moves and nothing else. The prior stays the one you
+gave the parameter: a uniform prior in Gyr is still uniform in Gyr, because the
+sampler includes the Jacobian. Values and results stay in Gyr, and saved results
+stay valid. The prior's lower bound must be above zero.
+
+``DelayedTauSFH`` declares it for ``tage`` and ``tau``. It is experimental: only the
+development sampler uses it, with ``NRPTSettings(coordinates="declared")``.
 
 Tables
 ------

@@ -170,6 +170,13 @@ class Parameter:
         ``log_lagn_5500``. Samplers may use a coordinate adapted to the
         flux level for these parameters (``build_amplitude_map``); ratios to
         another amplitude are not amplitudes.
+    coordinate : {"", "log"}
+        The variable a sampler should move in: ``"log"`` for a positive scale
+        whose fractional changes matter, such as a star formation timescale.
+        A hint about geometry only: the prior and the posterior stay those of
+        the parameter itself (the sampler includes the Jacobian), values and
+        results stay in ``units``, and the prior's lower bound must be above
+        zero. Not part of a model's fingerprint.
     """
     name: str
     default: object = None
@@ -178,6 +185,15 @@ class Parameter:
     n: int = 1
     shared: bool = False
     amplitude: str = ""
+    coordinate: str = ""
+
+    # fields that describe how to sample a parameter, not what the model is (spased.utils.fingerprint)
+    _not_content = ("coordinate",)
+
+    def __post_init__(self):
+        if self.coordinate not in ("", "log"):
+            raise ValueError(f"Parameter '{self.name}': coordinate={self.coordinate!r} is not supported; "
+                             "use \"log\", or leave it out to sample the parameter itself")
 
 
 @dataclass(frozen=True)
@@ -1103,6 +1119,13 @@ class ModelComponents:
                                          "amplitude")
                     out[spec.name] = spec.amplitude
         return out
+
+    def sampling_coordinates(self):
+        """``{name: "log"}``: the parameters some component asks to be sampled
+        in another variable (``Parameter.coordinate``)."""
+        return OrderedDict((spec.name, spec.coordinate) for c in self.components
+                           for spec in c.parameters
+                           if spec.coordinate and spec.name in self.parameters)
 
     def parameter_table(self):
         """List of dicts describing all parameters (name, n, default, units, owners)."""

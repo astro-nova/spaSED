@@ -28,6 +28,12 @@ later which data tables ship with the package. Until then, other machines need t
 |---|---|---|
 | [workflow_cell.py](workflow_cell.py) — W | **Written 2026-12-17, not run.** The five stages of `spased.fitting` (prepare_model, fit_integrated, initialize_model, warmup, fit) with NRPT (`spased.inference.nrpt`: the dev driver's chain, records outside the checkpoint) on the notebook scene; [5b] a second run and `compare_runs`; [R] read back. Stage 1-3 results of a six-stage WORKDIR are reused. | notebook setup → `stages_{TAG}/` (`01_model.h5` … `03_initialization.h5`, `runs/main/`) |
 
+## Small mocks: does log sampling of the SFH times fix the sampler? (active, 2026-12-22)
+
+| Script | Status and purpose | Inputs → outputs |
+|---|---|---|
+| [small_mocks.py](../small_mocks.py) | **Checked locally with `--quick`; full runs pending on the server.** `python scripts/small_mocks.py one`, then `3x3`. Makes the scene, a gradient-free reference, and four NRPT runs per arm (linear / log); prints one report with a verdict. Resumable; `--sweeps` extends finished runs, `--report` only prints. Rule tested in `tests/dev/test_small_mocks.py`. | mock inputs, FSPS table → `tests/mock_galaxy/small_mocks/` |
+
 ## Mock galaxy scripts (`tests/mock_galaxy/`, standalone; run on the server from that directory)
 
 Stages 1–3 and arms A / B come from `nbs/02 Fitting.ipynb` (workdir `fitting/`). Each script prints one pasteable report.
@@ -62,9 +68,9 @@ screen → toy_preflight → toy_timing → toy_control → toy_run → toy_scor
 `--xla_gpu_deterministic_ops=true` (user 2026-12-20: the server GPU varies between identical runs without it). For the toy, inspect the validation verdicts with
 `grep -E '\[toy\]|NOT PASSED' scripts/stiffness/out/logs/toy_run.log`. The per-statistic results are in
 `scripts/stiffness/out/toy/scores.pkl`. The retry production failure counts in the score cover the first stage.
-For a reduced comparison after toy review and scene confirmation, run
-`GRID_N=… PIXEL_SCALE=… bash scripts/stiffness/overnight.sh reduced_generate reduced_fit dynesty_funnel dynesty_reduced
-reduced`. The full-mock four-run test for one arm only when named: `mock:capped` or `mock:retry`. Logs in
+Generate with `GRID_N=3 PIXEL_SCALE=0.6 bash scripts/stiffness/overnight.sh reduced_generate`. Review the
+scene, then use `GRID_N=3 PIXEL_SCALE=0.6 bash scripts/stiffness/overnight.sh reduced_fit dynesty_funnel dynesty_reduced`.
+The separate `reduced` stage compares baseline and capped. The full-mock four-run test for one arm only when named: `mock:capped` or `mock:retry`. Logs in
 `scripts/stiffness/out/logs/`. Driver: `nrpt_physical` VERSION 2026-12-20c (retry validation counts final-trajectory failures) `step_ceiling`, `production_fill`, `validation_max_runaway`; kernels
 `physical_kernel.make_retry_kernel`, `make_involution`, `make_affine_kernel(return_proposal=True)`; tests
 `tests/dev/test_step_ceiling.py`, `tests/dev/test_stiffness_review.py`, `tests/dev/test_stiffness_followup.py` (the reviews' probes and regressions).
@@ -74,9 +80,9 @@ reduced`. The full-mock four-run test for one arm only when named: `mock:capped`
 | [calibration_screen.py](../../tests/mock_galaxy/calibration_screen.py) with [adaptive_replay.py](../../tests/mock_galaxy/adaptive_replay.py) | **GPU replay complete 2026-12-20.** Run `bash scripts/stiffness/overnight.sh screen_retry` separately after the screen saves its results, even on exit 1. Compare uncapped, capped, retry, fixed and adaptive steps. Resumes by block and replaces older three-way replay results. The screen verdict stands. | Original checkpoints and `tests/mock_galaxy/calibration_screen.pkl` → `tests/mock_galaxy/calibration_retry.pkl` |
 | [toy_arms.py](../stiffness/toy_arms.py) | **Stage (d) scored 2026-12-21, ranking withheld.** `preflight` (reference occupancy, λ spread), `timing` (matched total-time lengths), `control` (filling on / off from one frozen state), `run` (none / capped / retry × seeds 1–4 at the precommitted lengths), `score` (statistic-specific errors vs the exact reference, efficiency across seeds, mechanism by entering curvature; exercised only if baseline failures concentrate in stiff states; eligible runs only, ranking withheld if incomplete; checkpoints checked against version + settings) | funnel (`tests/dev/nrpt_targets.funnel_target`, reference `tests/dev/funnel_reference.py`) → `scripts/stiffness/out/toy/` |
 | [toy_transport.py](../stiffness/toy_transport.py) | **CPU analysis complete 2026-12-21.** Run `python scripts/stiffness/toy_transport.py` for local movement of s, excursions, round trips and cold renewals. Uses the NRPT and scoring modules. | `scripts/stiffness/out/toy/<arm>_seed<k>.pkl` → `transport.pkl` in the same directory |
-| [reduced_mock.py](../stiffness/reduced_mock.py) | Stage (e) setup: choices (PSF FWHMs, suggested n); `--generate --grid-n --pixel-scale` (the generator's reduced physical scene, printed for the user's confirmation); `--fit` (stages 1–3) | → `tests/mock_galaxy/data_reduced_n{n}/`, `fitting_reduced/` |
+| [reduced_mock.py](../stiffness/reduced_mock.py) | Stage (e) setup. `--generate --grid-n 3 --pixel-scale 0.6` bins all ten bands with matching PSFs and noise. `--fit` runs stages 1–3. CPU tests passed, server generation pending. | → `tests/mock_galaxy/data_reduced_n{n}/`, `fitting_reduced/` |
 | [dynesty_reference.py](../stiffness/dynesty_reference.py) | `--target funnel` (validation vs exact draws → `out/dynesty_funnel3_status.json`; exit 1 on failure), `--target reduced` (NRPT log q + V vs the nested target at common states, box check, seeds, between-run scatter → `fitting_reduced/dynesty_status.json`; refuses without a passing funnel status with the same settings; truncated runs / duplicate seeds rejected; status bound to settings, file sha1, script version, model fingerprint; exit 1 unless usable) | → npz + status files |
-| [reduced_arms.py](../stiffness/reduced_arms.py) | Stage (e): as toy_arms (preflight / timing / control / run / score) on the reduced mock; score refuses without a passing dynesty status (exactly its seeds, sha1 and fingerprint); broad contrasts in the summaries | `fitting_reduced/` → `fitting_reduced/arms/` |
+| [reduced_arms.py](../stiffness/reduced_arms.py) | Stage (e) runs baseline and capped only (preflight / timing / control / run / score) on the reduced mock. Scoring refuses without a passing dynesty status (exactly its seeds, sha1 and fingerprint); broad contrasts in the summaries | `fitting_reduced/` → `fitting_reduced/arms/` |
 | [common.py](../stiffness/common.py), [scoring.py](../stiffness/scoring.py) | Shared settings (`MAX_RUNAWAY` from the environment), mechanism and stiff-failure checks, timing / lengths (infeasible flagged), checkpoint provenance, filling control; statistic-specific scoring (quantiles: indicator variance × Hall–Sheather sparsity), eligibility, across-seed efficiency | — |
 | `tests/mock_galaxy/repeat_runs.py --arm capped\|retry --seed-offset 4` | Stage (f): the four-run test with one remedy (fresh seeds 5–8); provenance check of existing checkpoints; `reproducibility.py --arm … --seed-offset 4` gives a verdict only with all four prescribed runs matching version + settings, eligible, full length, every summary; never an automatic PASS ("PENDING REVIEW" until the pairwise criterion is agreed) | `fitting_repeat/` |
 

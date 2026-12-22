@@ -94,6 +94,9 @@ def _update_contents(h, obj, depth, seen, private=False):
         else:
             keep = {k: v for k, v in state.items()
                     if not k.startswith("_") and not callable(v)}
+        # settings a class declares as not part of its content (e.g. Parameter.coordinate)
+        for k in getattr(type(obj), "_not_content", ()):
+            keep.pop(k, None)
         _update(h, keep, depth + 1, seen, private)
     else:
         h.update(repr(obj).encode())

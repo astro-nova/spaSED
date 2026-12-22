@@ -559,6 +559,15 @@ def _local_jacobians(space, st, theta_c, w_c, rng, strength=None):
     else:
         T = np.broadcast_to(np.eye(n_b), (n_pix, n_b, n_b)).copy()
         Tps = np.zeros((n_pix, n_b, n_s))
+        if space.get("log") is not None:
+            # w = ln theta: d theta / d w = theta at the centre, per entry. A shared entry has no prior curvature in
+            # H0, so its factor goes into the photometry derivative h (then with respect to w)
+            dw = np.ones(d)
+            i = space["log"]["idx"]
+            dw[i] = np.asarray(theta_c, np.float64)[i]
+            T = T * dw[pix][:, None, :]
+            if "h" in out:
+                out["h"] = out["h"] * dw[sh][None, None, :]
     out.update(T=T, Tps=Tps)
     return out, rep
 
@@ -1185,7 +1194,7 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     t0 = time.perf_counter()
     c_j = jnp.asarray(c, dtype)
     s_j = None if strength is None else jnp.asarray(strength, dtype)
-    theta_c = (c_j if space["shear"] is None else
+    theta_c = (c_j if space["shear"] is None and space.get("log") is None else
                pk._cached(space, "to_theta_s", lambda: jax.jit(lambda w, s_: pk.to_theta(space, w, s_)))(c_j, s_j))
     jac, loc = _local_jacobians(space, st, theta_c, c_j, np.random.default_rng(seed), strength)
     times["jacobians"] = time.perf_counter() - t0

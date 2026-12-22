@@ -15,6 +15,7 @@ and in the git history of `scripts/cells/README.md`.
 | `tests/mock_quasar/` | scratch plotting script and notebooks | `tests/mock_quasar/` |
 | `tmp/` | one-off analytic checks for the parked multicanonical / well-tempered ideas | `scripts/tmp/` |
 | `stiffness/resume_divergence.py` | the GPU resume diagnosis (answered 2026-12-20: device nondeterminism, fixed by deterministic ops) | `scripts/stiffness/` |
+| `coordinate_proxy/` | CPU proxy: linear against log SFH times (2026-12-22; its README has the results) | new |
 | `pt_roundtrip_null.py` | DEO round-trip baseline for the old `jax_pt` driver | `scripts/` |
 
 Run from here they will mostly fail: they expect their former directory (sibling imports, `sys.path`, relative data

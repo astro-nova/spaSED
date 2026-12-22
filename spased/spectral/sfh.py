@@ -268,8 +268,9 @@ class DelayedTauSFH(ParametricSFH):
     """SFR ~ t exp(-t/tau), started ``tage`` ago (FSPS ``sfh=4`` without extras)."""
 
     def __init__(self):
-        self.parameters = [Parameter("tage", 5.0, "Gyr", "time since star formation began"),
-                           Parameter("tau", 1.0, "Gyr", "e-folding time")]
+        self.parameters = [Parameter("tage", 5.0, "Gyr", "time since star formation began",
+                                     coordinate="log"),
+                           Parameter("tau", 1.0, "Gyr", "e-folding time", coordinate="log")]
 
     def ln_sfr(self, t_lb, p, t_univ, xp):
         t, on = _since_start(t_lb, p["tage"], t_univ, xp)

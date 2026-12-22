@@ -531,6 +531,10 @@ def scene_target(observations, model, sps, spatial_priors=None, preconditioners=
                                                         tempered_continuity=tempered),
                        shear=pk.scene_shear(observations, model, sps))
     tgt["fingerprint_parts"] = fp_parts
+    try:
+        tgt["log_coordinates"] = scene_log_coordinates(model, sps)
+    except ValueError as err:                       # only a run that asks for them needs them
+        tgt["log_coordinates"], tgt["log_coordinates_error"] = None, str(err)
     return tgt
 
 
@@ -691,10 +695,35 @@ def _make_reflective_hmc(target, div_thr):
     return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, None, None, None, None, None)))
 
 
-def _space(target, shear=False):
+def scene_log_coordinates(model, sps):
+    """``{"names", "idx"}``: the free parameters whose component asks for log sampling (``Parameter.coordinate``) and
+    their theta indices, or None. A lower prior bound at or below zero is refused by name."""
+    declared = getattr(sps, "sampling_coordinates", dict)()
+    names = [n for n, kind in declared.items() if kind == "log" and n in model.theta_index]
+    if not names:
+        return None
+    lo, _ = model.layout.bounds()
+    all_idx = np.arange(model.ndim)
+    idx = [all_idx[model.theta_index[n]].reshape(-1) for n in names]
+    for n, i in zip(names, idx):
+        if not np.all(np.asarray(lo, float)[i] > 0):
+            raise ValueError(f"Parameter '{n}' is declared coordinate=\"log\" but its prior reaches "
+                             f"{float(np.min(np.asarray(lo, float)[i])):g}; give the prior a lower bound above zero, or run with "
+                             "coordinates=\"physical\"")
+    return {"names": names, "idx": np.concatenate(idx)}
+
+
+def _space(target, shear=False, coordinates="physical"):
     """The target's physical space for :mod:`spased.dev.physical_kernel` (cached on the target), with or without
-    the luminosity shear of its declared amplitudes."""
-    key = ("space", bool(shear))
+    the luminosity shear of its declared amplitudes. ``coordinates="declared"``: the parameters in
+    ``target["log_coordinates"]`` are sampled in their logarithm (exact Jacobian; the same density)."""
+    log = coordinates == "declared"
+    if log and target.get("log_coordinates_error"):
+        raise ValueError(target["log_coordinates_error"])
+    if log and target.get("log_coordinates") is None:
+        raise ValueError("coordinates='declared': no free parameter of this target declares a sampling coordinate "
+                         "(Parameter(..., coordinate=\"log\") in its component); use coordinates='physical'")
+    key = ("space", bool(shear), "log") if log else ("space", bool(shear))
     cache = target["_compiled"]
     if key not in cache:
         cfg = target["slice"]
@@ -704,7 +733,8 @@ def _space(target, shear=False):
             raise ValueError("amplitude_shear=True: the target declares no amplitude parameters to shear")
         cache[key] = pk.make_space(cfg["phys_log_ref"], target["V_theta"], cfg["lo"], cfg["hi"], target["ndim"],
                                    metric_parts=target.get("metric_parts"), collective=target.get("collective"),
-                                   shear=target.get("shear") if shear else None)
+                                   shear=target.get("shear") if shear else None,
+                                   log_idx=target["log_coordinates"]["idx"] if log else None)
     return cache[key]
 
 

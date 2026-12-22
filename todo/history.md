@@ -8774,3 +8774,126 @@ keys: source=toy · approach=nrpt,hmc,calibration · kind=decision
 - [reading] On the three seeds passing both validations (1, 3, 4), capped had higher estimated s ESS per
   total second than retry on each. All six estimates were unresolved. This supports prioritising capped
   for further testing while leaving the efficiency ranking and any default change open.
+
+### 2026-12-21 · Reduced galaxy generation, 3 × 3 at 0.6″ with binned observations
+keys: source=mock-galaxy · approach=nrpt,calibration · kind=result,decision,code
+
+- [observed, server log] Native generation stopped in prepare_obs. The 0.6″ model pixels exceeded the
+  0.1″ VIS, 0.2″ LSST and 0.3″ NISP pixels. PSF width alone was insufficient to choose the model scale.
+- [decision, user] Keep 3 × 3 at 0.6″ and bin all ten bands with matching PSFs and noise.
+- [code] reduced_mock.py requests --bin-observations in the separate generator output. For uniform emission
+  within a model pixel, bin_band integrates the fine PSF over source and detector, preserving edge losses.
+  Independent sky variances add and the original Poisson gain applies to the summed model. The native mock
+  and scene model are unchanged. Reduced timing, runs and scoring use baseline and capped only.
+- [observed, local] All 12 mock galaxy and quasar description tests passed, including ten PSFs checked
+  against fine rendering and native block sums for flux and variance, grid guards and launcher arguments.
+  End-to-end generation with JAX and the FSPS table awaits the server.
+
+### 2026-12-22 · Work-order cleanup, and a CPU proxy for log SFH times
+keys: source=mock-galaxy,toy · approach=hmc,diagnostics · kind=result,design,decision
+
+- [request, user] The work is bogged down in details, tests and switching between fixes. Clean up the workflow and
+  CLAUDE.md, and suggest an improvement to the algorithm without consulting this history.
+- [change] CLAUDE.md keeps rules and pointers; its reference part moved unchanged to `spased/README.md`. The plan is one
+  page with one active question and a test ladder. The gates are shorter. `todo/README.md` indexes the design notes.
+  Previous versions: `todo/archive/new_plan_snapshot_2026-12-22.md`, `sampler_gates_snapshot_2026-12-22.md`.
+- [observed, local CPU, `scripts/archive/coordinate_proxy/`] 3 x 3 pixels, 29 parameters, the mock's priors, approximate
+  analytic SSPs (not FSPS), no PSF, no tempering. The 99 / 1% spread of the largest curvature eigenvalue in the best
+  fixed metric was 19-43x in linear tage and tau and 8-9x in ln tage and ln tau (four noise seeds). HMC on one seed:
+  divergences up to 11.4% linear and at most 0.4% log; ~1290 against ~390 gradients per independent draw of tau at each
+  coordinate's best step (short chains, rough).
+- [proposed] Sample ln tage and ln tau with the exact Jacobian, priors unchanged; test on one zone and 3 x 3 against
+  dynesty, then the four-run test on the mock galaxy. Not checked against earlier entries here, at the user's request.
+
+### 2026-12-22 · Step rule comparison reopened: current, capped and retry
+keys: source=mock-galaxy,toy · approach=nrpt,hmc,calibration · kind=decision,correction
+
+- [correction] The 2026-12-22 plan rewrite listed capped as a safety net and called retry both "dropped" and "paused",
+  with no recorded reason. No decision had dropped retry. The 2026-12-21 entry "Scope of the step adaptation comparison"
+  prioritised capped for further testing and left the efficiency ranking and any default change open.
+- [user] Retry is not shown to be much worse and stays under consideration. There are no estimates of the effective
+  samples per hour of current, capped and retry.
+- [reading] Agreed. The mock v2 replay (2026-12-20) measured movement per leap over single transitions: retry / capped
+  1.89 overall, 0.49 in the stiffest tercile. It measured neither correlation times nor GPU time. On the funnel toy
+  (2026-12-21) every capped and retry τ_s was unresolved, and production took only 25-31% of their total time, so
+  total-time efficiency was dominated by warmup and validation.
+- [proposed] After the coordinate choice, compare the three on the 3 x 3 scene against dynesty, extending production until
+  τ resolves, scored by the slowest summary's effective samples per hour in production and in total time. Coordinates
+  first, because they change the stiffness and so the best step. Adaptive steps stay dropped (2026-12-20).
+
+### 2026-12-22 · Local test environment, and log SFH times on the real 3 × 3 mock
+keys: source=mock-galaxy · approach=hmc,metric,diagnostics · kind=result,decision,correction
+
+- [decision, user] Tests may run on the Mac in the `sed` environment (JAX on the CPU, FSPS), none longer than 5 minutes.
+- [observed, local CPU, float64, `scripts/archive/coordinate_proxy/coord_scene.py`] 3 × 3 at 0.6″, ten binned bands, 29
+  parameters, FSPS, the physical kernel with cap 100, dense metric from the reference draws, no tempering. Chains stuck:
+  linear 19% / 42% at step 0.025 / 0.05; log τ 0 / 4%; log tage + log τ 0 at 0.05. Reflection cap: linear 13–29%, both
+  log 0. Curvature spread in the best fixed metric 173× linear, 13× log τ, 102× log tage, 14× both.
+- [reading] Log time coordinates cure the local kernel's failure on this scene. Open: accuracy against dynesty, the
+  tempered run with its own M1 metrics, and whether this resolves G4 at 18 × 18. The upper tail of τ was not settled.
+- [correction of the entry "Work-order cleanup, and a CPU proxy for log SFH times"] The proxy suggested that changing one
+  coordinate helps little; on the real scene log τ alone does most of it. The proposal is no longer unchecked: the entries of
+  2026-11-18 (log time scales, a candidate not tried) and 2026-12-18 (stiffness follows τ and per-pixel age) support it.
+- [observed, local] Test suite: every file passes except `test_scalable_metric.py::test_scene_structure_on_the_toy_scene`,
+  which expects a build without continuity priors to be refused; uniform boxes now add a prior precision, so it builds.
+  The end-to-end workflow test did not finish in 5 minutes (not run to completion); `test_replica_exchange.py` passed in ~4.9.
+
+### 2026-12-22 · Metric direction after the log result: M3 before slice moves
+keys: source=mock-galaxy,tng · approach=metric,slice,nrpt · kind=decision,design,correction
+
+- [user] Prefers a metric that learns large-scale gradients (the origin of M3: broad gradients plus small-scale variation
+  about them) over slice moves, which need arbitrary patterns. Slices may be added back and tested. A larger scene may
+  have more gradients than a small mock, so the mock alone must not decide M3.
+- [reading] M3 was paused on 2026-12-18 to read the A / B kernels, not rejected. Its basis module exists
+  (`spased/dev/collective_basis.py`); it is not wired into the driver and has never been run. For it: two of the three
+  resolved disagreements of reliability test 1 are dust2 gradients (inner-outer, DCT centre), though the kernel was
+  unhealthy. Against: on TNG (69 x 69, five maps) M1's cold regional tau was 2.5-7.3 sweeps in run 1 (run 2: 5.2-9.4 by
+  two estimators, 7.8-27.2 by Geyer).
+- [reading] Slices, old sampler (October): median ESS/h x2.1 and x2.7 in TNG's two regions on plain chains; inside replica
+  exchange TNG moved equally without them at 6 against 9 s per sweep, while AGN tage moved 0.29x as far without them.
+  Off in NRPT since 2026-11-19 (D5). No measurement exists with the physical-coordinate kernel.
+- [proposed] Order: log coordinates, step rule, pattern check on TNG and the mock, then M3 against M1, slices later. The
+  number of M3 patterns should follow from the check instead of the design's fixed six.
+- [correction, of "Step rule comparison reopened" (2026-12-22)] It said retry was sidelined with no recorded reason. The
+  previous plan (snapshot 2026-12-22, step 2) had proposed setting retry aside absent a demonstrated gain over capped.
+  That was a proposal, not a decision; the comparison stays open.
+
+### 2026-12-22 · Explore-then-sample added to the plan; coarse patches; prior volume at the dust floor
+keys: source=mock-galaxy,tng · approach=nrpt,priors,metric · kind=decision,design,result,correction
+
+- [decision, user] Add to the plan: after the ladder, many chains at β = 1 within the same run. One fit per galaxy in real
+  use (~6 h is already slow); repeated fits are for method development only.
+- [reading] TNG run 1 (2026-11-23): 98 rungs, 1,024 production sweeps in 2.64 h, so ~1% of the transitions are at β = 1.
+  Against: on the mock quasar 16 fixed β = 1 chains had not converged after 4,096 sweeps, 0.8-1.0 h (2026-12-17), and
+  τ without swaps is unknown on TNG. Start agreement inside one run does not test for missed solutions.
+- [open, user] `run_fixed_beta` is labelled a diagnostic, not a sampler. Whether β = 1 chains on the ladder's frozen kernel
+  fit the 2026-11-17 rule (no method on another's adapted state) needs the user's word before adoption.
+- [observed, local, scratch calculation, prior only, no fit] Probability that a continuity field of width 0.5 stays above
+  zero, at mean 0.36 relative to mean 0.83: -1.4 nats at 3 x 3, -14 at 9 x 9, -57 at 18 x 18 (-48 with the broad patterns
+  held fixed). At width 0.1 and 18 x 18: 0. The volume penalty for low dust grows with the number of pixels, so a pass at
+  3 x 3 does not exclude it. It supports the 2026-12-18 dust floor hypothesis but does not show that it caused the miss.
+- [user] Coarse patches for age, dust, metallicity and τ look less elegant than the continuity prior, which was meant to
+  reduce the effective number of parameters. [agent proposal] Drop the patches.
+- [correction, agent, same day] The claim that patches would shorten the ladder was weak: ladder length follows the spread of
+  the likelihood, to which patterns the data do not constrain contribute little. M3 changes how the sampler moves, not
+  the posterior, so it cannot remove the dust floor penalty; the continuity width or form can.
+
+### 2026-12-22 · Log SFH times built in dev; small-mock test script; the G4 rule and the 3 × 3 dynesty reference do not hold
+keys: source=mock-galaxy,toy · approach=nrpt,hmc,metric,nested-sampling,diagnostics · kind=code,result,decision
+
+- [decision, user] Add the declared coordinate and test it on small mocks on the server first. Treat inherited gates and
+  designs with a grain of salt. No need to make dynesty work.
+- [code] `Parameter(coordinate="log")` (declared by `DelayedTauSFH` for tage and tau; left out of fingerprints);
+  `physical_kernel.make_space(log_idx=)`, `log_jacobian`; the scalable metric's Jacobian; `NRPTSettings(coordinates=
+  "declared")`. States, swaps and records stay physical. Refused with a step ceiling or the readiness check. Tests:
+  `tests/dev/test_log_coordinates.py` (uniform prior kept, known answer by integration, exact resume; both prior tests
+  fail when the Jacobian is removed). Default chain bitwise unchanged on the funnel; model fingerprints unchanged.
+- [observed, local simulation] The G4 reading of `reproducibility.py` (R-hat < 1.01, tau resolved in every run) on four
+  correct AR(1) runs of 4,096: agree 58% at tau 1, 34% at tau 20, 3–5% at tau 50 (DISAGREE 37–43%). Largest gaps of ~1.8 sd
+  occur at the 95% level for tau ~400. [reading] The 2026-12-18 score 3 / 13 / 0 does not show wrong answers; the gaps show
+  runs that are extremely slow or trapped.
+- [observed, local] dynesty on the 3 × 3 scene with the one-zone settings (500 live points, rwalk): ln Z −67.2, −121.4, −89.0
+  for three seeds, different posteriors. One zone needs 1,000 live points and 100 walks for 0.04 agreement in probability.
+- [observed, local] Differential evolution, six populations of 256, physical units: agree within 0.03 on 11 summaries of the
+  3 × 3 scene (tau 1.68 / 2.46 / 3.84 Gyr, logzsol −0.19 / −0.10 / −0.03); matches dynesty on one zone. Now the reference.
+- [code] `scripts/small_mocks.py` (one / 3x3; linear against log) and its rule's tests. Local `--quick` runs only.
