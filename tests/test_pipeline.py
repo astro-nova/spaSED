@@ -262,3 +262,24 @@ def test_workflow_end_to_end_with_resume_extension_rerun_and_a_second_run(toy, t
     assert post2.run == "second" and os.path.isdir(run_dir(wd, "second"))
     cmp = compare_runs([again, post2])
     assert "second d" in getattr(cmp, "columns", cmp[0])
+
+
+def test_lockstep_nested_sampling_keeps_the_evidence_and_reports_errors():
+    """Stage 2's side-by-side proposals (``run_nested(batch=...)``): a Gaussian's known evidence, and a failing likelihood
+    raises instead of leaving the other proposals waiting."""
+    dynesty = pytest.importorskip("dynesty")
+    from spased.fitting.integrated import _Lockstep
+    n, s, calls = 4, 0.05, []
+
+    def many(X):
+        calls.append(len(X))
+        return [float(v) for v in -0.5 * np.sum((X - 0.4) ** 2, 1) / s**2 - n * np.log(s * np.sqrt(2 * np.pi))]
+    pool = _Lockstep(32)
+    sampler = dynesty.NestedSampler(pool.batched(many), pool.batched(lambda U: U), n, nlive=200, sample="rwalk", pool=pool, queue_size=32,
+                                    rstate=np.random.default_rng(1), use_pool={"update_bound": False})
+    sampler.run_nested(dlogz=0.1, print_progress=False)
+    assert abs(sampler.results.logz[-1]) < 4 * sampler.results.logzerr[-1]       # the likelihood is normalized: ln Z = 0
+    assert np.mean(calls) > 16                                                   # they are evaluated together
+    with pytest.raises(ZeroDivisionError):
+        pool.map(pool.batched(lambda X: 1 / 0), np.zeros((40, n)))
+    pool.close()

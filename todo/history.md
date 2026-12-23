@@ -9421,3 +9421,19 @@ keys: source=agn,mock-galaxy · approach=priors,nrpt,metric · kind=decision,cod
 - [observed, local, mock quasar's set-up] ln L still equals the stored values up to a constant (scatter 0.00); ln prior differences equal a hand calculation to 0.0003; exact prior draws have the truncated Gaussian's mean and sd.
 - [observed, local, 3 × 3 mock galaxy, real driver, `n_metrics` 3 against 1, three seeds each, about 1,000 sweeps] Groups form at every slot by round 7. Means within 0.22 sd and widths within 12% of the 16,384-sweep run in both. Round trips
   4, 4, 7 with three metrics and 8, 8, 4 with one: no gain on this scene, which has no front.
+
+### 2026-12-23 · AGN host test moved to the two-component quasar with binned SFH; dynesty on the emulator, side by side
+keys: source=agn,mock-qso,toy · approach=nrpt,forward-model,priors,nested-sampling,initialization · kind=decision,code,result
+
+- [decision, user] The test set-up is object 800993163492677125, `pipeline_2agn`: point-source quasar, a free map of scattered (unobscured) quasar light, three age bins, 64 x 64, 8,200 free values. Two changes: the Gaussian
+  prior on dust2 and dust4 (mean 1, sd 0.5), and the scattered light passes through dust2 (not dust4). New stage 3 (all parameters). dynesty on the emulator. Figures of every stage saved. The fast emulator gradient always, without a check.
+- [observed, user's notebook] Its last run (uniform dust prior) hops at beta = 1 between two solutions: dust2 0.05 / dust4 2.4 / log L 13.06, and dust2 above 1 / dust4 1.5 / log L 13.3. Its markdown still says delayed tau; the model table has `logsfr_ratios`.
+- [reading] No `tage` or `tau` in this model: the arms compare one with three metrics only. The front test behind the 1.4x prediction was a delayed-tau one.
+- [code] `scripts/agn_host_arms.py`: both changes made on the saved model and checked; the old model is compared with the ln L of its last run; stages 1-3 always go through the stage functions, which compare the data (D1 of `library_fixes.md`).
+  `run_nested(batch=...)` in `spased/fitting/integrated.py` (default 1, unchanged): dynesty's own parallel mode, each proposal in a thread, their likelihoods and prior transforms evaluated as one batch.
+- [observed, local, stand-in on the mock quasar's data] The scattered light is dimmed by exp(-dust2 k) to 3e-13; stars and quasar unchanged. All emulator tables of this model are direct (none recomputed per call), so the one-zone
+  emulator is 2x faster than the full model, unlike in the 2026-11-24 entry. dynesty: 68-85 s one at a time, 17-28 s with 125 side by side (CPU). Not measured on the GPU.
+- [observed, toy, 8 parameters, two Gaussians, known evidence, 6 seeds] ln Z 0.05 +- 0.16 one at a time, -0.08 +- 0.25 side by side (truth 0); share of the main mode 0.71 and 0.72 (truth 0.70). dynesty 2.1.5 and 3.1.0 both run.
+- [observed, stand-in, 6 seeds] dynesty itself is not converged there: ln Z -22.7 to -26.8 one at a time, -22.3 to -24.6 side by side, quoted error 0.2. The best ln L differs by at most 2 between seeds. It only supplies the start; do not read its corner plot
+  as a posterior.
+- [open] Whether the second set-up the user described differs from this one in its SFH (delayed tau) or in how the light is scattered.

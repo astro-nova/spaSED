@@ -270,8 +270,105 @@ def _prior_transform(model1):
     return transform
 
 
+def _prior_transform_batch(model1, transform):
+    """``transform`` for many points at once, ``(n, ndim)`` -> ``(n, ndim)``: each prior's own unit transform on all of
+    them (scipy's cost is per call, not per value). A prior that does not broadcast is applied point by point."""
+    lay = model1.layout
+    blocks = [(np.arange(model1.ndim)[model1.theta_index[n]], lay.spec(n).shape, lay.spec(n).prior) for n in lay.free_names]
+    probe = np.random.default_rng(0).random((3, model1.ndim))
+    one = np.array([transform(u) for u in probe])
+
+    def together(U, idx, shape, prior):
+        return np.asarray(prior.unit_transform(U[:, idx].reshape((len(U),) + tuple(shape))), float).reshape(len(U), -1)
+
+    ok = []
+    for idx, shape, prior in blocks:
+        try:
+            ok.append(np.array_equal(together(probe, idx, shape, prior), one[:, idx]))
+        except Exception:                # a user's prior written for one value: the loop below
+            ok.append(False)
+
+    def many(U):
+        U, out = np.asarray(U, float), np.empty(np.shape(U))
+        for good, (idx, shape, prior) in zip(ok, blocks):
+            out[:, idx] = (together(U, idx, shape, prior) if good else
+                           [np.asarray(prior.unit_transform(u[idx].reshape(shape)), float).reshape(-1) for u in U])
+        return out
+    return many
+
+
+class _Lockstep:
+    """A pool for dynesty that runs ``size`` proposals side by side and evaluates what they ask for as one batch.
+
+    dynesty's proposals are plain Python calling the likelihood one point at a time, which costs a device round trip each.
+    Here every proposal runs in its own thread and stops at a function made by :meth:`batched`; when all running ones have
+    stopped, their points are evaluated together. The algorithm is dynesty's own parallel mode, unchanged."""
+
+    def __init__(self, size):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        self.size, self._new_lock, self._lock = int(size), threading.Lock, threading.Lock()
+        self._running, self._waiting = 0, []
+        self._threads = ThreadPoolExecutor(self.size)
+
+    def map(self, f, args):
+        args, out = list(args), []
+        for i in range(0, len(args), self.size):
+            part = args[i:i + self.size]
+            self._running = len(part)            # set before any of them starts
+            out += [h.result() for h in [self._threads.submit(self._task, f, a) for a in part]]
+        return out
+
+    def _task(self, f, a):
+        try:
+            return f(a)
+        finally:
+            with self._lock:
+                self._running -= 1
+                ready = self._take()
+            self._evaluate(ready)
+
+    def _take(self):
+        """The waiting points when nobody else is still running, else none (call with the lock held)."""
+        if len(self._waiting) < self._running:
+            return []
+        ready, self._waiting = self._waiting, []
+        return ready
+
+    @staticmethod
+    def _evaluate(ready):
+        for f in {id(w["f"]): w["f"] for w in ready}.values():
+            mine = [w for w in ready if w["f"] is f]
+            try:
+                for w, v in zip(mine, f(np.stack([w["x"] for w in mine]))):
+                    w["value"] = v
+            except BaseException as err:         # every waiting proposal must wake up, or the run hangs
+                for w in mine:
+                    w["error"] = err
+        for w in ready:
+            w["gate"].release()
+
+    def batched(self, f):
+        """``f`` on ``(n, ...)`` arrays as a function of one point, for use inside :meth:`map` (or alone, as a batch of one)."""
+        def one(x):
+            w = {"f": f, "x": np.asarray(x, float), "gate": self._new_lock()}
+            w["gate"].acquire()
+            with self._lock:
+                self._waiting.append(w)
+                ready = self._take()
+            self._evaluate(ready)
+            w["gate"].acquire()
+            if "error" in w:
+                raise w["error"]
+            return w["value"]
+        return one
+
+    def close(self):
+        self._threads.shutdown(wait=True)
+
+
 def run_nested(model1, observations1, sps, nlive=500, dlogz=0.1, maxcall=None, bound="multi",
-               sample="rwalk", seed=0, time_budget=None, verbose=True):
+               sample="rwalk", seed=0, time_budget=None, verbose=True, batch=1):
     """Nested sampling of the one-zone posterior (dynesty).
 
     The prior is each free parameter's own prior (its unit transform); the
@@ -280,6 +377,10 @@ def run_nested(model1, observations1, sps, nlive=500, dlogz=0.1, maxcall=None, b
     the run is then marked as stopped at a limit). Progress shows likelihood
     calls, elapsed time and the remaining-evidence estimate (no percentage:
     the total work is not known in advance).
+
+    ``batch``: proposals run side by side, their likelihoods evaluated in one call (1: one at a time). This is dynesty's own
+    parallel mode: the same posterior and evidence, for ``batch / (nlive ln(1 + batch / nlive))`` times the likelihood
+    calls (1.12 at a quarter of ``nlive``).
 
     Returns a dict with the original dynesty output (``samples``, ``logl``,
     ``logwt``, ``logvol``, ``logz``, ``logzerr``, ``information``,
@@ -303,9 +404,20 @@ def run_nested(model1, observations1, sps, nlive=500, dlogz=0.1, maxcall=None, b
         v = float(loglike_j(jnp.asarray(th, float_dtype())))
         return v if np.isfinite(v) else -1e300
 
+    transform, batch, pool, parallel = _prior_transform(model1), int(batch), None, {}
+    if batch > 1:
+        loglike_v = jax.jit(jax.vmap(lp.physical.log_likelihood))
+
+        def loglike_many(X):
+            pad = np.concatenate([X, np.repeat(X[:1], batch - len(X), 0)])                # one shape: compiled once
+            v = np.asarray(loglike_v(jnp.asarray(pad, float_dtype())), float)[:len(X)]
+            return [float(a) for a in np.where(np.isfinite(v), v, -1e300)]
+        pool = _Lockstep(batch)
+        loglike, transform = pool.batched(loglike_many), pool.batched(_prior_transform_batch(model1, transform))
+        parallel = dict(pool=pool, queue_size=batch, use_pool={"update_bound": False})
     rng = np.random.default_rng(int(seed))
-    sampler = NestedSampler(loglike, _prior_transform(model1), model1.ndim, nlive=int(nlive),
-                            bound=bound, sample=sample, rstate=rng)
+    sampler = NestedSampler(loglike, transform, model1.ndim, nlive=int(nlive),
+                            bound=bound, sample=sample, rstate=rng, **parallel)
     t0 = time.time()
     bar = None
     if verbose:
@@ -350,6 +462,8 @@ def run_nested(model1, observations1, sps, nlive=500, dlogz=0.1, maxcall=None, b
             pass
     if bar is not None:
         bar.close()
+    if pool is not None:
+        pool.close()
     r = sampler.results
     n = len(r.logl)
     n_added = n - it
@@ -369,7 +483,7 @@ def run_nested(model1, observations1, sps, nlive=500, dlogz=0.1, maxcall=None, b
                      "reason": reason, "met": bool(reason == "dlogz"),
                      "ncall": int(np.sum(r.ncall)), "niter": int(it), "nlive": int(nlive),
                      "live_points_added": int(n_added),
-                     "maxcall": maxcall, "bound": bound, "sample": sample,
+                     "maxcall": maxcall, "bound": bound, "sample": sample, "batch": batch,
                      "seconds": time.time() - t0},
             "seed": int(seed),
             "restart": "not checkpointed: an interrupted nested run restarts from the "
