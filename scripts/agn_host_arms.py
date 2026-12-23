@@ -5,10 +5,11 @@
     python scripts/agn_host_arms.py --setup DIR --report    # figure and numbers of what is finished (CPU, safe while it runs)
 
 DIR: the working directory of the last AGN host fit (its stage 1 holds the model and the observations as they were fitted), e.g.
-../data/manda-agn/obj697642907391534771/pipeline_qsogen. It is only read. Default output: tests/agn_host_arms/<object>/ (--out).
+../data/manda-agn/obj697642907391534771/pipeline_qsogen. It is only read. Default output: tests/agn_host_arms/<object>_dust-gauss/ (--out).
 
 What differs from that fit: tage and tau are sampled in their logarithm (a model saved in November does not know this: set here and checked);
-the emulator and stages 2-3 are redone with the present library; warmup rounds have at least 32 sweeps. Both ladders share the start, seed,
+dust2 (galaxy and AGN) and dust4 (the AGN's own screen, on top of dust2) have a Gaussian prior, mean 1 and sd 0.5, cut at the old bounds,
+instead of a uniform one (user, 2026-12-23; --dust uniform: as before); the emulator and stages 2-3 are redone with the present library; warmup rounds have at least 32 sweeps. Both ladders share the start, seed,
 settings and target; ``n_metrics`` (1 or 3) is the only difference. No third arm: temperatures placed by traffic gained nothing when learned
 from a single run (todo/history.md, 2026-12-23).
 
@@ -34,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 ARMS = {"log": 1, "log3": 3}
 LABEL = {"log": "log age", "log3": "log age, 3 metrics"}
+DUST = {"gauss": (1.0, 0.5), "uniform": None}     # mean and sd of the prior on dust2 and dust4
 COLOR = {"log": "#257de0", "log3": "#f47230"}
 
 
@@ -50,6 +52,48 @@ def log_times(model):
     got = dict(model.components.sampling_coordinates())
     if {k: got.get(k) for k in ("tage", "tau")} != {"tage": "log", "tau": "log"}:
         raise SystemExit(f"tage and tau are not declared in log: {got}")
+
+
+def dust_priors(model, kind):
+    """The model rebuilt with the chosen prior on dust2 and dust4 (kept inside their old bounds); everything else as saved."""
+    from spased import priors
+    from spased.models import Model
+    lay = model.layout
+    if DUST[kind] is None:
+        return model
+    mean, sd = DUST[kind]
+
+    def entry(n):
+        spec = lay.spec(n)
+        e = {"init": np.array(spec.init), "free": bool(spec.free)}
+        if spec.free:
+            e["prior"] = spec.prior
+            if n in ("dust2", "dust4"):
+                lo, hi = (float(np.ravel(v)[0]) for v in spec.prior.bounds())
+                e["prior"] = priors.ClippedNormal(mean=mean, sigma=sd, mini=lo, maxi=hi)
+        return e
+    params, made = {"shared": {}, "spatial": {}, "parametric": {}}, set()
+    for f in lay.derived_names:
+        src = lay.derived_source(f)
+        params["parametric"][f] = {"model": type(src)(), "model_params": {k: entry(n) for k, n in src.names.items()}}
+        made |= {f, *src.names.values()}
+    for n in lay.names:
+        if n not in made:
+            params["spatial" if lay.spec(n).spatial else "shared"][n] = entry(n)
+    new = Model(model.components, params, model.pixel_grid, spatial_priors=model.spatial_priors, verbose=False)
+    if list(new.layout.free_names) != list(lay.free_names) or new.ndim != lay.ndim:
+        raise SystemExit("the rebuilt model does not have the saved model's parameters in the same order")
+    return new
+
+
+def check_dust(model, kind):
+    """The model in use really has the chosen prior (a folder made with the other one must not be continued)."""
+    for n in ("dust2", "dust4"):
+        pr = model.layout.spec(n).prior
+        have = (float(np.ravel(pr.params["mean"])[0]), float(np.ravel(pr.params["sigma"])[0])) if type(pr).__name__ == "ClippedNormal" else None
+        if have != DUST[kind]:
+            raise SystemExit(f"{n} has the prior {pr}, not the one asked for (--dust {kind}): use another --out")
+        print(f"prior on {n}: {pr}")
 
 
 def observation_set(old):
@@ -120,7 +164,7 @@ def against_old_run(prepared, setup, target):
               "otherwise find out before the long run")
 
 
-def stages(setup, out, allow_zero):
+def stages(setup, out, allow_zero, dust="gauss"):
     """Stage 1 rebuilt from the saved model and data, stages 2-3 redone; read back when they exist. Stage 3's default: every parameter optimised."""
     from spased import priors
     from spased.fitting import (FitConfig, ScienceConfig, InferenceConfig, ExecutionConfig, prepare_model, fit_integrated, initialize_model,
@@ -129,6 +173,7 @@ def stages(setup, out, allow_zero):
     if (wd / "03_initialization.h5").exists():
         prepared, initial = load_result(str(wd), 1), load_result(str(wd), 3)
         log_times(prepared.model)
+        check_dust(prepared.model, dust)
         return prepared, np.asarray(initial.best_start, float)
     old = load_result(str(setup), 1)
     model = old.model
@@ -140,9 +185,12 @@ def stages(setup, out, allow_zero):
         raise SystemExit(f"\nSTOP: {', '.join(bad)} are resampled to their native pixels but have no spatial_offset. In the runs of 2026-11-24 the "
                          "offsets (up to 0.1 arcsec) had been dropped by the notebook. Use the set-up made from the corrected data, or add "
                          "--allow-zero-offsets if zero is right for these bands.")
-    source = model.layout.derived_source("log_lagn_5500")
-    if source is None:
+    if "log_lagn_5500" not in model.layout.derived_names:
         raise SystemExit("the saved model has no parametric point source for the AGN: this script is for that model only")
+    source = model.layout.derived_source("log_lagn_5500")
+    model = dust_priors(model, dust)
+    log_times(model)
+    check_dust(model, dust)
     T = lambda lo, hi: priors.TopHat(mini=lo, maxi=hi)
     cfg = FitConfig(science=ScienceConfig(integrated_error_floor=0.02, integrated_prior_mapping={"logmass": T(7, 13), "log_lagn_5500": T(7, 15)}),
                     inference=InferenceConfig.from_dict({}, seed=0, source="agn_host_arms.py"),
@@ -251,12 +299,13 @@ def main():
     a.add_argument("--arms", nargs="+", default=list(ARMS), choices=list(ARMS))
     a.add_argument("--hours", type=float, default=6.0, help="per ladder and call, warmup included")
     a.add_argument("--sweeps", type=int, default=1024, help="production sweeps; larger continues a finished ladder")
+    a.add_argument("--dust", choices=list(DUST), default="gauss", help="prior on dust2 and dust4")
     a.add_argument("--allow-zero-offsets", action="store_true")
     a.add_argument("--check", action="store_true")
     a.add_argument("--report", action="store_true")
     a = a.parse_args()
-    out = a.out or ROOT / "tests" / "agn_host_arms" / a.setup.resolve().parent.name
-    prepared, start = stages(a.setup, out, a.allow_zero_offsets)
+    out = a.out or ROOT / "tests" / "agn_host_arms" / (a.setup.resolve().parent.name + ("" if a.dust == "uniform" else "_dust-" + a.dust))
+    prepared, start = stages(a.setup, out, a.allow_zero_offsets, a.dust)
     lay = prepared.model.layout
     print("start: " + ", ".join(f"{n} {np.ravel(lay.unpack(start, xp=np)[n])[0]:.3f}" for n in lay.free_names if not lay.spec(n).spatial), flush=True)
     run_dir = out / "check" if a.check else out
@@ -267,6 +316,9 @@ def main():
         print(f"{prepared.model.ndim} parameters; sampled in log: {target['log_coordinates']['names']}")
         if a.check:
             against_old_run(prepared, a.setup, target)
+            X = np.asarray(target["sample_reference"](np.random.default_rng(0), 2000), float)      # the ladder's hot end
+            print("[prior] 2,000 exact draws: " + ", ".join(f"{n} {X[:, lay_index(prepared.model, n)].mean():.2f} +- {X[:, lay_index(prepared.model, n)].std():.2f}"
+                                                            for n in ("dust2", "dust4")))
         probe = np.array(start)                                     # off the optimum, where the gradient is ~0 and rounding would look large
         probe[lay_index(prepared.model, "logmass")] += 0.02
         with faster_gradient(prepared, probe)():
