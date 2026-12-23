@@ -273,8 +273,13 @@ def against_old_run(prepared, setup):
     at = P.get("cold_sweep") or list(range(len(P["cold"])))
     pick = np.linspace(0, len(P["cold"]) - 1, 8).astype(int)
     X = np.stack([P["cold"][i] for i in pick])
+    bands = {o.filter_name: o for o in prepared.observations}       # now ordered by wavelength; the saved emulator keeps its own order
+    order = list(bands) if old.emulator is None else list(old.emulator.band_names)
+    if set(order) != set(bands):
+        print(f"[target] NOT compared with the last run: it had the bands {order}, the data have {list(bands)}")
+        return
     try:
-        target = make_target(SimpleNamespace(model=old, observations=prepared.observations), X[0])
+        target = make_target(SimpleNamespace(model=old, observations=[bands[n] for n in order]), X[0])
         new = np.asarray(jax.jit(jax.vmap(target["V_theta"]))(jnp.asarray(X, jnp.float32)), float)
     except (ValueError, TypeError, AttributeError, KeyError) as err:
         print(f"[target] NOT compared with the last run: its saved model does not evaluate in the present library ({err})")
