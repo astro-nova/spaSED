@@ -45,3 +45,43 @@ def test_same_value_gradient_and_forward_derivative(kinds):
             np.testing.assert_allclose(a, b, rtol=1e-9, atol=1e-10)
         hess = lambda f: jax.jvp(jax.grad(lambda x: jnp.sum(r * f(x, A))), (x,), (jnp.ones_like(x),))[1]
         np.testing.assert_allclose(hess(new), hess(old), rtol=1e-7, atol=1e-8)
+
+
+C4 = [("linear", "none"), ("cubic", "log"), ("cubic", "logoff"), ("cubic", "none")]       # the mock galaxy's kinds, in its order
+
+
+@pytest.mark.parametrize("kinds, maps", [
+    (C4, ""),                         # every axis shared (mock quasar)
+    (C4, "cd"),                       # metallicity and tau shared (mock galaxy)
+    (C4, "acd"),
+    (C4, "bcd"),                      # only the linear axis shared
+    (C4, "bd"),                       # a shared cubic axis behind a map must keep its place
+    (C4, "abcd"),                     # five maps (TNG)
+    ([("cubic", "none"), ("linear", "none"), ("cubic", "log"), ("linear", "log")], "cd"),
+])
+def test_shared_parameters_once_per_scene(kinds, maps, n=2000):
+    """The same fluxes and derivatives whichever axes are maps."""
+    with jax.enable_x64(True) if hasattr(jax, "enable_x64") else jax.experimental.enable_x64():
+        dev, axes, x, _ = _term(kinds, n_j=1)
+        axes = [dict(a, name="abcd"[k], component=0, n_per_pixel=1) for k, a in enumerate(axes)]
+        emu = pe.PhotometryEmulator([{"axes": axes, "amp": {"kind": "param", "name": "mass", "scale": "log10", "ref": 0.0}}],
+                                    list("ugri"), 1.0)
+        emu._dev = [dev]
+        rng = np.random.default_rng(2)
+        x = np.asarray(x)[rng.integers(0, len(x), n)]
+        p = {a["name"]: jnp.asarray(x[:, k] if a["name"] in maps else x[:1, k]) for k, a in enumerate(axes)}
+        p["mass"] = jnp.asarray(rng.normal(size=n))
+        r, tangent = jnp.asarray(rng.normal(size=(n, 4))), {k: jnp.asarray(rng.normal(size=v.shape)) for k, v in p.items()}
+
+        def everything():
+            f = lambda q: emu.photometry(q, n)
+            g = jax.grad(lambda q: jnp.sum(r * f(q)))
+            return f(p), g(p), jax.jvp(f, (p,), (tangent,))[1], jax.jvp(g, (p,), (tangent,))[1]
+
+        old = everything()
+        with fe.enabled(shared=True):
+            new = everything()
+        assert pe.PhotometryEmulator.photometry is fe._original_photometry
+        for a, b, tol in zip(new, old, (1e-12, 1e-9, 1e-9, 1e-7)):
+            for u, v in zip(jax.tree.leaves(a), jax.tree.leaves(b)):
+                np.testing.assert_allclose(u, v, rtol=tol, atol=tol * float(jnp.max(jnp.abs(v))))
