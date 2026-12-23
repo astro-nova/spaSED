@@ -9489,3 +9489,11 @@ keys: approach=pipeline,forward-model,diagnostics · kind=code,result,decision
 - [observed] Light of age bins rebuilt from the SSP grid against the bin table's own (z = 2, three bins, 1500-16000 A): equal to 0.01%.
 - [code] Closed formulas (delayed tau, bins, bursts) are recorded at every sweep, as before; the others and every light-weighted age are computed from the saved samples. About 1 s per 40,000 pixels x states on the Mac.
 - [code] A fit without `report_quantities` now reports ages and SFRs for every SFH. A run that already exists keeps the quantities it began with.
+
+### 2026-12-23 · Side-by-side dynesty made reproducible; the AGN start depends on the dynesty draw
+keys: source=mock-qso · approach=nested-sampling,initialization · kind=correction,result
+
+- [correction of "AGN host test moved to the two-component quasar ..." (2026-12-23)] `run_nested(batch=...)` did not repeat with the same seed: threads joined the batch in random order and float32 results depend on the place in it. The
+  batch now follows the order of the proposals; three runs with one seed are bit-identical.
+- [observed, local, stand-in for the AGN set-up, delayed tau] Two dynesty draws gave stage-3 starts with tage 0.89 and 2.58 Gyr at ln P -12,830 and -13,212: stage 3 ends in different local solutions, one 380 worse. [reading] One start says
+  little about the answer; if the ladders make no round trips, a second start is the next check.

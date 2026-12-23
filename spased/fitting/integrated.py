@@ -302,13 +302,14 @@ class _Lockstep:
 
     dynesty's proposals are plain Python calling the likelihood one point at a time, which costs a device round trip each.
     Here every proposal runs in its own thread and stops at a function made by :meth:`batched`; when all running ones have
-    stopped, their points are evaluated together. The algorithm is dynesty's own parallel mode, unchanged."""
+    stopped, their points are evaluated together, in the order of the proposals (not of arrival: a float32 result can depend
+    on the place in the batch, and a seed must give one result). The algorithm is dynesty's own parallel mode, unchanged."""
 
     def __init__(self, size):
         import threading
         from concurrent.futures import ThreadPoolExecutor
         self.size, self._new_lock, self._lock = int(size), threading.Lock, threading.Lock()
-        self._running, self._waiting = 0, []
+        self._running, self._waiting, self._place = 0, [], threading.local()
         self._threads = ThreadPoolExecutor(self.size)
 
     def map(self, f, args):
@@ -316,10 +317,11 @@ class _Lockstep:
         for i in range(0, len(args), self.size):
             part = args[i:i + self.size]
             self._running = len(part)            # set before any of them starts
-            out += [h.result() for h in [self._threads.submit(self._task, f, a) for a in part]]
+            out += [h.result() for h in [self._threads.submit(self._task, k, f, a) for k, a in enumerate(part)]]
         return out
 
-    def _task(self, f, a):
+    def _task(self, k, f, a):
+        self._place.k = k
         try:
             return f(a)
         finally:
@@ -332,7 +334,7 @@ class _Lockstep:
         """The waiting points when nobody else is still running, else none (call with the lock held)."""
         if len(self._waiting) < self._running:
             return []
-        ready, self._waiting = self._waiting, []
+        ready, self._waiting = sorted(self._waiting, key=lambda w: w["k"]), []
         return ready
 
     @staticmethod
@@ -351,7 +353,7 @@ class _Lockstep:
     def batched(self, f):
         """``f`` on ``(n, ...)`` arrays as a function of one point, for use inside :meth:`map` (or alone, as a batch of one)."""
         def one(x):
-            w = {"f": f, "x": np.asarray(x, float), "gate": self._new_lock()}
+            w = {"f": f, "x": np.asarray(x, float), "gate": self._new_lock(), "k": getattr(self._place, "k", 0)}
             w["gate"].acquire()
             with self._lock:
                 self._waiting.append(w)
