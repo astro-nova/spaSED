@@ -9497,3 +9497,12 @@ keys: source=mock-qso · approach=nested-sampling,initialization · kind=correct
   batch now follows the order of the proposals; three runs with one seed are bit-identical.
 - [observed, local, stand-in for the AGN set-up, delayed tau] Two dynesty draws gave stage-3 starts with tage 0.89 and 2.58 Gyr at ln P -12,830 and -13,212: stage 3 ends in different local solutions, one 380 worse. [reading] One start says
   little about the answer; if the ladders make no round trips, a second start is the next check.
+
+### 2026-12-23 · The end-to-end workflow test took hours because it had no limit on wall reflections; 30 s with the default
+keys: source=toy · approach=pipeline,nrpt,hmc · kind=result,code,correction
+
+- [observed, user-provided, server] Two hours for three warmup sweeps and minutes per production sweep on the 3 x 3 toy scene; stopped at production sweep 4 of 20.
+- [observed, records of the same run on the Mac] One rung (beta < 0.001) reflected off the prior walls up to 53 million times in a sweep, its moves all rejected; other rungs at most a few hundred. The test set `max_collisions: None` and
+  rounds of 2 sweeps, so the rung's metric was hardly learned.
+- [code] The test now uses the library's limit (7). It passes on the Mac in 30 s, the whole file in under a minute. It had never got past the first fit: two of its checks on the result tables failed on any DataFrame (fixed).
+- [reading] Fits are not affected: the public default is 7 and the dev runs use 100. `max_collisions: null` is allowed in the configuration and can stall a run in this way.

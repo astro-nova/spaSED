@@ -14,7 +14,7 @@ check, saving built-in quantities. **Dropped (user, 2026-12-23):** settings for 
 - **Simulation-based calibration** (truths drawn from the prior) as a release milestone. Paused for now.
 - **One implementation:** merge `spased/dev/` and `spased/inference/` copies (sampler, kernel, metric, target, ladder, autocorrelation).
 - **Small permanent test set:** flux conservation and units (SFHs: [test_stellar_ages.py](../tests/test_stellar_ages.py)). Fix or drop
-  `test_scene_structure_on_the_toy_scene`, whose expectation is outdated. Shorten the end-to-end workflow test: it exceeds 5 minutes on the Mac.
+  `test_scene_structure_on_the_toy_scene`, whose expectation is outdated.
 - **The start of an exponential SFH in the spectrum:** its jump falls between two points of the time grid, which puts the recent SFR off by up to 3%
   (tau 0.5 Gyr, started 8 Gyr ago). Delayed tau is not affected. A change to the forward model's numbers: the user's call.
 - **Documentation:** a weak per-pixel prior plus continuity is a strong prior on the galaxy-wide value (the dust experiments); show it as a diagnostic.

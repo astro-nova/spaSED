@@ -118,7 +118,7 @@ jax = pytest.importorskip("jax")
 
 SMOKE = {"initialization": {"lift_maxiter": 20, "optimize_maxiter": 20},
          "sampler": {"nrpt": {"n_rounds": 3, "min_round_sweeps": 2, "n_chains_initial": 4, "n_reference": 128, "batch_size": 4,
-                              "max_collisions": None, "n_production": 20}}}
+                              "n_production": 20}}}          # max_collisions stays: without it a barely warmed-up rung reflects 1e7 times a sweep
 
 
 @pytest.fixture
@@ -318,8 +318,7 @@ def test_workflow_end_to_end_with_resume_extension_rerun_and_a_second_run(toy, t
     names = [r["quantity"] for r in post.rows]
     assert names[:2] == ["log_mass_formed", "mw_age"] and names[-1] == "V"
     assert all(r["source"] == "every production sweep" for r in post.rows)
-    tab = post.quantity_table()
-    assert "assessment" in getattr(tab, "columns", tab[0])
+    assert "assessment" in post.quantity_table().columns
     ex = post.export(quantities=["log_mass_formed"])
     assert ex["theta"].shape == s.theta.shape and ex["quantities"]["log_mass_formed"].shape == (10,)
     assert fit(adapted).created == post.created                             # nothing more requested: read back
@@ -348,8 +347,7 @@ def test_workflow_end_to_end_with_resume_extension_rerun_and_a_second_run(toy, t
     adapted2 = warmup(initial, run="second", config=cfg2)
     post2 = fit(adapted2)
     assert post2.run == "second" and os.path.isdir(run_dir(wd, "second"))
-    cmp = compare_runs([again, post2])
-    assert "second d" in getattr(cmp, "columns", cmp[0])
+    assert "second d" in compare_runs([again, post2]).columns
 
 
 def test_lockstep_nested_sampling_keeps_the_evidence_and_reports_errors():
