@@ -47,7 +47,7 @@ later which data tables ship with the package. Until then, other machines need t
 
 | Script | Status and purpose | Inputs → outputs |
 |---|---|---|
-| [agn_host_arms.py](../agn_host_arms.py) | **Rehearsed on the Mac with the mock quasar's set-up; `--check` on the server is next.** Two ladders from scratch, same start and seed: log age, and log age with three metrics per slot (`n_metrics`). Resumable; `--hours` per ladder; `--report`: CPU. | `--setup`: the last AGN fit's working directory (read only) → `tests/agn_host_arms/<object>/` (`data.png`, `arms.png`, `ladder_<arm>.pkl`) |
+| [agn_host_arms.py](../agn_host_arms.py) | **Rehearsed on the Mac with the mock quasar's set-up; `--check` on the server is next.** Two ladders from scratch, same start and seed: log age, and log age with three metrics per slot (`n_metrics`). Resumable; `--hours` per ladder; `--report`: CPU. | `--setup`: the last AGN fit's working directory (read only) → `tests/agn_host_arms/<object>_dust-gauss/` (`data.png`, `arms.png`, `ladder_<arm>.pkl`) |
 
 ## Emulator gradient (to run on the GPU server, 2026-12-22)
 

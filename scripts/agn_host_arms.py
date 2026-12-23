@@ -80,7 +80,7 @@ def dust_priors(model, kind):
     for n in lay.names:
         if n not in made:
             params["spatial" if lay.spec(n).spatial else "shared"][n] = entry(n)
-    new = Model(model.components, params, model.pixel_grid, spatial_priors=model.spatial_priors, verbose=False)
+    new = Model(model.components, params, model.pixel_grid, spatial_priors=model.spatial_priors, verbose=False)      # quiet while built; see stages()
     if list(new.layout.free_names) != list(lay.free_names) or new.ndim != lay.ndim:
         raise SystemExit("the rebuilt model does not have the saved model's parameters in the same order")
     return new
@@ -196,6 +196,7 @@ def stages(setup, out, allow_zero, dust="gauss"):
                     inference=InferenceConfig.from_dict({}, seed=0, source="agn_host_arms.py"),
                     execution=ExecutionConfig(workdir=str(wd), max_call_minutes=180, max_total_hours=6))
     prepared = prepare_model(obs, model=model, emulator="build", config=cfg)
+    prepared.model.verbose = True                                   # stages 2-3 show their progress only then (also on a stage 1 read back)
     centre = {n: float(np.ravel(model.params[n])[0]) for n in source.center}
     print(f"AGN centre at the start [model pixels]: {centre}", flush=True)
     initial = initialize_model(prepared, fit_integrated(prepared), refine_fields=["logmass"], custom_init_map=centre, config=cfg)

@@ -9412,3 +9412,12 @@ keys: source=toy,agn · approach=nrpt,metric · kind=result,code,decision
   rung and sweep. Not with step ceiling or readiness. New test: known answer, exact resume. All 35 tests of the file pass.
 - [code] `scripts/agn_host_arms.py`: AGN host from the last fit's saved stage 1; arms log age and log age with three metrics. A model saved in November loads with linear tage and tau (the declaration is in the pickle): set and
   checked. Stops when a resampled band has no spatial offset. [observed, rehearsal on the mock quasar's set-up] The rebuilt target equals the stored ln L up to a constant at 8 states (scatter 0.00, range 230).
+
+### 2026-12-23 · AGN host script: Gaussian prior on dust2 and dust4; three metrics checked on the 3 × 3 scene
+keys: source=agn,mock-galaxy · approach=priors,nrpt,metric · kind=decision,code,result
+
+- [decision, user] dust2 and dust4 of the AGN host get a Gaussian prior, mean 1 and sd 0.5, cut at the old bounds (0 to 5), instead of a uniform one. Both ladders use it. dust4 is the AGN's own screen on top of dust2.
+- [code] `scripts/agn_host_arms.py --dust gauss` (default) or `uniform`, in separate output folders; a folder made with the other prior is refused. The model is rebuilt from the saved one with the same parameter order.
+- [observed, local, mock quasar's set-up] ln L still equals the stored values up to a constant (scatter 0.00); ln prior differences equal a hand calculation to 0.0003; exact prior draws have the truncated Gaussian's mean and sd.
+- [observed, local, 3 × 3 mock galaxy, real driver, `n_metrics` 3 against 1, three seeds each, about 1,000 sweeps] Groups form at every slot by round 7. Means within 0.22 sd and widths within 12% of the 16,384-sweep run in both. Round trips
+  4, 4, 7 with three metrics and 8, 8, 4 with one: no gain on this scene, which has no front.
