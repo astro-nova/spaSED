@@ -9465,6 +9465,24 @@ keys: approach=pipeline,nrpt,initialization · kind=code,decision,correction
 - [decision, user] Users are not encouraged to write their own sampler: no settings hook, example or guide for it.
 - [design, user's idea; proposed] Ages, SFRs and light-weighted ages for any SFH as methods of `SSPStars`, from the mass per SSP age or bin that the spectrum uses: [library_fixes.md](library_fixes.md), B1.
 
+### 2026-12-23 · Shared parameters looked up once per scene: same numbers, ~10x on the mock quasar, nothing on TNG's layout (dev, CPU only)
+keys: source=mock-qso,mock-galaxy,tng · approach=emulator · kind=code,result,decision,correction
+
+- [code, dev] `spased/dev/fast_emulator.py`: `enabled(shared=True)` looks shared parameters up once per scene and maps once per pixel, read from the parameters' sizes. One function for every image; plain `enabled()` treats every axis
+  as a map, as before (float32 gradients equal to rounding, not bit for bit). Terms rebuilt from the exact model keep the old path. Nothing in the pipeline uses it.
+- [decision, user] One emulator for all images rather than choosing the fastest per layout, if the worst slowdown is about 10%. An automatic choice by the number of table reads was written and removed the same day.
+- [observed, float64] Values, both derivative modes and second derivatives agree with the emulator for seven combinations of shared and mapped axes (`tests/dev/test_fast_emulator.py`). Float32: shared parameters' gradients within 1e-5 of
+  float64, today's 2e-5.
+- [observed, local CPU, other jobs running, likelihood gradient of 16 chains, `scripts/bench_fast_emulator.py`] Now / slopes forward / shared once, ms: mock quasar 213 / 53 / 4.9 (everything but the emulator: about 5); stand-in for the
+  AGN host's set-up 233 / 55 / 5.8; mock galaxy 18 x 18 49 / 15 / 10 (fastest calls 40 / 9.1 / 8.4). Working memory on the quasar 691 / 356 / 16 MB.
+- [observed, TNG-like: 69 x 69, ten bands, noise as data, the mock galaxy's tables] TNG's five maps 460 / 107 / 116 (fastest calls 106 and 108): no gain, no clear loss. Metallicity shared 1.4x on top of the forward slopes, tau 0.88x, both 2.0x,
+  all but mass 19x.
+- [observed, prototype, mock quasar, 16 chains at beta = 1, 13 sweeps, same random numbers] 2.18 / 0.54 / 0.086 s per sweep; not repeated with the final code.
+- [observed] The CPU compiler can recompute the scene's table for every pixel. Building it in a loop prevents that and helps when tau and metallicity are shared (46 against 78 ms), but costs when only tau is (100 against 63 ms).
+  [open] Loop or not: one choice for all images, after the GPU timing.
+- [correction of todo/ideas.md] The mock galaxy needs 32 table values per pixel and band, not 16: metallicity is combined last, in flux. Mixing it first changes fluxes by 2e-6 or less in 99% of prior draws, 2e-3 at worst.
+- [open] The gain on the GPU. This makes steps cheaper; it does not change how the chains mix.
+
 ### 2026-12-23 · AGN host test: delayed tau with log times, the shared-parameter emulator, and what each change adds
 keys: source=agn,mock-qso · approach=nrpt,emulator,metric,diagnostics · kind=decision,code,result
 

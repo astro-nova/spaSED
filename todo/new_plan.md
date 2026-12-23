@@ -74,8 +74,8 @@ decided on TNG, where there may be more gradients (user). Step rules reopen if f
 - **Paused:** warmup readiness check, the funnel comparison, quasar warmup rerun, SBC (a release milestone: [proposed]).
 - **Softened log for age: [proposed]** sample ln(tage + 1 Gyr), 1 Gyr being its continuity width. Log age ties `tau` to every pixel; this mixes
   `tau` and the mean age 1.4–4× faster on the faint mock, the same as log on the bright one. Now a test-only patch.
-- **Shared parameters once per step:** the emulator repeats the lookup in every pixel although shared values are the same everywhere.
-  With a separate agent (user, 2026-12-23; [ideas](ideas.md)).
+- **Shared parameters once per step:** in dev, same numbers. Mac, on top of the faster gradient: ~10× on the mock quasar, no gain on TNG's five maps
+  **[observed 2026-12-23]**. One emulator for every image (user). Next: `scripts/bench_fast_emulator.py` on the server ([ideas](ideas.md)).
 - **Different starts for the cold end (user): [proposed]** each cold temperature gets its own refined draw of the integrated fit, not a
   copy of one start. Affects warmup only. No gain expected at 18 × 18, where every temperature forgot its start; test on the
   AGN host, whose answer depended on it, and TNG. `dynesty_dispersed` makes such draws: keep it until then.
