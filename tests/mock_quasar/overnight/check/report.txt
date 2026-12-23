@@ -1,0 +1,20 @@
+(--check: too short for its verdict to mean anything)
+ladder: 4.75 s per sweep, compilation included
+16 chains: 3.56 s per sweep, compilation included
+ladder, start 0: 16 production sweeps, 7 temperatures, 0 round trips, 0.03 h of which warmup 0.01; coldest acceptance 0.00, divergent 0.000
+chains, start 0: 8 sweeps x 16, 0.01 h; acceptance 0.00, divergent 0.000, longest-divergent chain 0.000
+ladder, start 1: 16 production sweeps, 15 temperatures, 0 round trips, 0.03 h of which warmup 0.01; coldest acceptance 0.99, divergent 0.000
+chains, start 1: 8 sweeps x 16, 0.00 h; acceptance 0.99, divergent 0.000, longest-divergent chain 0.000
+
+chains: first 2 of 8 sweeps dropped; mean +- sd per start; gap in posterior sd; R-hat over the 32 chains; independent draws per hour of sampling, chains | ladders
+  logzsol              truth    0.000     -0.033 +- 0.000 |   -0.178 +- 0.122   gap  1.29   R-hat 37.29      2935 |    nan   <-- not agreed
+  tage                 truth    0.500      1.674 +- 0.000 |    0.422 +- 0.231   gap  1.94   R-hat 116.07      2933 |    nan   <-- not agreed
+  tau                  truth    1.000      5.890 +- 0.000 |    4.147 +- 0.885   gap  1.62   R-hat  8.24      2970 |    nan   <-- not agreed
+  dust2                truth    0.300      0.281 +- 0.000 |    0.358 +- 0.022   gap  1.86   R-hat 41.00      2934 |    nan   <-- not agreed
+  dust4                truth    1.000      0.947 +- 0.000 |    0.952 +- 0.021   gap  0.33   R-hat 32.16      2935 |    nan   <-- not agreed
+  log_lagn_5500_total  truth   12.500     12.427 +- 0.000 |   12.502 +- 0.030   gap  1.74   R-hat 109.45      2933 |    nan   <-- not agreed
+  log_lagn_5500_yc     truth   23.500     23.783 +- 0.000 |   23.597 +- 0.054   gap  1.85   R-hat 353.29      2933 |    nan   <-- not agreed
+  log_lagn_5500_xc     truth   23.500     23.787 +- 0.000 |   23.617 +- 0.037   gap  1.91   R-hat 271.31      2933 |    nan   <-- not agreed
+  logmass              truth    6.583      7.161 +- 0.000 |    6.591 +- 0.249   gap  1.70   R-hat 78.51      2933 |    nan   <-- not agreed
+VERDICT: the two starts' chains do NOT agree yet; median gain in independent draws per hour xnan, worst xnan (rates mean little while the chains disagree)
+figure: /Users/saifa/work/projects/spaSED/tests/mock_quasar/overnight/check/chains.png

@@ -22,7 +22,7 @@ recovers the galaxy. These mocks are faint, so the prior is bound to matter: not
 
 ## Active question
 
-**Does "explore, then sample" give enough independent draws on TNG within 10 h? [proposed]** Run the ladder only until it has found the
+**Does "explore, then sample", as one run from scratch, give enough independent draws in 10 h?** Run the ladder only until it has found the
 solutions and tuned its kernel, then run many chains at β = 1 from its spread-out cold states, kernel frozen, no swaps.
 
 - **For. [observed, Mac]** 3 × 3: right against the reference, ~7× more independent draws per hour of sampling than the ladder. 18 × 18:
@@ -30,18 +30,16 @@ solutions and tuned its kernel, then run many chains at β = 1 from its spread-o
 - **Against. [observed]** Only 1.4× for the rare low-metallicity tail: without swaps, chains rarely cross between solutions, so their
   weights rest on the ladder's starts. Such chains did not converge on the mock quasar (2026-12-17) nor on TNG in November, both before
   log sampling.
-- **Needs the user's word first:** whether chains on the ladder's frozen kernel fit the rule of 2026-11-17 (no method on another's
-  adapted state).
-- **Test, server:** `run_fixed_beta` from the saved TNG run's cold states, spread over its production. That run samples ages in Gyr,
-  which mixes slowly, so a poor result there calls for a log run before a verdict.
+- **Rule (user, 2026-12-23):** the final run, and the test that decides, use nothing from another implementation or an earlier run. Borrowed
+  kernels or states are for quick tests only. There is always an end-to-end test of the actual pipeline.
+- **Next, server overnight:** the mock quasar from scratch, two starts: `python scripts/quasar_overnight.py --check`, then `--hours 9`
+  ([script](../scripts/quasar_overnight.py); its pass rule is in the header). It first times the emulator's gradient computed another way
+  ([fast_emulator.py](../spased/dev/fast_emulator.py): same numbers, 3–4× faster for 16 chains on the Mac) and uses the faster one.
 
-| Independent draws of the slowest quantities, per hour | Next |
+| The two starts' chains | Next |
 |---|---|
-| Clearly more than the ladder's, and chains from different starts agree | Build it into the dev driver; test end to end at matched wall time |
-| No better, or chains stay where they started | Keep the ladder; look at the coordinates and the metric on TNG |
-
-**Alongside, 2 minutes on the GPU: [proposed]** `python scripts/bench_fast_emulator.py`. The emulator's gradient computed another way
-([fast_emulator.py](../spased/dev/fast_emulator.py)): same numbers, 3.2× faster for 16 chains on the Mac. GPU gain unknown.
+| Agree, with more independent draws per hour than the ladders | Build it into the dev driver, then the same test on a real image |
+| Stay apart | Not enough on its own: see which quantities differ, and whether the ladders agree there |
 
 ## Test ladder
 
@@ -54,7 +52,7 @@ Today's sampler ("linear") against the change ("log"), same seeds, stop at the f
 | 2 | 3 × 3 at 0.6″ (29 parameters): `small_mocks.py 3x3` | The same, 102,400 steps (`--reference-steps`) | As rung 1, and the share beyond the metallicity valley's neck (2.9%) | **Log passes: 48 of 48, no shared lean; linear unresolved. [observed 2026-12-22]** |
 | 3 | Mock galaxy, 18 × 18: `repeat_runs.py run --arm log` | None: two starts × two seeds | Runs agree: centres within 0.5 sd, widths within 30% ([rule](sampler_gates.md)) | **Largest gap 0.12 sd, R-hat ≤ 1.002. [observed 2026-12-22]** Verdict under the new rule: rerun `reproducibility.py` on the server |
 | 3b | The same galaxy, 20× the mass (bright): **[proposed]** | None: independent starts | As rung 3 | A Mac run without a ladder recovers it. The faint mocks mostly test the prior |
-| 4 | Mock quasar, then TNG and the corrected AGN host | None: independent starts | As rung 3, within 10 h | later |
+| 4 | Mock quasar, then TNG and the corrected AGN host | None: independent starts | As rung 3, within 10 h | Quasar: script ready (active question). TNG: its set-up is too far behind the library and needs porting first (user, 2026-12-23) |
 
 **Ladder collapse, fixed in dev.** Warmup rounds of 2–4 sweeps could shrink the ladder until it lost its link to the prior; they
 now have at least 32 (user). It held in all 12 log runs (one zone, 3 × 3, 18 × 18) and is now in `spased/inference` too (default 32). Log sampling is not.

@@ -9308,3 +9308,14 @@ keys: source=mock-galaxy,mock-qso,tng · approach=nrpt,emulator,priors · kind=d
   tables, so it applies there too (not timed). Terms rebuilt from the exact model at every step (more than four parameters, some shared) keep the old path.
 - [correction] The agent told the user on 2026-12-23 that AGN models keep the old path; that is wrong for the mock quasar.
 - [design, proposed] Interpolate over shared parameters once per step instead of in every pixel: todo/ideas.md. Nothing run.
+
+### 2026-12-23 · Overnight test of "explore, then sample" on the mock quasar, prepared; the rule on borrowed kernels
+keys: source=mock-qso,tng · approach=nrpt,hmc,emulator · kind=decision,code
+
+- [decision, user] The pipeline will not have results from a different implementation, so the final run during testing must not rely on them either. Quick tests may. There should
+  always be an end-to-end test of the actual pipeline. [reading] Chains on the kernel that the same run has just tuned are within this.
+- [user] The TNG set-up is probably too far behind the library to run without much change. Its test waits for a port.
+- [code] `scripts/quasar_overnight.py`: two starts (draws of the integrated fit; the quasar's position is the same in both), log tage and tau, 10 warmup rounds of at least 32 sweeps, 1,024 production sweeps, then 16
+  chains x 2,048 sweeps at β = 1; time left extends the chains to 8,192 sweeps, then the ladders to 4,096. Pass rule in the header, written before the run.
+- [observed, local rehearsal, CPU] Every step runs, resumes and reports. In the 2-round check start 0 froze a kernel that never moved (acceptance 0); with 16-sweep rounds its cold end accepts 0.5-1.0 by round 3.
+  Likelihood gradient of 16 chains 200 -> 48 ms with `fast_emulator` (difference 1.1e-3 of the rms gradient, float32). GPU time and memory not measured.
