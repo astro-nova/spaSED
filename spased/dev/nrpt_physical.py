@@ -137,6 +137,7 @@ _R_RECAL = 9                  # readiness recalibration pilots (2026-12-17)
 _R_CALIB = 10                 # step-ceiling calibration (2026-12-18a)
 _R_RETRY = 11                 # (reserved; the retry stage reuses the first stage's keys, the uniform by fold_in)
 _R_VALIDATION = 12            # the step-ceiling validation window: its own streams, disjoint from production
+_R_METRIC = 14                # which of a slot's metrics each rung uses in a sweep (n_metrics > 1, 2026-12-23)
 _R_HELDOUT = 13               # the held-out fallback evaluation at the end of the validation window
 
 
@@ -229,6 +230,10 @@ class NRPTSettings:
     Jacobian, so priors and posterior are the same. States, swaps, V and every record stay physical; the metric's stored
     moments are those of the sampled variables.
 
+    ``n_metrics`` (2026-12-23, default 1: the chain unchanged): metrics per slot. Each rung uses one of its slot's metrics per sweep, drawn
+    at random without looking at the state (a mixture of exact kernels). From round 2 on they are the covariances of k-means groups of the
+    states the slot's rungs held in the last tuned half; a group too small for one uses the slot's ordinary metric. The step distribution is
+    tuned over all of them together. For posteriors whose tight direction turns or narrows from place to place (todo/history.md, 2026-12-23).
     ``min_round_sweeps`` (2026-12-22, user): warmup round r has max(2^r, this) sweeps. Each round resizes and respaces
     the ladder from its second half's swap rates, and with rounds of 2 and 4 sweeps those rested on one or two swaps per
     pair: most one-zone runs collapsed to 3-6 temperatures and one never got its link to the prior back. 32 (the user's
@@ -274,10 +279,16 @@ class NRPTSettings:
     validation_max_runaway: Optional[float] = None
     coordinates: str = "physical"
     min_round_sweeps: int = 32
+    n_metrics: int = 1
 
     def __post_init__(self):
         if int(self.min_round_sweeps) < 2:
             raise ValueError("min_round_sweeps >= 2")
+        if int(self.n_metrics) < 1:
+            raise ValueError("n_metrics >= 1")
+        if int(self.n_metrics) > 1 and (self.step_ceiling != "none" or self.readiness != "off"):
+            raise ValueError("n_metrics > 1 runs with step_ceiling='none' and readiness='off' only: both rebuild or calibrate one "
+                             "metric per slot")
         if self.coordinates not in ("physical", "declared"):
             raise ValueError("coordinates: 'physical' or 'declared'")
         if self.coordinates == "declared" and (self.step_ceiling != "none" or self.readiness != "off"):
@@ -505,6 +516,36 @@ def _assign_slots(N, bands):
     for j, g in enumerate(groups):
         slot_of[g] = j
     return slot_of, slot_rung
+
+
+def _group_moments(a, whole, K, rng):
+    """``K`` metric sources for one slot (``n_metrics``, 2026-12-23) from the collective coordinates ``a`` (n, k) of the states its rungs
+    held: k-means in ``a`` whitened, one covariance per group. The centre is the slot's (``whole`` = (c, C_a)), shifted by the group's
+    collective mean by the caller. Returns ``[(mean shift (k,), C_a) or None]``: None (use ``whole``) for a group without a numerically
+    positive-definite covariance. Every kernel is exact whatever its metric; the groups only affect efficiency."""
+    n, k = a.shape
+    if n < 2 * K * (k + 1):
+        return [None] * K
+    sd = np.linalg.cholesky(np.cov(a.T) + 1e-10 * np.diag(np.var(a, axis=0) + 1e-300))
+    U = np.linalg.solve(sd, (a - a.mean(axis=0)).T).T
+    m = U[rng.choice(n, K, replace=False)]
+    for _ in range(100):
+        g = ((U[:, None] - m) ** 2).sum(axis=-1).argmin(axis=1)
+        new = np.stack([U[g == j].mean(axis=0) if np.any(g == j) else m[j] for j in range(K)])
+        if np.array_equal(new, m):
+            break
+        m = new
+    out = []
+    for j in range(K):
+        x = np.unique(a[g == j], axis=0)
+        if len(x) < 2 * (k + 1):
+            out.append(None)
+            continue
+        C = np.cov(a[g == j].T)
+        d_ = np.sqrt(np.diag(C))
+        ok = np.all(d_ > 0) and np.linalg.eigvalsh(C / np.outer(d_, d_)).min() > 1e-8
+        out.append((a[g == j].mean(axis=0) - whole[0], 0.5 * (C + C.T)) if ok else None)
+    return out
 
 
 class _Metrics:
@@ -1344,6 +1385,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     rkern = _retry_compiled(target, s, space) if retry_on else None
     d = int(target["ndim"])
     B = int(s.batch_size)
+    K_m = int(s.n_metrics)                                         # metrics per slot: metric m of slot j is entry m * n_slots + j
     n_summ = len(summary_names(target))
     k_col = len(st_["shared_idx"]) + st_["n_b"]
     sh_idx, px_idx = np.asarray(st_["shared_idx"], int), np.asarray(st_["pix_idx"], int)
@@ -1428,7 +1470,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         V = _V_batched(V_fn, theta, B, dtype)
         slot_of, slot_rung = _assign_slots(N, s.bands(N))
         st = {"version": VERSION, "settings": s.to_dict(), "status": "running", "betas": betas, "theta": theta,
-              "V": V, "rep": np.arange(N), "sources": [sources[int(r_)] for r_ in slot_rung],
+              "V": V, "rep": np.arange(N), "sources": [sources[int(r_)] for r_ in slot_rung] * K_m,
               "slot_of": slot_of, "slot_rung": slot_rung, "round": 1, "sweep": 0, "phase": "pilot",
               "eps_max": np.full(N, float(ps.epsilon_initial)), "L_max": np.full(N, int(ps.L_max_initial), int),
               "dist": [None] * N, "buf": None, "rounds": [], "prod": None, "seconds": 0.0, "n_hot_initial": n_hot,
@@ -1437,7 +1479,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
               "target_parts": target.get("fingerprint_parts")}
         if log_names is not None:
             st["log_coordinates"] = log_names
-    metrics = _Metrics(space, s, st["betas"], st["slot_rung"], st["sources"], verbose=bool(verbose))
+    metrics = _Metrics(space, s, st["betas"], np.tile(st["slot_rung"], K_m), st["sources"], verbose=bool(verbose))
     st["sources"] = metrics.sources                                # exact moments (small; resumes rebuild from them)
     pend = st.pop("readiness_redo", None)
     if pend == "accept":                                           # resumed with readiness_accept: freeze now
@@ -1581,6 +1623,10 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 eps[k], L[k] = dk["eps"][i], dk["L"][i]
                 if da_on and np.isfinite(st["da"]["logeps"][k]):     # DA: L from the pilot's distribution, eps from DA
                     eps[k] = float(np.exp(st["da"]["logeps"][k]))
+        slot_now = np.asarray(st["slot_of"])
+        if K_m > 1:                                                  # each rung's metric, at random and without looking at its state: a
+            pick = _rng(s, _R_METRIC, *tag).integers(K_m, size=N)     # mixture of exact kernels (own stream: the other draws are unchanged)
+            slot_now = np.where(slot_now < 0, slot_now, slot_now + pick * len(st["slot_rung"]))
         # rung 0: an exact draw of q
         x0 = np.asarray(target["sample_reference"](rng, 1), np.float32)
         theta[0] = x0[0]
@@ -1609,7 +1655,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             ks = order[b0:b0 + B]
             nb = len(ks)
             pad = np.concatenate([ks, np.repeat(ks[-1:], B - nb)])
-            Md, cd = metrics.get(st["slot_of"][pad])
+            Md, cd = metrics.get(slot_now[pad])
             out = kern_now(keys[pad], jnp.asarray(theta[pad], dtype), jnp.asarray(eps[pad], dtype),
                        jnp.asarray(L[pad], jnp.int32), jnp.int32(int(L[pad].max())),
                        jnp.asarray(betas[pad], dtype), Md, cd, jnp.zeros(1, dtype))
@@ -1728,6 +1774,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                 mo["sx"][1:] += x
                 mo["sa"][1:] += ac
                 mo["saa"][1:] += ac[:, :, None] * ac[:, None, :]
+                if K_m > 1:
+                    mo.setdefault("a", []).append(np.concatenate([np.full((1, k_col), np.nan), ac]))   # small: k_col per rung
                 bu["swap"].append(a)
                 bu["acc"].append(_accepted(out_all, s))
                 bu["ntr"].append(ntr)
@@ -1944,9 +1992,34 @@ def _end_round(target, space, s, st, metrics, respace, nearest, verbose):
     slot_of, slot_rung = _assign_slots(len(new), s.bands(len(new)))
     src = [moments(mp[int(r_)]) for r_ in slot_rung]               # each slot from its rung's source rung's states
     fb = [st["sources"][int(st["slot_of"][mp[int(r_)]])] for r_ in slot_rung]
+    K_m = int(s.n_metrics)
+    if K_m > 1:                                                     # several metrics per slot, from the states of all its rungs
+        structure, one, n_own = space["metric_parts"]["structure"], src, 0
+        sh, px = np.asarray(structure["shared_idx"], int), np.asarray(structure["pix_idx"], int)
+        a_all = np.stack(mo["a"])                                   # (sweeps, N, k)
+        src = [None] * (K_m * len(slot_rung))
+        for j in range(len(slot_rung)):
+            olds = np.unique(mp[np.flatnonzero(slot_of == j)])
+            olds = olds[olds > 0]
+            whole = one[j][1]
+            rng_ = _rng(s, _R_METRIC, st["round"], j)
+            found = [None] * K_m if whole is None or not len(olds) else _group_moments(
+                a_all[:, olds].reshape(-1, a_all.shape[-1]),
+                (np.concatenate([whole[0][sh], whole[0][px].mean(axis=0)]), whole[1]), K_m, rng_)
+            for m_, f_ in enumerate(found):
+                if f_ is None:
+                    src[m_ * len(slot_rung) + j] = one[j]
+                    continue
+                c = whole[0].copy()                                 # the slot's centre moved by the group's collective mean
+                c[sh] += f_[0][:len(sh)]
+                c[px] += f_[0][len(sh):][None, :]
+                src[m_ * len(slot_rung) + j] = ("moments", (np.clip(c, np.asarray(space["lo_w"], float), np.asarray(space["hi_w"], float)), f_[1]))
+                n_own += 1
+        rec["metrics_from_groups"] = n_own
+        fb = [st["sources"][int(st["slot_of"][mp[int(r_)]]) + m_ * len(st["slot_rung"])] for m_ in range(K_m) for r_ in slot_rung]
     st["betas"] = new
     metrics = None                                                  # free the old metrics first (memory)
-    metrics = _Metrics(space, s, new, slot_rung, src, verbose=bool(verbose), fallback=fb)
+    metrics = _Metrics(space, s, new, np.tile(slot_rung, K_m), src, verbose=bool(verbose), fallback=fb)
     st["sources"], n_fb = metrics.sources, metrics.n_fallback
     st["slot_of"], st["slot_rung"] = slot_of, slot_rung
     rec.update(N_next=len(new), metric_fallbacks=n_fb, build_seconds=metrics.build_seconds)
@@ -2475,6 +2548,8 @@ def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=
     s = _run_settings(st)
     if st.get("status") != "done":
         raise ValueError("run_fixed_beta: needs a finished run (frozen production kernel)")
+    if int(s.n_metrics) > 1 and kernel is None:
+        raise ValueError("run_fixed_beta: a run with several metrics per slot has no single frozen kernel per rung")
     rungs = np.asarray(rungs, int)
     theta0 = np.asarray(theta0, np.float32)
     if rungs.ndim != 1 or len(rungs) != len(theta0) or rungs.min() < 1 or rungs.max() >= len(st["betas"]):

@@ -772,3 +772,27 @@ def test_early_rounds_have_a_minimum_length_and_old_checkpoints_keep_theirs(tmp_
     assert nr._run_settings(ck).min_round_sweeps == 2
     again = nr.run_nrpt(t, old, init_theta=t["truth"]["mean"], checkpoint_path=p, verbose=0, progress=False)
     np.testing.assert_array_equal(again["theta"], full["theta"])
+
+
+def test_several_metrics_per_slot_keep_the_answer_and_resume_exactly(tmp_path):
+    """n_metrics = 3 (2026-12-23): the known answer, metrics that really differ and are really used, exact stop and resume."""
+    t = _linear_grid_target(tag="lin_nrpt_metrics")
+    s = _small_settings(n_rounds=7, n_production=1500, n_metrics=3, rungs_per_band=2)
+    ref = nr.run_nrpt(t, s, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    n = len(ref["slot_rung"])
+    assert len(ref["sources"]) == 3 * n and ref["rounds"][-2]["metrics_from_groups"] > 0
+    cov = [src[1][1] for src in ref["sources"]]
+    assert any(not np.allclose(cov[j], cov[n + j]) for j in range(n))
+    X = np.stack(ref["prod"]["cold"])[::1]
+    z = (X.mean(0) - t["truth"]["mean"]) / t["truth"]["sd"]
+    assert np.max(np.abs(z)) < 0.35 and np.all(np.abs(X.std(0) / t["truth"]["sd"] - 1) < 0.3)
+    short = _small_settings(n_rounds=3, n_production=20, n_metrics=3, rungs_per_band=2)
+    one = nr.run_nrpt(t, short, init_theta=t["truth"]["mean"], verbose=0, progress=False)
+    st, ck = None, str(tmp_path / "nrpt.pkl")
+    for _ in range(100):
+        st = nr.run_nrpt(t, short, init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False, stop_after_sweeps=7)
+        if st["status"] == "done":
+            break
+    np.testing.assert_allclose(np.stack(st["prod"]["V"]), np.stack(one["prod"]["V"]), rtol=1e-6, atol=1e-6)
+    with pytest.raises(ValueError, match="several metrics"):
+        nr.run_fixed_beta(t, one, np.array([1]), one["theta"][1:2], 2)

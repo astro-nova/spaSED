@@ -9365,3 +9365,50 @@ keys: source=mock-qso,toy · approach=hmc,metric,nrpt,diagnostics · kind=result
 - [decision, user] Log tage and log tau stay; no 1/tau. Test three relearned metrics on the full mock quasar, ladder unchanged. Metrics spaced by how much the posterior's shape changes with β: Later.
 - [code] `scripts/quasar_metric_set.py`. [observed, local] Three copies of the ladder's metric reproduce the recorded chains exactly; stop and resume exact.
 - [open] The number of metrics and the learning length are the prototype's, not derived. Scenes with age or dust maps may have many tight directions.
+
+### 2026-12-23 · Metrics spaced by shape change, and several metrics at a front: tested locally, no gain
+keys: source=mock-galaxy,toy · approach=metric,nrpt,hmc,diagnostics · kind=result,decision
+
+- [idea, user] Share a metric where the posterior's shape hardly changes with β, more metrics where it does, instead of one per 3 temperatures; perhaps this also eases fronts.
+- [method, `tests/misc/metric_spacing/`] Mismatch of two temperatures = sqrt(largest / smallest eigenvalue of S_j^-1 S_k) of the galaxy-wide covariances. Groups by dynamic programming: least summed mismatch.
+- [observed, 3 × 3 mock galaxy, four log-ladder runs of 16,384 sweeps] The change is uneven and reproducible: 3.4-3.8x between two neighbours near β = 0.001, about 1.2x elsewhere. Predicted cost with 7 metrics:
+  1.52 (worst 3.7) for groups of three, 1.35-1.40 (worst 2.0-2.1) for automatic groups.
+- [observed, real kernel, steps retuned, run 1, 20 temperatures] The prediction fails: at the jump the borrowed metric costs 1.1x, not 2.9x; ln(predicted) and ln(measured) correlate at 0.06. The coldest temperatures have
+  too few draws to compare. Agrees with TNG (2026-11-23): edges of the groups accept as well as their middles.
+- [observed, front test case: broad state against one 50x narrower in one direction, dominance switching at β = 0.04, separation 3.8 sd (AGN host 3.2-3.9); 96 ladders per arm] Round trips per 3,000 sweeps, ideal about 100:
+  groups of three 6.0 ± 0.5, automatic 3.7 ± 0.4, three metrics 5.4 ± 0.4, both 4.4 ± 0.4. At 4.9 sd: 2.4, 0.9, 2.0, 1.0 (± 0.2). Moves within each state are accepted at 0.4-0.9; what is rare is changing state.
+- [reading] A better metric does not carry a ladder through a front between two states. Automatic spacing makes it worse here (cause not established).
+- [decision, proposed] Drop automatic spacing; keep one metric per 3 temperatures. The front test case (`front.py`, under a minute, exact shares known) stays as a benchmark for ideas on fronts.
+
+### 2026-12-23 · Fronts, second look: log age, three metrics and temperatures placed by traffic help; a funnel hides from round trips
+keys: source=toy,agn · approach=nrpt,metric,diagnostics · kind=result,correction
+
+- [design, local, `tests/misc/metric_spacing/front2.py`] Front with a real age axis and the AGN host's numbers (2026-11-24): 0.76 ± 0.70 against 0.032 ± 0.016 Gyr, nine other directions 1.7x, switch at β = 0.04. 20 temperatures,
+  32 ladders per seed, two seeds (one for log age with both). Shares of the deep state at the front agree with the exact ones to 0.01-0.04.
+- [observed] Round trips per 3,000 sweeps, ideal about 100. Linear age 5.4 ± 0.4, with three metrics 7.6 ± 0.5, with temperatures placed by traffic 13.4 ± 0.4. Log age 18.8 ± 0.5, 26.0 ± 0.5, 26.7 ± 0.5; all three 30.0 ± 0.6.
+- [method] Placed by traffic: more temperatures where the fraction of replicas coming from the hot end falls fastest (Katzgraber et al. 2006, noted in ideas.md, no earlier test found). Here learned from 32 ladders together and
+  3,000 sweeps not counted as cost: the most favourable case, not a procedure for one run.
+- [correction] of the previous entry: three metrics do help at a front when the narrow direction is an age, most in log. Automatic spacing stays dropped.
+- [reading] The AGN host's zero round trips (2026-11-24, linear age, about 24 ideal) fit this test: 5% of ideal is about one. That run also had 2% acceptance at the front and a second slow band.
+- [observed, funnel with exact shares; exact 16% in the narrow part] Neal's funnel (sd 3): 0.0-0.1% with 100 round trips per 3,000 sweeps, one or three metrics. sd 1.5: 5.8 ± 2.2% with one metric, 12.7 ± 2.6% with three. sd 1:
+  14.6% and 15.0%, scatter between ladders 15.5 and 8.0 points. The kernel leaves exact draws unchanged (sd 1.5: 15.2 ± 0.6%).
+- [reading] Tempering does not feed a neck that exists only at the cold end, and round trips, like agreement between starts, do not reveal that it is missing.
+
+### 2026-12-23 · Three metrics on the full mock quasar (server): in the right direction, not a clear gain
+keys: source=mock-qso · approach=metric,hmc · kind=result
+
+- [observed, user-provided, `scripts/quasar_metric_set.py`, start 0, 16 chains, sweeps 1,000 to 5,096, 0.71 h for all 5,096] Below 2.2 Gyr 8.2 ± 1.4% with last night's metric, 11.5 ± 2.2% with three relearned; below 1 Gyr 0.3 ± 0.3%
+  and 2.0 ± 1.4%; expected 16.4% and 4.8% (Gaussian approximation). Acceptance at low tau 0.43 -> 0.54. Largest shift of another quantity 0.02 sd (tage). One chain spent 42% of its time there.
+- [reading] By the rule written beforehand: no clear gain (+3.3 ± 2.6 points). On the small copy 16-chain fits scattered by 3.9 points around the right share, so this run agrees both with the expected gain and with none.
+- [reading] Even sampled perfectly, tau stays high here: its prior is uniform to 10 Gyr and the fits are equally good from 0.5 to 10 (mean about 5.4 on the small copy). The other quantities do not depend on it.
+
+### 2026-12-23 · Traffic-placed temperatures learned from one run: no gain; several metrics per slot in the dev driver; AGN host script
+keys: source=toy,agn · approach=nrpt,metric · kind=result,code,decision
+
+- [observed, front test case, 64 ladders per arm, traffic learned by each ladder alone in 2 x 750 extra sweeps] Round trips per 2,000 production sweeps. Log age: 11.4 against 12.5 for the ordinary ladder (12.8 when mixed half and
+  half with the equal-rejection spacing); with three metrics 14.4 and 15.0 against 17.3. Linear age: 2.5 (a third without any) and 6.2 against 3.6. The extra sweeps are not counted. The earlier gain needed traffic pooled over 32 ladders.
+- [decision, proposed] No traffic arms on the AGN host.
+- [code, dev] `nrpt_physical`: `n_metrics` (default 1: identical to the committed driver, bit for bit), metrics per slot from k-means groups of the collective coordinates its rungs held in the last tuned half, picked at random per
+  rung and sweep. Not with step ceiling or readiness. New test: known answer, exact resume. All 35 tests of the file pass.
+- [code] `scripts/agn_host_arms.py`: AGN host from the last fit's saved stage 1; arms log age and log age with three metrics. A model saved in November loads with linear tage and tau (the declaration is in the pickle): set and
+  checked. Stops when a resampled band has no spatial offset. [observed, rehearsal on the mock quasar's set-up] The rebuilt target equals the stored ln L up to a constant at 8 states (scatter 0.00, range 230).

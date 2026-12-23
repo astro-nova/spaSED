@@ -34,14 +34,16 @@ kernel, then run many chains at β = 1 from its cold states, kernel frozen, no s
   first sweeps: 3 of 18 fits then miss the narrow part, against 9 of 12 with today's kernel.
 - **Rule (user, 2026-12-23):** the final run, and the test that decides, use nothing from another implementation or an earlier run. Borrowed
   kernels or states are for quick tests only. There is always an end-to-end test of the actual pipeline.
-- **Next [authorized], server, ~0.75 h:** `python scripts/quasar_metric_set.py` ([script](../scripts/quasar_metric_set.py); reading rule in its
-  header).
+- **On the full quasar [observed]:** three relearned metrics give 11.5 ± 2.2% against 8.2 ± 1.4%: right direction, not a clear gain. No other
+  quantity moves by more than 0.02 sd, so low `tau` matters less for the science here than for the method.
+- **Next [authorized], server:** the AGN host, two ladders: log age, and log age with three metrics
+  ([script](../scripts/agn_host_arms.py); `--check` first). It needs the set-up with corrected band offsets; the script stops without them.
 
-| Share below 2.2 Gyr with three metrics | Next |
+| AGN host | Next |
 |---|---|
-| Reaches about 16% | Design it for the dev driver: number of metrics, learning length and exploration length derived from the run. Then a real image |
-| Rises, but falls short | Longer learning or more metrics on the small copy first |
-| Does not rise | The small copy misses something: compare the tight directions in the full model |
+| Three metrics give more round trips per hour | Repeat from a second start; then three metrics in both phases |
+| No difference, both with round trips | Keep one metric; second start with log age |
+| No round trips in either | Log age is not enough: see where the ladder is blocked (`arms.png`) and take that front to the test case |
 
 ## Test ladder
 
@@ -82,9 +84,10 @@ decided on TNG, where there may be more gradients (user). Step rules reopen if f
   values stay slow, along directions the metric has learned, not hand-chosen patterns (user, 2026-12-22).
 - **Real images:** the AGN host needs corrected native-band offsets before any new run. TNG's β = 1 agreed from two starts,
   with a front at intermediate β. The AGN host's β = 1 depended on the start.
-- **Metrics spaced by change (user): [proposed]** share one metric where the posterior's shape hardly changes with β, more where it does, instead of
-  every 3 temperatures. First check, CPU: that change along the saved TNG run, above all at temperatures 28–36 (poor acceptance). If it jumps there, also
-  try several metrics at a front. Mostly saves memory.
+- **Fronts between two states. [observed, test case like the AGN host's]** Log age gives 3.5× more round trips than linear, log age with three metrics 5×;
+  so three metrics per temperature in warmup too **[proposed]**, after the active question. Placing temperatures by traffic (Katzgraber et al. 2006)
+  gains nothing when learned from one run. Test cases with exact answers, minutes: `tests/misc/metric_spacing/front2.py` (front, funnel).
+- **Round trips do not show a missed narrow neck [observed, funnel]:** 100 round trips, neck never visited. A check for this is open.
 - **Chains on their own clock: [proposed]** without swaps, chains need not wait for each other: wasted GPU work 60% → 10% (counted, not timed).
 - **To do (user, 2026-11-25):** WCS geometry per band; emulator validation at the prior boundaries. **Proposed:** per-pixel ESS maps.
 - **Parked, with the condition that reopens each:** SMC for scenes, multicanonical / biased moves, computed weights between
