@@ -4,6 +4,8 @@
 
 1. Low tau. The ladder of start 1 piled up near tau = 1. Do all 32 chains enter and leave that corner, or do some stick there?
    The corner is the lowest tenth of tau over all chains together, so a chain that samples well spends 10% of its time in it.
+   The two right-hand panels say why moves are refused there: too long a step (then short steps are accepted), or too long a
+   trajectory, or neither.
 2. Origin. Did the states the chains started from come down from the ladder's hot end, or descend from the run's own start? In
    the second case the ladder only tuned the kernel here, and exploration is still untested.
 
@@ -39,6 +41,18 @@ def rhat(x):
     return np.sqrt((T - 1) / T + x.mean(0).var(ddof=1) / v) if v > 0 else np.nan
 
 
+def by_group(x, y, most=10):
+    """Mean of ``y`` in groups of ``x``: its distinct values, or ``most`` equally filled bins when there are more."""
+    v = np.unique(x)
+    if len(v) > most:
+        v = np.unique(np.quantile(x, np.linspace(0, 1, most + 1)))
+        g = np.clip(np.digitize(x, v) - 1, 0, len(v) - 2)
+    else:
+        g = np.searchsorted(v, x)
+    k = np.unique(g)
+    return np.array([x[g == j].mean() for j in k]), np.array([np.nanmean(y[g == j]) for j in k])
+
+
 def main():
     import matplotlib.pyplot as plt
     from spased.dev import nrpt_physical as nr
@@ -60,7 +74,7 @@ def main():
     late = [c[int(BURN * n):n] for c in C]
     edge = np.quantile(np.concatenate(late, 1), 0.1)
 
-    fig, ax = plt.subplots(2, 2, figsize=(11, 7.4), layout="constrained")
+    fig, ax = plt.subplots(2, 3, figsize=(16, 7.4), layout="constrained")
     share = [100 * (c < edge).mean(0) for c in late]
     lshare = [100 * (x < edge).mean() for x in L]
     froze, lfroze = [frozen_run(c) for c in late], [frozen_run(x)[0] for x in L]
@@ -88,6 +102,16 @@ def main():
                  ylim=(0, 1))
     ax[1, 1].axhline(edge, c="#191919", lw=1, label="edge of the corner")
     ax[1, 1].set(title="tau in the ladders at beta = 1", xlabel="production sweep", ylabel="tau [Gyr]")
+    x0, y0 = np.concatenate([c[:-1].ravel() for c in C]), np.concatenate([a_[1:].ravel() for a_ in CA])
+    eps, L_ = (np.concatenate([np.stack(c[q_])[1:].ravel() for c in cha]).astype(float) for q_ in ("eps", "L"))
+    low = x0 < edge
+    steps = {}
+    for p, z, lab in ((ax[0, 2], eps, "step size"), (ax[1, 2], eps * L_, "trajectory length (step size x steps)")):
+        for m, col, what in ((low, "#00b894", "moves from the low-tau corner"), (~low, INK, "all other moves")):
+            if m.any():
+                steps[lab, what] = by_group(z[m], y0[m])
+                p.plot(*steps[lab, what], "o-", ms=5, lw=2, c=col, label=what)
+        p.set(xscale="log", ylim=(0, 1), xlabel=lab, ylabel="mean acceptance", title=f"Acceptance against {lab.split(' (')[0]}")
     for p in ax.ravel():
         p.grid(axis="y", c=GRID, lw=0.6)
         p.set_axisbelow(True)
@@ -101,6 +125,9 @@ def main():
           f"{lshare[0]:.1f}% and {lshare[1]:.1f}%; R-hat of being in the corner {rhat(np.concatenate(late, 1) < edge):.3f}")
     print(f"longest stretch without a move: chains {max(f.max() for f in froze)} of {len(late[0])} sweeps, ladders {lfroze[0]} of "
           f"{len(L[0])} and {lfroze[1]} of {len(L[1])}")
+    if ("step size", "moves from the low-tau corner") in steps:
+        e, m = steps["step size", "moves from the low-tau corner"]
+        print("moves from the corner, step size: mean acceptance  " + "  ".join(f"{u:.3g}: {v:.2f}" for u, v in zip(e, m)))
     for i, st in enumerate(lad):
         o = np.stack(st["prod"]["origin"])[:, -1]
         pick = np.linspace(0, min(explore, len(o)) - 1, q.CHAINS).astype(int)
