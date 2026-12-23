@@ -47,7 +47,7 @@ later which data tables ship with the package. Until then, other machines need t
 
 | Script | Status and purpose | Inputs → outputs |
 |---|---|---|
-| [agn_host_arms.py](../agn_host_arms.py) | **Rehearsed on the Mac on a stand-in for the set-up; `--check` on the server is next.** Two ladders from scratch, same start and seed: one and three metrics per slot (`n_metrics`). Changes to the saved model: Gaussian dust prior, scattered quasar light behind `dust2`. Resumable; `--hours` per ladder; `--report`: CPU. | `--setup`: an AGN fit's working directory (read only), now `data/manda-agn/obj800993163492677125/pipeline_2agn` → `tests/agn_host_arms/<object>_<set-up>_dust-gauss_scat-dust2/` (`figures/`, `stages/`, `ladder_<arm>.pkl`) |
+| [agn_host_arms.py](../agn_host_arms.py) | **Rehearsed on the Mac on a stand-in for the set-up; `--check` on the server is next.** Two ladders from scratch, same start and seed, SFH times in log: one and three metrics per slot (`--arms lin1` adds linear times). Changes to the saved model: delayed-tau SFH, Gaussian dust prior, scattered quasar light behind `dust2`. Uses the shared-parameter emulator and times it against the standard one. Resumable; `--hours` per ladder; `--report`: CPU. | `--setup`: an AGN fit's working directory (read only), now `data/manda-agn/obj800993163492677125/pipeline_2agn` → `tests/agn_host_arms/<object>_<set-up>_sfh-delayed_dust-gauss_scat-dust2/` (`figures/`, `stages/`, `ladder_<arm>.pkl`) |
 
 ## Emulator gradient (to run on the GPU server, 2026-12-22)
 

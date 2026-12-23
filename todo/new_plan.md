@@ -35,9 +35,9 @@ kernel, then run many chains at β = 1 from its cold states, kernel frozen, no s
   kernels or states are for quick tests only. There is always an end-to-end test of the actual pipeline.
 - **On the full quasar [observed]:** three relearned metrics give 11.5 ± 2.2% against 8.2 ± 1.4%: right direction, not a clear gain. No other
   quantity moves by more than 0.02 sd, so low `tau` matters less for the science here than for the method.
-- **Next [authorized], server:** the AGN host 800993163492677125 (point source, free map of scattered light, 3 age bins), two ladders: one and
-  three metrics ([script](../scripts/agn_host_arms.py); `--check` first). Gaussian dust prior; scattered light behind `dust2`. This model has
-  no `tage` or `tau`, so it tests the three metrics, not log age. A second set-up may follow (its SFH to be confirmed by the user).
+- **Next [authorized], server:** the AGN host 800993163492677125 (point source, free map of scattered light, delayed-tau SFH), two ladders:
+  log age, and log age with three metrics ([script](../scripts/agn_host_arms.py); `--check` first). Gaussian dust prior; scattered light behind
+  `dust2`; shared-parameter emulator. `figures/gains.png` separates what each change added. The 3-bin SFH is `--sfh saved`.
 
 | AGN host | Next |
 |---|---|

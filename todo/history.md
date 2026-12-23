@@ -9464,3 +9464,14 @@ keys: approach=pipeline,nrpt,initialization · kind=code,decision,correction
   `InferenceConfig.load` reads a saved file back with its seed.
 - [decision, user] Users are not encouraged to write their own sampler: no settings hook, example or guide for it.
 - [design, user's idea; proposed] Ages, SFRs and light-weighted ages for any SFH as methods of `SSPStars`, from the mass per SSP age or bin that the spectrum uses: [library_fixes.md](library_fixes.md), B1.
+
+### 2026-12-23 · AGN host test: delayed tau with log times, the shared-parameter emulator, and what each change adds
+keys: source=agn,mock-qso · approach=nrpt,emulator,metric,diagnostics · kind=decision,code,result
+
+- [decision, user] Same quasar and scattered light as the previous entry, but a delayed-tau SFH sampled in log; ladders log time and log time with three metrics. No long runs for tests that decide little; the emulator versions are
+  timed only if that is quick. This answers the open point of the previous entry.
+- [code] `scripts/agn_host_arms.py`: `--sfh delayed` (default) replaces the age bins (tage 0.005 Gyr to the age of the universe, tau 0.1 to 10 Gyr, uniform); `fast_emulator.enabled(shared=True)` in every ladder; the emulator's gain is
+  measured on the same 16 chains (two sweeps each), log time and three metrics by one ladder each (`figures/gains.png`; linear times with `--arms lin1`).
+- [observed, local CPU, stand-in for the set-up, 48 x 48, 16 chains, binned SFH] Likelihood and gradient: 225 ms standard, 55 ms with the cheaper gradient, 5.9 ms with shared parameters looked up once. ln L within 0.01 near the fit; gradient
+  within 8e-4 of its rms there and across the prior. One sweep of 16 chains with the delayed-tau SFH: 21 s standard, about 2 s now. GPU not measured.
+- [correction, before any server run] A first version timed the emulators inside the block that enables the fast one: it measured the fast one three times, and the next ladder would have run on the standard one. Fixed; each ladder now enables it itself.

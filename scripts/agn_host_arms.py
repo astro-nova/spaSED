@@ -1,32 +1,41 @@
-"""AGN host, two ladders from scratch, with one and with three metrics per slot (GPU server, resumable).
+"""AGN host, two ladders from scratch with log SFH times: one and three metrics per slot (GPU server, resumable).
 
     python scripts/agn_host_arms.py --setup DIR --check     # first: the set-up, stages 1-3 with figures, a very short run of every step
     python scripts/agn_host_arms.py --setup DIR --hours 6   # then: both ladders, at most this long EACH; same command to continue
-    python scripts/agn_host_arms.py --setup DIR --report    # figure and numbers of what is finished (CPU, safe while it runs)
+    python scripts/agn_host_arms.py --setup DIR --report    # figures and numbers of what is finished (CPU, safe while it runs)
 
 DIR: the working directory of an earlier fit (its stage 1 holds the model and the observations as they were fitted), e.g.
 data/manda-agn/obj800993163492677125/pipeline_2agn: point-source quasar + a free map of scattered quasar light + stars with 3 age bins.
-It is only read. Default output: tests/agn_host_arms/<object>_<DIR's name>_dust-gauss_scat-dust2/ (--out); figures in its figures/.
+It is only read. Default output: tests/agn_host_arms/<object>_<DIR's name>_sfh-delayed_dust-gauss_scat-dust2/ (--out); figures in its figures/.
 
 What differs from that fit (user, 2026-12-23)
+  star formation    delayed tau (tage uniform from 0.005 Gyr to the age of the universe, tau uniform from 0.1 to 10 Gyr, as in the earlier
+                    delayed-tau fits of this sample) instead of the age bins (--sfh saved: as in DIR)
   dust prior        dust2 (galaxy and quasar) and dust4 (the quasar's own screen, on top of dust2): Gaussian, mean 1 and sd 0.5, cut at the
                     old bounds, instead of uniform (--dust uniform: as before)
   scattered light   passes through the galaxy's dust (dust2), no longer unattenuated; not through dust4
   stage 2           dynesty on the emulator, a quarter of its live points moving side by side (its own parallel mode)
   stage 3           the present default: amplitudes, then every parameter optimised together
-  sampler           the emulator with the cheaper gradient (same function); warmup rounds of at least 32 sweeps; tage and tau, where the
-                    model has them, sampled in their logarithm
-Both ladders share the start, seed, settings and target; ``n_metrics`` (1 or 3) is the only difference.
+  sampler           the faster emulator in every ladder (same function), warmup rounds of at least 32 sweeps
 
-READING, fixed beforehand (the front test case, a delayed-tau one, predicts about 1.4x more round trips for three metrics)
-  round trips      an arm with 0 has not connected the prior to beta = 1; compare arms per hour and only when both have some
-  beta = 1         do the two arms agree (centres within 0.5 posterior sd)? They share a start, so agreement alone does not show
+WHAT EACH STEP ADDS (figures/gains.png)
+  faster emulator   the same function, so it changes the time per sweep and nothing else: the same 16 chains on the frozen ladder, timed for two
+                    sweeps with the standard emulator and with the faster one (cheaper gradient, shared parameters looked up once)
+  log time          ladder lin1 -> log1: tage and tau sampled in their logarithm (same priors). lin1 is not run unless asked for (--arms lin1): the
+                    linear runs of November made no round trip on this kind of model
+  three metrics     ladder log1 -> log3: three metrics per slot instead of one
+The ladders share start, seed, settings and target. Gains per sweep are the sampler's, gains per hour include its cost.
+
+READING, fixed beforehand (the front test case, exact answer known, predicts 3.5x more round trips for log time and 1.4x more for three metrics)
+  round trips      an arm with 0 has not connected the prior to beta = 1. One run per arm: the error bars are counting errors only
+  beta = 1         do the arms agree (centres within 0.5 posterior sd)? They share a start, so agreement alone does not show
                    independence of it: read it with the share of beta = 1 states that came down from the prior
 """
 import argparse
 import contextlib
 import copy
 import functools
+import json
 import os
 import sys
 import time
@@ -40,11 +49,15 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
-ARMS = {"m1": 1, "m3": 3}
-LABEL = {"m1": "one metric", "m3": "three metrics"}
+ARMS = {"log1": (True, 1), "log3": (True, 3), "lin1": (False, 1)}             # (sample tage and tau in log, metrics per slot), in running order
 DUST = {"gauss": (1.0, 0.5), "uniform": None}     # mean and sd of the prior on dust2 and dust4
-COLOR = {"m1": "#257de0", "m3": "#f47230"}
+COLOR = {"lin1": "#8a8a8a", "log1": "#257de0", "log3": "#f47230"}              # also the order of the steps
 QUASAR, SCATTERED = "log_lagn_5500", "log_lagn_5500_scat"     # amplitudes: the point source, the map of scattered light
+
+
+def label(arm, log=True):
+    time_, k = ARMS[arm]
+    return (("log time, " if time_ else "linear time, ") if log else "") + ("1 metric" if k == 1 else f"{k} metrics")
 
 
 def log_times(model):
@@ -90,11 +103,36 @@ def behind_dust2(components):
                            backend="jax" if "jax" in components.xp.__name__ else "numpy")
 
 
-def changed_model(model, kind):
-    """The saved model with the scattered light behind dust2 and the chosen prior on dust2 and dust4 (inside their old bounds)."""
+def delayed_tau(components):
+    """``(components with a delayed-tau SFH, names of the SFH parameters it replaces)``; the stars keep their other settings."""
+    from spased.spectral import DelayedTauSFH, ModelComponents, SSPStars
+    stars = [c for c in components.components if getattr(c, "sfh", None) is not None]
+    if len(stars) != 1:
+        raise SystemExit(f"expected one stellar component with an SFH, found {len(stars)}")
+    old = stars[0]
+    if isinstance(old.sfh, DelayedTauSFH):
+        return components, ()
+    new = SSPStars(basis="ssp", sfh=DelayedTauSFH(), zinterp=old.zinterp, max_resolution=old.max_resolution, t_esc_yr=old.t_esc_yr,
+                   name=old.name)
+    comps = []
+    for c in components.components:
+        n = new if c is old else copy.copy(c)
+        n._consts = {}
+        comps.append(n)
+    return (ModelComponents(comps, ties=components.ties, param_ties=components.param_ties,
+                            backend="jax" if "jax" in components.xp.__name__ else "numpy"), tuple(p.name for p in old.sfh.parameters))
+
+
+def changed_model(model, kind, sfh):
+    """The saved model with the scattered light behind dust2, the chosen prior on dust2 and dust4 (inside their old bounds) and the chosen SFH."""
     from spased import priors
     from spased.models import Model
+    from spased.utils.cosmology import age_of_universe_yr
     lay = model.layout
+    components, replaced = delayed_tau(model.components) if sfh == "delayed" else (model.components, ())
+    top = float(age_of_universe_yr(float(np.ravel(lay.spec("zred").init)[0]))) / 1e9
+    times = {"tage": {"free": True, "init": 0.5 * top, "prior": priors.TopHat(mini=0.005, maxi=top)},
+             "tau": {"free": True, "init": 1.0, "prior": priors.TopHat(mini=0.1, maxi=10.0)}}
 
     def entry(n):
         spec = lay.spec(n)
@@ -111,16 +149,21 @@ def changed_model(model, kind):
         params["parametric"][f] = {"model": type(src)(), "model_params": {k: entry(n) for k, n in src.names.items()}}
         made |= {f, *src.names.values()}
     for n in lay.names:
-        if n not in made:
+        if n in replaced:
+            params["shared"].update(times)
+        elif n not in made:
             params["spatial" if lay.spec(n).spatial else "shared"][n] = entry(n)
-    new = Model(behind_dust2(model.components), params, model.pixel_grid, spatial_priors=model.spatial_priors, verbose=False)
-    if list(new.layout.free_names) != list(lay.free_names) or new.ndim != lay.ndim:
-        raise SystemExit("the rebuilt model does not have the saved model's parameters in the same order")
+    new = Model(behind_dust2(components), params, model.pixel_grid, spatial_priors=model.spatial_priors, verbose=False)
+    want = [n for n in lay.free_names if n not in replaced]
+    if [n for n in new.layout.free_names if not (replaced and n in times)] != want:
+        raise SystemExit(f"the rebuilt model's parameters {new.layout.free_names} do not follow the saved model's {lay.free_names}")
     return new
 
 
-def check_model(model, kind):
-    """The model in use really has the chosen dust prior and screens (a folder made with others must not be continued)."""
+def check_model(model, kind, sfh):
+    """The model in use really has the chosen SFH, dust prior and screens (a folder made with others must not be continued)."""
+    if sfh == "delayed" and not {"tage", "tau"} <= set(model.theta_index):
+        raise SystemExit("this folder's model has no tage and tau: use another --out")
     for n in ("dust2", "dust4"):
         pr = model.layout.spec(n).prior
         have = (float(np.ravel(pr.params["mean"])[0]), float(np.ravel(pr.params["sigma"])[0])) if type(pr).__name__ == "ClippedNormal" else None
@@ -244,7 +287,7 @@ def against_old_run(prepared, setup):
         print("[target] WARNING: scatter above 1: the data, emulator or forward model changed since the last run. Find out before the long run")
 
 
-def stages(setup, out, allow_zero, dust="gauss", read_only=False):
+def stages(setup, out, allow_zero, dust="gauss", sfh="delayed", read_only=False):
     """Stage 1 rebuilt from the saved model and data, stages 2-3 redone, each with its figures. The stage functions compare the data, model and
     settings with what is saved and load only what matches; ``read_only`` (--report) loads what is there and changes nothing."""
     from spased import priors
@@ -254,7 +297,7 @@ def stages(setup, out, allow_zero, dust="gauss", read_only=False):
     if read_only:
         prepared, initial = load_result(str(wd), 1), load_result(str(wd), 3)
         log_times(prepared.model)
-        check_model(prepared.model, dust)
+        check_model(prepared.model, dust, sfh)
         return prepared, np.asarray(initial.best_start, float)
     old = load_result(str(setup), 1)
     (out / "figures").mkdir(parents=True, exist_ok=True)
@@ -267,9 +310,9 @@ def stages(setup, out, allow_zero, dust="gauss", read_only=False):
                          "--allow-zero-offsets if zero is right for these bands.")
     if QUASAR not in old.model.layout.derived_names:
         raise SystemExit("the saved model has no parametric point source for the AGN: this script is for that model only")
-    model = changed_model(old.model, dust)
+    model = changed_model(old.model, dust, sfh)
     log_times(model)
-    check_model(model, dust)
+    check_model(model, dust, sfh)
     lay, n_pix = model.layout, model.layout.n_pix
     source = lay.derived_source(QUASAR)
     # one-zone totals: from the per-pixel lower bound times the number of pixels (a smaller total could not be spread over the map); the
@@ -313,7 +356,79 @@ def settings(arm, sweeps, check, log):
     from spased.dev import nrpt_physical as nr
     return nr.NRPTSettings(n_rounds=2 if check else 10, n_chains_initial=10, max_collisions=100, kind="m1", patch=2, batch_size=16, resident=True,
                            rungs_per_band=3, record_warmup=False, keep_every=1, snapshot_every=None if check else 128, n_production=int(sweeps),
-                           seed=1, coordinates="declared" if log else "physical", min_round_sweeps=4 if check else 32, n_metrics=ARMS[arm])
+                           seed=1, coordinates="declared" if log and ARMS[arm][0] else "physical", min_round_sweeps=4 if check else 32, n_metrics=ARMS[arm][1])
+
+
+EMULATORS = {"standard": None, "faster": {"shared": True}}
+
+
+def time_emulators(run_dir, prepared, start, st, sweeps=2):
+    """Seconds per sweep of the same 16 chains, spread over the temperatures of the finished ladder ``st``, with each emulator. The chains
+    differ only by rounding, so this ratio is all the emulator adds. The first sweep (compilation) is not counted."""
+    from spased.dev import fast_emulator, nrpt_physical as nr
+    f = run_dir / "emulator_timing.json"
+    if f.exists():
+        return
+    rungs = np.linspace(1, len(st["betas"]) - 1, 16).round().astype(int)
+    out = {}
+    for name, how in EMULATORS.items():
+        tmp = run_dir / "timing.pkl"
+        tmp.unlink(missing_ok=True)
+        with contextlib.nullcontext() if how is None else fast_emulator.enabled(**how):
+            target = make_target(prepared, start)
+            run = functools.partial(nr.run_fixed_beta, target, st, rungs, np.asarray(st["theta"])[rungs], checkpoint_path=str(tmp), verbose=0,
+                                    progress=False)
+            first = run(1)["seconds"]
+            fx = run(1 + sweeps)
+        out[name] = {"s_per_sweep": (fx["seconds"] - first) / sweeps, "accept": float(np.mean(fx["rec"]["accp"]))}
+        tmp.unlink(missing_ok=True)
+        print(f"[emulator] {name}: {out[name]['s_per_sweep']:.3f} s per sweep of 16 chains, acceptance {out[name]['accept']:.2f}", flush=True)
+    f.write_text(json.dumps(out))
+
+
+def gains(out, runs, log):
+    """What each step added: time per sweep (emulator), then round trips and independent draws per sweep and per hour (one ladder per step)."""
+    import matplotlib.pyplot as plt
+    from spased.dev import nrpt_physical as nr
+    arms = [a for a in COLOR if a in runs]
+    fig, ax = plt.subplots(1, 5, figsize=(19, 3.6), layout="constrained")
+    f = out / "emulator_timing.json"
+    if f.exists():
+        t = json.loads(f.read_text())
+        ms = [1e3 * v["s_per_sweep"] for v in t.values()]
+        ax[0].barh(list(t), ms, color=["#c9c9c9", "#4a4a4a"])
+        for i, m in enumerate(ms):
+            ax[0].text(m, i, f" {m:.0f} ms" + (f" ({ms[0] / m:.1f}x)" if i else ""), va="center", fontsize=9)
+        ax[0].margins(x=0.35)
+        ax[0].invert_yaxis()
+        print("\nWhat each step added\n  emulator, time per sweep: " + ", ".join(f"{k} {ms[0] / m:.1f}x" for k, m in zip(t, ms)))
+    ax[0].set(title="Faster emulator: time per sweep", xlabel="ms, the same 16 chains")
+    rows = {}
+    for a in arms:
+        P = runs[a]["prod"]
+        n, hours = len(P["V"]), max(runs[a]["seconds"] - float(P["t0"]), 1e-9) / 3600
+        X = np.stack(P["S"]).astype(float)[n // 4:, -1]
+        draws = [len(x) / (2 * max(nr.tau_profile(x)["tau_max"], 0.5)) for x in X.T if len(x) >= 16 and x.std() > 0]
+        trips = nr.round_trips(np.stack(P["rep"]), len(runs[a]["betas"]))[0]
+        rows[a] = dict(trips=trips, n=n, hours=hours, draws=min(draws) * n / len(X) if draws else np.nan)
+    for j, (what, title) in enumerate((("trips", "Round trips"), ("draws", "Independent draws at beta = 1, slowest quantity"))):
+        for i, (per, unit) in enumerate((("n", "per 1,000 sweeps"), ("hours", "per hour"))):
+            b = ax[1 + 2 * j + i]
+            scale = {a: (1e3 if per == "n" else 1.0) / rows[a][per] for a in arms}
+            err = [np.sqrt(rows[a][what]) * scale[a] for a in arms] if what == "trips" else None
+            b.bar([label(a, log).replace(", ", "\n") for a in arms], [rows[a][what] * scale[a] for a in arms], yerr=err, color=[COLOR[a] for a in arms])
+            b.set_title(f"{title}\n{unit}", fontsize=9)
+            if what == "draws" and any(rows[a]["trips"] == 0 for a in arms):
+                b.set_xlabel("without round trips these are draws of the start's region only", fontsize=7)
+    for b in ax:
+        b.spines[["top", "right"]].set_visible(False)
+    for a, c in zip(arms, arms[1:]):
+        line = f"  {label(a, log)} -> {label(c, log)}: "
+        for what, name in (("trips", "round trips"), ("draws", "independent draws")):
+            r = [(rows[c][what] / rows[c][per]) / (rows[a][what] / rows[a][per]) if rows[a][what] else np.nan for per in ("n", "hours")]
+            line += (f"{name} x{r[0]:.1f} per sweep, x{r[1]:.1f} per hour; " if np.isfinite(r[0]) else f"{name} {rows[a][what]:.0f} -> {rows[c][what]:.0f}; ")
+        print(line)
+    save_figures(out, gains=fig)
 
 
 def report(out, prepared, start):
@@ -327,13 +442,14 @@ def report(out, prepared, start):
             if st.get("prod") and len(st["prod"]["V"]) >= 4:
                 runs[arm] = st
             else:
-                print(f"{LABEL[arm]}: warmup, round {st['round']}, {len(st['betas'])} temperatures")
+                print(f"{label(arm)}: warmup, round {st['round']}, {len(st['betas'])} temperatures")
     if not runs:
         print("no production sweeps yet")
         return
+    runs = {a: runs[a] for a in COLOR if a in runs}
     names = [n[5:] for n in nr.summary_names(make_target(prepared, start)) if n.startswith("mean ")]
     shown = "tage" if "tage" in names else "dust2"             # without an age: the dust that separated the last run's two solutions
-    k = names.index(shown)
+    k, log = names.index(shown), "tage" in names
     fig = plt.figure(figsize=(15, 9), layout="constrained")
     grid = fig.add_gridspec(3, max(len(names), 4))
     cold, axes = {}, [fig.add_subplot(grid[0, :grid.ncols // 2]), fig.add_subplot(grid[0, grid.ncols // 2:]),
@@ -349,7 +465,7 @@ def report(out, prepared, start):
         acc = np.stack(P["accp"]).mean(0)
         warm = float(P["t0"]) / 3600
         prod = max(st["seconds"] / 3600 - warm, 1e-9)
-        print(f"{LABEL[arm]}: {n} production sweeps, {N} temperatures, barrier {rej.sum():.1f}; {trips} round trips (ideal {ideal:.0f}), "
+        print(f"{label(arm, log)}: {n} production sweeps, {N} temperatures, barrier {rej.sum():.1f}; {trips} round trips (ideal {ideal:.0f}), "
               f"{trips / prod:.1f} per hour; {warm:.2f} h warmup + {prod:.2f} h; worst swap rejection {rej.max():.2f} at beta {b[rej.argmax() + 1]:.2g}; "
               f"lowest acceptance {acc[1:].min():.2f} at beta {b[1 + acc[1:].argmin()]:.2g}, at beta = 1 {acc[-1]:.2f}, divergent there "
               f"{np.stack(P['ediv'])[:, -1].mean():.3f}; beta = 1 held by states from the prior {prior.mean():.0%} of the time")
@@ -357,7 +473,7 @@ def report(out, prepared, start):
         for r in rep:
             last[r[0]], last[r[-1]] = 1, -1
             came += np.stack([last[r] == 1, last[r] != 0])
-        c = dict(c=COLOR[arm], label=LABEL[arm], marker="o", ms=3, lw=1.5)
+        c = dict(c=COLOR[arm], label=label(arm, log), marker="o", ms=3, lw=1.5)
         axes[0].plot(b[1:], (came[0] / np.maximum(came[1], 1))[1:], **c)
         axes[1].plot(b[1:], np.median(S[:, 1:, k], 0), **c)
         axes[1].fill_between(b[1:], *np.quantile(S[:, 1:, k], (0.16, 0.84), axis=0), color=COLOR[arm], alpha=0.15, lw=0)
@@ -385,13 +501,14 @@ def report(out, prepared, start):
         for arm, X in cold.items():
             x = X[:, j]
             e = len(x) / (2 * max(nr.tau_profile(x)["tau_max"], 0.5)) if len(x) >= 16 and x.std() > 0 else np.nan
-            line, m[arm] = line + f"{LABEL[arm]}: {x.mean():9.3f} +- {x.std():.3f} ({e:4.0f})   ", (x.mean(), x.std())
-        if len(m) == 2:
-            sd = np.sqrt(np.mean([v[1] ** 2 for v in m.values()]))
-            gap = abs(m["m1"][0] - m["m3"][0]) / sd if sd > 0 else np.nan
-            line += f"gap {gap:5.2f} sd" + ("" if gap < 0.5 else "   <-- apart")
+            line, m[arm] = line + f"{label(arm, log)}: {x.mean():9.3f} +- {x.std():.3f} ({e:4.0f})   ", (x.mean(), x.std())
+        if len(m) > 1:
+            c, sd = [v[0] for v in m.values()], np.sqrt(np.mean([v[1] ** 2 for v in m.values()]))
+            gap = (max(c) - min(c)) / sd if sd > 0 else np.nan
+            line += f"largest gap {gap:5.2f} sd" + ("" if gap < 0.5 else "   <-- apart")
         print(line)
     save_figures(out, arms=fig)
+    gains(out, runs, log)
 
 
 def main():
@@ -399,16 +516,17 @@ def main():
     a = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     a.add_argument("--setup", type=Path, required=True, help="the last fit's working directory (read only)")
     a.add_argument("--out", type=Path, default=None)
-    a.add_argument("--arms", nargs="+", default=list(ARMS), choices=list(ARMS))
+    a.add_argument("--arms", nargs="+", default=["log1", "log3"], choices=list(ARMS), help="ladders to run, each up to --hours")
     a.add_argument("--hours", type=float, default=6.0, help="per ladder and call, warmup included")
     a.add_argument("--sweeps", type=int, default=1024, help="production sweeps; larger continues a finished ladder")
     a.add_argument("--dust", choices=list(DUST), default="gauss", help="prior on dust2 and dust4")
+    a.add_argument("--sfh", choices=("delayed", "saved"), default="delayed", help="delayed tau, or the SFH of the set-up")
     a.add_argument("--allow-zero-offsets", action="store_true")
     a.add_argument("--check", action="store_true")
     a.add_argument("--report", action="store_true")
     a = a.parse_args()
-    out = a.out or ROOT / "tests" / "agn_host_arms" / f"{a.setup.resolve().parent.name}_{a.setup.resolve().name}_dust-{a.dust}_scat-dust2"
-    prepared, start = stages(a.setup, out, a.allow_zero_offsets, a.dust, read_only=a.report)
+    out = a.out or ROOT / "tests" / "agn_host_arms" / f"{a.setup.resolve().parent.name}_{a.setup.resolve().name}_sfh-{a.sfh}_dust-{a.dust}_scat-dust2"
+    prepared, start = stages(a.setup, out, a.allow_zero_offsets, a.dust, a.sfh, read_only=a.report)
     lay = prepared.model.layout
     at = lay.unpack(start, xp=np)
     print("start: " + ", ".join(f"{n} {np.round(np.ravel(at[n]), 3).tolist()}" for n in lay.free_names if not lay.spec(n).spatial)
@@ -425,18 +543,20 @@ def main():
             X = np.asarray(target["sample_reference"](np.random.default_rng(0), 2000), float)      # the ladder's hot end
             print("[prior] 2,000 exact draws: " + ", ".join(f"{n} {X[:, lay_index(prepared.model, n)].mean():.2f} +- {X[:, lay_index(prepared.model, n)].std():.2f}"
                                                             for n in ("dust2", "dust4")))
-        with fast_emulator.enabled():
-            for arm in a.arms:
-                path, sweeps = run_dir / f"ladder_{arm}.pkl", 16 if a.check else a.sweeps
-                if path.exists():
-                    st = nr.load_checkpoint(str(path))
-                    if st["status"] == "done" and len(st["prod"]["V"]) >= sweeps:
-                        continue
-                print(f"\n=== {LABEL[arm]}: up to {sweeps} production sweeps, {a.hours:g} h", flush=True)
-                st = nr.run_nrpt(make_target(prepared, start), settings(arm, sweeps, a.check, log), init_theta=start.astype(np.float32),
-                                 checkpoint_path=str(path), time_budget=3600 * a.hours)
+        for arm in ARMS:
+            if arm not in a.arms or not (log or ARMS[arm][0]):              # nothing in log: lin1 would repeat log1
+                continue
+            path, sweeps = run_dir / f"ladder_{arm}.pkl", 16 if a.check else a.sweeps
+            st = nr.load_checkpoint(str(path)) if path.exists() else None
+            if st is None or st["status"] != "done" or len(st["prod"]["V"]) < sweeps:
+                print(f"\n=== {label(arm, bool(log))}: up to {sweeps} production sweeps, {a.hours:g} h", flush=True)
+                with fast_emulator.enabled(shared=True):                    # not around the timing below, which switches it itself
+                    st = nr.run_nrpt(make_target(prepared, start), settings(arm, sweeps, a.check, log), init_theta=start.astype(np.float32),
+                                     checkpoint_path=str(path), time_budget=3600 * a.hours)
                 if a.check:
                     print(f"{st['seconds'] / max(st['gsweep'], 1):.2f} s per sweep at {len(st['betas'])} temperatures, compilation included")
+            if arm == "log1" and st["status"] == "done":
+                time_emulators(run_dir, prepared, start, st)
     print()
     if a.check:
         print("(--check: far too short for its numbers to mean anything)")
