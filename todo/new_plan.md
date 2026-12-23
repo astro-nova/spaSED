@@ -1,8 +1,8 @@
 # Sampler work order
 
-Updated **2026-12-22**. One page, one active question. Previous version with all findings:
-[snapshot 2026-12-22](archive/new_plan_snapshot_2026-12-22.md); the log-coordinate question:
-[snapshot b](archive/new_plan_snapshot_2026-12-22b.md).
+Updated **2026-12-23**. One page, one active question. Previous version, on the dust prior:
+[snapshot 2026-12-23](archive/new_plan_snapshot_2026-12-23.md); before it: [log coordinates](archive/new_plan_snapshot_2026-12-22b.md),
+[all earlier findings](archive/new_plan_snapshot_2026-12-22.md).
 Labels: **[observed]** measured · **[hypothesis]** untested · **[proposed]** not authorized · **[authorized]** cleared to run.
 
 ## Goal
@@ -12,41 +12,36 @@ AGN host and the TNG galaxy. Rules: [CLAUDE.md](../CLAUDE.md). Evidence standard
 
 ## The problem
 
-**Independent runs on the mock galaxy (18 × 18, 974 parameters) now agree, but share a miss. [observed]** With the SFH times
-sampled in log and warmup rounds of at least 32 sweeps, four runs differ by at most 0.12 posterior sd (linear: up to ~1.9), with
-no cold divergences or cap rejections, at 0.64 h each. Two changes at once, so the gain is not attributed to either.
+**The sampler is reliable on the mock galaxy; speed on real galaxies is what is missing. [observed]** With the SFH times sampled in
+log and warmup rounds of at least 32 sweeps, 18 × 18 runs agree to 0.12 posterior sd. Judging whether runs agree takes 300–400
+independent draws of the slowest quantity, and TNG in 10 h would give about 100: only 1 of its 98 temperatures samples the posterior.
 
-**The shared miss:** `logzsol` −1.14 ± 0.07 (truth −0.30), mass-weighted `dust2` 0.83 (0.36). The linear runs gave the same
-`logzsol` (−1.09 to −1.15), so neither the coordinate nor the kernel's health causes it. Truth and draws fit equally well.
-
-**The sampler is right on the small scenes. [observed]** Log matches the reference on one zone and on 3 × 3. That does not prove it
-at 18 × 18, where the runs could share an error.
+**The shared metallicity miss is explained. [observed]** On the server a tighter dust prior (half-Student t, continuity width 0.2) moves
+`logzsol` from −1.14 to −0.48 (truth −0.30), but flattens the dust map, and it fails on the dustier mock. At high S/N today's flat prior
+recovers the galaxy. These mocks are faint, so the prior is bound to matter: not pursued further (user, 2026-12-22).
 
 ## Active question
 
-**Does the dust prior cause the shared miss?** It reopens the 2026-12-18 decision to stop explaining this galaxy: the runs
-disagreed then and agree now.
+**Does "explore, then sample" give enough independent draws on TNG within 10 h? [proposed]** Run the ladder only until it has found the
+solutions and tuned its kernel, then run many chains at β = 1 from its spread-out cold states, kernel frozen, no swaps.
 
-- **Why. [hypothesis]** Pixel-scale dust is barely constrained, so the prior fills it with roughness, and a rough map cannot
-  stay near the floor at 0. Its mean rises and metallicity falls to keep the colours.
-- **Prior alone. [observed]** ln probability of the true map's mean `dust2` (0.15) relative to 0.8: −227 at continuity width 0.5
-  (now), −119 at 0.3, −8 at 0.1. Not shown: that this moves `logzsol`; much of it may come from the faint outskirts.
-- **Built (2026-12-22):** `ClippedNormal` and the new `ClippedStudentT` (left and right cut-offs) now have exact prior draws, with or
-  without continuity, so NRPT can use them. A half-Gaussian is the mean placed at the left cut-off.
-- **Test. [authorized]** The 18 × 18 log runs with a half-Student t on `dust2` (centred on and cut at 0, scale 0.3, df 2; continuity
-  width 0.2), nothing else changed: `repeat_runs.py run --arm log-half-t --sweeps 8192 --which 0 1`, one run per start, ~1.3 h. Then
-  `reproducibility.py --arm log-half-t --against log --sweeps 8192` (figure). The log runs are not repeated.
-- **Watch. [observed]** On every pixel such a prior fixes the map's mean almost completely before any data (0.16 ± 0.01; true
-  map 0.15), so recovering this galaxy's mean is no evidence. Judge by `logzsol`, the mass-weighted dust and the dusty clump, and by a dustier mock.
+- **For. [observed, Mac]** 3 × 3: right against the reference, ~7× more independent draws per hour of sampling than the ladder. 18 × 18:
+  reproduces the server's `logzsol` and dust for two priors.
+- **Against. [observed]** Only 1.4× for the rare low-metallicity tail: without swaps, chains rarely cross between solutions, so their
+  weights rest on the ladder's starts. Such chains did not converge on the mock quasar (2026-12-17) nor on TNG in November, both before
+  log sampling.
+- **Needs the user's word first:** whether chains on the ladder's frozen kernel fit the rule of 2026-11-17 (no method on another's
+  adapted state).
+- **Test, server:** `run_fixed_beta` from the saved TNG run's cold states, spread over its production. That run samples ages in Gyr,
+  which mixes slowly, so a poor result there calls for a log run before a verdict.
 
-| `logzsol` | Next |
+| Independent draws of the slowest quantities, per hour | Next |
 |---|---|
-| Moves towards −0.3, dust drops | The prior is the cause: settle its form on a dustier mock |
-| Stays near −1.1 | Not dust: fit mocks whose truths are drawn from the prior, which tests the sampler directly |
-| In between | Look at the age and mass priors |
+| Clearly more than the ladder's, and chains from different starts agree | Build it into the dev driver; test end to end at matched wall time |
+| No better, or chains stay where they started | Keep the ladder; look at the coordinates and the metric on TNG |
 
-**[Dustier mock](../tests/mock_galaxy_dusty/description.md), ready, not fitted:** four times the dust (mass-weighted 1.46) and 3.2 times the
-mass, so that the S/N is near the original's and uniform dust does not fit. Use it if the half-Student t moves `logzsol`.
+**Alongside, 2 minutes on the GPU: [proposed]** `python scripts/bench_fast_emulator.py`. The emulator's gradient computed another way
+([fast_emulator.py](../spased/dev/fast_emulator.py)): same numbers, 3.2× faster for 16 chains on the Mac. GPU gain unknown.
 
 ## Test ladder
 
@@ -57,31 +52,31 @@ Today's sampler ("linear") against the change ("log"), same seeds, stop at the f
 |---|---|---|---|---|
 | 1 | One zone (5 parameters): `small_mocks.py one` | Gradient-free population sampler (agrees with dynesty here) | All four runs match the reference to ±0.1 in probability at 3σ | **Log passes with the old and the new ladder; linear unresolved (too slow). [observed 2026-12-22]** ~7× the effective draws in the same time |
 | 2 | 3 × 3 at 0.6″ (29 parameters): `small_mocks.py 3x3` | The same, 102,400 steps (`--reference-steps`) | As rung 1, and the share beyond the metallicity valley's neck (2.9%) | **Log passes: 48 of 48, no shared lean; linear unresolved. [observed 2026-12-22]** |
-| 3 | Mock galaxy, 18 × 18: `repeat_runs.py run --arm log` | None: two starts × two seeds | Runs agree: centres within 0.5 sd, widths within 30% ([rule](sampler_gates.md)) | **Largest gap 0.12 sd, R-hat ≤ 1.002. [observed 2026-12-22]** New verdict: rerun `reproducibility.py` on the server. The shared miss is the active question |
+| 3 | Mock galaxy, 18 × 18: `repeat_runs.py run --arm log` | None: two starts × two seeds | Runs agree: centres within 0.5 sd, widths within 30% ([rule](sampler_gates.md)) | **Largest gap 0.12 sd, R-hat ≤ 1.002. [observed 2026-12-22]** Verdict under the new rule: rerun `reproducibility.py` on the server |
+| 3b | The same galaxy, 20× the mass (bright): **[proposed]** | None: independent starts | As rung 3 | A Mac run without a ladder recovers it. The faint mocks mostly test the prior |
 | 4 | Mock quasar, then TNG and the corrected AGN host | None: independent starts | As rung 3, within 10 h | later |
 
 **Ladder collapse, fixed in dev.** Warmup rounds of 2–4 sweeps could shrink the ladder until it lost its link to the prior; they
 now have at least 32 (user). It held in all 12 log runs (one zone, 3 × 3, 18 × 18) and is now in `spased/inference` too (default 32). Log sampling is not.
 
-**No failure left to fix at 18 × 18:** step rules reopen if failed cold moves return. M3 is decided on TNG, not on this mock: a
-larger galaxy may have more gradients (user). Test it if broad patterns decorrelate too slowly for 10 h.
+**M3 gives no gain at 18 × 18. [observed 2026-12-22]** The slow quantities are `tau` and the mean age, which M1 already covers. It is still
+decided on TNG, where there may be more gradients (user). Step rules reopen if failed cold moves return.
 
 ## Later (not now)
 
-- **Dust prior, further forms: [proposed]** a galaxy-wide level that is itself free, with pixels spread around it, so that the
-  prior's pull does not grow with the pixel count; dust tied to stellar mass, so that it fades where the stars do.
+- **Dust prior, further forms: [proposed]** a free galaxy-wide level with pixels spread around it; dust tied to stellar mass. Low priority:
+  matters at low S/N (user).
 - **Paused:** warmup readiness check, the funnel comparison, quasar warmup rerun, SBC.
-- **Explore, then sample (user, 2026-12-22): [proposed]** after the ladder, spend the rest of the run on many chains at
-  β = 1 with the same frozen kernel (on TNG only 1 of 98 temperatures samples the posterior). Gives R-hat within one run,
-  not missed solutions. First check: chain mixing without swaps, on a saved TNG run (`run_fixed_beta`).
+- **Softened log for age: [proposed]** sample ln(tage + 1 Gyr), 1 Gyr being its continuity width. Log age ties `tau` to every pixel; this mixes
+  `tau` and the mean age 1.4–4× faster on the faint mock, the same as log on the bright one. Now a test-only patch.
+- **Shared parameters once per step: [proposed]** the emulator repeats the lookup in every pixel although shared values are the same
+  everywhere. Same fluxes; most to gain on the mock quasar, where only the mass is a map. Not tested ([ideas](ideas.md)).
 - **Different starts for the cold end (user): [proposed]** each cold temperature gets its own refined draw of the integrated fit, not a
   copy of one start. Affects warmup only. No gain expected at 18 × 18, where every temperature forgot its start; test on the
   AGN host, whose answer depended on it, and TNG. `dynesty_dispersed` makes such draws: keep it until then.
-- **Automatic ruler (user; [ideas](ideas.md)): [proposed]** stretch each parameter's axis so that equal steps change the colours equally,
-  instead of declaring "log" by hand. Test locally before log sampling enters the pipeline; drop it if not clearly better than log.
-- **Once the sampler works (user, 2026-12-22; [ideas](ideas.md)): [proposed]** (1) maps of which pixels and bands drive a
-  result, from the posterior draws alone; (2) `ContinuityFromImage`, a continuity prior whose width varies over the galaxy
-  with the gradients of one image. It is not a true prior and must warn the user. Changes the posterior.
+- **Once the sampler works (user, 2026-12-22; [ideas](ideas.md)): [proposed]** (1) maps of which pixels and bands drive a result;
+  (2) `ContinuityFromImage`, a continuity width that follows one image. On the faint mock only 10–15% of pixel pairs show a gradient:
+  try it on a bright one. Not a true prior, must warn the user.
 - **One fit per galaxy (user, 2026-12-22):** repeated fits validate the method on mocks, never part of the product.
 - **Slice moves:** off since 2026-11-19 to isolate the HMC kernel, untested with it. Test alone against M1 if large-scale
   values stay slow, along directions the metric has learned, not hand-chosen patterns (user, 2026-12-22).

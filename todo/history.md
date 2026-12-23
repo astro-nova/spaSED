@@ -9209,3 +9209,102 @@ keys: source=mock-galaxy,toy · approach=diagnostics,calibration · kind=decisio
 - [reading] Agreement needs 300-400 independent draws of the slowest quantity, more than the ~100 estimated for TNG in 10 h (< 4,000 sweeps at tau 20).
   That argues for "explore, then sample", not for a looser rule.
 - [decision, user] Plan, Later: different starts for the cold end, and the automatic ruler. M3 is decided on TNG.
+
+### 2026-12-22 · Arm log-half-t on the server: the dust prior drives the metallicity miss, and now hides the clump
+keys: source=mock-galaxy · approach=priors,nrpt · kind=result
+
+- [observed, server, user-provided, 18 × 18] Two runs (start 0 seed 1, start 1 seed 3; 8,192 sweeps) differ by at most 0.08 posterior sd, R-hat <= 1.002, no
+  cold divergences or cap rejections. 1.4 h per run against 0.64 h for arm log; reason not known. Printed by the script version before the
+  agreement rule, so its "withheld" (and arm log's "unresolved") are the old G4 verdicts.
+- [observed] Flat prior, width 0.5 (arm log) -> half-t, width 0.2; truth in brackets. logzsol -1.141 ± 0.072 -> -0.480 ± 0.116 (-0.30); tau 2.49 ± 1.36 ->
+  1.01 ± 0.18 (1.0); mw_age 1.52 ± 0.17 -> 2.01 ± 0.20 (1.71); mass-weighted dust2 0.830 ± 0.091 -> 0.164 ± 0.023 (0.364); dust2 inner 0.65 -> 0.152 ± 0.018
+  (0.228), outer 0.95 -> 0.158 ± 0.020 (0.101); clump minus ring 0.07 ± 0.32 -> 0.004 ± 0.091 (0.704); chi2 952 -> 932 (truth 942).
+- [reading] The dust prior causes most of the metallicity miss. Shape and width changed together, so this pair of runs does not say which.
+- [reading] The dust itself is now wrong the other way and more confidently: the map is flat at the prior's own mean (0.15-0.17 before any data), and the
+  true mass-weighted dust and clump are 8.8 and 7.7 sd away. The metallicity recovers partly because this galaxy's mean dust matches the prior.
+
+### 2026-12-22 · Emulator gradient 3-4 times cheaper with the same numbers (dev, CPU only)
+keys: source=mock-galaxy · approach=emulator · kind=code,result
+
+- [observed, local CPU] At 18 × 18 the emulator is 34 of the 37 ms of a 16-chain likelihood gradient, 11 times its own forward pass: reverse mode replays the
+  4^4 stencil x 10 bands of every pixel.
+- [code, dev] `spased/dev/fast_emulator.py`: the slopes along the axes are carried forward with the interpolation (`jax.custom_jvp`), same function. Used only
+  inside `with fast_emulator.enabled():`. Conditional terms (tables that depend on shared parameters) keep the old path. Nothing in the pipeline uses it.
+- [observed, local CPU] Whole likelihood gradient, 16 chains: x3.2. Emulator alone at 6,400 pixels: x4.1-4.4. One chain at 18 × 18: no gain. Float64: gradients agree to rounding;
+  values, both derivative modes and second derivatives tested per axis type (`tests/dev/test_fast_emulator.py`).
+- [open] The gain on the GPU, where memory traffic differs: `python scripts/bench_fast_emulator.py` on the server.
+
+### 2026-12-22 · Explore, then sample: beta = 1 chains without swaps on 3 × 3 and 18 × 18
+keys: source=mock-galaxy · approach=nrpt,hmc,diagnostics · kind=result
+
+- [observed, local, 3 × 3] 16 chains per seed from the first 1,024 production sweeps of each log-ladder run, its frozen kernel, 3,840 sweeps: every fraction within 0.035 of the
+  102,400-step reference. Independent draws per hour of sampling, from the spread of 64 chain means: median x7.2 against the ladder, x1.4 for the share beyond the
+  metallicity neck (correlation time 223 sweeps against 10).
+- [observed, local, 18 × 18] Short ladder (8 warmup rounds, ~100-150 production sweeps), then 16 chains x ~1,200 sweeps, ~30 min on the Mac, two starts per arm. Flat prior: logzsol
+  -1.142 ± 0.073, dust2 0.83-0.84 ± 0.09 (server -1.141 ± 0.072, 0.83 ± 0.09). Half-t: -0.477 ± 0.116, 0.164 ± 0.023 (server -0.480 ± 0.116, 0.164 ± 0.023).
+- [reading] The β = 1 phase supplies the draws the agreement rule needs; the ladder supplies rare regions and starts. Correlation times read from the chains' own series
+  were too short at 3 × 3 (they gave x7.5 per step where the spread of chains gives x4.5).
+- [open, user] Whether chains on the ladder's frozen kernel fit the rule of 2026-11-17.
+
+### 2026-12-22 · M3, learned directions, trajectory length and the age coordinate at 18 × 18
+keys: source=mock-galaxy · approach=metric,hmc,preconditioning,diagnostics · kind=result
+
+- [observed, local, flat prior, 16 chains x ~320 sweeps, covariance learned from another start] Correlation time in sweeps, M1 / M3 (5 cosine patterns per map) / 20 directions learned from
+  the draws: ln tau 47 / 48 / 34, mean tage 38 / 40 / 36, centre logmass 15 / 18 / 1.5. M3's design for the held-out weight was not used.
+- [reading] No gain from M3 on this scene: the slow quantities, tau and the mean age, are already in M1's own block. Not a statement about TNG.
+- [observed] Trajectories twice the pilot's length: x1.7 cheaper per draw at 3 × 3 (x4: no better); three times at 18 × 18: no gain.
+- [observed] Why tau is slow: the scatter of ln(tage) over the pixels falls from 0.39 to 0.24 from the lowest to the highest decile of tau, while in Gyr it changes by 3%. The continuity prior is in Gyr, so
+  log age makes a funnel between tau and all 324 pixels, tighter with more pixels; 3 × 3 cannot show it.
+- [observed] Correlation time of ln tau / mean tage / tage gradient: flat prior, log tage and tau 52 / 38 / 15; log tau alone 40 / 13 / 3, but 0.5% divergences and one chain stuck for 29
+  sweeps; ln(tage + 1 Gyr) and log tau 36 / 24 / 8, no divergences. Half-t prior, log 16 / 34 / 9, ln(tage + 1 Gyr) 7.6 / 7.9 / 6.8. 1 Gyr is the continuity width of tage.
+- [observed] All three leave exact prior draws unchanged (KS p > 0.25) and agree on both posteriors within their errors; ln|J| matches automatic differentiation.
+- [proposed] ln(tage + continuity width) in place of log tage. Test-only patch: `tests/misc/mock18_local/softlog.py` (git-ignored).
+
+### 2026-12-22 · Dust prior: shape and width apart, and the dusty mock
+keys: source=mock-galaxy · approach=priors · kind=result
+
+- [observed, local, 18 × 18, β = 1 chains started from both sides, ~280 sweeps, NOT converged (R-hat 1.1-1.5)] Flat prior with width 0.2: logzsol -0.72 ± 0.27 with humps near -0.9 and -0.3, mass-weighted dust2 0.40 ± 0.07.
+  Half-t with width 0.5: -0.59 ± 0.15, 0.26 ± 0.05 (truth -0.30, 0.364). Both changes of the arm log-half-t matter.
+- [observed, local, dusty mock, one start, 7 warmup rounds] Flat, width 0.5: dust2 1.21 ± 0.17 (truth 1.46), logzsol -0.41 ± 0.30, tage 3.46 ± 0.49 (3.17), R-hat up to 1.22, chi2 922. Half-t, width 0.2: dust2
+  0.32 ± 0.06, tage 4.52 ± 0.16, chi2 995.
+- [reading] The half-t with width 0.2 fits the first mock by matching its mean and fails on a dusty galaxy, where the data notice (chi2 +73).
+- [user] These mocks have very low S/N, so the prior is bound to matter; not worth more effort.
+
+### 2026-12-22 · Ideas tried and dropped: automatic ruler, network gradients, zero-variance averages; a look at ContinuityFromImage
+keys: source=mock-galaxy · approach=hmc,emulator,priors · kind=result
+
+- [observed, 3 × 3, saved draws] Automatic ruler with the prior box as its prior part: curvature spread 13.5x against log's 15.8x (linear 534x). Not clearly better: dropped by its own rule. The softened log of
+  the entry on the age coordinate is what a ruler with the continuity prior in it would resemble; that version was not tested.
+- [observed, 18 × 18] A small network for the trajectory's slopes, the table for the energies (exact by construction): flux error 0.25-0.35% (median), acceptance 0.92 -> 0.78-0.79, step 17% cheaper than with
+  `fast_emulator`. No net gain on the CPU.
+- [observed, 3 × 3] Zero-variance averages (gradient terms with known mean zero): the variance of chain means falls by x1.0-1.7 at most. Dropped.
+- [observed, no fit] `ContinuityFromImage` from the VIS image: only 10-15% of neighbour pairs are bright enough to carry a gradient; ln p of the true maps rises by 5-7 (mass, dust) and 36 (tage) on the first mock, 2-12 on
+  the dusty one. Little to gain at this S/N; try it on a bright scene.
+
+### 2026-12-22 · A bright version of the 18 × 18 mock: recovered with today's flat prior, and a failure R-hat did not see
+keys: source=mock-galaxy · approach=hmc,diagnostics,initialization,priors · kind=result
+
+- [observed, local] Original mock with log mass 11.6 (brightest-pixel S/N 83-513 per band); no ladder: 16 β = 1 chains from around the stage 3 optimum, metric and steps re-learned twice from the chains, 650
+  sweeps, 16 min on the Mac with two other runs beside it. Flat dust prior, log tage and tau: logzsol -0.277 ± 0.012 (truth -0.30), mass-weighted dust2 0.368 ± 0.035 (0.364), log mass 11.584 ± 0.011 (11.584),
+  mass-weighted tage 3.08 ± 0.19 (3.17). The outskirts' dust still follows the prior (plain mean 0.41, truth 0.15).
+- [observed] ln tau differed between the age coordinates (log -0.138, ln(tage + 1 Gyr) -0.108, Gyr -0.025; sd 0.06-0.08) although every R-hat was at most 1.03. Started from each other's end
+  states: log goes from -0.03 to -0.132 ± 0.004 at once; ln(tage + 1 Gyr) gives -0.126 and -0.120 ± 0.005 from two sides; Gyr stays slow (-0.101 ± 0.010; acceptance 0.75, divergences).
+- [reading] Slow mixing of the Gyr version from a common start, not a wrong target. Float32 is not the cause (V differs from float64 by 0.0007). At high S/N ln(tage + 1 Gyr) and log mix alike (correlation time of ln tau 8.0 and 8.6).
+- [reading] Chains that share one start can agree and be wrong: β = 1 chains need spread starts, which the ladder gives. One solution was assumed here; no ladder checked it.
+
+### 2026-12-23 · Correction: the emulator's stencil on the mock galaxy is 2 x 4^3, not 4^4
+keys: source=mock-galaxy · approach=emulator · kind=correction
+
+- [correction of "Emulator gradient 3-4 times cheaper with the same numbers (dev, CPU only)" (2026-12-22)] Metallicity is interpolated linearly (2 nodes), age, tau and dust cubically (4 nodes each): 128
+  table values per pixel and band, not 256. The timings and the agreement of the gradients are measured and do not change.
+
+### 2026-12-23 · Plan: the dust question closed, "explore, then sample" next; where the faster gradient applies
+keys: source=mock-galaxy,mock-qso,tng · approach=nrpt,emulator,priors · kind=decision,design,correction
+
+- [user] The mocks are faint, so the prior is bound to matter; the effort goes elsewhere. The plan's question on the dust prior is closed: the prior drives the metallicity miss (server and Mac).
+- [agent, plan] New active question: does "explore, then sample" give enough independent draws on TNG within 10 h. [proposed]; the user has not yet said whether it fits the rule of 2026-11-17.
+  Automatic ruler removed from the queue. Added under Later: ln(tage + 1 Gyr), shared parameters looked up once. A bright mock is proposed as ladder rung 3b.
+- [observed, saved models] The faster gradient needs a stored table, not maps: the mock galaxy has two shared parameters in its table, and both terms of the mock quasar (stars, AGN) use stored
+  tables, so it applies there too (not timed). Terms rebuilt from the exact model at every step (more than four parameters, some shared) keep the old path.
+- [correction] The agent told the user on 2026-12-23 that AGN models keep the old path; that is wrong for the mock quasar.
+- [design, proposed] Interpolate over shared parameters once per step instead of in every pixel: todo/ideas.md. Nothing run.

@@ -5,7 +5,17 @@ Things that deserve a second look. None is on the active path in [new_plan.md](n
 The sections marked 2026-12-22 are current. Everything below them was written in October 2026 and is kept for reference; its
 "E1–E4", "#3" and similar labels belong to old versions of the plan.
 
-## New: let the emulator make the ruler (2026-12-22) [proposed, user likes it, nothing run]
+## New: look shared parameters up once (2026-12-23) [proposed, nothing run]
+
+**Idea.** Shared parameters have one value for the whole galaxy, yet the emulator interpolates over them again in every pixel. Interpolate over
+them once per step, then let each pixel interpolate only over its own maps. The same function, so the posterior does not change.
+
+- **Where.** Mock quasar: the stars depend on shared values only, so one lookup times the mass map. Mock galaxy: 16 table values per pixel
+  and band instead of 128, after one pass over `tau` and metallicity. A fit whose parameters are all maps gains nothing.
+- **Care.** The order of the axes must stay as it is: the limited cubic is not linear, so swapping axes changes the numbers slightly.
+- **First test** (local, minutes): dev copy, fluxes and gradients against the present path, timing on both mocks.
+
+## Let the emulator make the ruler (2026-12-22) [tested 2026-12-22 on 3 × 3: 13.5× against log's 15.8×, dropped by its own rule]
 
 **Idea.** A sampler step should change the colours by about the same amount wherever it starts. In Gyr it does not; in log
 time it nearly does. Instead of declaring "log" by hand, measure how fast the band fluxes change along each parameter
@@ -26,7 +36,7 @@ over the prior of the other parameters. `I_prior` keeps the axis well defined wh
 - **First test** (local, minutes, no sampling; needs the user's go-ahead): plot each parameter's ruler against log, and
   compare the curvature spread on the saved 3 × 3 draws. Not clearly below 14×: drop it and keep log.
 
-## New: `ContinuityFromImage`, a width map from one image (2026-12-22) [user likes it; later step in the plan; nothing run]
+## New: `ContinuityFromImage`, a width map from one image (2026-12-22) [user likes it; later step in the plan; first look 2026-12-22: too faint to help on the mock galaxy]
 
 **Idea (user).** Today each map has one continuity width everywhere, so real gradients are penalised like noise. Let the width
 vary over the galaxy: larger where one observed band has a strong gradient, the base width elsewhere. Assumption: age, dust

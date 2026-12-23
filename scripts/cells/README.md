@@ -34,6 +34,12 @@ later which data tables ship with the package. Until then, other machines need t
 |---|---|---|
 | [small_mocks.py](../small_mocks.py) | **Run on the Mac 2026-12-22: log-ladder passes both scenes.** `python scripts/small_mocks.py one`, then `3x3`. `--seeds` runs seeds side by side on a CPU (commands in its header). Makes the scene, a gradient-free reference, and four NRPT runs per arm (linear / log); prints one report with a verdict. Resumable; `--sweeps` extends finished runs, `--report` only prints, `--reference-steps N` judges the finished runs against a longer reference. Rule tested in `tests/dev/test_small_mocks.py`. | mock inputs, FSPS table → `tests/mock_galaxy/small_mocks/` |
 
+## Emulator gradient (to run on the GPU server, 2026-12-22)
+
+| Script | Status and purpose | Inputs → outputs |
+|---|---|---|
+| [bench_fast_emulator.py](../bench_fast_emulator.py) | **Run on the Mac 2026-12-22 (x3-4 at 16 chains); GPU pending.** `python scripts/bench_fast_emulator.py [WORKDIR]`, ~2 minutes, no sampling. Time per gradient now and with `spased/dev/fast_emulator.py`, and their difference. | a fit's stage 1 (default `tests/mock_galaxy/fitting/`) → printout |
+
 ## Starting points (finished 2026-12-22)
 
 | Script | Status and purpose | Inputs → outputs |
