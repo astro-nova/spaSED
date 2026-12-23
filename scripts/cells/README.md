@@ -38,9 +38,10 @@ later which data tables ship with the package. Until then, other machines need t
 
 | Script | Status and purpose | Inputs → outputs |
 |---|---|---|
-| [quasar_overnight.py](../quasar_overnight.py) | **`--check` run on the Mac 2026-12-23; the night is pending.** From scratch for two starts: stages 1-3, a short log-time ladder, 16 chains at β = 1 with that ladder's kernel; then longer chains and ladders while time is left. Resumable (same command). `--report` only prints. | the mock's `data/`, FSPS → `tests/mock_quasar/overnight/` (`report.txt`, `chains.png`) |
-| [quasar_corner.py](../quasar_corner.py) | **Run on the server 2026-12-23; step-size panels added since, rerun.** From the saved files, seconds, no GPU: do the chains stick at low tau, which moves are refused there, and which lineage the chains started from. | the overnight files → `corner.png` |
-| [quasar_short_steps.py](../quasar_short_steps.py) | **`--check` run on the Mac 2026-12-23; server run pending (~1.2 h, after the overnight run ends).** Last night's 16 chains again with steps half as long and twice as many: is low tau under-sampled? Reading rule in the header. | the overnight files → `short_steps.png`, `short_steps_start<i>.pkl` |
+| [quasar_overnight.py](../quasar_overnight.py) | **Run on the server 2026-12-23: the two starts agree.** From scratch for two starts: stages 1-3, a short log-time ladder, 16 chains at β = 1 with that ladder's kernel; then longer chains and ladders while time is left. Resumable (same command). `--report` only prints. | the mock's `data/`, FSPS → `tests/mock_quasar/overnight/` (`report.txt`, `chains.png`) |
+| [quasar_corner.py](../quasar_corner.py) | **Run on the server 2026-12-23; both versions.** From the saved files, seconds, no GPU: do the chains stick at low tau, which moves are refused there, and which lineage the chains started from. | the overnight files → `corner.png` |
+| [quasar_short_steps.py](../quasar_short_steps.py) | **Run on the server 2026-12-23: no cure; its verdict line is misleading (history).** Last night's 16 chains again with steps half as long and twice as many: is low tau under-sampled? Reading rule in the header. | the overnight files → `short_steps.png`, `short_steps_start<i>.pkl` |
+| [quasar_metric_set.py](../quasar_metric_set.py) | **`--check` run on the Mac 2026-12-23; server run pending (~0.75 h).** 16 chains, three metrics picked at random, relearned from the chains twice, then frozen: is low tau sampled? `--metrics 1`: control. `--report`: CPU. | the overnight files → `metric_set<K>.png`, `metric_set<K>_start<i>.pkl` |
 
 ## Emulator gradient (to run on the GPU server, 2026-12-22)
 

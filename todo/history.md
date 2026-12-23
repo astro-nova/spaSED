@@ -9319,3 +9319,49 @@ keys: source=mock-qso,tng · approach=nrpt,hmc,emulator · kind=decision,code
   chains x 2,048 sweeps at β = 1; time left extends the chains to 8,192 sweeps, then the ladders to 4,096. Pass rule in the header, written before the run.
 - [observed, local rehearsal, CPU] Every step runs, resumes and reports. In the 2-round check start 0 froze a kernel that never moved (acceptance 0); with 16-sweep rounds its cold end accepts 0.5-1.0 by round 3.
   Likelihood gradient of 16 chains 200 -> 48 ms with `fast_emulator` (difference 1.1e-3 of the rms gradient, float32). GPU time and memory not measured.
+
+### 2026-12-23 · Mock quasar overnight: "explore, then sample" passes its rule, but low tau is sticky
+keys: source=mock-qso · approach=nrpt,hmc,diagnostics · kind=result
+
+- [observed, user-provided server output, `scripts/quasar_overnight.py`] Two starts (logzsol -0.07 and -1.03), 67 temperatures, warmup 0.89 h each, then 16 chains x 8,192 sweeps at β = 1 in 1.18 and 1.24 h.
+  All nine quantities agree between starts within 0.03 sd, R-hat at most 1.02 (tau). logzsol -0.011 ± 0.030 (truth 0), tage 0.434 ± 0.075 (0.5), dust2 0.327 ± 0.016 (0.3), log L_AGN 12.509 ± 0.005 (12.5),
+  tau 5.7-5.8 ± 2.5 (1). Passes the rule written beforehand.
+- [observed] Independent draws per hour of sampling, chains against the same run's ladders: median x20.7, worst x5.6 (tau, 342 against 61). Counting warmup and exploration, about x13 and x3.6. The ladder of
+  2026-12-17 (linear times, 67 temperatures, 5.0 h) gave 2.5-32 for tage, last night's 648: several changes at once, not a clean test of log times.
+- [observed] Round trips 1 and 0. 31 of the 32 chains began from a descendant of the run's own start; states from the hot end held β = 1 for 39% and 35% of the ladders' 4,096 sweeps.
+- [observed, `scripts/quasar_corner.py`] Acceptance 0.3-0.4 below tau = 2.2 Gyr against 0.9 above 4. Share of time there per chain 3-50% (10% pooled), R-hat of being there 1.053. From that corner acceptance falls from
+  0.92 at step 0.030 to 0.07 at 0.129; elsewhere 0.98 to 0.80.
+- [reading] One connected solution is sampled well except at low tau. Not a test of finding or weighting separate solutions.
+
+### 2026-12-23 · Mock quasar: the data do not disfavour low tau; the chains under-sample it
+keys: source=mock-qso · approach=hmc,emulator,diagnostics · kind=result,correction
+
+- [question, user] A uniform prior and a truth at tau = 1 cannot give a posterior that falls towards low tau.
+- [observed, local, `tests/misc/tau_profile/`] Everything else refitted at fixed tau (Gauss-Newton, all 2,311 parameters): best fit at tau = 1.0 Gyr; chi^2 plus the smoothness term within 0.3 from 0.5 to 10 Gyr, +2.1 at
+  0.25, +11.3 at 0.1. The noise-free copy behaves the same (best at 1-1.5). Emulator against the exact model along the ridge: at most 0.013 sigma per pixel, chi^2 at most 0.02.
+- [observed] Gaussian approximation around each fit: 16.4% of the posterior below 2.2 Gyr, 4.8% below 1. The chains gave 10% and about 1-2%.
+- [correction] The agent's explanations before this (the data rule out tau < 0.7; the shape follows the prior; the linear run of 2026-12-17 is an independent check) were wrong: all runs share the weakness.
+
+### 2026-12-23 · Half steps do not cure low tau (server)
+keys: source=mock-qso · approach=hmc,diagnostics · kind=result
+
+- [observed, user-provided, `scripts/quasar_short_steps.py`, start 0, 16 chains x 4,096 sweeps, same starts, metric and random numbers, 1.01 h] Below 2.2 Gyr 7.4 ± 1.1% with last night's steps, 8.7 ± 1.3% with
+  steps half as long and twice as many; below 1 Gyr 0.0% and 0.3 ± 0.2%.
+- [correction] The script's verdict "no under-sampling seen" does not follow: the small copy (next entry) predicted this result with under-sampling present. Its reading rule should not have allowed it.
+
+### 2026-12-23 · Adaptive steps against several metrics, on a small copy of the mock quasar
+keys: source=mock-qso,toy · approach=hmc,metric,nrpt,diagnostics · kind=result,correction,decision
+
+- [design, local, `tests/misc/adaptive_steps/`] 7 parameters, real data, noise and emulator, the shape of the mass map fixed (chi^2 equal to the full one), plus 2,300 Gaussian directions. Reference by direct
+  integration: 15.8% below 2.2 Gyr, 4.4% below 1. Nested sampling (4 dynesty runs) gave 5-26%. A metric learned from tau > 4 reproduces the server's acceptance curves within about 0.1, somewhat easier in the corner.
+- [observed] In that metric one direction of seven is tight at low tau (curvature^0.5 about 3 at tau 4-10, 20 at 1-2.2, 45 below 1); the others do not change.
+- [observed, 128 chains per arm, starts at tau > 4, gradients per independent low-tau draw] Today 7,800 (12.7 ± 1.0%, below 1 Gyr 1.3%); half steps 7,700-8,900; GIST with the step from the local curvature 7,800-9,400;
+  AutoStep about 8,800 (short runs); three metrics (k-means groups) 1,900-2,300 with 15.0-15.9% and 3.8-4.4%. All pass a stationarity test from exact draws.
+- [observed] Choosing the metric at random 2,300, softly by the state 2,400, strictly by the state 4,300 (four seeds): the reverse-move correction rejects crossings (accepted 0.94 -> 0.57; completed 3.2% of moves against 5.1%).
+- [correction] Those gains used metrics learned from 64 chains. Learned from one ladder's own last round, 6 of 12 fits still miss over half of tau < 1 Gyr (one metric: 9 of 12). Relearned twice from the 16 chains' own first
+  1,000 sweeps: 3 of 18 (one metric, relearned: 10 of 18). An error in the first set of exact draws was found by the stationarity test and everything was rerun.
+- [observed] In warmup three metrics per temperature give the same low-tau share and 3.3 ± 0.4 against 2.5 ± 0.4 round trips per 1,000 sweeps (28 ladders each): unresolved. No front in this problem.
+- [observed] Lanes wasted waiting: 1.60 in batches of 16, 1.16 with 64 chains sorted by length, 1.10 when each chain runs on its own clock (possible at β = 1, no swaps; same draws as lockstep to rounding).
+- [decision, user] Log tage and log tau stay; no 1/tau. Test three relearned metrics on the full mock quasar, ladder unchanged. Metrics spaced by how much the posterior's shape changes with β: Later.
+- [code] `scripts/quasar_metric_set.py`. [observed, local] Three copies of the ladder's metric reproduce the recorded chains exactly; stop and resume exact.
+- [open] The number of metrics and the learning length are the prototype's, not derived. Scenes with age or dust maps may have many tight directions.

@@ -1,7 +1,7 @@
 # Sampler work order
 
-Updated **2026-12-23**. One page, one active question. Previous version, on the dust prior:
-[snapshot 2026-12-23](archive/new_plan_snapshot_2026-12-23.md); before it: [log coordinates](archive/new_plan_snapshot_2026-12-22b.md),
+Updated **2026-12-23**. One page, one active question. Previous version, before the quasar night:
+[snapshot 2026-12-23b](archive/new_plan_snapshot_2026-12-23b.md); before it: [dust prior](archive/new_plan_snapshot_2026-12-23.md), [log coordinates](archive/new_plan_snapshot_2026-12-22b.md),
 [all earlier findings](archive/new_plan_snapshot_2026-12-22.md).
 Labels: **[observed]** measured · **[hypothesis]** untested · **[proposed]** not authorized · **[authorized]** cleared to run.
 
@@ -22,24 +22,26 @@ recovers the galaxy. These mocks are faint, so the prior is bound to matter: not
 
 ## Active question
 
-**Does "explore, then sample", as one run from scratch, give enough independent draws in 10 h?** Run the ladder only until it has found the
-solutions and tuned its kernel, then run many chains at β = 1 from its spread-out cold states, kernel frozen, no swaps.
+**Can "explore, then sample" also sample the narrow parts of a posterior?** Run the ladder until it has found the solutions and tuned its
+kernel, then run many chains at β = 1 from its cold states, kernel frozen, no swaps.
 
-- **For. [observed, Mac]** 3 × 3: right against the reference, ~7× more independent draws per hour of sampling than the ladder. 18 × 18:
-  reproduces the server's `logzsol` and dust for two priors.
-- **Against. [observed]** Only 1.4× for the rare low-metallicity tail: without swaps, chains rarely cross between solutions, so their
-  weights rest on the ladder's starts. Such chains did not converge on the mock quasar (2026-12-17) nor on TNG in November, both before
-  log sampling.
+- **For. [observed]** Mock quasar from scratch, two starts: every quantity agrees within 0.03 sd, 5.6–21× more independent draws per hour
+  of sampling than the ladders, about 2.7 h per start.
+- **Against. [observed]** The chains under-sample low `tau`: 10% of the time below 2.2 Gyr where about 16% is expected, though the data fit
+  as well there. Both starts share the error, so their agreement hides it. Half-length steps do not help (7.4 → 8.7%).
+- **Cause. [observed on a small copy with a known answer]** One direction is far tighter there than the single learned metric allows. A few
+  metrics, one picked at random for each move, help; adaptive steps (GIST, AutoStep) do not. The metrics must be relearned from the chains' own
+  first sweeps: 3 of 18 fits then miss the narrow part, against 9 of 12 with today's kernel.
 - **Rule (user, 2026-12-23):** the final run, and the test that decides, use nothing from another implementation or an earlier run. Borrowed
   kernels or states are for quick tests only. There is always an end-to-end test of the actual pipeline.
-- **Next, server overnight:** the mock quasar from scratch, two starts: `python scripts/quasar_overnight.py --check`, then `--hours 9`
-  ([script](../scripts/quasar_overnight.py); its pass rule is in the header). It first times the emulator's gradient computed another way
-  ([fast_emulator.py](../spased/dev/fast_emulator.py): same numbers, 3–4× faster for 16 chains on the Mac) and uses the faster one.
+- **Next [authorized], server, ~0.75 h:** `python scripts/quasar_metric_set.py` ([script](../scripts/quasar_metric_set.py); reading rule in its
+  header).
 
-| The two starts' chains | Next |
+| Share below 2.2 Gyr with three metrics | Next |
 |---|---|
-| Agree, with more independent draws per hour than the ladders | Build it into the dev driver, then the same test on a real image |
-| Stay apart | Not enough on its own: see which quantities differ, and whether the ladders agree there |
+| Reaches about 16% | Design it for the dev driver: number of metrics, learning length and exploration length derived from the run. Then a real image |
+| Rises, but falls short | Longer learning or more metrics on the small copy first |
+| Does not rise | The small copy misses something: compare the tight directions in the full model |
 
 ## Test ladder
 
@@ -52,7 +54,7 @@ Today's sampler ("linear") against the change ("log"), same seeds, stop at the f
 | 2 | 3 × 3 at 0.6″ (29 parameters): `small_mocks.py 3x3` | The same, 102,400 steps (`--reference-steps`) | As rung 1, and the share beyond the metallicity valley's neck (2.9%) | **Log passes: 48 of 48, no shared lean; linear unresolved. [observed 2026-12-22]** |
 | 3 | Mock galaxy, 18 × 18: `repeat_runs.py run --arm log` | None: two starts × two seeds | Runs agree: centres within 0.5 sd, widths within 30% ([rule](sampler_gates.md)) | **Largest gap 0.12 sd, R-hat ≤ 1.002. [observed 2026-12-22]** Verdict under the new rule: rerun `reproducibility.py` on the server |
 | 3b | The same galaxy, 20× the mass (bright): **[proposed]** | None: independent starts | As rung 3 | A Mac run without a ladder recovers it. The faint mocks mostly test the prior |
-| 4 | Mock quasar, then TNG and the corrected AGN host | None: independent starts | As rung 3, within 10 h | Quasar: script ready (active question). TNG: its set-up is too far behind the library and needs porting first (user, 2026-12-23) |
+| 4 | Mock quasar, then TNG and the corrected AGN host | None: independent starts | As rung 3, within 10 h | Quasar: two starts agree **[observed 2026-12-23]**, low `tau` under-sampled (active question). TNG: its set-up is too far behind the library and needs porting first (user, 2026-12-23) |
 
 **Ladder collapse, fixed in dev.** Warmup rounds of 2–4 sweeps could shrink the ladder until it lost its link to the prior; they
 now have at least 32 (user). It held in all 12 log runs (one zone, 3 × 3, 18 × 18) and is now in `spased/inference` too (default 32). Log sampling is not.
@@ -80,8 +82,11 @@ decided on TNG, where there may be more gradients (user). Step rules reopen if f
   values stay slow, along directions the metric has learned, not hand-chosen patterns (user, 2026-12-22).
 - **Real images:** the AGN host needs corrected native-band offsets before any new run. TNG's β = 1 agreed from two starts,
   with a front at intermediate β. The AGN host's β = 1 depended on the start.
-- **To do (user, 2026-11-25):** WCS geometry per band; emulator validation at the prior boundaries; metric grouping of
-  adjacent rungs. **Proposed:** per-pixel ESS maps.
+- **Metrics spaced by change (user): [proposed]** share one metric where the posterior's shape hardly changes with β, more where it does, instead of
+  every 3 temperatures. First check, CPU: that change along the saved TNG run, above all at temperatures 28–36 (poor acceptance). If it jumps there, also
+  try several metrics at a front. Mostly saves memory.
+- **Chains on their own clock: [proposed]** without swaps, chains need not wait for each other: wasted GPU work 60% → 10% (counted, not timed).
+- **To do (user, 2026-11-25):** WCS geometry per band; emulator validation at the prior boundaries. **Proposed:** per-pixel ESS maps.
 - **Parked, with the condition that reopens each:** SMC for scenes, multicanonical / biased moves, computed weights between
   configurations, per-band tempering, variational reference, collective moves. See the
   [snapshot's table](archive/new_plan_snapshot_2026-12-22.md#parked--revisit-only-under-the-stated-condition) and its
