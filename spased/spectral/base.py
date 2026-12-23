@@ -933,6 +933,22 @@ class ModelComponents:
                 n_pix = max(n_pix, size // spec.n)
         return n_pix
 
+    def pixel_params(self, params, n_pix, xp=np):
+        """Every declared parameter per pixel, with defaults and ``param_ties`` applied (:func:`pixel_param`)."""
+        p = {}
+        for name, spec in self.parameters.items():
+            v = pixel_param(params, spec, n_pix, xp)
+            if v is not None:
+                p[name] = v
+        for name, src in self.param_ties.items():
+            if name in params:
+                raise ValueError(
+                    f"'{name}' is tied to {src if isinstance(src, str) else 'a function'} "
+                    f"(param_ties) and cannot be set; remove it from the parameters")
+            v = p[src] if isinstance(src, str) else src(p, xp)
+            p[name] = pixel_param({name: v}, self.tied_parameters[name], n_pix, xp)
+        return p
+
     def evaluate(self, params, n_pix=None, xp=None, return_channels=False, dustfree=False):
         """Evaluate the model for every pixel.
 
@@ -963,19 +979,7 @@ class ModelComponents:
         if n_pix is None:
             n_pix = self.infer_n_pix(params)
 
-        p = {}
-        for name, spec in self.parameters.items():
-            v = pixel_param(params, spec, n_pix, xp)
-            if v is not None:
-                p[name] = v
-        for name, src in self.param_ties.items():
-            if name in params:
-                raise ValueError(
-                    f"'{name}' is tied to {src if isinstance(src, str) else 'a function'} "
-                    f"(param_ties) and cannot be set; remove it from the parameters")
-            v = p[src] if isinstance(src, str) else src(p, xp)
-            p[name] = pixel_param({name: v}, self.tied_parameters[name], n_pix, xp)
-
+        p = self.pixel_params(params, n_pix, xp)
         ctx = Context(self, n_pix, xp)
         provided = {}
         df = {}                                          # dust-free channels (linear)

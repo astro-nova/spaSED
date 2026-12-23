@@ -99,6 +99,61 @@ def window_sfrs_linear(sfr_bins, agebins, xp=np, windows=YOUNG_WINDOWS_YR):
 
 
 # ---------------------------------------------------------------------------
+# ages and SFRs of a history (analysis of finished fits, numpy; the forward model uses none of this)
+# ---------------------------------------------------------------------------
+
+def _bins_mean_age(fractions, agebins):
+    """Mass-weighted age [yr] of mass ``fractions`` (n_pix, n_bins) formed at constant SFR in each bin."""
+    lo = np.where(agebins[:, 0] <= 0.0, 0.0, 10**agebins[:, 0])
+    return fractions @ (0.5 * (lo + 10**agebins[:, 1]))
+
+
+def _bins_ln_window_sfr(fractions, agebins, windows):
+    lo = np.where(agebins[:, 0] <= 0.0, 0.0, 10**agebins[:, 0])
+    sfr = window_sfrs_linear(fractions / (10**agebins[:, 1] - lo), agebins, windows=windows)
+    with np.errstate(divide="ignore"):
+        return np.log(sfr)
+
+
+def _ln_sum(ln, w):
+    """ln of ``sum_t w_t exp(ln_t)`` over the last axis (weights >= 0), without underflow."""
+    use = w > 0
+    if not use.any():
+        return np.full(len(ln), -np.inf)
+    a = ln[:, use] + np.log(w[use])
+    m = np.max(a, axis=1, keepdims=True)
+    return (m + np.log(np.sum(np.exp(a - m), axis=1, keepdims=True)))[:, 0]
+
+
+def _p2(x):
+    """P(2, x) = 1 - (1 + x) e^{-x} (the regularized lower incomplete gamma function, a = 2) without
+    cancellation: its series below x = 1e-2 (error ~x^7 / 840), the expm1 form above."""
+    x = np.asarray(x, dtype=float)
+    small = x < 1e-2
+    xs = np.where(small, x, 0.0)
+    series = xs ** 2 / 2 - xs ** 3 / 3 + xs ** 4 / 8 - xs ** 5 / 30 + xs ** 6 / 144
+    xl = np.where(small, 1.0, x)
+    return np.where(small, series, -np.expm1(-xl) - xl * np.exp(-xl))
+
+
+def _ln_recent_fraction(tage, tau, T):
+    """ln of the fraction of a delayed-tau SFH's mass formed in the last ``T`` (same units as tage, tau).
+
+    With x = tage / tau, d = T / tau, x_o = x - d: mass(t) ~ tau^2 P(2, t / tau), so the fraction is
+    [Q(2, x_o) - Q(2, x)] / P(2, x) with Q(2, y) = (1 + y) e^{-y}, i.e.
+    exp(-x_o) [x_o (1 - e^{-d}) + P(2, d)] / P(2, x): every term non-negative, no cancellation, finite in
+    log form however far in the past the burst is (2026-11-23: the difference of the two integrals used before
+    rounded to 0 for tau << tage - T and gave the 1e-300 floor, log10 SFR = -300)."""
+    tage, tau = np.asarray(tage, dtype=float), np.asarray(tau, dtype=float)
+    x, d = tage / tau, T / tau
+    x_o = np.maximum(x - d, 0.0)
+    with np.errstate(divide="ignore"):
+        ln_num = -x_o + np.log(x_o * -np.expm1(-d) + _p2(d))
+        ln_frac = ln_num - np.log(_p2(x))
+    return np.where(x <= d, 0.0, ln_frac)                             # started within the window: all of it
+
+
+# ---------------------------------------------------------------------------
 # SFH families for SSPStars (plain helpers: SSPStars declares their parameters)
 # ---------------------------------------------------------------------------
 
@@ -220,9 +275,40 @@ class ParametricSFH:
     (``integrator="native"``: trapezoid in time, linear in log age between
     SSPs).  This is FSPS's interpolation rule but not its exact quadrature;
     the parametric SFHs are not bit-level FSPS parity.
+
+    ``mean_age`` and ``ln_window_sfr`` (analysis only) follow from ``ln_sfr``; a
+    subclass that replaces ``weights`` instead defines them itself.
     """
     kind = "ssp"
     parameters = []
+
+    @property
+    def has_ages(self):
+        """Whether ``mean_age`` and ``ln_window_sfr`` are available."""
+        cls = type(self)
+        return cls.ln_sfr is not ParametricSFH.ln_sfr or cls.mean_age is not ParametricSFH.mean_age
+
+    @property
+    def fast_ages(self):
+        """Whether they are formulas, cheap enough for every sweep of a sampler, rather than integrals over time."""
+        return type(self).mean_age is not ParametricSFH.mean_age
+
+    def mean_age(self, p, t_univ):
+        """Mass-weighted age (mean lookback time of star formation) [yr], ``(n_pix,)``."""
+        t, tw, _, _ = age_grid_weights(self._logage)
+        ln = np.asarray(self.ln_sfr(t[None, :], p, t_univ, np), float)
+        return np.exp(_ln_sum(ln, tw * t) - _ln_sum(ln, tw))
+
+    def ln_window_sfr(self, p, windows, t_univ):
+        """ln of the mean SFR per unit mass formed [1/yr] in each lookback-time window [yr], ``(n_pix, n_windows)``;
+        ``-inf`` where no stars formed."""
+        t, tw, _, W = age_grid_weights(self._logage, windows=windows)
+        ln = np.asarray(self.ln_sfr(t[None, :], p, t_univ, np), float)
+        ln = np.where(ln <= _LN_OFF, -np.inf, ln)
+        tot = _ln_sum(ln, tw)
+        with np.errstate(invalid="ignore"):
+            out = np.stack([_ln_sum(ln, W[:, k]) for k in range(len(windows))], axis=1)
+        return np.where(np.isnan(out), -np.inf, out) - tot[:, None]
 
     def bind(self, ssp_logage):
         """Called by ``SSPStars`` with the SSP age grid (log10 yr)."""
@@ -276,6 +362,25 @@ class DelayedTauSFH(ParametricSFH):
         t, on = _since_start(t_lb, p["tage"], t_univ, xp)
         tau = _gyr(p["tau"])[:, None]
         return xp.where(on, xp.log(xp.maximum(t, 1.0) / tau) - t / tau, _LN_OFF)
+
+    # exact forms, for this SFR only (not for a subclass with another one)
+    @property
+    def fast_ages(self):
+        return type(self).ln_sfr is DelayedTauSFH.ln_sfr
+
+    def mean_age(self, p, t_univ):
+        if not self.fast_ages:
+            return super().mean_age(p, t_univ)
+        t, tau = np.minimum(_gyr(p["tage"]), t_univ), _gyr(p["tau"])
+        x = t / tau
+        e = np.exp(-x)
+        return t - tau * (2.0 - (x * x + 2.0 * x + 2.0) * e) / (1.0 - (1.0 + x) * e)
+
+    def ln_window_sfr(self, p, windows, t_univ):
+        if not self.fast_ages or any(w0 > 0 for w0, _ in windows):
+            return super().ln_window_sfr(p, windows, t_univ)
+        t, tau = np.minimum(_gyr(p["tage"]), t_univ), _gyr(p["tau"])
+        return np.stack([_ln_recent_fraction(t, tau, w1) - np.log(w1) for _, w1 in windows], axis=1)
 
 
 class ConstantSFH(ParametricSFH):
@@ -354,6 +459,13 @@ class BurstSFH(ParametricSFH):
         win = xp.asarray(np.asarray(YOUNG_WINDOWS_YR, dtype=float))
         inside = (age[:, None] >= win[None, :, 0]) & (age[:, None] < win[None, :, 1])
         return w, xp.where(inside, 1.0 / (win[None, :, 1] - win[None, :, 0]), 0.0)
+
+    def mean_age(self, p, t_univ):
+        return 10**np.asarray(p["burst_logage"], float)
+
+    def ln_window_sfr(self, p, windows, t_univ):
+        age = self.mean_age(p, t_univ)
+        return np.stack([np.where((age >= w0) & (age < w1), -np.log(w1 - w0), -np.inf) for w0, w1 in windows], axis=1)
 
 
 class BinnedSFH(ParametricSFH):
@@ -447,3 +559,11 @@ class BinnedSFH(ParametricSFH):
         dt = 10**ab[:, 1] - xp.where(ab[:, 0] <= 0.0, 0.0, 10**ab[:, 0])
         sfr_young = window_sfrs_linear(frac / dt[None, :], ab, xp=xp)
         return per_age / tot, sfr_young
+
+    def mean_age(self, p, t_univ):
+        ab = np.asarray(self.edges(p, np), float)
+        return _bins_mean_age(self.bins.fractions(p, ab, np), ab)
+
+    def ln_window_sfr(self, p, windows, t_univ):
+        ab = np.asarray(self.edges(p, np), float)
+        return _bins_ln_window_sfr(self.bins.fractions(p, ab, np), ab, windows)

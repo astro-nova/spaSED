@@ -98,15 +98,19 @@ def assess_trace(x):
     ``P / (2 tau_max)`` from the largest (the conservative choice of the NRPT report), and whether the correlation
     time is resolved (:data:`RESOLUTION_RULE`). Returns ``{"n", "tau_geyer", "tau_tukey_hanning",
     "tau_batch_means", "tau_max", "ess", "window", "resolved", "reason"}``; when ``resolved`` is False, ``ess`` is
-    an upper bound."""
+    an upper bound. A trace with values that are not finite is not resolved, and gets no estimates: without them the
+    remaining values are no longer evenly spaced."""
     x = np.asarray(x, np.float64).reshape(-1)
-    x = x[np.isfinite(x)]
     P = len(x)
+    bad = int(np.sum(~np.isfinite(x)))
     out = {"n": P, "tau_geyer": np.nan, "tau_tukey_hanning": np.nan, "tau_batch_means": np.nan,
            "tau_max": np.nan, "ess": np.nan, "window": int(np.floor(np.sqrt(P))) if P else 0,
            "resolved": False, "reason": ""}
+    if bad:
+        out["reason"] = f"{bad} of {P} values are not finite"
+        return out
     if P < 4 or not np.var(x) > 0:
-        out["reason"] = "fewer than 4 finite values or a constant trace"
+        out["reason"] = "fewer than 4 values or a constant trace"
         return out
     out["tau_geyer"] = tau_geyer_ims(x[None, :])
     out["tau_tukey_hanning"] = tau_tukey_hanning(x[None, :])

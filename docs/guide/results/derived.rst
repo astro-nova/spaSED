@@ -56,21 +56,41 @@ as above, the recent SFR over 1 Gyr is::
    overlap = np.maximum(0, np.minimum(edges_yr[:, 1], 1e9) - edges_yr[:, 0])
    sfr_1gyr = (sfr * overlap).sum(axis=-1) / 1e9
 
-Delayed-tau histories
----------------------
+Ages and SFRs for any history
+-----------------------------
 
-For a resolved stage-6 fit with a delayed-tau SFH, you can export a recent
-SFR and a mass-weighted age for the whole galaxy along with each draw::
+For the whole galaxy, export them with each draw. These work for every star
+formation history, one you wrote included::
 
-   from spased.fitting import delayed_tau_sfr, delayed_tau_mass_weighted_age
+   from spased.fitting import recent_sfr, mass_weighted_age, light_weighted_age
 
-   recent = posterior.export(quantities=[delayed_tau_sfr(100), delayed_tau_mass_weighted_age()])
-   log_sfr = recent["quantities"]["log_sfr_100myr"]
-   age_gyr = recent["quantities"]["mw_age"]
-   weights = recent["weight"]
+   draws = posterior.export(quantities=[recent_sfr(100), mass_weighted_age(),
+                                        light_weighted_age("sdss_r0")])
+   log_sfr = draws["quantities"]["log_sfr_100myr"]            # log10 Msun/yr over the last 100 Myr
+   age_mass = draws["quantities"]["mw_age"]                   # Gyr
+   age_light = draws["quantities"]["lw_age_sdss_r0"]          # Gyr
+   weights = draws["weight"]
 
-The SFR is the log10 of the total mass formed in the last 100 Myr divided by
-100 million years, in solar masses per year. The calculation integrates the
-delayed-tau history in log space, so it can represent very low recent SFRs
-in old populations. The age weights stars by their formed mass and then
-combines the pixels by formed mass, giving one age per draw in Gyr.
+The mass-weighted age counts each star by the mass formed, not the mass that
+survives. The light-weighted age counts it by the light it emits now, so it
+depends on the wavelength and you have to choose one: a filter, a number in
+Angstrom or an astropy length. It refers to the galaxy's rest frame;
+``rest_frame=False`` takes a filter as observed. The light is that of the stars
+before dust, without nebular emission. Pixels are combined in the same way, by
+mass or by light.
+
+For maps, ask the stellar component for one value per pixel::
+
+   stars = sm.components[0]                                    # the SSPStars of the model
+   p = model.layout.unpack(theta)                              # one state
+   age_map = stars.light_weighted_age(p, 5500, n_pix=grid.n_pix).reshape(ny, nx)
+   sfh = stars.star_formation_history(p, [(0, 0.1), (0.1, 1), (1, 5)], n_pix=grid.n_pix)    # Msun/yr, windows in Gyr
+
+``mass_weighted_age`` takes the same parameters. None of this is part of the
+model or the emulator. With ``basis="bins"``, the first light-weighted age
+looks for the SSP grid of the same FSPS setup and builds it if it is missing,
+which needs python-fsps.
+
+``report_quantities`` accepts all of them. A light-weighted age, and the ages
+and SFRs of a history without a closed formula, are computed from the saved
+samples after the run instead of at every sweep.

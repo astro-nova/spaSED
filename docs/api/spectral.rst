@@ -166,6 +166,23 @@ Stars from FSPS tables
       :math:`\lambda/R`.
    :param dict expect: Metadata the table must have, e.g. ``{"imf_type": 1}``.
 
+   For the analysis of a fit, for any SFH, one value per pixel. ``params`` is
+   as for ``evaluate``:
+
+   .. py:method:: mass_weighted_age(params, n_pix=None)
+
+      Mean age [Gyr] weighted by the mass formed.
+
+   .. py:method:: light_weighted_age(params, light, rest_frame=True, n_pix=None)
+
+      Mean age [Gyr] weighted by the stars' light before dust at ``light``: a
+      wavelength (Angstrom or an astropy length) or a filter.
+
+   .. py:method:: star_formation_history(params, windows, n_pix=None)
+
+      Mean SFR [Msun/yr] in ``(start, end)`` lookback-time windows [Gyr],
+      shape ``(n_pix, n_windows)``.
+
 .. py:function:: zinterp_weights(logzsol, nodes, xp)
 
    FSPS's metallicity interpolation weights, shape ``(n_pix, n_Z)``.
@@ -196,7 +213,9 @@ to :py:class:`SSPStars`, which declares their parameters.
    Base of SFHs on the SSP basis: ``ln_sfr(t_lb, p, t_univ, xp)`` on a
    lookback-time grid, or ``weights(p, t_lb, H, W, t_univ, xp)`` returning the
    mass fraction per SSP age and ``sfr_young`` per unit mass. ``bind(logage)``
-   is called by :py:class:`SSPStars`.
+   is called by :py:class:`SSPStars`. Ages and SFRs follow from ``ln_sfr``; an
+   SFH that only defines ``weights`` adds ``mean_age(p, t_univ)`` and
+   ``ln_window_sfr(p, windows, t_univ)`` to have them.
 
 .. py:class:: BinnedSFH(agebins="zred", bins=None, nbins=7, first_bins=PROSPECTOR_ALPHA_AGEBINS, n_t=6000)
 

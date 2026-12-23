@@ -41,7 +41,8 @@ from .information import ks_distance, prior_posterior_distance
 from .diagnostics import (profile_forward_model, diagnose_posterior, compare_chains, split_rhat, summary_matrix)
 from .config import ScienceConfig, InferenceConfig, ExecutionConfig, FitConfig
 from .quantities import (Quantity, stellar_mass_formed, mass_weighted_mean, pixel_mean, shared_parameter,
-                         delayed_tau_sfr, delayed_tau_mass_weighted_age, log_luminosity_sum)
+                         recent_sfr, mass_weighted_age, light_weighted_age, delayed_tau_sfr,
+                         delayed_tau_mass_weighted_age, log_luminosity_sum)
 from .results import (Result, ModelResult, IntegratedResult, InitializationResult, OptimizationResult,
                       WarmupResult, FitResult, load_result, compare_runs)
 from .stages import prepare_model, fit_integrated, initialize_model, optimize_model, warmup, fit
@@ -53,7 +54,8 @@ __all__ = [# the workflow
            "Result", "ModelResult", "IntegratedResult", "InitializationResult", "OptimizationResult",
            "WarmupResult", "FitResult",
            "Quantity", "stellar_mass_formed", "mass_weighted_mean", "pixel_mean", "shared_parameter",
-           "delayed_tau_sfr", "delayed_tau_mass_weighted_age", "log_luminosity_sum",
+           "recent_sfr", "mass_weighted_age", "light_weighted_age", "delayed_tau_sfr",
+           "delayed_tau_mass_weighted_age", "log_luminosity_sum",
            # exact prior draws and marginal distances
            "draw_exact_prior", "ks_distance", "prior_posterior_distance",
            # local fitting

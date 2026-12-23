@@ -64,11 +64,11 @@ class TestDistanceReport(unittest.TestCase):
         prior = np.random.default_rng(8).uniform(0.1, 4., (128, lay.ndim))
         post = prior.copy()
         post[:, lay.theta_index["dust2"]] += 1.
-        names = ["log_mass_formed", "mw_age", "tau", "logzsol", "dust2"]
+        names = ["log_mass_formed", "mean_logmass", "tau", "logzsol", "dust2"]
         samples = SampleSet(post, quantity_names=names)
         report = prior_posterior_distance(samples, model=model, prior_draws=prior, maps="tage")
         distances = {r["quantity"]: r["distance"] for r in report.rows}
-        self.assertEqual(distances["mw_age"], 0.)
+        self.assertEqual(distances["mean_logmass"], 0.)
         self.assertGreater(distances["mw_dust2"], 0.)
         self.assertEqual(list(report.maps), ["tage"])
         samples.quantity_names = names[:-1] + ["mw_dust2"]

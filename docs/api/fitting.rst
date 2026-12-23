@@ -135,8 +135,10 @@ Results
    A physical quantity with an explicit definition, used by the sampler's
    records and the reports alike. Built-ins: ``stellar_mass_formed()``,
    ``mass_weighted_mean(name)``, ``pixel_mean(name)``,
-   ``shared_parameter(name)``, ``delayed_tau_sfr(average_myr)``,
-   ``delayed_tau_mass_weighted_age()``, ``log_luminosity_sum(name)``.
+   ``shared_parameter(name)``, ``recent_sfr(average_myr)``,
+   ``mass_weighted_age()``, ``light_weighted_age(light, rest_frame=True)``
+   (:doc:`/guide/results/derived`), ``log_luminosity_sum(name)``.
+   ``every_sweep=False`` leaves a slow quantity to the saved samples.
 
 .. py:module:: spased.fitting.assessment
 

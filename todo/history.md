@@ -9475,3 +9475,17 @@ keys: source=agn,mock-qso · approach=nrpt,emulator,metric,diagnostics · kind=d
 - [observed, local CPU, stand-in for the set-up, 48 x 48, 16 chains, binned SFH] Likelihood and gradient: 225 ms standard, 55 ms with the cheaper gradient, 5.9 ms with shared parameters looked up once. ln L within 0.01 near the fit; gradient
   within 8e-4 of its rms there and across the prior. One sweep of 16 chains with the delayed-tau SFH: 21 s standard, about 2 s now. GPU not measured.
 - [correction, before any server run] A first version timed the emulators inside the block that enables the fast one: it measured the fast one three times, and the next ladder would have run on the standard one. Fixed; each ladder now enables it itself.
+
+### 2026-12-23 · Mass- and light-weighted ages and SFRs for any SFH, as analysis methods of SSPStars
+keys: approach=pipeline,forward-model,diagnostics · kind=code,result,decision
+
+- [decision, user] One set of methods on `SSPStars` for every SFH. The filter or wavelength of a light-weighted age is a required argument. Analysis tools only: not in the model or the emulator, and no new column in the tables.
+- [code] `SSPStars.star_formation_history`, `mass_weighted_age`, `light_weighted_age(params, light, rest_frame=True)`; for a fit `recent_sfr(Myr)`, `mass_weighted_age()`, `light_weighted_age(light)` in `spased.fitting`. A user's SFH needs
+  only `ln_sfr`. The light is the stars' own, before dust. Age bins use the SSP grid of the same FSPS setup. `mw_age` and `log_sfr_100myr` keep their names; the old delayed-tau functions are now names of the general ones.
+- [fix] of the review: an exponential SFH got delayed-tau ages. Now 2.158 Gyr at tage 3, tau 1 (analytic 2.157; was 1.560).
+- [fix] A trace with values that are not finite is unresolved, with their number. Built-in quantities can be pickled.
+- [observed, local, FSPS tables, z = 0.3] Against direct integration ages agree to 0.2% or better for five SFHs. SFRs in windows to 0.2%, but 3% for an exponential with tau 0.5 Gyr started 8 Gyr ago: its jump at the start falls between two
+  points of the time grid. The spectrum uses that grid, so its share of young stars has the same error. Delayed tau starts at zero and is not affected (0.04%).
+- [observed] Light of age bins rebuilt from the SSP grid against the bin table's own (z = 2, three bins, 1500-16000 A): equal to 0.01%.
+- [code] Closed formulas (delayed tau, bins, bursts) are recorded at every sweep, as before; the others and every light-weighted age are computed from the saved samples. About 1 s per 40,000 pixels x states on the Mac.
+- [code] A fit without `report_quantities` now reports ages and SFRs for every SFH. A run that already exists keeps the quantities it began with.

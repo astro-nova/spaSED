@@ -999,7 +999,11 @@ def warmup(initialization_result, *, start="best", run="main", config=None, reru
     model = mr.model
     backend, sec, settings = _sampler(cfg)
     theta0, k = initialization_result.start(start)
-    qs = resolve_quantities(model, cfg.science.report_quantities, verbose=False)
+    begun = None if rerun or cfg.science.report_quantities else _saved(workdir, 4, run)
+    if begun is not None:                         # default quantities: those this run began with
+        qs = _recorded_quantities(model, begun.quantity_names, cfg)
+    else:
+        qs = [q for q in resolve_quantities(model, cfg.science.report_quantities, verbose=False) if q.recorded(model)]
     qnames = [q.name for q in qs]
     target_sec = {key: sec.get(key) for key in getattr(backend, "TARGET_KEYS", ())}
     ident = backend.identity(settings)

@@ -45,8 +45,8 @@ kernel, then run many chains at β = 1 from its cold states, kernel frozen, no s
 | No difference, both with round trips | Keep one metric; second start |
 | No round trips in either | See where the ladder is blocked (`arms.png`) and take that front to the test case |
 
-**Alongside, library fixes:** from the 2026-12-23 review, independent of the sampler. Saved results and configuration are fixed; next **[proposed]**:
-ages and SFRs for any SFH. Work list: [library_fixes.md](library_fixes.md).
+**Alongside, library fixes:** the errors found by the 2026-12-23 review are fixed. What is left before a release **[proposed]**:
+[library_fixes.md](library_fixes.md).
 
 ## Test ladder
 

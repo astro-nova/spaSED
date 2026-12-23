@@ -21,15 +21,16 @@ The contraction is one dense ``(n_pix, n_cols) @ (n_cols, n_wave)`` matmul
 per channel: no per-pixel x per-age x wavelength array is ever formed.
 """
 
+import functools
 import os
 
 import numpy as np
 
 from . import data
-from .base import Emitter, Parameter, ChannelInfo, Output, OPTIONAL, LN10, matmul, safe_log
+from .base import Emitter, Parameter, ChannelInfo, Output, OPTIONAL, LN10, matmul, pixel_param, safe_log
 from ..utils.cosmology import age_of_universe_yr
-from .sfh import (BinSFH, ContinuityBins, ParametricSFH, age_grid_weights,
-                  window_sfrs_linear, zred_to_agebins)
+from .sfh import (BinnedSFH, BinSFH, ContinuityBins, ParametricSFH, _bins_ln_window_sfr, _bins_mean_age,
+                  age_grid_weights, window_sfrs_linear, zred_to_agebins)
 
 __all__ = ["SSPStars", "zinterp_weights", "mdf_weights"]
 
@@ -79,6 +80,56 @@ def _bin_average_matrix(w, R):
     B[np.arange(n), seg] = dl
     B /= B.sum(axis=0, keepdims=True)
     return B
+
+
+@functools.lru_cache(maxsize=2)
+def _ssp_grid(path):
+    """The SSP spectra of a table, untrimmed: ``wave``, ``logzsol``, ``logage``, ``lnu`` (n_Z, n_age, n_wave)."""
+    arrays, _ = data.load_table(path, schema="fsps_ssp_grid")
+    return {k: np.asarray(arrays[k], float) for k in ("wave", "logzsol", "logage", "lnu")}
+
+
+def _as_light(light):
+    """``light`` as a sedpy ``Filter`` or a wavelength in Angstrom."""
+    if isinstance(light, str):
+        from sedpy.observate import FilterSet
+        return FilterSet([light]).filters[0]
+    if hasattr(light, "transmission"):
+        return light
+    if hasattr(light, "unit"):
+        import astropy.units as u
+        light = light.to_value(u.AA)
+    if np.ndim(light) or isinstance(light, bool) or not float(light) > 0:
+        raise ValueError(f"light: one wavelength (Angstrom, or an astropy length) or a filter, not {light!r}")
+    return float(light)
+
+
+def light_name(light):
+    """A short name of a filter or wavelength, e.g. ``sdss_r0`` or ``5500A``."""
+    light = _as_light(light)
+    return f"{light:g}A" if isinstance(light, float) else str(light.name)
+
+
+def _band_light(grid, light, stretch):
+    """``(n_Z, n_age)``: L_nu of every SSP at a wavelength or averaged over a filter (photon counting, as the model's
+    photometry), with the rest-frame spectra stretched by ``stretch`` (1 + z for observed-frame light)."""
+    light, wave = _as_light(light), grid["wave"] * stretch
+    if isinstance(light, float):
+        lo = hi = light
+    else:
+        seen = np.asarray(light.wavelength)[np.asarray(light.transmission) > 1e-3 * np.max(light.transmission)]
+        lo, hi = seen.min(), seen.max()
+    if lo < wave[0] or hi > wave[-1]:
+        raise ValueError(f"light {light_name(light)} lies outside the stellar spectra ({wave[0]:.4g}-{wave[-1]:.4g} A)")
+    if isinstance(light, float):
+        i = int(np.clip(np.searchsorted(wave, light), 1, len(wave) - 1))
+        f = (light - wave[i - 1]) / (wave[i] - wave[i - 1])
+        return (1 - f) * grid["lnu"][..., i - 1] + f * grid["lnu"][..., i]
+    T = np.interp(wave, light.wavelength, light.transmission, left=0.0, right=0.0)
+    w = T * np.gradient(wave) / wave
+    if not w.sum() > 0:
+        raise ValueError(f"light {light_name(light)}: the filter is narrower than the spacing of the stellar spectra")
+    return grid["lnu"] @ (w / w.sum())
 
 
 class SSPStars(Emitter):
@@ -398,6 +449,84 @@ class SSPStars(Emitter):
         out.continuum_lin["stellar_young"] = young
         out.continuum_lin["stellar_old"] = old
         return out
+
+    # ---- analysis of finished fits (numpy; the forward model and the emulator use none of this) ----
+    def star_formation_history(self, params, windows, n_pix=None):
+        """Mean SFR [Msun/yr] in lookback-time windows, for any SFH.
+
+        ``params``: parameter values as for :meth:`~spased.spectral.base.ModelComponents.evaluate` (shared values or
+        one per pixel). ``windows``: ``(n_windows, 2)`` lookback times [Gyr], e.g. ``[(0, 0.1), (0.1, 1)]``. Returns
+        ``(n_pix, n_windows)``."""
+        win = np.asarray(windows, float).reshape(-1, 2)
+        if np.any(win[:, 0] < 0) or np.any(win[:, 1] <= win[:, 0]):
+            raise ValueError("star_formation_history: windows are (start, end) lookback times [Gyr], 0 <= start < end")
+        return np.exp(self._per_pixel(params, n_pix, lambda p: self._ln_window_sfr(p, win * 1e9)))
+
+    def mass_weighted_age(self, params, n_pix=None):
+        """Mean age [Gyr] of the stars weighted by the mass formed (not the surviving mass), for any SFH: ``(n_pix,)``."""
+        return self._per_pixel(params, n_pix, self._mean_age) / 1e9
+
+    def light_weighted_age(self, params, light, rest_frame=True, n_pix=None):
+        """Mean age [Gyr] of the stars weighted by their light, for any SFH: ``(n_pix,)``.
+
+        ``light``: the light that weights, a wavelength (a number in Angstrom, or an astropy length) or a filter (a
+        sedpy name or ``Filter``). It is in the rest frame of the galaxy; ``rest_frame=False``: as observed, i.e. at
+        ``wavelength / (1 + zred)``. The light is the stars' own, before dust and without nebular emission, from the SSP
+        spectra this model is made of (for ``basis="bins"`` the SSP grid of the same FSPS setup is found or built)."""
+        return self._per_pixel(params, n_pix, lambda p: self._light_age(p, light, rest_frame)[0]) / 1e9
+
+    def _per_pixel(self, params, n_pix, f, rows=2048):
+        """``f`` on ``rows`` pixels at a time (the histories are integrated on a fine time grid)."""
+        if n_pix is None:
+            n_pix = max([1] + [int(np.size(params[s.name])) // s.n for s in self.parameters
+                               if not s.shared and params.get(s.name) is not None])
+        names = {cur: orig for orig, cur in self._param_rename.items()}
+        p = {names.get(s.name, s.name): (s.shared, pixel_param(params, s, n_pix, np)) for s in self.parameters}
+        p = {k: v for k, v in p.items() if v[1] is not None}
+        parts = [f({k: v if shared else v[i:i + rows] for k, (shared, v) in p.items()}) for i in range(0, n_pix, rows)]
+        return parts[0] if len(parts) == 1 else tuple(map(np.concatenate, zip(*parts))) \
+            if isinstance(parts[0], tuple) else np.concatenate(parts)
+
+    def _mean_age(self, p):
+        if self.basis == "bins":
+            return _bins_mean_age(self.sfh.fractions(p, self.agebins, np), self.agebins)
+        return self.sfh.mean_age(p, age_of_universe_yr(p["zred"], xp=np))
+
+    def _ln_window_sfr(self, p, windows):
+        """ln of the mean SFR [Msun/yr] in ``windows`` [yr]."""
+        if self.basis == "bins":
+            ln = _bins_ln_window_sfr(self.sfh.fractions(p, self.agebins, np), self.agebins, windows)
+        else:
+            ln = self.sfh.ln_window_sfr(p, windows, age_of_universe_yr(p["zred"], xp=np))
+        return ln + np.log(self._mass(p, np))[:, None]
+
+    def _light_age(self, p, light, rest_frame):
+        """Light-weighted age [yr] and the light itself (relative)."""
+        grid = _ssp_grid(self._ssp_grid_path())
+        lum = _band_light(grid, light, 1.0 if rest_frame else 1.0 + float(p["zred"]))            # (n_Z, n_age) per Msun
+        m, _ = self.basis_amplitudes(p, np)
+        if self.basis == "bins":                                  # each bin's mass over the SSPs, at constant SFR
+            spread = BinnedSFH(self.agebins, bins=self.sfh)
+            spread.bind(grid["logage"])
+            m = m @ spread._D
+        if self.zinterp == "reference":
+            zw = zinterp_weights(p["logzsol"], grid["logzsol"], np)
+        else:
+            zw = mdf_weights(p["logzsol"], p["logzsol_sigma"], grid["logzsol"], np)
+        w = m * (zw @ lum)
+        total = w.sum(axis=1)
+        return w @ 10**grid["logage"] / total, total
+
+    def _ssp_grid_path(self):
+        if self.basis == "ssp":
+            return self.table_path
+        from .builders import fsps as bf
+        path = bf.resolve_ssp_grid((self.meta.get("build") or {}).get("sps_kwargs") or self.meta.get("fsps_params"))
+        _, meta = data.load_table(path)
+        ours, its = (m.get("libraries") or {} for m in (self.meta, meta))
+        if any(ours.get(k) != its.get(k) for k in ("isochrones", "spectra")):
+            raise ValueError(f"light_weighted_age: the age-bin table was built with {ours}, the SSP grid {path} with {its}")
+        return path
 
     def interpolation_nodes(self):
         """Parameter -> nodes at which this component interpolates linearly in flux."""
