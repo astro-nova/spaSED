@@ -13,7 +13,7 @@ import pytest
 # configuration (numpy + yaml)
 # ---------------------------------------------------------------------------
 
-def test_inference_config_refuses_unknown_and_mistyped_keys():
+def test_inference_config_refuses_unknown_and_mistyped_keys_and_reads_back(tmp_path):
     from spased.fitting import InferenceConfig
     with pytest.raises(KeyError):
         InferenceConfig.from_dict({"sampler": {"nrpt": {"n_round": 3}}})
@@ -26,6 +26,10 @@ def test_inference_config_refuses_unknown_and_mistyped_keys():
     c = InferenceConfig.from_dict({"sampler": {"nrpt": {"n_rounds": 7}}}, seed=3)
     assert c.sampler_section()["n_rounds"] == 7 and c.seed == 3 and c.method == "nrpt"
     assert c.differences(InferenceConfig.load_default()) == ["sampler.nrpt.n_rounds"]
+    path = str(tmp_path / "saved.yaml")
+    c.save(path)
+    back = InferenceConfig.load(path)
+    assert back.resolved() == c.resolved() and back.seed == 3 and InferenceConfig.load(path, seed=5).seed == 5
 
 
 def test_execution_settings_are_refused_in_the_sampler_section():
@@ -203,6 +207,90 @@ def test_a_reference_on_the_prior_bounds_is_finite(toy, u, monkeypatch):
     lp, _, _ = model.build_log_posterior_fn(obs, sm, spatial_priors=model.spatial_priors,
                                             u_ref=np.full(model.ndim, u, np.float32))
     assert np.isfinite(lp.physical.lnp_offset)
+
+
+def _again(model, order=None, **init):
+    """The toy model declared again: its spatial parameters in another order, or other ``init`` values."""
+    from spased.models import Model
+    lay = model.layout
+
+    def entry(n):
+        spec = lay.spec(n)
+        return {"N": spec.n, "isfree": spec.free, "init": init.get(n, spec.init), "prior": spec.prior, "units": spec.units}
+    return Model.from_configs({n: entry(n) for n in lay.shared_names}, {n: entry(n) for n in order or lay.spatial_names},
+                              model.pixel_grid, components=model.components, verbose=False)
+
+
+def test_saved_stages_follow_the_parameter_order_and_the_start_values(toy, tmp_path, capsys):
+    """theta is stored without names, so another order or another configured start must not load the old stages;
+    unchanged inputs must, also when they were saved before the two were part of the fingerprints (2026-12-23)."""
+    from spased.fitting import prepare_model, initialize_model, load_result
+    from spased.fitting.stages import _model_inputs_fingerprint, _section
+    from spased.utils.fingerprint import fingerprint
+    model, obs, sm = toy
+    wd = str(tmp_path / "wf")
+    cfg = _config(wd)
+
+    def stages(m):
+        prepared = prepare_model(obs, model=m, emulator="none", config=cfg)
+        return prepared, initialize_model(prepared, None, method="configured", refine=False, config=cfg)
+    first = stages(model)
+    assert [r.created for r in stages(_again(model))] == [r.created for r in first]
+    # the same two results as saved before
+    old1, old3 = load_result(wd, 1), load_result(wd, 3)
+    old1.inputs["fingerprint"] = fingerprint(_model_inputs_fingerprint(model, first[0].observations), "none",
+                                             _section(cfg, "emulator"), cfg.science.integrated_error_floor)
+    del old1.inputs["parts"]["parameter order"]
+    old3.inputs["fingerprint"] = fingerprint(old1.inputs["fingerprint"], None, "configured", None, False,
+                                             _section(cfg, "initialization"), cfg.seed)
+    old1.save(), old3.save()
+    assert [r.created for r in stages(_again(model))] == [r.created for r in first]
+    # another start value: stage 1 stays, stage 3 starts there
+    p, i = stages(_again(model, tau=2.0))
+    assert p.created == first[0].created and i.created != first[1].created
+    np.testing.assert_allclose(i.best_start[p.model.theta_index["tau"]], 2.0)
+    # another order: nothing is reused, and the message names the reason
+    order = ["logmass", "tau", "tage", "logzsol", "dust2"]
+    capsys.readouterr()
+    p, i = stages(_again(model, order))
+    assert "changed parameter order)" in capsys.readouterr().out
+    assert p.created != first[0].created and list(p.model.layout.free_names) == order
+    np.testing.assert_allclose(i.best_start[p.model.theta_index["tage"]], 3.0)
+
+
+def test_a_fit_result_keeps_its_own_samples(tmp_path, monkeypatch):
+    """After an extension the earlier result still returns its own sweeps; a run cut short or replaced is refused."""
+    from spased.fitting import FitResult
+    from spased.inference import backends
+    from spased.inference.samples import SampleSet
+    chain = {"V": np.random.default_rng(0).normal(size=20)}
+
+    class Stub(backends.SamplerBackend):
+        """A run whose production is ``chain["V"]``, with every fifth state kept."""
+        def state(self, run_dir):
+            return chain
+
+        def sample_set(self, state, label=""):
+            n = len(state["V"])
+            return SampleSet(theta=np.arange(n)[::5, None], sweep=np.arange(n)[::5], traces={"V": state["V"]},
+                             trace_sweep=np.arange(n))
+    monkeypatch.setitem(backends.BACKENDS, "stub", Stub())
+    first = Stub().sample_set(chain)
+    res = FitResult(str(tmp_path), None, None, "main", "stub", [], [], {}, None, {"sweeps": 20},
+                    sample_digest=first.digest())
+
+    def samples():
+        res._cache.clear()
+        return res.samples()
+    chain["V"] = np.append(chain["V"], np.zeros(30))                   # extended
+    assert len(Stub().sample_set(chain)) == 10 and len(samples()) == 4
+    np.testing.assert_array_equal(samples().traces["V"], first.traces["V"])
+    chain["V"] = chain["V"][:10]
+    with pytest.raises(RuntimeError, match="holds 10"):
+        samples()
+    chain["V"] = np.ones(50)
+    with pytest.raises(RuntimeError, match="restarted"):
+        samples()
 
 
 def test_workflow_end_to_end_with_resume_extension_rerun_and_a_second_run(toy, tmp_path):

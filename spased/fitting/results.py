@@ -1139,8 +1139,9 @@ class FitResult(Result):
     state_kind = "posterior"
 
     def __init__(self, workdir, config, model_result, run, method, quantity_names, rows, diagnostics,
-                 emulator_check, production, **kw):
+                 emulator_check, production, sample_digest=None, **kw):
         super().__init__(workdir, config, model_result=model_result, run=run, **kw)
+        self.sample_digest = sample_digest
         self.method = method
         self.quantity_names = list(quantity_names)
         self.rows = list(rows)
@@ -1150,12 +1151,28 @@ class FitResult(Result):
 
     # ---- samples --------------------------------------------------------------
     def samples(self):
-        """The run's posterior states (:class:`~spased.inference.samples.SampleSet`), read once from its records."""
+        """The posterior states this result describes (:class:`~spased.inference.samples.SampleSet`), read once from the
+        run's records: the first ``production["sweeps"]`` sweeps, also when the run was extended since. An error when
+        the records are incomplete or the run was restarted since; None without the run's files."""
         if "samples" not in self._cache:
             from ..inference.backends import get_backend
             b = get_backend(self.method)
             st = b.state(run_dir(self.workdir, self.run))
-            self._cache["samples"] = None if st is None else b.sample_set(st)
+            s = None if st is None else b.sample_set(st)
+            n = int(self.production.get("sweeps") or 0)
+            if st is not None and n:
+                have = 0 if s is None else len(s.trace_sweep)
+                where = run_dir(self.workdir, self.run)
+                if have < n:
+                    raise RuntimeError(f"run {self.run!r}: this result describes {n} production sweeps, {where} holds {have}. "
+                                       "If the folder was copied, copy its records file (*.records.h5) too; if the run was "
+                                       "restarted, its earlier files are in revisions/")
+                s = s.first(n)
+                old = getattr(self, "sample_digest", None)          # results saved before 2026-12-23 have none
+                if old is not None and s.digest() != old:
+                    raise RuntimeError(f"run {self.run!r} was restarted since this result was made: {where} holds another "
+                                       "chain. The earlier files are in revisions/ (load_result on that folder)")
+            self._cache["samples"] = s
         return self._cache["samples"]
 
     def _states(self, state=None):

@@ -33,6 +33,9 @@ def test_records_append_flush_and_truncate_to_a_checkpoint(tmp_path, kind):
     assert store.blobs("snapshots/") == ["snapshots/00000"]
     assert store.attrs("warmup/round_01")["round"] == 1 and store.streams("warmup/") == ["warmup/round_01"]
     np.testing.assert_allclose(store.read("production", rows=[4, 0, 4])["V"][:, 0], [4, 0, 4])
+    with pytest.raises(SamplerStop, match=r"production \(5 of 6\)"):       # rows the checkpoint counted are gone
+        store.truncate({**counts, "production": 6})
+    assert store.read("production")["V"].shape == (5, 3)       # refused before anything is changed
     with pytest.raises(ValueError):                            # a stream keeps its fields
         store.append("production", {"V": np.zeros(3)})
 

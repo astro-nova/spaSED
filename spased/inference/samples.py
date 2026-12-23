@@ -7,6 +7,7 @@ each was recorded, per-sweep traces of named quantities (unthinned, for autocorr
 """
 
 import dataclasses
+import hashlib
 from typing import Optional
 
 import numpy as np
@@ -76,6 +77,22 @@ class SampleSet:
             self.trace_sweep = np.asarray(self.trace_sweep, int).reshape(-1)
         if self.kind not in ("posterior", "exploratory"):
             raise ValueError("SampleSet.kind: 'posterior' or 'exploratory'")
+
+    def first(self, n_sweeps):
+        """The set as it was after the first ``n_sweeps`` production sweeps (states and traces recorded before
+        that sweep); itself when it holds no more."""
+        if self.trace_sweep is None or len(self.trace_sweep) <= n_sweeps:
+            return self
+        t, k = self.trace_sweep < n_sweeps, self.sweep < n_sweeps
+        return dataclasses.replace(self, theta=self.theta[k], sweep=self.sweep[k],
+                                   weight=None if self.weight is None else self.weight[k],
+                                   traces={name: v[t] for name, v in self.traces.items()},
+                                   trace_sweep=self.trace_sweep[t])
+
+    def digest(self):
+        """SHA-1 of the ``V`` trace: tells whether two sets come from the same chain."""
+        return hashlib.sha1(np.ascontiguousarray(self.traces["V"], np.float64).tobytes()).hexdigest() \
+            if "V" in self.traces else None
 
     @property
     def n(self):

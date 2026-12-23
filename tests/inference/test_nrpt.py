@@ -71,6 +71,17 @@ def test_known_answer_and_records_outside_the_checkpoint(tmp_path):
     assert "quantity offset" in rep["cold"] and rep["production_sweeps"] == 300
 
 
+def test_a_checkpoint_without_its_records_is_not_continued(tmp_path):
+    t = linear_grid_target("lost")
+    ck = str(tmp_path / "run.pkl")
+    st = nr.run_nrpt(t, _small(), init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0, progress=False)
+    os.remove(nr.records_path(ck))
+    n = st["settings"]["n_production"]
+    with pytest.raises(SamplerStop, match="records"):
+        nr.run_nrpt(t, _small(n_production=n + 10), init_theta=t["truth"]["mean"], checkpoint_path=ck, verbose=0,
+                    progress=False)
+
+
 def test_stop_at_freeze_then_production_is_the_uninterrupted_chain(tmp_path):
     t = linear_grid_target("freeze")
     s = _small(n_rounds=3, n_production=12)

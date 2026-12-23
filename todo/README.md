@@ -5,6 +5,7 @@ Everything else is background. The notes stay here because code and history link
 
 | Status | Notes |
 |---|---|
+| **Work list** | [library_fixes](library_fixes.md) (errors outside the sampler, from the 2026-12-23 review) |
 | **Describes code in use** | [nrpt_shared_kernel](nrpt_shared_kernel.md) (the sampler) · [physical_kernel](physical_kernel.md) (HMC and M1 metric) · [pipeline_redesign](pipeline_redesign.md) (the workflow) · [parametric_agn](parametric_agn.md) · [qsogen_integration](qsogen_integration.md) · [information_gain_design](information_gain_design.md) |
 | **Paused** | [stiffness_remedy_design](stiffness_remedy_design.md) (capped step, retry, funnel, 3 × 3 scene) · [12_17_plan](12_17_plan.md) and [nrpt_m3](nrpt_m3.md) (M3 metric) · [nrpt_readiness](nrpt_readiness.md) (warmup check) · [qso_mock_cold_slow_mode](qso_mock_cold_slow_mode.md) with its two scripts |
 | **Not started** | [18_12_emulator_rework_plan](18_12_emulator_rework_plan.md) · [jax_upgrade](jax_upgrade.md) · [ideas](ideas.md) · [ideas_nov26](ideas_nov26.md) |

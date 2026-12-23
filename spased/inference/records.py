@@ -12,7 +12,7 @@ rounds) goes to a new stream. ``/blobs/<name>/<field>``: one-off arrays (snapsho
 
 Resume is duplicate-free: :meth:`RecordStore.counts` (rows per stream) is saved in the checkpoint after
 :meth:`RecordStore.flush`; :meth:`RecordStore.truncate` drops rows written after it (a crash between a flush and
-the checkpoint), and blobs not listed in it.
+the checkpoint), and blobs not listed in it, and stops when rows it counted are missing.
 
 :class:`MemoryRecords` has the same interface in memory (runs without a checkpoint path: tests, short calls).
 """
@@ -21,6 +21,8 @@ import json
 import os
 
 import numpy as np
+
+from .errors import SamplerStop
 
 __all__ = ["RecordStore", "MemoryRecords", "open_records"]
 
@@ -63,6 +65,15 @@ class _Buffered:
         for k, v in row.items():
             b[k].append(_as_array(v))
 
+    def _require(self, counts):
+        """Refuse to continue when rows or blobs that ``counts`` (a checkpoint's) lists are missing."""
+        have = self.counts()
+        short = [f"{k} ({have.get(k, 0)} of {int(n)})" for k, n in sorted(counts.items()) if have.get(k, 0) < int(n)]
+        if short:
+            raise SamplerStop(f"records: {self.path or 'in memory'} lacks rows the checkpoint counted: {', '.join(short[:6])}"
+                              f"{' ...' if len(short) > 6 else ''}. Put the run's own records file back beside the "
+                              "checkpoint (both are needed), or start the run again")
+
 
 class MemoryRecords(_Buffered):
     """In-memory records with the :class:`RecordStore` interface."""
@@ -91,6 +102,7 @@ class MemoryRecords(_Buffered):
 
     def truncate(self, counts):
         self.flush()
+        self._require(counts)
         for s in list(self._data):
             n = counts.get(s, 0)
             if n == 0:
@@ -203,9 +215,10 @@ class RecordStore(_Buffered):
 
     def truncate(self, counts):
         """Keep the first ``counts[stream]`` rows of every stream (streams not listed are removed) and the blobs
-        listed (``"blob:<name>"``)."""
+        listed (``"blob:<name>"``). Rows or blobs listed but missing are an error, and nothing is changed."""
         self._buf = {}
         self._fields = {}
+        self._require(counts)
         if not os.path.exists(self.path):
             return
         with _h5py().File(self.path, "a") as f:

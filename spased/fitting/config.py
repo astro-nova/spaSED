@@ -143,10 +143,12 @@ class InferenceConfig:
         return cls({}, seed=seed, source="default")
 
     @classmethod
-    def load(cls, path, seed=0):
+    def load(cls, path, seed=None):
+        """A user YAML overriding the default, or a file written by :meth:`save`. ``seed``: default the file's, else 0."""
         with open(path) as f:
             data = _yaml().safe_load(f) or {}
-        return cls(data, seed=seed, source=os.path.abspath(path))
+        saved = data.pop("seed", 0)
+        return cls(data, seed=saved if seed is None else seed, source=os.path.abspath(path))
 
     @classmethod
     def from_dict(cls, data, seed=0, source="dict"):

@@ -246,6 +246,24 @@ def test_one_zone_model_and_lift_map_the_source_total(tmp_path, monkeypatch):
     np.testing.assert_allclose(np.log10(np.sum(10.0 ** got["log_lagn_5500"])), 10.5, atol=1e-9)
 
 
+def test_a_source_starts_at_its_configured_centre(tmp_path, monkeypatch):
+    """A lifted start keeps the source's configured centre, whatever state the model holds by then; it is part of stage
+    3's identity."""
+    from types import SimpleNamespace
+    from spased.fitting.integrated import one_zone_model
+    from spased.fitting.stages import _configured_values
+    model_a, _, _, sm = _agn_models(tmp_path, monkeypatch)
+    integ = SimpleNamespace(model1=one_zone_model(model_a, sm)[0])
+    moved = model_a.theta.copy()
+    moved[model_a.theta_index["log_lagn_5500_xc"]] = 1.3
+    model_a.set_parameters(moved)
+    got = _configured_values(model_a, "dynesty_best_fit", integ, None)
+    assert {k: float(v[0]) for k, v in got.items()} == {"log_lagn_5500_yc": 1.0, "log_lagn_5500_xc": 1.0}
+    assert list(_configured_values(model_a, "dynesty_best_fit", integ, {"log_lagn_5500_yc": 1.1})) == ["log_lagn_5500_xc"]
+    assert set(_configured_values(model_a, "configured", None, None)) == set(model_a.layout.free_names)
+    assert _configured_values(model_a, "custom", None, None) == {}
+
+
 def test_fit_amplitudes_refines_the_source_total_and_centre(tmp_path, monkeypatch):
     """Stage 3's refinement includes a parametric source's free parameters by default (review 2026-11-24): from
     a displaced, fainter start it recovers the total and centre that generated noise-free images."""

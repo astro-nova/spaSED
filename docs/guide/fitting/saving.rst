@@ -19,6 +19,12 @@ checkpoint (``nrpt.pkl``: only what continues the run), its records
 the state at the freeze (``frozen.pkl``), and ``04_warmup.h5`` /
 ``05_fit.h5``. The resolved settings are in ``science.resolved.yaml``,
 ``inference.resolved.yaml`` and ``execution.resolved.yaml``.
+``InferenceConfig.load`` reads ``inference.resolved.yaml`` back, seed included.
+
+Copy a run with both files, checkpoint and records: spaSED refuses to continue
+a run whose records are missing. A result keeps describing the sweeps it was
+made from. If you extend the run, the earlier result still returns its own
+samples.
 
 Pass ``rerun=True`` to a stage to repeat it deliberately; the previous run is
 archived under ``revisions/`` from that stage onward. ``fit(adapted,

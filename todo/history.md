@@ -9422,6 +9422,21 @@ keys: source=agn,mock-galaxy · approach=priors,nrpt,metric · kind=decision,cod
 - [observed, local, 3 × 3 mock galaxy, real driver, `n_metrics` 3 against 1, three seeds each, about 1,000 sweeps] Groups form at every slot by round 7. Means within 0.22 sd and widths within 12% of the 16,384-sweep run in both. Round trips
   4, 4, 7 with three metrics and 8, 8, 4 with one: no gain on this scene, which has no front.
 
+### 2026-12-23 · Library review by GPT Astra (global-fields at 062c13e); correctness findings checked in the code
+keys: approach=pipeline,diagnostics,nrpt · kind=review
+
+- [review] Forward model and pipeline strong; sampler evidence encouraging but validation outstanding; not ready for general release. 34 targeted CPU tests passed; the end-to-end workflow test exceeded 5 minutes.
+- [review, findings] Parameter order missing from the fingerprint; `method="configured"` reuses old start values; delayed-tau ages and SFRs reported for `ExponentialSFH` (1.560 against 2.157 Gyr at tage 3, tau 1);
+  a checkpoint without its records file resumes and ends "done" (10 of 30 sweeps); `FitResult.samples()` reads a later extension; NaNs dropped before the autocorrelation check (ESS 572 from the 512 valid values);
+  `InferenceConfig.save` / `load` do not round-trip; built-in Quantity objects may not pickle; a new backend cannot add settings; `agn_host_arms.py` reloads finished stages without checking the set-up.
+- [checked by reading the code, nothing run] All of these have the stated cause; that built-in Quantity objects fail to pickle was not rerun. The AGN script's uncommitted version still has its shortcut.
+- [added to the review] (1) The default start method has the second problem too: a point source keeps its configured centre, which no fingerprint holds. (2) Changing the model fingerprint would archive every saved stage and run
+  on the next call and stop dev checkpoints from resuming, so the order must be compared separately. (3) The spectrum caps tage at the age of the universe, the reported age does not (no effect while the prior stops there).
+- [reading] The recent mock results do not depend on these: they use a delayed-tau SFH, and the dev driver, which keeps its records in the checkpoint.
+- [review, on the sampler] "Reliable on the mock galaxy" is too broad: the dev sampler reproduces the selected summaries at 18 × 18 and matches references on smaller scenes. That run also changed the minimum warmup round, so the
+  gain is not all from log coordinates. Keep three metrics experimental. Validate the public workflow with its own defaults before release; SBC as a release milestone. No new sampler direction until the current tests resolve.
+- [proposed] Work list, order and fixes: [library_fixes.md](library_fixes.md). Nothing started.
+
 ### 2026-12-23 · AGN host test moved to the two-component quasar with binned SFH; dynesty on the emulator, side by side
 keys: source=agn,mock-qso,toy · approach=nrpt,forward-model,priors,nested-sampling,initialization · kind=decision,code,result
 
@@ -9437,3 +9452,15 @@ keys: source=agn,mock-qso,toy · approach=nrpt,forward-model,priors,nested-sampl
 - [observed, stand-in, 6 seeds] dynesty itself is not converged there: ln Z -22.7 to -26.8 one at a time, -22.3 to -24.6 side by side, quoted error 0.2. The best ln L differs by at most 2 between seeds. It only supplies the start; do not read its corner plot
   as a posterior.
 - [open] Whether the second set-up the user described differs from this one in its SFH (delayed tau) or in how the light is scattered.
+
+### 2026-12-23 · Saved results and configuration fixed after the library review; no user-written samplers
+keys: approach=pipeline,nrpt,initialization · kind=code,decision,correction
+
+- [code] Stage 1 compares the order of the free parameters, stage 3 the `init` values it starts from (all for `method="configured"`, a point source's centre for a start lifted from the integrated fit). The model fingerprint is unchanged,
+  and results saved before today are still loaded when order and start values match.
+- [correction] of the default start (not in the review): `lift` keeps the model's current values, so calling stage 3 again in one session started a point source at the previous best fit, not at its configured centre. Starts given a centre by
+  `custom_init_map` (the AGN host script) were not affected.
+- [code] A checkpoint whose records are missing or short is refused, and nothing is changed. A `FitResult` returns the sweeps it was made from after an extension, and refuses a run cut short or restarted (hash of its V trace).
+  `InferenceConfig.load` reads a saved file back with its seed.
+- [decision, user] Users are not encouraged to write their own sampler: no settings hook, example or guide for it.
+- [design, user's idea; proposed] Ages, SFRs and light-weighted ages for any SFH as methods of `SSPStars`, from the mass per SSP age or bin that the spectrum uses: [library_fixes.md](library_fixes.md), B1.

@@ -204,6 +204,11 @@ def _saved(workdir, stage, run=None):
         return None
 
 
+def _parameter_order(result):
+    """The free parameters of a saved stage-1 result in ``theta`` order (the fingerprint of the model sorts them)."""
+    return list(result._model.layout.free_names)
+
+
 def _reuse(workdir, stage, inputs, label):
     """The saved result of ``stage`` (1-3) when its inputs match (finished or resumable), else None after
     archiving it and every later stage."""
@@ -214,6 +219,8 @@ def _reuse(workdir, stage, inputs, label):
         return old
     a, b = old.inputs.get("parts"), inputs.get("parts")
     if a and b:
+        if stage == 1:                            # not among the parts saved before 2026-12-23
+            a = {"parameter order": fingerprint(_parameter_order(old)), **a}
         diff = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
         label = f"{label}: changed {', '.join(diff[:12])}{' ...' if len(diff) > 12 else ''}"
     _archive(workdir, range(stage, 4), note=f"Stage {stage} inputs changed ({label}); a new revision starts here.")
@@ -265,7 +272,8 @@ def _stage1_parts(model, observations, choice, cfg):
                   "wavelength trimming": fingerprint(bool(getattr(model, "trim_wavelengths", True))),
                   "emulator choice": fingerprint(choice),
                   "emulator settings": fingerprint(_section(cfg, "emulator")),
-                  "integrated error floor": fingerprint(cfg.science.integrated_error_floor)})
+                  "integrated error floor": fingerprint(cfg.science.integrated_error_floor),
+                  "parameter order": fingerprint(list(model.layout.free_names))})
     for o in observations:
         parts[f"band {o.filter_name}"] = observations_fingerprint([o])
     return parts
@@ -381,15 +389,20 @@ def prepare_model(observations, *, model, emulator, workdir=None, config=None, r
         else os.path.abspath(str(emulator))
     model_fp = _model_inputs_fingerprint(model, prepared)
     settings_fp = fingerprint(_section(cfg, "emulator"))
-    inputs = {"fingerprint": fingerprint(model_fp, choice, _section(cfg, "emulator"),
-                                         cfg.science.integrated_error_floor),
+    order = list(model.layout.free_names)         # what the entries of every saved theta mean
+    without_order = fingerprint(model_fp, choice, _section(cfg, "emulator"), cfg.science.integrated_error_floor)
+    inputs = {"fingerprint": fingerprint(without_order, order),
               "emulator_choice": choice,
               "base": fingerprint(model_fp, cfg.science.integrated_error_floor),
               "emulator_build_settings": settings_fp if choice == "build" else None,
               "parts": _stage1_parts(model, prepared, choice, cfg)}
     if rerun:
         _archive(workdir, range(1, 4), note="Rerun of stage 1 requested.")
-    elif (previous is not None and previous.inputs.get("fingerprint") != inputs["fingerprint"]
+    elif previous is None or _parameter_order(previous) != order:
+        pass                                      # a stored theta would be read with the wrong parameters
+    elif previous.inputs.get("fingerprint") == without_order:
+        inputs["fingerprint"] = without_order     # saved before 2026-12-23, same order: it and its runs keep their identity
+    elif (previous.inputs.get("fingerprint") != inputs["fingerprint"]
           and previous.inputs.get("base") == inputs["base"]
           and _same_emulator(previous.inputs, choice, settings_fp)):
         print(f"[1/{N_STAGES}] the emulator is given differently but is the same (contents / build settings): "
@@ -675,6 +688,22 @@ def _apply_init_map(model, theta, custom_init_map):
     return np.asarray(lay.pack(params), float)
 
 
+def _configured_values(model, method, integrated_result, custom_init_map):
+    """``{name: init value}`` of the free parameters that start at their configured ``init``: all of them for
+    ``method="configured"``, those without a one-zone value (a parametric source's centre or shape) for a start
+    lifted from the integrated fit, none for custom values. Parameters in ``custom_init_map`` are left out."""
+    lay = model.layout
+    names = [n for n in lay.free_names if n not in (custom_init_map or ())]
+    if method == "custom":
+        names = []
+    elif method != "configured":
+        lay1 = integrated_result.model1.layout
+        lifted = {*lay1.names, *lay1.derived_names, *(s.luminosity for s in lay.derived)}
+        names = [n for n in names if n not in lifted]
+    init = np.asarray(model.initial_theta, float)
+    return {n: init[model.theta_index[n]] for n in names}
+
+
 def initialize_model(model_result, integrated_result=None, *, method="dynesty_best_fit", init_values=None,
                      custom_init_map=None, refine="all", refine_fields=None, config=None, rerun=False):
     """Stage 3: the starting state(s) of the sampler, with their provenance.
@@ -746,13 +775,21 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
         extra.append(("refine_fields", sorted(refine_fields)))
     if refine in ("joint", "all"):
         extra.append(("refine", refine))
-    inputs = {"fingerprint": fingerprint(
+    without_init = fingerprint(
         model_result.inputs["fingerprint"],
         None if integrated_result is None else integrated_result.inputs["fingerprint"],
-        method, vals, do_refine, _section(cfg, "initialization"), cfg.seed, *extra)}
+        method, vals, do_refine, _section(cfg, "initialization"), cfg.seed, *extra)
+    configured = _configured_values(model, method, integrated_result, custom_init_map)
+    inputs = {"fingerprint": fingerprint(without_init, configured) if configured else without_init}
     if rerun:
         _archive(workdir, range(3, 4), note="Rerun of stage 3 requested.")
-    old = _reuse(workdir, 3, inputs, "method, initial values or refinement")
+    elif configured:                              # a result saved before 2026-12-23 keeps its identity if it started there
+        previous = _saved(workdir, 3)
+        if previous is not None and previous.inputs.get("fingerprint") == without_init and all(
+                np.allclose(previous.original[:, model.theta_index[n]], v, rtol=1e-6, atol=1e-9)
+                for n, v in configured.items()):
+            inputs["fingerprint"] = without_init
+    old = _reuse(workdir, 3, inputs, "method, starting values or refinement")
     if old is not None and old.execution_finished:
         old.config, old._model_result = cfg, model_result
         print(f"[3/{N_STAGES}] the saved stage-3 result matches these inputs: loaded")
@@ -777,9 +814,12 @@ def initialize_model(model_result, integrated_result=None, *, method="dynesty_be
         originals = [_custom_theta(model, v) for v in vals]
         selection.update(n_supplied=len(vals))
     else:
-        th = np.asarray(model.initial_theta, float)
+        th = np.array(model.initial_theta, float)
         _validate_model_values(model)
         originals = [th]
+    for th in originals:                          # lift() keeps the model's current values, which an earlier call has moved
+        for n, v in configured.items():
+            th[model.theta_index[n]] = v
     if custom_init_map is not None:
         originals = [_apply_init_map(model, th, custom_init_map) for th in originals]
         selection.update(custom_init_map=sorted(custom_init_map))
@@ -1102,7 +1142,7 @@ def fit(warmup_result, *, n_production=None, config=None, rerun=False):
                   "status": out["status"]}
     res = FitResult(workdir, cfg, mr, run, backend.name, warmup_result.quantity_names, rows, diag, emu_check,
                     production, status="finished" if finished else "stopped", inputs=inputs,
-                    timing={"seconds": time.time() - budget.t0})
+                    timing={"seconds": time.time() - budget.t0}, sample_digest=None if ss is None else ss.digest())
     bad = unresolved(rows)
     if not finished:
         res.check("production", None, f"stopped ({out['status']})")
