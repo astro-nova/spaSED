@@ -27,7 +27,7 @@ import numpy as np
 from .errors import SamplerStop
 
 __all__ = ["Target", "make_target", "scene_target", "scene_reference", "collective_directions",
-           "collective_matrix", "summaries", "summary_names", "physical_space", "quantities"]
+           "collective_matrix", "summaries", "summary_names", "physical_space", "quantities", "scene_log_coordinates"]
 
 
 class Target(dict):
@@ -37,7 +37,7 @@ class Target(dict):
 
     _KEYS = ("V_theta", "log_reference", "sample_reference", "lo", "hi", "ndim", "names", "collective",
              "metric_parts", "shear", "summary_matrix", "summary_names", "quantity_fn", "quantity_names",
-             "fingerprint", "fingerprint_parts", "reference", "extras")
+             "fingerprint", "fingerprint_parts", "reference", "extras", "log_coordinates")
 
     def __getattr__(self, name):
         if name in Target._KEYS:
@@ -138,11 +138,36 @@ def quantities(target, theta):
     return None if fn is None else np.asarray(fn(np.atleast_2d(np.asarray(theta, np.float64))), np.float64)
 
 
-def physical_space(target, shear=False):
+def scene_log_coordinates(model, sps):
+    """``{"names", "idx"}``: the free parameters whose component asks for log sampling (``Parameter.coordinate``) and
+    their theta indices, or None. A lower prior bound at or below zero is refused by name."""
+    declared = getattr(sps, "sampling_coordinates", dict)()
+    names = [n for n, kind in declared.items() if kind == "log" and n in model.theta_index]
+    if not names:
+        return None
+    lo = np.asarray(model.layout.bounds()[0], float)
+    all_idx = np.arange(model.ndim)
+    idx = [all_idx[model.theta_index[n]].reshape(-1) for n in names]
+    for n, i in zip(names, idx):
+        if not np.all(lo[i] > 0):
+            raise ValueError(f"Parameter '{n}' is declared coordinate=\"log\" but its prior reaches "
+                             f"{float(np.min(lo[i])):g}; give the prior a lower bound above zero, or run with "
+                             "coordinates=\"physical\"")
+    return {"names": names, "idx": np.concatenate(idx)}
+
+
+def physical_space(target, shear=False, coordinates="physical"):
     """The target's physical space for :mod:`spased.inference.physical_kernel` (cached on the target), with or
-    without the luminosity shear of its declared amplitudes."""
+    without the luminosity shear of its declared amplitudes. ``coordinates="declared"``: the parameters in
+    ``target["log_coordinates"]`` are sampled in their logarithm (exact Jacobian; the same density)."""
     from . import physical_kernel as pk
-    key = ("space", bool(shear))
+    log = coordinates == "declared"
+    if log and target.get("log_coordinates_error"):
+        raise ValueError(target["log_coordinates_error"])
+    if log and target.get("log_coordinates") is None:
+        raise ValueError("coordinates='declared': no free parameter of this target declares a sampling coordinate "
+                         "(Parameter(..., coordinate=\"log\") in its component); use coordinates='physical'")
+    key = ("space", bool(shear), "log") if log else ("space", bool(shear))
     cache = target.setdefault("_compiled", {})
     if key not in cache:
         if shear and target.get("shear") is None:
@@ -150,7 +175,8 @@ def physical_space(target, shear=False):
         cache[key] = pk.make_space(target["log_reference"], target["V_theta"], target["lo"], target["hi"],
                                    target["ndim"], metric_parts=target.get("metric_parts"),
                                    collective=target.get("collective"),
-                                   shear=target.get("shear") if shear else None)
+                                   shear=target.get("shear") if shear else None,
+                                   log_idx=target["log_coordinates"]["idx"] if log else None)
     return cache[key]
 
 
@@ -385,6 +411,10 @@ def scene_target(model, observations, reference_theta, *, tempered_continuity=()
                       fingerprint=fp, fingerprint_parts=fp_parts, reference=ref_desc,
                       extras={"theta_ref": theta_ref.copy(), "tempered_continuity": tempered,
                               "seconds": time.time() - t0})
+    try:
+        tgt["log_coordinates"] = scene_log_coordinates(model, sps)
+    except ValueError as err:                       # only a run that asks for them needs them
+        tgt["log_coordinates"], tgt["log_coordinates_error"] = None, str(err)
     if verbose:
         print(f"[target] ndim {model.ndim}; galaxy-wide directions {tgt['collective']['names']}; regional summaries "
               f"{len(snames)}; quantities {qnames or 'none'}; built in {time.time() - t0:.0f} s")

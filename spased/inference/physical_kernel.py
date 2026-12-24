@@ -1,8 +1,8 @@
 """
 physical_kernel.py -- reflective HMC in physical coordinates (the pipeline's copy).
 
-Copied from ``spased.dev.physical_kernel`` (2026-12-17), numerics unchanged; the development copy stays the place for
-experiments.
+Copied from ``spased.dev.physical_kernel`` (2026-12-17; log coordinates 2026-12-23); the development copy stays the place
+for experiments. Not copied: the retry kernel and its diagnostics (paused).
 
 Design and status: ``todo/physical_kernel.md``. Driver-agnostic building blocks: a sampler (the standalone SMC in
 ``spased.dev.smc_mutation``, or the NRPT driver :mod:`spased.inference.nrpt`) supplies the samples its metric is built from and
@@ -51,7 +51,7 @@ from .errors import SamplerStop
 
 __all__ = ["make_space", "shear_offset", "to_w", "to_theta", "reflect_drift", "affine_reflect_drift", "dense_ops",
            "continuity_dense", "affine_dense_covariance", "build_affine_metric", "make_affine_kernel",
-           "scene_shear", "energy_divergent", "shear_strength", "KERNEL_VERSION"]
+           "scene_shear", "energy_divergent", "shear_strength", "log_jacobian", "KERNEL_VERSION"]
 
 KERNEL_VERSION = "2026-11-25a"     # + optional lockstep filling (fill=True); the default kernel unchanged
 
@@ -64,7 +64,7 @@ _BATCH = 1024              # host batch for mapping samples into w (memory only)
 # the space and the luminosity shear
 # ---------------------------------------------------------------------------
 
-def make_space(log_q, V, lo, hi, ndim, metric_parts=None, collective=None, shear=None):
+def make_space(log_q, V, lo, hi, ndim, metric_parts=None, collective=None, shear=None, log_idx=None):
     """The physical space of a target.
 
     ``log_q(theta)``, ``V(theta)``: JAX functions of one state (density ``log q + beta V``). ``lo``, ``hi``: the
@@ -72,7 +72,12 @@ def make_space(log_q, V, lo, hi, ndim, metric_parts=None, collective=None, shear
     "weighted_predictions": theta -> flat sqrt(w) * prediction or None}``. ``collective``: ``{"names",
     "directions" (k, ndim)}``. ``shear``: None or ``{"idx": theta indices of the amplitude entries, "x_d": their
     fixed values, "g": theta -> offsets (len(idx),), "names": optional}``; ``g`` is always called with every mapped
-    amplitude at ``x_d`` (:func:`shear_offset`), whatever it does with them."""
+    amplitude at ``x_d`` (:func:`shear_offset`), whatever it does with them.
+
+    ``log_idx`` (2026-12-22): theta indices sampled in their logarithm, ``w[i] = ln theta[i]`` (declared by the
+    components, ``Parameter.coordinate``). The density in w is that of theta times the Jacobian prod theta[i]
+    (:func:`log_jacobian`), so the target, its prior included, is unchanged. The walls stay axis-aligned. Not
+    together with a shear."""
     dtype = _float_dtype()
     d = int(ndim)
     lo, hi = np.asarray(lo, float).reshape(-1), np.asarray(hi, float).reshape(-1)
@@ -97,6 +102,18 @@ def make_space(log_q, V, lo, hi, ndim, metric_parts=None, collective=None, shear
         sh = {"idx": idx, "x_d": x_d, "g": shear["g"], "names": names, "sizes": sizes,
               "idx_j": jnp.asarray(idx, jnp.int32), "x_d_j": jnp.asarray(x_d, dtype),
               "lo_a": jnp.asarray(lo[idx], dtype), "hi_a": jnp.asarray(hi[idx], dtype)}
+    lg = None
+    if log_idx is not None and len(log_idx):
+        idx = np.asarray(log_idx, int).reshape(-1)
+        if shear is not None:
+            raise ValueError("make_space: log coordinates together with a shear are not supported")
+        if len(np.unique(idx)) != idx.size or np.any((idx < 0) | (idx >= d)):
+            raise ValueError("make_space: log_idx must be distinct theta indices")
+        if np.any(lo[idx] <= 0):
+            raise ValueError(f"make_space: log coordinates need a lower bound above zero (entries "
+                             f"{idx[lo[idx] <= 0].tolist()})")
+        lo_w[idx], hi_w[idx] = np.log(lo[idx]), np.log(hi[idx])
+        lg = {"idx": idx}
     if collective is not None:
         D = np.asarray(collective["directions"], np.float64)
         if D.ndim != 2 or D.shape[1] != d:
@@ -105,7 +122,7 @@ def make_space(log_q, V, lo, hi, ndim, metric_parts=None, collective=None, shear
     return {"log_q": log_q, "V": V, "ndim": d,
             "lo": jnp.asarray(lo, dtype), "hi": jnp.asarray(hi, dtype),
             "lo_w": jnp.asarray(lo_w, dtype), "hi_w": jnp.asarray(hi_w, dtype),
-            "metric_parts": metric_parts or {}, "collective": collective, "shear": sh, "_compiled": {}}
+            "metric_parts": metric_parts or {}, "collective": collective, "shear": sh, "log": lg, "_compiled": {}}
 
 
 def shear_offset(space, x):
@@ -123,6 +140,9 @@ def _scaled_offset(space, x, s):
 def to_w(space, theta, s=None):
     """Physical theta -> the kernel's coordinates w (identity without a shear); ``s``: the per-entry strength
     (None: the full shear)."""
+    if space.get("log") is not None:
+        i = space["log"]["idx"]
+        return theta.at[i].set(jnp.log(theta[i]))
     if space["shear"] is None:
         return theta
     return theta.at[space["shear"]["idx_j"]].add(_scaled_offset(space, theta, s))
@@ -130,9 +150,17 @@ def to_w(space, theta, s=None):
 
 def to_theta(space, w, s=None):
     """w -> physical theta (the exact inverse of :func:`to_w` with the same ``s``)."""
+    if space.get("log") is not None:
+        i = space["log"]["idx"]
+        return w.at[i].set(jnp.exp(w[i]))
     if space["shear"] is None:
         return w
     return w.at[space["shear"]["idx_j"]].add(-_scaled_offset(space, w, s))
+
+
+def log_jacobian(space, w):
+    """ln |d theta / d w|: the sum of the log coordinates (0 for the identity and the shear)."""
+    return 0.0 if space.get("log") is None else jnp.sum(w[space["log"]["idx"]])
 
 
 def _cached(space, key, make):
@@ -145,6 +173,11 @@ def _cached(space, key, make):
 def _map_to_w(space, theta, s=None):
     """``(n, ndim)`` theta -> w on the device in batches (float64 on return); ``s`` the shear strength."""
     TH = np.asarray(theta, np.float64)
+    if space.get("log") is not None:
+        i = space["log"]["idx"]
+        TH = TH.copy()
+        TH[:, i] = np.log(TH[:, i])
+        return TH
     if space["shear"] is None:
         return TH
     dtype = _float_dtype()
@@ -368,7 +401,8 @@ def build_affine_metric(space, theta, weights, beta, max_ndim=None, kind="affine
     c = W @ X
     sh = space["shear"]
     s_j = None if strength is None else jnp.asarray(strength, dtype)
-    theta_c = (c if sh is None else
+    mapped = sh is not None or space.get("log") is not None
+    theta_c = (c if not mapped else
                np.asarray(_cached(space, "to_theta_s", lambda: jax.jit(lambda w, s_: to_theta(space, w, s_)))(
                    jnp.asarray(c, dtype), s_j), np.float64))
     H0 = continuity_dense(space["metric_parts"], d, beta)
@@ -378,10 +412,11 @@ def build_affine_metric(space, theta, weights, beta, max_ndim=None, kind="affine
                        np.float64).reshape(-1, d)
         H0 = H0 + float(beta) * (J.T @ J)
     info_shear = None
-    if sh is not None:
+    if mapped:
         T = np.asarray(_cached(space, "to_theta_jac_s", lambda: jax.jit(jax.jacfwd(
             lambda w, s_: to_theta(space, w, s_))))(jnp.asarray(c, dtype), s_j), np.float64)
         H0 = T.T @ H0 @ T
+    if sh is not None:
         off = T[sh["idx"]] - np.eye(d)[sh["idx"]]
         info_shear = {"names": sh["names"], "n_entries": int(len(sh["idx"])),
                       "jacobian_offdiag_norm": float(np.linalg.norm(off))}
@@ -555,7 +590,7 @@ def make_affine_kernel(space, div_thr=1000.0, max_collisions=None, per_chain_met
     ops_fn = dense_ops if ops_fn is None else ops_fn
     V, log_q = space["V"], space["log_q"]
     lo, hi, lo_w, hi_w = space["lo"], space["hi"], space["lo_w"], space["hi_w"]
-    sh = space["shear"]
+    sh, lg = space["shear"], space.get("log")
 
     def recover(w, s_):
         """theta at w (walled coordinates guard-clipped) and whether an amplitude left its box."""
@@ -570,9 +605,11 @@ def make_affine_kernel(space, div_thr=1000.0, max_collisions=None, per_chain_met
         s_ = third if (strength_arg and sh is not None) else None
 
         def f(z):
-            th, out = recover(c + ops["apply"](z), s_)
+            w = c + ops["apply"](z)
+            th, out = recover(w, s_)
             th = jnp.clip(th, lo, hi)                         # float rounding guard (and rejected states)
-            return log_q(th) + b * V(th), out
+            lp = log_q(th) + b * V(th)
+            return (lp if lg is None else lp + log_jacobian(space, jnp.clip(w, lo_w, hi_w))), out
 
         vg = jax.value_and_grad(f, has_aux=True)
         w0 = to_w(space, theta, s_)
@@ -623,9 +660,11 @@ def make_affine_kernel(space, div_thr=1000.0, max_collisions=None, per_chain_met
         s_ = third if (strength_arg and sh is not None) else None
 
         def f(z):
-            th, out = recover(c + ops["apply"](z), s_)
+            w = c + ops["apply"](z)
+            th, out = recover(w, s_)
             th = jnp.clip(th, lo, hi)
-            return log_q(th) + b * V(th), out
+            lp = log_q(th) + b * V(th)
+            return (lp if lg is None else lp + log_jacobian(space, jnp.clip(w, lo_w, hi_w))), out
 
         vg = jax.value_and_grad(f, has_aux=True)
         w0 = to_w(space, theta, s_)

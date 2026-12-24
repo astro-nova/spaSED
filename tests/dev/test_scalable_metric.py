@@ -25,6 +25,7 @@ import jax.numpy as jnp
 
 from spased.dev import physical_kernel as pk
 from spased.dev import scalable_metric as sm
+from spased.inference import scalable_metric as pipeline_sm
 from spased.dev.jax_smc2 import SMCStop
 
 NY, NX, NF = 4, 6, 3
@@ -717,6 +718,9 @@ def test_adaptive_strength_stage_replays_exactly_from_its_stored_strength(tmp_pa
 # column gave 0/0 = NaN and the solve silently returned its start for every column)
 # ---------------------------------------------------------------------------------------------------------------------
 
+BOTH_COPIES = pytest.mark.parametrize("sm", [sm, pipeline_sm], ids=["dev", "pipeline"])
+
+
 def _pcg_problem(h):
     H = jnp.asarray(np.diag(h), jnp.float32)
     Dop = lambda X: H @ X
@@ -727,7 +731,8 @@ def _pcg_problem(h):
     return H, Dop, Mop, mu
 
 
-def test_block_pcg_with_converged_and_zero_columns_solves_the_rest():
+@BOTH_COPIES
+def test_block_pcg_with_converged_and_zero_columns_solves_the_rest(sm):
     h = np.array([2.0, 4.0, 8.0, 16.0])                       # powers of two: one-step convergence is exact
     H, Dop, Mop, mu = _pcg_problem(h)
     B = np.zeros((4, 4))
@@ -747,7 +752,8 @@ def test_block_pcg_with_converged_and_zero_columns_solves_the_rest():
     assert np.isfinite(rep["kappa_ritz"]) and rep["mu_final"] <= 1e-5 * rep["mu_candidate_estimate"]
 
 
-def test_block_pcg_with_every_column_converged_returns_the_start_without_iterating():
+@BOTH_COPIES
+def test_block_pcg_with_every_column_converged_returns_the_start_without_iterating(sm):
     h = np.array([2.0, 4.0, 8.0])
     H, Dop, Mop, mu = _pcg_problem(h)
     U0 = np.array([[0.5, 0.0], [0.0, 0.25], [0.0, 0.0]])
@@ -757,7 +763,8 @@ def test_block_pcg_with_every_column_converged_returns_the_start_without_iterati
     np.testing.assert_array_equal(np.asarray(U), U0)
 
 
-def test_block_pcg_stops_on_persistent_nonpositive_curvature_and_keeps_the_start():
+@BOTH_COPIES
+def test_block_pcg_stops_on_persistent_nonpositive_curvature_and_keeps_the_start(sm):
     h = np.array([1.0, -1.0])                                  # not positive definite: p^T H p = 0 along (1, 1)
     H, Dop, Mop, mu = _pcg_problem(h)
     B = jnp.asarray([[1.0], [1.0]], jnp.float32)

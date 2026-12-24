@@ -39,6 +39,11 @@ kernel, then run many chains at β = 1 from its cold states, kernel frozen, no s
   log age, and log age with three metrics ([script](../scripts/agn_host_arms.py); `--check` first). Gaussian dust prior; scattered light behind
   `dust2`; shared-parameter emulator. `figures/gains.png` separates what each change added. The 3-bin SFH is `--sfh saved`.
 
+- **New, a cause and a cure, Mac only [observed]:** the tight direction is constant light, curved in log mass. Sampling the summed light of 3 × 3 patches
+  gives 15.5 ± 0.5 and 16.2 ± 0.7% below 2.2 Gyr on the full quasar from two starts, with one metric and no ladder ([summary](23_12_play.md)).
+  No clear gain on a TNG-sized scene with five maps.
+  **[proposed]** The same AGN host ladder with it: [agn_host_light.py](../scripts/agn_host_light.py).
+
 | AGN host | Next |
 |---|---|
 | Three metrics give more round trips per hour | Repeat from a second start; then three metrics in both phases |
@@ -62,7 +67,7 @@ Today's sampler ("linear") against the change ("log"), same seeds, stop at the f
 | 4 | Mock quasar, then TNG and the corrected AGN host | None: independent starts | As rung 3, within 10 h | Quasar: two starts agree **[observed 2026-12-23]**, low `tau` under-sampled (active question). TNG: its set-up needs porting first, with a separate agent (user, 2026-12-23) |
 
 **Dev against public.** These results are the dev sampler's. The public one has the 32-sweep minimum for warmup rounds, which stopped the
-ladder from collapsing in all 12 log runs, but not log sampling.
+ladder from collapsing in all 12 log runs, and since 2026-12-23 log sampling, off by default (`sampler.nrpt.coordinates: declared` turns it on).
 
 **M3 gives no gain at 18 × 18. [observed 2026-12-22]** The slow quantities are `tau` and the mean age, which M1 already covers. It is still
 decided on TNG, where there may be more gradients (user). Step rules reopen if failed cold moves return.
@@ -75,7 +80,8 @@ decided on TNG, where there may be more gradients (user). Step rules reopen if f
 - **Softened log for age: [proposed]** sample ln(tage + 1 Gyr), 1 Gyr being its continuity width. Log age ties `tau` to every pixel; this mixes
   `tau` and the mean age 1.4–4× faster on the faint mock, the same as log on the bright one. Now a test-only patch.
 - **Shared parameters once per step:** in dev, same numbers. Mac, on top of the faster gradient: ~10× on the mock quasar, no gain on TNG's five maps
-  **[observed 2026-12-23]**. One emulator for every image (user). Next: `scripts/bench_fast_emulator.py` on the server ([ideas](ideas.md)).
+  **[observed 2026-12-23]**. GPU: 5× on the quasar, but 1.4× slower than the standard one on
+  TNG's five maps, so one emulator for every image (user) is open again. Next **[proposed]**: standard gradient for per-pixel axes ([ideas](ideas.md)).
 - **Different starts for the cold end (user): [proposed]** each cold temperature gets its own refined draw of the integrated fit, not a
   copy of one start. Affects warmup only. No gain expected at 18 × 18, where every temperature forgot its start; test on the
   AGN host, whose answer depended on it, and TNG. `dynesty_dispersed` makes such draws: keep it until then.

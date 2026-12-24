@@ -294,7 +294,7 @@ law, likelihood, prior, swap ratio or stored map is required.
 ### Guard the iterative solve
 
 **Implemented 2026-12-17 in the dev copy** (`_block_pcg` in [scalable_metric.py](../spased/dev/scalable_metric.py),
-tests `test_block_pcg_*`; `spased/inference` still has the unguarded solver). The earlier solver
+tests `test_block_pcg_*`; copied to `spased/inference` 2026-12-23). The earlier solver
 divided by the search curvature and the previous preconditioned residual for **every** column.
 A column whose residual is exactly zero gave 0/0, the NaN entered the accuracy indicator, and the
 solve silently returned its start for all columns. The criterion is a zero *residual*, not a zero

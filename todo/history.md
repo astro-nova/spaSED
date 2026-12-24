@@ -9524,3 +9524,75 @@ keys: source=toy · approach=pipeline,nrpt,hmc · kind=result,code,correction
   rounds of 2 sweeps, so the rung's metric was hardly learned.
 - [code] The test now uses the library's limit (7). It passes on the Mac in 30 s, the whole file in under a minute. It had never got past the first fit: two of its checks on the result tables failed on any DataFrame (fixed).
 - [reading] Fits are not affected: the public default is 7 and the dev runs use 100. `max_collisions: null` is allowed in the configuration and can stall a run in this way.
+
+### 2026-12-23 · Emulator benchmark on the GPU: shared look-up 5x on the mock quasar; the forward slopes alone are slower than the standard emulator
+keys: source=mock-qso,mock-galaxy,tng,agn · approach=emulator · kind=result,correction
+
+- [observed, user-provided, GTX 1080 Ti, `scripts/bench_fast_emulator.py`, likelihood gradient of 16 chains] Standard / forward slopes / shared once / no emulator, ms: mock quasar 8.26 / 10.90 / 1.67 / 1.36; mock galaxy 18 x 18
+  1.67 / 2.11 / 1.41 / 0.81; TNG's five maps 13.48 / 18.76 / 18.80 / 1.87; TNG-like with metallicity shared 13.54 / 18.77 / 19.48, tau 14.21 / 23.73 / 13.15, both 14.27 / 23.71 / 9.69, all but mass 14.76 / 22.39 / 1.80.
+  Working memory: mock quasar 300 / 426 / 18 MB, TNG's five maps 588 / 922 / 922 MB. Gradients agree to 2e-4 of the rms.
+- [reading] "No emulator" is fixed colours times the mass map: the floor when the emulator costs nothing, not the full spectral model and not an option.
+- [correction] The 3-4x of the forward slopes (2026-12-22, Mac) does not hold on the GPU: 0.6-0.8x, with more memory. The script's verdict compares "shared" with "forward"; against the standard emulator, "shared" is 1.4x slower on TNG's
+  five maps and with only metallicity shared. That is beyond the ~10% the user accepted for one emulator on every image: decision reopened.
+- [observed] Building the scene's table in a loop gains nothing on the GPU (tau shared: 13.15 ms with, 11.22 without; equal elsewhere).
+- [observed, AGN host set-up, `agn_host_arms.py --check`] A sweep of 16 chains 1.08 -> 0.59 s (1.8x). [reading] If its gradient gains 5x as the mock quasar's, about 80% of a sweep is now outside the emulator.
+- [proposed] Keep the shared look-up but use the standard gradient for the axes that stay per pixel.
+
+### 2026-12-23 · Log SFH times and the guarded metric solver copied from dev to the pipeline
+keys: approach=pipeline,nrpt,metric · kind=code,decision,result
+
+- [decision, user] Copy the accepted dev modules into the standard pipeline; the dev copies stay.
+- [reading] Accepted, from the history: the guarded block PCG (2026-12-17, reviewed, "port pending") and log tage / tau ("accepted tentatively" 2026-12-22, "stay" 2026-12-23). The 32-sweep minimum round and the
+  clipped priors were already in the pipeline.
+- [code] `spased/inference/scalable_metric.py`: `_block_pcg`, log coordinates. `physical_kernel.py`: `log_idx`, `log_jacobian`. `target.py`: `scene_log_coordinates`. `nrpt.py`: `NRPTSettings.coordinates`, in the configuration
+  `sampler.nrpt.coordinates`. Dev modules unchanged. Not copied: retry kernel, step ceiling, readiness, `n_metrics`, `fast_emulator`, `emulator_init`.
+- [choice of the agent, to confirm] The default stays "physical": adoption needs both real images, and a new default would start new warmups. "physical" is left out of a run's identity, so earlier runs resume and extend.
+- [observed, local CPU] With "declared" the pipeline runs the dev driver's chain and resumes exactly; the end-to-end workflow test also passes with it on (a scratch copy). GPU not run.
+- [observed, local CPU] Suite without `--run-slow`: two failures, neither from this change. `test_scene_structure_on_the_toy_scene` (known) and `test_two_sersic_jax.py::test_fits_match_numpy[True]`, which fails only with JAX held to one
+  thread (chi^2 0.309 worse than numpy's for one image, limit 0.05), with the same number at commit 0073165.
+- [open] What still waits, and for which test: [library_fixes.md](library_fixes.md).
+
+### 2026-12-23 · The tight direction at low tau is constant light: sampling summed light instead of log mass (dev, CPU only)
+keys: source=mock-qso,mock-galaxy,agn · approach=hmc,preconditioning,shear,nrpt · kind=result,design,code
+
+- [observed, 18 × 18 mock, Hessians at 5-14 saved β = 1 states] The step is limited at every state by one direction, curvature 550-1,500 in a metric with the draws' own covariance, the next about 200, the tenth 20. It moves the light of all pixels
+  with the same sign in every optical band: the galaxy's total light. The second is a gradient of light across the image. Data, not prior.
+- [reading] The data fix sums of light; in log mass a constant sum is a curved surface, so no fixed metric follows it. The per-pixel luminosity shear (November) does not address this (1,000 -> 860); summed light in 3 × 3 patches does (-> 39), over the
+  whole image 287, 9 × 9 129, 6 × 6 122, 2 × 2 154; summed mass without the colours 479.
+- [design, code, dev] `spased/dev/patch_light.py`: y = log mass + G(patch), G = log10 of the patch's mean light minus its mean log mass. G does not change with the patch's level, so the Jacobian is 1 and the inverse explicit. M1 is carried over by a patch-local
+  sum. A patch is shifted when all its pixels keep more than sqrt(2 ln N) metric sd from their bounds, decided per temperature when its metric is built: near the prior it is log mass again. Colours and likelihood share one table look-up (extra cost 5-10%).
+  `patch_light.in_driver(...)` runs `nrpt_physical` with it; the driver is unchanged. Tests: `tests/dev/test_lean_kernel.py`.
+- [observed, small quasar copy, exact answer 15.8% below 2.2 Gyr and 4.4% below 1] Tightness at tau 0.4-1 / 1-2.2 Gyr 45 / 19 -> 2.5 / 1.7. Same kernel, steps, seeds and starts (tau > 4): 15.9 ± 0.4% and 4.3 ± 0.2%, 210 gradients per independent low-tau
+  draw; today 12.7 ± 1.0%, 1.3 ± 0.5%, 9,000; three metrics with ideal learning 15.8 ± 0.6%, 4.1 ± 0.4%, 2,300.
+- [observed, full mock quasar, from scratch: 16 chains around stage 3's optimum, metric and steps learned three times from the chains, frozen; no ladder] Two starts, 5 min of frozen sampling each on the Mac: below 2.2 Gyr 15.5 ± 0.5 and 16.2 ± 0.7%, below 1
+  Gyr 4.3 and 4.8 ± 0.4% (Gaussian approximation 16.4 and 4.8). Gap between starts at most 0.014 sd, R-hat at most 1.003. Log mass, same procedure, start 0: ln L still 40 below after 980 frozen sweeps, acceptance 0.67.
+- [observed, check for bias] The original kernel in log mass, continued from the summed-light states (754 sweeps), gives all eight shared values within its errors. The likelihood agrees with the standard emulator to 0.005.
+- [open] The server's run of 2026-12-23 differs from this by up to about 1 sd (logzsol -0.011 against 0.029, dust2 0.327 against 0.314, log L_AGN 12.509 against 12.505). The Mac's Gauss-Newton fits (`tests/misc/tau_profile`) agree with the Mac's chains.
+  [hypothesis] The two machines do not fit the same data or emulator.
+- [observed, full ladders, settings and starts of `small_mocks.py` log-ladder, 4,096 sweeps] One zone (seed 1, patch 1) passes, 1.2-1.6x fewer steps per draw. 3 × 3 (seeds 1, 2, patch 1) passes against the 102,400-step reference; independent draws in the same
+  steps, by the script's own errors: tau 1,337 against 181, mean tage 1,391 against 223, dust2 centre 1,544 against 211, logzsol 816 against 701, neck 254 against 170. Round trips 45 and 50 against 44 and 35.
+- [observed, AGN host stand-in, β = 1, from scratch] Steps per draw of tau 92 against 3,986 (R-hat 1.007 against 1.219), other shared values 2-4x fewer. Part of the scattered-light map stays in log units (bounds); 3% of proposals end outside the box.
+- [observed, 18 × 18, β = 1, long runs] Same posterior. Against the saved chains with today's kernel: ln tau 2.4x fewer steps per draw, dust2 2-3.5x, logzsol 1.3x, centre mass 1.2x, mean tage 0.8x (about 120-220 draws each: ± 15%).
+- [observed, 18 × 18, β = 1] With `ln(tage + 1 Gyr)` (the test-only patch of 2026-12-22) as well: same posterior; steps per draw, two seeds, against today's saved chains (two starts): mean tage 951 and 2,050 against 3,240 and 3,230, ln tau 767 and 1,984 against
+  4,690 and 10,550, dust2 centre 324 and 392 against 1,418 and 1,826, centre mass 793 and 1,141 against 2,174 and 1,213. `ln(tage + 1 Gyr)` alone: mean tage 2,389, ln tau 4,035. [reading] The two cures add up; the seeds differ by 2x for the slowest quantities.
+- [observed, TNG's size and layout, 69 × 69, five free maps, data made from the model with 5% errors plus a sky of 1% or 0.1% of the peak; not TNG] Both kernels from the same settled states with metrics from the same draws (15 steps, largest step 0.13): acceptance 0.85
+  in summed light against 0.78 in log mass (fainter scene), 0.82 against 0.84 (brighter). No clear gain. A first comparison, each arm from its own burn-in, was not fair and is not used. V was still rising slowly (43 and 76).
+- [reading] Largest where age and tau are shared (quasar, AGN host). With age maps, what remains slow is the tie between log age and tau (2026-12-22).
+- [open] Patch size (3 model pixels; 2 is as good) is not derived; the PSF's width is the natural source. GPU cost, TNG, and round trips on the real AGN host not tested. `scripts/agn_host_light.py` adds the arm to the AGN host script [proposed]; its `--check` ran on the stand-in.
+
+### 2026-12-23 · Metric operations are most of a sweep once the emulator is fast: a leaner kernel (dev, CPU only)
+keys: source=agn,mock-galaxy,tng · approach=hmc,metric,emulator · kind=result,code
+
+- [observed, AGN host stand-in, 48 × 48, 16 chains] Likelihood gradient 6.4 ms, one application of M1 (patch 2) 3.8 ms when every chain has its own copy, 0.85 ms when they share it. TNG-like (69 × 69, five maps): 40 against 5.5 ms at patch 2, 11 against 2.7 at patch 3.
+  The coarse factor is a dense (cells × maps)² matrix. [reading] This is the 80% of a sweep outside the emulator seen on the GPU. Reflections are rare (0.1-0.2 per step and chain).
+- [code, dev] `spased/dev/lean_kernel.py`: the velocity is carried, the inverse is not needed, chains on one metric share it. Same transitions as `make_affine_kernel(fill=True)`: in float64 all counts identical, other outputs to 4e-5.
+- [observed] AGN stand-in 1.37x faster with 16 temperatures, 2.1x for β = 1 chains; 18 × 18 1.06-1.08x. GPU not measured.
+- [observed, counted from saved step distributions] One trajectory length for all β = 1 chains per sweep (allowed: drawn without looking at the states): lanes used 0.82 -> 1.00 at 3 × 3 and 18 × 18; in ladders one shared quantile gives 0.49 -> 0.56 and 0.69 -> 0.79.
+
+### 2026-12-23 · Tried and dropped, or waiting for a GPU: cheap forces with exact corrections, a compressed table
+keys: source=mock-galaxy · approach=emulator,hmc · kind=result
+
+- [observed, 18 × 18, network of 2026-12-22 (width 128) for the trajectory, exact energies] Acceptance at β = 1: exact forces 0.90, network alone 0.64, corrected at both ends only 0.04 (worse), with the middle 0.08, every 8 steps 0.43, every 4 0.81, every 2
+  0.90. At β = 0.038: exact 0.94, every 4 0.90. [reading] The network's slope errors change within a trajectory, so a correction must come often. Every 2-4 steps saves half to three quarters of the emulator gradients.
+- [open] Worth it only where the emulator dominates on the GPU (TNG's five maps, about 12 of 13.5 ms), and only if the network is much cheaper there. Needs a GPU timing before anything else.
+- [observed] Tensor train of the emulator's table: flux error 0.25% (median) needs 930 table values per pixel against the emulator's 1,280. Dropped.

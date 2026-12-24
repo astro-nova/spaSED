@@ -43,6 +43,55 @@ def test_same_chain_as_the_development_driver():
             np.testing.assert_array_equal(d1["L"], d2["L"])
 
 
+def test_log_coordinates_run_the_development_chain_and_resume_exactly(tmp_path):
+    """``coordinates="declared"``: the same chain as the development driver, whose Jacobian, metric and known answer are
+    tested in tests/dev/test_log_coordinates.py; exact stop and resume; other declarations are refused. Runs from
+    before the setting keep their identity."""
+    from dev.test_log_coordinates import ratio_target
+    from spased.dev import nrpt_physical as dev
+    from spased.inference.target import make_target
+    td = ratio_target()
+    cfg = td["slice"]
+    t = make_target(td["V_theta"], td["sample_reference"], td["ndim"], log_reference=cfg["phys_log_ref"], lo=cfg["lo"],
+                    hi=cfg["hi"], collective=td["collective"], metric_parts=td["metric_parts"], fingerprint="ratio")
+    t["log_coordinates"] = dict(td["log_coordinates"])
+    s = dict(n_rounds=5, n_chains_initial=5, n_production=60, n_reference=256, batch_size=8, max_collisions=100,
+             keep_every=1, checkpoint_every=10, seed=4, min_round_sweeps=8, coordinates="declared")
+    x0 = np.array([1.0, 2.0, 2.2, 2.4, 2.6], np.float32)
+    kw = dict(init_theta=x0, verbose=0, progress=False)
+    a = nr.run_nrpt(t, nr.NRPTSettings(**s), **kw)
+    b = dev.run_nrpt(td, dev.NRPTSettings(**s), **kw)
+    np.testing.assert_allclose(a["betas"], b["betas"], rtol=1e-6)
+    np.testing.assert_allclose(np.asarray(a["prod"]["cold"]), np.stack(b["prod"]["cold"]), rtol=1e-5)
+    assert a["log_coordinates"] == ["t", "a"]
+    ck = str(tmp_path / "log.pkl")
+    nr.run_nrpt(t, nr.NRPTSettings(**s), checkpoint_path=ck, stop_after_sweeps=35, **kw)
+    end = nr.run_nrpt(t, nr.NRPTSettings(**s), checkpoint_path=ck, **kw)
+    np.testing.assert_array_equal(end["theta"], a["theta"])
+    with pytest.raises(SamplerStop, match="settings or version differ"):
+        nr.run_nrpt(t, nr.NRPTSettings(**{**s, "coordinates": "physical"}), checkpoint_path=ck, **kw)
+    t["log_coordinates"] = {"names": ["t"], "idx": np.array([0])}
+    t["_compiled"].clear()
+    with pytest.raises(SamplerStop, match="components now declare"):
+        nr.run_nrpt(t, nr.NRPTSettings(**s), checkpoint_path=ck, **kw)
+    assert "coordinates" not in nr._identity_settings(nr.NRPTSettings().to_dict())
+
+
+def test_scene_target_reads_the_declared_coordinates(tmp_path, monkeypatch):
+    from toy_scene import make_toy_scene
+    from spased.dev.smc_mutation import scene_log_coordinates as dev_version
+    from spased.inference.target import scene_log_coordinates
+    model, _, sps = make_toy_scene(tmp_path, monkeypatch, ["logmass", "tage", "dust2"])
+    a, b = scene_log_coordinates(model, sps), dev_version(model, sps)
+    assert a["names"] == b["names"] and sorted(a["names"]) == ["tage", "tau"]
+    np.testing.assert_array_equal(a["idx"], b["idx"])
+    lo, hi = (np.array(x, float) for x in model.layout.bounds())
+    lo[model.theta_index["tau"]] = 0.0
+    monkeypatch.setattr(model.layout, "bounds", lambda: (lo, hi))
+    with pytest.raises(ValueError, match="'tau'.*above zero"):
+        scene_log_coordinates(model, sps)
+
+
 def test_known_answer_and_records_outside_the_checkpoint(tmp_path):
     t = linear_grid_target("known", quantities=True)
     tr = t["truth"]

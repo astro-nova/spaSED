@@ -1,8 +1,8 @@
 """
 scalable_metric.py -- a structured, exactly invertible affine metric for the physical kernel (the pipeline's copy).
 
-Copied from ``spased.dev.scalable_metric`` (2026-12-17), numerics unchanged; experiments (e.g. the expanded
-collective block of todo/12_17_plan.md) go into the development copy first.
+Copied from ``spased.dev.scalable_metric`` (2026-12-17; the guarded block PCG and log coordinates 2026-12-23);
+experiments (e.g. the expanded collective block of todo/12_17_plan.md) go into the development copy first.
 
 Design and status: ``todo/physical_kernel.md`` § Scalable metric (two reviews and the user's decisions D1-D3,
 2026-11-18). The dense metric of :mod:`spased.inference.physical_kernel` (``build_affine_metric``) is the reference;
@@ -562,6 +562,15 @@ def _local_jacobians(space, st, theta_c, w_c, rng, strength=None):
     else:
         T = np.broadcast_to(np.eye(n_b), (n_pix, n_b, n_b)).copy()
         Tps = np.zeros((n_pix, n_b, n_s))
+        if space.get("log") is not None:
+            # w = ln theta: d theta / d w = theta at the centre, per entry. A shared entry has no prior curvature in
+            # H0, so its factor goes into the photometry derivative h (then with respect to w)
+            dw = np.ones(d)
+            i = space["log"]["idx"]
+            dw[i] = np.asarray(theta_c, np.float64)[i]
+            T = T * dw[pix][:, None, :]
+            if "h" in out:
+                out["h"] = out["h"] * dw[sh][None, None, :]
     out.update(T=T, Tps=Tps)
     return out, rep
 
@@ -980,47 +989,97 @@ def collective_decoupling(st, kind, patch, Mj, Pj, Dc, max_error=None):
         return float(np.sqrt(max(np.trace(CaS @ (0.5 * (G + G.T))), 0.0)))
 
     B = -PC(vm["H0"](Sj, Pj))                                          # right-hand sides -P_C H0 s_j (s_j itself unprojected)
-    U = U_c
+    best_U, rep = _block_pcg(Dop, Mop, B, U_c, lambda R, Z: mu_est(R, Z), d - k, max_error)
+    dU = np.asarray(PC(best_U - U_c), np.float64)
+    dU = dU - S @ (S.T @ dU)                                          # exactly in span C (float64)
+    return S, dU, rep
+
+
+def _block_pcg(Dop, Mop, B, U0, mu_est, m, max_error=None):
+    """Preconditioned conjugate gradients for the k columns of Dop(U) = B in lockstep, started at ``U0`` (d, k),
+    preconditioner ``Mop``, accuracy indicator ``mu_est(R, Z)`` (the review's mu, from the residuals R and the
+    preconditioned residuals Z), at most ``m`` iterations. The stopping rule of :func:`collective_decoupling`.
+
+    Guarded per column (design todo/nrpt_m3.md § 5, review 2026-12-17; before: a column with an exactly zero
+    residual gave 0/0 = NaN, which made mu NaN, so no later iterate counted as an improvement and the solve
+    silently returned U0 for every column): a column whose residual is exactly zero (r^T z = 0) is converged and
+    takes no further updates, with no division evaluated for it; the Ritz condition uses each column's coefficients
+    while it was active. A non-positive or non-finite search curvature p^T Dop(p) on an active column restarts once
+    from the residual recomputed at the current iterate; if it persists, the solve stops (``breakdown_columns``).
+    The best iterate's residual is recomputed exactly before acceptance; a non-finite indicator or one above the
+    start rejects the solve and returns ``U0`` (``accepted`` False).
+    Returns ``(U, report)``."""
+    U = U0
     R = B - Dop(U)
     Z = Mop(R)
     P = Z
     rz = jnp.sum(R * Z, axis=0)
+    k = int(B.shape[1])
+    active = np.asarray(jnp.any(R != 0, axis=0) & (rz != 0))
+    initially_converged = np.flatnonzero(~active).tolist()
     mu0 = mu_est(R, Z)
     best, best_U, since, it = mu0, U, 0, 0
     alphas, betas = [], []
+    n_act = np.zeros(k, int)                                          # iterations each column was active
     kappa_ritz = 1.0
-    m = d - k
     hist = [mu0]
+    restarted, breakdown = False, []
     while it < m:
         if max_error is not None and best <= max_error:
             break
+        if not active.any():
+            break
+        act = jnp.asarray(active)
         Q = Dop(P)
-        a = rz / jnp.sum(P * Q, axis=0)
+        pq = jnp.sum(P * Q, axis=0)
+        pq_h = np.asarray(pq, np.float64)
+        bad = active & ~(np.isfinite(pq_h) & (pq_h > 0))
+        if bad.any():
+            if not restarted:                                         # once: the projected residual, recomputed
+                restarted = True
+                R = B - Dop(U)
+                Z = Mop(R)
+                P = Z
+                rz = jnp.sum(R * Z, axis=0)
+                active = active & np.asarray(jnp.any(R != 0, axis=0) & (rz != 0))
+                continue
+            breakdown = np.flatnonzero(bad).tolist()
+            break
+        a = jnp.where(act, rz / jnp.where(act, pq, 1.0), 0.0)
         U = U + a[None, :] * P
         R = R - a[None, :] * Q
         Z = Mop(R)
         rz_new = jnp.sum(R * Z, axis=0)
-        bta = rz_new / rz
+        live = act & (rz != 0)
+        bta = jnp.where(live, rz_new / jnp.where(live, rz, 1.0), 0.0)
         P = Z + bta[None, :] * P
         rz = rz_new
         it += 1
-        alphas.append(np.asarray(a, np.float64))
-        betas.append(np.asarray(bta, np.float64))
+        alphas.append(np.where(active, np.asarray(a, np.float64), np.nan))
+        betas.append(np.where(active, np.asarray(bta, np.float64), np.nan))
+        n_act[active] += 1
+        active = active & np.asarray(rz_new != 0)                     # exactly converged columns stop here
         mu = mu_est(R, Z)
         hist.append(mu)
         if mu < best:
             best, best_U, since = mu, U, 0
         else:
             since += 1
-        # the preconditioned operator's condition from the CG coefficients (Lanczos tridiagonal, per column)
+        # the preconditioned operator's condition from the CG coefficients (Lanczos tridiagonal, per column,
+        # over the iterations the column was active)
         A_ = np.stack(alphas)
         B_ = np.stack(betas)
         ks = []
         for j in range(k):
-            n_ = len(A_)
-            diag = 1.0 / A_[:, j] + np.concatenate([[0.0], B_[:-1, j] / A_[:-1, j]])
-            off = np.sqrt(np.maximum(B_[:-1, j], 0.0)) / A_[:-1, j]
+            n_ = int(n_act[j])
+            if n_ == 0:
+                continue
+            aj, bj = A_[:n_, j], B_[:n_, j]
+            diag = 1.0 / aj + np.concatenate([[0.0], bj[:-1] / aj[:-1]])
+            off = np.sqrt(np.maximum(bj[:-1], 0.0)) / aj[:-1]
             Tm = np.diag(diag) + np.diag(off, 1) + np.diag(off, -1) if n_ > 1 else np.diag(diag)
+            if not np.all(np.isfinite(Tm)):
+                continue
             ev = np.linalg.eigvalsh(Tm)
             if ev[0] > 0:
                 ks.append(ev[-1] / ev[0])
@@ -1028,12 +1087,18 @@ def collective_decoupling(st, kind, patch, Mj, Pj, Dc, max_error=None):
         if max_error is None and (since >= int(np.ceil(np.sqrt(kappa_ritz)))
                                   or best <= float(np.finfo(np.float32).eps) * mu0):
             break
-    dU = np.asarray(PC(best_U - U_c), np.float64)
-    dU = dU - S @ (S.T @ dU)                                          # exactly in span C (float64)
+    # acceptance: the chosen iterate's residual, recomputed (not the recursively updated one)
+    R_b = B - Dop(best_U)
+    mu_final = mu_est(R_b, Mop(R_b))
+    accepted = bool(np.isfinite(mu_final) and mu_final <= mu0)
+    if not accepted:
+        best_U = U0
     rep = {"iterations": int(it), "mu_candidate_estimate": mu0, "mu_estimate": float(best),
-           "kappa_ritz": float(kappa_ritz), "rule": "max_error" if max_error is not None else "float32 floor",
-           "max_error": max_error, "mu_history": [float(x) for x in hist]}
-    return S, dU, rep
+           "mu_final": float(mu_final), "accepted": accepted, "kappa_ritz": float(kappa_ritz),
+           "rule": "max_error" if max_error is not None else "float32 floor", "max_error": max_error,
+           "mu_history": [float(x) for x in hist], "initially_converged_columns": initially_converged,
+           "restarted": restarted, "breakdown_columns": breakdown}
+    return best_U, rep
 
 
 def make_structured_ops(st, kind, patch=2):
@@ -1132,7 +1197,7 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     t0 = time.perf_counter()
     c_j = jnp.asarray(c, dtype)
     s_j = None if strength is None else jnp.asarray(strength, dtype)
-    theta_c = (c_j if space["shear"] is None else
+    theta_c = (c_j if space["shear"] is None and space.get("log") is None else
                pk._cached(space, "to_theta_s", lambda: jax.jit(lambda w, s_: pk.to_theta(space, w, s_)))(c_j, s_j))
     jac, loc = _local_jacobians(space, st, theta_c, c_j, np.random.default_rng(seed), strength)
     times["jacobians"] = time.perf_counter() - t0

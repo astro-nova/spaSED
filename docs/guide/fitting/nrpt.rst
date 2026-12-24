@@ -30,6 +30,11 @@ distribution it uses afterwards. After the last round's first half the
 ladder, the metrics and the step distributions are frozen together:
 ``warmup`` stops there, so you can read ``adapted.report()`` first.
 
+With ``sampler.nrpt.coordinates: declared``, parameters whose component asks for
+it (``tage`` and ``tau`` of ``DelayedTauSFH``) are sampled in their logarithm.
+The priors do not change; see :ref:`sampling-coordinate`. The default is
+``physical``.
+
 Production runs with everything frozen. Its random numbers depend only on the
 seed and the sweep, so stopping and resuming, or asking a finished fit for
 more sweeps, continues the same chain exactly.

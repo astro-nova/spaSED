@@ -92,6 +92,10 @@ class NRPTSettings:
     ``min_round_sweeps`` 32 (user, 2026-12-22): every warmup round resizes the ladder from its own swap rates, and rounds
     of 2 and 4 sweeps, with one or two swaps per pair, could shrink it until it lost its link to the prior. 2: rounds
     of 2^r sweeps, as every run before the setting; those runs keep them and stay resumable and extendable.
+    ``coordinates``: "physical" (default, the chain unchanged) or "declared": the parameters whose component declares
+    ``Parameter(coordinate="log")`` move in their logarithm inside the HMC kernel and its metric, with the exact
+    Jacobian, so priors and posterior are the same. States, swaps, V and every record stay physical; the metric's
+    stored moments are those of the sampled variables.
 
     Length: ``n_production`` (None: 2^n_rounds) may change on any call, a finished run included.
 
@@ -123,8 +127,11 @@ class NRPTSettings:
     step_limit: str = "none"
     fill: bool = True
     min_round_sweeps: int = 32
+    coordinates: str = "physical"
 
     def __post_init__(self):
+        if self.coordinates not in ("physical", "declared"):
+            raise ValueError("coordinates: 'physical' or 'declared'")
         if int(self.min_round_sweeps) < 2:
             raise ValueError("min_round_sweeps >= 2")
         if self.n_rounds < 1 or self.n_chains_initial < 3 or self.batch_size < 1:
@@ -177,10 +184,10 @@ LENGTH_SETTINGS = ("n_production",)
 
 
 def _identity_settings(d):
-    """The settings that define a run. ``min_round_sweeps`` 2, the rounds of every run before that setting existed, is
-    left out, so those runs keep their identity."""
+    """The settings that define a run. ``min_round_sweeps`` 2 and ``coordinates`` "physical", what every run before
+    those settings existed did, are left out, so those runs keep their identity."""
     return {k: v for k, v in d.items() if k not in EXECUTION_SETTINGS + LENGTH_SETTINGS
-            and not (k == "min_round_sweeps" and int(v) == 2)}
+            and not (k == "min_round_sweeps" and int(v) == 2) and not (k == "coordinates" and v == "physical")}
 
 
 def _da_init(dist, s):
@@ -421,8 +428,10 @@ class _Metrics:
         return Md, cd
 
     def _moments(self, X, w):
+        """(c, C_a) of weighted physical states, in the sampled variables w (theta itself, or its logarithm where
+        declared)."""
         st = self.space["metric_parts"]["structure"]
-        X = np.asarray(X, np.float64)
+        X = pk._map_to_w(self.space, X)
         w = np.asarray(w, np.float64) / np.sum(w)
         a = np.concatenate([X[:, np.asarray(st["shared_idx"], int)],
                             X[:, np.asarray(st["pix_idx"], int)].mean(axis=1)], axis=1)
@@ -449,7 +458,7 @@ class _Metrics:
         else:
             # at a single start: the collective covariance from the curvature along the uniform shifts plus the
             # prior box's precision, (U^T H0 U + diag(12 / width^2))^-1
-            c0 = np.asarray(X, np.float64)
+            c0 = pk._map_to_w(self.space, np.asarray(X, np.float64)[None])[0]
             _, _, parts = build(self.space, None, None, float(beta), kind=s.kind, patch=int(s.patch),
                                 moments=(c0, np.eye(self.k)), return_parts=True, map_batch=s.batch_size)
             Dc = np.asarray(parts["Dc"], np.float64)
@@ -458,7 +467,7 @@ class _Metrics:
                            for j in range(self.k)], 1)
             Hc = U.T @ HU
             st_ = self.space["metric_parts"]["structure"]
-            span = np.asarray(self.space["hi"], np.float64) - np.asarray(self.space["lo"], np.float64)
+            span = np.asarray(self.space["hi_w"], np.float64) - np.asarray(self.space["lo_w"], np.float64)
             width = np.concatenate([span[np.asarray(st_["shared_idx"], int)],
                                     np.median(span[np.asarray(st_["pix_idx"], int)], axis=0)])
             Hc = Hc + np.diag(np.where(np.isfinite(width), 12.0 / width ** 2, 0.0))
@@ -502,7 +511,8 @@ def _compiled(target, s, space):
     st_ = space["metric_parts"]["structure"]
     cap = None if s.max_collisions is None else int(s.max_collisions)
     cache_ = target.setdefault("_nrpt_compiled", {})
-    key_ = (float(s.divergence_threshold), cap, str(s.kind), int(s.patch), bool(s.fill))
+    key_ = (float(s.divergence_threshold), cap, str(s.kind), int(s.patch), bool(s.fill),
+            str(s.coordinates))
     if key_ not in cache_:
         cache_[key_] = (pk.make_affine_kernel(space, s.divergence_threshold, cap, per_chain_metric=True,
                                               per_chain_beta=True, ops_fn=make_structured_ops(st_, s.kind,
@@ -584,11 +594,14 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     t_call = time.time()
     deadline = None if time_budget is None else t_call + float(time_budget)
     dtype = _float_dtype()
-    space = physical_space(target, False)
+    space = physical_space(target, False, s.coordinates)
     st_ = (space.get("metric_parts") or {}).get("structure")
     if st_ is None:
         raise ValueError("run_nrpt: the target has no metric_parts['structure'] (the scalable metric)")
     kern, V_fn = _compiled(target, s, space)
+    log_names = list(target["log_coordinates"]["names"]) if s.coordinates == "declared" else None
+    if log_names is not None and verbose:
+        print(f"[nrpt] sampled in their logarithm (priors unchanged): {', '.join(log_names)}")
     d = int(target["ndim"])
     B = int(s.batch_size)
     k_col = len(st_["shared_idx"]) + st_["n_b"]
@@ -611,6 +624,9 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                               "continue it with spased.dev.nrpt_physical, or start a new run here")
         if _identity_settings(st["settings"]) != _identity_settings(s.to_dict()) or st["version"] != VERSION:
             raise SamplerStop("nrpt checkpoint: settings or version differ")
+        if st.get("log_coordinates") != log_names:
+            raise SamplerStop(f"nrpt checkpoint: this run samples {st.get('log_coordinates')} in their logarithm, the "
+                              f"components now declare {log_names}; restore the declarations or start a new run")
         store.truncate(st.get("record_counts") or {})
         _adopt_execution_settings(st, s)
         _adopt_production_length(st, s, verbose)
@@ -666,6 +682,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
               "has_quantities": has_q, "quantity_names": target.get("quantity_names"),
               "summary_names": summary_names(target), "init_theta_sha256": (
                   None if init_theta is None else _sha(np.asarray(init_theta, np.float32)))}
+        if log_names is not None:
+            st["log_coordinates"] = log_names
         store.truncate({})
     metrics = _Metrics(space, s, st["betas"], st["slot_rung"], st["sources"], verbose=bool(verbose))
     st["sources"] = metrics.sources
@@ -855,7 +873,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
                     bu["pilot"][kk].append(np.asarray(v))
             else:
                 mo = bu["mom"]
-                x = theta[1:].astype(np.float64)
+                x = pk._map_to_w(space, theta[1:])                   # the sampled variables (theta by default)
                 ac = collective(x)
                 mo["n"][1:] += 1
                 mo["sx"][1:] += x
@@ -1231,7 +1249,7 @@ def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, 
     n_pil = int(n_pilot) if n_pilot is not None else s.round_sweeps(s.n_rounds) // 2
     if n_pil < 1:
         raise ValueError("rebuild_rung_kernel: n_pilot >= 1")
-    space = physical_space(target, False)
+    space = physical_space(target, False, s.coordinates)
     kern, _ = _compiled(target, s, space)
     dtype = _float_dtype()
     B = int(s.batch_size)
@@ -1328,7 +1346,7 @@ def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=
     parent = run_digest(st)
     if kernel is not None and kernel.get("parent") not in (None, parent):
         raise ValueError("run_fixed_beta: the rebuilt kernel belongs to another run")
-    space = physical_space(target, False)
+    space = physical_space(target, False, s.coordinates)
     kern, V_fn = _compiled(target, s, space)
     dtype = _float_dtype()
     B = int(s.batch_size)
