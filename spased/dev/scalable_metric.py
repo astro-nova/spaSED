@@ -51,6 +51,7 @@ The kernel (:func:`spased.dev.physical_kernel.make_affine_kernel`) uses the metr
 Not implemented yet: the SMC wiring, Lanczos drivers for the geometry pre-checks (the operators are here: :func:`contrast_operator`, :func:`collective_check`).
 """
 
+import hashlib
 import time
 
 import numpy as np
@@ -431,9 +432,20 @@ def _h_local(st, V, P):
     return jnp.einsum("pji,pj->pi", P["T"], out, precision=_HP)
 
 
+_PER_STATE = ("T", "Tps", "g", "h")                    # what _local_jacobians returns, one set per state
+
+
 def _h_full(st, x, P, completion=True):
-    """H0 (or H_bar with ``completion``) applied to a full d-vector in w."""
+    """H0 (or H_bar with ``completion``) applied to a full d-vector in w. Derivatives at several states (a leading axis in ``P``'s arrays): the
+    average of their curvatures."""
     V, vs = _split(st, x)
+    if P["T"].ndim == 4:
+        each = {k: P[k] for k in _PER_STATE if k in P}
+        out = jnp.mean(jax.vmap(lambda one: _h_full(st, x, dict(P, **one), completion=False))(each), axis=0)
+        if completion:
+            y = P["Cinv"] @ jnp.concatenate([vs, jnp.mean(V, axis=0)])
+            out = out + _merge(st, jnp.broadcast_to(y[st["n_s"]:] / st["n_pix"], V.shape), y[:st["n_s"]])
+        return out
     q = _q_at(st, P["beta"], jnp, x.dtype)
     t = jnp.einsum("pij,pj->pi", P["T"], V, precision=_HP) + jnp.einsum("pis,s->pi", P["Tps"], vs, precision=_HP)
     c_pix = q * _flat(st, _laplacian(_grid(st, t))) + jnp.asarray(st["qd"], x.dtype) * t
@@ -607,6 +619,12 @@ def _bmulT(A, X):
 
 def _pix_ops(st, kind, patch=2):
     """``(apply, apply_T, solve)`` of A_pix on ``(n_pix, n_b)`` arrays, given the metric pytree M."""
+    if kind == "m1" and isinstance(patch, CellMap):
+        def Tc(y, Lm, transpose=False):
+            u = patch.restrict(y)
+            return y + patch.prolong(jnp.matmul(Lm.T if transpose else Lm, u, precision=_HP) - u)
+        return (lambda M, S: _bmul(M["Binv_T"], Tc(S, M["LSinv_T"])), lambda M, Y: Tc(_bmulT(M["Binv_T"], Y), M["LSinv_T"], transpose=True),
+                lambda M, X: Tc(_bmul(M["Bt"], X), M["LS_T"]))
     if kind == "m1":
         cells = _m1_cells(st, patch, reach=(1, 1))                    # cells only (the reach does not matter here)
         cell, sqrtc, n_cells = cells["cell"], cells["sqrt_count"], cells["n_cells"]
@@ -769,6 +787,108 @@ def _m1_cells(st, patch, reach=None):
     return _st_cached(st, ("m1_cells", int(patch), r), make)
 
 
+def _patch_key(patch):
+    """What identifies the cells in caches and reports: the size of uniform cells, or the map."""
+    return patch.key if isinstance(patch, CellMap) else int(patch)
+
+
+def uniform_cells(st, patch):
+    """The :class:`CellMap` of ``patch x patch`` cells, the same for every map: M1's ordinary cells."""
+    iy, ix = np.divmod(np.arange(st["n_pix"]), st["n_x"])
+    cell = (iy // int(patch)) * -(-st["n_x"] // int(patch)) + ix // int(patch)
+    return CellMap(cell[:, None] * st["n_b"] + np.arange(st["n_b"])[None])
+
+
+class CellMap:
+    """M1's coarse cells when they differ between maps or in size (2026-12-24): give it as ``patch``. ``unknown`` ``(n_pix, n_b)``: the coarse unknown that
+    each pixel's slot (map) belongs to, numbered from 0; the slots of one unknown share one value of the coarse correction. A pixel that is alone in its
+    unknown is resolved exactly. Uniform ``p x p`` cells are the special case ``unknown = cell * n_b + slot``."""
+
+    def __init__(self, unknown):
+        self.unknown = np.asarray(unknown, np.int64)
+        self.n = int(self.unknown.max()) + 1
+        self.count = np.bincount(self.unknown.ravel(), minlength=self.n).astype(float)
+        if self.unknown.ndim != 2 or self.unknown.min() < 0 or np.any(self.count == 0):
+            raise ValueError("CellMap: unknown (n_pix, n_b) must number the coarse unknowns 0 .. n - 1 without gaps")
+        self.key = hashlib.sha256(self.unknown.tobytes()).hexdigest()[:16]
+
+    def __hash__(self):
+        return hash(self.key)
+
+    def __eq__(self, other):
+        return isinstance(other, CellMap) and other.key == self.key
+
+    def restrict(self, y):
+        """V^T y: ``(n_pix, n_b)`` to ``(n,)``, with V's columns orthonormal."""
+        return jax.ops.segment_sum(y.reshape(-1), jnp.asarray(self.unknown.ravel()), num_segments=self.n) / jnp.asarray(np.sqrt(self.count), y.dtype)
+
+    def prolong(self, u):
+        return (u / jnp.asarray(np.sqrt(self.count), u.dtype))[jnp.asarray(self.unknown)]
+
+
+def _cell_map_blocks(st, P, Binv_T, comp_Cinv_ss, cells):
+    """:func:`_m1_blocks` for a :class:`CellMap`: the same coarse matrix S_c = V^T R V, for any V. The data part is the Gram matrix of the stored pixel response;
+    the continuity part is a product of sparse matrices in float64; the completion has rank n_b."""
+    import scipy.sparse as sp
+    from scipy.linalg import lapack
+    dtype, t0 = _float_dtype(), time.perf_counter()
+    n_pix, n_b, n_f, n_c = st["n_pix"], st["n_b"], st["n_f"], cells.n
+    Bt, T = np.asarray(Binv_T, np.float64), np.asarray(P["T"], np.float64)
+    T = T if T.ndim == 4 else T[None]                                  # one or several states: S_c is the average over them
+    flat = np.arange(n_pix * n_b).reshape(n_pix, n_b)
+    blocks = lambda K: sp.csr_matrix((K.ravel(), (np.repeat(flat, n_b, 1).ravel(), np.tile(flat, (1, n_b)).ravel())), shape=(n_pix * n_b,) * 2)
+    V = sp.csr_matrix((1.0 / np.sqrt(cells.count[cells.unknown.ravel()]), (flat.ravel(), cells.unknown.ravel())), shape=(n_pix * n_b, n_c))
+    # the continuity prior's precision: a grid Laplacian per slot, and the slots' own curvature
+    n_y, n_x = st["n_y"], st["n_x"]
+    difference = lambda n: sp.csr_matrix(np.eye(n - 1, n, 1) - np.eye(n - 1, n)) if n > 1 else sp.csr_matrix((1, 1))
+    line = lambda n: difference(n).T @ difference(n)
+    lap = sp.kron(line(n_y), sp.eye(n_x)) + sp.kron(sp.eye(n_y), line(n_x))
+    q = np.asarray(_q_at(st, float(P["beta"])), np.float64) * np.ones(n_b)
+    Q = sp.kron(lap, np.diag(q)) + sp.csr_matrix((np.broadcast_to(np.asarray(st["qd"], np.float64), (n_pix, n_b)).ravel(), (flat.ravel(), flat.ravel())))
+    S = np.zeros((n_c, n_c))
+    for Tk in T:
+        C = blocks(np.einsum("pij,pjk->pik", Tk, Bt)) @ V
+        S += np.asarray((C.T @ Q @ C).todense()) / len(T)
+    if st["pixel_phot"] is not None:
+        resp = _pixel_response(st)
+        g = np.asarray(P["g"], np.float64)
+        phi = [jnp.asarray(np.einsum("pfi,pib->pfb", gk, np.einsum("pij,pjk->pik", Tk, Bt)), dtype) for gk, Tk in zip(g if g.ndim == 4 else g[None], T)]
+        unknown, root = jnp.asarray(cells.unknown), jnp.asarray(np.sqrt(cells.count), dtype)
+
+        def make():
+            def gram(Rf, phi_f):
+                Y = sum(jax.ops.segment_sum(Rf.T * phi_f[:, b][:, None], unknown[:, b], num_segments=n_c) for b in range(n_b)) / root[:, None]
+                return jnp.matmul(Y, Y.T, precision=_HP)
+            return jax.jit(gram)
+        gram = _st_cached(st, ("cell_map_gram", cells.key), make)
+        SG = np.zeros((n_c, n_c))
+        for fb in range(n_f):
+            rows = resp["rows"][fb]
+            if rows.size:
+                for phi_k in phi:
+                    SG += np.asarray(gram(resp["R"][rows], phi_k[:, fb, :]), np.float64) / len(phi)
+        S = S + float(P["beta"]) * SG
+    # the completion acts on every slot's mean over pixels
+    mean = sp.csr_matrix((np.full(n_pix * n_b, 1.0 / n_pix), (np.tile(np.arange(n_b), n_pix), flat.ravel())), shape=(n_b, n_pix * n_b))
+    Mm = np.asarray((mean @ blocks(Bt) @ V).todense())
+    S = S + Mm.T @ np.asarray(comp_Cinv_ss, np.float64) @ Mm
+    S = 0.5 * (S + S.T)
+    Lc, info = lapack.dpotrf(S, lower=1, clean=1)
+    if info != 0:
+        raise SMCStop(f"scalable metric: the coarse matrix of the cell map is not positive definite (Cholesky failed at column {info}): investigate, no repair")
+    rcond, info2 = lapack.dpocon(np.tril(Lc), float(np.abs(S).sum(axis=0).max()), uplo="L")
+    if info2 != 0 or not (np.isfinite(rcond) and rcond > _RANK_TOL):
+        raise SMCStop(f"scalable metric: the coarse matrix of the cell map is not numerically positive definite (reciprocal condition estimate {rcond:.3g}): "
+                      "investigate, no repair")
+    LS_T = np.ascontiguousarray(np.tril(Lc).T)
+    LSinv_T, info3 = lapack.dtrtri(LS_T, lower=0)
+    if info3 != 0:
+        raise SMCStop("scalable metric: the coarse factor of the cell map is singular: investigate, no repair")
+    return ({"LS_T": LS_T, "LSinv_T": np.triu(LSinv_T)},
+            {"patch": "cell map", "n_coarse": int(n_c), "single_pixels": int(np.sum(cells.count == 1)), "coarse_condition": float(1.0 / rcond),
+             "coarse_MB_float32": float(2 * n_c * n_c * 4 / 2 ** 20), "coarse_seconds": {"total": time.perf_counter() - t0}})
+
+
 def _pixel_response(st):
     """The image response of every model pixel, once per structure (parameter-independent): ``R`` ``(n_data,
     n_pix)`` (on the device) with R[:, p] = apply_L of a unit flux in pixel p in every band, and the data rows of each
@@ -815,6 +935,8 @@ def _m1_blocks(st, P, Binv_T, comp_Cinv_ss, patch):
     Then its Cholesky factor (dense, float64, no jitter): positive definiteness from the factorization and LAPACK's
     condition estimate (dpocon; the module's rule: reciprocal condition > _RANK_TOL), no eigendecomposition."""
     from scipy.linalg import lapack
+    if isinstance(patch, CellMap):
+        return _cell_map_blocks(st, P, Binv_T, comp_Cinv_ss, patch)
     dtype = _float_dtype()
     n_pix, n_b, n_f = st["n_pix"], st["n_b"], st["n_f"]
     t_ = {}
@@ -959,7 +1081,7 @@ def collective_decoupling(st, kind, patch, Mj, Pj, Dc, max_error=None):
     k = S.shape[1]
     Sj = jnp.asarray(S, dtype)
     ops_fn = make_structured_ops(st, kind, patch)
-    vm = _st_cached(st, ("decouple_ops", kind, int(patch)), lambda: {
+    vm = _st_cached(st, ("decouple_ops", kind, _patch_key(patch)), lambda: {
         "A": jax.jit(lambda X, M_: jax.vmap(ops_fn(M_)["apply"], in_axes=1, out_axes=1)(X)),
         "AT": jax.jit(lambda X, M_: jax.vmap(ops_fn(M_)["apply_T"], in_axes=1, out_axes=1)(X)),
         "H0": jax.jit(lambda X, P_: jax.vmap(lambda x: _h_full(st, x, P_, completion=False),
@@ -1152,7 +1274,7 @@ def _base_ops(st, kind, M, patch=2):
 
 def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts=False, seed=0, patch=2,
                             decouple=True, decouple_max_error=None, moments=None, map_batch=_MAP_BATCH,
-                            strength=None):
+                            strength=None, states=None):
     """The scalable metric of a stage from weighted samples ``theta`` ``(n, ndim)`` (physical) with ``weights``
     ``(n,)`` at temperature ``beta``, for a space whose ``metric_parts["structure"]`` is a :func:`make_structure`.
     Returns ``((M, c, zeros(1)), info)`` like :func:`spased.dev.physical_kernel.build_affine_metric` (M a pytree of
@@ -1165,7 +1287,14 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     rebuilt from its replay record. ``map_batch``: states per call when mapping the population into w (memory
     only). ``strength``: the shear strength s (None: the full shear; with ``moments`` the stage's stored s): the
     third element of the returned tuple is then s (float32), the kernel's strength argument. No jitter: a block that
-    is not numerically positive definite raises :class:`SMCStop`."""
+    is not numerically positive definite raises :class:`SMCStop`.
+    ``states`` ``(K, ndim)``, sampled variables w (M1 only, 2026-12-24): the curvature is averaged over these states instead of taken at the centre c.
+    The best fixed metric is the inverse of the expected curvature (Titsias 2023), and the curvature at the mean can be far below it: a pixel's mean log
+    mass is fainter than its typical state."""
+    if states is not None and kind != "m1":
+        raise ValueError("build_structured_metric: states= needs kind 'm1'")
+    if states is not None and not isinstance(patch, CellMap):
+        patch = uniform_cells((space.get("metric_parts") or {}).get("structure"), patch)
     if kind not in KINDS:
         raise ValueError(f"scalable metric: kind must be one of {KINDS}")
     st = (space.get("metric_parts") or {}).get("structure")
@@ -1196,21 +1325,28 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     s_j = None if strength is None else jnp.asarray(strength, dtype)
     theta_c = (c_j if space["shear"] is None and space.get("log") is None else
                pk._cached(space, "to_theta_s", lambda: jax.jit(lambda w, s_: pk.to_theta(space, w, s_)))(c_j, s_j))
-    jac, loc = _local_jacobians(space, st, theta_c, c_j, np.random.default_rng(seed), strength)
+    if states is None:
+        jac, loc = _local_jacobians(space, st, theta_c, c_j, np.random.default_rng(seed), strength)
+    else:
+        at = [jnp.asarray(w, dtype) for w in np.atleast_2d(states)]
+        sets = [_local_jacobians(space, st, pk.to_theta(space, w) if s_j is None else pk.to_theta(space, w, s_j), w, np.random.default_rng(seed), strength) for w in at]
+        jac, loc = {k: np.stack([j[k] for j, _ in sets]) for k in sets[0][0]}, dict(sets[0][1], curvature_states=len(at))
     times["jacobians"] = time.perf_counter() - t0
     P = dict(jac, beta=float(beta), Cinv=Cinv)
     # per-pixel blocks of H_bar in w
     t0 = time.perf_counter()
-    Ht = np.zeros((st["n_pix"], st["n_b"], st["n_b"]))
-    Ht[:, np.arange(st["n_b"]), np.arange(st["n_b"])] = (st["degree"][:, None] * _q_at(st, float(beta))[None, :]
-                                                         + np.asarray(st["qd"], np.float64))
-    Gpp = None
-    if st["pixel_phot"] is not None:
-        wr = _response_diag(st)
-        Gpp = np.einsum("pf,pfi,pfj->pij", wr, P["g"], P["g"])
-        Ht = Ht + float(beta) * Gpp
-    T = P["T"]
-    Hpp = np.einsum("pki,pkl,plj->pij", T, Ht, T) + Cinv_ss[None] / st["n_pix"] ** 2
+    prior = np.zeros((st["n_pix"], st["n_b"], st["n_b"]))
+    prior[:, np.arange(st["n_b"]), np.arange(st["n_b"])] = (st["degree"][:, None] * _q_at(st, float(beta))[None, :]
+                                                            + np.asarray(st["qd"], np.float64))
+    Gpp, Hpp = None, Cinv_ss[None] / st["n_pix"] ** 2
+    several = P["T"] if P["T"].ndim == 4 else P["T"][None]
+    for k, T in enumerate(several):                                    # one state, or the average over several
+        Ht = prior
+        if st["pixel_phot"] is not None:
+            g = P["g"][k] if P["T"].ndim == 4 else P["g"]
+            Gpp = np.einsum("pf,pfi,pfj->pij", _response_diag(st), g, g)
+            Ht = Ht + float(beta) * Gpp
+        Hpp = Hpp + np.einsum("pki,pkl,plj->pij", T, Ht, T) / len(several)
     times["pixel_blocks"] = time.perf_counter() - t0
     Pj = {k: jnp.asarray(v, dtype) for k, v in P.items()}          # one pytree layout per structure (cached jits)
     M = {}
@@ -1241,7 +1377,7 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     times["shared_coupling"] = time.perf_counter() - t0
     # the collective correction
     t0 = time.perf_counter()
-    AfT = _st_cached(st, ("base_T", kind, int(patch)),
+    AfT = _st_cached(st, ("base_T", kind, _patch_key(patch)),
                      lambda: jax.jit(lambda y, M_: _base_ops(st, kind, M_, patch)["apply_T"](y)))
     Dc = _collective_rows(st)
     Vc, G, Gi = collective_correction(lambda y: AfT(jnp.asarray(y, dtype), Mj), Dc, Ca)
@@ -1263,7 +1399,7 @@ def build_structured_metric(space, theta, weights, beta, kind="m1", return_parts
     times["total"] = time.perf_counter() - t_all
     info = {"kind": f"structured {kind}", "fallback": None, "version": SCALABLE_VERSION, "beta": float(beta),
             "collective_eigenvalues": ev.tolist(), "collective_condition": float(ev.max() / ev.min()),
-            "build_seconds": times, "decoupling": rep_dec, "Ca": Ca.tolist(), "patch": int(patch), **loc, **rep_k}
+            "build_seconds": times, "decoupling": rep_dec, "Ca": Ca.tolist(), "patch": _patch_key(patch), **loc, **rep_k}
     if st["pixel_phot"] is not None:
         wp = (space.get("metric_parts") or {}).get("weighted_predictions")
         if wp is not None:
