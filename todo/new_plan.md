@@ -96,8 +96,11 @@ decided on TNG, where there may be more gradients (user). Step rules reopen if f
   so three metrics per temperature in warmup too **[proposed]**, after the active question. Placing temperatures by traffic (Katzgraber et al. 2006)
   gains nothing when learned from one run. Test cases with exact answers, minutes: `tests/misc/metric_spacing/front2.py` (front, funnel).
 - **Round trips do not show a missed narrow neck [observed, funnel]:** 100 round trips, neck never visited. A check for this is open.
-- **New ideas, 2026-12-24, first tests on the Mac: [proposed]** (1) an emulator per pixel to steer the chains: cheaper steps for TNG, but under-samples low `tau` so far; (2) marginals from
-  the slope of ln P instead of visit counts; (3) a cruder likelihood for the hot temperatures; (4) mirrored chain pairs; (5) forecasting what a new band would add. Numbers: history, 2026-12-24.
+- **Where a sweep's time goes (GPU, 2026-12-24) [observed]:** at TNG's size the metric is 72% of a step, the emulator 23%. The leaner kernel gives chains at β = 1 3.2×, with the same transitions; ladders
+  1.6×, or 3.2× with metric patch 4, which moves scales of 4–17 pixels a third less; patch 3 mixes like patch 2 and is not timed yet. **[proposed]** Use it in the pipeline (`lean_kernel.in_pipeline()` until then). Not yet profiled: a binned SFH, a newer JAX ([profile_sweep.py](../scripts/profile_sweep.py)).
+- **Slides (`spased/dev/slides.py`), Mac only [observed]:** whole-galaxy moves along learned paths, any SFH. 2–3.5× fewer sweeps per draw for `tau`, age and dust at 18 × 18, 1.2× for the central mass. **[proposed]** GPU: `python scripts/slides_test.py galaxy`.
+- **The slowest thing left, for both SFHs [observed]:** contrasts between neighbouring pixels in the bright centre of the mass map. **[proposed]** Metric cells of single pixels there and coarse ones elsewhere: 2× cheaper draws, 8× smaller (prototype).
+- **Other ideas of 2026-12-24 [proposed]:** an emulator per pixel to steer the chains (matters once the metric is cheap; under-samples low `tau` so far); marginals from the slope of ln P; a cruder likelihood for the hot temperatures. Numbers: history.
 - **Chains on their own clock: [proposed]** without swaps, chains need not wait for each other: wasted GPU work 60% → 10% (counted, not timed).
 - **To do (user, 2026-11-25):** WCS geometry per band; emulator validation at the prior boundaries. **Proposed:** per-pixel ESS maps.
 - **Parked, with the condition that reopens each:** SMC for scenes, multicanonical / biased moves, computed weights between

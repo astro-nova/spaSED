@@ -19,7 +19,8 @@ check, saving built-in quantities. **Dropped (user, 2026-12-23):** settings for 
   | What | Waits for |
   |---|---|
   | Several metrics per temperature (`n_metrics`) | Stays in dev (user, 2026-12-24): AGN host, log age against log age with three metrics; a second start |
-  | Summed light per patch, leaner kernel (`patch_light.py`, `lean_kernel.py`) | A server test **[proposed]**: [23_12_play.md](23_12_play.md) |
+  | Leaner kernel (`lean_kernel.py`) | Timed on the GPU 2026-12-24: 3.2× at TNG's size for chains at β = 1, same transitions. The user's go-ahead **[proposed]** |
+  | Summed light per patch (`patch_light.py`) | A server test **[proposed]**: [23_12_play.md](23_12_play.md) |
 - **Small permanent test set:** flux conservation and units (SFHs: [test_stellar_ages.py](../tests/test_stellar_ages.py)). Fix or drop
   `test_scene_structure_on_the_toy_scene`, whose expectation is outdated.
 - **The start of an exponential SFH in the spectrum:** its jump falls between two points of the time grid, which puts the recent SFR off by up to 3%

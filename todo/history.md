@@ -9644,3 +9644,38 @@ keys: source=mock-qso,mock-galaxy,tng,toy · approach=hmc,emulator,nrpt,diagnost
 - [observed, forecast of a new band from finished draws, 3 × 3] Not settled. Reweighting the draws to remove a band leaves under 3% effective draws for 6 of 10 bands. Euclid H, total mass: 0.060 without, 0.049 forecast, 0.053 real; metallicity 0.269, 0.216, 0.200.
 - [observed, dropped: perturb the data and the smoothness prior, refit, 18 × 18, 250-300 L-BFGS steps] Mean ln age 2.9-3.3 sd off, 0.05-0.09 times as wide.
 - [corrections within the session] A first "4th order" run repeated the cubic terms; a first crude table was read one node off; a first forecast test used unconverged chains. All rerun or not used.
+
+### 2026-12-24 · Where a sweep's time goes (GPU), the leaner kernel, slides, and the metric in the bright centre
+keys: source=mock-qso,mock-galaxy,tng · approach=hmc,metric,nrpt,emulator,forward-model,diagnostics · kind=result,code,design,correction
+
+- [decision, user] The forecast of new bands is not part of the project. Do not focus on delayed tau: a binned SFH may be the more common case. Optimise what a profile of the sweep shows, on the GPU.
+- [code] `scripts/profile_sweep.py`: one leapfrog step of the pipeline's kernel with one part knocked out at a time; no sampling, a few minutes.
+- [observed, user-provided, GTX 1080 Ti, JAX 0.4.30, 16 chains, a metric per chain] TNG's size, delayed tau, five maps, patch 2: 48.7 ms per step, metric 72%, emulator 23%, PSF and pixels 3%. Mock quasar: 1.82 ms, PSF and pixels 52%, metric 34%,
+  emulator 6%. Leaner kernel (`spased/dev/lean_kernel.py`), TNG's size: patch 2 30.5 ms with a metric per chain and 15.2 with one for all; patch 4 15.2 and 14.1; patch 6 14.4 and 14.0. Mock quasar 1.47 and 1.37. The driver's CPU work is negligible.
+- [observed, Mac] The CPU split is different: metric 31%, emulator 67% at TNG's size. With four age bins instead of delayed tau: metric 71%, emulator 21%. Not measured on the GPU (needs SPS_HOME).
+- [code, dev] `lean_kernel.in_pipeline()`: the pipeline's ladder and beta = 1 chains with the leaner kernel, the metric read once when all chains share it. No pipeline file changed. Test: the same chains for a few sweeps (`tests/dev/test_lean_kernel.py`).
+- [observed, Mac, TNG's size, made-up data, 96 trajectories, step 0.13, metrics from the same draws] Squared move over variance with patches 2, 3, 4, 6: levels and gradients 0.69, 0.71, 0.64, 0.43; scales of 17 to 4 pixels 0.70, 0.60, 0.44, 0.36; single pixels 0.73, 0.75, 0.62, 0.59
+  (errors 0.03-0.06). Patch 3 (58 MB) mixes like patch 2 (303 MB); patch 4 does not quite. Patch 3 is not timed on the GPU.
+- [design and code, dev, slides: `spased/dev/slides.py`, test `tests/dev/test_slides.py`, server test `scripts/slides_test.py` (rehearsed on the Mac, not run)] After each sweep, one Metropolis move per shared parameter and per map level along a learned curved path: the same small affine flow in every pixel (logits inside the prior box, each
+  pixel's light held fixed), with exact inverse and Jacobian. Its 20-40 coefficients minimise the noise of the slope of ln P along it. One likelihood value per move.
+- [observed, are slides exact?] 65,536 exact prior draws of the toy scene, every slide accepted 29-40% of the time, light held, logs and walls included: what enters each 5% tail equals what leaves it (14 comparisons, at most 1.8 sigma), variances unchanged to 0.2-0.6%.
+  3 × 3 mock, 128 chains against the four long ladders: width of ln tau 0.99 ± 0.03, 9 sweeps per draw against 48 without slides. Slides alone on 8,192 ladder states: tau balanced; mean age and mass lose 2.3-2.6 sigma from their low tails, not counting the ladders' own sampling error.
+- [correction, within the session] An earlier exactness run reported as passed was of the log-mass version; with light held only its mass slide had moved (random prior draws leave the mass box).
+- [observed] TNG's size: moves of all 23,805 parameters accepted 31-42% of the time.
+- [observed, 18 × 18 delayed tau, four runs of 155 to 200 scored sweeps (prototype and module, two sets of starts), three rounds of slides, against equally long stretches of the saved chains] Sweeps per draw: ln tau 65 -> 11-32, mean ln age 60 -> 19-47, centre ln age 36 -> 11-23,
+  centre dust 20 -> 4-7, dust level 7 -> 3, metallicity 6 -> 2-3, total mass 15 -> 9-13, centre mass 34 -> 16-43: gains 3.4, 2.1, 2.3, 3.5, 2.5, 2.3, 1.3, 1.2. Slides take 0.10 s per sweep, HMC 0.46 (Mac). Centres within 0.06 sd. Learned from another run's draws; from the
+  run's own warmup in the next line.
+- [open] ln tau is 0.88 times as wide as in the saved chains. Those run high: against all six earlier runs together slides have 3.3-3.7% above the 95% point (summed-light runs 4.0 ± 0.5%) and 3.4-3.6% below the 5% point (5.0 ± 0.7%). Both tails together 7% against 9%, about 2 errors.
+  Two more runs from other starts: sd 0.43 again (six earlier runs 0.48). The exactness checks above give no reason for it; the GPU test has the length to decide. Trajectories 0.3 times as long are no better with slides.
+- [observed, 18 × 18, four age bins, smoothness and ratio priors chosen by the agent for this test] Levels: metallicity 11 -> 2 sweeps, SFR ratios 8 -> 2-3, dust 13 -> 7, mass 18 -> 10; central pixels no gain.
+- [correction, within the session] The first gain quoted for slides (3-4x) compared short runs with long ones; with equal lengths that version gave 1.3-1.5x. Holding each pixel's light fixed gave the numbers above.
+- [observed, both SFHs] The slowest patterns of a run (time-lagged covariances) are contrasts between neighbouring pixels in the bright centre of the mass map, finer than the PSF: single central mass pixels 74 (bins) and 37 (delayed tau) sweeps per draw, outer ones 10 and 2.
+- [observed, 18 × 18, bins, eigenvalues of A^T H A for the curvature averaged over 16 draws] Cells of 2 × 2 pixels leave 15 directions with under 0.1 of the assumed curvature, 6 × 6 cells 19 with 78 times fewer numbers. Single pixels for the mass of the 100 brightest pixels
+  and 6 × 6 cells for the rest: 1, with 8 times fewer numbers than today. A cosine transform does not help.
+- [observed, sampling, windows of 1,500 gradients, one or two runs each] Gradients per draw of central mass pixels: today 609; that metric 291, with slides 263; full curvature 306. The other quantities are not better with the metric alone (levels worse), best or near best with slides.
+  6 × 6 cells from the averaged curvature do as well as today's 2 × 2 cells except for the mass level (289 against 168).
+- [observed, dropped] Shortening the levels in the metric, since slides move them, does not allow larger steps at TNG's size (acceptance at step 0.2: 0.57, 0.59, 0.50 for variances x 1, 0.1, 0.01).
+- [observed, dropped] Two- and three-stage integrators (Blanes et al. 2014) at equal cost, TNG's size: acceptance at steps 0.1 / 0.15 / 0.2 / 0.25 0.90, 0.60, 0.26, 0 and 0.90, 0.71, 0.04, 0 against 0.85, 0.66, 0.31, 0 for leapfrog. The step is limited by stiffness, not by
+  the number of parameters as the agent had argued.
+- [observed, JAX 0.12.2, Python 3.14, numpy 2.5, separate environment on the Mac] The library runs unchanged: ln L within 1e-4, gradients within 3e-4 of their rms. Of 14 test files run, the only new failures are two tests that call `np.trapz`, gone from numpy 2. Speed on the GPU unknown.
+  [read] JAX's CUDA 12 build supports the GTX 1080 Ti, the CUDA 13 build does not; it asks for cuDNN 9.10.2 or later, the last version whose support matrix was seen to list Pascal: pin 9.10.2.

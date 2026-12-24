@@ -50,6 +50,13 @@ later which data tables ship with the package. Until then, other machines need t
 | [agn_host_arms.py](../agn_host_arms.py) | **Rehearsed on the Mac on a stand-in for the set-up; `--check` on the server is next.** Two ladders from scratch, same start and seed, SFH times in log: one and three metrics per slot (`--arms lin1` adds linear times). Changes to the saved model: delayed-tau SFH, Gaussian dust prior, scattered quasar light behind `dust2`. Uses the shared-parameter emulator and times it against the standard one. Resumable; `--hours` per ladder; `--report`: CPU. | `--setup`: an AGN fit's working directory (read only), now `data/manda-agn/obj800993163492677125/pipeline_2agn` → `tests/agn_host_arms/<object>_<set-up>_sfh-delayed_dust-gauss_scat-dust2/` (`figures/`, `stages/`, `ladder_<arm>.pkl`) |
 | [agn_host_light.py](../agn_host_light.py) | **Proposed 2026-12-23, not authorized; `--check` ran on the Mac's stand-in.** `agn_host_arms.py` with one more ladder, `light1`: summed light of 3 × 3 patches instead of log mass (`spased/dev/patch_light.py`), leaner kernel. Same options and output folder. Reading rule in the header. | as `agn_host_arms.py` → `ladder_light1.pkl`, the same figures |
 
+## Time per sweep, and slides (to run on the GPU server, 2026-12-24)
+
+| Script | Status and purpose | Inputs → outputs |
+|---|---|---|
+| [profile_sweep.py](../profile_sweep.py) | **Run on the GPU 2026-12-24 for the quasar and TNG's size; next: `--scenes bins` (needs `SPS_HOME`), and all scenes with a newer JAX.** Which part of a leapfrog step takes the time, by knocking out one at a time; the leaner kernel and coarser metrics beside it. No sampling, a few minutes. `--fit WORKDIR`: other fits. | stage 1 of the mocks, or of the fits given → `tests/misc/profile_sweep_<device>.png`, `.json` |
+| [slides_test.py](../slides_test.py) | **To run; rehearsed on the Mac.** `python scripts/slides_test.py galaxy` (or `quasar`), about 35 min: 16 chains at β = 1 from a finished ladder, HMC alone and with slides, for equal times. Reading rule in the header. | a finished dev ladder (read only) → `tests/misc/slides_test_<scene>.png`, `.npz`, table |
+
 ## Emulator gradient (to run on the GPU server, 2026-12-22)
 
 | Script | Status and purpose | Inputs → outputs |

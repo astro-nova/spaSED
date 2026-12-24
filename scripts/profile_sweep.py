@@ -137,7 +137,7 @@ def profile(label, model, observations):
         print(f"      {n:20s} {v:8.2f} ms  {100 * v / times[0]:4.0f}%", flush=True)
     first = lambda M: jax.tree_util.tree_map(lambda a: a[:1], M)
     res["lean"] = {}
-    for patch in range(fine, 7, 1 if fine > 2 else 2):
+    for patch in [p for p in (2, 3, 4, 6) if p >= fine]:
         if patch > fine:
             ops, M, c, mb = metrics(patch)
         for name, m in ((f"patch {patch}, a metric per chain", M), (f"patch {patch}, one for all", first(M))):
