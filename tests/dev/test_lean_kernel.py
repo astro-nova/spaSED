@@ -102,3 +102,37 @@ def test_patch_light_map_on_the_toy_scene(tmp_path, monkeypatch):
     (v0, g0), (v1, g1) = jax.value_and_grad(density)(f(w)), jax.value_and_grad(once)(f(w))
     np.testing.assert_allclose(v1, v0, atol=1e-3)
     np.testing.assert_allclose(g1, g0, atol=2e-3 * float(jnp.sqrt(jnp.mean(g0 ** 2))) + 1e-3)
+
+
+def test_in_pipeline_runs_the_same_chains():
+    """The pipeline's ladder and its chains at beta = 1 on a small Gaussian grid with the structured metric: the same with and without the lean kernel
+    for a few sweeps (later, float32 rounding separates any two chains), the metric read once for all chains, and everything restored afterwards."""
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "inference"))
+    from inference_targets import linear_grid_target
+    from spased.dev import lean_kernel
+    from spased.inference import nrpt
+    before, copies = (nrpt._compiled, nrpt._Metrics.get), []
+    settings = nrpt.NRPTSettings(n_rounds=3, n_chains_initial=5, n_production=16, min_round_sweeps=8, batch_size=4, patch=2, n_reference=64, coordinates="physical")
+
+    def run():
+        target = linear_grid_target()
+        ladder = lambda **kw: nrpt.run_nrpt(target, settings, init_theta=target["truth"]["mean"], verbose=0, progress=False, **kw)
+        return target, np.array(ladder(stop_after_sweeps=4)["theta"]), ladder()
+
+    target, early, st = run()
+    with lean_kernel.in_pipeline():
+        inner = nrpt._Metrics.get
+        nrpt._Metrics.get = lambda self, slots: (lambda out: copies.append((len(slots), out[1].shape[0])) or out)(inner(self, slots))
+        _, early_lean, _ = run()
+        copies.clear()
+        starts = np.asarray(st["theta"])[-4:]
+        new = nrpt.run_chains(dict(target, _nrpt_compiled={}), st, starts, 4, verbose=0, progress=False)
+        nrpt._Metrics.get = inner
+    assert (nrpt._compiled, nrpt._Metrics.get) == before
+    assert set(copies) == {(4, 1)}
+    old = nrpt.run_chains(target, st, starts, 4, verbose=0, progress=False)
+    np.testing.assert_allclose(early_lean, early, atol=2e-3)
+    np.testing.assert_allclose(new["theta"], old["theta"], atol=2e-3)
+    np.testing.assert_array_equal(new["rec"]["L"], old["rec"]["L"])
