@@ -82,11 +82,13 @@ sampler:
     n_rounds: 10                 # warmup rounds of 2^r sweeps: Pigeons.jl default (unconfirmed)
     min_round_sweeps: 32         # shortest warmup round (user 2026-12-22): shorter ones could shrink the ladder until it
                                  # lost its link to the prior; 2: as runs made before this setting
-    coordinates: physical        # declared: parameters whose component asks for it (Parameter(coordinate="log"), e.g.
-                                 # tage and tau of DelayedTauSFH) are sampled in their logarithm; the priors stay the same
+    coordinates: declared        # parameters whose component asks for it (Parameter(coordinate="log"), e.g. tage and tau of
+                                 # DelayedTauSFH) are sampled in their logarithm, the priors stay the same (user 2026-12-24);
+                                 # physical: every parameter as it is
     n_chains_initial: 10         # first ladder: Pigeons.jl default (unconfirmed); N adapts to ceil(2 Lambda) + 1
     n_reference: 1024            # exact prior draws placing the first ladder's hot rungs (unconfirmed)
-    max_collisions: 7            # reflections per drift before a proposal is rejected: design D4 proposal (unconfirmed)
+    max_collisions: 100          # reflections per drift before a proposal is rejected (user 2026-12-24: the value of the mock
+                                 # runs that passed; 7 before)
     kind: m1                     # scalable metric: M1 (per-pixel blocks + exact coarse level)
     patch: 2                     # coarse-level patch [model pixels]: 2 the finest; larger only for device memory,
                                  # measured per image (scripts/archive/cells/scalable_metric_tng_probe_cell.py)
@@ -104,8 +106,14 @@ sampler:
     # target
     tempered_continuity: []      # maps whose ContinuityPrior is tempered with the likelihood (q holds them uniform):
                                  # only when their box-truncated prior draws cannot be made exactly
+    # production: explore, then sample (user 2026-12-24)
+    production: chains           # chains: the frozen ladder explores for n_explore sweeps, then n_chains chains at beta = 1 start
+                                 # from its cold states, evenly spaced, with its frozen kernel and no swaps; the posterior is
+                                 # these chains. ladder: the ladder's own beta = 1 states (all runs before)
+    n_explore: null              # sweeps of the ladder before the chains start; null: 2^n_rounds (1024, as in the tests)
+    n_chains: null               # null: batch_size, one full kernel call (16, as in the tests)
     # length (not part of a run's identity: fit(warmup, n_production=...) extends a finished run)
-    n_production: null           # production sweeps after the freeze; null: 2^n_rounds
+    n_production: null           # production sweeps (of every chain) after the freeze; null: 2^n_rounds
 
 # ---------------------------------------------------------------------------
 # Reports (never part of a result's identity)

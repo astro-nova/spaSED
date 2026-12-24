@@ -99,15 +99,17 @@ def plot_traces(x, values, labels, chi2_per_pixel=None, failures=None, marks=Non
     not a reduced χ²; an array per step or ``(steps, values)`` for a
     subset), numerical-failure markers and vertical lines at adaptation
     changes. ``series``: optional labels of separate full-run repetitions
-    (one colour each)."""
+    or chains (one colour each; named in the legend up to ten)."""
     values = np.atleast_2d(np.asarray(values, float))
     k = values.shape[1]
     extra = chi2_per_pixel is not None
     fig, axes = plt.subplots(k + extra, 1, sharex=True, figsize=(8, 1.6 * (k + extra) + 0.6),
                              squeeze=False)
     x = np.asarray(x, float)
+    names = [] if series is None else list(np.unique(series))
+    named = 0 < len(names) <= 10
     groups = [(None, np.ones(len(x), bool))] if series is None else [
-        (s, np.asarray(series) == s) for s in np.unique(series)]
+        (s if named else None, np.asarray(series) == s) for s in names]
     for j in range(k):
         ax = axes[j, 0]
         for lab, sel in groups:
@@ -129,7 +131,7 @@ def plot_traces(x, values, labels, chi2_per_pixel=None, failures=None, marks=Non
         for m in (marks or []):
             ax.axvline(m, color="0.6", lw=0.6, ls=":")
     axes[-1, 0].set_xlabel(xlabel)
-    if series is not None or (failures is not None and np.any(failures)):
+    if named or (failures is not None and np.any(failures)):
         axes[0, 0].legend(fontsize=7)
     if title:
         fig.suptitle(title, fontsize=10)

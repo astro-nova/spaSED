@@ -52,9 +52,9 @@ def quantity_assessment(sample_set, quantities, model=None, include_V=True):
                 kept = {qq.name: v for qq, v in zip(quantities, evaluate_quantities(
                     model, quantities, np.asarray(sample_set.theta, float)).T)}
             x, spacing, source = kept[q.name], spacing_kept, f"kept states (every {spacing_kept} sweeps)"
-        rows.append(_row(q.name, q.label, q.units, x, spacing, source))
+        rows.append(_row(q.name, q.label, q.units, sample_set.by_chain(x), spacing, source))
     if include_V and "V" in sample_set.traces:
-        rows.append(_row("V", "V = ln L (+ ln p - ln q)", "nats", sample_set.traces["V"], 1,
+        rows.append(_row("V", "V = ln L (+ ln p - ln q)", "nats", sample_set.by_chain(sample_set.traces["V"]), 1,
                          "every production sweep"))
     return rows
 

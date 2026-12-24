@@ -339,6 +339,13 @@ def _preflight(model, cfg):
     except (NotImplementedError, ValueError) as err:
         out["reference"] = f"NOT AVAILABLE: {err}"
         out["reference_ok"] = False
+    if sec.get("coordinates") == "declared":       # a prior that reaches zero cannot be sampled in its logarithm
+        from ..inference.target import scene_log_coordinates
+        try:
+            log = scene_log_coordinates(model, model.components)
+            out["sampled in their logarithm"] = ", ".join(log["names"]) if log else "none"
+        except ValueError as err:
+            out["reference"], out["reference_ok"] = f"NOT AVAILABLE: {err}", False
     return out
 
 
@@ -1033,10 +1040,10 @@ def warmup(initialization_result, *, start="best", run="main", config=None, reru
     rounds = summary.get("rounds", [])
     if frozen and rounds and rounds[-1].get("sweeps"):
         per = 60.0 * rounds[-1]["minutes"] / rounds[-1]["sweeps"]
-        n_prod = settings.production_sweeps if hasattr(settings, "production_sweeps") else None
         cost = {"seconds per sweep (last round, measured)": per}
+        n_prod = backend.production_cost(settings, int(summary.get("N") or 0))
         if n_prod:
-            cost[f"projected production [h] for {n_prod} sweeps at that cost"] = per * n_prod / 3600.0
+            cost[f"projected production [h] for {backend.length(settings)} sweeps at that cost"] = per * n_prod / 3600.0
     res = WarmupResult(workdir, cfg, mr, run, backend.name, k, theta0, qnames, summary,
                        np.asarray(st["theta"][-1], float), cost, status="finished" if frozen else "stopped",
                        inputs=inputs, timing={"seconds": time.time() - budget.t0})
@@ -1141,9 +1148,11 @@ def fit(warmup_result, *, n_production=None, config=None, rerun=False):
     rows = quantity_assessment(ss, report_qs, model) if ss is not None else []
     diag = backend.diagnostics(st) if ss is not None else {}
     emu_check = _posterior_emulator_check(mr, ss.theta, cfg) if (finished and ss is not None) else None
-    production = {"sweeps": 0 if ss is None else len(ss.trace_sweep), "requested": n_req,
-                  "temperatures": diag.get("temperatures"), "hours": float(st["seconds"]) / 3600.0,
+    production = {"sweeps": 0 if ss is None else ss.n_sweeps, "requested": n_req,
+                  "temperatures": diag.get("temperatures"), "hours": float(out.get("seconds", st["seconds"])) / 3600.0,
                   "status": out["status"]}
+    if diag.get("chains"):
+        production.update(chains=diag["chains"]["n_chains"], exploration_sweeps=diag["production_sweeps"])
     res = FitResult(workdir, cfg, mr, run, backend.name, warmup_result.quantity_names, rows, diag, emu_check,
                     production, status="finished" if finished else "stopped", inputs=inputs,
                     timing={"seconds": time.time() - budget.t0}, sample_digest=None if ss is None else ss.digest())

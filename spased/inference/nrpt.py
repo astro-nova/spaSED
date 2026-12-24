@@ -61,7 +61,8 @@ from .target import physical_space, summaries as _summaries, summary_names, quan
 
 __all__ = ["NRPTSettings", "run_nrpt", "load_checkpoint", "records_path", "nrpt_report", "round_trips",
            "tau_batch_means", "ladder_split", "lineage_sides", "run_fixed_beta", "rebuild_rung_kernel",
-           "origin_profile", "run_digest", "summary_names", "VERSION", "STORAGE_VERSION"]
+           "run_chains", "load_chains", "RunSettings", "chain_starts", "origin_profile", "run_digest", "summary_names",
+           "VERSION", "STORAGE_VERSION"]
 
 VERSION = "2026-11-25a"        # the sampling algorithm (= spased.dev.nrpt_physical's)
 STORAGE_VERSION = "2026-12-17a"   # records outside the checkpoint (this module)
@@ -79,12 +80,12 @@ _R_REBUILT_PILOT = 8
 
 @dataclasses.dataclass
 class NRPTSettings:
-    """Settings of :func:`run_nrpt` and their sources (todo/nrpt_shared_kernel.md; the same fields and defaults as
-    the development driver's).
+    """Settings of :func:`run_nrpt` and their sources (todo/nrpt_shared_kernel.md; fields shared with the development
+    driver's, whose defaults for ``coordinates`` and ``max_collisions`` differ).
 
     Method: ``n_rounds`` 10 and ``n_chains_initial`` 10 (Pigeons.jl defaults, to be confirmed by the user);
-    ``n_reference`` 1024 exact prior draws for the first ladder; ``max_collisions`` 7 (D4 proposal, to be
-    confirmed); ``kind`` / ``patch``: the scalable metric (M1; patch 2 the finest, larger only for memory);
+    ``n_reference`` 1024 exact prior draws for the first ladder; ``max_collisions`` 100 (user, 2026-12-24; 7
+    before); ``kind`` / ``patch``: the scalable metric (M1; patch 2 the finest, larger only for memory);
     ``batch_size``: rungs per kernel call (memory; with ``fill`` it also sets which rungs share a lockstep, so it is
     part of the run's identity); ``metric_bands`` / ``rungs_per_band``: share metric slots between adjacent rungs
     (memory); ``divergence_threshold`` 1000 (recorded); ``step_rule`` "buchholz" (or "dual_averaging" with the
@@ -92,10 +93,11 @@ class NRPTSettings:
     ``min_round_sweeps`` 32 (user, 2026-12-22): every warmup round resizes the ladder from its own swap rates, and rounds
     of 2 and 4 sweeps, with one or two swaps per pair, could shrink it until it lost its link to the prior. 2: rounds
     of 2^r sweeps, as every run before the setting; those runs keep them and stay resumable and extendable.
-    ``coordinates``: "physical" (default, the chain unchanged) or "declared": the parameters whose component declares
-    ``Parameter(coordinate="log")`` move in their logarithm inside the HMC kernel and its metric, with the exact
+    ``coordinates``: "declared" (default, user 2026-12-24): the parameters whose component declares
+    ``Parameter(coordinate="log")``, if any, move in their logarithm inside the HMC kernel and its metric, with the exact
     Jacobian, so priors and posterior are the same. States, swaps, V and every record stay physical; the metric's
-    stored moments are those of the sampled variables.
+    stored moments are those of the sampled variables. "physical": every parameter as it is, as every run before the
+    setting.
 
     Length: ``n_production`` (None: 2^n_rounds) may change on any call, a finished run included.
 
@@ -106,7 +108,7 @@ class NRPTSettings:
     n_chains_initial: int = 10
     n_production: Optional[int] = None
     n_reference: int = 1024
-    max_collisions: Optional[int] = 7
+    max_collisions: Optional[int] = 100
     kind: str = "m1"
     patch: int = 2
     batch_size: int = 16
@@ -127,7 +129,7 @@ class NRPTSettings:
     step_limit: str = "none"
     fill: bool = True
     min_round_sweeps: int = 32
-    coordinates: str = "physical"
+    coordinates: str = "declared"
 
     def __post_init__(self):
         if self.coordinates not in ("physical", "declared"):
@@ -176,6 +178,51 @@ class NRPTSettings:
     @property
     def production_sweeps(self):
         return int(self.n_production) if self.n_production is not None else 2 ** int(self.n_rounds)
+
+
+@dataclasses.dataclass
+class RunSettings(NRPTSettings):
+    """The settings of a fit: the ladder's (:class:`NRPTSettings`) and what follows it.
+
+    ``production`` "chains" (explore, then sample): the frozen ladder runs for ``n_explore`` sweeps (None: 2^n_rounds),
+    then ``n_chains`` chains (None: ``batch_size``, one full kernel call) sample at beta = 1 for ``n_production`` sweeps
+    (:func:`run_chains`). "ladder": ``n_production`` sweeps of the ladder, as every run before the setting."""
+    production: str = "chains"
+    n_explore: Optional[int] = None
+    n_chains: Optional[int] = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.production not in ("chains", "ladder"):
+            raise ValueError("production: 'chains' or 'ladder'")
+        if self.production == "ladder":
+            if self.n_explore is not None or self.n_chains is not None:
+                raise ValueError("n_explore and n_chains apply to production='chains' only")
+            return
+        if self.chains < 2 or self.explore_sweeps < self.chains:
+            raise ValueError(f"production='chains': at least two chains and one exploring sweep per chain (n_chains {self.chains}, "
+                             f"n_explore {self.explore_sweeps})")
+
+    @property
+    def chains(self):
+        return int(self.batch_size if self.n_chains is None else self.n_chains)
+
+    @property
+    def explore_sweeps(self):
+        return 2 ** int(self.n_rounds) if self.n_explore is None else int(self.n_explore)
+
+    def ladder(self):
+        """The ladder's settings: its production is the exploration when chains follow."""
+        d = {f.name: getattr(self, f.name) for f in dataclasses.fields(NRPTSettings)}
+        if self.production == "chains":
+            d["n_production"] = self.explore_sweeps
+        return NRPTSettings(**d)
+
+    def identity(self):
+        out = _identity_settings(self.ladder().to_dict())
+        if self.production == "chains":
+            out.update(production="chains", n_explore=self.explore_sweeps, n_chains=self.chains)
+        return out
 
 
 # Execution settings (may change on resume: sampling and random streams do not depend on them) and the length.
@@ -576,7 +623,7 @@ def _snapshot(st, store, label):
 
 
 def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_budget=None, verbose=1,
-             progress=True, stop_after_sweeps=None, stop_at_freeze=False):
+             progress=True, stop_after_sweeps=None, stop_at_freeze=False, starts_at=None):
     """NRPT with the physical kernel on ``target`` (:func:`spased.inference.target.scene_target` /
     :func:`~spased.inference.target.make_target`; needs the physical box, ``metric_parts`` with the scalable
     ``structure`` and ``collective`` directions).
@@ -585,7 +632,8 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     exists (identity settings and VERSION must match; execution settings and ``n_production`` may change); the
     records go to :func:`records_path`. ``time_budget``: seconds for this call. ``stop_at_freeze``: stop when
     ladder, metrics and steps are frozen (status ``"frozen"``; a run already in production returns at once).
-    ``stop_after_sweeps`` (testing) stops after that many sweeps.
+    ``stop_after_sweeps`` (testing) stops after that many sweeps. ``starts_at``: production sweeps whose beta = 1 state is
+    kept whatever ``keep_every`` (the starts of :func:`run_chains`; :func:`chain_starts` reads them).
 
     Returns the state dict with its records attached (``status`` "done", "frozen" or "stopped...")."""
     from ..utils.progress import tqdm
@@ -599,7 +647,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
     if st_ is None:
         raise ValueError("run_nrpt: the target has no metric_parts['structure'] (the scalable metric)")
     kern, V_fn = _compiled(target, s, space)
-    log_names = list(target["log_coordinates"]["names"]) if s.coordinates == "declared" else None
+    log_names = list(target["log_coordinates"]["names"]) if space.get("log") is not None else None
     if log_names is not None and verbose:
         print(f"[nrpt] sampled in their logarithm (priors unchanged): {', '.join(log_names)}")
     d = int(target["ndim"])
@@ -685,6 +733,9 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
         if log_names is not None:
             st["log_coordinates"] = log_names
         store.truncate({})
+    if starts_at is not None:
+        st["starts_at"] = [int(j) for j in starts_at]
+    keep_also = set(st.get("starts_at") or ())
     metrics = _Metrics(space, s, st["betas"], st["slot_rung"], st["sources"], verbose=bool(verbose))
     st["sources"] = metrics.sources
     if verbose:
@@ -851,7 +902,7 @@ def run_nrpt(target, settings=None, init_theta=None, checkpoint_path=None, time_
             if Qrow is not None:
                 row["Q"] = Qrow
             store.append("production", row)
-            if j % int(s.keep_every) == 0:
+            if j % int(s.keep_every) == 0 or j in keep_also:
                 store.append("cold", {"theta": theta[-1].copy(), "sweep": np.int64(j)})
             if s.snapshot_every is not None and (j + 1) % int(s.snapshot_every) == 0:
                 _snapshot(st, store, f"production sweep {j + 1}")
@@ -1186,7 +1237,7 @@ def nrpt_report(st, target=None, verbose=True):
 
 def _run_settings(st):
     fields = {f.name for f in dataclasses.fields(NRPTSettings)}
-    return NRPTSettings(**{"min_round_sweeps": 2, **{k: v for k, v in st["settings"].items() if k in fields}})
+    return NRPTSettings(**{"min_round_sweeps": 2, "coordinates": "physical", **{k: v for k, v in st["settings"].items() if k in fields}})
 
 
 def _sha(*arrays):
@@ -1320,6 +1371,35 @@ def rebuild_rung_kernel(target, st, rung, states, theta0, n_pilot=None, seed=0, 
     return kernel
 
 
+def _fixed_beta_sweep(kern, metrics, slots, dists, rungs, betas, theta, s, seed, j, dtype):
+    """Sweep ``j`` of chains at the fixed ``rungs``: each draws its step and length from its rung's distribution and moves with
+    the metric in ``slots``. Random numbers depend only on ``(s.seed, seed, j)``. Returns ``(kernel outputs per chain, eps, L)``."""
+    B, C = int(s.batch_size), len(rungs)
+    rng = np.random.default_rng([int(s.seed), _R_FIXED, int(seed), j])
+    eps, L = np.zeros(C), np.ones(C, int)
+    for c, k in enumerate(rungs):
+        dk = dists[k]
+        i = rng.choice(len(dk["p"]), p=dk["p"])
+        eps[c], L[c] = dk["eps"][i], dk["L"][i]
+    keys = _keys(s, (_R_FIXED, int(seed), j), C)
+    order = np.argsort(L, kind="stable")
+    out_all = None
+    for b0 in range(0, C, B):
+        ks = order[b0:b0 + B]
+        nb = len(ks)
+        pad = np.concatenate([ks, np.repeat(ks[-1:], B - nb)])
+        Md, cd = metrics.get(slots[pad])
+        out = kern(keys[pad], jnp.asarray(theta[pad], dtype), jnp.asarray(eps[pad], dtype),
+                   jnp.asarray(L[pad], jnp.int32), jnp.int32(int(L[pad].max())),
+                   jnp.asarray(betas[rungs[pad]], dtype), Md, cd, jnp.zeros(1, dtype))
+        out = [np.asarray(o)[:nb] for o in out]
+        if out_all is None:
+            out_all = [np.zeros((C,) + o.shape[1:], o.dtype) for o in out]
+        for q, o in enumerate(out):
+            out_all[q][ks] = o
+    return out_all, eps, L
+
+
 def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=None, time_budget=None, verbose=1,
                    progress=True, stop_after_sweeps=None, kernel=None):
     """Chains at fixed rungs of a FINISHED run ``st``, each with exactly that rung's production kernel (or a
@@ -1411,29 +1491,7 @@ def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=
             break
         n_call += 1
         j = fx["sweep"]
-        rng = np.random.default_rng([int(s.seed), _R_FIXED, int(seed), j])
-        eps, L = np.zeros(C), np.ones(C, int)
-        for c, k in enumerate(rungs):
-            dk = dists[k]
-            i = rng.choice(len(dk["p"]), p=dk["p"])
-            eps[c], L[c] = dk["eps"][i], dk["L"][i]
-        keys = _keys(s, (_R_FIXED, int(seed), j), C)
-        order = np.argsort(L, kind="stable")
-        out_all = None
-        th = fx["theta"]
-        for b0 in range(0, C, B):
-            ks = order[b0:b0 + B]
-            nb = len(ks)
-            pad = np.concatenate([ks, np.repeat(ks[-1:], B - nb)])
-            Md, cd = metrics.get(slots[pad])
-            out = kern(keys[pad], jnp.asarray(th[pad], dtype), jnp.asarray(eps[pad], dtype),
-                       jnp.asarray(L[pad], jnp.int32), jnp.int32(int(L[pad].max())),
-                       jnp.asarray(betas[rungs[pad]], dtype), Md, cd, jnp.zeros(1, dtype))
-            out = [np.asarray(o)[:nb] for o in out]
-            if out_all is None:
-                out_all = [np.zeros((C,) + o.shape[1:], o.dtype) for o in out]
-            for q, o in enumerate(out):
-                out_all[q][ks] = o
+        out_all, eps, L = _fixed_beta_sweep(kern, metrics, slots, dists, rungs, betas, fx["theta"], s, seed, j, dtype)
         fx["theta"] = out_all[0].astype(np.float32)
         fx["V"] = out_all[1].astype(np.float64)
         R = fx["rec"]
@@ -1460,3 +1518,131 @@ def run_fixed_beta(target, st, rungs, theta0, n_sweeps, seed=0, checkpoint_path=
     fx["status"] = "done" if fx["sweep"] >= int(n_sweeps) else "stopped"
     save()
     return fx
+
+
+# ---------------------------------------------------------------------------
+# explore, then sample
+# ---------------------------------------------------------------------------
+
+def start_sweeps(n_explore, n_chains):
+    """The exploration's production sweeps whose beta = 1 states start the chains: evenly spaced, first to last."""
+    return np.linspace(0, int(n_explore) - 1, int(n_chains)).astype(int)
+
+
+def chain_starts(st):
+    """``(n_chains, ndim)`` starts of :func:`run_chains`: the beta = 1 states at ``st["starts_at"]``."""
+    if st.get("starts_at") is None:
+        raise ValueError("chain_starts: the run kept no starts (run_nrpt(starts_at=...))")
+    sweeps = np.asarray(st["prod"]["cold_sweep"], int)
+    at = np.searchsorted(sweeps, st["starts_at"])
+    if at.max(initial=0) >= len(sweeps) or np.any(sweeps[at] != st["starts_at"]):
+        raise SamplerStop("chain_starts: the exploration has not reached every start")
+    return np.asarray(st["prod"]["cold"], np.float32)[at]
+
+
+def run_chains(target, st, starts, n_sweeps, checkpoint_path=None, time_budget=None, keep_every=10, checkpoint_every=50,
+               verbose=1, progress=True, stop_after_sweeps=None):
+    """The second half of "explore, then sample": chains at beta = 1 from ``starts`` ``(C, ndim)``, with the frozen cold kernel
+    (metric, step sizes, lengths) of the finished ladder ``st`` and no swaps. The transitions are those of
+    :func:`run_fixed_beta` with seed 0; here the states are kept and the records live outside the checkpoint.
+
+    Resumable, and a finished run asked for more sweeps continues exactly. Refused when the ladder, the starts or the target
+    are not those it began with. Chains that never leave the solution they started in are not weighted against each other:
+    :func:`~spased.inference.autocorr.assess_trace` then finds them apart. Returns the state with its records
+    (:func:`load_chains`)."""
+    from ..utils.progress import tqdm
+    from .target import check_same_target
+    s = _run_settings(st)
+    if st.get("status") != "done":
+        raise ValueError("run_chains: needs a finished exploration (frozen kernel)")
+    check_same_target(target, st.get("target_parts"))
+    starts = np.asarray(starts, np.float32)
+    if starts.ndim != 2 or starts.shape[1] != int(target["ndim"]):
+        raise ValueError("run_chains: starts (C, ndim)")
+    C, n_sweeps, top = len(starts), int(n_sweeps), len(st["betas"]) - 1
+    if st["dist"][top] is None:
+        raise ValueError("run_chains: the coldest rung has no frozen step distribution")
+    space = physical_space(target, False, s.coordinates)
+    kern, V_fn = _compiled(target, s, space)
+    dtype = _float_dtype()
+    store = open_records(records_path(checkpoint_path))
+    sig = {"parent": run_digest(st), "starts": _sha(starts), "version": VERSION}
+    fx = None
+    if checkpoint_path is not None and os.path.exists(checkpoint_path):
+        with open(checkpoint_path, "rb") as f:
+            fx = pickle.load(f)
+        diff = sorted(k for k in sig if fx["signature"].get(k) != sig[k])
+        if diff:
+            raise SamplerStop(f"run_chains checkpoint: {diff} differ from this call's (another ladder or other starts)")
+        if n_sweeps < int(fx["sweep"]):
+            raise ValueError(f"run_chains: n_sweeps {n_sweeps} is below the {int(fx['sweep'])} sweeps already done")
+        store.truncate(fx["record_counts"])
+        fx["n_sweeps"] = n_sweeps
+    if fx is None:
+        store.truncate({})
+        fx = {"version": VERSION, "storage": STORAGE_VERSION, "signature": sig, "n_chains": C, "n_sweeps": n_sweeps, "sweep": 0,
+              "theta": starts.copy(), "V": _V_batched(V_fn, starts, int(s.batch_size), dtype), "status": "running", "seconds": 0.0}
+    t0 = time.time()
+    deadline = None if time_budget is None else t0 + float(time_budget)
+    n_call, stopped = 0, None
+
+    def save(status):
+        nonlocal t0
+        fx["status"] = status
+        fx["seconds"] += time.time() - t0
+        t0 = time.time()
+        _save(checkpoint_path, fx, store)
+
+    if fx["sweep"] < n_sweeps:
+        slot = int(st["slot_of"][top])
+        metrics = _Metrics(space, s, st["betas"], np.array([int(st["slot_rung"][slot])]), [st["sources"][slot]], verbose=False)
+        rungs, slots, betas = np.full(C, top), np.zeros(C, int), np.asarray(st["betas"], np.float64)
+        if verbose:
+            print(f"[nrpt] {C} chains at beta = 1 from the ladder's cold states, sweep {fx['sweep']} of {n_sweeps}")
+        bar = tqdm(total=n_sweeps, initial=fx["sweep"], desc=f"[nrpt] {C} chains at beta = 1") if progress else None
+        while fx["sweep"] < n_sweeps:
+            if (deadline is not None and time.time() > deadline) or (
+                    stop_after_sweeps is not None and n_call >= int(stop_after_sweeps)):
+                stopped = "stopped"
+                break
+            j = fx["sweep"]
+            out, eps, L = _fixed_beta_sweep(kern, metrics, slots, st["dist"], rungs, betas, fx["theta"], s, 0, j, dtype)
+            V = out[1].astype(np.float64)
+            if not np.all(np.isfinite(V)):
+                stopped = "stopped: non-finite V"
+                break
+            fx["theta"], fx["V"] = out[0].astype(np.float32), V
+            row = {"V": V, "S": _summaries(target, fx["theta"]).astype(np.float32), "acc": np.asarray(_accepted(out, s), np.float32),
+                   "accp": np.clip(out[3].astype(np.float32), 0.0, 1.0), "ediv": _ediv(out, s), "cap": out[10].astype(bool),
+                   "eps": eps.astype(np.float32), "L": L.astype(np.int32)}
+            if target.get("quantity_fn") is not None:
+                row["Q"] = _quantities(target, fx["theta"]).astype(np.float32)
+            store.append("chains", row)
+            if j % int(keep_every) == 0:
+                store.append("states", {"theta": fx["theta"].copy(), "sweep": np.int64(j)})
+            fx["sweep"] = j + 1
+            n_call += 1
+            if bar is not None:
+                bar.update(1)
+            if fx["sweep"] % int(checkpoint_every) == 0:
+                save("running")
+        if bar is not None:
+            bar.close()
+    save(stopped or "done")
+    return _with_chain_records(fx, store)
+
+
+def _with_chain_records(fx, store):
+    states = store.read("states") or {}
+    d = fx["theta"].shape[1]
+    return dict(fx, rec=store.read("chains") or {}, kept=states.get("theta", np.zeros((0, fx["n_chains"], d), np.float32)),
+                kept_sweep=np.asarray(states.get("sweep", np.zeros(0, int)), int))
+
+
+def load_chains(path):
+    """The chains of :func:`run_chains`: ``rec`` (per sweep and chain: V, S, Q, acceptance, divergences ...), ``kept``
+    ``(n, n_chains, ndim)`` states and their ``kept_sweep``."""
+    from .records import RecordStore
+    with open(path, "rb") as f:
+        fx = pickle.load(f)
+    return _with_chain_records(fx, RecordStore(records_path(path)))

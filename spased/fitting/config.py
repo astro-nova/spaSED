@@ -41,6 +41,8 @@ _CHOICES = {("emulator", "build", "stellar"): ("auto", "basis", "axes"),
             ("initialization", "seed_selection"): ("posterior_representatives",),
             ("sampler", "nrpt", "kind"): ("m1", "b0", "m2"),
             ("sampler", "nrpt", "step_rule"): ("buchholz", "dual_averaging"),
+            ("sampler", "nrpt", "coordinates"): ("declared", "physical"),
+            ("sampler", "nrpt", "production"): ("chains", "ladder"),
             ("sampler", "nrpt", "step_limit"): ("none", "pilot_divergence")}
 
 
@@ -267,7 +269,7 @@ class ExecutionConfig:
     checkpoint_every : int
         Production sweeps between sampler checkpoints (I/O cadence; the records are flushed with them).
     keep_every : int
-        Production sweeps between the stored beta = 1 states (per-sweep traces of the quantities are kept for
+        Production sweeps between the stored beta = 1 states, of every chain (per-sweep traces of the quantities are kept for
         every sweep regardless).
     snapshot_every : int, optional
         Production sweeps between snapshots of every temperature (None: at round ends, the freeze and the end).

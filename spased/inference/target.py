@@ -159,14 +159,12 @@ def scene_log_coordinates(model, sps):
 def physical_space(target, shear=False, coordinates="physical"):
     """The target's physical space for :mod:`spased.inference.physical_kernel` (cached on the target), with or
     without the luminosity shear of its declared amplitudes. ``coordinates="declared"``: the parameters in
-    ``target["log_coordinates"]`` are sampled in their logarithm (exact Jacobian; the same density)."""
+    ``target["log_coordinates"]``, if any, are sampled in their logarithm (exact Jacobian; the same density)."""
     from . import physical_kernel as pk
     log = coordinates == "declared"
     if log and target.get("log_coordinates_error"):
         raise ValueError(target["log_coordinates_error"])
-    if log and target.get("log_coordinates") is None:
-        raise ValueError("coordinates='declared': no free parameter of this target declares a sampling coordinate "
-                         "(Parameter(..., coordinate=\"log\") in its component); use coordinates='physical'")
+    log = log and target.get("log_coordinates") is not None          # nothing declared: the physical space
     key = ("space", bool(shear), "log") if log else ("space", bool(shear))
     cache = target.setdefault("_compiled", {})
     if key not in cache:

@@ -29,7 +29,7 @@ import jax.numpy as jnp
 from ..models import photometry_emulator as pe
 from ..utils.jax_dtype import float_dtype as _float_dtype
 
-__all__ = ["enabled", "term_flux"]
+__all__ = ["enabled", "standard", "term_flux"]
 
 _HP = jax.lax.Precision.HIGHEST
 _original = pe._term_flux
@@ -211,13 +211,24 @@ def _photometry(self, params, n_pix, sm=None, projection=None, chunk_elements=1 
 
 
 @contextlib.contextmanager
+def standard():
+    """The emulator with every axis looked up per pixel, as before the pipeline's shared look-up (:mod:`spased.models.shared_lookup`)."""
+    before, pe.PhotometryEmulator.shared_lookup = pe.PhotometryEmulator.shared_lookup, False
+    try:
+        yield
+    finally:
+        pe.PhotometryEmulator.shared_lookup = before
+
+
+@contextlib.contextmanager
 def enabled(shared=False):
     """Use :func:`term_flux` for every emulator evaluated (traced) inside; ``shared``: and look shared parameters up once."""
     pe._term_flux = term_flux
     if shared:
         pe.PhotometryEmulator.photometry = _photometry
     try:
-        yield
+        with standard():
+            yield
     finally:
         pe._term_flux = _original
         pe.PhotometryEmulator.photometry = _original_photometry

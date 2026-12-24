@@ -31,6 +31,9 @@ class SampleSet:
         ``{name: (T,) array}`` over every production sweep of the reported chain (``trace_sweep``): ``"V"``, the
         named quantities and the summaries. Unthinned: autocorrelation times come from these.
     trace_sweep : (T,) int array
+    chain, trace_chain : (n,) and (T,) int arrays or None
+        The chain of each state and of each trace value, for samplers whose posterior is several chains (one after the
+        other, equally long); None: one chain. :meth:`by_chain` gives values per chain.
     quantity_names, summary_names : list of str
         The trace names that are named physical quantities / regional or collective summaries.
     kind : str
@@ -47,6 +50,8 @@ class SampleSet:
     sweep: Optional[np.ndarray] = None
     traces: dict = dataclasses.field(default_factory=dict)
     trace_sweep: Optional[np.ndarray] = None
+    chain: Optional[np.ndarray] = None
+    trace_chain: Optional[np.ndarray] = None
     quantity_names: list = dataclasses.field(default_factory=list)
     summary_names: list = dataclasses.field(default_factory=list)
     kind: str = "posterior"
@@ -75,19 +80,43 @@ class SampleSet:
                 raise ValueError(f"SampleSet: trace {k!r} has {len(v)} values, others {T}")
         if self.trace_sweep is not None:
             self.trace_sweep = np.asarray(self.trace_sweep, int).reshape(-1)
+        for name, m in (("chain", n), ("trace_chain", T)):
+            c = getattr(self, name)
+            if c is None:
+                continue
+            c = np.asarray(c, int).reshape(-1)
+            setattr(self, name, c)
+            if len(c) != m or np.any(np.diff(c) < 0) or len(set(np.unique(c, return_counts=True)[1])) > 1:
+                raise ValueError(f"SampleSet: {name} must give {m} values, chain after chain, equally many per chain")
         if self.kind not in ("posterior", "exploratory"):
             raise ValueError("SampleSet.kind: 'posterior' or 'exploratory'")
 
     def first(self, n_sweeps):
         """The set as it was after the first ``n_sweeps`` production sweeps (states and traces recorded before
         that sweep); itself when it holds no more."""
-        if self.trace_sweep is None or len(self.trace_sweep) <= n_sweeps:
+        if self.trace_sweep is None or self.n_sweeps <= n_sweeps:
             return self
         t, k = self.trace_sweep < n_sweeps, self.sweep < n_sweeps
         return dataclasses.replace(self, theta=self.theta[k], sweep=self.sweep[k],
                                    weight=None if self.weight is None else self.weight[k],
                                    traces={name: v[t] for name, v in self.traces.items()},
-                                   trace_sweep=self.trace_sweep[t])
+                                   trace_sweep=self.trace_sweep[t],
+                                   chain=None if self.chain is None else self.chain[k],
+                                   trace_chain=None if self.trace_chain is None else self.trace_chain[t])
+
+    @property
+    def n_chains(self):
+        c = self.trace_chain if self.trace_chain is not None else self.chain
+        return 1 if c is None or not len(c) else len(np.unique(c))
+
+    @property
+    def n_sweeps(self):
+        """Production sweeps traced (of every chain)."""
+        return 0 if self.trace_sweep is None else len(self.trace_sweep) // self.n_chains
+
+    def by_chain(self, x):
+        """``(n_chains, m)``: values ``x`` given per state or per trace value, one row per chain."""
+        return np.asarray(x).reshape(self.n_chains, -1)
 
     def digest(self):
         """SHA-1 of the ``V`` trace: tells whether two sets come from the same chain."""
@@ -102,5 +131,5 @@ class SampleSet:
         return self.n
 
     def __repr__(self):
-        return (f"SampleSet({self.n} states, {len(self.trace_sweep) if self.trace_sweep is not None else 0} traced "
-                f"sweeps, quantities {self.quantity_names}, {self.kind}: {self.label})")
+        return (f"SampleSet({self.n} states, {self.n_sweeps} traced sweeps"
+                f"{f' of {self.n_chains} chains' if self.n_chains > 1 else ''}, quantities {self.quantity_names}, {self.kind}: {self.label})")

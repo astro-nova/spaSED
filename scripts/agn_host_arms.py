@@ -379,7 +379,7 @@ def time_emulators(run_dir, prepared, start, st, sweeps=2):
     for name, how in EMULATORS.items():
         tmp = run_dir / "timing.pkl"
         tmp.unlink(missing_ok=True)
-        with contextlib.nullcontext() if how is None else fast_emulator.enabled(**how):
+        with fast_emulator.standard() if how is None else fast_emulator.enabled(**how):
             target = make_target(prepared, start)
             run = functools.partial(nr.run_fixed_beta, target, st, rungs, np.asarray(st["theta"])[rungs], checkpoint_path=str(tmp), verbose=0,
                                     progress=False)

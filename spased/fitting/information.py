@@ -171,7 +171,7 @@ def prior_posterior_distance(fit, *, model=None, quantities=None, maps="free",
         if weights is not None:
             ok, reason = None, "weighted samples"
         else:
-            check = assess_trace(x)
+            check = assess_trace(samples.by_chain(x))
             if recorded and name in existing and not existing[name]["resolved"]:
                 check = existing[name]
             ok, reason = check["resolved"], check["reason"]
@@ -212,5 +212,5 @@ def prior_posterior_distance(fit, *, model=None, quantities=None, maps="free",
                         x, y = x - ma, y - mb
                     distances.flat[j] = ks_distance(x, y, weights)
                     if flags is not None:
-                        flags.flat[j] = assess_trace(x)["resolved"]
+                        flags.flat[j] = assess_trace(samples.by_chain(x))["resolved"]
     return report

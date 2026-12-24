@@ -1161,7 +1161,7 @@ class FitResult(Result):
             s = None if st is None else b.sample_set(st)
             n = int(self.production.get("sweeps") or 0)
             if st is not None and n:
-                have = 0 if s is None else len(s.trace_sweep)
+                have = 0 if s is None else s.n_sweeps
                 where = run_dir(self.workdir, self.run)
                 if have < n:
                     raise RuntimeError(f"run {self.run!r}: this result describes {n} production sweeps, {where} holds {have}. "
@@ -1227,7 +1227,7 @@ class FitResult(Result):
         names = [n for n in list(quantities or self.quantity_names) + ["V"] if s is not None and n in s.traces]
         if not names:
             return None
-        return plot_traces(s.trace_sweep, np.stack([s.traces[k] for k in names], 1), names,
+        return plot_traces(s.trace_sweep, np.stack([s.traces[k] for k in names], 1), names, series=s.trace_chain,
                            xlabel="production sweep", title=f"Production at beta = 1 ({self.method}, run {self.run!r})")
 
     def _h5_tree(self):
@@ -1250,12 +1250,13 @@ class FitResult(Result):
         bad = [r["quantity"] for r in self.rows if not r["resolved"] and r["quantity"] != "V"]
         head = ("SAMPLING FINISHED" if self.execution_finished else "SAMPLING STOPPED (resumable)")
         print(f"[{self._title()}] {head} — {p.get('sweeps', '?')} production sweeps"
+              + (f" of {p['chains']} chains, after {p.get('exploration_sweeps')} exploring sweeps" if p.get("chains") else "")
               + (f" across {p.get('temperatures')} temperatures" if p.get("temperatures") else "")
               + f", {p.get('hours', 0.0):.2f} h in all; "
               + (f"{len(bad)} of {len([r for r in self.rows if r['quantity'] != 'V'])} quantities unresolved "
                  f"({', '.join(bad)})" if bad else "every reported quantity resolved"))
         show(self.quantity_table())
-        print("   16–84%: the posterior interval; ESS from the largest of three autocorrelation-time estimates; "
+        print("   16–84%: the posterior interval; ESS from the largest autocorrelation-time estimate; "
               "'unresolved': the estimators' window is shorter than the correlation they measure (the ESS is then "
               "an upper bound). How many effective samples a science question needs is your call.")
         figs = []
@@ -1269,6 +1270,10 @@ class FitResult(Result):
                   f"divergences {d.get('energy_div', np.nan):.2%}, cap rejections {d.get('cap', np.nan):.2%}"
                   + (f"; {int(np.sum(np.asarray(d['origin_final']) == 0))} rungs still descend from the start"
                      if d.get("origin_final") is not None else ""))
+        if d.get("chains"):
+            c = d["chains"]
+            print(f"   chains at beta = 1: {c['n_chains']} x {c['sweeps']} sweeps, {c['hours']:.2f} h; acceptance {c['acceptance']:.2f} "
+                  f"(lowest chain {c['acceptance_lowest']:.2f}), energy divergences {c['energy_div']:.2%}, cap rejections {c['cap']:.2%}")
         ec = self.emulator_check
         if ec is not None:
             print(f"   emulator on {ec['n_states']} posterior states: worst |Δ|/σ per band "

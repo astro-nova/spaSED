@@ -62,6 +62,7 @@ import jax
 import jax.numpy as jnp
 
 from ..utils.jax_dtype import float_dtype as _float_dtype
+from .shared_lookup import saves_reads, shared_flux
 from ..utils.observations import image_observations
 
 __all__ = ["PhotometryEmulator", "build_photometry_emulator",
@@ -186,6 +187,8 @@ class PhotometryEmulator:
     band_names : list of str
     zred : float
     """
+
+    shared_lookup = True        # False: every axis per pixel, to compare (scripts/bench_fast_emulator.py)
 
     def __init__(self, terms, band_names, zred, ssp=None, covered=None, meta=None):
         self.terms = terms
@@ -341,6 +344,16 @@ class PhotometryEmulator:
             return jnp.zeros((n_pix, 0), dtype=_float_dtype())
         return jnp.stack(cols, axis=1)
 
+    @classmethod
+    def _axis_columns(cls, axes, params, n_pix):
+        """One array per axis: ``(n_pix,)`` for a map, ``(1,)`` for a shared parameter."""
+        cols = []
+        for a in axes:
+            width = a["n_per_pixel"]
+            n = 1 if jnp.size(params[a["name"]]) == width else n_pix
+            cols.append(cls._values(params, a["name"], width, n)[:, a["component"]])
+        return cols
+
     def _ssp_params(self, params, n_pix):
         from ..spectral.base import pixel_param
         reverse = {cur: orig for orig, cur in self.ssp._param_rename.items()}
@@ -424,6 +437,9 @@ class PhotometryEmulator:
         table from the exact model at the current shared parameters, unless
         ``tables`` (from ``conditional_tables`` at the same shared values)
         supplies them.
+
+        Shared parameters are looked up once per scene where that saves
+        table reads (:mod:`.shared_lookup`; the same numbers).
         """
         dev_all = self._device()
         cache = {}
@@ -437,8 +453,14 @@ class PhotometryEmulator:
                 else:
                     dev = dict(dev, table=self._conditional_table(t, params, sm, projection))
             A = self._amplitudes(t, params, n_pix, cache)
-            x = self._axis_values(t["axes"], params, n_pix)
-            f = _term_flux(dev, t["axes"], x, A, chunk_elements)
+            cols = None
+            if self.shared_lookup and not t.get("conditional"):
+                cols = self._axis_columns(t["axes"], params, n_pix)
+            if cols and saves_reads(t["axes"], cols, int(np.prod(dev["table"].shape[-2:])), chunk_elements):
+                f = shared_flux(dev, t["axes"], cols, A)
+            else:
+                x = self._axis_values(t["axes"], params, n_pix)
+                f = _term_flux(dev, t["axes"], x, A, chunk_elements)
             total = f if total is None else total + f
         return total
 

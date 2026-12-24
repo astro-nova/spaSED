@@ -6,6 +6,7 @@ import jax.numpy as jnp
 
 from spased.dev import fast_emulator as fe
 from spased.models import photometry_emulator as pe
+from spased.models.shared_lookup import saves_reads
 
 
 def _term(kinds, n_j=3, n_band=4, seed=0):
@@ -78,10 +79,17 @@ def test_shared_parameters_once_per_scene(kinds, maps, n=2000):
             g = jax.grad(lambda q: jnp.sum(r * f(q)))
             return f(p), g(p), jax.jvp(f, (p,), (tangent,))[1], jax.jvp(g, (p,), (tangent,))[1]
 
-        old = everything()
+        with fe.standard():
+            old = everything()
         with fe.enabled(shared=True):
             new = everything()
+        pipeline = everything()
+        # the pipeline's own copy: used only where a cubic axis is looked up once, or everything is shared
+        cols = emu._axis_columns(axes, p, n)
+        first_cubic = next((a["name"] for a in axes if a["kind"] == "cubic"), None)
+        assert saves_reads(axes, cols, 4, 1 << 24) == (not maps or (first_cubic is not None and first_cubic not in maps))
+        assert not maps or not saves_reads(axes, cols, 4, 100)                          # too large for one piece: the chunked path
         assert pe.PhotometryEmulator.photometry is fe._original_photometry
-        for a, b, tol in zip(new, old, (1e-12, 1e-9, 1e-9, 1e-7)):
+        for a, b, tol in [*zip(new, old, (1e-12, 1e-9, 1e-9, 1e-7)), *zip(pipeline, old, (1e-12, 1e-9, 1e-9, 1e-7))]:
             for u, v in zip(jax.tree.leaves(a), jax.tree.leaves(b)):
                 np.testing.assert_allclose(u, v, rtol=tol, atol=tol * float(jnp.max(jnp.abs(v))))

@@ -4,7 +4,8 @@
     python scripts/bench_fast_emulator.py WORKDIR ...     # other fits instead: folders with a finished stage 1
 
 Per scene, 16 chains, whole likelihood, float32:
-    now              the emulator as it is
+    now              every axis looked up per pixel (the emulator until 2026-12-24)
+    pipeline         the emulator as it is: shared parameters once per scene where that saves reads, else as "now"
     forward          slopes carried forward (``enabled()``)
     shared           and shared parameters looked up once per scene (``enabled(shared=True)``)
     shared, no loop  the same without the loop that keeps the compiler from recomputing the scene's table for every pixel
@@ -62,9 +63,9 @@ def no_emulator():
         pe.PhotometryEmulator.photometry = fe._original_photometry
 
 
-ARMS = {"now": contextlib.nullcontext, "forward": fe.enabled, "shared": lambda: fe.enabled(shared=True), "shared, no loop": no_loop,
+ARMS = {"now": fe.standard, "pipeline": contextlib.nullcontext, "forward": fe.enabled, "shared": lambda: fe.enabled(shared=True), "shared, no loop": no_loop,
         "no emulator": no_emulator}
-COLORS = {"now": "#9a9a9a", "forward": "#257de0", "shared": "#f47230", "shared, no loop": "#f7c4a5", "no emulator": "#191919"}
+COLORS = {"now": "#9a9a9a", "pipeline": "#2ca02c", "forward": "#257de0", "shared": "#f47230", "shared, no loop": "#f7c4a5", "no emulator": "#191919"}
 
 
 def tng_like(prepared, shared):

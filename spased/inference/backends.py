@@ -74,6 +74,10 @@ class SamplerBackend:
     def length(self, settings):
         raise NotImplementedError
 
+    def production_cost(self, settings, N):
+        """Production's cost in sweeps of the last warmup round (``N`` temperatures), for the projection; None: unknown."""
+        return self.length(settings)
+
     def mark_frozen(self, run_dir):
         raise NotImplementedError
 
@@ -94,22 +98,29 @@ class SamplerBackend:
 
 
 class NRPTBackend(SamplerBackend):
-    """Non-reversible parallel tempering with the physical kernel (:mod:`spased.inference.nrpt`)."""
+    """Non-reversible parallel tempering with the physical kernel (:mod:`spased.inference.nrpt`): the ladder adapts and
+    explores, then chains at beta = 1 sample (``production: chains``), or the ladder itself does (``ladder``)."""
 
     name = "nrpt"
     reversible = False
     CHECKPOINT = "nrpt.pkl"
+    CHAINS = "chains.pkl"
     EXECUTION = ("resident", "checkpoint_every", "keep_every", "snapshot_every", "record_warmup")
     TARGET_KEYS = ("tempered_continuity",)
 
     def _path(self, run_dir):
         return os.path.join(run_dir, self.CHECKPOINT)
 
+    def _chains(self, run_dir):
+        return os.path.join(run_dir, self.CHAINS)
+
     def settings(self, section, execution, seed):
-        from .nrpt import NRPTSettings
-        fields = {f.name for f in dataclasses.fields(NRPTSettings)}
+        from .nrpt import RunSettings
+        fields = {f.name for f in dataclasses.fields(RunSettings)}
         method = {k: v for k, v in section.items() if k not in self.TARGET_KEYS}
-        method.setdefault("min_round_sweeps", 2)        # a configuration saved before the setting: its run's own rounds
+        # a configuration saved before a setting existed: what its run did
+        for name, before in (("min_round_sweeps", 2), ("coordinates", "physical"), ("production", "ladder")):
+            method.setdefault(name, before)
         unknown = sorted(set(method) - fields)
         if unknown:
             raise KeyError(f"sampler.nrpt: unknown settings {unknown}")
@@ -118,11 +129,10 @@ class NRPTBackend(SamplerBackend):
             raise KeyError(f"sampler.nrpt: {bad} are execution settings or the seed (ExecutionConfig / "
                            "InferenceConfig.seed), not method settings")
         ex = {k: getattr(execution, k) for k in self.EXECUTION if getattr(execution, k, None) is not None}
-        return NRPTSettings(**method, **ex, seed=int(seed))
+        return RunSettings(**method, **ex, seed=int(seed))
 
     def identity(self, settings):
-        from .nrpt import _identity_settings
-        return _identity_settings(settings.to_dict())
+        return settings.identity()
 
     def target(self, model, observations, reference_theta, quantities, section, verbose=1):
         from .target import scene_target
@@ -133,16 +143,34 @@ class NRPTBackend(SamplerBackend):
     def warmup(self, target, settings, start, run_dir, time_budget=None, verbose=1):
         from .nrpt import run_nrpt
         os.makedirs(run_dir, exist_ok=True)
-        st = run_nrpt(target, settings, init_theta=start, checkpoint_path=self._path(run_dir),
+        st = run_nrpt(target, settings.ladder(), init_theta=start, checkpoint_path=self._path(run_dir),
                       time_budget=time_budget, verbose=verbose, stop_at_freeze=True)
         status = "frozen" if st["phase"] == "production" else st["status"]
         return {"status": status, "state": st}
 
     def sample(self, target, settings, start, run_dir, time_budget=None, verbose=1):
-        from .nrpt import run_nrpt
-        st = run_nrpt(target, settings, init_theta=start, checkpoint_path=self._path(run_dir),
-                      time_budget=time_budget, verbose=verbose)
-        return {"status": st["status"], "state": st}
+        import time
+        from .nrpt import run_nrpt, run_chains, chain_starts, start_sweeps
+        t0 = time.time()
+        chains = settings.production == "chains"
+        st = run_nrpt(target, settings.ladder(), init_theta=start, checkpoint_path=self._path(run_dir),
+                      time_budget=time_budget, verbose=verbose,
+                      starts_at=start_sweeps(settings.explore_sweeps, settings.chains) if chains else None)
+        if not chains:
+            return {"status": st["status"], "state": st, "seconds": st["seconds"]}
+        if st["status"] != "done":
+            return {"status": f"{st['status']} while exploring, sweep {st['sweep']} of {settings.explore_sweeps}", "state": st,
+                    "seconds": st["seconds"]}
+        fx = run_chains(target, st, chain_starts(st), settings.production_sweeps, checkpoint_path=self._chains(run_dir),
+                        time_budget=None if time_budget is None else time_budget - (time.time() - t0),
+                        keep_every=settings.keep_every, checkpoint_every=settings.checkpoint_every, verbose=verbose)
+        return {"status": fx["status"], "state": dict(st, chains=fx), "seconds": st["seconds"] + fx["seconds"]}
+
+    def production_cost(self, settings, N):
+        if settings.production == "ladder" or N < 2:
+            return settings.production_sweeps
+        calls = lambda n: -(-n // int(settings.batch_size))              # kernel calls per sweep
+        return settings.explore_sweeps + settings.production_sweeps * calls(settings.chains) / calls(N - 1)
 
     def with_length(self, settings, n, at_least=0):
         default = dataclasses.replace(settings, n_production=None).production_sweeps
@@ -180,16 +208,22 @@ class NRPTBackend(SamplerBackend):
         if not os.path.exists(frozen):
             raise RuntimeError("this run has no saved freeze (frozen.pkl): rerun its warmup instead")
         os.makedirs(dest, exist_ok=True)
-        cp = self._path(run_dir)
+        cp, ch = self._path(run_dir), self._chains(run_dir)
         for p in (cp, records_path(cp)):
             if os.path.exists(p):
                 shutil.copy2(p, os.path.join(dest, os.path.basename(p)))
+        for p in (ch, records_path(ch)):
+            if os.path.exists(p):
+                shutil.move(p, os.path.join(dest, os.path.basename(p)))
         shutil.copy2(frozen, cp)
 
     def state(self, run_dir):
-        from .nrpt import load_checkpoint
-        p = self._path(run_dir)
-        return load_checkpoint(p) if os.path.exists(p) else None
+        from .nrpt import load_checkpoint, load_chains
+        p, c = self._path(run_dir), self._chains(run_dir)
+        if not os.path.exists(p):
+            return None
+        st = load_checkpoint(p)
+        return dict(st, chains=load_chains(c)) if os.path.exists(c) else st
 
     def warmup_summary(self, st):
         """Rounds (N, Lambda, acceptance, cost), the freeze, and per round the beta = 1 traces of the named
@@ -235,6 +269,8 @@ class NRPTBackend(SamplerBackend):
                 "settings": dict(st["settings"]), "version": st.get("version")}
 
     def sample_set(self, st, label=""):
+        if st.get("chains") is not None or st.get("starts_at") is not None:
+            return self._chain_samples(st, label)             # an exploration alone is not yet a posterior sample
         P = st.get("prod")
         if not P or P.get("V") is None or len(P["V"]) == 0:
             return None
@@ -260,8 +296,33 @@ class NRPTBackend(SamplerBackend):
                          label=label or f"NRPT beta = 1: {len(P['cold'])} kept states of {T} production sweeps",
                          provenance=prov, reversible=False)
 
+    def _chain_samples(self, st, label):
+        """The chains at beta = 1 (explore, then sample), one after the other."""
+        fx = st.get("chains")
+        if fx is None or not len(fx["rec"].get("V", ())):
+            return None
+        R, (T, C) = fx["rec"], np.shape(fx["rec"]["V"])
+        flat = lambda x: np.asarray(x).T.reshape(-1).astype(np.float64)              # (T, C) -> chain after chain
+        qn, sn = list(st.get("quantity_names") or []) if "Q" in R else [], list(st.get("summary_names") or [])
+        traces = {"V": flat(R["V"])}
+        traces.update({nm: flat(R["Q"][:, :, i]) for i, nm in enumerate(qn)})
+        traces.update({nm: flat(R["S"][:, :, i]) for i, nm in enumerate(sn)})
+        kept = np.asarray(fx["kept"])
+        K = len(kept)
+        prov = {"sampler": "nrpt", "version": st.get("version"), "storage": fx["storage"], "settings": dict(st["settings"]),
+                "production": "chains at beta = 1 from the ladder's cold states, its frozen kernel, no swaps",
+                "target_parts": st.get("target_parts"), "init_theta_sha256": st.get("init_theta_sha256"),
+                "status": fx["status"], "production_sweeps": T, "n_chains": C, "exploration_sweeps": int(st["sweep"]),
+                "N": int(len(st["betas"])), "hours": float(st["seconds"] + fx["seconds"]) / 3600.0}
+        return SampleSet(theta=np.swapaxes(kept, 0, 1).reshape(K * C, -1), sweep=np.tile(fx["kept_sweep"], C),
+                         chain=np.repeat(np.arange(C), K), traces=traces, trace_sweep=np.tile(np.arange(T), C),
+                         trace_chain=np.repeat(np.arange(C), T), quantity_names=qn, summary_names=sn, kind="posterior",
+                         label=label or f"{C} chains at beta = 1: {K * C} kept states of {T} sweeps each", provenance=prov,
+                         reversible=True)
+
     def diagnostics(self, st):
-        """Production diagnostics (small: scalars and per-rung arrays): round trips, Lambda, pair rejection,
+        """Production diagnostics (small: scalars and per-rung arrays; the ladder's are those of the exploration when chains
+        follow, which have their own under ``chains``): round trips, Lambda, pair rejection,
         local acceptance, energy divergences, cap rejections, the lineage origin of every rung at the end."""
         from .nrpt import nrpt_report
         rep = nrpt_report(st, verbose=False)
@@ -272,6 +333,12 @@ class NRPTBackend(SamplerBackend):
         if P.get("origin") is not None and len(P["origin"]):
             out["origin_final"] = np.asarray(P["origin"][-1])
         out["temperatures"] = int(len(st["betas"]))
+        fx = st.get("chains")
+        if fx is not None and len(fx["rec"].get("V", ())):
+            acc = np.mean(fx["rec"]["accp"], axis=0)
+            out["chains"] = {"n_chains": int(fx["n_chains"]), "sweeps": int(fx["sweep"]), "hours": float(fx["seconds"]) / 3600.0,
+                             "acceptance": float(acc.mean()), "acceptance_lowest": float(acc.min()),
+                             "energy_div": float(np.mean(fx["rec"]["ediv"])), "cap": float(np.mean(fx["rec"]["cap"]))}
         return out
 
 
