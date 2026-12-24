@@ -27,17 +27,22 @@ __all__ = ["patch_light", "with_shift", "shifted_ops", "one_lookup", "in_driver"
 @contextlib.contextmanager
 def one_lookup():
     """The colours and the likelihood need the emulator at the same ages, metallicities and dust, with other amplitudes. Inside this context (one
-    evaluation of the density, while it is traced) each table with one element per pixel is looked up once and its flux scaled by the amplitude."""
+    evaluation of the density, while it is traced) each table is looked up once and its elements' fluxes scaled by the amplitudes."""
     seen, table_flux, scene_flux = {}, pe._term_flux, fe._flux
 
     def once(flux, x_first):
         def f(dev, axes, *a):
             x, A = a[x_first], a[x_first + 1]
-            if not len(axes) or A.shape[1] != 1:
+            if not len(axes):
                 return flux(dev, axes, *a)
             if id(dev["scale"]) not in seen:
-                seen[id(dev["scale"])] = flux(dev, axes, x, jnp.ones_like(A), *a[x_first + 2:])
-            return A * seen[id(dev["scale"])]
+                if A.shape[1] == 1:
+                    seen[id(dev["scale"])] = flux(dev, axes, x, jnp.ones_like(A), *a[x_first + 2:])
+                else:                                                                        # e.g. one amplitude per age bin
+                    columns = [x[:, k] for k in range(len(axes))] if hasattr(x, "ndim") else list(x)
+                    seen[id(dev["scale"])] = fe.element_flux(dev, axes, columns, A.shape[0])
+            got = seen[id(dev["scale"])]
+            return A * got if got.ndim == 2 else jnp.einsum("cj,cjb->cb", A, got, precision=jax.lax.Precision.HIGHEST)
         return f
     pe._term_flux, fe._flux = once(table_flux, 0), once(scene_flux, 0)
     try:

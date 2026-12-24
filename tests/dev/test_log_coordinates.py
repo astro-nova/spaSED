@@ -6,6 +6,7 @@ Run lengths and tolerances are test parameters."""
 import dataclasses
 
 import numpy as np
+from scipy.integrate import trapezoid
 import pytest
 import jax
 import jax.numpy as jnp
@@ -48,7 +49,7 @@ def ratio_target(sig=0.15, sig_t=0.5, d_ratio=0.7, m_t=0.0):
     g = np.linspace(LO, HI, 4000)
     lp = -0.5 * ((np.log(g) - m_t) / sig_t) ** 2
     for dp in data:                                   # each a_p integrated over its uniform prior
-        lp += np.log(np.trapz(np.exp(-0.5 * ((np.log(g)[None] - np.log(g)[:, None] - dp) / sig) ** 2), g, axis=1))
+        lp += np.log(trapezoid(np.exp(-0.5 * ((np.log(g)[None] - np.log(g)[:, None] - dp) / sig) ** 2), g, axis=1))
     c = np.cumsum(np.exp(lp - lp.max()))
     t["truth"] = {q: float(np.interp(q, c / c[-1], g)) for q in (0.16, 0.5, 0.84)}
     return t

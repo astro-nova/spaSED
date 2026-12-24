@@ -191,6 +191,21 @@ def _flux(dev, axes, x, A):
     return flux(tuple(x), A)
 
 
+def element_flux(dev, axes, x, n):
+    """``F_j(x)`` ``(n, n_j, n_band)``, the flux of every amplitude element at amplitude 1, with the slopes carried forward: for callers that need the same
+    look-up with different amplitudes (:func:`spased.dev.patch_light.one_lookup`)."""
+    @jax.custom_jvp
+    def values(x):
+        return _value_and_slopes(dev, axes, x, n)[0]
+
+    @values.defjvp
+    def values_jvp(primals, tangents):
+        f, J = _value_and_slopes(dev, axes, primals[0], n)
+        dx = jnp.stack([jnp.broadcast_to(d, (n,)) for d in tangents[0]], axis=1)
+        return f, jnp.einsum("ck,ckjb->cjb", dx, J, precision=_HP)
+    return values(tuple(x))
+
+
 def term_flux(dev, axes, x, A, chunk_elements):
     """``pe._term_flux`` with the slopes carried forward, every axis per pixel."""
     if len(axes) == 0 or isinstance(dev["table"], jax.core.Tracer):

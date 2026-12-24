@@ -1,5 +1,9 @@
 # JAX / BlackJAX upgrade (proposed, not started)
 
+**2026-12-24:** steps 2 and 3 done with `scripts/make_new_env.sh` (JAX 0.12.2, Python 3.12, CUDA 12, cuDNN 9.10.2 run on the GTX 1080 Ti). Step 6 on the Mac: ln L within 1e-4, gradients within 3e-4 of their rms.
+Step 7: TNG's size 1.2-1.4x faster, the mock quasar 10-20% slower (one run each). Step 4 in part: two tests call `np.trapz`, gone from numpy 2 (`tests/test_clipped_priors.py`, `tests/dev/test_log_coordinates.py`).
+Open: the rest of the suite, BlackJAX (step 5), adoption.
+
 Opened 2026-12-09. Speculator support is gone (it held the environment on an old
 JAX), so the stack can move to current JAX and BlackJAX. Nothing below has been run.
 

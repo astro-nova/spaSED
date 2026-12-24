@@ -3,6 +3,7 @@
 The draws must follow the density the fit uses, a silent error otherwise: checked against direct integration, against
 rejection sampling, and by letting the sampler's own kernel act on them at beta = 0."""
 import numpy as np
+from scipy.integrate import trapezoid
 import pytest
 import jax
 import jax.numpy as jnp
@@ -24,7 +25,7 @@ def test_clipped_student_t_density_quantiles_and_jax_agree(par):
     hi = min(par["maxi"], 4000.0)
     x = par["mini"] + (hi - par["mini"]) * np.linspace(0, 1, 400001) ** 3
     d = np.exp(p(x))
-    assert np.trapz(d, x) == pytest.approx(1.0, abs=1e-4)
+    assert trapezoid(d, x) == pytest.approx(1.0, abs=1e-4)
     free = scipy.stats.t.pdf(x, par["df"], par["mean"], par["scale"])
     np.testing.assert_allclose(d / d[0], free / free[0], rtol=1e-6)
     u = np.array([1e-4, 0.1, 0.5, 0.9, 0.999])
