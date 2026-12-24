@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # The night of 2026-12-24: every waiting GPU test, one after the other. A step that fails is reported and the next one starts.
 #
-#   bash scripts/overnight_tests.sh            about 8 h; MINUTES=45 (length of each sampling arm) and HOURS=9 (no new step begins after this) can be set in front
+#   bash scripts/overnight_tests.sh            about 8 h; MINUTES=45 (length of each sampling arm) and HOURS=8 (no new step begins after this) can be set in front
 #
 # 1  the metallicity warning of slides_test.py on the mock galaxy (seconds)      2  the new sampler on the mock galaxy
 # 3  slides, then the new sampler, on the mock quasar (low tau)                  4  time per step with a binned SFH (needs FSPS; its folder is looked for)
 # 5  slides, then the new sampler, on the AGN host fits that agn_host_science.py has finished: map, point, none      6  with time left: the mocks from start 1
 # Logs: tests/misc/overnight/. Summary, also printed at the end: tests/misc/overnight/summary.txt. The ladders are only read. Running it again starts over.
 cd "$(dirname "$0")/.." || exit 1
-MINUTES="${MINUTES:-45}"; HOURS="${HOURS:-9}"; PYTHON="${PYTHON:-python}"
+MINUTES="${MINUTES:-45}"; HOURS="${HOURS:-8}"; PYTHON="${PYTHON:-python}"
 LOGS=tests/misc/overnight; mkdir -p "$LOGS"; rm -f "$LOGS"/*.log "$LOGS"/summary.txt
 START=$(date +%s)
 hours_gone() { echo $(( ($(date +%s) - START) / 3600 )); }
