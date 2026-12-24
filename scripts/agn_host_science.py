@@ -1,26 +1,34 @@
-"""AGN host, the science fits: binned continuity SFH with the scattered quasar light as a free map, or at the quasar itself (GPU server, resumable).
+"""AGN host, the science fits: binned continuity SFH with the scattered quasar light as a free map, at the quasar itself, or none (GPU server, resumable).
 
-    python scripts/agn_host_science.py --setup DIR --check                # first: a very short run of every step, both models
-    python scripts/agn_host_science.py --setup DIR                        # then: both fits, one after the other; the same command continues them
+    python scripts/agn_host_science.py --setup DIR --check                # first: a very short run of every step, all three models
+    python scripts/agn_host_science.py --setup DIR                        # then: the three fits, one after the other; the same command continues them
+    python scripts/agn_host_science.py --setup DIR --run 2                # all again, independently: another integrated fit, start and seed
     python scripts/agn_host_science.py --setup DIR --report               # figures and numbers of what is finished
     python scripts/agn_host_science.py --results FOLDER                   # results plots of a finished scripts/agn_host_light.py or agn_host_arms.py run
 
 DIR: the working directory of the earlier fit (data/manda-agn/obj800993163492677125/pipeline_2agn), only read.
-Output: tests/agn_host_science/<object>_<DIR's name>_<model>_ratios-<prior>/; results in its figures/results_*.png and results.txt.
+Output: tests/agn_host_science/<object>_<DIR's name>_<model>_ratios-<prior>[_run2]/; results in its figures/results_*.png and results.txt; every
+finished fit together in tests/agn_host_science/compare.png.
 
 MODELS (user, 2026-12-23 and 24)
   map      point-source quasar + a free map of scattered quasar light
   point    point-source quasar + scattered light at the quasar: a fraction 10**log_agn_f_scat of its light (AGNScatteredLight), log-uniform from
            1e-7 to 1 as in the earlier fits of this sample
-Both: DIR's age bins shared by the galaxy, scattered light behind dust2 only, Gaussian prior (1, 0.5) on dust2 and dust4.
-  --ratios saved       DIR's own prior on logsfr_ratios
-  --ratios continuity  Student t, scale 0.3, 2 degrees of freedom (Leja et al. 2019), cut at DIR's bounds: prefers a constant SFR between bins
+  none     point-source quasar, no scattered light
+All: DIR's age bins shared by the galaxy, scattered light behind dust2 only, Gaussian prior (1, 0.5) on dust2 and dust4.
+  --ratios continuity  (default; user, 2026-12-24) Student t, scale 0.3, 2 degrees of freedom (Leja et al. 2019), cut at DIR's bounds: prefers a
+                       constant SFR between bins
+  --ratios saved       DIR's own prior on logsfr_ratios, uniform from -5 to 5: to see how much the prior matters
 
 SAMPLER: that of the night of 2026-12-24 (arm light1 of scripts/agn_host_light.py: one ladder, summed light of 3 x 3 patches, one metric). The posterior is
-the ladder's beta = 1 states without the first quarter. Development code, one start: check the round trips printed before using a result.
+the ladder's beta = 1 states without the first quarter. Development code: before using a result, check its round trips and that run 2 agrees.
+In it: summed light and the lean kernel (patch_light), shared-parameter emulator look-up, warmup rounds of at least 32 sweeps, 100 reflections, stage 3 on
+all parameters, dynesty side by side on the emulator. Left out: log SFH times (no tage or tau here), three metrics (no gain shown), chains without
+swaps (they cannot move between two solutions, which this galaxy had; the ladder gives enough independent draws).
 """
 import argparse
 import copy
+import dataclasses
 import sys
 from pathlib import Path
 
@@ -32,11 +40,12 @@ import numpy as np
 ARM, FRACTION = "light1", "log_agn_f_scat"
 
 
-def scattered_at_the_quasar(model):
-    """``model`` with its free map of scattered light replaced by a fraction of the point source, in the same channel (same dust screens)."""
+def without_the_map(model, fraction):
+    """``model`` without its free map of scattered light; with ``fraction``, a fraction of the point source instead, in the same channel (same dust screens)."""
     from spased import priors
     from spased.models import Model
     from spased.priors import ContinuityPrior
+    from spased.priors.base import SpatialPriorSet
     from spased.spectral import AGNScatteredLight, ModelComponents
     lay, parts = model.layout, model.components
     has = lambda c, n: n in {p.name for p in getattr(c, "parameters", ())}
@@ -46,8 +55,12 @@ def scattered_at_the_quasar(model):
         raise SystemExit("expected one point-source quasar and one map of scattered light in the set-up")
     new = []
     for c in parts.components:
+        if c is old[0] and not fraction:
+            continue
         n = AGNScatteredLight(source_channels=(quasar[0].channel,), channel=old[0].channel) if c is old[0] else copy.copy(c)
         n._consts = {}
+        if not fraction and hasattr(c, "channel_screens"):
+            n.channel_screens = {k: v for k, v in c.channel_screens.items() if k != old[0].channel}
         new.append(n)
     own = any(c.wavelength_grid() is not None for c in new)
     components = ModelComponents(new, ties=parts.ties, param_ties=parts.param_ties, wave=None if own else parts.wave,
@@ -64,9 +77,10 @@ def scattered_at_the_quasar(model):
     for n in lay.names:
         if n not in made:
             params["spatial" if lay.spec(n).spatial else "shared"][n] = entry(n)
-    params["shared"][FRACTION] = {"free": True, "init": -3.0, "prior": priors.TopHat(mini=-7.0, maxi=0.0)}
+    if fraction:
+        params["shared"][FRACTION] = {"free": True, "init": -3.0, "prior": priors.TopHat(mini=-7.0, maxi=0.0)}
     smooth = []
-    for p in model.spatial_priors:
+    for p in SpatialPriorSet(model.spatial_priors).priors:
         if aha.SCATTERED not in p.parameter_names():
             smooth.append(p)
         elif isinstance(p, ContinuityPrior):
@@ -109,8 +123,8 @@ def science_model(which, ratios):
         model = base(model, dust, sfh)
         if "logsfr_ratios" not in model.theta_index:
             raise SystemExit("the set-up has no free logsfr_ratios: not a binned SFH")
-        if which == "point":
-            model = scattered_at_the_quasar(model)
+        if which != "map":
+            model = without_the_map(model, fraction=which == "point")
         return continuity_ratios(model) if ratios == "continuity" else model
     return change
 
@@ -131,12 +145,14 @@ def plot_sfh(model, thetas):
     """SFR in each age bin (stars formed, whole galaxy): median, 68% and 95% of the draws. None for an SFH without bins."""
     import matplotlib.pyplot as plt
     from spased.fitting.quantities import batch_fields
-    stars = [c for c in model.components.components if getattr(c, "sfh", None) is not None and getattr(c, "agebins", None) is not None]
+    stars = [c for c in model.components.components if getattr(c, "sfh", None) is not None]
     if len(stars) != 1 or "logsfr_ratios" not in model.theta_index:
         return None
-    bins = np.asarray(stars[0].agebins, float)
+    sfh = stars[0].sfh                                      # BinnedSFH (basis "ssp") holds its bins, else the stars do (basis "bins")
+    rule, bins = (sfh.bins, sfh.edges({}, np)) if hasattr(sfh, "edges") else (sfh, stars[0].agebins)
+    bins = np.asarray(bins, float)
     ratios = thetas[:, np.ravel(np.arange(model.ndim)[model.theta_index["logsfr_ratios"]])]
-    share = np.asarray(stars[0].sfh.fractions({"logsfr_ratios": ratios}, bins, np), float)
+    share = np.asarray(rule.fractions({"logsfr_ratios": ratios}, bins, np), float)
     share = share / share.sum(1, keepdims=True)
     mass = np.sum(10.0 ** np.asarray(batch_fields(model, thetas)["logmass"], float).reshape(len(thetas), -1), 1)
     sfr = share * mass[:, None] / (10 ** bins[:, 1] - 10 ** bins[:, 0])
@@ -182,15 +198,15 @@ def results(out, prepared, ladder, label, max_draws=2000):
     sfh = plot_sfh(model, cold)
     if sfh is not None:
         figs["results_sfh"] = sfh
-    # the spectrum by component, at the quasar and 0.5 arcsec from it, where the host and any extended scattered light show
+    # the spectrum by component, at the quasar and 0.6 arcsec beside it, where the host and any extended scattered light show
     source, scale = lay.derived_source(aha.QUASAR), model.pixel_grid.pixel_scale
-    seds = {"quasar": [], "ring": []}
+    seds = {"quasar": [], "beside": []}
     for i in np.linspace(0, len(cold) - 1, 24).astype(int):
         p = lay.unpack(cold[i], xp=np)
         y, x = (float(np.ravel(p[c])[0]) for c in source.center)
         scene = model.predict_scene(cold[i], prepared.observations, component_breakdown=True)
         seds["quasar"].append(scene.aperture_sed(CircularAperture((x, y), r=0.3 / scale)))
-        seds["ring"].append(scene.aperture_sed(CircularAperture((x + 0.6 / scale, y), r=0.3 / scale)))
+        seds["beside"].append(scene.aperture_sed(CircularAperture((x + 0.6 / scale, y), r=0.3 / scale)))
     for where, s in seds.items():
         figs[f"results_components_{where}"] = plot_sed_breakdown(s, rest_frame=False)
     aha.save_figures(out, **{k: f for k, f in figs.items() if f is not None})
@@ -203,16 +219,52 @@ def results(out, prepared, ladder, label, max_draws=2000):
     text += [f"{n[:43]:44s}" + "".join(f"{v:10.3f}" for v in np.quantile(x, [0.5, 0.16, 0.84])) for n, x in rows]
     (out / "results.txt").write_text("\n".join(text) + "\n")
     print("\n" + "\n".join(text), flush=True)
+    np.savez(out / "results_draws.npz", trips=trips, **{n: x for n, x in rows})
+
+
+def compare(folder, check):
+    """Every finished fit in ``folder``: the same quantity's posterior in one panel. Printed: the gap between runs of one model, in posterior sd."""
+    import matplotlib.pyplot as plt
+    files = sorted(folder.glob("*/check/results_draws.npz" if check else "*/results_draws.npz"))
+    if len(files) < 2:
+        return
+    fits = {(f.parent.parent if check else f.parent).name: dict(np.load(f)) for f in files}
+    short = {k: k.split("pipeline_2agn_")[-1] for k in fits}
+    names = list(dict.fromkeys(n for d in fits.values() for n in d if n != "trips"))
+    fig, axes = plt.subplots(-(-len(names) // 5), 5, figsize=(15, 2.5 * -(-len(names) // 5)), layout="constrained", squeeze=False)
+    for ax in axes.flat[len(names):]:
+        ax.set_visible(False)
+    for n, ax in zip(names, axes.flat):
+        have = {k: d[n] for k, d in fits.items() if n in d}
+        lo, hi = np.min([x.min() for x in have.values()]), np.max([x.max() for x in have.values()])
+        for k, x in have.items():
+            i = sorted({s.removesuffix("_run2") for s in short.values()}).index(short[k].removesuffix("_run2"))
+            ax.hist(x, np.linspace(lo, hi + 1e-9, 40), density=True, histtype="step", lw=1.6, color=f"C{i}", ls="--" if k.endswith("_run2") else "-",
+                    label=f"{short[k]} ({int(fits[k]['trips'])} round trips)")
+        ax.set_title(n, fontsize=9)
+        ax.set_yticks([])
+        ax.spines[["top", "right", "left"]].set_visible(False)
+    fig.legend(*axes.flat[0].get_legend_handles_labels(), loc="outside upper center", ncols=2, fontsize=8, frameon=False)
+    fig.savefig(folder / ("compare_check.png" if check else "compare.png"), dpi=120)
+    plt.close(fig)
+    print(f"\nall fits together: {folder / ('compare_check.png' if check else 'compare.png')}")
+    for k in fits:
+        if k + "_run2" in fits:
+            a, b = fits[k], fits[k + "_run2"]
+            gap = {n: abs(a[n].mean() - b[n].mean()) / max(np.sqrt((a[n].var() + b[n].var()) / 2), 1e-12) for n in names if n in a and n in b}
+            worst = max(gap, key=gap.get)
+            print(f"  {short[k]}, run 1 against run 2: largest gap {gap[worst]:.2f} sd ({worst})" + ("" if gap[worst] < 0.5 else "   <-- they disagree"))
 
 
 def run(a, which):
     from spased.dev import fast_emulator, nrpt_physical as nr, patch_light
     setup = a.setup.resolve()
-    out = (a.out or aha.ROOT / "tests" / "agn_host_science") / f"{setup.parent.name}_{setup.name}_{which}_ratios-{a.ratios}"
+    out = (a.out or aha.ROOT / "tests" / "agn_host_science") / (f"{setup.parent.name}_{setup.name}_{which}_ratios-{a.ratios}"
+                                                                 + ("" if a.run == 1 else f"_run{a.run}"))
     base = aha.changed_model
     aha.changed_model = science_model(which, a.ratios)
     try:
-        prepared, start = aha.stages(setup, out, a.allow_zero_offsets, "gauss", "saved", read_only=a.report)
+        prepared, start = aha.stages(setup, out, a.allow_zero_offsets, "gauss", "saved", read_only=a.report, seed=a.run - 1)
     finally:
         aha.changed_model = base
     check_model(prepared.model, which, a.ratios)
@@ -222,7 +274,7 @@ def run(a, which):
     if not a.report:
         print(f"\n=== model '{which}': up to {sweeps} production sweeps, {a.hours:g} h", flush=True)
         with fast_emulator.enabled(shared=True), patch_light.in_driver(prepared.observations, prepared.model, patch=3):
-            nr.run_nrpt(aha.make_target(prepared, start), aha.settings(ARM, sweeps, a.check, None), init_theta=start.astype(np.float32),
+            nr.run_nrpt(aha.make_target(prepared, start), dataclasses.replace(aha.settings(ARM, sweeps, a.check, None), seed=a.run), init_theta=start.astype(np.float32),
                         checkpoint_path=str(path), time_budget=3600 * a.hours)
     if a.check:
         print("(--check: far too short for its numbers to mean anything)")
@@ -234,8 +286,9 @@ def run(a, which):
 def main():
     a = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     a.add_argument("--setup", type=Path, help="the earlier fit's working directory (read only)")
-    a.add_argument("--models", nargs="+", default=["map", "point"], choices=("map", "point"), help="run in this order")
-    a.add_argument("--ratios", choices=("saved", "continuity"), default="saved", help="prior on logsfr_ratios")
+    a.add_argument("--models", nargs="+", default=["map", "point", "none"], choices=("map", "point", "none"), help="run in this order")
+    a.add_argument("--ratios", choices=("saved", "continuity"), default="continuity", help="prior on logsfr_ratios")
+    a.add_argument("--run", type=int, default=1, choices=(1, 2), help="2: an independent repeat")
     a.add_argument("--hours", type=float, default=5.0, help="per model and call, warmup included")
     a.add_argument("--sweeps", type=int, default=12288, help="production sweeps; larger continues a finished fit")
     a.add_argument("--out", type=Path, default=None, help="parent folder of the fits")
@@ -265,6 +318,7 @@ def main():
             import traceback
             traceback.print_exc()
             failed.append(f"{which}: {err}")
+    compare(a.out or aha.ROOT / "tests" / "agn_host_science", a.check)
     if failed:
         raise SystemExit("FAILED " + "; ".join(failed))
 

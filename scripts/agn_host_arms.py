@@ -292,9 +292,10 @@ def against_old_run(prepared, setup):
         print("[target] WARNING: scatter above 1: the data, emulator or forward model changed since the last run. Find out before the long run")
 
 
-def stages(setup, out, allow_zero, dust="gauss", sfh="delayed", read_only=False):
+def stages(setup, out, allow_zero, dust="gauss", sfh="delayed", read_only=False, seed=0):
     """Stage 1 rebuilt from the saved model and data, stages 2-3 redone, each with its figures. The stage functions compare the data, model and
-    settings with what is saved and load only what matches; ``read_only`` (--report) loads what is there and changes nothing."""
+    settings with what is saved and load only what matches; ``read_only`` (--report) loads what is there and changes nothing. Another ``seed``:
+    another integrated fit, so another start."""
     from spased import priors
     from spased.fitting import (FitConfig, ScienceConfig, InferenceConfig, ExecutionConfig, prepare_model, fit_integrated, initialize_model,
                                 integrated, load_result)
@@ -325,7 +326,7 @@ def stages(setup, out, allow_zero, dust="gauss", sfh="delayed", read_only=False)
     top = {"logmass": 13.0, SCATTERED: float(np.ravel(lay.spec(source.luminosity).prior.bounds()[1])[0])}
     totals = {n: priors.TopHat(mini=float(np.min(lay.spec(n).prior.bounds()[0])) + np.log10(n_pix), maxi=t) for n, t in top.items() if n in lay}
     cfg = FitConfig(science=ScienceConfig(integrated_error_floor=0.02, integrated_prior_mapping=totals),
-                    inference=InferenceConfig.from_dict({}, seed=0, source="agn_host_arms.py"),
+                    inference=InferenceConfig.from_dict({}, seed=int(seed), source="agn_host_arms.py"),
                     execution=ExecutionConfig(workdir=str(wd), max_call_minutes=180, max_total_hours=6))
     prepared = prepare_model(obs, model=model, emulator="build", config=cfg)
     prepared.model.verbose = True                                   # stages 2-3 show their progress only then (also on a stage 1 read back)
