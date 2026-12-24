@@ -2,6 +2,7 @@
 
     python scripts/light_test.py galaxy                  # after slides_test.py galaxy, whose two arms it is compared with
     python scripts/light_test.py quasar
+    python scripts/light_test.py agn --results tests/agn_host_science/FOLDER
     options: --minutes 15, --ladder FILE, --start I, --patch 3 (summed light), --cell 6 (coarse cells)
 
 The new sampler: the coordinates of spased/dev/patch_light.py, the metric of spased/dev/light_metric.py from 16 cold states of the ladder, steps from the library's pilot rule (three
@@ -32,7 +33,9 @@ CHAINS, ROUNDS = other.CHAINS, other.ROUNDS
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("scene", choices=["galaxy", "quasar"])
+    ap.add_argument("scene", choices=["galaxy", "quasar", "agn"])
+    ap.add_argument("--results", help="agn: the folder of a finished fit of agn_host_science.py")
+    ap.add_argument("--max-single", type=int, default=3000, help="at most this many (pixel, map) pairs resolved singly: a memory setting")
     ap.add_argument("--minutes", type=float, default=15.0)
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--ladder")
@@ -54,7 +57,7 @@ def main():
     cold = np.stack(st["prod"]["cold"])
     spaced = lambda n: cold[np.linspace(0, len(cold) - 1, n).astype(int)]
     t0 = time.time()
-    M, shift, report = build_light_metric(space, model, observations, spaced(CHAINS), patch=a.patch, cell=a.cell)
+    M, shift, report = build_light_metric(space, model, observations, spaced(CHAINS), patch=a.patch, cell=a.cell, max_single=a.max_single)
     print(f"[light] metric in {time.time() - t0:.0f} s: dense factor {report['coarse']}^2 ({report['MB']:.0f} MB), pixels of their own per map {report['single']}, "
           f"{100 * report['shifted']:.0f}% of the pixels in summed light", flush=True)
     M = {k: v[None] for k, v in M.items()}
@@ -105,11 +108,11 @@ def main():
     n, names = max(len(rows) - 1, 1), list(f)
     x, seconds = np.moveaxis(np.asarray(rows), 1, 2)[int(other.DROP * len(rows)):], used.sum() / n
     print(f"[light] {len(rows)} sweeps, {used[0] / n:.3f} s HMC and {used[1] / n:.3f} s slides per sweep, acceptance {np.mean(accepted):.2f}", flush=True)
-    path = ROOT / "tests" / "misc" / f"light_test_{a.scene}.npz"
+    path = ROOT / "tests" / "misc" / f"light_test_{other.tag(a)}.npz"
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(path, names=names, light=x, seconds=seconds)
     arms = {}
-    saved = ROOT / "tests" / "misc" / f"slides_test_{a.scene}.npz"
+    saved = ROOT / "tests" / "misc" / f"slides_test_{other.tag(a)}.npz"
     if saved.exists():
         z = np.load(saved, allow_pickle=True)
         assert [str(k) for k in z["names"]] == names, "slides_test.py recorded other quantities"

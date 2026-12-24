@@ -3,6 +3,7 @@
     python scripts/slides_test.py galaxy                 # mock galaxy 18 x 18, tests/mock_galaxy/fitting_repeat/nrpt_start0_seed1_log.pkl
     python scripts/slides_test.py quasar                 # mock quasar, tests/mock_quasar/overnight/ladder_start0.pkl
     options: --minutes 15 (per arm), --ladder FILE, --start I
+    python scripts/slides_test.py agn --results tests/agn_host_science/FOLDER       # a finished fit of agn_host_science.py: "HMC" is then that fit's own sampler
     python scripts/slides_test.py galaxy --report        # seconds, no sampling: the saved run again, with errors from the scatter of the 16 chains' means
 
 Two arms from the same 16 cold states of the ladder, with the ladder's metric and step distribution, the leaner kernel and one metric for all chains (the same
@@ -29,9 +30,38 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts"), str(ROOT / "tests" / "mock_gal
 CHAINS, ROUNDS, DROP = 16, 3, 0.1                                                            # DROP: the first part of each arm, not scored
 
 
+def tag(a):
+    """Names the run's files: the scene, the folder of an AGN host fit, and the start if it is not the first."""
+    return a.scene + (f"_{Path(a.results).resolve().name}" if a.scene == "agn" else "") + (f"_start{a.start}" if a.start else "")
+
+
+def agn_ladder(folder):
+    path = next((folder / n for n in ("ladder_light1.pkl", "ladder_log1.pkl") if (folder / n).exists()), None)
+    return path, folder / "stages" if (folder / "stages").exists() else folder.parent / "stages"
+
+
+def settled(st):
+    """The cold states of an AGN host ladder without the first quarter, as agn_host_science.py reads them."""
+    cold = st["prod"]["cold"]
+    return cold[len(cold) // 4:]
+
+
 def load(a):
     """(model, observations, target, ladder)"""
     from spased.dev import nrpt_physical as nr, smc_mutation as smc
+    if a.scene == "agn":
+        import agn_host_light  # noqa: F401  registers the arm of those fits
+        import agn_host_arms as aha
+        from spased.fitting import load_result
+        path, stages = agn_ladder(Path(a.results).resolve())
+        if path is None:
+            sys.exit(f"no finished ladder in {a.results}")
+        prepared, init = load_result(str(stages), 1), load_result(str(stages), 3)
+        aha.log_times(prepared.model)
+        target, st = aha.make_target(prepared, np.asarray(init.best_start, float)), nr.load_checkpoint(str(path))
+        st["prod"]["cold"] = settled(st)
+        print(f"[slides] ladder {path}: {len(st['prod']['cold'])} cold states without the first quarter", flush=True)
+        return prepared.model, prepared.observations, target, st
     if a.scene == "quasar":
         import quasar_overnight as q
         prepared, starts, _ = q.stages(q.ROOT / "tests" / "mock_quasar" / "overnight")
@@ -50,6 +80,19 @@ def load(a):
     path = Path(a.ladder) if a.ladder else path
     print(f"[slides] ladder {path}", flush=True)
     return prepared.model, prepared.observations, target, nr.load_checkpoint(str(path))
+
+
+def ladder_kernel(a, space, s, st, target, model, observations):
+    """The ladder's own kernel at beta = 1, one metric for all chains: ``kern(keys, theta, eps, L, L_cap, beta, M)`` and ``M``."""
+    from spased.dev import nrpt_physical as nr, patch_light, scalable_metric as sc
+    from spased.dev.lean_kernel import make_lean_kernel
+    slot = int(st["slot_of"][len(st["betas"]) - 1])
+    metric = lambda: nr._Metrics(space, s, st["betas"], np.array([int(st["slot_rung"][slot])]), [st["sources"][slot]], verbose=False).get(np.zeros(1, int))[0]
+    if a.scene == "agn" and agn_ladder(Path(a.results).resolve())[0].name == "ladder_light1.pkl":   # those ladders sampled summed light
+        with patch_light.in_driver(observations, model, patch=3):
+            M, (full, _) = metric(), nr._compiled(target, s, space)
+        return (lambda keys, th, eps, L, L_cap, beta, M: full(keys, th, eps, L, L_cap, beta, M, None, None)), M
+    return make_lean_kernel(space, sc.make_structured_ops(space["metric_parts"]["structure"], s.kind, int(s.patch)), s.divergence_threshold, s.max_collisions), metric()
 
 
 def quantities(model):
@@ -90,7 +133,11 @@ def ladders(a, names):
     """The scene's finished ladders, an answer from another sampler run: mean and sd of every quantity over all their cold states, and the error of the mean."""
     from spased.dev import nrpt_physical as nr
     from spased.fitting import load_result
-    if a.scene == "quasar":
+    if a.scene == "agn":
+        here = Path(a.results).resolve()
+        folders = [f for f in (here, here.with_name(here.name + "_run2"), here.with_name(here.name.removesuffix("_run2"))) if agn_ladder(f)[0] is not None]
+        paths, stage = list(dict.fromkeys(agn_ladder(f)[0] for f in folders)), agn_ladder(here)[1]
+    elif a.scene == "quasar":
         folder, pattern, stage = ROOT / "tests/mock_quasar/overnight", "ladder_start*.pkl", ROOT / "tests/mock_quasar/overnight/stages"
     else:
         import repeat_runs as rr
@@ -98,8 +145,9 @@ def ladders(a, names):
             rr.use_mock(Path(a.mock).resolve())
         folder, pattern, stage = rr.WD, "nrpt_start*_seed*_log.pkl", rr.WD
     f, x, n = quantities(load_result(str(stage), 1).model), [], 0.0
-    for path in sorted(folder.glob(pattern)):
-        cold = np.stack(nr.load_checkpoint(str(path))["prod"]["cold"]).astype(float)
+    for path in (paths if a.scene == "agn" else sorted(folder.glob(pattern))):
+        st = nr.load_checkpoint(str(path))
+        cold = np.stack(settled(st) if a.scene == "agn" else st["prod"]["cold"]).astype(float)
         x.append(np.stack([f[k](cold) for k in names], 1))
         n = n + np.array([len(cold) / draws_apart(x[-1][:, [j]]) for j in range(len(names))])
     if not x:
@@ -150,7 +198,8 @@ def report(path, reference=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("scene", choices=["galaxy", "quasar"])
+    ap.add_argument("scene", choices=["galaxy", "quasar", "agn"])
+    ap.add_argument("--results", help="agn: the folder of a finished fit of agn_host_science.py")
     ap.add_argument("--minutes", type=float, default=15.0)
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--ladder", help="another finished ladder of the same scene and start")
@@ -158,20 +207,17 @@ def main():
     ap.add_argument("--report", action="store_true", help="score the saved run again")
     a = ap.parse_args()
     if a.report:
-        path = ROOT / "tests" / "misc" / f"slides_test_{a.scene}.npz"
+        path = ROOT / "tests" / "misc" / f"slides_test_{tag(a)}.npz"
         return report(path, ladders(a, [str(n) for n in np.load(path, allow_pickle=True)["names"]]))
     import jax
     import jax.numpy as jnp
-    from spased.dev import nrpt_physical as nr, scalable_metric as sc, smc_mutation as smc
-    from spased.dev.lean_kernel import make_lean_kernel
+    from spased.dev import nrpt_physical as nr, smc_mutation as smc
     from spased.dev.slides import Slides
     from spased.utils.progress import tqdm
     model, observations, target, st = load(a)
     s, top = nr._run_settings(st), len(st["betas"]) - 1
     space = smc._space(target, False, s.coordinates)
-    slot = int(st["slot_of"][top])
-    M = nr._Metrics(space, s, st["betas"], np.array([int(st["slot_rung"][slot])]), [st["sources"][slot]], verbose=False).get(np.zeros(1, int))[0]
-    kern = make_lean_kernel(space, sc.make_structured_ops(space["metric_parts"]["structure"], s.kind, int(s.patch)), s.divergence_threshold, s.max_collisions)
+    kern, M = ladder_kernel(a, space, s, st, target, model, observations)
     cold, dist, one = np.stack(st["prod"]["cold"]), st["dist"][top], jnp.ones(CHAINS, jnp.float32)
     start = jnp.asarray(cold[np.linspace(0, len(cold) - 1, CHAINS).astype(int)], jnp.float32)
     slides, t0 = Slides(space, model, observations), time.time()
@@ -221,7 +267,7 @@ def main():
     slow = [min(r[2] for r in res.values()), min(r[3] for r in res.values())]
     verdict = f"WRONG: {', '.join(wrong)} differ between the arms" if wrong else ("works" if slow[1] >= 1.5 * slow[0] else "no gain")
     print(f"\nVERDICT: {verdict}. Slowest quantity: {slow[0]:.0f} draws per hour with HMC alone, {slow[1]:.0f} with slides (x{slow[1] / slow[0]:.1f})")
-    out = ROOT / "tests" / "misc" / f"slides_test_{a.scene}"
+    out = ROOT / "tests" / "misc" / f"slides_test_{tag(a)}"
     out.parent.mkdir(parents=True, exist_ok=True)
     np.savez(out.with_suffix(".npz"), names=list(f), hmc=h["x"], slides=w["x"], seconds=[h["sweep"], w["sweep"]])
     import matplotlib.pyplot as plt
@@ -239,4 +285,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "agn" in sys.argv:                                                                    # as those fits ran: summed light needs the emulator that shares look-ups
+        from spased.dev import fast_emulator
+        with fast_emulator.enabled(shared=True):
+            main()
+    else:
+        main()
