@@ -3,6 +3,7 @@
     python scripts/slides_test.py galaxy                 # mock galaxy 18 x 18, tests/mock_galaxy/fitting_repeat/nrpt_start0_seed1_log.pkl
     python scripts/slides_test.py quasar                 # mock quasar, tests/mock_quasar/overnight/ladder_start0.pkl
     options: --minutes 15 (per arm), --ladder FILE, --start I
+    python scripts/slides_test.py galaxy --report        # seconds, no sampling: the saved run again, with errors from the scatter of the 16 chains' means
 
 Two arms from the same 16 cold states of the ladder, with the ladder's metric and step distribution, the leaner kernel and one metric for all chains (the same
 transitions as the pipeline's): HMC alone, and HMC with ROUNDS slides of every galaxy-wide quantity after each sweep, learned from the ladder's cold states.
@@ -10,7 +11,8 @@ transitions as the pipeline's): HMC alone, and HMC with ROUNDS slides of every g
 READING, fixed beforehand. Sweeps per draw are compared over windows of equal length: short runs look faster than they are.
   works      the slowest quantity gets at least 1.5 times more independent draws per hour, and every quantity agrees between the arms
   no gain    less than that. Then slides are not worth their complexity here.
-  WRONG      a quantity whose centres differ by more than 3 of their errors, or widths by more than 30%: stop and look, slides must not change the posterior.
+  WRONG      a quantity whose centres differ by more than 3 of their errors, or widths by more than 30%: stop and look, slides must not change the posterior. These errors
+             miss drifts slower than a quantity's own memory: the report at the end repeats the comparison with errors that hold them, and against the ladders.
 Output: tests/misc/slides_test_<scene>.png, .npz and a table. Test code: ROUNDS is not derived.
 """
 import argparse
@@ -84,6 +86,68 @@ def draws_apart(x):
     return max(t, 1.0)
 
 
+def ladders(a, names):
+    """The scene's finished ladders, an answer from another sampler run: mean and sd of every quantity over all their cold states, and the error of the mean."""
+    from spased.dev import nrpt_physical as nr
+    from spased.fitting import load_result
+    if a.scene == "quasar":
+        folder, pattern, stage = ROOT / "tests/mock_quasar/overnight", "ladder_start*.pkl", ROOT / "tests/mock_quasar/overnight/stages"
+    else:
+        import repeat_runs as rr
+        if a.mock:
+            rr.use_mock(Path(a.mock).resolve())
+        folder, pattern, stage = rr.WD, "nrpt_start*_seed*_log.pkl", rr.WD
+    f, x, n = quantities(load_result(str(stage), 1).model), [], 0.0
+    for path in sorted(folder.glob(pattern)):
+        cold = np.stack(nr.load_checkpoint(str(path))["prod"]["cold"]).astype(float)
+        x.append(np.stack([f[k](cold) for k in names], 1))
+        n = n + np.array([len(cold) / draws_apart(x[-1][:, [j]]) for j in range(len(names))])
+    if not x:
+        return None
+    y = np.concatenate(x)
+    return y.mean(0), y.std(0), y.std(0) / np.sqrt(n), len(x), len(y)
+
+
+def report(path, reference=None):
+    """Do the arms differ? Errors from the scatter of the chains' means, which hold any slow drift, also one that a quantity shares with a slower one and that its own
+    autocorrelation window is too short to see. ``follows``: the shift expected if the only difference were the one in the slowest quantity."""
+    z = np.load(path, allow_pickle=True)
+    names, h, w = [str(n) for n in z["names"]], z["hmc"], z["slides"]
+    slow = int(np.argmax([draws_apart(h[..., j]) for j in range(len(names))]))
+    means = lambda x: x.mean(0)                                                              # (chain, quantity)
+    sd = h.std((0, 1))
+    shift = (means(w).mean(0) - means(h).mean(0)) / sd
+    err = np.sqrt(means(h).var(0, ddof=1) / h.shape[1] + means(w).var(0, ddof=1) / w.shape[1]) / sd
+    flat = h.reshape(-1, len(names))
+    c = np.array([np.corrcoef(flat[:, slow], flat[:, j])[0, 1] for j in range(len(names))])
+    rest = means(h) - c * sd / sd[slow] * means(h)[:, [slow]], means(w) - c * sd / sd[slow] * means(w)[:, [slow]]
+    left = (rest[1].mean(0) - rest[0].mean(0)) / sd
+    left_err = np.sqrt(rest[0].var(0, ddof=1) / h.shape[1] + rest[1].var(0, ddof=1) / w.shape[1]) / sd
+    print(f"{path.name}: {len(h)} and {len(w)} sweeps, {h.shape[1]} chains; slowest with HMC alone: {names[slow]}\n{'':20s} shift (sd)   error: own window, chain means   shift / error   "
+          f"correlation with {names[slow]}, follows   what is left (sd / its error)")
+    for j, n in enumerate(names):
+        own = np.sqrt(sum(x[..., j].var() * draws_apart(x[..., j]) / x[..., j].size for x in (h, w))) / sd[j]
+        print(f"{n:20s} {shift[j]:+8.3f}   {own:16.3f} {err[j]:12.3f}   {shift[j] / err[j]:+13.1f}   {c[j]:+16.2f} {c[j] * shift[slow]:+17.3f}   "
+              + ("" if j == slow else f"{left[j]:+14.3f} / {left[j] / left_err[j]:+.1f}"))
+    if reference is not None:
+        m, s, e, runs, states = reference
+        print(f"\nagainst {runs} finished ladders ({states} cold states): shift of the centre in sd (in errors), and width\n{'':20s}        HMC alone                HMC + slides")
+        for j, n in enumerate(names):
+            line = ""
+            for x in (h, w):
+                y, own = x[..., j], means(x)[:, j].std(ddof=1) / np.sqrt(x.shape[1])
+                line += f"   {(y.mean() - m[j]) / s[j]:+7.3f} ({(y.mean() - m[j]) / np.hypot(e[j], own):+.1f})  x{y.std() / s[j]:.2f}"
+            print(f"{n:20s}{line}")
+    if "quasar" in path.name and "tau" in names:                                             # the plan's active question (2026-12-23): Gaussian approximation 16.4% and 4.8%
+        for edge, expected in ((2.2, 16.4), (1.0, 4.8)):
+            low = [100 * (x[..., names.index("tau")] < np.log(edge)).mean(0) for x in (h, w)]
+            print(f"\nshare of the posterior below tau = {edge} Gyr: " + ", ".join(f"{k} {v.mean():.1f} +- {v.std(ddof=1) / np.sqrt(len(v)):.1f}%" for k, v in zip(("HMC alone", "HMC + slides"), low))
+                  + f"; expected about {expected}%", end="")
+        print()
+    worst = np.max(np.abs(shift / err))
+    print(f"\nLargest shift: {worst:.1f} errors among {len(names)} related quantities (15 + 15 degrees of freedom: above about 3.5 would be a real difference)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("scene", choices=["galaxy", "quasar"])
@@ -91,7 +155,11 @@ def main():
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--ladder", help="another finished ladder of the same scene and start")
     ap.add_argument("--mock", help="galaxy: another folder made by repeat_runs.py")
+    ap.add_argument("--report", action="store_true", help="score the saved run again")
     a = ap.parse_args()
+    if a.report:
+        path = ROOT / "tests" / "misc" / f"slides_test_{a.scene}.npz"
+        return report(path, ladders(a, [str(n) for n in np.load(path, allow_pickle=True)["names"]]))
     import jax
     import jax.numpy as jnp
     from spased.dev import nrpt_physical as nr, scalable_metric as sc, smc_mutation as smc
@@ -166,7 +234,8 @@ def main():
     ax.spines[["top", "right"]].set_visible(False)
     ax.legend(frameon=False)
     fig.savefig(out.with_suffix(".png"), dpi=130)
-    print(f"figure: {out.with_suffix('.png')}")
+    print(f"figure: {out.with_suffix('.png')}\n")
+    report(out.with_suffix(".npz"), ladders(a, list(f)))
 
 
 if __name__ == "__main__":

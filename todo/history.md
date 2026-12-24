@@ -9679,3 +9679,14 @@ keys: source=mock-qso,mock-galaxy,tng · approach=hmc,metric,nrpt,emulator,forwa
   the number of parameters as the agent had argued.
 - [observed, JAX 0.12.2, Python 3.14, numpy 2.5, separate environment on the Mac] The library runs unchanged: ln L within 1e-4, gradients within 3e-4 of their rms. Of 14 test files run, the only new failures are two tests that call `np.trapz`, gone from numpy 2. Speed on the GPU unknown.
   [read] JAX's CUDA 12 build supports the GTX 1080 Ti, the CUDA 13 build does not; it asks for cuDNN 9.10.2 or later, the last version whose support matrix was seen to list Pascal: pin 9.10.2.
+
+### 2026-12-24 · Slides on the GPU, mock galaxy: 4 to 8 times more independent draws, and a warning explained by one slow drift
+keys: source=mock-galaxy · approach=hmc,nrpt,diagnostics · kind=result,code
+
+- [observed, user-provided, GTX 1080 Ti, `scripts/slides_test.py galaxy`, 16 chains, 15 min per arm, same starts, metric and steps from the ladder of start 0, seed 1] HMC alone 15,602 sweeps, with three rounds of slides 11,063 (0.057 s HMC, 0.024 s slides per sweep).
+  Sweeps per draw: ln tau 518 -> 44, mean ln age 203 -> 66, centre ln age 114 -> 39, centre dust 150 -> 14, dust level 16 -> 4, metallicity 19 -> 4, mass level 28 -> 18, centre mass 126 -> 85.
+  Independent draws per hour: tau x8.4, centre dust x7.4, metallicity x3.5, dust level x2.9, ages x2.1-2.2, mass x1.0-1.1; the slowest quantity 1,957 -> 8,437 (x4.3).
+- [observed] The script's rule, fixed beforehand, says WRONG: metallicity +0.04 sd, 3.7 errors. The other quantities differ by 1 to 2.8 errors.
+- [reading] One fluctuation of tau in the HMC arm (about 430 draws, -0.11 sd, 2.2 errors) seen through its correlations: from the saved chains' correlations with ln tau (-0.34, 0.79, 0.24, 0.16) that shift alone predicts +0.037, -0.087, -0.027 and -0.018 sd for metallicity, age, dust and mass;
+  measured +0.04, -0.07, -0.03, -0.02. The rule's errors use each quantity's own autocorrelation window and miss a drift shared with a slower one. On 65,536 exact draws slides shift no mean by more than about 0.005 sd.
+- [code] `slides_test.py --report`: errors from the scatter of the 16 chains' means, and both arms against the finished ladders. [open] Its result on the server decides; until then the warning stands.
