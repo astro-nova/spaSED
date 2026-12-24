@@ -95,8 +95,7 @@ sampler includes the Jacobian. Values and results stay in Gyr, and saved results
 stay valid. The prior's lower bound must be above zero.
 
 ``DelayedTauSFH`` declares it for ``tage`` and ``tau``. The sampler follows the
-declarations when the configuration sets ``sampler.nrpt.coordinates: declared``;
-the default, ``physical``, ignores them.
+declarations by default; ``sampler.nrpt.coordinates: physical`` ignores them.
 
 Tables
 ------

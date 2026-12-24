@@ -35,6 +35,8 @@ The algorithm (unchanged; Syed et al. 2021, Buchholz et al. 2021):
   from the round's tuned-half moments, states carried by nearest beta.
 - **Production:** from the last round's pilot half, with that round's ladder, metric slots and step distributions
   frozen together; ``n_production`` sweeps from the freeze, extendable.
+- **Explore, then sample** (:func:`run_chains`, the workflow's default since 2026-12-24, :class:`RunSettings`): the ladder's
+  production is the exploration; chains at beta = 1 then start from its cold states with its frozen cold kernel, no swaps.
 """
 
 import dataclasses

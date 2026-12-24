@@ -30,14 +30,28 @@ distribution it uses afterwards. After the last round's first half the
 ladder, the metrics and the step distributions are frozen together:
 ``warmup`` stops there, so you can read ``adapted.report()`` first.
 
-With ``sampler.nrpt.coordinates: declared``, parameters whose component asks for
-it (``tage`` and ``tau`` of ``DelayedTauSFH``) are sampled in their logarithm.
-The priors do not change; see :ref:`sampling-coordinate`. The default is
-``physical``.
+Parameters whose component asks for it (``tage`` and ``tau`` of
+``DelayedTauSFH``) are sampled in their logarithm. The priors do not change; see
+:ref:`sampling-coordinate`. ``sampler.nrpt.coordinates: physical`` turns this off.
 
-Production runs with everything frozen. Its random numbers depend only on the
-seed and the sweep, so stopping and resuming, or asking a finished fit for
-more sweeps, continues the same chain exactly.
+Production runs with everything frozen, in two parts. First the ladder
+*explores* for ``sampler.nrpt.n_explore`` sweeps (by default as many as the last
+warmup round, 1,024). Then ``n_chains`` chains (by default 16) *sample*: they
+start from states the ladder's cold end held, evenly spaced over the
+exploration, and move at full likelihood with the cold end's frozen kernel, without
+swaps. The posterior is these chains. The ladder spends most of its work at
+temperatures that are not the posterior; the chains spend all of it there.
+
+The chains share the ladder's knowledge and its gaps. They sample well around
+the solutions the ladder found, but cannot add one it missed. If chains sit in
+separate solutions and never cross, the share of chains in each comes from only
+16 starts: the affected quantities are then reported as unresolved. With
+``sampler.nrpt.production: ladder`` the ladder itself is the production, and the
+posterior is its cold end.
+
+The random numbers depend only on the seed and the sweep, so stopping and
+resuming, or asking a finished fit for more sweeps, continues the same chains
+exactly.
 
 Reading the ladder
 ------------------
@@ -59,12 +73,14 @@ still descend from the starting scene at the end:
   run from a different solution (``warmup(initial, start=k,
   run="second")``), compared with :py:func:`~spased.fitting.compare_runs`.
 * **How precise is the quantity you care about?** Read its row of the
-  quantity table: the ESS comes from the largest of three autocorrelation
-  estimates over every production sweep, and "unresolved" means the
-  correlation outlasts what the estimators can measure.
+  quantity table: the ESS counts all chains and comes from the largest of
+  several autocorrelation estimates, one of them the spread between whole
+  chains. "Unresolved" means the correlation outlasts what the estimators
+  can measure within one chain.
 * **Which states make a map?** ``posterior.samples()`` holds the stored
-  :math:`\beta=1` states (one every ``ExecutionConfig.keep_every`` sweeps,
-  equal weights) and the per-sweep traces of the named quantities.
+  :math:`\beta=1` states (one per chain every ``ExecutionConfig.keep_every``
+  sweeps, equal weights) and the per-sweep traces of the named quantities;
+  ``by_chain`` splits either into chains.
 
 For the sampler's own records (every rung, every sweep, snapshots of the
 whole ladder), load its checkpoint::
@@ -73,6 +89,7 @@ whole ladder), load its checkpoint::
    state = nrpt.load_checkpoint("my_fit/runs/main/nrpt.pkl")
    nrpt.nrpt_report(state)
    split = nrpt.ladder_split(state["prod"]["rep"], state["prod"]["swap"])   # fronts along the ladder
+   chains = nrpt.load_chains("my_fit/runs/main/chains.pkl")                 # the chains that sample
 
 ``spased.dev.nrpt_physical`` is the development copy of the same sampler,
 where changes are tried first; its checkpoints can be read with

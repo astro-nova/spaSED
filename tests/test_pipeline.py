@@ -293,7 +293,10 @@ def test_a_fit_result_keeps_its_own_samples(tmp_path, monkeypatch):
         samples()
 
 
-def test_workflow_end_to_end_with_resume_extension_rerun_and_a_second_run(toy, tmp_path):
+@pytest.mark.parametrize("production, chains", [("chains", 4), ("ladder", 1)])
+def test_workflow_end_to_end_with_resume_extension_rerun_and_a_second_run(toy, tmp_path, monkeypatch, production, chains):
+    """The default, explore then sample (batch_size 4: four chains), and the ladder's own states."""
+    monkeypatch.setitem(SMOKE["sampler"]["nrpt"], "production", production)
     from spased.fitting import warmup, fit, load_result, compare_runs, WarmupResult, FitResult
     from spased.fitting.results import run_dir
     model, obs, sm = toy
@@ -314,18 +317,21 @@ def test_workflow_end_to_end_with_resume_extension_rerun_and_a_second_run(toy, t
     post = fit(adapted)
     assert isinstance(post, FitResult) and post.status == "finished"
     s = post.samples()
-    assert s.theta.shape == (10, model.ndim) and len(s.trace_sweep) == 20      # keep_every 2, every sweep traced
+    assert s.theta.shape == (10 * chains, model.ndim) and s.n_sweeps == 20 and s.n_chains == chains   # keep_every 2, every sweep traced
+    assert post.production.get("chains", 1) == chains and post.production["sweeps"] == 20
     names = [r["quantity"] for r in post.rows]
     assert names[:2] == ["log_mass_formed", "mw_age"] and names[-1] == "V"
     assert all(r["source"] == "every production sweep" for r in post.rows)
     assert "assessment" in post.quantity_table().columns
     ex = post.export(quantities=["log_mass_formed"])
-    assert ex["theta"].shape == s.theta.shape and ex["quantities"]["log_mass_formed"].shape == (10,)
+    assert ex["theta"].shape == s.theta.shape and ex["quantities"]["log_mass_formed"].shape == (10 * chains,)
     assert fit(adapted).created == post.created                             # nothing more requested: read back
     # extension: the same chain continues
     longer = fit(adapted, n_production=30)
     assert longer.production["sweeps"] == 30
-    np.testing.assert_allclose(longer.samples().traces["V"][:20], s.traces["V"], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(longer.samples().first(20).traces["V"], s.traces["V"], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(post.samples().theta, s.theta)
+    assert longer.report()
     with pytest.raises(ValueError):
         fit(adapted, n_production=10)                                       # below the sweeps done
     # rerun from the freeze: the same frozen chain again, the earlier production kept as a revision
@@ -335,7 +341,7 @@ def test_workflow_end_to_end_with_resume_extension_rerun_and_a_second_run(toy, t
                                                                                                     "revisions")))
     # results read back
     back = load_result(wd, 5, run="main")
-    assert back.production["sweeps"] == 20 and back.samples().theta.shape == (10, model.ndim)
+    assert back.production["sweeps"] == 20 and back.samples().theta.shape == (10 * chains, model.ndim)
     # the method may not change between warmup and fit
     other = _config(wd)
     other.inference = type(cfg.inference).from_dict({"sampler": {"nrpt": dict(SMOKE["sampler"]["nrpt"],

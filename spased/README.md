@@ -144,7 +144,7 @@ spased/
     results.py              # Result parent + ModelResult (model_summary, preflight) ... WarmupResult (rounds,
                             # warmup traces, ladder) and FitResult (samples() -> SampleSet, quantity_table, export);
                             # compare_runs (never pools); load_result converts old configs on load
-    assessment.py           # per quantity: median, 16-84%, tau by three estimators, ESS from the largest,
+    assessment.py           # per quantity: median, 16-84%, tau by three estimators (and the spread of chains), ESS from the largest,
                             # resolved or not (spased.inference.autocorr.RESOLUTION_RULE); no quality labels
     information.py          # prior_posterior_distance(fit): descriptive KS distances for scalar quantities
                             # and absolute / mean-subtracted pixels. Keep MCMC repeats, no iid p-values.
@@ -168,14 +168,16 @@ spased/
                             # tempered_continuity=, quantities=): exact reference, V, move box, collective
                             # directions, metric parts + scalable structure, summaries, named quantities,
                             # fingerprint parts (= the dev target's, so dev runs' identities match)
-    nrpt.py                 # NRPT with the physical kernel (= dev nrpt_physical VERSION 2026-11-25a, same chain):
+    nrpt.py                 # the default sampler: NRPT with the physical kernel (= dev nrpt_physical VERSION 2026-11-25a, same
+                            # chain for the same settings), then run_chains: 16 chains at beta = 1 from its cold states
+                            # (explore, then sample; RunSettings.production "chains" | "ladder"):
                             # records outside the checkpoint (<run>.records.h5), stop_at_freeze, named quantities
                             # recorded per rung and sweep (Q), execution settings may change on resume,
                             # fixed-beta identity by content (run_digest, starts sha); dev checkpoints read only
     physical_kernel.py, scalable_metric.py   # copies of the dev modules (SamplerStop for SMCStop)
     records.py              # RecordStore (HDF5 streams + blobs, truncate to the checkpoint's counts), MemoryRecords
     backends.py             # SamplerBackend (the workflow's interface), NRPTBackend, register_backend
-    samples.py              # SampleSet (states, weights, per-sweep traces, provenance)
+    samples.py              # SampleSet (states, weights, per-sweep traces, chains, provenance)
     ladder.py, tuning.py, autocorr.py, errors.py   # ladders / fronts, Buchholz pilot rule, tau estimators
                             # + assess_trace, SamplerStop (numpy only, testable without JAX)
   plotting/                 # observations (plot_observations, plot_psfs), images (plot_maps, plot_model_images),

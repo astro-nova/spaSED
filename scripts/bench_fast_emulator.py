@@ -170,9 +170,10 @@ def main():
     path.parent.mkdir(parents=True, exist_ok=True)
     path.with_suffix(".json").write_text(json.dumps(results, indent=1))
     figure(results, path.with_suffix(".png"))
-    worst = min(r["forward"]["ms"] / r["shared"]["ms"] for r in results.values())
-    print(f"\nVERDICT: 'shared' against 'forward': x{worst:.2f} at worst, "
-          f"x{max(r['forward']['ms'] / r['shared']['ms'] for r in results.values()):.1f} at best\nfigure: {path.with_suffix('.png')}")
+    gain = {label: r["now"]["ms"] / r["pipeline"]["ms"] for label, r in results.items()}
+    worst = min(gain, key=gain.get)
+    print(f"\nVERDICT: the pipeline's emulator against every axis per pixel: x{gain[worst]:.2f} at worst ({worst}), x{max(gain.values()):.1f} at best; "
+          f"below about 0.9 the rule in spased/models/shared_lookup.py is wrong on this device\nfigure: {path.with_suffix('.png')}")
 
 
 if __name__ == "__main__":

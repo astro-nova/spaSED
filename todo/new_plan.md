@@ -1,6 +1,6 @@
 # Sampler work order
 
-Updated **2026-12-23**. One page, one active question. Earlier versions: [before the quasar night](archive/new_plan_snapshot_2026-12-23b.md),
+Updated **2026-12-24**. One page, one active question. Earlier versions: [before the quasar night](archive/new_plan_snapshot_2026-12-23b.md),
 [dust prior](archive/new_plan_snapshot_2026-12-23.md), [log coordinates](archive/new_plan_snapshot_2026-12-22b.md), [all earlier findings](archive/new_plan_snapshot_2026-12-22.md).
 Labels: **[observed]** measured · **[hypothesis]** untested · **[proposed]** not authorized · **[authorized]** cleared to run.
 
@@ -66,8 +66,8 @@ Today's sampler ("linear") against the change ("log"), same seeds, stop at the f
 | 3b | The same galaxy, 20× the mass (bright): **[proposed]** | None: independent starts | As rung 3 | A Mac run without a ladder recovers it. The faint mocks mostly test the prior |
 | 4 | Mock quasar, then TNG and the corrected AGN host | None: independent starts | As rung 3, within 10 h | Quasar: two starts agree **[observed 2026-12-23]**, low `tau` under-sampled (active question). TNG: its set-up needs porting first, with a separate agent (user, 2026-12-23) |
 
-**Dev against public.** These results are the dev sampler's. The public one has the 32-sweep minimum for warmup rounds, which stopped the
-ladder from collapsing in all 12 log runs, and since 2026-12-23 log sampling, off by default (`sampler.nrpt.coordinates: declared` turns it on).
+**Dev against public.** These results are the dev sampler's. Since 2026-12-24 (user) the public one has the same by default: log SFH times, 32-sweep warmup
+rounds, 100 reflections, explore then sample, the shared look-up. Three metrics and summed light stay in dev. The public one has not run on the GPU yet.
 
 **M3 gives no gain at 18 × 18. [observed 2026-12-22]** The slow quantities are `tau` and the mean age, which M1 already covers. It is still
 decided on TNG, where there may be more gradients (user). Step rules reopen if failed cold moves return.
@@ -81,7 +81,7 @@ decided on TNG, where there may be more gradients (user). Step rules reopen if f
   `tau` and the mean age 1.4–4× faster on the faint mock, the same as log on the bright one. Now a test-only patch.
 - **Shared parameters once per step:** in dev, same numbers. Mac, on top of the faster gradient: ~10× on the mock quasar, no gain on TNG's five maps
   **[observed 2026-12-23]**. GPU: 5× on the quasar, but 1.4× slower than the standard one on
-  TNG's five maps, so one emulator for every image (user) is open again. Next **[proposed]**: standard gradient for per-pixel axes ([ideas](ideas.md)).
+  TNG's five maps, so the pipeline (2026-12-24) uses it only where it saves table reads. GPU check: `bench_fast_emulator.py`, arm "pipeline".
 - **Different starts for the cold end (user): [proposed]** each cold temperature gets its own refined draw of the integrated fit, not a
   copy of one start. Affects warmup only. No gain expected at 18 × 18, where every temperature forgot its start; test on the
   AGN host, whose answer depended on it, and TNG. `dynesty_dispersed` makes such draws: keep it until then.

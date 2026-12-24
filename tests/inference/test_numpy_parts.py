@@ -99,3 +99,28 @@ def test_sample_set_checks_shapes():
         SampleSet(theta=np.zeros((4, 3)), traces={"V": np.zeros(10), "q": np.ones(9)})
     with pytest.raises(ValueError):
         SampleSet(theta=np.zeros((4, 3)), weight=np.ones(3))
+
+
+def test_several_chains_are_assessed_together():
+    """Independent draws are counted over all chains; one chain that stays apart makes the quantity unresolved; a set keeps
+    its chains through ``first``."""
+    rng = np.random.default_rng(3)
+    M, P, rho = 16, 4000, 0.8
+    x = np.zeros((M, P))
+    x[:, 0] = rng.normal(size=M)
+    for t in range(1, P):
+        x[:, t] = rho * x[:, t - 1] + np.sqrt(1 - rho ** 2) * rng.normal(size=M)
+    a = autocorr.assess_trace(x)
+    true = M * P * (1 - rho) / (1 + rho)
+    assert a["resolved"] and a["n"] == M * P and 0.5 * true < a["ess"] < 1.2 * true
+    apart = x.copy()
+    apart[3] += 6.0
+    b = autocorr.assess_trace(apart)
+    assert autocorr.assess_trace(apart[3])["resolved"] and not b["resolved"] and b["ess"] < 100
+    s = SampleSet(theta=np.zeros((M * 40, 2)), sweep=np.tile(np.arange(0, P, 100), M), chain=np.repeat(np.arange(M), 40),
+                  traces={"V": x.reshape(-1)}, trace_sweep=np.tile(np.arange(P), M), trace_chain=np.repeat(np.arange(M), P))
+    f = s.first(1000)
+    assert (s.n_sweeps, f.n_sweeps, f.n_chains, len(f)) == (P, 1000, M, M * 10)
+    np.testing.assert_array_equal(f.by_chain(f.traces["V"]), x[:, :1000])
+    with pytest.raises(ValueError, match="chain"):
+        SampleSet(theta=np.zeros((4, 2)), chain=[0, 1, 0, 1])

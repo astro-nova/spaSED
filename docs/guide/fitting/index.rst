@@ -34,7 +34,8 @@ from :py:mod:`spased.fitting`. Each saves a result in the work directory. Its
        before production
    * - 5
      - ``fit(adapted)``
-     - production with the frozen settings: posterior samples and, quantity by
+     - production with the frozen settings: the sampler explores, then many
+       chains sample the posterior; the samples and, quantity by
        quantity, what they support
 
 .. code-block:: python
@@ -122,7 +123,7 @@ upper bound; how many effective samples a question needs is yours to decide.
 Then come the corner plot, median and uncertainty maps, posterior-predicted
 images, the SED, the production traces and the sampler's diagnostics.
 
-More sweeps continue the same chain, ``fit(adapted, n_production=4096)``;
+More sweeps continue the same chains, ``fit(adapted, n_production=4096)``;
 another start or seed runs alongside, ``warmup(initial, start=1,
 run="second")``, and :py:func:`~spased.fitting.compare_runs` compares the two
 fits quantity by quantity without pooling them. Agreement between runs does

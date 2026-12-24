@@ -46,14 +46,14 @@ conditional on a region.
 The physical kernel
 -------------------
 
-The :doc:`development NRPT driver </guide/fitting/nrpt>` uses
+The workflow's sampler, :doc:`NRPT </guide/fitting/nrpt>`, uses
 ``NRPTSettings`` and the reflective HMC kernel in
-``spased.dev.physical_kernel``. A trajectory takes :math:`L` leapfrog
+``spased.inference.physical_kernel``. A trajectory takes :math:`L` leapfrog
 steps of size :math:`\epsilon`. It reflects off a physical prior bound
 when it reaches it. Momentum reflects about the wall normal in the
 metric's coordinates, so a hit on the dust bound can also change the
 trajectory along an age–dust correlation. A drift that needs more than
-``max_collisions`` reflections (default 7) rejects that transition.
+``max_collisions`` reflections (default 100) rejects that transition.
 
 By default the driver starts with ten rungs. Warmup uses doubling rounds
 of at least ``min_round_sweeps`` (32) sweeps, so that each resizing of the
@@ -65,6 +65,11 @@ production starts after the last pilot half-round, with the ladder, metric
 and distribution of :math:`(\epsilon,L)` frozen together. With
 ``step_rule="dual_averaging"``, supply ``target_accept``. The last round's
 second half tunes the step size before the freeze.
+
+The frozen ladder first explores; chains at :math:`\beta=1` then start from its
+cold states and sample with its cold kernel and no swaps (``run_chains``). Each
+transition leaves the posterior invariant, so the starts affect only how the
+chains are shared between solutions they cannot leave.
 
 Rungs with similar :math:`L` run together. With ``fill=True`` (default), a
 rung with a short trajectory can make several complete transitions while
@@ -80,7 +85,7 @@ A metric gives the trajectory a distance scale and directions to move
 along. Age and dust can be strongly coupled within a pixel, a bright pixel
 can be much better constrained than its neighbour, and the whole galaxy
 can change colour together. The structured metrics in
-``spased.dev.scalable_metric`` incorporate the image derivatives, PSFs,
+``spased.inference.scalable_metric`` incorporate the image derivatives, PSFs,
 resampling and noise weights. They also account for the shared parameters
 and the mean of each free spatial field.
 

@@ -51,8 +51,10 @@ and described in :doc:`/guide/fitting/index`.
 .. py:function:: fit(warmup_result, *, n_production=None, config=None, rerun=False)
 
    Stage 5: production with the frozen settings. Returns a
-   :py:class:`FitResult`. More sweeps than a finished fit continue the same
-   chain; ``rerun=True`` restarts production from the freeze.
+   :py:class:`FitResult`. The sampler explores, then chains sample
+   (``sampler.nrpt.production``); ``n_production`` counts the sweeps of each
+   chain. More sweeps than a finished fit continue the same chains;
+   ``rerun=True`` restarts production from the freeze.
 
 .. py:function:: optimize_model(initialization_result, *, config=None, jacobian=False)
 
@@ -179,6 +181,12 @@ The sampler
 
    Chains at fixed rungs with the frozen production kernel (a diagnostic),
    bound to the run, target and exact starts by content; extendable.
+
+.. py:function:: run_chains(target, st, starts, n_sweeps, checkpoint_path=None, time_budget=None, keep_every=10, checkpoint_every=50, verbose=1, progress=True, stop_after_sweeps=None)
+
+   "Explore, then sample": chains at full likelihood from the exploration's
+   cold states (``chain_starts(st)``), with its frozen cold kernel and no
+   swaps; resumable and extendable. ``load_chains(path)`` reads them.
 
 .. py:module:: spased.inference.target
 

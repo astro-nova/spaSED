@@ -9596,3 +9596,23 @@ keys: source=mock-galaxy · approach=emulator,hmc · kind=result
   0.90. At β = 0.038: exact 0.94, every 4 0.90. [reading] The network's slope errors change within a trajectory, so a correction must come often. Every 2-4 steps saves half to three quarters of the emulator gradients.
 - [open] Worth it only where the emulator dominates on the GPU (TNG's five maps, about 12 of 13.5 ms), and only if the network is much cheaper there. Needs a GPU timing before anything else.
 - [observed] Tensor train of the emulator's table: flux error 0.25% (median) needs 930 table values per pixel against the emulator's 1,280. Dropped.
+
+### 2026-12-24 · Pipeline defaults: explore then sample, log SFH times, 100 reflections, and the shared emulator look-up
+keys: approach=pipeline,nrpt,emulator,diagnostics · kind=decision,code,result
+
+- [decision, user] Move the faster emulator, explore then sample, 100 reflections and log sampling into the pipeline; three metrics stay in dev; NRPT is the pipeline's standard sampler (it already was: `sampler.method: nrpt`,
+  the only registered backend, nothing imported from dev). This goes ahead of the AGN host and TNG runs that the adoption rule asks for, and with low `tau` still under-sampled.
+- [code, emulator] `spased/models/shared_lookup.py`, copied from `fast_emulator.enabled(shared=True)`. Used per table only where a shared cubic axis is contracted once or every axis is shared; else the ordinary path. This is not the
+  automatic choice removed on 2026-12-23 (by counting table reads): it follows from whether there is anything to look up once. `PhotometryEmulator.shared_lookup = False` gives the old path.
+- [observed, Mac, likelihood gradient of 16 chains] Pipeline against every axis per pixel: mock quasar 41x, mock galaxy 4.4x, TNG-like with tau and metallicity shared 7.6x, five maps and only metallicity shared the same program
+  (difference exactly 0). On the Mac the dev version is also faster in those last two (4-6x), on the GPU slower (0.7x): the rule follows the GPU. [open] The GPU timing of the pipeline's version.
+- [code, sampler] `nrpt.run_chains`, `RunSettings` (`production: chains | ladder`, `n_explore`, `n_chains`): the frozen ladder explores for 2^n_rounds sweeps, then `batch_size` chains at beta = 1 from its cold states, evenly spaced, frozen cold
+  kernel, no swaps. Same transitions as `run_fixed_beta`. Own checkpoint (`chains.pkl`) and records; stops, resumes and extends exactly. The posterior is the chains, with none of their sweeps dropped (the scripts dropped the first 25%).
+- [code, diagnostics] `SampleSet` knows its chains. Autocorrelation times are estimated over all chains around the common mean, with the spread of whole chains as a further estimate, because the chains' own series gave times too short on the 3 x 3 mock
+  (2026-12-22). A chain that stays apart makes the quantity unresolved. The window is still that of one chain, so a slow quantity needs long chains to be called resolved, however many there are.
+- [code] Declared log coordinates fall back to the physical ones where nothing is declared; a prior reaching zero is refused in stage 1, by name. Runs and configurations saved before a setting existed keep what they did
+  (`physical`, `ladder`, their own reflection limit) and extend; a new default configuration starts a new warmup (the old run goes to `revisions/`).
+- [observed, local CPU] Chains: known Gaussian answer, equal to `run_fixed_beta`, exact resume and extension. End-to-end workflow in both modes, 42 s each. Suite: 401 passed, the two known failures (`test_scene_structure_on_the_toy_scene`;
+  `test_two_sersic_jax.py::test_fits_match_numpy[True]` with JAX on one thread).
+- [open] Nothing ran on the GPU, and no real or mock galaxy was fitted with the pipeline's new defaults.
+

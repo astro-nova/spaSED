@@ -74,7 +74,7 @@ def test_log_coordinates_run_the_development_chain_and_resume_exactly(tmp_path):
     t["_compiled"].clear()
     with pytest.raises(SamplerStop, match="components now declare"):
         nr.run_nrpt(t, nr.NRPTSettings(**s), checkpoint_path=ck, **kw)
-    assert "coordinates" not in nr._identity_settings(nr.NRPTSettings().to_dict())
+    assert "coordinates" not in nr._identity_settings(nr.NRPTSettings(coordinates="physical").to_dict())
 
 
 def test_scene_target_reads_the_declared_coordinates(tmp_path, monkeypatch):
@@ -200,22 +200,26 @@ def test_a_run_from_before_min_round_sweeps_keeps_its_rounds_and_extends(tmp_pat
     sec = InferenceConfig.load_default().sampler_section()
     new = nrpt.settings(sec, ex, 0)
     assert [new.round_sweeps(r) for r in (1, 5, 6)] == [32, 32, 64] and nrpt.identity(new)["min_round_sweeps"] == 32
-    del sec["min_round_sweeps"]
+    assert (new.production, new.explore_sweeps, new.chains, new.coordinates, new.max_collisions) == ("chains", 1024, 16, "declared", 100)
+    for name in ("min_round_sweeps", "coordinates", "production", "n_explore", "n_chains"):
+        del sec[name]
     old = nrpt.settings(sec, ex, 0)
-    assert old.round_sweeps(1) == 2 and "min_round_sweeps" not in nrpt.identity(old)
+    assert old.round_sweeps(1) == 2 and old.coordinates == "physical" and old.ladder().production_sweeps == 1024
+    assert not {"min_round_sweeps", "coordinates", "production", "n_explore", "n_chains"} & set(nrpt.identity(old))
     t, ck = linear_grid_target("before"), str(tmp_path / "old.pkl")
     kw = dict(init_theta=t["truth"]["mean"], verbose=0, progress=False)
-    full = nr.run_nrpt(t, _small(n_rounds=3, n_production=20), **kw)
-    nr.run_nrpt(t, _small(n_rounds=3, n_production=10), checkpoint_path=ck, **kw)
+    before = dict(n_rounds=3, coordinates="physical")
+    full = nr.run_nrpt(t, _small(**before, n_production=20), **kw)
+    nr.run_nrpt(t, _small(**before, n_production=10), checkpoint_path=ck, **kw)
     with open(ck, "rb") as f:
         st = pickle.load(f)
-    del st["settings"]["min_round_sweeps"]
+    del st["settings"]["min_round_sweeps"], st["settings"]["coordinates"]
     with open(ck, "wb") as f:
         pickle.dump(st, f)
-    more = nr.run_nrpt(t, _small(n_rounds=3, n_production=20), checkpoint_path=ck, **kw)
+    more = nr.run_nrpt(t, _small(**before, n_production=20), checkpoint_path=ck, **kw)
     np.testing.assert_allclose(np.asarray(more["prod"]["V"]), np.stack(full["prod"]["V"]), rtol=1e-6, atol=1e-6)
     with pytest.raises(SamplerStop, match="settings or version differ"):
-        nr.run_nrpt(t, _small(n_rounds=3, n_production=20, min_round_sweeps=32), checkpoint_path=ck, **kw)
+        nr.run_nrpt(t, _small(**before, n_production=20, min_round_sweeps=32), checkpoint_path=ck, **kw)
 
 
 def test_resume_refuses_another_target_and_other_quantities(tmp_path):
@@ -280,3 +284,34 @@ def test_fixed_beta_identity_is_by_content(tmp_path):
     st_parts = dict(st, target_parts={"model": "y"})
     with pytest.raises(SamplerStop, match="target differs"):
         nr.run_fixed_beta(other, st_parts, rungs, th0, 10, seed=2, verbose=0, progress=False)
+
+
+def test_explore_then_sample_known_answer_resume_and_extension(tmp_path):
+    """The chains at beta = 1 start from the exploration's cold states, move as run_fixed_beta's do, stop, resume and extend
+    exactly, give the known posterior, and belong to their ladder."""
+    t = linear_grid_target("chains", quantities=True)
+    tr = t["truth"]
+    at = nr.start_sweeps(60, 8)
+    st = nr.run_nrpt(t, _small(n_production=60, keep_every=7), init_theta=tr["mean"], starts_at=at, verbose=0, progress=False)
+    starts = nr.chain_starts(st)
+    assert len(at) == 8 and at[0] == 0 and at[-1] == 59 and len(np.unique(starts, axis=0)) > 4
+    kw = dict(keep_every=5, checkpoint_every=4, verbose=0, progress=False)
+    full = nr.run_chains(t, st, starts, 300, **kw)
+    ref = nr.run_fixed_beta(t, st, np.full(8, len(st["betas"]) - 1), starts, 300, verbose=0, progress=False)
+    np.testing.assert_array_equal(full["rec"]["V"], np.stack(ref["rec"]["V"]))
+    np.testing.assert_array_equal(full["theta"], ref["theta"])
+    x = full["kept"].reshape(-1, full["kept"].shape[-1]).astype(float)
+    assert full["kept"].shape[:2] == (60, 8)
+    assert np.all(np.abs((x.mean(0) - tr["mean"]) / tr["sd"]) < 0.3) and np.all(np.abs(x.std(0) / tr["sd"] - 1) < 0.25)
+    ck = str(tmp_path / "chains.pkl")
+    a = nr.run_chains(t, st, starts, 100, checkpoint_path=ck, stop_after_sweeps=33, **kw)
+    assert a["status"] == "stopped" and a["sweep"] == 33
+    b = nr.run_chains(t, st, starts, 100, checkpoint_path=ck, **kw)
+    c = nr.run_chains(t, st, starts, 300, checkpoint_path=ck, **kw)
+    assert b["status"] == c["status"] == "done" and len(b["rec"]["V"]) == 100
+    np.testing.assert_array_equal(c["rec"]["V"], full["rec"]["V"])
+    np.testing.assert_array_equal(nr.load_chains(ck)["kept"], full["kept"])
+    with pytest.raises(ValueError, match="below"):
+        nr.run_chains(t, st, starts, 200, checkpoint_path=ck, **kw)
+    with pytest.raises(SamplerStop, match="starts"):
+        nr.run_chains(t, st, starts[::-1], 300, checkpoint_path=ck, **kw)

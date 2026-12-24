@@ -54,7 +54,7 @@ later which data tables ship with the package. Until then, other machines need t
 
 | Script | Status and purpose | Inputs → outputs |
 |---|---|---|
-| [bench_fast_emulator.py](../bench_fast_emulator.py) | **Rewritten and run on the Mac 2026-12-23; GPU pending.** `python scripts/bench_fast_emulator.py [WORKDIR ...]`, about a minute, no sampling. Likelihood gradient of 16 chains now, with slopes carried forward, and with shared parameters looked up once (with and without a loop): both mocks and a TNG-like scene. | stage 1 of both mocks, or of the fits given → `tests/misc/bench_emulator_<device>.png`, `.json` |
+| [bench_fast_emulator.py](../bench_fast_emulator.py) | **Run on the GPU 2026-12-23; run it again for the new arm "pipeline" (2026-12-24), what the library now does.** `python scripts/bench_fast_emulator.py [WORKDIR ...]`, about a minute, no sampling. Likelihood gradient of 16 chains with every axis per pixel ("now"), with slopes carried forward, and with shared parameters looked up once (with and without a loop): both mocks and a TNG-like scene. | stage 1 of both mocks, or of the fits given → `tests/misc/bench_emulator_<device>.png`, `.json` |
 
 ## Starting points (finished 2026-12-22)
 
