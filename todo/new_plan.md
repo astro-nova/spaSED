@@ -96,6 +96,8 @@ decided on TNG, where there may be more gradients (user). Step rules reopen if f
   so three metrics per temperature in warmup too **[proposed]**, after the active question. Placing temperatures by traffic (Katzgraber et al. 2006)
   gains nothing when learned from one run. Test cases with exact answers, minutes: `tests/misc/metric_spacing/front2.py` (front, funnel).
 - **Round trips do not show a missed narrow neck [observed, funnel]:** 100 round trips, neck never visited. A check for this is open.
+- **New ideas, 2026-12-24, first tests on the Mac: [proposed]** (1) an emulator per pixel to steer the chains: cheaper steps for TNG, but under-samples low `tau` so far; (2) marginals from
+  the slope of ln P instead of visit counts; (3) a cruder likelihood for the hot temperatures; (4) mirrored chain pairs; (5) forecasting what a new band would add. Numbers: history, 2026-12-24.
 - **Chains on their own clock: [proposed]** without swaps, chains need not wait for each other: wasted GPU work 60% → 10% (counted, not timed).
 - **To do (user, 2026-11-25):** WCS geometry per band; emulator validation at the prior boundaries. **Proposed:** per-pixel ESS maps.
 - **Parked, with the condition that reopens each:** SMC for scenes, multicanonical / biased moves, computed weights between

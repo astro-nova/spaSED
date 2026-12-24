@@ -9616,3 +9616,31 @@ keys: approach=pipeline,nrpt,emulator,diagnostics · kind=decision,code,result
   `test_two_sersic_jax.py::test_fits_match_numpy[True]` with JAX on one thread).
 - [open] Nothing ran on the GPU, and no real or mock galaxy was fitted with the pipeline's new defaults.
 
+### 2026-12-24 · One hour of new ideas: an emulator per pixel, marginals from slopes, a cruder likelihood for hot temperatures (Mac, CPU only)
+keys: source=mock-qso,mock-galaxy,tng,toy · approach=hmc,emulator,nrpt,diagnostics,initialization · kind=result,design
+
+- [code] Test scripts and figure only, in `tests/misc/ideas_1224/` (git-ignored; `ideas_1224.png`). Nothing in the library or the dev modules changed, nothing ran on the GPU. No earlier test of these ideas found here;
+  the nearest is the network steering of 2026-12-22 and 23 (one global fit).
+- [design, an emulator per pixel] ln flux of each band as a polynomial in the pixel's own metallicity, ln tau, ln age and dust, fitted to the emulator at that pixel's own beta = 1 draws (plus a widened Gaussian cloud at 5% weight). It only
+  steers; the emulator's energies at both ends decide, so the posterior is unchanged for any fit. For the cubic, corrections with the
+  emulator's slope make it worse (18 × 18: acceptance 0.25 at the ends, 0.69 every 8 steps, 0.83 with none); for a quadratic every 4 steps help (0.70 against 0.45).
+- [observed, TNG's size, 23,805 parameters, yesterday's made-up scenes, 15 steps, 32 trajectories per arm] Cubic (350 numbers per pixel; median flux error 0.05-0.06%): acceptance 0.67-0.74 against 0.80-0.96. Gradient of 8 chains 22 and 12 ms
+  against 75 and 57. 4th order: 0.68 and 0.75 against 0.80 and 0.87.
+- [observed, 18 × 18, 360-490 scored sweeps x 16 chains, every 10th sweep steered by the emulator] Cubic, two runs: acceptance 0.78 against 0.92, centres within 0.26 sd, but ln tau 0.84 and 0.81 and mean ln age 0.78 and 0.85 times as wide as the saved
+  chains (equally short stretches of those: 0.89-1.18), and 1.2 and 1.6% of the time below their 5% point in tau. The fit fails there: few draws taught it.
+- [observed, 4th order (700 numbers per pixel), two runs] Acceptance 0.81. From the starts of the second cubic run ln tau is 0.91 and mean ln age 0.95 times as wide, 4.1% of the time below the 5% point, centres within 0.10 sd. From the starts of
+  the first 0.98 and 0.82, 1.8%, centres within 0.25 sd (mean ln age: 2.4 of its error). Better, not cured. In the lowest 5% of tau the fit's error in ln L is 0.25 in the median and 3.3 at the 90% point (cubic 0.75 and 3.7); elsewhere 0.1-0.5.
+- [observed] A fit from each pixel's mean and covariance alone is worse than one from its draws (cubic: acceptance 0.46 against 0.77).
+- [reading] The low-tau failure is that of the active question. Models without a galaxy-wide tau (TNG) may not have it: untested. From the GPU timings of 2026-12-23 (13.5 ms per gradient, 1.9 without the emulator) a step could get at most ~6x cheaper.
+- [design, marginals from slopes] d ln p(z) / dz is the mean of the slope of ln P along z at fixed z. Terms with zero mean at fixed z (div(P u) / P, tapered at the prior walls) are regressed out, the intercept is integrated. No visit counts.
+- [observed, small quasar copy, 8 runs of 16 chains] rms error of the share below 2.2 Gyr (exact 15.8%), visits against slopes: today's kernel 3.6 and 1.7 points, three metrics 2.2 and 0.1, three metrics learned early 1.8 and 0.3. Pooled below 1 Gyr
+  (exact 4.4%), today's kernel: 1.3 and 3.4%.
+- [observed, 3 × 3, saved chains, summed light of single pixels] Scatter between 4-chain groups 2.7x smaller; no gain in log mass. Four runs give 42.0 ± 0.3% against 41.1 ± 0.7 (visits), 40.6 ± 0.35 (ladders) and 39.8 ± 0.8 (reference).
+  [open] 1.4 points above the ladders; a stiffer or a more flexible fit gives the same (41.8, 42.0).
+- [observed, 18 × 18] 1.1x: no gain with patterns of whole maps.
+- [observed, cruder likelihood] Only beta = 1 has to be the posterior. The same table with linear instead of cubic interpolation (16 instead of 128 values): beta x scatter of (V_crude - V) below 0.3 for the 10 hottest of 29 temperatures, about 0.9 at
+  beta = 0.04 (the 15th). Gradient 10.4 against 40.7 ms. Acceptance at beta = 0.003 and 0.05 unchanged. No ladder was run with it.
+- [observed, mirrored pairs: opposite momenta, same steps and accept draws; 18 × 18, summed light, 222 scored sweeps] Variance of the mean 3.6x (mass) and 3.8x (dust) smaller in the median pixel, 1.0x for the age map, 0.7-0.8x for tau and mean age.
+- [observed, forecast of a new band from finished draws, 3 × 3] Not settled. Reweighting the draws to remove a band leaves under 3% effective draws for 6 of 10 bands. Euclid H, total mass: 0.060 without, 0.049 forecast, 0.053 real; metallicity 0.269, 0.216, 0.200.
+- [observed, dropped: perturb the data and the smoothness prior, refit, 18 × 18, 250-300 L-BFGS steps] Mean ln age 2.9-3.3 sd off, 0.05-0.09 times as wide.
+- [corrections within the session] A first "4th order" run repeated the cubic terms; a first crude table was read one node off; a first forecast test used unconverged chains. All rerun or not used.
