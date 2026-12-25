@@ -9747,3 +9747,38 @@ keys: source=mock-galaxy,tng,toy · approach=hmc,metric,preconditioning,nrpt · 
   Independent of the check, four runs each: the mean of the second SFR ratio differs by 0.08 sd (4.9 errors), log mass by 0.11 sd (3.0). Delayed tau: every arm passes.
 - [observed, zero-variance averages again, dropped 2026-12-22 on 3 × 3] Four bins, 18 × 18: the slopes remove 80-94% of the variance of the mean SFR ratios (errors 2-4 times smaller), but 15-45% for mass, dust and metallicity. No help for the slow quantities.
 - [open] Everything here is a Mac result. Next on the GPU: `light_test.py` with `--coordinate flux --stages auto` on the AGN host, the galaxy and the quasar. The AGN path was rehearsed on a stand-in ladder.
+
+### 2026-12-25 · Night run on the GPU: slides and the averaged metric at β = 1 on the mocks and the AGN host; the low-tau target may be the Mac's own
+keys: source=mock-galaxy,mock-qso,agn,tng · approach=hmc,metric,nrpt,diagnostics · kind=result
+
+- [observed, user-provided, `scripts/overnight_tests.sh` as of 2026-12-24 (no slope check, no flux coordinate), 45 min per arm, 564 min] Independent draws per hour of the slowest quantity, 16 chains at β = 1 from a finished ladder:
+
+  | scene | today's HMC | + slides | averaged metric in summed light + slides |
+  |---|---|---|---|
+  | mock galaxy | 1,957 | 8,437 | 26,112 (mean age) |
+  | mock quasar | 1,674 | 182,579 | 565,043 |
+  | AGN host, map | 145,375 | 216,215 | 62,345 (central mass) |
+  | AGN host, point | 288,177 | 459,911 | 225,626 (central mass) |
+  | AGN host, none | 296,087 | 506,296 | not run (out of time) |
+
+  Also not run: the averaged metric from start 1 on both mocks.
+- [observed, galaxy] The metallicity warning of 2026-12-24 is gone with errors from the chains' means: +2.1 errors, the largest of 8, +0.1 once the drift of tau is removed. HMC + slides are within 2.3 errors of the four ladders, HMC alone up to 3.1. The averaged metric: within 1.8 errors, widths x0.96-1.01.
+- [observed, quasar] The script's "WRONG" (tage -0.01 sd) is 1.5 errors with errors from the chains' means; largest 2.4 (AGN position, +0.006 sd).
+- [observed, quasar] Below 2.2 Gyr: 10.6 ± 1.4% (HMC), 11.4 ± 0.1% (+ slides), 11.4 ± 0.1% (averaged metric); below 1 Gyr 1.1 ± 0.5, 2.3 ± 0.1, 2.3 ± 0.0%.
+- [reading] Three samplers in different coordinates agree on 11.4% on the server. The 16.4% they were compared with is a Gaussian approximation made on the Mac (`tests/misc/tau_profile`), where the summed-light chains gave 15.5 and 16.2%. Each machine agrees with itself.
+- [hypothesis] The two machines hold different noise realisations. `*.fits` is git-ignored and `generate_mock.py` draws Poisson noise with a fixed seed from the predicted flux; tiny CPU / GPU differences in that flux can shift the whole random stream. The Mac's files were rewritten on 2026-12-22 13:05.
+  The shared parameters differ by about 1 sd between the machines (2026-12-23), as two noise realisations would. If so, the server's chains were never shown to under-sample low tau; that log-mass HMC does so is shown only on the small copy with its exact answer. Not checked.
+- [observed, quasar, unexplained] All three arms, today's kernel included, differ from the two ladders by up to 4.5 errors: dust2 +0.085 sd, dust4 -0.085, logzsol -0.06, widths x0.92-0.98 (tau x0.81-0.87). So the "LOOK" verdict of the averaged metric is not specific to it.
+  [hypothesis] The ladders' early sweeps: `slides_test.py` drops the first quarter of the AGN ladders but nothing of the quasar's. A second solution that only the ladders visit is not excluded. Not checked.
+- [observed, AGN host] Arms agree within 1.6 errors; against the one ladder, at most 3.0 errors (none: AGN position 0.03 sd, both arms). [reading] "HMC" there already samples summed light, so the comparison isolates the averaged metric and its pilot: about 16 sweeps per draw of the central mass against 2 (map).
+  All arms give over 60,000 draws per hour where 300-400 are needed. These chains say nothing about the weights of separate solutions, which this galaxy has had.
+- [observed, `profile_sweep.py --scenes bins`, GTX 1080 Ti, JAX 0.4.30, TNG's size, four age bins] Pipeline kernel 39.6 ms per step of 16 chains: metric 82%, emulator 13%, PSF and pixels 4%. Leaner kernel with a metric per chain: 23.1 / 8.6 / 6.7 / 5.7 ms at patches 2 / 3 / 4 / 6; with one for all 6.8 / 5.6 / 5.5 / 5.4.
+
+### 2026-12-25 · The Mac and the server hold different noise realisations of the mock quasar: the "expected 16.4%" at low tau does not apply to the server
+keys: source=mock-qso · approach=diagnostics,photometry · kind=result,correction
+
+- [observed, sums over each band's image, `tests/mock_quasar/data/observations` on both machines] The noiseless model agrees to 4e-7 in every band; the data differ by 0.2 to 2.9 times the noise of the sum (Euclid J +2.9, LSST i +2.8, LSST u +2.2). Same seed (20261126) in the Mac's files.
+  Confirms the hypothesis of the previous entry that the data differ. [hypothesis] The cause is `rng.poisson` in `generate_mock.py`: the number of random values it uses depends on the flux, so a last-digit difference between CPU and GPU can shift everything drawn after it.
+- [correction of "Mock quasar: the data do not disfavour low tau; the chains under-sample it" (2026-12-23) and of the later entries that use its 16.4% and 4.8% for server runs] Those shares were computed from the Mac's noise. They say nothing about whether the server's chains are right.
+  What stands: under-sampling by log-mass HMC on the small copy, where the answer is exact, and the Mac's own comparison (Gaussian approximation 16.4%, summed-light chains 15.5 and 16.2%).
+- [open] The expected share for the server's data. Until it is known, the server's 11.4 ± 0.1% (three samplers) is neither confirmed nor refuted.

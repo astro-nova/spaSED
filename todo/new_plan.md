@@ -26,15 +26,14 @@ kernel, then run many chains at β = 1 from its cold states, kernel frozen, no s
 
 - **For. [observed]** Mock quasar from scratch, two starts: every quantity agrees within 0.03 sd, 5.6–21× more independent draws per hour
   of sampling than the ladders, about 2.7 h per start.
-- **Against. [observed]** The chains under-sample low `tau`: 10% of the time below 2.2 Gyr where about 16% is expected, though the data fit
-  as well there. Both starts share the error, so their agreement hides it. Half-length steps do not help (7.4 → 8.7%).
-- **Cause. [observed on a small copy with a known answer]** One direction is far tighter there than the single learned metric allows. A few
+- **Against, now in doubt.** On the server three samplers agree on 11.4 ± 0.1% of the posterior below 2.2 Gyr **[observed 2026-12-25]**. The "expected 16%"
+  was computed on the Mac, whose chains give 16%, from a different noise realisation of the mock: same model, different data **[observed 2026-12-25]**.
+  **[proposed]** Compute the expected share for the server's data. Also why the two ladders differ from all three samplers (up to 4.5 errors).
+- **A real weakness of log mass, [observed on a small copy with a known answer]:** One direction is far tighter there than the single learned metric allows. A few
   metrics, one picked at random for each move, help; adaptive steps (GIST, AutoStep) do not. The metrics must be relearned from the chains' own
   first sweeps: 3 of 18 fits then miss the narrow part, against 9 of 12 with today's kernel.
 - **Rule (user, 2026-12-23):** the final run, and the test that decides, use nothing from another implementation or an earlier run. Borrowed
   kernels or states are for quick tests only. There is always an end-to-end test of the actual pipeline.
-- **On the full quasar [observed]:** three relearned metrics give 11.5 ± 2.2% against 8.2 ± 1.4%: right direction, not a clear gain. No other
-  quantity moves by more than 0.02 sd, so low `tau` matters less for the science here than for the method.
 - **Next [authorized], server:** the AGN host 800993163492677125 (point source, free map of scattered light, delayed-tau SFH), two ladders:
   log age, and log age with three metrics ([script](../scripts/agn_host_arms.py); `--check` first). Gaussian dust prior; scattered light behind
   `dust2`; shared-parameter emulator. `figures/gains.png` separates what each change added. The 3-bin SFH is `--sfh saved`.
@@ -64,7 +63,7 @@ Today's sampler ("linear") against the change ("log"), same seeds, stop at the f
 | 2 | 3 × 3 at 0.6″ (29 parameters): `small_mocks.py 3x3` | The same, 102,400 steps (`--reference-steps`) | As rung 1, and the share beyond the metallicity valley's neck (2.9%) | **Log passes: 48 of 48, no shared lean; linear unresolved. [observed 2026-12-22]** |
 | 3 | Mock galaxy, 18 × 18: `repeat_runs.py run --arm log` | None: two starts × two seeds | Runs agree: centres within 0.5 sd, widths within 30% ([rule](sampler_gates.md)) | **Largest gap 0.12 sd, R-hat ≤ 1.002. [observed 2026-12-22]** Verdict under the new rule: rerun `reproducibility.py` on the server |
 | 3b | The same galaxy, 20× the mass (bright): **[proposed]** | None: independent starts | As rung 3 | A Mac run without a ladder recovers it. The faint mocks mostly test the prior |
-| 4 | Mock quasar, then TNG and the corrected AGN host | None: independent starts | As rung 3, within 10 h | Quasar: two starts agree **[observed 2026-12-23]**, low `tau` under-sampled (active question). TNG: its set-up needs porting first, with a separate agent (user, 2026-12-23) |
+| 4 | Mock quasar, then TNG and the corrected AGN host | None: independent starts | As rung 3, within 10 h | Quasar: two starts agree **[observed 2026-12-23]**, low `tau` in doubt (active question). TNG: its set-up needs porting first, with a separate agent (user, 2026-12-23) |
 
 **Dev against public.** These results are the dev sampler's. Since 2026-12-24 (user) the public one has the same by default: log SFH times, 32-sweep warmup
 rounds, 100 reflections, explore then sample, the shared look-up. Three metrics and summed light stay in dev. The public one has not run on the GPU yet.
@@ -97,10 +96,11 @@ decided on TNG, where there may be more gradients (user). Step rules reopen if f
   gains nothing when learned from one run. Test cases with exact answers, minutes: `tests/misc/metric_spacing/front2.py` (front, funnel).
 - **Round trips do not show a missed narrow neck [observed, funnel]:** 100 round trips, neck never visited. A check for this is open.
 - **Where a step's time goes (GPU, 2026-12-24) [observed]:** at TNG's size the metric is 72% of a step, the emulator 23%. Leaner kernel and JAX 0.12.2 together: chains at β = 1 48.7 → 10.3 ms with the same moves, ladders 48.7 → 18.6 ms with
-  metric patch 3, which mixes like patch 2. **[proposed]** The leaner kernel in the pipeline (`lean_kernel.in_pipeline()` until then) and the new environment (`scripts/make_new_env.sh`). A binned SFH is not profiled yet (its table needs FSPS once).
-- **Slides (`slides.py`), GPU, mock galaxy [observed]:** 8.4× more independent draws per hour for `tau`, 4.3× for the slowest quantity. A warning about metallicity (+0.04 sd) is probably one slow drift of `tau`; `slides_test.py galaxy --report` settles it (in the night run).
+  metric patch 3, which mixes like patch 2. **[proposed]** The leaner kernel in the pipeline (`lean_kernel.in_pipeline()` until then) and the new environment (`scripts/make_new_env.sh`). Four age bins **[observed 2026-12-25]**: 39.6 → 8.6 ms with patch 3 and a metric per temperature; the metric was 82%.
+- **At β = 1, GPU night run [observed 2026-12-25]:** draws per hour of the slowest quantity, today's HMC → with slides → averaged metric and slides: mock galaxy 1,957 → 8,437 → 26,112, mock quasar 1,674 → 182,579 → 565,043,
+  AGN host 145,000–296,000 → 216,000–506,000 → 62,000–226,000. More than enough at β = 1 on these scenes. Still open: finding and weighting separate solutions (the ladder), and TNG.
 - **New sampler (dev), Mac [observed]:** every pixel's mass sampled as its flux (`flux_coordinate.py`), a metric averaged over the posterior (`light_metric.py`) and slides. 5–6× fewer gradients per draw than today's HMC at 18 × 18, binned SFH and delayed tau; 1.5–3× at hotter temperatures.
-  At TNG's size, where summed light gave nothing, 1.4–2× more movement per gradient with a three-stage integrator, chosen by the pilot. **[proposed]** GPU, after the overnight results: `python scripts/light_test.py agn --results FOLDER --coordinate flux --stages auto`, then `galaxy` and `quasar`.
+  At TNG's size, where summed light gave nothing, 1.4–2× more movement per gradient with a three-stage integrator, chosen by the pilot. **[proposed]** GPU: `python scripts/light_test.py galaxy --coordinate flux --stages auto`; the AGN host and quasar have draws to spare.
   Next: every temperature of a ladder, which first needs a faster metric build (22 s each at TNG's size on the Mac).
 - **Slope check (`slope_check.py`) [observed]:** says within one run that chains do *not* follow the posterior; a pass proves nothing (it misses the quasar's low-`tau` neck). Today's kernel: a hint of a problem with the binned SFH, not confirmed by two new runs.
 - **Other ideas of 2026-12-24 [proposed]:** an emulator per pixel to steer the chains (under-samples low `tau` so far); a cruder likelihood for the hot temperatures. Numbers: history.
