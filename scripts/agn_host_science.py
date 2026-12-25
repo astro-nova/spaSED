@@ -3,7 +3,8 @@
     python scripts/agn_host_science.py --setup DIR --check                # first: a very short run of every step, all three models
     python scripts/agn_host_science.py --setup DIR                        # then: the three fits, one after the other; the same command continues them
     python scripts/agn_host_science.py --setup DIR --run 2                # all again, independently: another integrated fit, start and seed
-    python scripts/agn_host_science.py --setup DIR --report               # figures and numbers of what is finished
+    python scripts/agn_host_science.py --setup DIR --sfh map              # the SFH varies over the galaxy, no scattered light
+    python scripts/agn_host_science.py --setup DIR --report               # figures and numbers of what is finished (with --sfh map: of that fit)
     python scripts/agn_host_science.py --results FOLDER                   # results plots of a finished scripts/agn_host_light.py or agn_host_arms.py run
 
 DIR: the working directory of the earlier fit (data/manda-agn/obj800993163492677125/pipeline_2agn), only read.
@@ -19,6 +20,14 @@ All: DIR's age bins shared by the galaxy, scattered light behind dust2 only, Gau
   --ratios continuity  (default; user, 2026-12-24) Student t, scale 0.3, 2 degrees of freedom (Leja et al. 2019), cut at DIR's bounds: prefers a
                        constant SFR between bins
   --ratios saved       DIR's own prior on logsfr_ratios, uniform from -5 to 5: to see how much the prior matters
+
+  --sfh map (2026-12-25)  every pixel has its own SFR ratios, so its own SFH and colour; metallicity and dust stay shared. By default without scattered light:
+                       can stars alone explain what the free map of scattered light explained? (--models map: both, which trade with each other in the blue)
+                       Prior: uniform inside DIR's bounds for the level of each ratio, neighbouring pixels tied with --ratio-sigma dex. Not the Student t: once per
+                       pixel it is some 4,000 penalties for one galaxy-wide change and would impose a constant SFR.
+  --ratio-sigma 0.3    proposed, not confirmed: two places 10 model pixels (1 arcsec) apart then differ by 0.33 dex (1 sd) before seeing the data, about the
+                       0.3 dex that Leja et al. allow between age bins
+  All fits use DIR's data and error floor (model uncertainty; user, 2026-12-25), so that scripts/compare_chi2.py can compare them.
 
 SAMPLER: that of the night of 2026-12-24 (arm light1 of scripts/agn_host_light.py: one ladder, summed light of 3 x 3 patches, one metric). The posterior is
 the ladder's beta = 1 states without the first quarter. Development code: before using a result, check its round trips and that run 2 agrees.
@@ -115,8 +124,34 @@ def continuity_ratios(model):
     return Model(model.components, params, model.pixel_grid, spatial_priors=model.spatial_priors, verbose=False)
 
 
-def science_model(which, ratios):
-    """The set-up's model -> this fit's: what agn_host_arms.py changes (dust prior, screens), then the scattered light and the ratios' prior."""
+def ratio_maps(model, sigma):
+    """``model`` with ``logsfr_ratios`` in every pixel: uniform inside the bounds it had, neighbours tied with the width ``sigma`` [dex]."""
+    from spased import priors
+    from spased.models import Model
+    from spased.priors import ContinuityPrior
+    from spased.priors.base import SpatialPriorSet
+    lay = model.layout
+
+    def entry(n):
+        spec = lay.spec(n)
+        return {"init": np.array(spec.init), "free": bool(spec.free), **({"prior": spec.prior} if spec.free else {})}
+    params, made = {"shared": {}, "spatial": {}, "parametric": {}}, set()
+    for f in lay.derived_names:
+        src = lay.derived_source(f)
+        params["parametric"][f] = {"model": type(src)(), "model_params": {k: entry(n) for k, n in src.names.items()}}
+        made |= {f, *src.names.values()}
+    for n in lay.names:
+        if n not in made:
+            params["spatial" if lay.spec(n).spatial or n == "logsfr_ratios" else "shared"][n] = entry(n)
+    lo, hi = (np.ravel(b).astype(float) for b in lay.spec("logsfr_ratios").prior.bounds())
+    if np.ptp(lo) > 0 or np.ptp(hi) > 0:
+        raise SystemExit(f"the set-up's bounds on logsfr_ratios differ between the ratios ({lo}, {hi}): not supported here")
+    params["spatial"]["logsfr_ratios"]["prior"] = priors.TopHat(mini=lo[0], maxi=hi[0])
+    return Model(model.components, params, model.pixel_grid, spatial_priors=[*SpatialPriorSet(model.spatial_priors).priors, ContinuityPrior(pixel_sigma={"logsfr_ratios": sigma})], verbose=False)
+
+
+def science_model(which, ratios, sigma=None):
+    """The set-up's model -> this fit's: what agn_host_arms.py changes (dust prior, screens), then the scattered light and the ratios' prior, or their map."""
     base = aha.changed_model
 
     def change(model, dust, sfh):
@@ -125,37 +160,69 @@ def science_model(which, ratios):
             raise SystemExit("the set-up has no free logsfr_ratios: not a binned SFH")
         if which != "map":
             model = without_the_map(model, fraction=which == "point")
+        if sigma is not None:
+            return ratio_maps(model, sigma)
         return continuity_ratios(model) if ratios == "continuity" else model
     return change
 
 
-def check_model(model, which, ratios):
+def check_model(model, which, ratios, sigma=None):
     names = set(model.theta_index)
     if (FRACTION in names, aha.SCATTERED in names) != (which == "point", which == "map"):
         raise SystemExit(f"this folder's model is not the model '{which}': use another --out")
     prior = model.layout.spec("logsfr_ratios").prior
-    if ratios == "continuity" and type(prior).__name__ != "ClippedStudentT":
+    if bool(model.layout.spec("logsfr_ratios").spatial) != (sigma is not None):
+        raise SystemExit("this folder's model has another kind of SFH (shared or a map): use another --out")
+    if sigma is None and ratios == "continuity" and type(prior).__name__ != "ClippedStudentT":
         raise SystemExit("this folder's model has another prior on logsfr_ratios: use another --out")
-    print(f"model '{which}': {model.ndim} free values; prior on logsfr_ratios: {prior}")
+    print(f"model '{which}': {model.ndim} free values; prior on logsfr_ratios: {prior}" + (f", in every pixel, neighbours tied with {sigma:g} dex" if sigma is not None else ""))
     print("  shared: " + ", ".join(n for n in model.layout.free_names if not model.layout.spec(n).spatial)
           + "; maps: " + ", ".join(n for n in model.layout.free_names if model.layout.spec(n).spatial), flush=True)
+
+
+def formed_mass(model, thetas, rule, bins):
+    """Stars formed [Msun] in each age bin, ``(draw, pixel, bin)``, for one SFH of the whole galaxy or one per pixel."""
+    from spased.fitting.quantities import batch_fields
+    n, nbins = len(thetas), len(bins)
+    mass = 10.0 ** np.asarray(batch_fields(model, thetas)["logmass"], float).reshape(n, -1)
+    ratios = thetas[:, np.ravel(np.arange(model.ndim)[model.theta_index["logsfr_ratios"]])].reshape(n, -1, nbins - 1)       # one row per pixel, or one
+    share = np.asarray(rule.fractions({"logsfr_ratios": ratios.reshape(-1, nbins - 1)}, bins, np), float).reshape(n, -1, nbins)
+    return mass[..., None] * share / share.sum(-1, keepdims=True)
+
+
+def plot_sfh_maps(model, thetas):
+    """For an SFH that varies over the galaxy: per age bin the share of each pixel's stars formed in it, median over the draws and half its 68% range. White
+    contours: 10%, 1% and 0.1% of the highest stellar mass per pixel; outside them the share is mostly prior."""
+    import matplotlib.pyplot as plt
+    sfh = [c for c in model.components.components if getattr(c, "sfh", None) is not None][0]
+    rule, bins = (sfh.sfh.bins, sfh.sfh.edges({}, np)) if hasattr(sfh.sfh, "edges") else (sfh.sfh, sfh.agebins)
+    bins, shape = np.asarray(bins, float), model.layout.grid_shape
+    formed = formed_mass(model, thetas[np.linspace(0, len(thetas) - 1, min(len(thetas), 200)).astype(int)], rule, bins)
+    mass = np.median(formed.sum(-1), 0)
+    q = np.quantile(formed / formed.sum(-1, keepdims=True), [0.16, 0.5, 0.84], axis=0)
+    fig, ax = plt.subplots(2, len(bins), figsize=(3.4 * len(bins) + 0.6, 6.2), layout="constrained", squeeze=False)
+    for j, (lo, hi) in enumerate(10 ** bins / 1e9):
+        for r, (z, top) in enumerate(((q[1, :, j], 1.0), ((q[2, :, j] - q[0, :, j]) / 2, 0.5))):
+            im = ax[r, j].imshow(z.reshape(shape), origin="lower", vmin=0, vmax=top, cmap="viridis", interpolation="nearest")
+            ax[r, j].contour(mass.reshape(shape) / mass.max(), levels=[1e-3, 1e-2, 1e-1], colors="w", linewidths=0.8)
+            ax[r, j].set(xticks=[], yticks=[])
+            if j == len(bins) - 1:
+                fig.colorbar(im, ax=ax[r], label="share of the stars formed" if r == 0 else "its uncertainty (half of 68%)")
+        ax[0, j].set_title(f"{'0' if j == 0 else f'{lo:.2g}'} to {hi:.2g} Gyr ago", fontsize=10)
+    return fig
 
 
 def plot_sfh(model, thetas):
     """SFR in each age bin (stars formed, whole galaxy): median, 68% and 95% of the draws. None for an SFH without bins."""
     import matplotlib.pyplot as plt
-    from spased.fitting.quantities import batch_fields
     stars = [c for c in model.components.components if getattr(c, "sfh", None) is not None]
     if len(stars) != 1 or "logsfr_ratios" not in model.theta_index:
         return None
     sfh = stars[0].sfh                                      # BinnedSFH (basis "ssp") holds its bins, else the stars do (basis "bins")
     rule, bins = (sfh.bins, sfh.edges({}, np)) if hasattr(sfh, "edges") else (sfh, stars[0].agebins)
     bins = np.asarray(bins, float)
-    ratios = thetas[:, np.ravel(np.arange(model.ndim)[model.theta_index["logsfr_ratios"]])]
-    share = np.asarray(rule.fractions({"logsfr_ratios": ratios}, bins, np), float)
-    share = share / share.sum(1, keepdims=True)
-    mass = np.sum(10.0 ** np.asarray(batch_fields(model, thetas)["logmass"], float).reshape(len(thetas), -1), 1)
-    sfr = share * mass[:, None] / (10 ** bins[:, 1] - 10 ** bins[:, 0])
+    formed = formed_mass(model, thetas, rule, bins).sum(1)                             # over the pixels, each with its own share if the SFH is a map
+    sfr = formed / (10 ** bins[:, 1] - 10 ** bins[:, 0])
     q = np.quantile(sfr, [0.025, 0.16, 0.5, 0.84, 0.975], axis=0)
     edges = np.append(10 ** bins[:, 0], 10 ** bins[-1, 1]) / 1e9
     edges[0] = min(1e-3, edges[1] / 10)                                             # the youngest bin starts at 0: drawn from 1 Myr
@@ -198,6 +265,8 @@ def results(out, prepared, ladder, label, max_draws=2000):
     sfh = plot_sfh(model, cold)
     if sfh is not None:
         figs["results_sfh"] = sfh
+        if lay.spec("logsfr_ratios").spatial:
+            figs["results_sfh_maps"] = plot_sfh_maps(model, cold)
     # the spectrum by component, at the quasar and 0.6 arcsec beside it, where the host and any extended scattered light show
     source, scale = lay.derived_source(aha.QUASAR), model.pixel_grid.pixel_scale
     seds = {"quasar": [], "beside": []}
@@ -259,15 +328,16 @@ def compare(folder, check):
 def run(a, which):
     from spased.dev import fast_emulator, nrpt_physical as nr, patch_light
     setup = a.setup.resolve()
-    out = (a.out or aha.ROOT / "tests" / "agn_host_science") / (f"{setup.parent.name}_{setup.name}_{which}_ratios-{a.ratios}"
+    out = (a.out or aha.ROOT / "tests" / "agn_host_science") / (f"{setup.parent.name}_{setup.name}_{which}_ratios-{f'map{a.ratio_sigma:g}' if a.sfh == 'map' else a.ratios}"
                                                                  + ("" if a.run == 1 else f"_run{a.run}"))
-    base = aha.changed_model
-    aha.changed_model = science_model(which, a.ratios)
+    base, sigma = aha.changed_model, a.ratio_sigma if a.sfh == "map" else None
+    aha.changed_model = science_model(which, a.ratios, sigma)
     try:
         prepared, start = aha.stages(setup, out, a.allow_zero_offsets, "gauss", "saved", read_only=a.report, seed=a.run - 1)
     finally:
         aha.changed_model = base
-    check_model(prepared.model, which, a.ratios)
+    check_model(prepared.model, which, a.ratios, sigma)
+    print("model uncertainty (error floor), fraction of each pixel's flux: " + ", ".join(f"{o.filter_name} {o.error_floor or 0:g}" for o in prepared.observations), flush=True)
     folder = out / "check" if a.check else out
     folder.mkdir(parents=True, exist_ok=True)
     path, sweeps = folder / f"ladder_{ARM}.pkl", 16 if a.check else a.sweeps
@@ -286,8 +356,10 @@ def run(a, which):
 def main():
     a = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     a.add_argument("--setup", type=Path, help="the earlier fit's working directory (read only)")
-    a.add_argument("--models", nargs="+", default=["map", "point", "none"], choices=("map", "point", "none"), help="run in this order")
+    a.add_argument("--models", nargs="+", choices=("map", "point", "none"), help="run in this order (default: all three; with --sfh map: none)")
     a.add_argument("--ratios", choices=("saved", "continuity"), default="continuity", help="prior on logsfr_ratios")
+    a.add_argument("--sfh", choices=("shared", "map"), default="shared", help="map: every pixel its own SFR ratios")
+    a.add_argument("--ratio-sigma", type=float, default=0.3, help="with --sfh map: width [dex] that ties neighbouring pixels' ratios")
     a.add_argument("--run", type=int, default=1, choices=(1, 2), help="2: an independent repeat")
     a.add_argument("--hours", type=float, default=5.0, help="per model and call, warmup included")
     a.add_argument("--sweeps", type=int, default=12288, help="production sweeps; larger continues a finished fit")
@@ -297,6 +369,9 @@ def main():
     a.add_argument("--report", action="store_true")
     a.add_argument("--results", type=Path, metavar="FOLDER", help="only the results plots of a finished ladder in this folder")
     a = a.parse_args()
+    a.models = a.models or (["none"] if a.sfh == "map" else ["map", "point", "none"])
+    if not a.ratio_sigma > 0:
+        raise SystemExit("--ratio-sigma must be positive")
     if a.results:
         from spased.fitting import load_result
         stages = a.results / "stages" if (a.results / "stages").exists() else a.results.parent / "stages"

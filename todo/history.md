@@ -9782,3 +9782,25 @@ keys: source=mock-qso · approach=diagnostics,photometry · kind=result,correcti
 - [correction of "Mock quasar: the data do not disfavour low tau; the chains under-sample it" (2026-12-23) and of the later entries that use its 16.4% and 4.8% for server runs] Those shares were computed from the Mac's noise. They say nothing about whether the server's chains are right.
   What stands: under-sampling by log-mass HMC on the small copy, where the answer is exact, and the Mac's own comparison (Gaussian approximation 16.4%, summed-light chains 15.5 and 16.2%).
 - [open] The expected share for the server's data. Until it is known, the server's 11.4 ± 0.1% (three samplers) is neither confirmed nor refuted.
+
+### 2026-12-25 · AGN host: the map of scattered light fits better by 227 in chi^2, so the young solution is excluded within that model; the gain is mostly red and central
+keys: source=agn · approach=photometry,forward-model,diagnostics · kind=result,code
+
+- [question, user] Stars and scattered light trade in the UV. Why does the map fit (old stars) not contain the point fit's solution (young, dusty stars) with the map turned down?
+- [code] `scripts/compare_chi2.py`: absolute chi^2 of posterior draws of several fits, per band and pixel, on the CPU. On the Mac's stand-in it equals the saved ln L up to a constant (0.002).
+- [observed, user-provided, 20 draws per fit, 6,741 pixels] chi^2 3,054.4 (map), 3,281.5 (point), 3,281.1 (none); draw to draw 13-17; constrained parameters 62, 60, 62. Point minus map per band: g +1, r +19, VIS +34, i +10, z +42, Y +34, J +22, H +64; 50 of the 227 within 0.5" of the quasar.
+- [observed, corner plots] Point: scattered fraction consistent with none (below about 1e-4), dust2 1.34 ± 0.03, logzsol at its upper bound (0.19), the youngest SFR ratio up to its bound (5). Map: dust2 1.00 ± 0.04, logzsol -0.37 +0.40 -0.53, still rising towards the bound; 30 round trips.
+- [reading] The point and none solutions lie (nearly) inside the map model and are worse by about 113 in ln L there: their absence is expected, not a sign of a sampler failure. The stars have one colour over the whole galaxy; the map is the model's only way to vary it.
+- [observed, figure] Most of the gain is compact and at the quasar in z and Y, and in two lobes beside it in H; almost none in g. All three fits, the map's included, leave a central excess in z and Y and structured residuals in J and H.
+- [hypothesis] The quasar's spectrum or PSF is not right in the red bands, and the map fit absorbs part of it. Not checked. A better fit does not show that the extra light is scattered: a dust or SFH map without scattered light is the fair competitor, not run.
+- [open] chi^2 per pixel is 0.45: errors too large or changed by reprojection, so the significance of the difference is not calibrated.
+
+### 2026-12-25 · AGN host: a fit with an SFH per pixel and no scattered light, written and rehearsed
+keys: source=agn · approach=priors,forward-model · kind=design,code,decision
+
+- [decision, user] A science run with a map of the SFH bins' ratios. The same error floor as the finished fits, for a fair comparison (5% was considered first).
+- [why] The map of scattered light was the only part of the model that could vary the host's colour. If stars with an SFH per pixel fit as well, the 227 in chi^2 is not evidence for scattered light.
+- [code] `scripts/agn_host_science.py --sfh map` (default model: none; `--models map` for both). New figure `results_sfh_maps`; the galaxy's SFH sums the pixels' own.
+- [design] Prior: uniform inside the set-up's bounds for each ratio's level, neighbouring pixels tied by `ContinuityPrior` with 0.3 dex [proposed, `--ratio-sigma`]: in 4,000 prior draws (64 × 64) places 10 pixels apart differ by 0.34 dex (1 sd). The Student t of the shared SFH is not used:
+  once per pixel it would impose a constant SFR on the whole galaxy.
+- [observed, Mac, 48 × 48 stand-in, 16 sweeps] Every step runs: 6,918 free values, exact prior draws, ladder, figures. Total mass and SFR over 100 Myr equal the library's own quantities; the shared-SFH figure is unchanged. Says nothing about mixing or GPU time and memory.
