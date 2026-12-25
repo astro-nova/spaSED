@@ -1,6 +1,6 @@
 # Sampler work order
 
-Updated **2026-12-24**. One page, one active question. Earlier versions: [before the quasar night](archive/new_plan_snapshot_2026-12-23b.md),
+Updated **2026-12-25**. One page, one active question. Earlier versions: [before the quasar night](archive/new_plan_snapshot_2026-12-23b.md),
 [dust prior](archive/new_plan_snapshot_2026-12-23.md), [log coordinates](archive/new_plan_snapshot_2026-12-22b.md), [all earlier findings](archive/new_plan_snapshot_2026-12-22.md).
 Labels: **[observed]** measured · **[hypothesis]** untested · **[proposed]** not authorized · **[authorized]** cleared to run.
 
@@ -98,11 +98,12 @@ decided on TNG, where there may be more gradients (user). Step rules reopen if f
 - **Round trips do not show a missed narrow neck [observed, funnel]:** 100 round trips, neck never visited. A check for this is open.
 - **Where a step's time goes (GPU, 2026-12-24) [observed]:** at TNG's size the metric is 72% of a step, the emulator 23%. Leaner kernel and JAX 0.12.2 together: chains at β = 1 48.7 → 10.3 ms with the same moves, ladders 48.7 → 18.6 ms with
   metric patch 3, which mixes like patch 2. **[proposed]** The leaner kernel in the pipeline (`lean_kernel.in_pipeline()` until then) and the new environment (`scripts/make_new_env.sh`). A binned SFH is not profiled yet (its table needs FSPS once).
-- **Slides (`spased/dev/slides.py`), GPU, mock galaxy [observed]:** 8.4× more independent draws per hour for `tau`, 4.3× for the slowest quantity. The script's rule warned about metallicity (+0.04 sd); one slow drift of `tau` in the HMC arm explains it.
-  **[proposed]** Settle it: `python scripts/slides_test.py galaxy --report`. Then `slides_test.py quasar`, which also asks the active question (low `tau`).
-- **New sampler: summed light with a metric averaged over the posterior (`spased/dev/light_metric.py`), plus slides, Mac [observed]:** 4–6× fewer gradients per draw than today's HMC at 18 × 18, binned SFH and delayed tau; it reaches a tail of the central pixels'
-  mass that log mass misses. No gain on made-up scenes of TNG's size (2 and 5% errors): bright central pixels in log mass limit the step there (history). **[proposed]** GPU: `python scripts/light_test.py galaxy`, then `quasar`. Next: every temperature of a ladder with it.
-- **Other ideas of 2026-12-24 [proposed]:** an emulator per pixel to steer the chains (matters once the metric is cheap; under-samples low `tau` so far); marginals from the slope of ln P; a cruder likelihood for the hot temperatures. Numbers: history.
+- **Slides (`slides.py`), GPU, mock galaxy [observed]:** 8.4× more independent draws per hour for `tau`, 4.3× for the slowest quantity. A warning about metallicity (+0.04 sd) is probably one slow drift of `tau`; `slides_test.py galaxy --report` settles it (in the night run).
+- **New sampler (dev), Mac [observed]:** every pixel's mass sampled as its flux (`flux_coordinate.py`), a metric averaged over the posterior (`light_metric.py`) and slides. 5–6× fewer gradients per draw than today's HMC at 18 × 18, binned SFH and delayed tau; 1.5–3× at hotter temperatures.
+  At TNG's size, where summed light gave nothing, 1.4–2× more movement per gradient with a three-stage integrator, chosen by the pilot. **[proposed]** GPU, after the overnight results: `python scripts/light_test.py agn --results FOLDER --coordinate flux --stages auto`, then `galaxy` and `quasar`.
+  Next: every temperature of a ladder, which first needs a faster metric build (22 s each at TNG's size on the Mac).
+- **Slope check (`slope_check.py`) [observed]:** says within one run that chains do *not* follow the posterior; a pass proves nothing (it misses the quasar's low-`tau` neck). Today's kernel: a hint of a problem with the binned SFH, not confirmed by two new runs.
+- **Other ideas of 2026-12-24 [proposed]:** an emulator per pixel to steer the chains (under-samples low `tau` so far); a cruder likelihood for the hot temperatures. Numbers: history.
 - **Chains on their own clock: [proposed]** without swaps, chains need not wait for each other: wasted GPU work 60% → 10% (counted, not timed).
 - **To do (user, 2026-11-25):** WCS geometry per band; emulator validation at the prior boundaries. **Proposed:** per-pixel ESS maps.
 - **Parked, with the condition that reopens each:** SMC for scenes, multicanonical / biased moves, computed weights between

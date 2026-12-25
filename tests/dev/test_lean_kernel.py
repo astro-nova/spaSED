@@ -3,6 +3,7 @@
 The lean kernel must reproduce the present kernel's transitions, filled lanes, wall reflections and shared metrics included. The patch-light
 coordinate must leave the posterior alone, also where the prior box is active. Tolerances and run lengths are test parameters."""
 import numpy as np
+import pytest
 import jax
 import jax.numpy as jnp
 
@@ -34,6 +35,39 @@ def test_lean_kernel_reproduces_the_present_kernel():
             np.testing.assert_array_equal(a, b, err_msg=f"output {k}")
         else:
             np.testing.assert_allclose(a, b, rtol=2e-3, atol=2e-4, err_msg=f"output {k}")
+
+
+@pytest.mark.parametrize("stages", [2, 3])
+def test_multistage_integrators_keep_the_posterior_with_walls(stages):
+    """A narrow correlated Gaussian cut by its box (many reflections), lanes of different length that hold several transitions: means, sds and the share next to a wall
+    against a grid. On a Gaussian of 300 dimensions without walls the energy error is well below leapfrog's at the same cost."""
+    P, mu, n, rng = np.array([[30.0, 24.0], [24.0, 30.0]]), np.array([0.25, 0.6]), 2048, np.random.default_rng(3)
+    space = pk.make_space(lambda th: jnp.zeros((), th.dtype), lambda th: -0.5 * (th - mu) @ jnp.asarray(P, th.dtype) @ (th - mu), np.zeros(2), np.ones(2), 2)
+    A = jnp.asarray(np.linalg.cholesky(np.linalg.inv(P)), jnp.float32)[None]
+    kern, th = make_lean_kernel(space, ops, max_collisions=50, stages=stages), jnp.asarray(rng.uniform(0, 1, (n, 2)), jnp.float32)
+    for sweep in range(60):
+        L = jnp.asarray(stages * rng.choice([1, 2, 4], n))
+        out = kern(jax.random.split(jax.random.PRNGKey(sweep), n), th, jnp.asarray(rng.uniform(0.2, 0.9, n), jnp.float32), L, 4 * stages, jnp.ones(n), {"A": A})
+        th = out[0]
+    assert np.asarray(out[7]).sum() > n / 2 and np.asarray(out[12]).max() == 4
+    x, u = np.asarray(th, float), (np.arange(1000) + 0.5) / 1000
+    a, b = np.meshgrid(u, u, indexing="ij")
+    d = np.stack([a - mu[0], b - mu[1]], -1)
+    p = np.exp(-0.5 * np.einsum("...i,ij,...j", d, P, d))
+    p /= p.sum()
+    for k, g in enumerate((a, b)):
+        m = np.sum(p * g)
+        sd = np.sqrt(np.sum(p * (g - m) ** 2))
+        assert abs(x[:, k].mean() - m) < 4 * sd / np.sqrt(n) and abs(x[:, k].std() / sd - 1) < 4 / np.sqrt(2 * n)
+        near = np.sum(p[g < 0.1])
+        assert abs(np.mean(x[:, k] < 0.1) - near) < 4 * np.sqrt(near * (1 - near) / n)
+    big = 300
+    wide = pk.make_space(lambda th: jnp.zeros((), th.dtype), lambda th: -0.5 * th @ th, np.full(big, -50.0), np.full(big, 50.0), big)
+    unit = lambda M: {"apply": lambda v: v, "apply_T": lambda v: v, "row": lambda i: jnp.zeros(big).at[i].set(1.0)}
+    start = jnp.asarray(rng.standard_normal((256, big)), jnp.float32)
+    error = [float(np.abs(np.asarray(make_lean_kernel(wide, unit, stages=k)(jax.random.split(jax.random.PRNGKey(0), 256), start, jnp.full(256, 0.5), jnp.full(256, 6), 6,
+                                                                               jnp.ones(256), {"A": jnp.zeros((1, 1))})[2])).mean()) for k in (1, stages)]
+    assert error[1] < 0.6 * error[0]
 
 
 def test_summed_light_coordinate_keeps_the_posterior_with_active_walls():

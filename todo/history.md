@@ -9715,3 +9715,35 @@ keys: source=mock-galaxy,tng · approach=hmc,metric,preconditioning,nrpt · kind
   bright centre (alternating signs). [hypothesis] Summed light makes a patch's total linear but leaves the contrasts inside it in logs, where a pixel's curvature goes as its flux squared and changes from state to state. The cure would be a coordinate that is linear in flux above the noise for
   every bright pixel, as the amplitude map of October (`spased/models/amplitude_map.py`), inside this kernel. Not tested.
 - [code] `np.trapz` replaced in two tests; they pass with numpy 1.24 and 2.5.
+
+### 2026-12-25 · Every pixel's mass as a flux, a three-stage integrator, hotter temperatures, and a check from the slope of ln P (Mac)
+keys: source=mock-galaxy,tng,toy · approach=hmc,metric,preconditioning,nrpt · kind=result,code,design,correction
+
+- [observed, why flux] Largest curvature that even the ideal fixed metric meets at other draws, sampling log mass / summed light / flux: four age bins 371 / 31 / 22, delayed tau 910 / 16 / 27; bright centre (15 × 15 pixels) of the TNG-sized scene with four bins 818 / 47 / 18. This confirms the
+  hypothesis at the end of the previous entry.
+- [code, dev] `spased/dev/flux_coordinate.py`: y = v + exp(v), v = ln(pixel's flux / noise): the log of its light below the noise, linear in flux above it; October's amplitude map inside the reflective kernel. `build_light_metric(coordinate="flux", draws=...)`; `make_lean_kernel` takes any
+  one-to-one change of coordinates with its Jacobian. There and back 5e-7, ln P with Jacobian 2e-4, determinant 3e-5; a gradient costs x1.07-1.13. At temperature beta the noise is 1 / sqrt(beta) larger. Tests: against automatic differentiation at beta 1 and 0.3, and against a grid.
+- [observed, 18 × 18, with slides, two seeds, gradients per draw in windows of equal cost against today's HMC alone; overall / slowest quantity] Which pixels are sampled in flux matters:
+
+  | pixels in flux | four bins | delayed tau | TNG's size: moves lost outside the bounds |
+  |---|---|---|---|
+  | all whose mean is far from the bounds | x5.6 / x17 | x6.6 / x5.7 | 5-12% |
+  | **all that no draw brings within 1 sd of a bound (kept)** | **x5.4 / x13** | **x5.8 / x3.9** | **0% (90% of the pixels in flux)** |
+  | only those above the noise | x3.6 / x7.5 | x4.4 / x3.0 | 0% |
+  | none: summed light of 3 × 3 pixels | x5.5 / x11 | x4.1 / x2.4 | - |
+
+  Faint pixels need the coordinate too: their mass, age and dust trade at fixed light.
+- [code] `make_lean_kernel(stages=2 or 3)`: the integrators of Blanes, Casas & Sanz-Serna (2014), same cost per gradient. Multi-stage integrators were dropped yesterday in log mass, where stiffness limits the step.
+- [observed, TNG's size, 23,800 parameters, made-up data, settled states; pixels' squared movement per 100 gradients at the best of the steps tried] Four bins: today's metric 5.5; flux 6.4 with leapfrog, 8.4 with two stages, 10.9 with three (11.2 with the rule kept above; acceptance 0.78 at step 0.2, today's
+  0.35). Five maps with delayed tau: 6.8, 8.1 and 9.5. First gain at this size: x2.0 and x1.4. Not measured: independent draws there, too long for the Mac.
+- [observed, 18 × 18, one seed] Three stages are worse than leapfrog there: x2.5 / x3.7 against x3.0 / x4.1 (bins), x3.1 / x1.7 against x4.3 / x2.3 (delayed tau). `light_test.py --stages auto` lets the pilot take the one that moves further per gradient; on the 18 × 18 stand-in it took leapfrog, twice.
+- [observed, hotter temperatures, 18 × 18, one seed each, flux + slides against today's HMC; overall / slowest] Four bins: x2.7 / x2.2 at beta 0.2, x1.5 / x2.0 at 0.03. Delayed tau: x2.9 / x1.05 and x2.1 / x2.0; at 0.2 metallicity takes 1,400 gradients per draw with both samplers (at beta 1: 217 and 34).
+  [reading] About half the gain of beta = 1: worth having in the ladder, but building one metric takes 22 s at TNG's size (Mac, 8 states), so 98 temperatures first need a faster build or shared metrics.
+- [code] That build took 40 s; 17 of them were scipy copying one matrix at every product. Same metric to the last bit. Storing the PSF response sparsely does not help: 99.6% of its entries are non-zero there.
+- [verified] The binned scene's baseline had 10 gradients per sweep typed in by hand yesterday. Replayed from the seeds: 10.3 and 9.8. The gains recorded yesterday stand.
+- [code] `spased/dev/slope_check.py`: draws of the posterior obey E[u . grad ln P + div u] = 0 for any smooth field u that fades out at the walls. It works within one run, without the truth or another sampler. `light_test.py` prints it for the new chains and for the ladder's cold states.
+- [observed, what the check can do] Exact draws of the small quasar copy pass. So do chains that visit its narrow low-tau neck 12-13% of the time instead of 15.8%: a pass proves nothing. It is NOT the missing check for a narrow neck.
+- [observed, 18 × 18, four bins] Flux chains pass in four runs (p = 1), today's kernel fails on its four runs together (p = 0.005). But the prediction was made after seeing the first two; the two new runs alone pass (p = 1). A hint that today's kernel is slightly off, not a confirmation.
+  Independent of the check, four runs each: the mean of the second SFR ratio differs by 0.08 sd (4.9 errors), log mass by 0.11 sd (3.0). Delayed tau: every arm passes.
+- [observed, zero-variance averages again, dropped 2026-12-22 on 3 × 3] Four bins, 18 × 18: the slopes remove 80-94% of the variance of the mean SFR ratios (errors 2-4 times smaller), but 15-45% for mass, dust and metallicity. No help for the slow quantities.
+- [open] Everything here is a Mac result. Next on the GPU: `light_test.py` with `--coordinate flux --stages auto` on the AGN host, the galaxy and the quasar. The AGN path was rehearsed on a stand-in ladder.

@@ -114,7 +114,15 @@ def _reflecting_drift(x, p, v, time, apply_A, row_A, lo, hi, max_collisions):
     return s["x"] + left * s["v"], s["p"], s["dz"] + left * s["p"], s["n"], capped, s["n0"]
 
 
-def make_lean_kernel(space, ops_fn, div_thr=1000.0, max_collisions=None, shift=None):
+# Palindromic splittings: kicks and drifts of one step of length h = stages x eps, with one gradient per drift. "Blanes, Casas & Sanz-Serna 2014", the methods they
+# recommend for HMC: the energy error of a near-Gaussian posterior is several times below leapfrog's at the same number of gradients, but the largest stable step per
+# gradient is smaller (1.3 and 1.6 against 2, over the square root of the largest curvature). They pay where the number of parameters limits the step, not stiffness.
+_STAGES = {1: ([0.5, 0.5], [1.0]),
+           2: ([0.211781, 1 - 2 * 0.211781, 0.211781], [0.5, 0.5]),
+           3: ([0.11888010966548, 0.5 - 0.11888010966548, 0.5 - 0.11888010966548, 0.11888010966548], [0.29619504261126, 1 - 2 * 0.29619504261126, 0.29619504261126])}
+
+
+def make_lean_kernel(space, ops_fn, div_thr=1000.0, max_collisions=None, shift=None, stages=1):
     """``kern(keys, theta, eps, L, L_cap, beta, M)``: C chains (leading axis of keys, theta, eps, L, beta) on the U metrics stacked in ``M``,
     C / U consecutive chains each. ``ops_fn`` as for ``make_affine_kernel``. The metric's centre is not needed. Outputs 0-17 of
     ``make_affine_kernel(..., fill=True)``.
@@ -124,13 +132,27 @@ def make_lean_kernel(space, ops_fn, div_thr=1000.0, max_collisions=None, shift=N
     the Jacobian determinant is 1. ``M["shift_on"]`` ``(U, len(idx))``: per metric, 1 for the entries that are shifted; for the others g must be 0
     at every state. The metric is one of y. The box of a shifted entry is a curved surface in y: a trajectory that ends outside is rejected
     (output 11). It may pass outside on the way, where the density is continued by its value on the wall and its slope: any force that depends
-    on the position alone keeps the trajectory reversible and volume preserving. The other entries keep their reflecting walls."""
+    on the position alone keeps the trajectory reversible and volume preserving. The other entries keep their reflecting walls.
+
+    A ``shift`` with ``"forward"``, ``"back"`` and ``"log_det"`` replaces ``g`` by any smooth one-to-one change of the entries ``idx`` that may depend on the other
+    parameters (:func:`spased.dev.flux_coordinate.pixel_flux`); with ``on`` = 0 an entry must stay as it is.
+
+    ``stages``: 1 leapfrog; 2 or 3 the multi-stage integrators above. ``eps`` stays the step per gradient and ``L`` the gradients per trajectory, which must be a
+    multiple of ``stages`` for every chain (not checked inside the compiled kernel): equal ``eps`` and ``L`` mean equal cost and path length."""
+    kicks, drifts = _STAGES[int(stages)]
+    inner = [0.5 * k for k in kicks[1:-1]]                                    # a kick between two drifts, half on each side of the shared gradient
+    before = jnp.asarray([kicks[0]] + inner)
+    after = jnp.asarray(inner + [kicks[-1]])
+    drift = jnp.asarray(drifts)
     if space["shear"] is not None:
         raise ValueError("make_lean_kernel: a space with a shear is not supported")
     V, log_q, lo, hi, lo_w, hi_w = (space[k] for k in ("V", "log_q", "lo", "hi", "lo_w", "hi_w"))
     at = None if shift is None else jnp.asarray(shift["idx"], jnp.int32)
     forward = lambda w, on: w if shift is None else w.at[at].add(shift["g"](w, on))
     back = lambda y, on: y if shift is None else y.at[at].add(-shift["g"](y, on))
+    log_det = lambda y, on: 0.0
+    if shift is not None and "forward" in shift:                           # another change of the entries idx, with its own ln |dw / dy|
+        forward, back, log_det = shift["forward"], shift["back"], shift["log_det"]
 
     def inside(x, a, b):
         return x + jax.lax.stop_gradient(jnp.clip(x, a, b) - x)          # rounding guard; slope 1 also on a wall
@@ -145,7 +167,7 @@ def make_lean_kernel(space, ops_fn, div_thr=1000.0, max_collisions=None, shift=N
         w = inside(w, lo_w, hi_w)
         th = inside(pk.to_theta(space, w), lo, hi)
         v = V(th)
-        return log_q(th) + beta * v + pk.log_jacobian(space, w), (v, out)
+        return log_q(th) + beta * v + pk.log_jacobian(space, w) + log_det(y, on), (v, out)
 
     slope = jax.vmap(jax.value_and_grad(log_density, has_aux=True))
     normal = jax.vmap(lambda key, t, like: jax.random.normal(jax.random.fold_in(key, t), like.shape, dtype=like.dtype))
@@ -178,11 +200,12 @@ def make_lean_kernel(space, ops_fn, div_thr=1000.0, max_collisions=None, shift=N
             t = i // L
             active = t < n_tr
             go = active & ~s["cap"]
-            q = s["p"] + 0.5 * eps[:, None] * s["now"]["g"]
-            x, q, dz, nc, c1, nz = _reflecting_drift(s["now"]["x"], q, apply_A(q), jnp.where(go, eps, 0.0), apply_A, row_A, wall_lo,
+            h, j = stages * eps, i % stages                                    # every trajectory starts at a multiple of its length, hence at stage 0
+            q = s["p"] + before[j] * h[:, None] * s["now"]["g"]
+            x, q, dz, nc, c1, nz = _reflecting_drift(s["now"]["x"], q, apply_A(q), jnp.where(go, drift[j] * h, 0.0), apply_A, row_A, wall_lo,
                                                      wall_hi, max_collisions)
             new, out = state(x)
-            q = q + 0.5 * eps[:, None] * new["g"]
+            q = q + after[j] * h[:, None] * new["g"]
             e = -new["lp"] + kinetic(q) - s["H0"]
             e = jnp.where(jnp.isnan(e), jnp.inf, e)
             now, p, dz, err = _where(go, (new, q, s["dz"] + dz, jnp.maximum(s["err"], e)), (s["now"], s["p"], s["dz"], s["err"]))
